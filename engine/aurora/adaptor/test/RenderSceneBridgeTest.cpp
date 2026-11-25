@@ -19,9 +19,13 @@
 #include <framework/interface/Interface.h>
 #include <framework/world/TransformComponent.h>
 #include <framework/world/World.h>
+#include <framework/world/WorldAsset.h>
 #include <gtest/gtest.h>
 #include <limits>
+#include <rapidjson/stringbuffer.h>
+#include <rapidjson/writer.h>
 #include <sstream>
+#include <utility>
 
 using namespace sky;
 using namespace sky::aurora;
@@ -33,14 +37,15 @@ namespace {
         {
             return pending ? SceneSkeletalResult{} : SceneSkeletalResult{skeletal};
         }
-        bool             pending      = false;
-        bool             staticOpaque = false;
+        bool             pending       = false;
+        bool             staticOpaque  = false;
+        uint64_t         imageRevision = 1;
         SceneImageResult ResolveImage(const Uuid &id, RendererInfo info, SceneImageUsage) override
         {
             if (pending)
                 return {};
             auto payload            = std::make_shared<RenderResourcePayload>();
-            payload->resource       = {id, 1, 2, info.deviceEpoch};
+            payload->resource       = {id, imageRevision, 2, info.deviceEpoch};
             payload->format         = Name("linear-environment");
             payload->metadata.image = RenderImageLayout{2, 1};
             payload->bytes.resize(8, 128);
@@ -171,6 +176,359 @@ TEST_F(SceneBridgeTest, CameraAndDirectionalLightUseWorldTransform)
     actor->GetComponent<TransformComponent>()->SetLocalScale({0, 0, 0});
     EXPECT_FALSE(bridge.Camera(SCENE, {0, 1}, {640, 360}));
 }
+
+TEST_F(SceneBridgeTest, PhysicalLightUnitsAndExposureRoundTripAndTriggerExtraction)
+{
+    auto *actor = world->CreateActor();
+    auto *light = actor->AddComponent<DirectLightComponent>();
+    bridge.SetWorld(world.Get());
+    const auto initial = Commands<CreateRenderEntity>(Sync());
+    ASSERT_EQ(initial.size(), 1u);
+    EXPECT_EQ(initial.front().desc.properties.light.unit, RenderLightUnit::LEGACY_RELATIVE);
+    light->SetUnit(RenderLightUnit::PHOTOMETRIC);
+    light->SetIntensity(120000.f);
+    const auto updated = Commands<UpdateRenderEntity>(Sync());
+    ASSERT_EQ(updated.size(), 1u);
+    EXPECT_EQ(updated.front().desc.properties.light.unit, RenderLightUnit::PHOTOMETRIC);
+    EXPECT_FLOAT_EQ(updated.front().desc.properties.light.intensity, 120000.f);
+    std::stringstream stream;
+    StreamArchive     storage(stream);
+    {
+        JsonOutputArchive writer(storage);
+        light->SaveJson(writer);
+    }
+    DirectLightComponent restored;
+    JsonInputArchive     reader(storage);
+    restored.LoadJson(reader);
+    EXPECT_TRUE(reader.GetError().empty());
+    EXPECT_EQ(restored.GetUnit(), RenderLightUnit::PHOTOMETRIC);
+    EnvironmentComponent environment;
+    environment.SetExposureMode(RenderExposureMode::EV100);
+    environment.SetExposure(15.f);
+    environment.SetLensTransmittance(0.78f);
+    environment.SetToneMap(RenderToneMapMode::FILMIC_CALIBRATED);
+    environment.SetAtmosphereMultipleScattering(false);
+    environment.SetCloudMultipleScattering(false);
+    environment.SetGroundAlbedo({0.1f, 0.25f, 0.75f});
+    std::stringstream environmentText;
+    StreamArchive     environmentStorage(environmentText);
+    {
+        JsonOutputArchive writer(environmentStorage);
+        environment.SaveJson(writer);
+    }
+    EnvironmentComponent loaded;
+    JsonInputArchive     environmentReader(environmentStorage);
+    loaded.LoadJson(environmentReader);
+    EXPECT_TRUE(environmentReader.GetError().empty());
+    EXPECT_EQ(loaded.GetExposureMode(), RenderExposureMode::EV100);
+    EXPECT_FLOAT_EQ(loaded.GetExposure(), 15.f);
+    EXPECT_FLOAT_EQ(loaded.GetLensTransmittance(), 0.78f);
+    EXPECT_EQ(loaded.GetToneMap(), RenderToneMapMode::FILMIC_CALIBRATED);
+    EXPECT_FALSE(loaded.GetAtmosphereMultipleScattering());
+    EXPECT_FALSE(loaded.GetCloudMultipleScattering());
+    EXPECT_FLOAT_EQ(loaded.GetGroundAlbedo().x, 0.1f);
+    EXPECT_FLOAT_EQ(loaded.GetGroundAlbedo().y, 0.25f);
+    EXPECT_FLOAT_EQ(loaded.GetGroundAlbedo().z, 0.75f);
+}
+
+TEST(ScenePhysicalLightingJson, RejectsEnumSentinelsWideIntegersAndWrongTypesTransactionally)
+{
+    const auto check = []<typename T>(T original) {
+        for (const auto &json : {std::to_string(static_cast<uint32_t>(T::END)), std::string("4294967295"), std::string("18446744073709551615"),
+                                 std::string("-1"), std::string("\"physical\"")}) {
+            std::stringstream text(json);
+            IStreamArchive    input(text);
+            JsonInputArchive  reader(input);
+            auto              value = original;
+            reader.LoadValueObject(value);
+            EXPECT_FALSE(reader.GetError().empty()) << json;
+            EXPECT_EQ(value, original);
+        }
+    };
+    check(RenderLightUnit::PHOTOMETRIC);
+    check(RenderExposureMode::EV100);
+    check(RenderToneMapMode::FILMIC_CALIBRATED);
+}
+
+TEST(ScenePhysicalLightingJson, LegacyEnvironmentRestoresDisplayDefaultsOnReusedComponent)
+{
+    EnvironmentComponent environment;
+    environment.SetExposure(3.f);
+    std::stringstream source;
+    OStreamArchive    output(source);
+    {
+        JsonOutputArchive writer(output);
+        environment.SaveJson(writer);
+    }
+    rapidjson::Document json;
+    json.Parse(source.str().c_str());
+    ASSERT_FALSE(json.HasParseError());
+    ASSERT_TRUE(json.HasMember("elements"));
+    auto &fields = json["elements"];
+    fields.RemoveMember("exposureMode");
+    fields.RemoveMember("lensTransmittance");
+    fields.RemoveMember("toneMap");
+    fields.RemoveMember("atmosphereMultipleScattering");
+    fields.RemoveMember("cloudMultipleScattering");
+    fields.RemoveMember("groundAlbedo");
+    rapidjson::StringBuffer                    buffer;
+    rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+    json.Accept(writer);
+    environment.SetExposureMode(RenderExposureMode::EV100);
+    environment.SetLensTransmittance(0.78f);
+    environment.SetToneMap(RenderToneMapMode::ACES_FITTED);
+    environment.SetAtmosphereMultipleScattering(false);
+    environment.SetCloudMultipleScattering(false);
+    environment.SetGroundAlbedo({0.1f, 0.25f, 0.75f});
+    std::stringstream text(buffer.GetString());
+    IStreamArchive    input(text);
+    JsonInputArchive  reader(input);
+    environment.LoadJson(reader);
+    EXPECT_TRUE(reader.GetError().empty());
+    EXPECT_EQ(environment.GetExposureMode(), RenderExposureMode::RELATIVE_STOPS);
+    EXPECT_FLOAT_EQ(environment.GetLensTransmittance(), 0.65f);
+    EXPECT_EQ(environment.GetToneMap(), RenderToneMapMode::REINHARD);
+    EXPECT_TRUE(environment.GetAtmosphereMultipleScattering());
+    EXPECT_TRUE(environment.GetCloudMultipleScattering());
+    for (uint32_t channel = 0; channel < 3; ++channel)
+        EXPECT_FLOAT_EQ(environment.GetGroundAlbedo()[channel], 0.f);
+    EXPECT_FLOAT_EQ(environment.GetExposure(), 3.f);
+}
+
+TEST(ScenePhysicalLightingJson, InvalidEnvironmentJsonPreservesAllPreviouslyLoadedFields)
+{
+    EnvironmentComponent sourceComponent;
+    sourceComponent.SetExposureMode(RenderExposureMode::EV100);
+    sourceComponent.SetExposure(15.f);
+    sourceComponent.SetIntensity(2.f);
+    sourceComponent.SetLensTransmittance(0.78f);
+    sourceComponent.SetToneMap(RenderToneMapMode::ACES_FITTED);
+    sourceComponent.SetAtmosphereMultipleScattering(false);
+    sourceComponent.SetEnabled(false);
+    std::stringstream source;
+    OStreamArchive    output(source);
+    {
+        JsonOutputArchive writer(output);
+        sourceComponent.SaveJson(writer);
+    }
+    rapidjson::Document json;
+    json.Parse(source.str().c_str());
+    ASSERT_FALSE(json.HasParseError());
+    ASSERT_TRUE(json.HasMember("elements"));
+    auto &fields = json["elements"];
+    ASSERT_TRUE(fields.HasMember("toneMap"));
+    fields["toneMap"].SetUint(static_cast<uint32_t>(RenderToneMapMode::END));
+    rapidjson::StringBuffer                    buffer;
+    rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+    json.Accept(writer);
+    EnvironmentComponent environment;
+    environment.SetExposure(3.f);
+    environment.SetIntensity(4.f);
+    environment.SetLensTransmittance(0.5f);
+    std::stringstream text(buffer.GetString());
+    IStreamArchive    input(text);
+    JsonInputArchive  reader(input);
+    environment.LoadJson(reader);
+    EXPECT_FALSE(reader.GetError().empty());
+    EXPECT_EQ(environment.GetExposureMode(), RenderExposureMode::RELATIVE_STOPS);
+    EXPECT_FLOAT_EQ(environment.GetExposure(), 3.f);
+    EXPECT_FLOAT_EQ(environment.GetIntensity(), 4.f);
+    EXPECT_FLOAT_EQ(environment.GetLensTransmittance(), 0.5f);
+    EXPECT_EQ(environment.GetToneMap(), RenderToneMapMode::REINHARD);
+    EXPECT_TRUE(environment.GetAtmosphereMultipleScattering());
+    EXPECT_TRUE(environment.GetEnabled());
+}
+
+TEST(ScenePhysicalLightingJson, InvalidAtmosphereScatteringJsonPreservesLoadedEnvironment)
+{
+    EnvironmentComponent sourceComponent;
+    sourceComponent.SetExposure(8.f);
+    sourceComponent.SetIntensity(2.f);
+    sourceComponent.SetAtmosphereMultipleScattering(true);
+    std::stringstream source;
+    OStreamArchive    output(source);
+    {
+        JsonOutputArchive writer(output);
+        sourceComponent.SaveJson(writer);
+    }
+    rapidjson::Document json;
+    json.Parse(source.str().c_str());
+    ASSERT_FALSE(json.HasParseError());
+    ASSERT_TRUE(json.HasMember("elements"));
+    auto &fields = json["elements"];
+    ASSERT_TRUE(fields.HasMember("atmosphereMultipleScattering"));
+    fields["atmosphereMultipleScattering"].SetString("true");
+    rapidjson::StringBuffer                    buffer;
+    rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+    json.Accept(writer);
+    EnvironmentComponent environment;
+    environment.SetExposure(3.f);
+    environment.SetIntensity(4.f);
+    environment.SetAtmosphereMultipleScattering(false);
+    std::stringstream text(buffer.GetString());
+    IStreamArchive    input(text);
+    JsonInputArchive  reader(input);
+    environment.LoadJson(reader);
+    EXPECT_FALSE(reader.GetError().empty());
+    EXPECT_FLOAT_EQ(environment.GetExposure(), 3.f);
+    EXPECT_FLOAT_EQ(environment.GetIntensity(), 4.f);
+    EXPECT_FALSE(environment.GetAtmosphereMultipleScattering());
+}
+
+TEST(ScenePhysicalLightingJson, InvalidMediumLightingJsonPreservesLoadedEnvironment)
+{
+    EnvironmentComponent sourceComponent;
+    sourceComponent.SetExposure(8.f);
+    sourceComponent.SetIntensity(2.f);
+    sourceComponent.SetCloudMultipleScattering(true);
+    sourceComponent.SetGroundAlbedo({0.2f, 0.3f, 0.4f});
+    std::stringstream source;
+    OStreamArchive    output(source);
+    {
+        JsonOutputArchive writer(output);
+        sourceComponent.SaveJson(writer);
+    }
+    const std::pair<const char *, const char *> invalid[]{
+        {"cloudMultipleScattering", "\"true\""},
+        {"cloudMultipleScattering", "0"},
+        {"cloudMultipleScattering", "1"},
+        {"cloudMultipleScattering", "2"},
+        {"cloudMultipleScattering", "-1"},
+        {"cloudMultipleScattering", "4294967296"},
+        {"cloudMultipleScattering", "18446744073709551615"},
+        {"cloudMultipleScattering", "1.5"},
+        {"groundAlbedo", "[\"gray\", 0.3, 0.4]"},
+        {"groundAlbedo", "[0.2, \"gray\", 0.4]"},
+        {"groundAlbedo", "[0.2, 0.3, \"gray\"]"},
+        {"groundAlbedo", "[0.2, 1e100, 0.4]"},
+        {"groundAlbedo", "\"gray\""},
+        {"groundAlbedo", "0.5"},
+        {"groundAlbedo", "{}"},
+        {"groundAlbedo", "null"},
+        {"groundAlbedo", "[]"},
+        {"groundAlbedo", "[0.2]"},
+        {"groundAlbedo", "[0.2, 0.3]"},
+        {"groundAlbedo", "[0.2, 0.3, 0.4, 0.5]"},
+        {"groundAlbedo", "[[0.2, 0.3, 0.4], 0.5, 0.6]"},
+    };
+    for (const auto &[name, value] : invalid) {
+        SCOPED_TRACE(name);
+        SCOPED_TRACE(value);
+        rapidjson::Document json, replacement;
+        json.Parse(source.str().c_str());
+        replacement.Parse(value);
+        ASSERT_FALSE(json.HasParseError());
+        ASSERT_FALSE(replacement.HasParseError());
+        auto &fields = json["elements"];
+        ASSERT_TRUE(fields.HasMember(name));
+        fields[name].CopyFrom(replacement, json.GetAllocator());
+        rapidjson::StringBuffer                    buffer;
+        rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+        json.Accept(writer);
+        EnvironmentComponent environment;
+        environment.SetExposure(3.f);
+        environment.SetIntensity(4.f);
+        environment.SetCloudMultipleScattering(false);
+        environment.SetGroundAlbedo({0.5f, 0.6f, 0.7f});
+        std::stringstream text(buffer.GetString());
+        IStreamArchive    input(text);
+        JsonInputArchive  reader(input);
+        environment.LoadJson(reader);
+        EXPECT_FALSE(reader.GetError().empty());
+        EXPECT_FLOAT_EQ(environment.GetExposure(), 3.f);
+        EXPECT_FLOAT_EQ(environment.GetIntensity(), 4.f);
+        EXPECT_FALSE(environment.GetCloudMultipleScattering());
+        EXPECT_FLOAT_EQ(environment.GetGroundAlbedo().x, 0.5f);
+        EXPECT_FLOAT_EQ(environment.GetGroundAlbedo().y, 0.6f);
+        EXPECT_FLOAT_EQ(environment.GetGroundAlbedo().z, 0.7f);
+    }
+}
+
+TEST(ScenePhysicalLightingJson, WorldCookDefaultsOnlyNewFieldsAndValidatesProvidedUnits)
+{
+    WorldPtr world = World::CreateWorld();
+    auto    *actor = world->CreateActor("Lighting");
+    actor->AddComponent<DirectLightComponent>()->SetUnit(RenderLightUnit::PHOTOMETRIC);
+    auto *environment = actor->AddComponent<EnvironmentComponent>();
+    environment->SetExposureMode(RenderExposureMode::EV100);
+    environment->SetExposure(15);
+    environment->SetLensTransmittance(0.78f);
+    environment->SetToneMap(RenderToneMapMode::ACES_FITTED);
+    environment->SetAtmosphereMultipleScattering(false);
+    environment->SetCloudMultipleScattering(false);
+    environment->SetGroundAlbedo({0.1f, 0.25f, 0.75f});
+    std::stringstream source;
+    OStreamArchive    output(source);
+    {
+        JsonOutputArchive writer(output);
+        world->SaveJson(writer);
+    }
+    rapidjson::Document json;
+    json.Parse(source.str().c_str());
+    ASSERT_FALSE(json.HasParseError());
+    const auto cook = [&](WorldAssetData &out, std::string &error) {
+        rapidjson::StringBuffer                    buffer;
+        rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+        json.Accept(writer);
+        std::stringstream text(buffer.GetString());
+        IStreamArchive    input(text);
+        return CookWorldJson(input, out, error);
+    };
+    WorldAssetData product;
+    std::string    error;
+    ASSERT_TRUE(cook(product, error)) << error;
+    WorldPtr roundTrip;
+    ASSERT_TRUE(InstantiateWorldAsset(product, roundTrip, error)) << error;
+    auto *reopened = roundTrip->GetActorByUuid(actor->GetUuid());
+    ASSERT_NE(reopened, nullptr);
+    EXPECT_FLOAT_EQ(reopened->GetComponent<EnvironmentComponent>()->GetLensTransmittance(), 0.78f);
+    EXPECT_EQ(reopened->GetComponent<EnvironmentComponent>()->GetToneMap(), RenderToneMapMode::ACES_FITTED);
+    EXPECT_FALSE(reopened->GetComponent<EnvironmentComponent>()->GetAtmosphereMultipleScattering());
+    EXPECT_FALSE(reopened->GetComponent<EnvironmentComponent>()->GetCloudMultipleScattering());
+    EXPECT_FLOAT_EQ(reopened->GetComponent<EnvironmentComponent>()->GetGroundAlbedo().x, 0.1f);
+    EXPECT_FLOAT_EQ(reopened->GetComponent<EnvironmentComponent>()->GetGroundAlbedo().y, 0.25f);
+    EXPECT_FLOAT_EQ(reopened->GetComponent<EnvironmentComponent>()->GetGroundAlbedo().z, 0.75f);
+    const auto retained = product.actors.front().uuid;
+    for (auto &component : json["actors"][0]["components"].GetArray()) {
+        auto &fields = component["data"]["elements"];
+        for (const auto &[name, end] : {std::pair{"unit", static_cast<uint32_t>(RenderLightUnit::END)},
+                                        std::pair{"exposureMode", static_cast<uint32_t>(RenderExposureMode::END)},
+                                        std::pair{"toneMap", static_cast<uint32_t>(RenderToneMapMode::END)}}) {
+            if (!fields.HasMember(name))
+                continue;
+            const auto original = fields[name].GetUint();
+            fields[name].SetUint64(UINT64_MAX);
+            EXPECT_FALSE(cook(product, error));
+            EXPECT_EQ(product.actors.front().uuid, retained);
+            fields[name].SetUint(end);
+            EXPECT_FALSE(cook(product, error));
+            fields[name].SetUint(original);
+        }
+    }
+    for (auto &component : json["actors"][0]["components"].GetArray()) {
+        auto &fields = component["data"]["elements"];
+        fields.RemoveMember("unit");
+        fields.RemoveMember("exposureMode");
+        fields.RemoveMember("lensTransmittance");
+        fields.RemoveMember("toneMap");
+        fields.RemoveMember("atmosphereMultipleScattering");
+        fields.RemoveMember("cloudMultipleScattering");
+        fields.RemoveMember("groundAlbedo");
+    }
+    ASSERT_TRUE(cook(product, error)) << error;
+    WorldPtr restored;
+    ASSERT_TRUE(InstantiateWorldAsset(product, restored, error)) << error;
+    auto *loaded = restored->GetActorByUuid(actor->GetUuid());
+    ASSERT_NE(loaded, nullptr);
+    EXPECT_EQ(loaded->GetComponent<DirectLightComponent>()->GetUnit(), RenderLightUnit::LEGACY_RELATIVE);
+    EXPECT_EQ(loaded->GetComponent<EnvironmentComponent>()->GetExposureMode(), RenderExposureMode::RELATIVE_STOPS);
+    EXPECT_FLOAT_EQ(loaded->GetComponent<EnvironmentComponent>()->GetLensTransmittance(), 0.65f);
+    EXPECT_EQ(loaded->GetComponent<EnvironmentComponent>()->GetToneMap(), RenderToneMapMode::REINHARD);
+    EXPECT_TRUE(loaded->GetComponent<EnvironmentComponent>()->GetAtmosphereMultipleScattering());
+    EXPECT_TRUE(loaded->GetComponent<EnvironmentComponent>()->GetCloudMultipleScattering());
+    for (uint32_t channel = 0; channel < 3; ++channel)
+        EXPECT_FLOAT_EQ(loaded->GetComponent<EnvironmentComponent>()->GetGroundAlbedo()[channel], 0.f);
+}
 TEST_F(SceneBridgeTest, EnvironmentPendingReplacementAndDisableKeepOwnedVersions)
 {
     auto      *component = world->CreateActor()->AddComponent<EnvironmentComponent>();
@@ -206,8 +564,175 @@ TEST_F(SceneBridgeTest, EnvironmentPendingReplacementAndDisableKeepOwnedVersions
     ASSERT_EQ(disabled.releasedResources.size(), 1u);
     EXPECT_EQ(disabled.releasedResources[0].product, second);
     world->CreateActor()->AddComponent<EnvironmentComponent>();
+    EXPECT_EQ(sync().extensions.size(), 1u);
+    EXPECT_FALSE(bridge.GetIssues().empty());
+}
+
+TEST_F(SceneBridgeTest, EnvironmentLightingEnableSurvivesAuthoredAndDynamicTransitions)
+{
+    auto *component = world->CreateActor()->AddComponent<EnvironmentComponent>();
+    component->SetHdr(false);
+    component->SetIntensity(3.f);
+    bridge.SetWorld(world.Get());
+    const auto image = Uuid::CreateWithSeed(603);
+    for (const auto &[enabled, authored] : {std::pair{true, true}, {false, true}, {true, false}, {false, false}, {true, true}}) {
+        SCOPED_TRACE(enabled);
+        SCOPED_TRACE(authored);
+        component->SetEnabled(enabled);
+        component->SetDiffuseIrradiance(authored ? image : Uuid{});
+        FramePacket packet;
+        packet.sequence = ++sequence;
+        ASSERT_FALSE(bridge.Append(packet, SCENE, {0, 1}));
+        ASSERT_EQ(packet.extensions.size(), 1u);
+        const auto       &payload = packet.extensions.front();
+        SceneViewSettings expected;
+        expected.environmentEnabled   = enabled ? 1u : 0u;
+        expected.environmentIntensity = enabled ? 3.f : 0.f;
+        SceneEnvironmentInputs inputs;
+        if (enabled && authored) {
+            ASSERT_EQ(payload.resources.size(), 1u);
+            EXPECT_EQ(payload.resources.front().product, image);
+            inputs[0] = payload.resources.front();
+        } else {
+            EXPECT_TRUE(payload.resources.empty());
+        }
+        EXPECT_EQ(payload.bytes, SceneViewInput(Name("aurora.scene"), {0, 1}, expected, inputs).bytes);
+    }
+}
+
+TEST_F(SceneBridgeTest, InvalidEnvironmentEditsRetainAuthoringWithoutCachingGpuVersionsOrCrossingOwners)
+{
+    auto      *actor       = world->CreateActor();
+    auto      *environment = actor->AddComponent<EnvironmentComponent>();
+    const auto imageId     = Uuid::Create();
+    environment->SetDiffuseIrradiance(imageId);
+    environment->SetExposureMode(RenderExposureMode::EV100);
+    environment->SetExposure(15.f);
+    environment->SetLensTransmittance(0.78f);
+    environment->SetToneMap(RenderToneMapMode::ACES_FITTED);
+    environment->SetAtmosphereMultipleScattering(false);
+    environment->SetCloudMultipleScattering(false);
+    environment->SetGroundAlbedo({0.1f, 0.25f, 0.75f});
+    bridge.SetWorld(world.Get());
+    const auto sync = [&] {
+        FramePacket packet;
+        packet.sequence = ++sequence;
+        EXPECT_FALSE(bridge.Append(packet, SCENE, {0, 1}));
+        return packet;
+    };
+    const auto initial = sync();
+    ASSERT_EQ(initial.extensions.size(), 1u);
+    const auto              settings = initial.extensions.front().bytes;
+    const SceneViewSettings expected{.hdr                          = 1,
+                                     .exposure                     = 15.f,
+                                     .exposureMode                 = RenderExposureMode::EV100,
+                                     .lensTransmittance            = 0.78f,
+                                     .toneMap                      = RenderToneMapMode::ACES_FITTED,
+                                     .atmosphereMultipleScattering = 0,
+                                     .cloudMultipleScattering      = 0,
+                                     .groundAlbedo                 = {0.1f, 0.25f, 0.75f}};
+    ASSERT_EQ(initial.extensions.front().resources.size(), 1u);
+    SceneEnvironmentInputs images;
+    images[0] = initial.extensions.front().resources.front();
+    EXPECT_EQ(settings, SceneViewInput(Name("aurora.scene"), {0, 1}, expected, images).bytes);
+    for (const auto lens : {0.f, 0.009f, 1.01f, std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()}) {
+        environment->SetLensTransmittance(lens);
+        const auto retained = sync();
+        ASSERT_EQ(retained.extensions.size(), 1u);
+        EXPECT_EQ(retained.extensions.front().bytes, settings);
+        EXPECT_FALSE(bridge.GetIssues().empty());
+    }
+    environment->SetLensTransmittance(0.78f);
+    for (uint32_t channel = 0; channel < 3; ++channel) {
+        for (const float value : {-0.01f, 1.01f, std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()}) {
+            auto albedo     = expected.groundAlbedo;
+            albedo[channel] = value;
+            environment->SetGroundAlbedo(albedo);
+            const auto retained = sync();
+            ASSERT_EQ(retained.extensions.size(), 1u);
+            EXPECT_EQ(retained.extensions.front().bytes, settings);
+            EXPECT_FALSE(bridge.GetIssues().empty());
+        }
+    }
+    environment->SetGroundAlbedo(expected.groundAlbedo);
+    for (const auto mode : {RenderToneMapMode::END, static_cast<RenderToneMapMode>(UINT32_MAX)}) {
+        environment->SetToneMap(mode);
+        const auto retained = sync();
+        ASSERT_EQ(retained.extensions.size(), 1u);
+        EXPECT_EQ(retained.extensions.front().bytes, settings);
+        EXPECT_FALSE(bridge.GetIssues().empty());
+    }
+    environment->SetToneMap(RenderToneMapMode::ACES_FITTED);
+    environment->SetExposure(33.f);
+    environment->SetDiffuseIrradiance(Uuid::Create());
+    source->imageRevision = 2;
+    auto retained         = sync();
+    ASSERT_EQ(retained.extensions.size(), 1u);
+    ASSERT_EQ(retained.extensions.front().resources.size(), 1u);
+    EXPECT_EQ(retained.extensions.front().resources.front().product, imageId);
+    EXPECT_EQ(retained.extensions.front().resources.front().revision, 2u);
+    EXPECT_EQ(retained.extensions.front().bytes, settings);
+    EXPECT_FALSE(bridge.GetIssues().empty());
+    environment->SetExposure(15.f);
+    environment->SetExposureMode(RenderExposureMode::END);
+    retained = sync();
+    ASSERT_EQ(retained.extensions.size(), 1u);
+    EXPECT_EQ(retained.extensions.front().bytes, settings);
+    EXPECT_FALSE(bridge.GetIssues().empty());
+    environment->SetExposureMode(RenderExposureMode::EV100);
+    environment->SetHdr(false);
+    retained = sync();
+    ASSERT_EQ(retained.extensions.size(), 1u);
+    EXPECT_EQ(retained.extensions.front().bytes, settings);
+    EXPECT_FALSE(bridge.GetIssues().empty());
+    auto *otherActor = world->CreateActor();
+    auto *conflict   = otherActor->AddComponent<EnvironmentComponent>();
+    conflict->SetExposureMode(RenderExposureMode::EV100);
+    conflict->SetHdr(false);
+    EXPECT_EQ(sync().extensions.size(), 1u);
+    EXPECT_FALSE(bridge.GetIssues().empty());
+    actor->RemoveComponent<EnvironmentComponent>();
+    EXPECT_TRUE(sync().extensions.empty());
+    otherActor->RemoveComponent<EnvironmentComponent>();
+    EXPECT_TRUE(sync().extensions.empty());
+    environment = actor->AddComponent<EnvironmentComponent>();
+    environment->SetExposureMode(RenderExposureMode::EV100);
+    environment->SetExposure(15.f);
+    ASSERT_EQ(sync().extensions.size(), 1u);
+    WorldPtr another = World::CreateWorld();
+    auto    *invalid = another->CreateActor()->AddComponent<EnvironmentComponent>();
+    invalid->SetExposureMode(RenderExposureMode::EV100);
+    invalid->SetHdr(false);
+    bridge.SetWorld(another.Get());
+    EXPECT_TRUE(sync().extensions.empty());
+    bridge.SetWorld(world.Get());
+    ASSERT_EQ(sync().extensions.size(), 1u);
+    world->Reset();
+    invalid = world->CreateActor()->AddComponent<EnvironmentComponent>();
+    invalid->SetExposureMode(RenderExposureMode::EV100);
+    invalid->SetHdr(false);
+    EXPECT_TRUE(sync().extensions.empty());
+}
+
+TEST_F(SceneBridgeTest, InitialInvalidGroundAlbedoNeverPublishesSceneSettings)
+{
+    auto *environment = world->CreateActor()->AddComponent<EnvironmentComponent>();
+    bridge.SetWorld(world.Get());
+    const auto sync = [&] {
+        FramePacket packet;
+        packet.sequence = ++sequence;
+        EXPECT_FALSE(bridge.Append(packet, SCENE, {0, 1}));
+        return packet;
+    };
+    environment->SetCloudMultipleScattering(false);
+    environment->SetGroundAlbedo({0.f, 1.01f, 0.f});
     EXPECT_TRUE(sync().extensions.empty());
     EXPECT_FALSE(bridge.GetIssues().empty());
+    environment->SetGroundAlbedo({0.f, 0.5f, 1.f});
+    const auto valid = sync();
+    ASSERT_EQ(valid.extensions.size(), 1u);
+    const SceneViewSettings expected{.hdr = 1, .cloudMultipleScattering = 0, .groundAlbedo = {0.f, 0.5f, 1.f}};
+    EXPECT_EQ(valid.extensions.front().bytes, SceneViewInput(Name("aurora.scene"), {0, 1}, expected).bytes);
 }
 
 TEST(SceneMeshConversion, SharedSectionsValidateIndicesAndOwnedBacking)

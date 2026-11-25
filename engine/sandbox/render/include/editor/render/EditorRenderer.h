@@ -9,6 +9,7 @@
 #include <aurora/renderer/RenderCommands.h>
 #include <aurora/rhi/Core.h>
 #include <aurora/rhi/VulkanConfig.h>
+#include <aurora/shader/ShaderFileSystem.h>
 #include <core/file/FileSystem.h>
 #include <editor/core/viewport/EditorCamera.h>
 #include <editor/render/CpuViewportPicker.h>
@@ -20,6 +21,7 @@
 #if defined(SKY_BUILD_FREETYPE)
     #include <ui/freetype/FreeTypeUIFontProvider.h>
 #endif
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -52,6 +54,17 @@ namespace sky::editor {
 
         EditorRenderer(const EditorRenderer &)            = delete;
         EditorRenderer &operator=(const EditorRenderer &) = delete;
+
+        // Configure before Init; sampling counts only completed GPU frames that render the bound World.
+        bool ConfigureGpuProfiling(uint32_t warmupFrames, uint32_t sampleFrames, bool enableValidation = false);
+        bool IsGpuProfileComplete() const
+        {
+            return gpuProfile.complete;
+        }
+        bool IsGpuProfileFailed() const
+        {
+            return gpuProfile.failed;
+        }
 
         bool Init(const std::string   &appName,
                   uint32_t             width,
@@ -164,6 +177,23 @@ namespace sky::editor {
         }
 
     private:
+        struct GpuProfileFrame {
+            uint64_t         sequence = 0;
+            aurora::Extent2D extent;
+        };
+        struct GpuProfileState {
+            uint32_t                              warmupFrames = 0, sampleFrames = 0, completedFrames = 0;
+            bool                                  enableValidation = false, initAttempted = false, complete = false, failed = false;
+            std::chrono::steady_clock::time_point lastProgress;
+            std::optional<GpuProfileFrame>        pending;
+            std::vector<GpuProfileFrame>          submitted;
+        } gpuProfile;
+        bool IsGpuProfileActive() const
+        {
+            return gpuProfile.sampleFrames && !gpuProfile.complete && !gpuProfile.failed;
+        }
+        void                                               ObserveGpuProfile(const aurora::RendererEvent &);
+        void                                               FailGpuProfile(const std::string &);
         std::vector<Uuid>                                  selectedActors;
         ViewportSelectionStyle                             selectionStyle;
         std::optional<EditorCamera>                        editorCamera;
@@ -207,7 +237,7 @@ namespace sky::editor {
         SceneSource                                   sceneSource;
         std::unique_ptr<aurora::RenderSceneBridge>    sceneBridge;
         std::shared_ptr<aurora::ISceneResourceSource> sceneResources;
-        std::shared_ptr<aurora::ShaderFileSystem>     shaderFiles;
+        aurora::ShaderResources                       shaderResources;
         aurora::Extent2D                              sceneExtent{640, 360}, submittedSceneExtent{640, 360};
         uint64_t                                      sceneRevision = 0, viewRevision = 0;
         uint64_t                                      extensionEpoch = 1;

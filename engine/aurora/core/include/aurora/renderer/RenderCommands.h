@@ -13,7 +13,7 @@ namespace sky::aurora {
     class IFrameGraphFeature;
     class ISceneRenderExtension;
 
-    enum class RenderLightKind : uint8_t { POINT, DIRECTIONAL, SPOT };
+    enum class RenderLightKind : uint8_t { POINT, DIRECTIONAL, SPOT, END };
     struct RenderPointLight {
         Vector3         color{1, 1, 1};
         float           intensity = 0;
@@ -22,6 +22,7 @@ namespace sky::aurora {
         Vector3         direction{0, 0, -1};
         float           innerConeAngle = 0, outerConeAngle = 0.785398f;
         bool            castShadow = false;
+        RenderLightUnit unit       = RenderLightUnit::LEGACY_RELATIVE;
     };
     struct RenderSkinningData {
         SkinBindingKey binding;
@@ -69,9 +70,9 @@ namespace sky::aurora {
         return std::all_of(std::begin(m.v), std::end(m.v), [](float v) { return std::isfinite(v); }) && m.v[3] == 0 && m.v[7] == 0 && m.v[11] == 0 &&
                m.v[15] == 1 && std::isfinite(l.color.x) && std::isfinite(l.color.y) && std::isfinite(l.color.z) && l.color.x >= 0 && l.color.y >= 0 &&
                l.color.z >= 0 && std::isfinite(l.intensity) && l.intensity >= 0 && std::isfinite(l.range) && l.range >= 0 &&
-               l.kind <= RenderLightKind::SPOT && std::isfinite(l.direction.x) && std::isfinite(l.direction.y) && std::isfinite(l.direction.z) &&
-               std::isfinite(l.innerConeAngle) && std::isfinite(l.outerConeAngle) && l.innerConeAngle >= 0 && l.innerConeAngle <= l.outerConeAngle &&
-               l.outerConeAngle < 1.5707964f;
+               (l.unit != RenderLightUnit::PHOTOMETRIC || l.intensity <= 1.e9f) && l.kind < RenderLightKind::END && l.unit < RenderLightUnit::END &&
+               std::isfinite(l.direction.x) && std::isfinite(l.direction.y) && std::isfinite(l.direction.z) && std::isfinite(l.innerConeAngle) &&
+               std::isfinite(l.outerConeAngle) && l.innerConeAngle >= 0 && l.innerConeAngle <= l.outerConeAngle && l.outerConeAngle < 1.5707964f;
     }
 
     struct CreateScene {

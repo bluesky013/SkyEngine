@@ -6,6 +6,7 @@
 #include "VulkanGraphResources.h"
 #include <VulkanCommandPool.h>
 #include <VulkanDevice.h>
+#include <VulkanInstance.h>
 #include <VulkanShader.h>
 #include <algorithm>
 #include <core/async/TaskDispatcher.h>
@@ -25,8 +26,82 @@ namespace sky::aurora {
             uint64_t                           generation = 0;
             uint32_t                           issued     = 0;
         };
+        class VulkanProfile final : public FrameGpuProfileReader {
+        public:
+            explicit VulkanProfile(VulkanDevice &device) : device(device)
+            {
+            }
+            ~VulkanProfile() override
+            {
+                if (pool)
+                    device.GetDeviceFn().vkDestroyQueryPool(device.GetNativeHandle(), pool, nullptr);
+            }
+            std::optional<FrameError> Init(const VulkanCompiledFrame &plan)
+            {
+                const auto &fn = device.GetDeviceFn();
+                if (!fn.vkCreateQueryPool || !fn.vkDestroyQueryPool || !fn.vkCmdResetQueryPool || !fn.vkCmdWriteTimestamp ||
+                    !fn.vkGetQueryPoolResults)
+                    return FrameError{FrameErrorCode::UNSUPPORTED, "Vulkan timestamp entry points unavailable"};
+                const auto &instance = device.GetVulkanInstance().GetInstanceFn();
+                uint32_t    count    = 0;
+                instance.vkGetPhysicalDeviceQueueFamilyProperties(device.GetGpuHandle(), &count, nullptr);
+                std::vector<VkQueueFamilyProperties> families(count);
+                instance.vkGetPhysicalDeviceQueueFamilyProperties(device.GetGpuHandle(), &count, families.data());
+                const auto family = device.GetQueueFamilyIndex(QueueType::GRAPHICS);
+                if (family >= count || !families[family].timestampValidBits || families[family].timestampValidBits > 64)
+                    return FrameError{FrameErrorCode::UNSUPPORTED, "Graphics queue has no timestamp support"};
+                const auto bits    = families[family].timestampValidBits;
+                mask               = bits == 64 ? UINT64_MAX : (uint64_t{1} << bits) - 1;
+                period             = device.GetLimits().timestampPeriod;
+                const auto &passes = plan.graph->GetData().passes;
+                if (passes.size() > 4096)
+                    return FrameError{FrameErrorCode::UNSUPPORTED, "Profiling supports at most 4096 graph passes"};
+                queryCount = 2 + 2 * static_cast<uint32_t>(passes.size());
+                VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+                info.queryType     = VK_QUERY_TYPE_TIMESTAMP;
+                info.queryCount    = queryCount;
+                const auto created = fn.vkCreateQueryPool(device.GetNativeHandle(), &info, nullptr, &pool);
+                if (created != VK_SUCCESS)
+                    return VulkanFrameError(created, FrameErrorCode::OUT_OF_MEMORY);
+                for (const auto &pass : plan.rasterPasses) {
+                    const auto &raster = std::get<FrameRasterPass>(passes[pass.logicalPass]);
+                    profile.intervals.push_back({pass.logicalPass, raster.profileLabel.empty() ? "raster" : raster.profileLabel, 0});
+                }
+                profile.transientPoolBytes = device.GetTransientPool().GetStats().bytes;
+                profile.queryBytes         = uint64_t(queryCount) * sizeof(uint64_t);
+                return {};
+            }
+            FrameGpuProfileResult Read() const override
+            {
+                auto       result = profile;
+                const auto read   = [&](uint32_t first, double &milliseconds) -> std::optional<FrameError> {
+                    uint64_t   timestamps[2]{};
+                    const auto status = device.GetDeviceFn().vkGetQueryPoolResults(device.GetNativeHandle(), pool, first, 2, sizeof(timestamps),
+                                                                                     timestamps, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+                    if (status != VK_SUCCESS)
+                        return VulkanFrameError(status, FrameErrorCode::INVALID_STATE);
+                    milliseconds = double((timestamps[1] - timestamps[0]) & mask) * period * 1.e-6;
+                    return {};
+                };
+                if (auto error = read(0, result.totalMilliseconds))
+                    return *error;
+                for (auto &interval : result.intervals)
+                    if (auto error = read(2 + 2 * interval.pass, interval.milliseconds))
+                        return *error;
+                return result;
+            }
+            VkQueryPool pool       = VK_NULL_HANDLE;
+            uint32_t    queryCount = 0;
+
+        private:
+            VulkanDevice   &device;
+            uint64_t        mask   = 0;
+            double          period = 0;
+            FrameGpuProfile profile;
+        };
     } // namespace
     struct VulkanDeviceFrameContext::EncodingSession {
+        std::shared_ptr<VulkanProfile>         profile;
         EncodingTicket                         ticket;
         std::shared_ptr<VulkanCompiledFrame>   plan;
         TaskDispatcher                         dispatcher;
@@ -47,6 +122,7 @@ namespace sky::aurora {
         std::unique_ptr<ThreadPool>               pool;
         std::unique_ptr<EncodingSession>          session;
         uint32_t                                  maxRecordings = 0;
+        bool                                      gpuProfiling  = false;
         const BackendCompiledFrame               *issuedPlan    = nullptr;
         CompiledFrameIdentity                     issuedIdentity;
 
@@ -129,7 +205,8 @@ namespace sky::aurora {
     }
     bool VulkanDeviceFrameContext::InitBackend(const DeviceFrameContextInitInfo &info)
     {
-        state->limits = info.allocations;
+        state->gpuProfiling = info.gpuProfiling;
+        state->limits       = info.allocations;
         state->descriptors.resize(info.inflightNum);
         const auto &fn = device->GetDeviceFn();
         if (!device->IsDynamicRenderingEnabled()) {
@@ -291,7 +368,7 @@ namespace sky::aurora {
             return FrameNoWork{};
         }
         auto plan     = std::move(std::get<std::unique_ptr<VulkanCompiledFrame>>(result));
-        auto reserved = ReservePlan(lease, *plan->graph, plan->resources);
+        auto reserved = ReservePlan(lease, *plan->graph, plan->resources, plan->finalImageContents);
         if (auto *error = std::get_if<FrameError>(&reserved)) {
             if (auto failure = rollback())
                 return std::move(*failure);
@@ -305,6 +382,7 @@ namespace sky::aurora {
     FrameRecordResult VulkanDeviceFrameContext::RecordPrimary(EncodingSession &session)
     {
         auto &plan       = *session.plan;
+        auto &profile    = session.profile;
         auto  allocation = AllocatePlanCommand(plan.reservation, 0);
         if (auto *error = std::get_if<FrameError>(&allocation))
             return std::move(*error);
@@ -316,7 +394,13 @@ namespace sky::aurora {
         const auto begun = fn.vkBeginCommandBuffer(native, &begin);
         if (begun != VK_SUCCESS)
             return VulkanFrameError(begun, FrameErrorCode::ENCODE_FAILED);
+        if (profile) {
+            fn.vkCmdResetQueryPool(native, profile->pool, 0, profile->queryCount);
+            fn.vkCmdWriteTimestamp(native, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profile->pool, 0);
+        }
         plan.encoder->Encode(fn, native, *rhi, session.fragments);
+        if (profile)
+            fn.vkCmdWriteTimestamp(native, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profile->pool, 1);
         const auto ended = fn.vkEndCommandBuffer(native);
         if (ended == VK_ERROR_DEVICE_LOST)
             return VulkanFrameError(ended, FrameErrorCode::ENCODE_FAILED);
@@ -325,6 +409,7 @@ namespace sky::aurora {
         if (ended != VK_SUCCESS)
             return VulkanFrameError(ended, FrameErrorCode::ENCODE_FAILED);
         FrameRecordingInputs inputs;
+        inputs.profile = std::move(profile);
         inputs.payload = std::make_shared<FrameGpuPayload<VulkanFrameEncoder>>(
             FrameGpuPayload<VulkanFrameEncoder>{std::move(plan.resources), std::move(plan.encoder)});
         inputs.receipt = {std::move(plan.graph), std::move(plan.livePasses)};
@@ -343,6 +428,14 @@ namespace sky::aurora {
         batch->plan.reset(static_cast<VulkanCompiledFrame *>(compiled.release()));
         state->issuedPlan = nullptr;
         const auto ticket = batch->ticket;
+        if (state->gpuProfiling) {
+            batch->profile = std::make_shared<VulkanProfile>(*device);
+            if (auto error = batch->profile->Init(*plan)) {
+                PublishEncoding(ticket, *error);
+                return ticket;
+            }
+            plan->encoder->profilePool = batch->profile->pool;
+        }
         if (!state->pool || plan->encodeTasks.empty()) {
             PublishEncoding(ticket, RecordPrimary(*batch));
             return ticket;

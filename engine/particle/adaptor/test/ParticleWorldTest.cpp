@@ -1,4 +1,7 @@
+#include <core/archive/MemoryStreamArchive.h>
 #include <framework/world/World.h>
+#include <framework/world/WorldAsset.h>
+#include <framework/world/WorldSubSystemRegistry.h>
 #include <gtest/gtest.h>
 #include <limits>
 #include <particle/ParticleEffect.h>
@@ -8,8 +11,129 @@
 #include <particle/world/ParticleComponent.h>
 #include <particle/world/ParticleSystem.h>
 
+#include <memory>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <utility>
+
 using namespace sky;
 using namespace sky::particle;
+
+namespace {
+    class ParticleWorldPersistence : public testing::Test {
+    protected:
+        void SetUp() override
+        {
+            WorldSubSystemRegistration registration;
+            registration.factory = [](World &, const Any &) { return std::make_unique<ParticleSystem>(); };
+            registered           = WorldSubSystemRegistry::Get().Register(Name(ParticleSystem::NAME.data()), std::move(registration));
+            ASSERT_TRUE(registered);
+        }
+
+        void TearDown() override
+        {
+            if (registered)
+                WorldSubSystemRegistry::Get().Unregister(Name(ParticleSystem::NAME.data()));
+        }
+
+        std::string LegacySource(std::string_view omitted = {}) const
+        {
+            const std::pair<std::string_view, std::string> fields[] = {{"effect", "\"" + effectId.ToString() + "\""},
+                                                                       {"autoplay", "false"},
+                                                                       {"loop", "false"},
+                                                                       {"visible", "false"},
+                                                                       {"rateScale", "2.5"},
+                                                                       {"budget", "37"}};
+            std::ostringstream                             json;
+            json << R"({"assetRoots":[],"subSystems":[{"name":"Particle","enabled":true}],"actors":[{"uuid":")" << actorId.ToString()
+                 << R"(","name":"Legacy particles","components":[{"type":")" << TypeInfo<ParticleComponent>::RegisteredId().ToString()
+                 << R"(","data":{"classId":")" << TypeInfo<ParticleComponentData>::RegisteredId().ToString() << R"(","elements":{)";
+            bool first = true;
+            for (const auto &[name, value] : fields) {
+                if (name == omitted)
+                    continue;
+                if (!first)
+                    json << ',';
+                json << '"' << name << "\":" << value;
+                first = false;
+            }
+            json << R"(}}}]}]})";
+            return json.str();
+        }
+
+        static bool Cook(std::string_view source, WorldAssetData &output, std::string &error)
+        {
+            IMemoryArchive stream(source.data(), source.size());
+            return CookWorldJson(stream, output, error);
+        }
+
+        static std::string Encode(const WorldAssetData &data)
+        {
+            OMemoryArchive      stream;
+            BinaryOutputArchive archive(stream);
+            data.Save(archive);
+            EXPECT_TRUE(archive.IsValid());
+            return {stream.Data(), stream.Size()};
+        }
+
+        const Uuid actorId    = Uuid::Create();
+        const Uuid effectId   = Uuid::Create();
+        bool       registered = false;
+    };
+} // namespace
+
+TEST_F(ParticleWorldPersistence, LegacySourceDefaultsNewFieldsThroughWorldCookAndColdInstantiation)
+{
+    WorldAssetData cooked;
+    std::string    error;
+    ASSERT_TRUE(Cook(LegacySource(), cooked, error)) << error;
+    const auto         bytes = Encode(cooked);
+    IMemoryArchive     stream(bytes.data(), bytes.size());
+    BinaryInputArchive archive(stream);
+    WorldAssetData     loaded;
+    loaded.Load(archive);
+    ASSERT_TRUE(archive.IsValid());
+    ASSERT_TRUE(loaded.IsLoadValid()) << loaded.GetLoadError();
+    WorldPtr world;
+    ASSERT_TRUE(InstantiateWorldAsset(loaded, world, error)) << error;
+    ASSERT_NE(world->GetSubSystem(Name(ParticleSystem::NAME.data())), nullptr);
+    auto *const actor = world->GetActorByUuid(actorId);
+    ASSERT_NE(actor, nullptr);
+    const auto *component = actor->GetComponent<ParticleComponent>();
+    ASSERT_NE(component, nullptr);
+    ParticleComponentData expected;
+    expected.effect    = effectId;
+    expected.autoplay  = false;
+    expected.loop      = false;
+    expected.visible   = false;
+    expected.rateScale = 2.5f;
+    expected.budget    = 37;
+    EXPECT_EQ(component->GetData(), expected);
+    EXPECT_TRUE(component->GetAttachment());
+}
+
+TEST_F(ParticleWorldPersistence, MissingOriginalFieldsRejectCookAndPreserveValidOutput)
+{
+    WorldAssetData cooked;
+    std::string    error;
+    ASSERT_TRUE(Cook(LegacySource(), cooked, error)) << error;
+    const auto retained = Encode(cooked);
+    for (const auto *field : {"effect", "autoplay", "loop", "visible", "rateScale", "budget"}) {
+        SCOPED_TRACE(field);
+        EXPECT_FALSE(Cook(LegacySource(field), cooked, error));
+        EXPECT_NE(error.find("Missing required World field"), std::string::npos);
+        EXPECT_EQ(Encode(cooked), retained);
+    }
+    WorldPtr world;
+    ASSERT_TRUE(InstantiateWorldAsset(cooked, world, error)) << error;
+    auto *const actor = world->GetActorByUuid(actorId);
+    ASSERT_NE(actor, nullptr);
+    const auto *component = actor->GetComponent<ParticleComponent>();
+    ASSERT_NE(component, nullptr);
+    EXPECT_EQ(component->GetEffect(), effectId);
+    EXPECT_EQ(component->GetBudget(), 37u);
+}
 
 TEST(ParticleWorld, InMemoryPreviewEffectDrivesSimulationWithoutACookedProduct)
 {
@@ -90,5 +214,3 @@ TEST(ParticleWorld, ConfigValidationRangeIsExplicit)
     config.lodEnd     = config.lodStart - 1.f;
     EXPECT_FALSE(ValidateParticleWorldConfig(config, error));
 }
-
-

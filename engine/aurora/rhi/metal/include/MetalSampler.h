@@ -15,7 +15,11 @@ namespace sky::aurora {
         explicit MetalSampler(MetalDevice &dev);
         ~MetalSampler() override;
 
-        bool Init(const Descriptor &desc);
+        bool              Init(const Descriptor &desc);
+        const Descriptor *GetDescriptor() const noexcept override
+        {
+            return &descriptor;
+        }
 
         const Device *GetDevice() const noexcept override;
 
@@ -26,6 +30,7 @@ namespace sky::aurora {
 
     private:
         MetalDevice &device;
+        Descriptor   descriptor;
         void        *sampler = nullptr;
     };
 

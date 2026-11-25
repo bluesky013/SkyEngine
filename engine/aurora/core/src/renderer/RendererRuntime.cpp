@@ -285,6 +285,7 @@ namespace sky::aurora {
             DeviceFrameContextInitInfo info;
             info.inflightNum                     = init.inflightFrames;
             info.parallelNum                     = init.encodeWorkers;
+            info.gpuProfiling                    = init.gpuProfiling;
             info.deviceEpoch                     = session->GetEpoch();
             info.allocations.stagingBytes        = init.maxUploadBytesPerFrame;
             info.allocations.resourceDescriptors = init.resourceDescriptors;
@@ -909,7 +910,8 @@ namespace sky::aurora {
             for (const auto id : frame.readbacks) {
                 const auto found = frame.outputVersions.find(id.index);
                 if (found == frame.outputVersions.end() || found->second->cpu.id != id || found->second->cpu.desc.kind != ViewportKind::OFFSCREEN ||
-                    !graph.renderedImages.contains(id.index) || found->second->cpu.desc.format != PixelFormat::RGBA8_UNORM) {
+                    !graph.renderedImages.contains(id.index) ||
+                    (found->second->cpu.desc.format != PixelFormat::RGBA8_UNORM && found->second->cpu.desc.format != PixelFormat::RGBA8_SRGB)) {
                     return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Readback requires a rendered RGBA8 offscreen viewport"};
                 }
                 const auto     extent = found->second->cpu.desc.extent;
@@ -941,7 +943,7 @@ namespace sky::aurora {
                 if (const auto *error = std::get_if<FrameError>(&copied)) {
                     return *error;
                 }
-                graph.encoding.readbacks.push_back({id, extent, PixelFormat::RGBA8_UNORM, std::move(buffer)});
+                graph.encoding.readbacks.push_back({id, extent, found->second->cpu.desc.format, std::move(buffer)});
             }
             return {};
         }
@@ -1019,7 +1021,7 @@ namespace sky::aurora {
                     if (readbackFailed)
                         events->Push(RendererFailure{found->second.sequence, {RendererErrorCode::INTERNAL_ERROR, "Readback mapping failed"}});
                     else {
-                        events->Push(FrameCompleted{found->second.sequence, completion.token.serial});
+                        events->Push(FrameCompleted{found->second.sequence, completion.token.serial, completion.gpuProfile});
                     }
                 }
                 if (found != submissions.end())

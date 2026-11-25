@@ -55,16 +55,24 @@ namespace sky {
         return component;
     }
 
-    void Actor::RemoveComponent(const Uuid &typeId)
+    bool Actor::RemoveComponent(const Uuid &typeId)
     {
-        DetachComponent(typeId);
+        return static_cast<bool>(DetachComponent(typeId));
     }
 
     Actor::ComponentPtr Actor::DetachComponent(const Uuid &typeId)
     {
+        lastError.clear();
         auto iter = storage.find(typeId);
         if (iter == storage.end()) {
+            lastError = "Component to remove is not present";
             return {};
+        }
+
+        for (const auto &[id, sibling] : storage) {
+            if (id != typeId && !sibling->CanRemoveSibling(typeId, lastError)) {
+                return {};
+            }
         }
 
         if (world != nullptr) {
@@ -143,8 +151,15 @@ namespace sky {
             archive.Start("data");
             auto component = ComponentFactory::Get()->Create(typeId);
             if (component && !storage.contains(typeId)) {
-                auto *tmp = component.release();
-                tmp->LoadJson(archive);
+                component->LoadJson(archive);
+                if (!archive.GetError().empty()) {
+                    if (error)
+                        *error = archive.GetError();
+                    archive.End();
+                    archive.End();
+                    return false;
+                }
+                auto *tmp  = component.release();
                 tmp->actor = this;
                 tmp->OnSerialized();
                 if (!EmplaceComponent(typeId, tmp)) {
@@ -163,6 +178,11 @@ namespace sky {
             archive.NextArrayElement();
         }
         archive.End();
+        if (!archive.GetError().empty()) {
+            if (error)
+                *error = archive.GetError();
+            return false;
+        }
         return true;
     }
 

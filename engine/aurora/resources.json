@@ -12,6 +12,10 @@
                 ],
                 "exports": [
                     {
+                        "source": "core/include/aurora/shader/SceneMediumLayout.h",
+                        "include": "aurora/shader/SceneMediumLayout.h"
+                    },
+                    {
                         "source": "pipeline/shaders/GlobalBlock.h",
                         "include": "aurora/pipeline/GlobalBlock.h"
                     },
@@ -42,6 +46,10 @@
                     {
                         "source": "pipeline/shaders/SceneEnvironmentPass.h",
                         "include": "aurora/pipeline/SceneEnvironmentPass.h"
+                    },
+                    {
+                        "source": "pipeline/shaders/SceneSkyProbePass.h",
+                        "include": "aurora/pipeline/SceneSkyProbePass.h"
                     },
                     {
                         "source": "pipeline/shaders/ShadowPass.h",
@@ -208,6 +216,20 @@
                                 "IBL": 1,
                                 "SKINNED": 1
                             }
+                        ]
+                    },
+                    {
+                        "path": "aurora/pipeline/SceneSkyEnvironment.slang",
+                        "entries": [
+                            {"stage": "vertex", "name": "VSMain"},
+                            {"stage": "fragment", "name": "FSRadiance"},
+                            {"stage": "fragment", "name": "FSDiffuse"},
+                            {"stage": "fragment", "name": "FSSpecular"},
+                            {"stage": "fragment", "name": "FSBrdf"},
+                            {"stage": "fragment", "name": "FSAtmosphereTransmittance"},
+                            {"stage": "fragment", "name": "FSCloudOpticalDepth"},
+                            {"stage": "fragment", "name": "FSMultipleScattering"},
+                            {"stage": "fragment", "name": "FSCloudScattering"}
                         ]
                     },
                     {

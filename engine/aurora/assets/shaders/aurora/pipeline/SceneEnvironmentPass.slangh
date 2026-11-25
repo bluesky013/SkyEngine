@@ -1,5 +1,5 @@
 // Generated from aurora/pipeline/SceneEnvironmentPass.h; do not edit.
-// Inputs: df9afda264a80558712bb7c4224a85ecb1f461e0558a44455969aec5438a92fb; exporter: 8a7316ef4656c95d42f78560db00554c54561334746711449c509d1dbc53907c
+// Inputs: 5691c2e39189bfe69bf75a5dbbbfdd17833235a5bab27e8bf609bc1581a28595; exporter: ee42e0a2c193b06c9b0503fea4a45b1fe22818f0143090d748b907c5ae7d1a91
 #pragma once
 
 #ifndef AURORA_DECLARATION_ATTRIBUTES
@@ -10,9 +10,11 @@ struct AuroraResourceAttribute { int logicalSet; int logicalBinding; string owne
 struct AuroraFieldAttribute { string path; };
 #endif
 
+#include <aurora/shader/SceneMediumLayout.slangh>
 struct SceneEnvironmentParams
 {
     [AuroraField("environment")] float4 environment;
+    [AuroraField("medium")] float4 medium[SCENE_MEDIUM_VECTOR_COUNT];
 };
 [AuroraResource(1, 4, "aurora/pipeline/SceneEnvironmentPass.h")]
 [[vk::binding(4, 1)]] ConstantBuffer<SceneEnvironmentParams> gSceneEnvironment
@@ -53,5 +55,19 @@ struct SceneEnvironmentParams
 [[vk::binding(9, 1)]] SamplerState gBrdfSampler
 #if !AURORA_TARGET_MSL
     : register(s9, space1)
+#endif
+;
+
+[AuroraResource(1, 10, "aurora/pipeline/SceneEnvironmentPass.h")]
+[[vk::binding(10, 1)]] Texture2D<float4> gMediumTransmittance
+#if !AURORA_TARGET_MSL
+    : register(t10, space1)
+#endif
+;
+
+[AuroraResource(1, 11, "aurora/pipeline/SceneEnvironmentPass.h")]
+[[vk::binding(11, 1)]] Texture2D<float4> gCloudOpticalDepth
+#if !AURORA_TARGET_MSL
+    : register(t11, space1)
 #endif
 ;

@@ -1,5 +1,5 @@
 // Generated from aurora/pipeline/ShadowPass.h; do not edit.
-// Inputs: 3be7e9258281ff58b729cd11e366f77262526e0859b122566b12f0af55621ffa; exporter: 8a7316ef4656c95d42f78560db00554c54561334746711449c509d1dbc53907c
+// Inputs: 3be7e9258281ff58b729cd11e366f77262526e0859b122566b12f0af55621ffa; exporter: ee42e0a2c193b06c9b0503fea4a45b1fe22818f0143090d748b907c5ae7d1a91
 #pragma once
 
 #ifndef AURORA_DECLARATION_ATTRIBUTES

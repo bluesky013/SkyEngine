@@ -5,14 +5,16 @@
 // Runs in hub mode (Project Manager) when no `--project` is given.
 //
 
+#include <editor/sandbox/SandboxModule.h>
+
 #include "ScreenshotWriter.h"
 #include "WorldEditorState.h"
-#include <editor/sandbox/SandboxModule.h>
 #include <editor/shell/SceneViewport.h>
 #include <editor/widgets/ReflectedFormView.h>
 
 #include <editor/sandbox/UiIconBuilder.h>
 
+#include <charconv>
 #include <core/cmdline/CmdParser.h>
 #include <core/file/FileUtil.h>
 #include <core/logger/Logger.h>
@@ -226,8 +228,14 @@ namespace sky::editor {
             std::string world;
             std::string asset;
             std::string screenshot;
-            uint32_t    screenshotFrame = 60;
-            bool        play            = false;
+            uint32_t    screenshotFrame      = 60;
+            uint32_t    gpuProfileFrames     = 0;
+            uint32_t    gpuProfileWarmup     = 120;
+            bool        play                 = false;
+            bool        quitAfterScreenshot  = false;
+            bool        quitAfterGpuProfile  = false;
+            bool        gpuProfileValidation = false;
+            bool        valid                = true;
         };
 
         StartupOptions ParseStartupOptions(const sky::StartArguments &args)
@@ -241,7 +249,12 @@ namespace sky::editor {
             options.add_options()("w,world", "World (.world) to open on startup", sky::CmdValue<std::string>());
             options.add_options()("asset", "Asset UUID to open on startup", sky::CmdValue<std::string>());
             options.add_options()("screenshot", "Write the scene viewport to a .png", sky::CmdValue<std::string>());
-            options.add_options()("screenshot-frame", "Frame index for --screenshot", sky::CmdValue<std::string>());
+            options.add_options()("screenshot-frame", "Completed render frames before --screenshot", sky::CmdValue<std::string>());
+            options.add_options()("quit-after-screenshot", "Exit after screenshot completion or timeout");
+            options.add_options()("gpu-profile-frames", "Completed scene frames to measure", sky::CmdValue<std::string>());
+            options.add_options()("gpu-profile-warmup", "Completed scene frames before GPU measurement", sky::CmdValue<std::string>());
+            options.add_options()("gpu-profile-validation", "Enable native validation during GPU measurement");
+            options.add_options()("quit-after-gpu-profile", "Exit after GPU measurement completes or fails");
 
             auto result = options.parse(static_cast<int32_t>(args.args.size()), args.args.data());
             if (result.count("world") != 0u) {
@@ -260,6 +273,25 @@ namespace sky::editor {
                 }
             }
             startup.play = std::any_of(args.args.begin(), args.args.end(), [](const char *arg) { return std::string_view(arg) == "--play"; });
+            startup.quitAfterScreenshot = result.count("quit-after-screenshot") != 0u;
+            const auto readCount        = [&](const char *name, uint32_t minimum, uint32_t &output) {
+                if (result.count(name) == 0u)
+                    return true;
+                const std::string value     = result[name].as<std::string>();
+                uint32_t          candidate = 0;
+                const auto        parsed    = std::from_chars(value.data(), value.data() + value.size(), candidate);
+                if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() || candidate < minimum || candidate > 10000u)
+                    return false;
+                output = candidate;
+                return true;
+            };
+            startup.valid =
+                readCount("gpu-profile-frames", 1u, startup.gpuProfileFrames) && readCount("gpu-profile-warmup", 0u, startup.gpuProfileWarmup);
+            startup.gpuProfileValidation = result.count("gpu-profile-validation") != 0u;
+            startup.quitAfterGpuProfile  = result.count("quit-after-gpu-profile") != 0u;
+            if ((startup.quitAfterGpuProfile || startup.gpuProfileValidation || result.count("gpu-profile-warmup") != 0u) &&
+                !startup.gpuProfileFrames)
+                startup.valid = false;
             return startup;
         }
 
@@ -360,6 +392,11 @@ namespace sky::editor {
 
     bool SandboxModule::Init(const sky::StartArguments &args)
     {
+        const StartupOptions startup = ParseStartupOptions(args);
+        if (!startup.valid) {
+            LOG_E(TAG, "Invalid GPU profile options: require frames in [1,10000] and optional warmup in [0,10000]");
+            return false;
+        }
         const auto api                = ParseApiArgs(args);
         rhiName                       = ApiName(api);
         const std::string projectPath = ParseProjectArg(args);
@@ -392,6 +429,12 @@ namespace sky::editor {
             if (!StageProjectShaderBundle(project, shaderBundle, error))
                 LOG_E(TAG, "Project shaders unavailable; using editor shader resources: %s", error.c_str());
         }
+        if (startup.gpuProfileFrames &&
+            (hubMode || !renderer.ConfigureGpuProfiling(startup.gpuProfileWarmup, startup.gpuProfileFrames, startup.gpuProfileValidation))) {
+            LOG_E(TAG, "GPU profiling requires a project and must be configured before renderer initialization");
+            return false;
+        }
+        quitAfterGpuProfile = startup.quitAfterGpuProfile;
         if (!renderer.Init("SandboxEditor", 1280, 720, api, false, vulkanConfig, std::move(shaderBundle))) {
             return false;
         }
@@ -431,19 +474,27 @@ namespace sky::editor {
         // `--play` enters PIE (a missing world falls back to the project's default scene).
         // Deferred to the first Tick: component types are registered by later modules.
         if (!hubMode) {
-            const StartupOptions startup = ParseStartupOptions(args);
             if (!startup.world.empty()) {
                 startupWorld = ResolveWorldPath(project, startup.world);
             } else if (startup.play && !project.defaultScene.empty()) {
                 startupWorld = ResolveWorldPath(project, project.defaultScene);
             }
-            startupPending  = !startupWorld.empty();
-            autoPlayPending = startup.play;
-            startupAsset    = startup.asset;
-            screenshotPath  = startup.screenshot;
-            screenshotFrame = startup.screenshotFrame;
+            startupPending        = !startupWorld.empty();
+            autoPlayPending       = startup.play;
+            startupAsset          = startup.asset;
+            screenshotPath        = startup.screenshot;
+            screenshotFrame       = startup.screenshotFrame;
+            quitAfterScreenshot   = startup.quitAfterScreenshot;
+            completedRenderFrames = 0;
+            screenshotRequested   = false;
+            screenshotTimedOut    = false;
+            screenshotStarted     = std::chrono::steady_clock::now();
         }
         renderer.SetReadbackCallback([this](const sky::aurora::ViewportReadback &pixels) { SaveScreenshot(pixels); });
+        renderer.SetRendererEventObserver([this](const sky::aurora::RendererEvent &event) {
+            if (const auto *completed = std::get_if<sky::aurora::FrameCompleted>(&event); completed && completed->submissionSerial != 0)
+                ++completedRenderFrames;
+        });
 
         renderer.SetGuiSource(
             [this](uint32_t surfaceId, sky::ui::UIPaintContext &context, uint32_t w, uint32_t h) { PaintGui(surfaceId, context, w, h); });
@@ -611,17 +662,17 @@ namespace sky::editor {
         if (screenshotPath.empty() || pixels.extent.width == 0u || pixels.extent.height == 0u) {
             return;
         }
-        if (pixels.format != sky::aurora::PixelFormat::RGBA8_UNORM) {
-            LOG_W(TAG, "screenshot readback is not RGBA8: %s", screenshotPath.c_str());
-            screenshotPath.clear();
-            return;
-        }
-        if (WriteScreenshotPng(screenshotPath, pixels.extent.width, pixels.extent.height, pixels.bytes)) {
+        if (pixels.format == sky::aurora::PixelFormat::RGBA8_UNORM &&
+            WriteScreenshotPng(screenshotPath, pixels.extent.width, pixels.extent.height, pixels.bytes)) {
             LOG_I(TAG, "screenshot written: %s (%ux%u)", screenshotPath.c_str(), pixels.extent.width, pixels.extent.height);
         } else {
-            LOG_W(TAG, "failed to write screenshot: %s", screenshotPath.c_str());
+            LOG_E(TAG, "failed to write RGBA8 screenshot: %s", screenshotPath.c_str());
         }
         screenshotPath.clear();
+        if (quitAfterScreenshot) {
+            if (auto *system = Interface<ISystemNotify>::Get()->GetApi())
+                system->SetExit();
+        }
     }
 
     void SandboxModule::BindWorldEditor(WorldDocument *document)
@@ -1875,15 +1926,23 @@ namespace sky::editor {
             return;
         }
         ++tickCount;
-        if (!screenshotPath.empty() && !screenshotRequested && tickCount >= screenshotFrame) {
+        if (quitAfterGpuProfile && (renderer.IsGpuProfileComplete() || renderer.IsGpuProfileFailed())) {
+            if (auto *system = Interface<ISystemNotify>::Get()->GetApi())
+                system->SetExit();
+        }
+        if (!screenshotPath.empty() && !screenshotRequested && completedRenderFrames >= screenshotFrame) {
             renderer.RequestSceneReadback();
             screenshotRequested = true;
-            LOG_I(TAG, "scene readback requested at frame %u", tickCount);
+            LOG_I(TAG, "scene readback requested after %llu completed frames", static_cast<unsigned long long>(completedRenderFrames));
         }
-        if (screenshotRequested && !screenshotPath.empty() && !screenshotTimedOut && tickCount > screenshotFrame &&
-            tickCount - screenshotFrame > 120u) {
+        if (!screenshotPath.empty() && !screenshotTimedOut && std::chrono::steady_clock::now() - screenshotStarted > std::chrono::seconds(60)) {
             screenshotTimedOut = true;
-            LOG_W(TAG, "screenshot readback timed out; keep the editor window visible/foreground (occluded windows pause frames)");
+            LOG_E(TAG, "scene capture timed out after 60 seconds (%llu completed frames, readback requested: %d)",
+                  static_cast<unsigned long long>(completedRenderFrames), screenshotRequested ? 1 : 0);
+            if (quitAfterScreenshot) {
+                if (auto *system = Interface<ISystemNotify>::Get()->GetApi())
+                    system->SetExit();
+            }
         }
         PollProjectCreation();
         if (!hubMode) {

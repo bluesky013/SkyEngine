@@ -209,10 +209,12 @@ namespace sky::editor {
         PreferenceResult CheckRange(const Codec &codec, const Json &json, const serialize::TypeMemberNode &member, const std::string &path)
         {
             const auto attributes = ReadPropertyAttributes(member);
-            if (attributes.hasRange && json.IsNumber()) {
+            if (json.IsNumber()) {
                 const auto value = json.GetDouble();
-                if (!std::isfinite(attributes.rangeMin) || !std::isfinite(attributes.rangeMax) || attributes.rangeMin > attributes.rangeMax ||
-                    value < attributes.rangeMin || value > attributes.rangeMax) {
+                if ((attributes.hasRangeMin && (!std::isfinite(attributes.rangeMin) || value < attributes.rangeMin)) ||
+                    (attributes.hasRangeMax && (!std::isfinite(attributes.rangeMax) || value > attributes.rangeMax)) ||
+                    (attributes.hasRangeMin && attributes.hasRangeMax && attributes.rangeMin > attributes.rangeMax) ||
+                    !std::isfinite(attributes.rangeStep) || attributes.rangeStep < 0.0) {
                     return codec.Invalid(path, "Settings number is outside its reflected range");
                 }
             }

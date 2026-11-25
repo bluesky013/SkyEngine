@@ -181,6 +181,7 @@ namespace sky::aurora {
         if (!retired.expired())
             return FrameError{FrameErrorCode::INVALID_STATE, "Frozen graph has active borrowers"};
         retired.reset();
+        retained.clear();
         data   = {};
         id     = 0;
         sealed = false;
@@ -210,7 +211,8 @@ namespace sky::aurora {
     {
         if (sealed)
             return FrameError{FrameErrorCode::INVALID_STATE};
-        data.payload = std::move(payload);
+        if (payload)
+            retained.push_back(std::move(payload));
         return FrameOperationComplete{};
     }
     FrameOperationResult FrameGraphBuilder::Export(GraphImageHandle output) noexcept
@@ -234,6 +236,8 @@ namespace sky::aurora {
             id = FrameGraphIds::Get()->Next();
         if (!id)
             return FrameError{FrameErrorCode::INVALID_STATE};
+        if (!retained.empty())
+            data.payload = std::make_shared<const std::vector<std::shared_ptr<const void>>>(std::move(retained));
         auto graph = std::make_shared<const FrozenFrameGraph>(id, std::move(data));
         retired    = graph;
         sealed     = true;

@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <aurora/editor/AuroraEditorExport.h>
 #include <aurora/editor/MeshCreationSettings.h>
 #include <editor/core/extension/EditorExtension.h>
 
@@ -12,7 +13,7 @@
 
 namespace sky::aurora::editor {
 
-    class AuroraEditorExtension : public sky::editor::EditorExtension {
+    class AURORA_EDITOR_API AuroraEditorExtension : public sky::editor::EditorExtension {
     public:
         const char                   *GetName() const override;
         void                          Register() override;

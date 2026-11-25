@@ -17,7 +17,11 @@ namespace sky::aurora {
         ~VulkanSampler() override;
         const Device *GetDevice() const noexcept override;
 
-        bool Init(const Descriptor &desc);
+        bool              Init(const Descriptor &desc);
+        const Descriptor *GetDescriptor() const noexcept override
+        {
+            return &descriptor;
+        }
 
         VkSampler GetNativeHandle() const
         {
@@ -31,6 +35,7 @@ namespace sky::aurora {
 
     private:
         VulkanDevice &device;
+        Descriptor    descriptor;
         VkSampler     sampler = VK_NULL_HANDLE;
         uint64_t      mId     = 0;
     };

@@ -266,15 +266,16 @@ namespace sky::net {
         return &scratch;
     }
 
-    void ActorReplicationSource::DestroyReplica(ReplicatedEntityId entity, ReplicationTypeId type)
+    bool ActorReplicationSource::DestroyReplica(ReplicatedEntityId entity, ReplicationTypeId type)
     {
         auto *entry = FindType(type);
         if (entry == nullptr) {
-            return;
+            return true;
         }
         if (auto *actor = FindActor(entity)) {
-            actor->RemoveComponent(entry->componentTypeId);
+            return !actor->GetComponent(entry->componentTypeId) || actor->RemoveComponent(entry->componentTypeId);
         }
+        return true;
     }
 
     IReplicationRecord *ActorReplicationSource::FindReplica(ReplicatedEntityId entity, ReplicationTypeId type)

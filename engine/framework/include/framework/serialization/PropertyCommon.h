@@ -27,7 +27,8 @@ namespace sky {
         EDITOR_HINT,
         EDITOR_KIND,
         ENUM_FLAGS,
-        COLOR_SPACE
+        COLOR_SPACE,
+        PERSISTENCE_DEFAULT
     };
 
 }

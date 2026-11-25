@@ -109,6 +109,13 @@ ViewBounds/BindingLifetime/MarkDirty/RefreshForm/IsHovered/BeginTextEdit`). `Beg
 widget the host's inline text editing (caret, input filter, Enter/Esc, invalid state),
 with a commit callback that parses and applies the value.
 
+Numeric `RANGE_MIN` and `RANGE_MAX` are independent optional constraints; an absent
+bound remains absent. `RANGE_STEP` quantizes from the declared minimum, or zero when
+there is no minimum, without creating bounds. Only a valid finite two-sided interval
+with a finite nonzero span selects a slider. Text edits reject invalid metadata,
+non-finite input and constrained-value overflow before writing. Confirming an unchanged
+scalar numeric value does not add a command, clear redo history or notify the host.
+
 Each `ReflectedFormView` owns its `ReflectedWidgetRegistry`, exposed through `Widgets()`.
 Popup/drag state belongs to those instances, and text-edit state belongs to the form. Interaction
 reset has two explicit modes. `CancelInteractions()` restores live previews and requires the model

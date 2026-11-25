@@ -8,6 +8,7 @@
 #include <framework/serialization/SerializationContext.h>
 #include <framework/world/Actor.h>
 #include <framework/world/Component.h>
+#include <framework/world/ComponentFactory.h>
 
 #include <gtest/gtest.h>
 
@@ -75,17 +76,54 @@ namespace {
 
     constexpr ReplicationTypeId REPL_TYPE = 77;
 
+    class ReplicaRemovalGuard final : public ComponentBase {
+    public:
+        COMPONENT_RUNTIME_INFO(ReplicaRemovalGuard)
+
+        bool CanRemoveSibling(const Uuid &type, std::string &error) const override
+        {
+            if (type == TypeInfoObj<ReplComponent>::Get()->RtInfo()->registeredId) {
+                error = "Replica is required by a sibling";
+                return false;
+            }
+            return true;
+        }
+    };
+
     class ReflectionEnvironment final : public testing::Environment {
     public:
         void SetUp() override
         {
             ReplComponent::Reflect(SerializationContext::Get());
+            ComponentFactory::Get()->RegisterComponent<ReplComponent>("NetworkWorldTest");
+            SerializationContext::Get()->Register<ReplicaRemovalGuard>("ReplicaRemovalGuard");
         }
     };
 
     const auto *reflectionEnvironment = testing::AddGlobalTestEnvironment(new ReflectionEnvironment);
 
 } // namespace
+
+TEST(ActorReplicationSourceTest, RejectedRemovalReturnsFailureAndPreservesReplica)
+{
+    std::unique_ptr<World> world(World::CreateWorld());
+    auto                  *actor     = world->CreateActor(Uuid::Create());
+    auto                  *component = actor->AddComponent<ReplComponent>();
+    ASSERT_TRUE(component);
+    ASSERT_TRUE(actor->AddComponent<ReplicaRemovalGuard>());
+    ActorReplicationSource source(*world);
+    source.RegisterComponent(component->GetTypeId(), REPL_TYPE);
+    const auto entity = ActorReplicationSource::EntityIdFor(actor->GetUuid());
+
+    EXPECT_FALSE(source.DestroyReplica(entity, REPL_TYPE));
+    EXPECT_EQ(actor->GetComponent<ReplComponent>(), component);
+    EXPECT_TRUE(source.FindReplica(entity, REPL_TYPE));
+    EXPECT_EQ(actor->GetLastError(), "Replica is required by a sibling");
+    ASSERT_TRUE(actor->RemoveComponent<ReplicaRemovalGuard>());
+    EXPECT_TRUE(source.DestroyReplica(entity, REPL_TYPE));
+    EXPECT_FALSE(source.FindReplica(entity, REPL_TYPE));
+    EXPECT_TRUE(source.DestroyReplica(entity, REPL_TYPE));
+}
 
 TEST(ActorReplicationSourceTest, EncodeApplyReplicatedFields)
 {

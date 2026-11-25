@@ -99,6 +99,7 @@ namespace sky::aurora {
         FramePlanLease                          reservation;
         std::shared_ptr<const FrozenFrameGraph> graph;
         std::vector<uint32_t>                   livePasses;
+        std::vector<ImageContentSnapshot>       finalImageContents;
         std::unique_ptr<MetalFrameEncoder>      encoder;
     };
     using MetalCompileResult = std::variant<FrameError, FrameNoWork, std::unique_ptr<MetalCompiledFrame>>;

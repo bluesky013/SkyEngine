@@ -22,6 +22,19 @@
 using namespace sky;
 
 namespace {
+    enum class WorldBinaryUnit : uint32_t { LEGACY, PHYSICAL, END };
+    struct WorldBinaryUnitData {
+        uint32_t        required = 7;
+        WorldBinaryUnit unit     = WorldBinaryUnit::LEGACY;
+    };
+    class WorldBinaryUnitComponent : public ComponentAdaptor<WorldBinaryUnitData> {
+    public:
+        COMPONENT_RUNTIME_INFO(WorldBinaryUnitComponent)
+        void SetUnit(WorldBinaryUnit value)
+        {
+            data.unit = value;
+        }
+    };
     struct WorldBinaryLeaf {
         int32_t     number = -17;
         std::string text   = "typed leaf";
@@ -30,6 +43,20 @@ namespace {
     Uuid MetadataOnlyComponentId()
     {
         return Uuid::CreateWithSeed(Fnv1a32("WorldBinaryMetadataOnlyComponent"));
+    }
+
+    Uuid ValidatedMetadataComponentId()
+    {
+        return Uuid::CreateWithSeed(Fnv1a32("WorldBinaryValidatedMetadataComponent"));
+    }
+
+    bool ValidateLeaf(const void *data, std::string &error)
+    {
+        if (static_cast<const WorldBinaryLeaf *>(data)->number > 1000) {
+            error = "Leaf number exceeds 1000";
+            return false;
+        }
+        return true;
     }
 
     struct WorldBinaryFields {
@@ -154,6 +181,15 @@ namespace {
         void SetUp() override
         {
             auto *context = SerializationContext::Get();
+            context->Register<WorldBinaryUnit>("WorldBinaryUnit")
+                .EnumRange(WorldBinaryUnit::LEGACY, WorldBinaryUnit::END)
+                .Enum(WorldBinaryUnit::LEGACY, "Legacy")
+                .Enum(WorldBinaryUnit::PHYSICAL, "Physical");
+            context->Register<WorldBinaryUnitData>("WorldBinaryUnitData")
+                .Member<&WorldBinaryUnitData::required>("required")
+                .Member<&WorldBinaryUnitData::unit>("unit")
+                .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(WorldBinaryUnit::LEGACY));
+            context->Register<WorldBinaryUnitComponent>("WorldBinaryUnitComponent");
             context->Register<WorldBinaryLeaf>("WorldBinaryLeaf").Member<&WorldBinaryLeaf::number>("number").Member<&WorldBinaryLeaf::text>("text");
             context->Register<WorldBinaryFields>("WorldBinaryFields")
                 .Member<&WorldBinaryFields::uv>("uv")
@@ -190,6 +226,9 @@ namespace {
             auto *components = ComponentFactory::Get();
             ASSERT_TRUE(WorldSubSystemRegistry::Get().RegisterPersistentSchema(Name("WorldBinaryMetadataOnly"), {}));
             ASSERT_TRUE(components->RegisterPersistentDataType(MetadataOnlyComponentId(), TypeInfoObj<WorldBinaryLeaf>::Get()->RtInfo()));
+            ASSERT_TRUE(
+                components->RegisterPersistentDataType(ValidatedMetadataComponentId(), TypeInfoObj<WorldBinaryLeaf>::Get()->RtInfo(), ValidateLeaf));
+            components->RegisterComponent<WorldBinaryUnitComponent>("WorldAssetTest");
             components->RegisterComponent<WorldBinaryComponent>("WorldAssetTest");
             components->RegisterComponent<WorldBinaryCountedComponent>("WorldAssetTest");
             components->RegisterComponent<WorldBinaryNoStaticSchemaComponent>("WorldAssetTest");
@@ -343,6 +382,53 @@ TEST_F(WorldAssetTest, MetadataOwnerCanCookWithoutRuntimeComponentFactory)
     EXPECT_EQ(instance, nullptr);
 }
 
+TEST_F(WorldAssetTest, MetadataValidationRejectsCookAndColdBinaryWithoutRuntimeFactories)
+{
+    const auto validatedId = ValidatedMetadataComponentId();
+    ASSERT_EQ(ComponentFactory::Get()->Find(validatedId), nullptr);
+    const auto actorId = Uuid::Create();
+    const auto source  = [&](const Uuid &componentId, int32_t number) {
+        std::ostringstream text;
+        text << R"({"assetRoots":[],"subSystems":[],"actors":[{"uuid":")" << actorId.ToString() << R"(","name":"Validated","components":[{"type":")"
+             << componentId.ToString() << R"(","data":{"classId":")" << TypeInfo<WorldBinaryLeaf>::RegisteredId().ToString()
+             << R"(","elements":{"number":)" << number << R"(,"text":"metadata validation"}}}]}]})";
+        return text.str();
+    };
+    WorldAssetData cooked;
+    std::string    error;
+    ASSERT_TRUE(Cook(source(validatedId, 1000), cooked, error)) << error;
+    const auto original = cooked.actors.front().components.front().payload;
+    const auto encoded  = Encode(cooked);
+    EXPECT_FALSE(Cook(source(validatedId, 1001), cooked, error));
+    EXPECT_EQ(error, "Leaf number exceeds 1000");
+    EXPECT_EQ(cooked.actors.front().components.front().payload, original);
+
+    WorldAssetData unchecked;
+    ASSERT_TRUE(Cook(source(MetadataOnlyComponentId(), 1001), unchecked, error)) << error;
+    const auto invalidPayload = unchecked.actors.front().components.front().payload;
+    ASSERT_EQ(invalidPayload.size(), original.size());
+    auto bad                                      = cooked;
+    bad.actors.front().components.front().payload = invalidPayload;
+    EXPECT_FALSE(bad.Validate(error));
+    EXPECT_EQ(error, "Leaf number exceeds 1000");
+    OMemoryArchive      output;
+    BinaryOutputArchive writer(output);
+    bad.Save(writer);
+    EXPECT_FALSE(writer.IsValid());
+    EXPECT_EQ(output.Size(), 0u);
+
+    auto       bytes   = encoded;
+    const auto payload = std::search(bytes.begin(), bytes.end(), original.begin(), original.end());
+    ASSERT_NE(payload, bytes.end());
+    std::copy(invalidPayload.begin(), invalidPayload.end(), payload);
+    WorldAssetData loaded;
+    EXPECT_FALSE(Decode(bytes, loaded));
+    EXPECT_EQ(loaded.GetLoadError(), "Leaf number exceeds 1000");
+    EXPECT_TRUE(loaded.actors.empty());
+    ASSERT_TRUE(Decode(encoded, loaded)) << loaded.GetLoadError();
+    EXPECT_EQ(loaded.actors.front().components.front().payload, original);
+}
+
 TEST_F(WorldAssetTest, MetadataOnlySubsystemCooksWithoutProvidingARuntimeFactory)
 {
     const Name  name("WorldBinaryMetadataOnly");
@@ -386,6 +472,63 @@ TEST_F(WorldAssetTest, MetadataOnlySubsystemCooksWithoutProvidingARuntimeFactory
     registry.Unregister(name);
     EXPECT_FALSE(registry.IsRegistered(name));
     EXPECT_EQ(registry.GetPersistentSchema(name), schema);
+}
+
+TEST_F(WorldAssetTest, BoundedEnumsValidateCookCaptureAndColdBinaryBeforePublication)
+{
+    const auto actorId = Uuid::Create();
+    const auto source  = [&](std::string_view fields) {
+        std::ostringstream json;
+        json << R"({"assetRoots":[],"subSystems":[],"actors":[{"uuid":")" << actorId.ToString() << R"(","name":"Bounded","components":[{"type":")"
+             << TypeInfo<WorldBinaryUnitComponent>::RegisteredId().ToString() << R"(","data":{"classId":")"
+             << TypeInfo<WorldBinaryUnitData>::RegisteredId().ToString() << R"(","elements":{)" << fields << R"(}}}]}]})";
+        return json.str();
+    };
+    WorldAssetData valid;
+    std::string    error;
+    ASSERT_TRUE(Cook(source(R"("required":7,"unit":1)"), valid, error)) << error;
+    WorldPtr physical;
+    ASSERT_TRUE(InstantiateWorldAsset(valid, physical, error)) << error;
+    EXPECT_EQ(physical->GetActorByUuid(actorId)->GetComponent<WorldBinaryUnitComponent>()->GetData().unit, WorldBinaryUnit::PHYSICAL);
+    WorldAssetData legacy;
+    ASSERT_TRUE(Cook(source(R"("required":7)"), legacy, error)) << error;
+    WorldPtr restored;
+    ASSERT_TRUE(InstantiateWorldAsset(legacy, restored, error)) << error;
+    EXPECT_EQ(restored->GetActorByUuid(actorId)->GetComponent<WorldBinaryUnitComponent>()->GetData().unit, WorldBinaryUnit::LEGACY);
+    const auto original = valid.actors.front().components.front().payload;
+    for (const auto *value : {"2", "4294967295", "18446744073709551615", "-1", "\"Physical\""}) {
+        EXPECT_FALSE(Cook(source(std::string("\"required\":7,\"unit\":") + value), valid, error));
+        EXPECT_EQ(valid.actors.front().components.front().payload, original);
+    }
+    for (const auto *fields : {R"("unit":1)", R"("required":7,"unexpected":0)", R"("required":7,"unit":1,"unit":0)"}) {
+        EXPECT_FALSE(Cook(source(fields), valid, error));
+        EXPECT_EQ(valid.actors.front().components.front().payload, original);
+    }
+    auto *component = physical->GetActorByUuid(actorId)->GetComponent<WorldBinaryUnitComponent>();
+    component->SetUnit(WorldBinaryUnit::END);
+    EXPECT_FALSE(CaptureWorldAsset(*physical, valid, error));
+    EXPECT_EQ(valid.actors.front().components.front().payload, original);
+    const auto encoded = Encode(valid);
+    const auto record  = std::search(encoded.begin(), encoded.end(), original.begin(), original.end());
+    ASSERT_NE(record, encoded.end());
+    const auto offset = static_cast<size_t>(record - encoded.begin()) + original.size() - sizeof(uint32_t);
+    for (uint32_t invalid : {2u, UINT32_MAX}) {
+        auto bytes   = encoded;
+        auto payload = original;
+        for (size_t i = 0; i < sizeof(invalid); ++i) {
+            bytes[offset + i]                             = static_cast<uint8_t>(invalid >> (i * 8));
+            payload[payload.size() - sizeof(invalid) + i] = bytes[offset + i];
+        }
+        WorldAssetData rejected;
+        EXPECT_FALSE(Decode(bytes, rejected));
+        EXPECT_FALSE(rejected.GetLoadError().empty());
+        auto bad                                      = valid;
+        bad.actors.front().components.front().payload = std::move(payload);
+        EXPECT_FALSE(bad.Validate(error));
+        WorldPtr retained = restored;
+        EXPECT_FALSE(InstantiateWorldAsset(bad, retained, error));
+        EXPECT_EQ(retained.Get(), restored.Get());
+    }
 }
 
 TEST_F(WorldAssetTest, CookSaveLoadAndValidationDoNotConstructLiveComponents)

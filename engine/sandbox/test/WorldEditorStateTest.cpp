@@ -12,6 +12,8 @@
 #include <aurora/adaptor/components/SkeletalMeshComponent.h>
 #include <aurora/adaptor/components/StaticMeshComponent.h>
 #include <aurora/editor/AuroraEditorExtension.h>
+#include <core/environment/Environment.h>
+#include <core/util/DynamicModule.h>
 #include <editor/core/EditorCore.h>
 #include <editor/core/actor/EditorActorCreation.h>
 #include <editor/core/extension/EditorExtensionHost.h>
@@ -21,12 +23,15 @@
 #include <filesystem>
 #include <framework/asset/AssetDataBase.h>
 #include <framework/asset/GeneratedAssetCatalog.h>
+#include <framework/interface/IModule.h>
 #include <framework/interface/Interface.h>
 #include <framework/serialization/JsonArchive.h>
 #include <framework/world/ComponentFactory.h>
 #include <framework/world/TransformComponent.h>
 #include <framework/world/WorldSubSystemRegistry.h>
 #include <gtest/gtest.h>
+#include <memory>
+#include <string>
 
 using namespace sky;
 using namespace sky::editor;
@@ -54,6 +59,20 @@ namespace {
         {
             error = "injected attachment failure";
             return false;
+        }
+    };
+    class RemovalDependencyComponent final : public ComponentBase {
+    public:
+        COMPONENT_RUNTIME_INFO(RemovalDependencyComponent)
+        Uuid requiredType;
+
+        bool CanRemoveSibling(const Uuid &type, std::string &error) const override
+        {
+            if (type == requiredType) {
+                error = "Component is required by a sibling";
+                return false;
+            }
+            return true;
         }
     };
     class FailedEditCommand final : public UndoCommand {
@@ -139,6 +158,13 @@ namespace {
         Uuid componentType;
     };
     const auto *worldMetadata = sky::editor::test::AddReflectionEnvironment([] {
+        DynamicModule editorLibrary("Aurora.Render.Editor");
+        ASSERT_TRUE(editorLibrary.Load());
+        const auto start = editorLibrary.GetAddress<IModule *(*)(Environment *)>("StartModule");
+        ASSERT_TRUE(start);
+        // Directly linked editor extensions must use the executable's shared registries.
+        const std::unique_ptr<IModule> editorModule(start(Environment::Get()));
+        ASSERT_TRUE(editorModule);
         auto *context = SerializationContext::Get();
         aurora::RegisterAuroraAssetTypes(context);
         aurora::RegisterAuroraRuntimeTypes(context);
@@ -151,6 +177,7 @@ namespace {
         ComponentFactory::Get()->RegisterComponent<MalformedAnimationComponent>("Test", {Name("TestAnimation")});
         context->Register<FailedAttachComponent>("FailedAttachComponent");
         ComponentFactory::Get()->RegisterComponent<FailedAttachComponent>("Test", {Name("TestAnimation")});
+        context->Register<RemovalDependencyComponent>("RemovalDependencyComponent");
         RegisterBuiltinActorCreators();
     });
 
@@ -863,5 +890,52 @@ TEST_F(WorldSkinDefaultsTest, ComponentUndoRejectsReplacementComponentAndRelated
     EXPECT_EQ(actor->GetComponent(type), replacement);
     EXPECT_EQ(actor->GetComponent(control.GetComponentType()), animation);
     EXPECT_FALSE(document.IsDirty());
+    editor.Bind(nullptr);
+}
+
+TEST_F(WorldSkinDefaultsTest, ComponentUndoRejectsSiblingDependencyAndPreservesHistory)
+{
+    WorldDocument    document((root / "component-dependency.world").string());
+    SelectionService selection;
+    WorldEditorState editor(selection, &extensions);
+    editor.Bind(&document);
+    auto *actor = document.GetWorld()->CreateActor("Dependent");
+    selection.SetSelection({{SelectionType::ENTITY, actor->GetUuid()}});
+    const auto type = TypeInfo<aurora::SkeletalMeshComponent>::RegisteredId();
+    ASSERT_TRUE(editor.RequestAddComponent(type));
+    editor.Tick();
+    auto *component = actor->GetComponent(type);
+    ASSERT_TRUE(component);
+    const auto incarnation = component->GetIncarnation();
+    auto      *dependent   = actor->AddComponent<RemovalDependencyComponent>();
+    ASSERT_TRUE(dependent);
+    dependent->requiredType = type;
+    auto      &commands     = EditorCore::GetCommandService();
+    const auto undoCount    = commands.GetUndoCount();
+    ASSERT_GT(undoCount, 0u);
+    const auto redoCount = commands.GetRedoCount();
+    document.ClearDirty();
+
+    EXPECT_FALSE(commands.Undo());
+    EXPECT_EQ(actor->GetComponent(type), component);
+    EXPECT_EQ(actor->GetComponent<RemovalDependencyComponent>(), dependent);
+    EXPECT_EQ(actor->GetLastError(), "Component is required by a sibling");
+    EXPECT_FALSE(document.IsDirty());
+    EXPECT_EQ(commands.GetUndoCount(), undoCount);
+    EXPECT_EQ(commands.GetRedoCount(), redoCount);
+
+    ASSERT_TRUE(actor->RemoveComponent<RemovalDependencyComponent>());
+    ASSERT_TRUE(commands.Undo());
+    EXPECT_FALSE(actor->GetComponent(type));
+    EXPECT_TRUE(document.IsDirty());
+    EXPECT_EQ(commands.GetUndoCount(), undoCount - 1);
+    EXPECT_EQ(commands.GetRedoCount(), redoCount + 1);
+    document.ClearDirty();
+    ASSERT_TRUE(commands.Redo());
+    ASSERT_EQ(actor->GetComponent(type), component);
+    EXPECT_EQ(actor->GetComponent(type)->GetIncarnation(), incarnation);
+    EXPECT_TRUE(document.IsDirty());
+    EXPECT_EQ(commands.GetUndoCount(), undoCount);
+    EXPECT_EQ(commands.GetRedoCount(), redoCount);
     editor.Bind(nullptr);
 }

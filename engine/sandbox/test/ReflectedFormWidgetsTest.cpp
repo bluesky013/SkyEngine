@@ -5,6 +5,7 @@
 
 #include <core/math/Transform.h>
 #include <core/math/Vector2.h>
+#include <core/math/Vector3.h>
 #include <core/type/TypeInfo.h>
 #include <editor/core/EditorCore.h>
 #include <editor/core/input/KeyModifiers.h>
@@ -24,6 +25,8 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <limits>
+#include <unordered_map>
 #include <vector>
 
 namespace sky::editor::widget_test {
@@ -83,6 +86,27 @@ namespace sky::editor::widget_test {
         bool hidden = false;
     };
 
+    struct NumericRangeObject {
+        double   fraction        = 2.25;
+        double   daySeconds      = 0.0005;
+        float    extinction      = 0.000003f;
+        uint32_t count           = 3000000000u;
+        float    minimumOnly     = 2.5f;
+        double   maximumOnly     = -2.5;
+        double   minimumAboveOne = 12.5;
+        double   stepOnly        = 2.5;
+    };
+
+    struct DoubleVector {
+        double x = 1.234567890123456e-30;
+        double y = 2.345678901234567e30;
+    };
+
+    struct NumericVectorObject {
+        Vector3      rayleigh{5.8e-6f, 1.35e-5f, 3.31e-5f};
+        DoubleVector precise;
+    };
+
     namespace {
 
         const auto *reflectionEnvironment = sky::editor::test::AddReflectionEnvironment([] {
@@ -114,6 +138,32 @@ namespace sky::editor::widget_test {
                 .Property(CommonPropertyKey::ORDER, Any(int32_t{-10}))
                 .Member<&MetadataToggleObject::hidden>("hidden")
                 .Property(CommonPropertyKey::VISIBLE, Any(false));
+            serialization->Register<NumericRangeObject>("ReflectedWidgetNumericRange")
+                .Member<&NumericRangeObject::fraction>("fraction")
+                .Property(CommonPropertyKey::RANGE_MIN, Any(0.25))
+                .Property(CommonPropertyKey::RANGE_MAX, Any(8.25))
+                .Property(CommonPropertyKey::RANGE_STEP, Any(0.25))
+                .Member<&NumericRangeObject::daySeconds>("daySeconds")
+                .Property(CommonPropertyKey::RANGE_MIN, Any(0.0))
+                .Property(CommonPropertyKey::RANGE_MAX, Any(1.e9))
+                .Member<&NumericRangeObject::extinction>("extinction")
+                .Property(CommonPropertyKey::RANGE_MIN, Any(0.f))
+                .Property(CommonPropertyKey::RANGE_MAX, Any(1000.f))
+                .Member<&NumericRangeObject::count>("count")
+                .Property(CommonPropertyKey::RANGE_MIN, Any(uint32_t{0}))
+                .Property(CommonPropertyKey::RANGE_MAX, Any(std::numeric_limits<uint32_t>::max()))
+                .Member<&NumericRangeObject::minimumOnly>("minimumOnly")
+                .Property(CommonPropertyKey::RANGE_MIN, Any(0.f))
+                .Member<&NumericRangeObject::maximumOnly>("maximumOnly")
+                .Property(CommonPropertyKey::RANGE_MAX, Any(-1.0))
+                .Member<&NumericRangeObject::minimumAboveOne>("minimumAboveOne")
+                .Property(CommonPropertyKey::RANGE_MIN, Any(10.0))
+                .Member<&NumericRangeObject::stepOnly>("stepOnly")
+                .Property(CommonPropertyKey::RANGE_STEP, Any(0.25));
+            serialization->Register<DoubleVector>("ReflectedWidgetDoubleVector").Member<&DoubleVector::x>("x").Member<&DoubleVector::y>("y");
+            serialization->Register<NumericVectorObject>("ReflectedWidgetNumericVector")
+                .Member<&NumericVectorObject::rayleigh>("rayleigh")
+                .Member<&NumericVectorObject::precise>("precise");
         });
 
         const TypeNode *ObjectType()
@@ -198,6 +248,246 @@ namespace sky::editor::widget_test {
             int editedComponent = -1;
         };
 
+        class NumericControlProbe : public GenericReflectedWidget {
+        public:
+            void Paint(ReflectedWidgetHost &host, ui::UIPaintContext &context, PropertyField &field, const ui::UIRect &rect) override
+            {
+                bounds[field.path] = rect;
+                GenericReflectedWidget::Paint(host, context, field, rect);
+            }
+
+            std::unordered_map<std::string, ui::UIRect> bounds;
+        };
+
+        void CheckNumericPaint(ReflectedFormView &view, NumericControlProbe &widget, const char *path, const std::string &expected, ui::UIRect &track)
+        {
+            auto *field = Field(view, path);
+            ASSERT_NE(field, nullptr);
+            ASSERT_NE(widget.bounds.find(path), widget.bounds.end());
+            ui::UIPaintContext paint;
+            paint.Begin(view.GetBounds());
+            widget.Paint(view, paint, *field, widget.bounds.at(path));
+            const auto &data   = paint.GetDrawData();
+            const auto &theme  = view.Skin().Theme();
+            const auto  slider = std::find_if(data.vertices.begin(), data.vertices.end(),
+                                              [&theme](const ui::UIVertex &vertex) { return vertex.color == theme.colors.sliderTrack; });
+            ASSERT_NE(slider, data.vertices.end());
+            track = {slider->roundCenterX - slider->roundHalfX, slider->roundCenterY - slider->roundHalfY, slider->roundCenterX + slider->roundHalfX,
+                     slider->roundCenterY + slider->roundHalfY};
+            size_t character = 0;
+            for (const auto &command : data.commands) {
+                if (command.textureId == ui::UI_INVALID_TEXTURE)
+                    continue;
+                for (uint32_t index = 0; index < command.indexCount; index += 6) {
+                    ASSERT_LT(character, expected.size());
+                    const auto &vertex = data.vertices[data.indices[command.indexOffset + index]];
+                    const auto &glyph  = view.Text()->GetAtlas().GetGlyph(static_cast<uint32_t>(expected[character]), theme.fonts.value);
+                    EXPECT_EQ(command.textureId, glyph.textureId);
+                    EXPECT_FLOAT_EQ(vertex.u, glyph.uv.left);
+                    EXPECT_FLOAT_EQ(vertex.v, glyph.uv.top);
+                    ++character;
+                }
+            }
+            EXPECT_EQ(character, expected.size());
+        }
+
+        template <typename Value>
+        void CheckNumericRangeDrag(const char *path,
+                                   Value NumericRangeObject::*member,
+                                   Value                      expectedValue,
+                                   double                     minimum,
+                                   double                     maximum,
+                                   double                     step,
+                                   const std::string         &initialText,
+                                   const std::string         &editedText)
+        {
+            NumericRangeObject object;
+            const Value        initialValue = object.*member;
+            Services           services;
+            // Keep the full uint32 text visible in the fixed-width value box.
+            services.theme.fonts.value = 4;
+            ComponentTestFont font;
+            ui::UITextSystem  text(&font, nullptr);
+            ReflectedFormView view(&text, "", services.Context());
+            view.SetHeaderVisible(false);
+            view.Bind({&object, GetTypeNode(TypeInfo<NumericRangeObject>::RegisteredId())});
+            const auto widget = std::make_shared<NumericControlProbe>();
+            view.Widgets().Register(PropertyEditorKind::Float, widget);
+            view.Widgets().Register(PropertyEditorKind::Integer, widget);
+            int edits = 0;
+            view.SetOnEdited([&edits]() { ++edits; });
+            view.Arrange({0.0f, 0.0f, 600.0f, 400.0f});
+            Paint(view);
+            const auto *field = Field(view, path);
+            ASSERT_NE(field, nullptr);
+            ASSERT_TRUE(field->control.HasSliderRange());
+            EXPECT_DOUBLE_EQ(field->control.rangeMin, minimum);
+            EXPECT_DOUBLE_EQ(field->control.rangeMax, maximum);
+            EXPECT_DOUBLE_EQ(field->control.rangeStep, step);
+            ui::UIRect track;
+            ASSERT_NO_FATAL_FAILURE(CheckNumericPaint(view, *widget, path, initialText, track));
+            const float y = (track.top + track.bottom) * 0.5f;
+            EXPECT_EQ(view.OnPointerEvent(Pointer(ui::UIPointerAction::DOWN, track.left + 1.0f, y)), ui::UIEventResult::HANDLED);
+            EXPECT_EQ(view.OnPointerEvent(Pointer(ui::UIPointerAction::MOVE, track.right, y)), ui::UIEventResult::HANDLED);
+            EXPECT_EQ(object.*member, initialValue);
+            EXPECT_EQ(edits, 0);
+            EXPECT_EQ(services.commands.GetUndoCount(), 0u);
+            view.OnPointerCancel(0);
+            EXPECT_FALSE(view.HasActiveInteraction());
+            EXPECT_EQ(object.*member, initialValue);
+            EXPECT_EQ(services.commands.GetUndoCount(), 0u);
+            view.OnPointerEvent(Pointer(ui::UIPointerAction::DOWN, track.left + 1.0f, y));
+            view.OnPointerEvent(Pointer(ui::UIPointerAction::MOVE, track.right, y));
+            EXPECT_EQ(view.OnPointerEvent(Pointer(ui::UIPointerAction::UP, track.right, y)), ui::UIEventResult::HANDLED);
+            EXPECT_EQ(object.*member, expectedValue);
+            EXPECT_EQ(edits, 1);
+            EXPECT_EQ(services.commands.GetUndoCount(), 1u);
+            const Any value = Field(view, path)->descriptor.GetValue();
+            ASSERT_NE(value.GetAsConst<Value>(), nullptr);
+            EXPECT_EQ(*value.GetAsConst<Value>(), expectedValue);
+            ASSERT_NO_FATAL_FAILURE(CheckNumericPaint(view, *widget, path, editedText, track));
+            ASSERT_TRUE(services.commands.Undo());
+            EXPECT_EQ(object.*member, initialValue);
+            ASSERT_NO_FATAL_FAILURE(CheckNumericPaint(view, *widget, path, initialText, track));
+            ASSERT_TRUE(services.commands.Redo());
+            EXPECT_EQ(object.*member, expectedValue);
+            ASSERT_NO_FATAL_FAILURE(CheckNumericPaint(view, *widget, path, editedText, track));
+        }
+
+        void ReplaceEditText(ReflectedFormView &view, const std::string &input)
+        {
+            ui::UIKeyEvent key;
+            key.keyCode = 0x24;
+            view.OnKeyEvent(key);
+            key.keyCode = 0x2E;
+            for (uint32_t index = 0; index < 64; ++index)
+                view.OnKeyEvent(key);
+            ui::UITextInputEvent typed;
+            typed.text = input;
+            EXPECT_EQ(view.OnTextInput(typed), ui::UIEventResult::HANDLED);
+        }
+
+        template <typename Value>
+        void CheckNumericRangeText(
+            const char *path, Value NumericRangeObject::*member, const std::string &input, Value expectedValue, bool expectSlider = true)
+        {
+            NumericRangeObject object;
+            const Value        initialValue = object.*member;
+            Services           services;
+            ReflectedFormView  view(nullptr, "", services.Context());
+            view.SetHeaderVisible(false);
+            view.Bind({&object, GetTypeNode(TypeInfo<NumericRangeObject>::RegisteredId())});
+            const auto widget = std::make_shared<NumericControlProbe>();
+            view.Widgets().Register(PropertyEditorKind::Float, widget);
+            int edits = 0;
+            view.SetOnEdited([&edits] { ++edits; });
+            view.Arrange({0.0f, 0.0f, 600.0f, 400.0f});
+            Paint(view);
+            auto *field = Field(view, path);
+            ASSERT_NE(field, nullptr);
+            EXPECT_EQ(field->control.HasSliderRange(), expectSlider);
+            ASSERT_NE(widget->bounds.find(path), widget->bounds.end());
+            const auto rect = widget->bounds.at(path);
+            if (!expectSlider) {
+                ui::UIPaintContext paint;
+                paint.Begin(view.GetBounds());
+                widget->Paint(view, paint, *field, rect);
+                const auto &vertices = paint.GetDrawData().vertices;
+                EXPECT_TRUE(std::none_of(vertices.begin(), vertices.end(),
+                                         [&services](const ui::UIVertex &vertex) { return vertex.color == services.theme.colors.sliderTrack; }));
+            }
+            const float    x = expectSlider ? rect.right - 1.0f : (rect.left + rect.right) * 0.5f;
+            const float    y = (rect.top + rect.bottom) * 0.5f;
+            ui::UIKeyEvent key;
+            key.keyCode = 0x0D;
+            view.OnPointerEvent(Pointer(ui::UIPointerAction::DOWN, x, y));
+            view.OnPointerEvent(Pointer(ui::UIPointerAction::UP, x, y));
+            ASSERT_TRUE(view.HasActiveInteraction());
+            EXPECT_EQ(view.OnKeyEvent(key), ui::UIEventResult::HANDLED);
+            EXPECT_FALSE(view.HasActiveInteraction());
+            EXPECT_EQ(object.*member, initialValue);
+            EXPECT_EQ(edits, 0);
+            EXPECT_EQ(services.commands.GetUndoCount(), 0u);
+            view.OnPointerEvent(Pointer(ui::UIPointerAction::DOWN, x, y));
+            view.OnPointerEvent(Pointer(ui::UIPointerAction::UP, x, y));
+            ASSERT_TRUE(view.HasActiveInteraction());
+            ReplaceEditText(view, input);
+            EXPECT_EQ(object.*member, initialValue);
+            EXPECT_EQ(edits, 0);
+            EXPECT_EQ(services.commands.GetUndoCount(), 0u);
+            key.keyCode = 0x0D;
+            EXPECT_EQ(view.OnKeyEvent(key), ui::UIEventResult::HANDLED);
+            EXPECT_FALSE(view.HasActiveInteraction());
+            EXPECT_EQ(object.*member, expectedValue);
+            EXPECT_EQ(edits, 1);
+            EXPECT_EQ(services.commands.GetUndoCount(), 1u);
+            ASSERT_TRUE(services.commands.Undo());
+            EXPECT_EQ(object.*member, initialValue);
+            EXPECT_EQ(services.commands.GetUndoCount(), 0u);
+            EXPECT_EQ(services.commands.GetRedoCount(), 1u);
+            const int editsBeforeConfirm = edits;
+            view.OnPointerEvent(Pointer(ui::UIPointerAction::DOWN, x, y));
+            view.OnPointerEvent(Pointer(ui::UIPointerAction::UP, x, y));
+            ASSERT_TRUE(view.HasActiveInteraction());
+            EXPECT_EQ(view.OnKeyEvent(key), ui::UIEventResult::HANDLED);
+            EXPECT_FALSE(view.HasActiveInteraction());
+            EXPECT_EQ(object.*member, initialValue);
+            EXPECT_EQ(edits, editsBeforeConfirm);
+            EXPECT_EQ(services.commands.GetUndoCount(), 0u);
+            EXPECT_EQ(services.commands.GetRedoCount(), 1u);
+            ASSERT_TRUE(services.commands.Redo());
+            EXPECT_EQ(object.*member, expectedValue);
+            EXPECT_EQ(services.commands.GetUndoCount(), 1u);
+            EXPECT_EQ(services.commands.GetRedoCount(), 0u);
+        }
+
+        template <typename Value>
+        void
+        CheckVectorText(NumericVectorObject &object, const char *path, uint32_t component, Value &observed, const std::string &input, Value expected)
+        {
+            const Value original = observed;
+            Services    services;
+            services.registry.RegisterType(TypeInfo<DoubleVector>::RegisteredId(), PropertyEditorKind::Vector);
+            ReflectedFormView view(nullptr, "", services.Context());
+            view.SetHeaderVisible(false);
+            view.Bind({&object, GetTypeNode(TypeInfo<NumericVectorObject>::RegisteredId())});
+            const auto widget = std::make_shared<NumericControlProbe>();
+            view.Widgets().Register(PropertyEditorKind::Vector, widget);
+            view.Arrange({0.0f, 0.0f, 800.0f, 400.0f});
+            Paint(view);
+            const auto *field = Field(view, path);
+            ASSERT_NE(field, nullptr);
+            ASSERT_EQ(field->kind, PropertyEditorKind::Vector);
+            ASSERT_NE(widget->bounds.find(path), widget->bounds.end());
+            const auto  rect = widget->bounds.at(path);
+            const float x    = rect.left + rect.Width() * (static_cast<float>(component) + 0.5f) / field->control.componentCount;
+            const float y    = (rect.top + rect.bottom) * 0.5f;
+            const auto  open = [&] {
+                EXPECT_EQ(view.OnPointerEvent(Pointer(ui::UIPointerAction::DOWN, x, y)), ui::UIEventResult::HANDLED);
+                view.OnPointerEvent(Pointer(ui::UIPointerAction::UP, x, y));
+                EXPECT_TRUE(view.HasActiveInteraction());
+            };
+            ui::UIKeyEvent key;
+            key.keyCode = 0x0D;
+            open();
+            EXPECT_EQ(view.OnKeyEvent(key), ui::UIEventResult::HANDLED);
+            EXPECT_FALSE(view.HasActiveInteraction());
+            EXPECT_EQ(observed, original);
+            services.commands.Clear();
+            open();
+            ReplaceEditText(view, input);
+            EXPECT_EQ(observed, original);
+            EXPECT_EQ(services.commands.GetUndoCount(), 0u);
+            EXPECT_EQ(view.OnKeyEvent(key), ui::UIEventResult::HANDLED);
+            EXPECT_FALSE(view.HasActiveInteraction());
+            EXPECT_EQ(observed, expected);
+            EXPECT_EQ(services.commands.GetUndoCount(), 1u);
+            ASSERT_TRUE(services.commands.Undo());
+            EXPECT_EQ(observed, original);
+            ASSERT_TRUE(services.commands.Redo());
+            EXPECT_EQ(observed, expected);
+        }
+
         struct ComponentTextRun {
             ui::UIRect clip;
             ui::UIRect ink;
@@ -243,7 +533,7 @@ namespace sky::editor::widget_test {
                 EXPECT_EQ(labels[i].glyphs, 1u);
                 EXPECT_FLOAT_EQ(labels[i].ink.Height(), static_cast<float>(theme.fonts.tiny));
                 EXPECT_GE(values[i].clip.left - labels[i].ink.right, theme.metrics.controlPad - 1.0f);
-                EXPECT_GE(values[i].glyphs, 3u);
+                EXPECT_GE(values[i].glyphs, modeButton ? 3u : 2u);
                 EXPECT_TRUE(widget.OnDown(host, field, Pointer(ui::UIPointerAction::DOWN, labels[i].ink.left, y), rect));
                 EXPECT_EQ(host.editedComponent, i);
                 const float valueX = (values[i].ink.left + values[i].ink.right) * 0.5f;
@@ -418,6 +708,142 @@ namespace sky::editor::widget_test {
         };
 
     } // namespace
+
+    TEST(ReflectedFormWidgetsTest, DoubleRangeDragPreservesFractionalValuesAndHistory)
+    {
+        ASSERT_NO_FATAL_FAILURE(CheckNumericRangeDrag("fraction", &NumericRangeObject::fraction, 8.25, 0.25, 8.25, 0.25, "2.25", "8.25"));
+    }
+
+    TEST(ReflectedFormWidgetsTest, UnsignedRangeDragPreservesValuesAboveSignedLimit)
+    {
+        constexpr uint32_t maximum = std::numeric_limits<uint32_t>::max();
+        ASSERT_NO_FATAL_FAILURE(
+            CheckNumericRangeDrag("count", &NumericRangeObject::count, maximum, 0.0, static_cast<double>(maximum), 0.0, "3000000000", "4294967295"));
+    }
+
+    TEST(ReflectedFormWidgetsTest, RangeValueBoxPreservesSmallValuesAndCommitsPreciseInput)
+    {
+        ASSERT_NO_FATAL_FAILURE(CheckNumericRangeText("daySeconds", &NumericRangeObject::daySeconds, "86400", 86400.0));
+        ASSERT_NO_FATAL_FAILURE(CheckNumericRangeText("extinction", &NumericRangeObject::extinction, "0.0005", 0.0005f));
+    }
+
+    TEST(ReflectedFormWidgetsTest, MinimumOnlyValueBoxKeepsValuesAboveOneAndEnforcesItsLowerBound)
+    {
+        ASSERT_NO_FATAL_FAILURE(CheckNumericRangeText("minimumOnly", &NumericRangeObject::minimumOnly, "3.75", 3.75f, false));
+        ASSERT_NO_FATAL_FAILURE(CheckNumericRangeText("minimumOnly", &NumericRangeObject::minimumOnly, "-2", 0.f, false));
+    }
+
+    TEST(ReflectedFormWidgetsTest, MaximumOnlyValueBoxKeepsNegativeValuesAndEnforcesItsUpperBound)
+    {
+        ASSERT_NO_FATAL_FAILURE(CheckNumericRangeText("maximumOnly", &NumericRangeObject::maximumOnly, "-3.75", -3.75, false));
+        ASSERT_NO_FATAL_FAILURE(CheckNumericRangeText("maximumOnly", &NumericRangeObject::maximumOnly, "2", -1.0, false));
+    }
+
+    TEST(ReflectedFormWidgetsTest, MinimumAboveOneValueBoxHasNoInvertedSliderRange)
+    {
+        ASSERT_NO_FATAL_FAILURE(CheckNumericRangeText("minimumAboveOne", &NumericRangeObject::minimumAboveOne, "24.5", 24.5, false));
+        ASSERT_NO_FATAL_FAILURE(CheckNumericRangeText("minimumAboveOne", &NumericRangeObject::minimumAboveOne, "5", 10.0, false));
+    }
+
+    TEST(ReflectedFormWidgetsTest, StepOnlyValueBoxQuantizesWithoutAddingBounds)
+    {
+        ASSERT_NO_FATAL_FAILURE(CheckNumericRangeText("stepOnly", &NumericRangeObject::stepOnly, "6.13", 6.25, false));
+        ASSERT_NO_FATAL_FAILURE(CheckNumericRangeText("stepOnly", &NumericRangeObject::stepOnly, "-6.13", -6.25, false));
+    }
+
+    TEST(ReflectedFormWidgetsTest, VectorValueBoxPreservesSmallValuesAndCommitsPreciseInput)
+    {
+        NumericVectorObject object;
+        for (uint32_t component = 0; component < 3; ++component) {
+            SCOPED_TRACE(component);
+            ASSERT_NO_FATAL_FAILURE(CheckVectorText(object, "rayleigh", component, object.rayleigh[component], "1.23456789e-7", 1.23456789e-7f));
+        }
+        object.rayleigh.x = std::numeric_limits<float>::max();
+        ASSERT_NO_FATAL_FAILURE(CheckVectorText(object, "rayleigh", 0, object.rayleigh.x, "5.8e-6", 5.8e-6f));
+    }
+
+    TEST(ReflectedFormWidgetsTest, DoubleVectorValueBoxPreservesComponentTypeAndPrecision)
+    {
+        NumericVectorObject object;
+        ASSERT_NO_FATAL_FAILURE(CheckVectorText(object, "precise", 0, object.precise.x, "9.876543210987654e-30", 9.876543210987654e-30));
+        EXPECT_EQ(object.precise.y, 2.345678901234567e30);
+    }
+
+    TEST(ReflectedFormWidgetsTest, VectorValueBoxRejectsMalformedAndNonFiniteInput)
+    {
+        NumericVectorObject object;
+        const Vector3       original = object.rayleigh;
+        Services            services;
+        ReflectedFormView   view(nullptr, "", services.Context());
+        view.SetHeaderVisible(false);
+        view.Bind({&object, GetTypeNode(TypeInfo<NumericVectorObject>::RegisteredId())});
+        const auto widget = std::make_shared<NumericControlProbe>();
+        view.Widgets().Register(PropertyEditorKind::Vector, widget);
+        view.Arrange({0.0f, 0.0f, 800.0f, 400.0f});
+        Paint(view);
+        ASSERT_NE(widget->bounds.find("rayleigh"), widget->bounds.end());
+        const auto  rect  = widget->bounds.at("rayleigh");
+        const float x     = rect.left + rect.Width() / 6.0f;
+        const float y     = (rect.top + rect.bottom) * 0.5f;
+        int         edits = 0;
+        view.SetOnEdited([&edits] { ++edits; });
+        for (const auto *input : {"1e2e3", "1e999", "-1e999", "1e39"}) {
+            SCOPED_TRACE(input);
+            view.OnPointerEvent(Pointer(ui::UIPointerAction::DOWN, x, y));
+            view.OnPointerEvent(Pointer(ui::UIPointerAction::UP, x, y));
+            ASSERT_TRUE(view.HasActiveInteraction());
+            ReplaceEditText(view, input);
+            ui::UIKeyEvent key;
+            key.keyCode = 0x0D;
+            EXPECT_EQ(view.OnKeyEvent(key), ui::UIEventResult::HANDLED);
+            EXPECT_TRUE(view.HasActiveInteraction());
+            for (uint32_t component = 0; component < 3; ++component)
+                EXPECT_EQ(object.rayleigh[component], original[component]);
+            EXPECT_EQ(edits, 0);
+            EXPECT_EQ(services.commands.GetUndoCount(), 0u);
+            key.keyCode = 0x1B;
+            view.OnKeyEvent(key);
+            EXPECT_FALSE(view.HasActiveInteraction());
+        }
+    }
+
+    TEST(ReflectedFormWidgetsTest, SmallVectorCoefficientsRemainVisibleInPaintedValues)
+    {
+        NumericVectorObject object;
+        Services            services;
+        ComponentTestFont   font;
+        ui::UITextSystem    text(&font, nullptr);
+        ReflectedFormView   view(&text, "", services.Context());
+        view.SetHeaderVisible(false);
+        view.Bind({&object, GetTypeNode(TypeInfo<NumericVectorObject>::RegisteredId())});
+        auto *field = Field(view, "rayleigh");
+        ASSERT_NE(field, nullptr);
+        ASSERT_EQ(field->kind, PropertyEditorKind::Vector);
+        GenericReflectedWidget widget;
+        ui::UIPaintContext     paint;
+        paint.Begin({0.0f, 0.0f, 1200.0f, 60.0f});
+        widget.Paint(view, paint, *field, {0.0f, 0.0f, 1200.0f, 60.0f});
+        const auto       &data      = paint.GetDrawData();
+        const auto       &theme     = services.theme;
+        const std::string expected  = "5.8e-061.35e-053.31e-05";
+        size_t            character = 0;
+        for (const auto &command : data.commands) {
+            if (command.textureId == ui::UI_INVALID_TEXTURE)
+                continue;
+            for (uint32_t index = 0; index < command.indexCount; index += 6) {
+                const auto &vertex = data.vertices[data.indices[command.indexOffset + index]];
+                if (vertex.color != theme.colors.text)
+                    continue;
+                ASSERT_LT(character, expected.size());
+                const auto &glyph = text.GetAtlas().GetGlyph(static_cast<uint32_t>(expected[character]), theme.fonts.small);
+                EXPECT_EQ(command.textureId, glyph.textureId);
+                EXPECT_FLOAT_EQ(vertex.u, glyph.uv.left);
+                EXPECT_FLOAT_EQ(vertex.v, glyph.uv.top);
+                ++character;
+            }
+        }
+        EXPECT_EQ(character, expected.size());
+    }
 
     TEST(ReflectedFormWidgetsTest, AssetPickerSurvivesOpeningReleaseAndSelectionIsUndoable)
     {

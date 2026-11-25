@@ -16,11 +16,26 @@
 #include <core/hash/Fnv1a.h>
 #include <core/shapes/Bounds.h>
 #include <framework/asset/AssetManager.h>
+#include <framework/serialization/JsonArchive.h>
+#include <framework/serialization/PropertyCommon.h>
 #include <framework/serialization/SerializationContext.h>
 #include <framework/world/ComponentFactory.h>
 
 namespace sky::aurora {
     namespace {
+        template <typename T>
+        void LoadLightingEnum(T &value, JsonInputArchive &archive)
+        {
+            uint64_t raw = 0;
+            if (!archive.TryLoadUint64(raw))
+                return;
+            if (raw >= static_cast<uint64_t>(T::END)) {
+                archive.SetError("Invalid physical lighting unit, exposure mode or tone map mode");
+                return;
+            }
+            value = static_cast<T>(raw);
+        }
+
         template <class Data>
         void RegisterPersistentComponent(const char *name)
         {
@@ -72,12 +87,41 @@ namespace sky::aurora {
         manager->RegisterAssetHandler<sky::aurora::Texture>();
         manager->RegisterAssetHandler<sky::aurora::LodGroup>();
 
+        context->Register<RenderLightUnit>("RenderLightUnit")
+            .EnumRange(RenderLightUnit::LEGACY_RELATIVE, RenderLightUnit::END)
+            .JsonLoad<&LoadLightingEnum<RenderLightUnit>>()
+            .Enum(RenderLightUnit::LEGACY_RELATIVE, "Legacy Relative")
+            .Enum(RenderLightUnit::PHOTOMETRIC, "Photometric (Directional Lux / Punctual Candela)");
+        context->Register<RenderExposureMode>("RenderExposureMode")
+            .EnumRange(RenderExposureMode::RELATIVE_STOPS, RenderExposureMode::END)
+            .JsonLoad<&LoadLightingEnum<RenderExposureMode>>()
+            .Enum(RenderExposureMode::RELATIVE_STOPS, "Relative")
+            .Enum(RenderExposureMode::EV100, "EV100");
+        context->Register<RenderToneMapMode>("RenderToneMapMode")
+            .EnumRange(RenderToneMapMode::REINHARD, RenderToneMapMode::END)
+            .JsonLoad<&LoadLightingEnum<RenderToneMapMode>>()
+            .Enum(RenderToneMapMode::REINHARD, "Reinhard")
+            .Enum(RenderToneMapMode::ACES_FITTED, "Filmic (ACES fit)")
+            .Enum(RenderToneMapMode::FILMIC_CALIBRATED, "Filmic (calibrated gray)");
+
         context->Register<EnvironmentData>("EnvironmentData")
             .Member<&EnvironmentData::diffuseIrradiance>("diffuseIrradiance")
             .Member<&EnvironmentData::specularEnvironment>("specularEnvironment")
             .Member<&EnvironmentData::brdfIntegration>("brdfIntegration")
             .Member<&EnvironmentData::intensity>("intensity")
             .Member<&EnvironmentData::exposure>("exposure")
+            .Member<&EnvironmentData::exposureMode>("exposureMode")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(RenderExposureMode::RELATIVE_STOPS))
+            .Member<&EnvironmentData::lensTransmittance>("lensTransmittance")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(0.65f))
+            .Member<&EnvironmentData::toneMap>("toneMap")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(RenderToneMapMode::REINHARD))
+            .Member<&EnvironmentData::atmosphereMultipleScattering>("atmosphereMultipleScattering")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(true))
+            .Member<&EnvironmentData::cloudMultipleScattering>("cloudMultipleScattering")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(true))
+            .Member<&EnvironmentData::groundAlbedo>("groundAlbedo")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(Vector3{}))
             .Member<&EnvironmentData::enabled>("enabled")
             .Member<&EnvironmentData::hdr>("hdr");
         context->Register<SkeletalPoseMode>("SkeletalPoseMode")
@@ -107,14 +151,20 @@ namespace sky::aurora {
         context->Register<DirectLightData>("DirectLightData")
             .Member<&DirectLightData::color>("color")
             .Member<&DirectLightData::intensity>("intensity")
+            .Member<&DirectLightData::unit>("unit")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(RenderLightUnit::LEGACY_RELATIVE))
             .Member<&DirectLightData::castShadow>("castShadow");
         context->Register<PointLightData>("PointLightData")
             .Member<&PointLightData::color>("color")
             .Member<&PointLightData::intensity>("intensity")
+            .Member<&PointLightData::unit>("unit")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(RenderLightUnit::LEGACY_RELATIVE))
             .Member<&PointLightData::range>("range");
         context->Register<SpotLightData>("SpotLightData")
             .Member<&SpotLightData::color>("color")
             .Member<&SpotLightData::intensity>("intensity")
+            .Member<&SpotLightData::unit>("unit")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(RenderLightUnit::LEGACY_RELATIVE))
             .Member<&SpotLightData::range>("range")
             .Member<&SpotLightData::innerConeAngle>("innerConeAngle")
             .Member<&SpotLightData::outerConeAngle>("outerConeAngle");

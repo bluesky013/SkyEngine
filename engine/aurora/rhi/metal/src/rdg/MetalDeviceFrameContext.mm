@@ -45,7 +45,7 @@ namespace sky::aurora {
             if (std::holds_alternative<FrameNoWork>(result))
                 return FrameNoWork{};
             auto plan     = std::move(std::get<std::unique_ptr<MetalCompiledFrame>>(result));
-            auto reserved = ReservePlan(lease, *plan->graph, plan->resources);
+            auto reserved = ReservePlan(lease, *plan->graph, plan->resources, plan->finalImageContents);
             if (auto *error = std::get_if<FrameError>(&reserved))
                 return *error;
             plan->reservation = std::move(std::get<FramePlanLease>(reserved));
@@ -65,7 +65,7 @@ namespace sky::aurora {
             auto started = BeginEncoding(plan->reservation);
             if (auto *error = std::get_if<FrameError>(&started))
                 return *error;
-            const auto ticket = std::get<EncodingTicket>(started);
+            const auto                          ticket = std::get<EncodingTicket>(started);
             std::unique_ptr<MetalCompiledFrame> encoding(static_cast<MetalCompiledFrame *>(compiled.release()));
             issuedPlan = nullptr;
 

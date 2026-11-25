@@ -59,6 +59,9 @@ namespace sky::aurora {
             return false;
         }
 
+        descriptor                  = desc;
+        descriptor.anisotropyEnable = anisotropyEnabled;
+        descriptor.maxAnisotropy    = samplerCI.maxAnisotropy;
         return true;
     }
 

@@ -9,6 +9,7 @@
 #include <functional>
 #include <list>
 #include <map>
+#include <optional>
 #include <type_traits>
 #include <vector>
 
@@ -72,17 +73,21 @@ namespace sky {
         using FunctionMap   = std::map<std::string_view, MemberFunctionNode>;
         using EnumMap       = std::map<uint64_t, std::string_view>;
         using ConstructList = std::list<ConstructNode>;
+        struct EnumValueRange {
+            uint64_t first = 0, end = 0;
+        };
 
     } // namespace serialize
     struct TypeNode {
-        const TypeInfoRT            *base = nullptr;
-        const TypeInfoRT            *info = nullptr;
-        serialize::MemberMap         members;
-        serialize::EnumMap           enums;
-        serialize::PropertyMap       properties;
-        serialize::ConstructList     constructList;
-        serialize::SerializationNode serialization;
-        serialize::FunctionMap       functions;
+        const TypeInfoRT                        *base = nullptr;
+        const TypeInfoRT                        *info = nullptr;
+        serialize::MemberMap                     members;
+        serialize::EnumMap                       enums;
+        serialize::PropertyMap                   properties;
+        serialize::ConstructList                 constructList;
+        serialize::SerializationNode             serialization;
+        serialize::FunctionMap                   functions;
+        std::optional<serialize::EnumValueRange> enumRange;
     };
 
     template <auto Func, typename Archive>
@@ -341,6 +346,13 @@ namespace sky {
         auto JsonLoad()
         {
             type.serialization.jsonLoad = SerializationInArchive<Func, JsonInputArchive>();
+            return *this;
+        }
+        TypeFactory &EnumRange(T first, T end)
+        {
+            static_assert(std::is_enum_v<T> && std::is_unsigned_v<std::underlying_type_t<T>>);
+            SKY_ASSERT(first < end);
+            type.enumRange = serialize::EnumValueRange{static_cast<uint64_t>(first), static_cast<uint64_t>(end)};
             return *this;
         }
         template <auto Func>

@@ -31,14 +31,19 @@ namespace sky::particle {
     bool ParticleSolver::Init(const ParticleProgram &inProgram, ParticleSolverDesc inDesc, const Matrix4 &inSpawnTransform)
     {
         std::string error;
+        const auto  extent      = inDesc.spawnHalfExtent;
+        const auto  validExtent = [](float v) { return std::isfinite(v) && v >= 0.f && v <= MAX_PARTICLE_SPAWN_HALF_EXTENT; };
+        if (!validExtent(extent.x) || !validExtent(extent.y) || !validExtent(extent.z))
+            return false;
         if (!ValidateParticleProgram(inProgram, error) || !std::isfinite(inDesc.rateScale) || inDesc.rateScale < 0.f ||
             !std::isfinite(inDesc.gravity) || !std::isfinite(inDesc.drag) || inDesc.drag < 0.f ||
             !std::all_of(std::begin(inSpawnTransform.v), std::end(inSpawnTransform.v), [](float value) { return std::isfinite(value); }))
             return false;
-        program        = inProgram;
-        desc           = inDesc;
-        rateScale      = desc.rateScale;
-        spawnTransform = inSpawnTransform;
+        program           = inProgram;
+        desc              = inDesc;
+        rateScale         = desc.rateScale;
+        spawnTransform    = inSpawnTransform;
+        advectionVelocity = {};
         if (!storage.Init(program.capacity))
             return false;
         randomState      = desc.randomSeed;
@@ -81,6 +86,9 @@ namespace sky::particle {
             position = module.position;
             velocity = module.velocity;
         }
+        position += Vector3{(UnitFloat(NextRandom(sampleState)) * 2.f - 1.f) * desc.spawnHalfExtent.x,
+                            (UnitFloat(NextRandom(sampleState)) * 2.f - 1.f) * desc.spawnHalfExtent.y,
+                            (UnitFloat(NextRandom(sampleState)) * 2.f - 1.f) * desc.spawnHalfExtent.z};
         if (!storage.Spawn(lifetime > 0.f ? lifetime : 1.f, seed))
             return;
         const auto slot = storage.alive.back();
@@ -154,7 +162,7 @@ namespace sky::particle {
                     default: break;
                     }
                 }
-                storage.positions[slot] += storage.velocities[slot] * deltaSeconds;
+                storage.positions[slot] += (storage.velocities[slot] + advectionVelocity) * deltaSeconds;
             }
         };
         auto      &pool   = TaskExecutor::Get()->GetPool();
@@ -183,6 +191,14 @@ namespace sky::particle {
     void ParticleSolver::SetSpawnTransform(const Matrix4 &value)
     {
         spawnTransform = value;
+    }
+
+    bool ParticleSolver::SetAdvectionVelocity(const Vector3 &value)
+    {
+        if (!std::isfinite(value.x) || !std::isfinite(value.y) || !std::isfinite(value.z))
+            return false;
+        advectionVelocity = value;
+        return true;
     }
 
     void ParticleSolver::DrainEvents(std::vector<ParticleEvent> &output)

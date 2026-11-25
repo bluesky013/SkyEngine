@@ -935,14 +935,18 @@ namespace sky::editor {
             return;
         }
 
-        if (field.control.hasRange && !editing && field.kind != PropertyEditorKind::String) {
+        if (field.control.HasSliderRange() && !editing && field.kind != PropertyEditorKind::String) {
             const sky::ui::UIRect slider = SliderRect(rect);
             double                v      = 0.0;
             const Any             value  = field.descriptor.GetValue();
             if (const float *f = value.GetAsConst<float>()) {
                 v = *f;
+            } else if (const double *d = value.GetAsConst<double>()) {
+                v = *d;
             } else if (const int32_t *i = value.GetAsConst<int32_t>()) {
                 v = *i;
+            } else if (const uint32_t *u = value.GetAsConst<uint32_t>()) {
+                v = *u;
             }
             if (dragField == &field) {
                 v = dragValue;
@@ -952,9 +956,9 @@ namespace sky::editor {
             const sky::ui::UIRect valueBox{slider.right + 6.0f, rect.top, rect.right, rect.bottom};
             char                  buffer[32] = {0};
             if (field.kind == PropertyEditorKind::Integer) {
-                std::snprintf(buffer, sizeof(buffer), "%d", static_cast<int>(v));
+                std::snprintf(buffer, sizeof(buffer), "%.0f", std::trunc(v));
             } else {
-                std::snprintf(buffer, sizeof(buffer), "%.2f", v);
+                std::snprintf(buffer, sizeof(buffer), "%.6g", v);
             }
             skin.DrawField(context, valueBox, false, false);
             uc::Text(context, buffer, th.fonts.value, valueBox, th.colors.text, textSystem, uc::HAlign::Center);

@@ -17,12 +17,11 @@ namespace sky::editor {
     // from its step, or the kind).
     int DecimalsForControl(const EditorControl &control);
 
-    // Parses text matching the member type, then applies the control's
-    // constraints (integer-only, range clamp, step quantize). ok=false and an
-    // empty Any if the text is not a valid value for the type.
+    // Parses typed text with optional bounds and step quantization. Invalid text,
+    // metadata or numeric overflow returns an empty Any with ok=false.
     Any ParseValueText(const TypeInfoRT *type, const EditorControl &control, const std::string &text, bool &ok);
 
-    // Clamps and step-quantizes an existing numeric value to the control's range.
+    // Applies optional numeric bounds and step; invalid metadata or overflow returns an empty Any.
     Any ConstrainValue(const TypeInfoRT *type, const EditorControl &control, const Any &value);
 
     // Formats a member's current value for display (enum name, bool, number,

@@ -5,13 +5,14 @@
 #include "SceneEnvironmentPass.h"
 #include "SceneLightingPass.h"
 #include "ScenePass.h"
+#include "SceneSkyProbePass.h"
 #include "SceneSurfaceBatch.h"
-#include "SkinningBatch.h"
 #include "SelectionMaskPass.h"
 #include "SelectionOutlinePass.h"
 #include "ShaderSourcesFixture.h"
 #include "ShadowPass.h"
 #include "SharedShaderFixture.h"
+#include "SkinningBatch.h"
 #include "TextureToScreenPass.h"
 #include "ToneMapPass.h"
 #include <algorithm>
@@ -79,6 +80,11 @@ TEST_P(SharedPassHeaders, EveryDeclarationMatchesNativeCppLayoutAndResourceShape
     const Declaration declarations[]{
         {.header = "GlobalBlock.h", .schema = shared::GetGlobalBlockReflection(), .expression = "gGlobal.frameTime"},
         {.header = "MaterialBlock.h", .schema = shared::GetMaterialBlockReflection(), .expression = "gMaterial.tint"},
+        {.header     = "SceneSkyProbePass.h",
+         .schema     = shared::GetSceneSkyProbePassReflection(),
+         .expression = "gSkyProbe.camera + gSkyProbe.display + gSkyProbe.medium[uint(uv.x) % 16] + gSkyRadiance.Sample(gSkySampler, uv) + "
+                       "gSkyTransmittance.Load(int3(0, 0, 0)) + gSkyCloudOpticalDepth.Load(int3(0, 0, 0)) + "
+                       "gSkyMultipleScattering.Load(int3(0, 0, 0)) + gSkyCloudScattering.Load(int3(0, 0, 0))"},
         {.header     = "OpaquePass.h",
          .schema     = shared::GetOpaquePassReflection(),
          .expression = "mul(gOpaquePass.viewProjection, gOpaquePass.cameraPosition)"},
@@ -94,10 +100,12 @@ TEST_P(SharedPassHeaders, EveryDeclarationMatchesNativeCppLayoutAndResourceShape
         {.header     = "SceneLightingPass.h",
          .schema     = shared::GetSceneLightingPassReflection(),
          .expression = "gSceneLighting.positions[uint(uv.x) % 8] + gShadowImage.Sample(gShadowSampler, uv)"},
-        {.header     = "SceneEnvironmentPass.h",
-         .schema     = shared::GetSceneEnvironmentPassReflection(),
-         .expression = "gSceneEnvironment.environment + gDiffuseIrradiance.Sample(gEnvironmentSampler, uv) + "
-                       "gSpecularEnvironment.Sample(gEnvironmentSampler, uv) + gBrdfIntegration.Sample(gBrdfSampler, uv)"},
+        {.header = "SceneEnvironmentPass.h",
+         .schema = shared::GetSceneEnvironmentPassReflection(),
+         .expression =
+             "gSceneEnvironment.environment + gSceneEnvironment.medium[uint(uv.x) % 16] + gDiffuseIrradiance.Sample(gEnvironmentSampler, uv) + "
+             "gSpecularEnvironment.Sample(gEnvironmentSampler, uv) + gBrdfIntegration.Sample(gBrdfSampler, uv) + gMediumTransmittance.Load(int3(0, "
+             "0, 0)) + gCloudOpticalDepth.Load(int3(0, 0, 0))"},
         {.header = "SceneSurfaceBatch.h", .schema = shared::GetSceneSurfaceBatchReflection(), .expression = "gSceneSurface.surface"},
         {.header = "SkinningBatch.h", .schema = shared::GetSkinningBatchReflection(), .expression = "gSkinningPalette[uint(uv.x) % 8]"},
         {.header     = "ShadowPass.h",
@@ -105,7 +113,7 @@ TEST_P(SharedPassHeaders, EveryDeclarationMatchesNativeCppLayoutAndResourceShape
          .expression = "mul(gShadowPass.lightViewProjection, float4(uv, 0, 1))"},
         {.header     = "ToneMapPass.h",
          .schema     = shared::GetToneMapPassReflection(),
-         .expression = "gHdrColor.Sample(gHdrSampler, uv) * gToneMap.display"},
+         .expression = "gHdrColor.Sample(gHdrSampler, uv) * gToneMap.display + float(gToneMap.mode)"},
         {.header     = "SelectionMaskPass.h",
          .schema     = shared::GetSelectionMaskPassReflection(),
          .expression = "mul(gSelectionMask.viewProjection, float4(uv, 0, 1)) * gSceneDepth.Load(int3(0, 0, 0))"},
@@ -137,8 +145,8 @@ TEST_P(SharedPassHeaders, PackagedSourcesCompileWithoutFilesystemSearchPaths)
     ShaderFileSystem files;
     ASSERT_TRUE(LoadTestShaderSources(files));
     ShaderCompilerSlang compiler;
-    for (const char *file : {"aurora/materials/Unlit.slang", "aurora/materials/Lit.slang", "aurora/materials/Shadow.slang", "aurora/pipeline/ToneMap.slang",
-                             "aurora/pipeline/SelectionMask.slang", "aurora/pipeline/SelectionOutline.slang"}) {
+    for (const char *file : {"aurora/materials/Unlit.slang", "aurora/materials/Lit.slang", "aurora/materials/Shadow.slang",
+                             "aurora/pipeline/ToneMap.slang", "aurora/pipeline/SelectionMask.slang", "aurora/pipeline/SelectionOutline.slang"}) {
         const bool material = std::string_view(file).starts_with("aurora/materials/");
         for (const bool vertex : {true, false}) {
             for (const bool skinned : {false, true}) {
@@ -162,7 +170,7 @@ TEST_P(SharedPassHeaders, PackagedSourcesCompileWithoutFilesystemSearchPaths)
                 ASSERT_TRUE(compiler.Compile(desc, result)) << result.errorInfo;
                 if (vertex && skinned) {
                     const auto &inputs = result.reflection.vertexInputs;
-                    const bool lit     = std::string_view(file).ends_with("Lit.slang");
+                    const bool  lit    = std::string_view(file).ends_with("Lit.slang");
                     ASSERT_EQ(inputs.size(), lit ? 4u : 3u);
                     EXPECT_EQ(inputs[0], (ShaderVertexInput{"POSITION", 0, 0, ShaderScalarType::FLOAT, 3}));
                     const auto joint = lit ? 2u : 1u;
@@ -171,6 +179,26 @@ TEST_P(SharedPassHeaders, PackagedSourcesCompileWithoutFilesystemSearchPaths)
                 }
             }
         }
+    }
+}
+
+TEST_P(SharedPassHeaders, PhysicalSkyProbeProgramsCompileFromPackagedSources)
+{
+    ShaderFileSystem files;
+    ASSERT_TRUE(LoadTestShaderSources(files));
+    ShaderCompilerSlang compiler;
+    for (const char *entry : {"VSMain", "FSRadiance", "FSDiffuse", "FSSpecular", "FSBrdf", "FSAtmosphereTransmittance", "FSCloudOpticalDepth",
+                              "FSMultipleScattering", "FSCloudScattering"}) {
+        SCOPED_TRACE(entry);
+        ShaderCompileDesc desc;
+        desc.sourcePath = "aurora/pipeline/SceneSkyEnvironment.slang";
+        ASSERT_TRUE(files.ReadFile(desc.sourcePath, desc.source));
+        desc.entry      = entry;
+        desc.stage      = std::string_view(entry) == "VSMain" ? ShaderStageFlagBit::VS : ShaderStageFlagBit::FS;
+        desc.target     = GetParam();
+        desc.fileSystem = &files;
+        ShaderCompileResult result;
+        ASSERT_TRUE(compiler.Compile(desc, result)) << result.errorInfo;
     }
 }
 
@@ -203,7 +231,8 @@ TEST_P(SharedPassHeaders, FieldTypesAndResourceOnlyDeclarationsRetainTheirMetada
 TEST(SharedPassHeaderCache, SharedHelperChangesInvalidateTheSourceClosure)
 {
     ShaderFileSystem files;
-    ASSERT_TRUE(LoadTestShaderSources(files));
+    NativeFileSystem root{FilePath(SHADER_TEST_SOURCE_ROOT)};
+    ASSERT_TRUE(files.LoadBundles(root, "aurora"));
     files.AddVirtualFile("nested/consumer.slang", "#include <aurora/materials/Lit.slang>\n");
     uint64_t    before   = 0;
     uint64_t    after    = 0;
@@ -214,7 +243,6 @@ TEST(SharedPassHeaderCache, SharedHelperChangesInvalidateTheSourceClosure)
     ASSERT_TRUE(files.ReadFile("aurora/pipeline/OpaquePass.slangh", helper));
     EXPECT_FALSE(files.AddVirtualFile("aurora/pipeline/OpaquePass.slangh", helper + "// edit"));
     ASSERT_TRUE(files.RemoveBundle("aurora"));
-    NativeFileSystem                root{FilePath(SHADER_TEST_SOURCE_ROOT)};
     std::vector<ShaderSourceBundle> bundles;
     ASSERT_TRUE(LoadShaderSourceBundles(root, "aurora", bundles));
     auto &changed = bundles.front().files;

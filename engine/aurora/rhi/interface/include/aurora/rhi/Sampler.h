@@ -29,6 +29,10 @@ namespace sky::aurora {
             float     maxAnisotropy    = 1.f;
             bool      anisotropyEnable = false;
         };
+        virtual const Descriptor *GetDescriptor() const noexcept
+        {
+            return nullptr;
+        }
 
         Sampler()           = default;
         ~Sampler() override = default;

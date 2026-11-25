@@ -1,6 +1,7 @@
 #include "ReflectionTestEnvironment.h"
 #include <core/util/Uuid.h>
 #include <editor/core/preferences/PreferencesPersistence.h>
+#include <framework/serialization/PropertyCommon.h>
 #include <framework/serialization/SerializationContext.h>
 #include <gtest/gtest.h>
 #include <rapidjson/document.h>
@@ -36,6 +37,11 @@ namespace sky::editor::preferences_persistence_test {
     };
     struct UnsupportedSettings {
         std::unordered_map<std::string, int32_t> values{{"original", 7}};
+    };
+    struct NumericRangeSettings {
+        float minimum  = 2.5f;
+        float maximum  = -2.5f;
+        float stepOnly = 2.6f;
     };
 
     namespace {
@@ -114,6 +120,13 @@ namespace sky::editor::preferences_persistence_test {
                 .Member<&AssetSettings::first>("first")
                 .Member<&AssetSettings::second>("second");
             context->Register<UnsupportedSettings>("PreferencesPersistenceUnsupported").Member<&UnsupportedSettings::values>("values");
+            context->Register<NumericRangeSettings>("PreferencesPersistenceNumericRanges")
+                .Member<&NumericRangeSettings::minimum>("minimum")
+                .Property(CommonPropertyKey::RANGE_MIN, Any(2.f))
+                .Member<&NumericRangeSettings::maximum>("maximum")
+                .Property(CommonPropertyKey::RANGE_MAX, Any(-2.f))
+                .Member<&NumericRangeSettings::stepOnly>("stepOnly")
+                .Property(CommonPropertyKey::RANGE_STEP, Any(0.25f));
         });
 
         class PreferencesPersistenceTest : public testing::Test {
@@ -206,6 +219,40 @@ namespace sky::editor::preferences_persistence_test {
         const auto loaded = persistence.Load(*pages);
         ASSERT_TRUE(loaded.Succeeded()) << loaded.message;
         ExpectEqual(live, expected);
+    }
+
+    TEST_F(PreferencesPersistenceTest, SingleBoundsAndStepOnlyRoundTripWithoutImplicitLimits)
+    {
+        NumericRangeSettings live;
+        Add("ranges", live);
+        PreferencesPersistence persistence(storage);
+        Seed(persistence);
+        live              = {100.f, -100.f, -100.f};
+        const auto loaded = persistence.Load(*pages);
+        ASSERT_TRUE(loaded.Succeeded()) << loaded.message;
+        EXPECT_FLOAT_EQ(live.minimum, 2.5f);
+        EXPECT_FLOAT_EQ(live.maximum, -2.5f);
+        EXPECT_FLOAT_EQ(live.stepOnly, 2.6f);
+    }
+
+    TEST_F(PreferencesPersistenceTest, SingleBoundViolationRejectsLoadWithoutPublishing)
+    {
+        NumericRangeSettings live;
+        Add("ranges", live);
+        PreferencesPersistence persistence(storage);
+        const auto             saved = Seed(persistence);
+        for (const auto *field : {"minimum", "maximum"}) {
+            auto document = Parse(saved);
+            document["ranges"]["elements"][field].SetFloat(0.f);
+            storage->bytes    = Json(document);
+            live              = {10.f, -10.f, 10.f};
+            const auto loaded = persistence.Load(*pages);
+            EXPECT_FALSE(loaded.Succeeded()) << field;
+            EXPECT_FALSE(loaded.liveWritten);
+            EXPECT_FLOAT_EQ(live.minimum, 10.f);
+            EXPECT_FLOAT_EQ(live.maximum, -10.f);
+            EXPECT_FLOAT_EQ(live.stepOnly, 10.f);
+        }
     }
 
     TEST_F(PreferencesPersistenceTest, KnownArraysReplaceProviderContentsAndCanBeSavedEmpty)

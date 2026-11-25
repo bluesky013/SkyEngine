@@ -20,7 +20,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
+#include <utility>
 
 namespace sky::editor {
 
@@ -80,7 +82,7 @@ namespace sky::editor {
         return std::clamp((x - left) / (right - left), 0.0f, 1.0f);
     }
 
-    float GenericReflectedWidget::ReadComponent(const PropertyField &field, int index)
+    double GenericReflectedWidget::ReadComponent(const PropertyField &field, int index)
     {
         Any                              copy   = field.descriptor.GetValue();
         const serialize::TypeMemberNode *member = FloatMemberAt(field.descriptor.GetStructType(), index);
@@ -93,12 +95,12 @@ namespace sky::editor {
             return *f;
         }
         if (const double *d = value.GetAsConst<double>()) {
-            return static_cast<float>(*d);
+            return *d;
         }
         return 0.0f;
     }
 
-    bool GenericReflectedWidget::WriteComponent(ReflectedWidgetHost &host, PropertyField &field, int index, float value)
+    bool GenericReflectedWidget::WriteComponent(ReflectedWidgetHost &host, PropertyField &field, int index, const Any &value)
     {
         Any                              copy   = field.descriptor.GetValue();
         const serialize::TypeMemberNode *member = FloatMemberAt(field.descriptor.GetStructType(), index);
@@ -106,7 +108,9 @@ namespace sky::editor {
             return false;
         }
         PropertyDescriptor child(copy.Data(), member, std::string(), field.descriptor.GetCategory());
-        child.SetValue(Any(value));
+        if (!child.SetValue(value)) {
+            return false;
+        }
         return host.Form().Edit(field, Any(copy), host.Commands());
     }
 
@@ -137,7 +141,7 @@ namespace sky::editor {
                 uc::Text(context, labels[i], th.fonts.tiny, {labelLeft, cell.top, labelRight, cell.bottom}, th.colors.textMuted, host.Text(),
                          uc::HAlign::Left, uc::VAlign::Middle, false);
                 char buffer[32] = {0};
-                std::snprintf(buffer, sizeof(buffer), "%.2f", ReadComponent(field, i));
+                std::snprintf(buffer, sizeof(buffer), "%.6g", ReadComponent(field, i));
                 const float valueLeft = std::min(cell.right, labelRight + th.metrics.controlPad);
                 uc::Text(context, buffer, th.fonts.small,
                          sky::ui::UIRect{valueLeft, cell.top, std::max(valueLeft, cell.right - th.metrics.controlPad), cell.bottom}, th.colors.text,
@@ -146,14 +150,18 @@ namespace sky::editor {
             return;
         }
 
-        if (field.control.hasRange && field.kind != PropertyEditorKind::String) {
+        if (field.control.HasSliderRange() && field.kind != PropertyEditorKind::String) {
             const sky::ui::UIRect slider = SliderRect(rect);
             double                v      = 0.0;
             const Any             value  = field.descriptor.GetValue();
             if (const float *f = value.GetAsConst<float>()) {
                 v = *f;
+            } else if (const double *d = value.GetAsConst<double>()) {
+                v = *d;
             } else if (const int32_t *i = value.GetAsConst<int32_t>()) {
                 v = *i;
+            } else if (const uint32_t *u = value.GetAsConst<uint32_t>()) {
+                v = *u;
             }
             if (dragField == &field) {
                 v = dragValue;
@@ -163,9 +171,9 @@ namespace sky::editor {
             const sky::ui::UIRect valueBox{slider.right + 6.0f, rect.top, rect.right, rect.bottom};
             char                  buffer[32] = {0};
             if (field.kind == PropertyEditorKind::Integer) {
-                std::snprintf(buffer, sizeof(buffer), "%d", static_cast<int>(v));
+                std::snprintf(buffer, sizeof(buffer), "%.0f", std::trunc(v));
             } else {
-                std::snprintf(buffer, sizeof(buffer), "%.2f", v);
+                std::snprintf(buffer, sizeof(buffer), "%.6g", v);
             }
             host.Skin().DrawField(context, valueBox, false, false);
             uc::Text(context, buffer, th.fonts.value, valueBox, th.colors.text, host.Text(), uc::HAlign::Center);
@@ -184,16 +192,34 @@ namespace sky::editor {
 
     void GenericReflectedWidget::BeginScalarTextEdit(ReflectedWidgetHost &host, PropertyField &field)
     {
+        std::string initial    = FormatPropertyValue(field.descriptor, field.control);
+        const Any   current    = field.descriptor.GetValue();
+        char        buffer[64] = {0};
+        if (const float *value = current.GetAsConst<float>()) {
+            std::snprintf(buffer, sizeof(buffer), "%.*g", std::numeric_limits<float>::max_digits10, static_cast<double>(*value));
+            initial = buffer;
+        } else if (const double *value = current.GetAsConst<double>()) {
+            std::snprintf(buffer, sizeof(buffer), "%.*g", std::numeric_limits<double>::max_digits10, *value);
+            initial = buffer;
+        }
         ReflectedWidgetHost     *h         = &host;
         PropertyField           *t         = &field;
         const PropertyEditorKind inputKind = (field.kind == PropertyEditorKind::String) ? PropertyEditorKind::String : field.kind;
-        host.BeginTextEdit(field, -1, inputKind, FormatPropertyValue(field.descriptor, field.control), [h, t](const std::string &text) {
+        host.BeginTextEdit(field, -1, inputKind, initial, [h, t](const std::string &text) {
             bool ok    = false;
             Any  value = ParseValueText(t->descriptor.GetType(), t->control, text, ok);
             if (!ok) {
                 return false;
             }
-            h->Form().Edit(*t, std::move(value), h->Commands());
+            const Any         previous = t->descriptor.GetValue();
+            const TypeInfoRT *info     = value.Info();
+            if (info && info->staticInfo && info->staticInfo->isArithmetic && previous && previous.Info() &&
+                previous.Info()->registeredId == info->registeredId && std::memcmp(previous.Data(), value.Data(), info->staticInfo->size) == 0) {
+                return true;
+            }
+            if (!h->Form().Edit(*t, std::move(value), h->Commands())) {
+                return false;
+            }
             h->RefreshForm();
             return true;
         });
@@ -202,6 +228,9 @@ namespace sky::editor {
     bool
     GenericReflectedWidget::OnDown(ReflectedWidgetHost &host, PropertyField &field, const sky::ui::UIPointerEvent &event, const sky::ui::UIRect &rect)
     {
+        if (field.control.readOnly || !field.descriptor.CanEdit()) {
+            return false;
+        }
         switch (field.kind) {
         case PropertyEditorKind::Bool: {
             const Any  value = field.descriptor.GetValue();
@@ -214,18 +243,35 @@ namespace sky::editor {
             const int count = std::max(1, static_cast<int>(field.control.componentCount));
             for (int i = 0; i < count; ++i) {
                 if (VectorCell(host.Skin().Theme().metrics, rect, i, count).Contains(event.x, event.y)) {
+                    const auto *member = FloatMemberAt(field.descriptor.GetStructType(), i);
+                    if (!member) {
+                        return false;
+                    }
+                    const auto          *type        = member->info;
                     ReflectedWidgetHost *h           = &host;
                     PropertyField       *t           = &field;
                     const int            component   = i;
-                    char                 initial[32] = {0};
-                    std::snprintf(initial, sizeof(initial), "%.3f", ReadComponent(field, i));
-                    host.BeginTextEdit(field, component, PropertyEditorKind::Float, initial, [this, h, t, component](const std::string &text) {
-                        char       *end = nullptr;
-                        const float v   = std::strtof(text.c_str(), &end);
-                        if (end == text.c_str()) {
+                    char                 initial[64] = {0};
+                    const int            precision = type->registeredId == TypeInfo<float>::RegisteredId() ? std::numeric_limits<float>::max_digits10
+                                                                                                           : std::numeric_limits<double>::max_digits10;
+                    std::snprintf(initial, sizeof(initial), "%.*g", precision, ReadComponent(field, i));
+                    host.BeginTextEdit(field, component, PropertyEditorKind::Float, initial, [this, h, t, component, type](const std::string &text) {
+                        bool        ok     = false;
+                        Any         parsed = ParseValueText(TypeInfoObj<double>::Get()->RtInfo(), {}, text, ok);
+                        const auto *value  = parsed.GetAsConst<double>();
+                        if (!ok || !value || !std::isfinite(*value)) {
                             return false;
                         }
-                        if (!WriteComponent(*h, *t, component, v)) {
+                        if (type->registeredId == TypeInfo<float>::RegisteredId()) {
+                            const float rounded = std::strtof(text.c_str(), nullptr);
+                            if (!std::isfinite(rounded)) {
+                                return false;
+                            }
+                            parsed = Any(rounded);
+                        } else if (type->registeredId != TypeInfo<double>::RegisteredId()) {
+                            return false;
+                        }
+                        if (!WriteComponent(*h, *t, component, parsed)) {
                             return false;
                         }
                         h->RefreshForm();
@@ -237,11 +283,16 @@ namespace sky::editor {
             return false;
         }
         default:
-            if (field.control.hasRange && field.kind != PropertyEditorKind::String) {
+            if (field.control.HasSliderRange() && field.kind != PropertyEditorKind::String) {
                 const sky::ui::UIRect slider = SliderRect(rect);
-                dragField                    = &field;
-                dragControl                  = rect;
-                dragComponent                = -1;
+                const sky::ui::UIRect valueBox{slider.right + 6.0f, rect.top, rect.right, rect.bottom};
+                if (valueBox.Contains(event.x, event.y)) {
+                    BeginScalarTextEdit(host, field);
+                    return true;
+                }
+                dragField     = &field;
+                dragControl   = rect;
+                dragComponent = -1;
                 dragValue = field.control.rangeMin + Fraction(event.x, slider.left, slider.right) * (field.control.rangeMax - field.control.rangeMin);
                 if (field.control.rangeStep > 0.0) {
                     const double step = field.control.rangeStep;
@@ -280,11 +331,7 @@ namespace sky::editor {
         PropertyField &field = *dragField;
         const double   value = dragValue;
         dragField            = nullptr;
-        if (field.kind == PropertyEditorKind::Integer) {
-            host.Form().Edit(field, Any(static_cast<int32_t>(value)), host.Commands());
-        } else {
-            host.Form().Edit(field, Any(static_cast<float>(value)), host.Commands());
-        }
+        host.Form().Edit(field, ConstrainValue(field.descriptor.GetType(), field.control, Any(value)), host.Commands());
         host.RefreshForm();
         return true;
     }

@@ -29,25 +29,26 @@ namespace sky::aurora {
         std::variant<FrameError, SamplerPtr>        CreateSampler(const Sampler::Descriptor &) override;
         std::variant<FrameError, RasterBufferRange> Upload(std::span<const std::byte>, BufferUsageFlags) override;
         std::variant<FrameError, RasterUniformBinding>
-        WriteUniform(uint32_t, uint32_t, std::span<const std::byte>, ShaderResourceType = ShaderResourceType::UNIFORM_BUFFER) override;
+            WriteUniform(uint32_t, uint32_t, std::span<const std::byte>, ShaderResourceType = ShaderResourceType::UNIFORM_BUFFER) override;
         std::variant<FrameError, FrameBindingGroupUse>
         MaterializeParameters(ShaderPtr, uint32_t, const ShaderParameterTransactionState &, RasterBindingDraft) override;
         // The coordinator retains the catalog in the frozen graph; this view borrow ends before BuildFrame.
         void SetPreparedView(const PreparedViewData *, const PreparedRasterIndex *);
         std::variant<FrameError, std::vector<ResolvedRasterDraw>>
         ResolveDraws(Name, Rect2D, PreparedDrawList, const ShaderVariant *pipelineValues = nullptr) override;
-        std::variant<FrameError, GraphBufferHandle> CreateBuffer(const Buffer::Descriptor &) override;
-        std::variant<FrameError, GraphBufferHandle>
-        ImportBuffer(BufferPtr, CopyBufferState, CopyBufferState, bool) override;
-        std::variant<FrameError, GraphImageHandle>  CreateImage(const Image::Descriptor &) override;
-        FrameOperationResult                        Copy(BufferCopyPass) override;
-        FrameOperationResult                        Copy(BufferImageCopyPass) override;
-        FrameOperationResult                        Raster(FrameRasterPass) override;
-        FrameOperationResult                        Fullscreen(FrameRasterPass) override;
-        FrameOperationResult                        Compute(FrameComputePass) override;
-        FrameOperationResult                        Custom(FrameCustomPass) override;
-        FrameOperationResult                        Export(GraphBufferExport) override;
-        FrameOperationResult                        Export(GraphImageHandle) override;
+        std::variant<FrameError, GraphBufferHandle>    CreateBuffer(const Buffer::Descriptor &) override;
+        std::variant<FrameError, GraphBufferHandle>    ImportBuffer(BufferPtr, CopyBufferState, CopyBufferState, bool) override;
+        std::variant<FrameError, GraphImageHandle>     CreateImage(const Image::Descriptor &) override;
+        std::variant<FrameError, FramePersistentImage> CreatePersistentImage(const Image::Descriptor &) override;
+        std::variant<FrameError, FrameImportedImage>   ImportPersistentImage(const FramePersistentImage &) override;
+        FrameOperationResult                           Copy(BufferCopyPass) override;
+        FrameOperationResult                           Copy(BufferImageCopyPass) override;
+        FrameOperationResult                           Raster(FrameRasterPass) override;
+        FrameOperationResult                           Fullscreen(FrameRasterPass) override;
+        FrameOperationResult                           Compute(FrameComputePass) override;
+        FrameOperationResult                           Custom(FrameCustomPass) override;
+        FrameOperationResult                           Export(GraphBufferExport) override;
+        FrameOperationResult                           Export(GraphImageHandle) override;
 
     private:
         struct ParameterGroupKey {

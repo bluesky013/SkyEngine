@@ -11,6 +11,8 @@
 #include <rapidjson/document.h>
 #include <rapidjson/prettywriter.h>
 #include <rapidjson/rapidjson.h>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace sky {
@@ -100,34 +102,43 @@ namespace sky {
         explicit JsonInputArchive(IInputArchive &archive) : stream(archive)
         {
             document.ParseStream(stream);
-            stack.emplace_back(&document);
+            PushValue(&document);
         }
 
         ~JsonInputArchive() = default;
 
         bool Start(const std::string &name)
         {
-            const auto &parent = *stack.back();
+            if (!error.empty())
+                return false;
+            const auto *current = CurrentValue();
+            if (!current || !current->IsObject()) {
+                SetError("Expected a JSON object with a named member");
+                return false;
+            }
+            const auto &parent = *current;
             auto        iter   = parent.FindMember(name.c_str());
             if (iter == parent.MemberEnd()) {
                 return false;
             }
             if (iter->value.IsArray()) {
-                stack.emplace_back(iter->value.GetArray().begin());
+                PushArray(iter->value, true);
             } else {
-                stack.emplace_back(&iter->value);
+                PushValue(&iter->value);
             }
             return true;
         }
 
         uint32_t StartArray(const std::string &name)
         {
-            const auto &parent = *stack.back();
+            const auto *current = CurrentValue();
+            if (!error.empty() || !current || !current->IsObject())
+                return 0;
+            const auto &parent = *current;
             auto        iter   = parent.FindMember(name.c_str());
             if (iter != parent.MemberEnd() && iter->value.IsArray()) {
-                auto array = iter->value.GetArray();
-                stack.emplace_back(array.begin());
-                return array.Size();
+                PushArray(iter->value, false);
+                return iter->value.Size();
             }
             return 0;
         }
@@ -136,32 +147,50 @@ namespace sky {
         // empty array, which StartArray cannot: both return 0).
         bool HasMember(const std::string &name) const
         {
-            const auto &parent = *stack.back();
-            return parent.IsObject() && parent.HasMember(name.c_str());
+            const auto *parent = CurrentValue();
+            return parent && parent->IsObject() && parent->HasMember(name.c_str());
         }
 
-        // Root-level array support (a bare `[ ... ]` document, which StartArray cannot
-        // reach since it resolves a named member).
+        // Root or nested array nodes; Start(name) already enters a named array.
         bool IsRootArray() const
         {
-            return !stack.empty() && stack.back()->IsArray();
+            const auto *value = CurrentValue();
+            return value && !arrays.back().named && value->IsArray();
         }
 
         uint32_t StartRootArray()
         {
-            const auto &root = *stack.back();
-            if (!root.IsArray()) {
+            if (!error.empty() || !IsRootArray()) {
                 return 0;
             }
-            auto array = root.GetArray();
-            stack.emplace_back(array.begin());
-            return array.Size();
+            const auto *root = CurrentValue();
+            PushArray(*root, false);
+            return root->Size();
+        }
+
+        // Fixed-width values must begin at the first element of an entered array.
+        bool RequireArraySize(uint32_t count)
+        {
+            if (!error.empty())
+                return false;
+            if (arrays.empty() || !arrays.back().value || arrays.back().index != 0 || arrays.back().value->Size() != count) {
+                SetError("JSON array does not have the required number of elements");
+                return false;
+            }
+            return true;
         }
 
         template <class Func>
         void ForEachMember(Func &&func)
         {
-            const auto &parent = *stack.back();
+            if (!error.empty())
+                return;
+            const auto *current = CurrentValue();
+            if (!current || !current->IsObject()) {
+                SetError("Expected a JSON object");
+                return;
+            }
+            const auto &parent = *current;
             for (auto iter = parent.MemberBegin(); iter != parent.MemberEnd(); ++iter) {
                 const auto &member = *iter;
 
@@ -177,6 +206,7 @@ namespace sky {
         {
             if (!stack.empty()) {
                 stack.pop_back();
+                arrays.pop_back();
             }
         }
 
@@ -185,19 +215,44 @@ namespace sky {
         uint32_t    LoadUint();
         int64_t     LoadInt64();
         uint64_t    LoadUint64();
+        bool        TryLoadUint64(uint64_t &value);
         double      LoadDouble();
         std::string LoadString();
+        void        SetError(std::string message)
+        {
+            if (error.empty())
+                error = std::move(message);
+        }
+        const std::string &GetError() const
+        {
+            return error;
+        }
 
         template <typename T>
         void LoadArrayElement(T &value)
         {
+            if (!RequireArrayElement())
+                return;
+            const auto depth    = arrays.size();
+            const bool named    = arrays.back().named;
+            arrays.back().named = false;
             LoadValueById(&value, TypeInfo<T>::RegisteredId());
-            stack.back()++;
+            if (arrays.size() != depth) {
+                SetError("JSON element loader left unbalanced scopes");
+                return;
+            }
+            arrays.back().named = named;
+            if (error.empty())
+                NextArrayElement();
         }
 
         void NextArrayElement()
         {
-            stack.back()++;
+            if (!RequireArrayElement())
+                return;
+            auto &array = arrays.back();
+            ++array.index;
+            stack.back() = array.index < array.value->Size() ? &(*array.value)[array.index] : array.value;
         }
 
         Any  LoadValueById(const Uuid &typeId);
@@ -206,18 +261,24 @@ namespace sky {
         template <typename T>
         void LoadValueObject(T &value)
         {
+            if (!CurrentValue()) {
+                SetError("JSON input has no current value");
+                return;
+            }
             LoadValueById(&value, TypeInfo<T>::RegisteredId());
         }
 
         template <typename T>
         void LoadKeyValue(const std::string &name, T &value)
         {
-            Start(name);
+            if (!Start(name))
+                return;
             if constexpr (std::is_enum_v<T>) {
                 using UType = std::underlying_type_t<T>;
                 UType v     = 0;
                 LoadValueObject(v);
-                value = static_cast<T>(v);
+                if (error.empty())
+                    value = static_cast<T>(v);
             } else {
                 LoadValueObject(value);
             }
@@ -226,9 +287,49 @@ namespace sky {
         }
 
     private:
+        const Value *ScalarValue();
+        template <typename T>
+        bool LoadScalarValue(T &value);
+
+        struct ArrayCursor {
+            const Value *value = nullptr;
+            uint32_t     index = 0;
+            bool         named = false;
+        };
+        const Value *CurrentValue() const
+        {
+            if (stack.empty())
+                return nullptr;
+            const auto &array = arrays.back();
+            return array.value && array.index >= array.value->Size() ? nullptr : stack.back();
+        }
+        void PushValue(const Value *value)
+        {
+            stack.push_back(value);
+            arrays.emplace_back();
+        }
+        void PushArray(const Value &value, bool named)
+        {
+            // Keep an exhausted cursor on its owner, never on a one-past-end pointer.
+            stack.push_back(value.Empty() ? &value : &value[0]);
+            arrays.push_back({&value, 0, named});
+        }
+        bool RequireArrayElement()
+        {
+            if (!error.empty())
+                return false;
+            if (arrays.empty() || !arrays.back().value || !CurrentValue()) {
+                SetError("JSON array has no current element");
+                return false;
+            }
+            return true;
+        }
+
         Stream                     stream;
         rapidjson::Document        document;
         std::vector<const Value *> stack;
+        std::vector<ArrayCursor>   arrays;
+        std::string                error;
     };
 
     class JsonOutputArchive {

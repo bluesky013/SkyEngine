@@ -3,6 +3,7 @@
 //
 
 #include <editor/core/property/PropertyValidation.h>
+
 #include <core/type/TypeInfo.h>
 #include <framework/serialization/SerializationContext.h>
 
@@ -24,8 +25,8 @@ namespace sky::editor {
             if (text.empty()) {
                 return false;
             }
-            const char *begin = text.c_str();
-            char *end = nullptr;
+            const char  *begin = text.c_str();
+            char        *end   = nullptr;
             const double value = std::strtod(begin, &end);
             if (end == begin) {
                 return false;
@@ -33,7 +34,7 @@ namespace sky::editor {
             while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end)) != 0) {
                 ++end;
             }
-            if (*end != '\0') {
+            if (*end != '\0' || !std::isfinite(value)) {
                 return false;
             }
             out = value;
@@ -42,21 +43,40 @@ namespace sky::editor {
 
         bool ContainsFraction(const std::string &text)
         {
-            return text.find('.') != std::string::npos || text.find('e') != std::string::npos ||
-                   text.find('E') != std::string::npos;
+            return text.find('.') != std::string::npos || text.find('e') != std::string::npos || text.find('E') != std::string::npos;
         }
 
-        double ClampAndStep(const EditorControl &control, double value)
+        bool ClampAndStep(const EditorControl &control, double &value)
         {
-            if (control.hasRange) {
-                value = std::clamp(value, control.rangeMin, control.rangeMax);
-                if (control.rangeStep > 0.0) {
-                    value = control.rangeMin +
-                            std::round((value - control.rangeMin) / control.rangeStep) * control.rangeStep;
-                    value = std::clamp(value, control.rangeMin, control.rangeMax);
-                }
+            if (!std::isfinite(value) || (control.hasRangeMin && !std::isfinite(control.rangeMin)) ||
+                (control.hasRangeMax && !std::isfinite(control.rangeMax)) ||
+                (control.hasRangeMin && control.hasRangeMax && control.rangeMin > control.rangeMax) || !std::isfinite(control.rangeStep) ||
+                control.rangeStep < 0.0) {
+                return false;
             }
-            return value;
+            const auto clamp = [&control](double number) {
+                if (control.hasRangeMin) {
+                    number = std::max(number, control.rangeMin);
+                }
+                if (control.hasRangeMax) {
+                    number = std::min(number, control.rangeMax);
+                }
+                return number;
+            };
+            value = clamp(value);
+            if (control.rangeStep > 0.0) {
+                const double anchor = control.hasRangeMin ? control.rangeMin : 0.0;
+                const double steps  = (value - anchor) / control.rangeStep;
+                if (!std::isfinite(steps)) {
+                    return false;
+                }
+                value = anchor + std::round(steps) * control.rangeStep;
+                if (!std::isfinite(value)) {
+                    return false;
+                }
+                value = clamp(value);
+            }
+            return true;
         }
 
         Any MakeEnumRaw(const TypeInfoRT *info, int64_t raw)
@@ -64,43 +84,63 @@ namespace sky::editor {
             if (info == nullptr || info->staticInfo == nullptr) {
                 return {};
             }
-            uint8_t buffer[8] = {0};
-            const size_t size = std::min<size_t>(info->staticInfo->size, sizeof(buffer));
+            uint8_t      buffer[8] = {0};
+            const size_t size      = std::min<size_t>(info->staticInfo->size, sizeof(buffer));
             std::memcpy(buffer, &raw, size);
             return Any::Create(info, buffer);
         }
 
+        template <typename T>
+        bool FitsInteger(double value)
+        {
+            // Integer maxima can round up in double (notably uint64_t); use the exact exclusive upper bound.
+            const double upper = std::ldexp(1.0, std::numeric_limits<T>::digits);
+            return value >= static_cast<double>(std::numeric_limits<T>::lowest()) && value < upper;
+        }
+
+        template <typename T>
+        Any MakeInteger(double value)
+        {
+            return FitsInteger<T>(value) ? Any(static_cast<T>(value)) : Any{};
+        }
+
         Any MakeNumber(const TypeInfoRT *info, double value)
         {
+            if (!std::isfinite(value)) {
+                return {};
+            }
             if (info->registeredId == TypeInfo<float>::RegisteredId()) {
+                if (value < -std::numeric_limits<float>::max() || value > std::numeric_limits<float>::max()) {
+                    return {};
+                }
                 return Any(static_cast<float>(value));
             }
             if (info->registeredId == TypeInfo<double>::RegisteredId()) {
                 return Any(value);
             }
             if (info->registeredId == TypeInfo<int8_t>::RegisteredId()) {
-                return Any(static_cast<int8_t>(value));
+                return MakeInteger<int8_t>(value);
             }
             if (info->registeredId == TypeInfo<uint8_t>::RegisteredId()) {
-                return Any(static_cast<uint8_t>(value));
+                return MakeInteger<uint8_t>(value);
             }
             if (info->registeredId == TypeInfo<int16_t>::RegisteredId()) {
-                return Any(static_cast<int16_t>(value));
+                return MakeInteger<int16_t>(value);
             }
             if (info->registeredId == TypeInfo<uint16_t>::RegisteredId()) {
-                return Any(static_cast<uint16_t>(value));
+                return MakeInteger<uint16_t>(value);
             }
             if (info->registeredId == TypeInfo<int32_t>::RegisteredId()) {
-                return Any(static_cast<int32_t>(value));
+                return MakeInteger<int32_t>(value);
             }
             if (info->registeredId == TypeInfo<uint32_t>::RegisteredId()) {
-                return Any(static_cast<uint32_t>(value));
+                return MakeInteger<uint32_t>(value);
             }
             if (info->registeredId == TypeInfo<int64_t>::RegisteredId()) {
-                return Any(static_cast<int64_t>(value));
+                return MakeInteger<int64_t>(value);
             }
             if (info->registeredId == TypeInfo<uint64_t>::RegisteredId()) {
-                return Any(static_cast<uint64_t>(value));
+                return MakeInteger<uint64_t>(value);
             }
             return {};
         }
@@ -111,25 +151,20 @@ namespace sky::editor {
     {
         const unsigned char uc = static_cast<unsigned char>(c);
         switch (kind) {
-        case PropertyEditorKind::Integer:
-            return std::isdigit(uc) != 0 || c == '+' || c == '-';
-        case PropertyEditorKind::Float:
-            return std::isdigit(uc) != 0 || c == '+' || c == '-' || c == '.' || c == 'e' || c == 'E';
+        case PropertyEditorKind::Integer: return std::isdigit(uc) != 0 || c == '+' || c == '-';
+        case PropertyEditorKind::Float: return std::isdigit(uc) != 0 || c == '+' || c == '-' || c == '.' || c == 'e' || c == 'E';
         case PropertyEditorKind::Bool:
-        case PropertyEditorKind::Enum:
-            return std::isalnum(uc) != 0 || c == '_' || c == ' ';
-        case PropertyEditorKind::String:
-            return std::isprint(uc) != 0;
-        default:
-            return false;
+        case PropertyEditorKind::Enum: return std::isalnum(uc) != 0 || c == '_' || c == ' ';
+        case PropertyEditorKind::String: return std::isprint(uc) != 0;
+        default: return false;
         }
     }
 
     int DecimalsForControl(const EditorControl &control)
     {
-        if (control.hasRange && control.rangeStep > 0.0) {
-            int decimals = 0;
-            double step = control.rangeStep;
+        if (std::isfinite(control.rangeStep) && control.rangeStep > 0.0) {
+            int    decimals = 0;
+            double step     = control.rangeStep;
             while (step < 1.0 && decimals < 4) {
                 step *= 10.0;
                 ++decimals;
@@ -154,7 +189,7 @@ namespace sky::editor {
                 }
             }
             double numeric = 0.0;
-            if (ParseDoubleFull(text, numeric)) {
+            if (ParseDoubleFull(text, numeric) && FitsInteger<int64_t>(numeric)) {
                 ok = true;
                 return MakeEnumRaw(type, static_cast<int64_t>(numeric));
             }
@@ -183,9 +218,11 @@ namespace sky::editor {
         if (control.kind == PropertyEditorKind::Integer && ContainsFraction(text)) {
             return {};
         }
-        numeric = ClampAndStep(control, numeric);
+        if (!ClampAndStep(control, numeric)) {
+            return {};
+        }
         Any value = MakeNumber(type, numeric);
-        ok = static_cast<bool>(value);
+        ok        = static_cast<bool>(value);
         return value;
     }
 
@@ -194,24 +231,38 @@ namespace sky::editor {
         if (type == nullptr || !value) {
             return {};
         }
-        if (!control.hasRange) {
-            return value;
-        }
-
         double numeric = 0.0;
         if (const float *f = value.GetAsConst<float>()) {
             numeric = *f;
         } else if (const double *d = value.GetAsConst<double>()) {
             numeric = *d;
+        } else if (const int8_t *i = value.GetAsConst<int8_t>()) {
+            numeric = *i;
+        } else if (const uint8_t *u = value.GetAsConst<uint8_t>()) {
+            numeric = *u;
+        } else if (const int16_t *i = value.GetAsConst<int16_t>()) {
+            numeric = *i;
+        } else if (const uint16_t *u = value.GetAsConst<uint16_t>()) {
+            numeric = *u;
         } else if (const int32_t *i = value.GetAsConst<int32_t>()) {
             numeric = *i;
         } else if (const uint32_t *u = value.GetAsConst<uint32_t>()) {
             numeric = *u;
+        } else if (const int64_t *i = value.GetAsConst<int64_t>()) {
+            numeric = static_cast<double>(*i);
+        } else if (const uint64_t *u = value.GetAsConst<uint64_t>()) {
+            numeric = static_cast<double>(*u);
         } else {
             return value;
         }
-        const Any constrained = MakeNumber(type, ClampAndStep(control, numeric));
-        return constrained ? constrained : value;
+        const double original = numeric;
+        if (!ClampAndStep(control, numeric)) {
+            return {};
+        }
+        if (numeric == original && value.Info()->registeredId == type->registeredId) {
+            return value;
+        }
+        return MakeNumber(type, numeric);
     }
 
     std::string FormatPropertyValue(const PropertyDescriptor &descriptor, const EditorControl &control)

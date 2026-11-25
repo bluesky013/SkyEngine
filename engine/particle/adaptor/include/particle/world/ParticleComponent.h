@@ -1,17 +1,22 @@
 #pragma once
 
+#include <core/math/Vector3.h>
 #include <core/util/Uuid.h>
 #include <framework/world/Component.h>
 
 namespace sky::particle {
 
     struct ParticleComponentData {
-        Uuid  effect;
-        bool  autoplay = true;
-        bool  loop     = true;
-        bool     visible  = true;
-        float    rateScale = 1.f;
-        uint32_t budget    = 0;
+        Uuid     effect;
+        bool     autoplay       = true;
+        bool     loop           = true;
+        bool     visible        = true;
+        float    rateScale      = 1.f;
+        uint32_t budget         = 0;
+        bool     externalInputs = false;
+        bool     cameraRelative = false;
+        Vector3  cameraOffset{0, 10, 0};
+        Vector3  spawnHalfExtent{10, 5, 10};
 
         bool operator==(const ParticleComponentData &) const = default;
     };
@@ -81,6 +86,38 @@ namespace sky::particle {
         const Uuid &GetAttachment() const
         {
             return attachment;
+        }
+        void SetExternalInputs(bool value)
+        {
+            data.externalInputs = value;
+        }
+        bool GetExternalInputs() const
+        {
+            return data.externalInputs;
+        }
+        void SetCameraRelative(bool value)
+        {
+            data.cameraRelative = value;
+        }
+        bool GetCameraRelative() const
+        {
+            return data.cameraRelative;
+        }
+        void SetCameraOffset(const Vector3 &value)
+        {
+            data.cameraOffset = value;
+        }
+        const Vector3 &GetCameraOffset() const
+        {
+            return data.cameraOffset;
+        }
+        void SetSpawnHalfExtent(const Vector3 &value)
+        {
+            data.spawnHalfExtent = value;
+        }
+        const Vector3 &GetSpawnHalfExtent() const
+        {
+            return data.spawnHalfExtent;
         }
 
     private:

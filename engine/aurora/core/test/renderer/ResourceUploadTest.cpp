@@ -1286,18 +1286,24 @@ TEST_P(ImageUploads, ContinuationRejectsChangedPrefixAndRollsBackAfterEncodingFa
                 data.images.front().initializedRegions.clear();
             else if (fault == 1)
                 data.images.front().initializedRegions.push_back({0, 0, {{3, 3}, {1, 1}}});
-            auto modified  = std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(data));
-            auto recording = Record(lease, modified);
-            ASSERT_TRUE(recording);
-            if (fault == 2) {
-                std::unique_ptr<RecordedFrame> foreign = std::make_unique<UnissuedRecording>(*recording);
-                EXPECT_TRUE(std::holds_alternative<SubmissionRejected>(uploader->Submit(batch.id, foreign)));
-                EXPECT_TRUE(foreign);
+            const auto modified = std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(data));
+            if (fault == 1) {
+                const auto compiled = context->Compile(lease, modified);
+                ASSERT_TRUE(std::holds_alternative<FrameError>(compiled));
+                EXPECT_EQ(std::get<FrameError>(compiled).code, FrameErrorCode::INVALID_STATE);
             } else {
-                EXPECT_TRUE(std::holds_alternative<SubmissionRejected>(uploader->Submit(batch.id, recording)));
-                EXPECT_TRUE(recording);
+                auto recording = Record(lease, modified);
+                ASSERT_TRUE(recording);
+                if (fault == 2) {
+                    std::unique_ptr<RecordedFrame> foreign = std::make_unique<UnissuedRecording>(*recording);
+                    EXPECT_TRUE(std::holds_alternative<SubmissionRejected>(uploader->Submit(batch.id, foreign)));
+                    EXPECT_TRUE(foreign);
+                } else {
+                    EXPECT_TRUE(std::holds_alternative<SubmissionRejected>(uploader->Submit(batch.id, recording)));
+                    EXPECT_TRUE(recording);
+                }
+                recording.reset();
             }
-            recording.reset();
         } else {
             auto compiled = context->Compile(lease, graph);
             ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));

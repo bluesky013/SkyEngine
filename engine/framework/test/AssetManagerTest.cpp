@@ -228,6 +228,99 @@ namespace {
         EXPECT_FALSE(std::filesystem::exists(engine / "assets.jsonl", error));
         EXPECT_FALSE(error);
     }
+
+    TEST_F(AssetScanTest, BusyLoadDoesNotPublishCachedSourcesAndRetryRestoresMetadata)
+    {
+        const auto original = database.RegisterAsset("scene.world", false);
+        ASSERT_NE(original, nullptr);
+        const auto              id = original->uuid;
+        const std::vector<Uuid> dependencies{Uuid::Create()};
+        database.SetMarkedName(id, "cached scene");
+        database.SetBuildDependencies(id, dependencies);
+        database.Save();
+        database.Reset();
+        std::ofstream(workspace / "live.world") << "{}";
+        const auto live = database.RegisterAsset("live.world", false);
+        ASSERT_NE(live, nullptr);
+
+        FileLockPtr writer;
+        ASSERT_TRUE(database.GetWorkSpaceFs()->AcquireFileLock("assets.jsonl.lock", writer));
+        const auto failed = database.Load();
+        EXPECT_FALSE(failed.Succeeded());
+        EXPECT_FALSE(database.Exists(id));
+        EXPECT_EQ(database.GetSources().size(), 1U);
+        EXPECT_EQ(database.FindAsset(live->uuid).Get(), live.Get());
+
+        writer.reset();
+        ASSERT_TRUE(database.Load().Complete());
+        const auto restored = database.FindAsset(id);
+        ASSERT_NE(restored, nullptr);
+        EXPECT_EQ(restored->name, "cached scene");
+        EXPECT_EQ(restored->dependencies, dependencies);
+        EXPECT_EQ(database.FindAsset(live->uuid).Get(), live.Get());
+    }
+
+    TEST_F(AssetScanTest, LoadReadsWorkerCommitAfterAcquiringPlanningLock)
+    {
+        class InterleavedFileSystem final : public NativeFileSystem {
+        public:
+            using NativeFileSystem::NativeFileSystem;
+            FileOperationStatus AcquireFileLock(const FilePath &path, FileLockPtr &out) const override
+            {
+                if (beforeLock) {
+                    const auto callback = std::move(beforeLock);
+                    beforeLock          = {};
+                    callback();
+                }
+                return NativeFileSystem::AcquireFileLock(path, out);
+            }
+            mutable std::function<void()> beforeLock;
+        };
+        CounterPtr<InterleavedFileSystem> filesystem = new InterleavedFileSystem(FilePath(workspace));
+        database.SetWorkSpaceFs(filesystem);
+        const auto owner = database.RegisterAsset("scene.world", false);
+        ASSERT_NE(owner, nullptr);
+        database.Save();
+        database.Reset();
+        AssetDataBase worker;
+        worker.SetWorkSpaceFs(new NativeFileSystem(FilePath(workspace)));
+        ASSERT_NE(worker.RegisterAsset("scene.world", false), nullptr);
+        GeneratedAssetManifest children;
+        filesystem->beforeLock = [&] {
+            EXPECT_FALSE(database.Exists(owner->uuid));
+            const std::array<GeneratedAssetDescriptor, 1> requested{{{"child", "World"}}};
+            ASSERT_TRUE(worker.UpdateGeneratedProducts(owner->uuid, requested, {}, children));
+        };
+        ASSERT_TRUE(database.Load().Complete());
+        ASSERT_EQ(children.records.size(), 1U);
+        EXPECT_TRUE(database.Exists(children.records.front().uuid));
+    }
+
+    TEST_F(AssetScanTest, LoadSeedsCachedIdentityAndMetadataForUnrecognizedSource)
+    {
+        std::ofstream(workspace / "legacy.unregistered") << "legacy";
+        const auto source = database.RegisterAsset("legacy.unregistered", false);
+        ASSERT_NE(source, nullptr);
+        const auto              id = source->uuid;
+        const std::vector<Uuid> dependencies{Uuid::Create()};
+        database.SetMarkedName(id, "legacy metadata");
+        database.SetBuildDependencies(id, dependencies);
+        database.Save();
+        database.Reset();
+        std::error_code error;
+        ASSERT_TRUE(std::filesystem::remove(workspace / "assets.jsonl", error));
+        ASSERT_FALSE(error);
+
+        ASSERT_TRUE(database.Load().Complete());
+        const auto restored = database.FindAsset(id);
+        ASSERT_NE(restored, nullptr);
+        EXPECT_EQ(restored->path, FilePath("legacy.unregistered"));
+        EXPECT_EQ(restored->name, "legacy metadata");
+        EXPECT_EQ(restored->dependencies, dependencies);
+        const auto manifest = AssetIndexFile::Load(database.GetWorkSpaceFs(), "assets.jsonl", "file", "cook");
+        ASSERT_NE(manifest.Find("legacy.unregistered"), nullptr);
+        EXPECT_EQ(manifest.Find("legacy.unregistered")->id, id);
+    }
 } // namespace
 
 // Identity override isolates product framing from the built-in codec.
@@ -1478,7 +1571,7 @@ TEST_F(AssetScanTest, ImportRejectsOccupiedAndEscapingPathsWithoutAppending)
     EXPECT_EQ(occupied.status.error, FileOperationError::AlreadyExists);
     std::ifstream input(workspace / "scene.world");
     EXPECT_EQ(std::string(std::istreambuf_iterator<char>(input), {}), "{}");
-    for (const auto *path : {"../escaped.world", "./noncanonical.world", "a/../../escaped.world"}) {
+    for (const auto *path : {"../escaped.world", "./noncanonical.world", "a/../../escaped.world", "a//duplicate.world", "/rooted.world"}) {
         const auto result = database.ImportAsset(source, path, false);
         EXPECT_EQ(result.state, AssetCommitState::NotCommitted);
         EXPECT_EQ(result.status.error, FileOperationError::InvalidPath);
@@ -1533,14 +1626,14 @@ TEST_F(AssetScanTest, ScanReadsAndWritesPerDirectoryRatherThanPerAsset)
             EXPECT_TRUE(database.RebuildCacheFromScan().Complete());
             const auto cold = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - begin).count();
             EXPECT_LE(filesystem->reads, directories * 2);
-            EXPECT_EQ(filesystem->locks, directories);
+            EXPECT_EQ(filesystem->locks, directories * 2);
             EXPECT_EQ(filesystem->saves, directories);
             filesystem->reads = filesystem->locks = filesystem->saves = 0;
             const auto warmBegin                                      = std::chrono::steady_clock::now();
             EXPECT_TRUE(database.RebuildCacheFromScan().Complete());
             const auto warm = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - warmBegin).count();
             EXPECT_EQ(filesystem->reads, directories);
-            EXPECT_EQ(filesystem->locks, 0U);
+            EXPECT_EQ(filesystem->locks, directories);
             EXPECT_EQ(filesystem->saves, 0U);
             std::cout << "SCAN_SCALE dirs=" << directories << " files_per_dir=" << files << " cold_us=" << cold << " warm_us=" << warm << '\n';
         }
@@ -1600,13 +1693,14 @@ TEST_F(AssetScanTest, LockedRereadPreservesWorkerGeneratedCommitAfterPlanningRea
         }
         FileOperationStatus AcquireFileLock(const FilePath &path, FileLockPtr &out) const override
         {
-            if (beforeLock) {
+            if (++lockRequests == 2 && beforeLock) {
                 const auto callback = std::move(beforeLock);
                 callback();
             }
             return NativeFileSystem::AcquireFileLock(path, out);
         }
         mutable std::function<void()> beforeLock;
+        mutable size_t                lockRequests = 0;
     };
     const auto owner = database.RegisterAsset("scene.world", false);
     ASSERT_NE(owner, nullptr);

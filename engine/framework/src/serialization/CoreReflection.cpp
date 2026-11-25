@@ -13,6 +13,8 @@
 #include <core/math/Color.h>
 #include <core/util/Uuid.h>
 
+#include <algorithm>
+#include <array>
 #include <framework/serialization/JsonArchive.h>
 #include <framework/serialization/SerializationContext.h>
 #include <framework/world/SimpleRotateComponent.h>
@@ -23,13 +25,25 @@ namespace sky {
     template <uint32_t N>
     static void LoadN(float *v, JsonInputArchive &ar)
     {
-        // Sequence elements retain their array node; named vector members already point at the first scalar.
+        if (!ar.GetError().empty())
+            return;
         const bool nestedArray = ar.IsRootArray();
-        if (nestedArray) { ar.StartRootArray(); }
-        for (uint32_t i = 0; i < N; ++i) {
-            ar.LoadArrayElement(v[i]);
+        if (nestedArray) {
+            ar.StartRootArray();
         }
-        if (nestedArray) { ar.End(); }
+        std::array<float, N> loaded{};
+        if (ar.RequireArraySize(N)) {
+            for (uint32_t i = 0; i < N; ++i) {
+                ar.LoadArrayElement(loaded[i]);
+                if (!ar.GetError().empty())
+                    break;
+            }
+        }
+        if (nestedArray) {
+            ar.End();
+        }
+        if (ar.GetError().empty())
+            std::copy(loaded.begin(), loaded.end(), v);
     }
 
     template <uint32_t N>

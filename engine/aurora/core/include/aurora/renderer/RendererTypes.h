@@ -1,5 +1,6 @@
 #pragma once
 
+#include <aurora/rdg/FrameExecutionTypes.h>
 #include <aurora/rhi/Core.h>
 #include <aurora/rhi/VulkanConfig.h>
 #include <core/math/Matrix4.h>
@@ -10,6 +11,12 @@
 #include <variant>
 
 namespace sky::aurora {
+
+    enum class RenderLightUnit : uint32_t { LEGACY_RELATIVE, PHOTOMETRIC, END };
+    enum class RenderExposureMode : uint32_t { RELATIVE_STOPS, EV100, END };
+    enum class RenderToneMapMode : uint32_t { REINHARD, ACES_FITTED, FILMIC_CALIBRATED, END };
+    // Physical scene-linear RGB stores luminance divided by this value (cd/m^2).
+    inline constexpr float PHYSICAL_LUMINANCE_SCALE = 10000.f;
 
     // Host-assigned IDs: reuse only after destroy acknowledgement with a new generation; retire on generation exhaustion.
     template <typename Tag>
@@ -82,6 +89,7 @@ namespace sky::aurora {
         uint32_t                  descriptorSets          = 256;
         VulkanConfig              vulkan;
         bool                      enableValidation = false;
+        bool                      gpuProfiling     = false;
     };
 
     struct RendererInfo {
@@ -123,8 +131,9 @@ namespace sky::aurora {
         uint64_t sequence = 0;
     };
     struct FrameCompleted {
-        uint64_t sequence         = 0;
-        uint64_t submissionSerial = 0; // Zero for a frame with no GPU work.
+        uint64_t              sequence         = 0;
+        uint64_t              submissionSerial = 0; // Zero for a frame with no GPU work.
+        FrameGpuProfileResult gpuProfile;
     };
     // Retires all scene entities; referencing Views stop scene rendering but retain their lifetime/output.
     struct SceneDestroyed {

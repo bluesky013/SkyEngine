@@ -2,11 +2,12 @@
 // Created by Zach Lee on 2021/11/13.
 //
 
+#include <framework/world/World.h>
+
 #include <framework/serialization/JsonArchive.h>
 #include <framework/serialization/SerializationContext.h>
 #include <framework/world/ComponentFactory.h>
 #include <framework/world/TransformComponent.h>
-#include <framework/world/World.h>
 #include <framework/world/WorldDesc.h>
 #include <framework/world/WorldStreaming.h>
 #include <framework/world/WorldSubSystemRegistry.h>
@@ -154,6 +155,9 @@ namespace sky {
     {
         if (streaming)
             streaming->Tick();
+        for (auto &sys : subSystems) {
+            sys.second->PreTick(time);
+        }
         {
             SKY_PROFILE_NAME("Actors Tick")
             for (auto &actor : actors) {
@@ -267,12 +271,33 @@ namespace sky {
                 enabled = archive.LoadBool();
                 archive.End();
                 entry.enabled = enabled;
+                if (!archive.GetError().empty()) {
+                    lastError = archive.GetError();
+                    Reset();
+                    archive.End();
+                    return false;
+                }
 
                 const WorldSubSystemRegistration *registration = WorldSubSystemRegistry::Get().GetRegistration(entry.name);
                 if (registration != nullptr && registration->configType != nullptr) {
-                    archive.Start("config");
-                    entry.config = archive.LoadValueById(registration->configType->registeredId);
-                    archive.End();
+                    if (archive.Start("config")) {
+                        entry.config = archive.LoadValueById(registration->configType->registeredId);
+                        archive.End();
+                        if (!archive.GetError().empty()) {
+                            lastError = archive.GetError();
+                            Reset();
+                            archive.End();
+                            return false;
+                        }
+                    } else {
+                        entry.config = registration->makeDefaultConfig ? registration->makeDefaultConfig() : Any{};
+                        if (!entry.config.Info() || entry.config.Info()->registeredId != registration->configType->registeredId) {
+                            lastError = "Missing World subsystem config or valid default: " + name;
+                            Reset();
+                            archive.End();
+                            return false;
+                        }
+                    }
                 }
 
                 desc->subSystems.push_back(std::move(entry));
@@ -406,6 +431,9 @@ namespace sky {
         }
         actors.clear();
         actorIndex.clear();
+        for (auto &sub : subSystems) {
+            sub.second->OnWorldReset(*this);
+        }
     }
 
     void World::AddSubSystem(const Name &name, IWorldSubSystem *sys)

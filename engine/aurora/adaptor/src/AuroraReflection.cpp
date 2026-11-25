@@ -43,7 +43,22 @@ namespace sky {
             .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MAX), Any(64.f))
             .Member<&aurora::EnvironmentComponent::SetExposure, &aurora::EnvironmentComponent::GetExposure>("exposure")
             .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MIN), Any(-16.f))
-            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MAX), Any(16.f))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MAX), Any(32.f))
+            .Member<&aurora::EnvironmentComponent::SetExposureMode, &aurora::EnvironmentComponent::GetExposureMode>("exposureMode")
+            .Member<&aurora::EnvironmentComponent::SetLensTransmittance, &aurora::EnvironmentComponent::GetLensTransmittance>("lensTransmittance")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MIN), Any(0.01f))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MAX), Any(1.f))
+            .Member<&aurora::EnvironmentComponent::SetToneMap, &aurora::EnvironmentComponent::GetToneMap>("toneMap")
+            .Member<&aurora::EnvironmentComponent::SetAtmosphereMultipleScattering, &aurora::EnvironmentComponent::GetAtmosphereMultipleScattering>(
+                "atmosphereMultipleScattering")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::LABEL), Any(std::string("Atmosphere Multiple Scattering")))
+            .Member<&aurora::EnvironmentComponent::SetCloudMultipleScattering, &aurora::EnvironmentComponent::GetCloudMultipleScattering>(
+                "cloudMultipleScattering")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::LABEL), Any(std::string("Cloud Multiple Scattering")))
+            .Member<&aurora::EnvironmentComponent::SetGroundAlbedo, &aurora::EnvironmentComponent::GetGroundAlbedo>("groundAlbedo")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::LABEL), Any(std::string("Average Ground Albedo")))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MIN), Any(0.f))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MAX), Any(1.f))
             .Member<&aurora::EnvironmentComponent::SetEnabled, &aurora::EnvironmentComponent::GetEnabled>("enabled")
             .Member<&aurora::EnvironmentComponent::SetHdr, &aurora::EnvironmentComponent::GetHdr>("hdr");
     }
@@ -108,6 +123,7 @@ namespace sky {
         context->Register<aurora::DirectLightComponent>("DirectLightComponent")
             .Member<&aurora::DirectLightComponent::SetColor, &aurora::DirectLightComponent::GetColor>("color")
             .Member<&aurora::DirectLightComponent::SetIntensity, &aurora::DirectLightComponent::GetIntensity>("intensity")
+            .Member<&aurora::DirectLightComponent::SetUnit, &aurora::DirectLightComponent::GetUnit>("unit")
             .Member<&aurora::DirectLightComponent::SetCastShadow, &aurora::DirectLightComponent::GetCastShadow>("castShadow");
     }
 
@@ -117,6 +133,7 @@ namespace sky {
         context->Register<aurora::PointLightComponent>("PointLightComponent")
             .Member<&aurora::PointLightComponent::SetColor, &aurora::PointLightComponent::GetColor>("color")
             .Member<&aurora::PointLightComponent::SetIntensity, &aurora::PointLightComponent::GetIntensity>("intensity")
+            .Member<&aurora::PointLightComponent::SetUnit, &aurora::PointLightComponent::GetUnit>("unit")
             .Member<&aurora::PointLightComponent::SetRange, &aurora::PointLightComponent::GetRange>("range");
     }
 
@@ -126,6 +143,7 @@ namespace sky {
         context->Register<aurora::SpotLightComponent>("SpotLightComponent")
             .Member<&aurora::SpotLightComponent::SetColor, &aurora::SpotLightComponent::GetColor>("color")
             .Member<&aurora::SpotLightComponent::SetIntensity, &aurora::SpotLightComponent::GetIntensity>("intensity")
+            .Member<&aurora::SpotLightComponent::SetUnit, &aurora::SpotLightComponent::GetUnit>("unit")
             .Member<&aurora::SpotLightComponent::SetRange, &aurora::SpotLightComponent::GetRange>("range")
             .Member<&aurora::SpotLightComponent::SetInnerConeAngle, &aurora::SpotLightComponent::GetInnerConeAngle>("innerConeAngle")
             .Member<&aurora::SpotLightComponent::SetOuterConeAngle, &aurora::SpotLightComponent::GetOuterConeAngle>("outerConeAngle");

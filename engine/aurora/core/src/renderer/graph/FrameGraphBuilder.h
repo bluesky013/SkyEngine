@@ -41,5 +41,6 @@ namespace sky::aurora {
         bool                                  sealed = false;
         FrameGraphData                        data;
         std::weak_ptr<const FrozenFrameGraph> retired;
+        std::vector<std::shared_ptr<const void>> retained;
     };
 } // namespace sky::aurora

@@ -337,19 +337,22 @@ namespace sky::aurora {
             return fail("DEVELOPMENT shader target has no valid compiler producer identity");
         }
         key.toolchainFp = ShaderProducerFingerprint(key.producer);
-        ShaderCompileDesc inspection;
-        inspection.source = source;
-        inspection.sourcePath = request.relativePath;
-        inspection.entry = request.entry;
-        inspection.stage = request.stage;
-        inspection.target = environment.target;
-        inspection.environment = environment;
-        inspection.schema = schema;
-        inspection.variant = request.variant;
-        inspection.fileSystem = snapshot.get();
         std::vector<ShaderVariantBinding> bindings;
-        if (!compiler->InspectVariants(inspection, bindings, validation) ||
-            !CanonicalShaderVariants(request.variant, *schema, environment.target, key.variants, &validation, &bindings))
+        if (!schema->entries.empty()) {
+            ShaderCompileDesc inspection;
+            inspection.source      = source;
+            inspection.sourcePath  = request.relativePath;
+            inspection.entry       = request.entry;
+            inspection.stage       = request.stage;
+            inspection.target      = environment.target;
+            inspection.environment = environment;
+            inspection.schema      = schema;
+            inspection.variant     = request.variant;
+            inspection.fileSystem  = snapshot.get();
+            if (!compiler->InspectVariants(inspection, bindings, validation))
+                return fail(validation);
+        }
+        if (!CanonicalShaderVariants(request.variant, *schema, environment.target, key.variants, &validation, &bindings))
             return fail(validation);
         key.variantHash = HashShaderVariants(key.variants);
         const auto publishSelection = [&]() {

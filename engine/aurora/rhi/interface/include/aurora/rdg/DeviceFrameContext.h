@@ -21,6 +21,8 @@ namespace sky::aurora {
     struct FrameResourceState {
         FrameResourceBoundaryState state;
         SubmissionToken            submission;
+        // Null preserves external content declarations; an empty snapshot means no defined texels.
+        ImageContentSnapshot imageContents;
     };
     struct FrameResourceStateSnapshot {
         FrameResourceState accepted;
@@ -56,6 +58,7 @@ namespace sky::aurora {
         FrameAllocationLimits allocations;
         uint32_t              trackedResources         = 1024;
         uint32_t              trackedImageSubresources = MAX_FRAME_IMAGE_SUBRESOURCES;
+        bool                  gpuProfiling             = false;
     };
 
     // The coordinator serializes calls; Device must outlive its context, slices, plans and recordings.

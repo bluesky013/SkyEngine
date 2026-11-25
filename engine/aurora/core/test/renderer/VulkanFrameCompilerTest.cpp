@@ -798,7 +798,7 @@ TEST_P(VulkanFrameCompilerFixture, BindingGroupsReuseDescriptorsWhileDynamicOffs
     for (uint32_t scenario = 0; scenario < 3; ++scenario) {
         const bool         dynamic      = scenario == 1;
         const bool         changedRange = scenario == 2;
-        Shader::Descriptor descriptor;
+        Shader::Descriptor descriptor{};
         descriptor.cs              = function.Get();
         descriptor.bindingPolicies = ComputeUniformPolicies(dynamic);
         auto shader                = ShaderPtr(device->CreateShader(descriptor));

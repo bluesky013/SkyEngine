@@ -50,12 +50,12 @@ namespace sky::aurora {
         Fence     *CreateFence(const Fence::Descriptor &desc) override;
         Semaphore *CreateSema(const Semaphore::Descriptor &desc) override;
 
-        Buffer          *CreateBuffer(const Buffer::Descriptor &desc) override;
-        Image           *CreateImage(const Image::Descriptor &desc) override;
-        Sampler         *CreateSampler(const Sampler::Descriptor &desc) override;
-        ResourceGroup   *CreateResourceGroup(const ResourceGroup::Descriptor &desc) override;
-        DescriptorHeap  *CreateDescriptorHeap(const DescriptorHeap::Descriptor &desc) override;
-        SwapChain       *CreateSwapChain(const SwapChain::Descriptor &desc) override;
+        Buffer         *CreateBuffer(const Buffer::Descriptor &desc) override;
+        Image          *CreateImage(const Image::Descriptor &desc) override;
+        Sampler        *CreateSampler(const Sampler::Descriptor &desc) override;
+        ResourceGroup  *CreateResourceGroup(const ResourceGroup::Descriptor &desc) override;
+        DescriptorHeap *CreateDescriptorHeap(const DescriptorHeap::Descriptor &desc) override;
+        SwapChain      *CreateSwapChain(const SwapChain::Descriptor &desc) override;
 
         ShaderFunction   *CreateShaderFunction(const ShaderFunction::Descriptor &desc) override;
         Shader           *CreateShader(const Shader::Descriptor &desc) override;
@@ -67,7 +67,7 @@ namespace sky::aurora {
         DeviceFrameContext *CreateFrameContext(const DeviceFrameContextInitInfo &info) override;
         DirectFrameContext *CreateDirectFrameContext(const DeviceFrameContextInitInfo &info) override;
 
-        Queue       *GetQueue(QueueType type) override;
+        D3D12Queue  *GetQueue(QueueType type) override;
         CommandPool *CreateCommandPool(QueueType type) override;
 
         const D3D12Functions &GetFunctions() const noexcept

@@ -15,7 +15,7 @@ namespace sky::aurora {
         bool ColorFormat(PixelFormat format)
         {
             return format == PixelFormat::RGBA8_UNORM || format == PixelFormat::RGBA8_SRGB || format == PixelFormat::BGRA8_UNORM ||
-                   format == PixelFormat::BGRA8_SRGB || format == PixelFormat::RGBA16_SFLOAT;
+                   format == PixelFormat::BGRA8_SRGB || format == PixelFormat::RGBA16_SFLOAT || format == PixelFormat::RGBA32_SFLOAT;
         }
         bool Overlaps(const std::vector<Range> &ranges, Range requested)
         {
@@ -157,6 +157,8 @@ namespace sky::aurora {
         if (auto error = ValidateImageBoundaryState(image.final, count, true))
             return *error;
         const bool partial = !image.initializedRanges.empty() || !image.initializedRegions.empty();
+        if (image.initializedContents && (image.initialized || partial || image.transient))
+            return Invalid("Normalized image contents exclude other initialization declarations");
         if ((partial && image.initialized) || ((image.initialized || partial) && (image.transient || image.initial == ImageLayout::UNDEFINED)))
             return Invalid("Invalid image initialization declaration");
         ResolvedImageContents result;
@@ -176,6 +178,19 @@ namespace sky::aurora {
             result.expandedRanges += ranges;
             return true;
         };
+        if (image.initializedContents) {
+            const auto &ranges = *image.initializedContents;
+            if (ranges.size() > rangeBudget || !reserveRanges(static_cast<uint32_t>(ranges.size())))
+                return Invalid("Initial image content range budget exceeded");
+            uint64_t previousEnd = 0;
+            for (size_t i = 0; i < ranges.size(); ++i) {
+                const auto range = ranges[i];
+                if (range.begin >= range.end || range.end > offsets.back() || (i && range.begin <= previousEnd))
+                    return Invalid("Invalid normalized image content range");
+                previousEnd = range.end;
+            }
+            result.ranges = ranges;
+        }
         if (image.initialized) {
             if (!reserveRanges(1))
                 return Invalid("Initial image content range budget exceeded");
@@ -194,11 +209,11 @@ namespace sky::aurora {
                 result.ranges.push_back({offsets[first], offsets[first + range.levels]});
             }
         }
-        if (!image.initializedRegions.empty() &&
-            (desc.imageType != ImageType::IMAGE_2D ||
-             (desc.format != PixelFormat::RGBA8_UNORM && desc.format != PixelFormat::RGBA8_SRGB && desc.format != PixelFormat::RGBA16_SFLOAT) ||
-             desc.extent.depth != 1 || desc.samples != SampleCount::X1))
-            return FrameError{FrameErrorCode::UNSUPPORTED, "Partial image contents require single-sample RGBA8/RGBA16_FLOAT 2D images"};
+        if (!image.initializedRegions.empty() && (desc.imageType != ImageType::IMAGE_2D ||
+                                                  (desc.format != PixelFormat::RGBA8_UNORM && desc.format != PixelFormat::RGBA8_SRGB &&
+                                                   desc.format != PixelFormat::RGBA16_SFLOAT && desc.format != PixelFormat::RGBA32_SFLOAT) ||
+                                                  desc.extent.depth != 1 || desc.samples != SampleCount::X1))
+            return FrameError{FrameErrorCode::UNSUPPORTED, "Partial image contents require single-sample RGBA8/RGBA16_FLOAT/RGBA32_FLOAT 2D images"};
         for (const auto &region : image.initializedRegions) {
             if (region.mip >= desc.mipLevels || region.layer >= desc.arrayLayers)
                 return Invalid("Invalid initialized image region subresource");
@@ -631,18 +646,19 @@ namespace sky::aurora {
                     if (desc.imageType != ImageType::IMAGE_2D ||
                         (image.image.IsBorrowed() ? !ColorFormat(desc.format)
                                                   : (desc.format != PixelFormat::RGBA8_UNORM && desc.format != PixelFormat::RGBA8_SRGB &&
-                                                     desc.format != PixelFormat::RGBA16_SFLOAT && desc.format != PixelFormat::D32)) ||
+                                                     desc.format != PixelFormat::RGBA16_SFLOAT && desc.format != PixelFormat::RGBA32_SFLOAT &&
+                                                     desc.format != PixelFormat::D32)) ||
                         desc.extent.depth != 1)
-                        return WithImage(FrameError{FrameErrorCode::UNSUPPORTED, "Only RGBA8/RGBA16_FLOAT/D32 2D images are supported"},
+                        return WithImage(FrameError{FrameErrorCode::UNSUPPORTED, "Only RGBA8/RGBA16_FLOAT/RGBA32_FLOAT/D32 2D images are supported"},
                                          {graph.GetId(), static_cast<uint32_t>(i)});
                     if (desc.samples != SampleCount::X1 &&
                         ((desc.samples != SampleCount::X2 && desc.samples != SampleCount::X4 && desc.samples != SampleCount::X8) ||
-                         desc.mipLevels != 1 || desc.memory != MemoryType::GPU_ONLY || desc.viewUsage ||
+                         desc.format == PixelFormat::RGBA32_SFLOAT || desc.mipLevels != 1 || desc.memory != MemoryType::GPU_ONLY || desc.viewUsage ||
                          desc.usage !=
                              ImageUsageFlags(desc.format == PixelFormat::D32 ? ImageUsageFlagBit::DEPTH_STENCIL : ImageUsageFlagBit::RENDER_TARGET)))
-                        return WithImage(
-                            FrameError{FrameErrorCode::UNSUPPORTED, "MSAA requires 2/4/8-sample RGBA8 color or D32 depth storage with one mip"},
-                            {graph.GetId(), static_cast<uint32_t>(i)});
+                        return WithImage(FrameError{FrameErrorCode::UNSUPPORTED,
+                                                    "MSAA requires 2/4/8-sample RGBA8/RGBA16_FLOAT color or D32 depth storage with one mip"},
+                                         {graph.GetId(), static_cast<uint32_t>(i)});
                     for (size_t j = 0; j < i; ++j)
                         if (image.image && data.images[j].image.Get() == image.image.Get())
                             return WithImage(Invalid("Duplicate physical image import"), {graph.GetId(), static_cast<uint32_t>(i)});
@@ -930,14 +946,14 @@ namespace sky::aurora {
                     region.imageExtent.height > height - region.imageOffset.y)
                     return WithImage(Invalid("Invalid image copy extent/offset"), copy.image, view);
                 if (desc.samples != SampleCount::X1 ||
-                    (desc.format != PixelFormat::RGBA8_UNORM && desc.format != PixelFormat::RGBA8_SRGB &&
-                     desc.format != PixelFormat::RGBA16_SFLOAT) ||
+                    (desc.format != PixelFormat::RGBA8_UNORM && desc.format != PixelFormat::RGBA8_SRGB && desc.format != PixelFormat::RGBA16_SFLOAT &&
+                     desc.format != PixelFormat::RGBA32_SFLOAT) ||
                     subresource.layers != 1 || (subresource.aspectMask && subresource.aspectMask != AspectFlagBit::COLOR_BIT))
-                    return FrameError{FrameErrorCode::UNSUPPORTED, "Image copies require one RGBA8/RGBA16_FLOAT color mip/layer"};
+                    return FrameError{FrameErrorCode::UNSUPPORTED, "Image copies require one RGBA8/RGBA16_FLOAT/RGBA32_FLOAT color mip/layer"};
                 if ((region.bufferRowLength && region.bufferRowLength < region.imageExtent.width) ||
                     (region.bufferImageHeight && region.bufferImageHeight < region.imageExtent.height))
                     return WithImage(Invalid("Image copy buffer pitch is smaller than the rectangle"), copy.image, view);
-                const uint32_t texelBytes = desc.format == PixelFormat::RGBA16_SFLOAT ? 8 : 4;
+                const uint32_t texelBytes = GetImageFormatInfo(desc.format).blockSize;
                 const uint64_t rowBytes   = uint64_t(region.imageExtent.width) * texelBytes;
                 const uint64_t rowPitch   = uint64_t(region.bufferRowLength ? region.bufferRowLength : region.imageExtent.width) * texelBytes;
                 if (rowPitch > INT32_MAX)
@@ -1232,6 +1248,7 @@ namespace sky::aurora {
                 FrameGraphAnalysis result;
                 result.bufferLifetimes.resize(data.buffers.size());
                 result.imageLifetimes.resize(data.images.size());
+                result.finalImageContents.resize(data.images.size());
                 result.passResourceUses.resize(data.passes.size());
                 auto touch = [&](uint32_t resource, uint32_t pass) {
                     auto &lifetime = resource < imageBase ? result.bufferLifetimes[resource] : result.imageLifetimes[resource - imageBase];
@@ -1265,9 +1282,19 @@ namespace sky::aurora {
                 for (uint32_t i = 0; i < data.buffers.size(); ++i)
                     if (used[i])
                         result.usedBuffers.push_back(i);
-                for (uint32_t i = 0; i < data.images.size(); ++i)
-                    if (used[imageBase + i])
-                        result.usedImages.push_back(i);
+                uint32_t remainingRanges = MAX_FRAME_IMAGE_INITIAL_RANGES;
+                for (uint32_t i = 0; i < data.images.size(); ++i) {
+                    if (!used[imageBase + i])
+                        continue;
+                    result.usedImages.push_back(i);
+                    if (data.images[i].transient)
+                        continue;
+                    auto &ranges = defined[imageBase + i];
+                    if (ranges.size() > remainingRanges)
+                        return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Final image content range budget exceeded"};
+                    remainingRanges -= static_cast<uint32_t>(ranges.size());
+                    result.finalImageContents[i] = std::make_shared<const std::vector<ImageContentSpan>>(std::move(ranges));
+                }
                 return result;
             }
 
@@ -1293,8 +1320,9 @@ namespace sky::aurora {
     {
         if (image.imageType != ImageType::IMAGE_2D || (!ColorFormat(image.format) && image.format != PixelFormat::D32) ||
             (image.samples != SampleCount::X1 &&
-             (image.mipLevels != 1 || (image.samples != SampleCount::X2 && image.samples != SampleCount::X4 && image.samples != SampleCount::X8))))
-            return FrameError{FrameErrorCode::UNSUPPORTED, "Raster attachments require supported RGBA8/D32 2D samples"};
+             (image.format == PixelFormat::RGBA32_SFLOAT || image.mipLevels != 1 ||
+              (image.samples != SampleCount::X2 && image.samples != SampleCount::X4 && image.samples != SampleCount::X8))))
+            return FrameError{FrameErrorCode::UNSUPPORTED, "Raster attachments require supported RGBA8/RGBA16_FLOAT/RGBA32_FLOAT/D32 2D samples"};
         if (!image.extent.width || !image.extent.height || image.extent.depth != 1 || view.mip >= image.mipLevels || view.mip >= 32 ||
             view.layer >= image.arrayLayers || uint64_t(image.mipLevels) * image.arrayLayers > MAX_FRAME_IMAGE_SUBRESOURCES)
             return Invalid("Invalid raster attachment view range");
@@ -1306,9 +1334,9 @@ namespace sky::aurora {
     {
         if ((input.type != ImageViewType::VIEW_2D && input.type != ImageViewType::VIEW_2D_ARRAY) || image.imageType != ImageType::IMAGE_2D ||
             (image.format != PixelFormat::RGBA8_UNORM && image.format != PixelFormat::RGBA8_SRGB && image.format != PixelFormat::RGBA16_SFLOAT &&
-             image.format != PixelFormat::D32) ||
+             image.format != PixelFormat::RGBA32_SFLOAT && image.format != PixelFormat::D32) ||
             image.samples != SampleCount::X1 || !image.usage.TestBit(ImageUsageFlagBit::SAMPLED))
-            return FrameError{FrameErrorCode::UNSUPPORTED, "Raster sampling requires RGBA8/RGBA16_FLOAT/D32 2D/2D-array views"};
+            return FrameError{FrameErrorCode::UNSUPPORTED, "Raster sampling requires RGBA8/RGBA16_FLOAT/RGBA32_FLOAT/D32 2D/2D-array views"};
         return NormalizeImageView(input, image, "Invalid sampled image view range");
     }
     bool IsRasterResourceSupported(const ShaderResource &resource) noexcept

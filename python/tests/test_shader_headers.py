@@ -19,6 +19,14 @@ AURORA_SHADER_PASS(test::toon, ToonPass, RESOURCES)
 #undef FIELDS
 '''
 
+CONSTANTS = '''#pragma once
+#include <cstdint>
+namespace test::shared {
+inline constexpr uint32_t VECTOR_COUNT = 16;
+inline constexpr uint32_t FOG_SLOT = 11;
+}
+'''
+
 
 def module(root, source=SOURCE):
     (root / 'Pass.h').write_text(source, encoding='utf-8')
@@ -30,6 +38,64 @@ def module(root, source=SOURCE):
 
 
 class ShaderHeaderExportTest(unittest.TestCase):
+    def test_shared_constants_export_without_cpp_dependencies(self):
+        text, error = HEADERS.render_declaration(CONSTANTS, 'shared/Layout.h')
+        self.assertEqual(error, '')
+        self.assertIn('static const uint VECTOR_COUNT = 16;', text)
+        self.assertIn('static const uint FOG_SLOT = 11;', text)
+        self.assertNotIn('namespace', text)
+        self.assertNotIn('#include', text)
+        for invalid in [CONSTANTS.replace('= 16;', '= -1;'),
+                        CONSTANTS.replace('= 16;', '= 016;'),
+                        CONSTANTS.replace('= 16;', '= 4294967296;'),
+                        CONSTANTS.replace('= 16;', '= FOG_SLOT + 1;'),
+                        CONSTANTS.replace('FOG_SLOT', 'VECTOR_COUNT')]:
+            with self.subTest(invalid=invalid):
+                self.assertTrue(HEADERS.render_declaration(invalid, 'shared/Layout.h')[1])
+
+    def test_imported_array_length_requires_accessible_valid_constant(self):
+        source = SOURCE.replace('#pragma once', '#pragma once\n#include <shared/Layout.h>')
+        source = source.replace('colors, 2', 'colors, ::test::shared::VECTOR_COUNT')
+        constants, error = HEADERS.parse_constants(CONSTANTS)
+        self.assertEqual(error, '')
+        text, error = HEADERS.render_declaration(source, 'toon/Pass.h', imports={'shared/Layout.h': constants})
+        self.assertEqual(error, '')
+        self.assertIn('#include <shared/Layout.slangh>', text)
+        self.assertIn('float4 colors[VECTOR_COUNT];', text)
+        self.assertIn('inaccessible', HEADERS.render_declaration(source, 'toon/Pass.h')[1])
+        conflict = source.replace('#include <shared/Layout.h>', '#include <shared/Layout.h>\n#include <other/Layout.h>')
+        self.assertIn('Conflicting imported', HEADERS.render_declaration(
+            conflict, 'toon/Pass.h', imports={'shared/Layout.h': constants, 'other/Layout.h': constants})[1])
+        for value in ['0', '4097']:
+            invalid, error = HEADERS.parse_constants(CONSTANTS.replace('= 16;', '= ' + value + ';'))
+            self.assertEqual(error, '')
+            self.assertIn('bounded FLOAT4', HEADERS.render_declaration(source, 'toon/Pass.h', imports={'shared/Layout.h': invalid})[1])
+
+    def test_cross_owner_constant_imports_use_declared_dependencies(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            provider = root / 'provider'
+            consumer = root / 'consumer'
+            provider.mkdir()
+            consumer.mkdir()
+            config, _ = module(consumer, SOURCE.replace('#pragma once', '#pragma once\n#include <shared/Layout.h>')
+                               .replace('colors, 2', 'colors, ::test::shared::VECTOR_COUNT'))
+            (provider / 'Layout.h').write_text(CONSTANTS, encoding='utf-8')
+            shared = provider / 'resources.json'
+            shared.write_text(json.dumps({'resources': {'owner': 'shared', 'roots': [
+                {'kind': 'shader', 'path': 'assets/shaders', 'exports': [
+                    {'source': 'Layout.h', 'include': 'shared/Layout.h'}]}]}}), encoding='utf-8')
+            self.assertIn('inaccessible', HEADERS.export_headers([shared, config], False))
+            self.assertFalse((provider / 'assets').exists())
+            data = json.loads(config.read_text())
+            data['resources']['roots'][0]['dependencies'] = ['shared']
+            config.write_text(json.dumps(data))
+            self.assertEqual(HEADERS.export_headers([config, shared], False), '')
+            self.assertEqual(HEADERS.export_headers([shared, config], True), '')
+            (provider / 'Layout.h').write_text(CONSTANTS.replace('= 16;', '= 17;'), encoding='utf-8')
+            self.assertIn('stale', HEADERS.export_headers([shared, config], True))
+            self.assertEqual(HEADERS.export_headers([shared, config], False), '')
+
     def test_real_aurora_declarations_export_without_cpp_or_slang(self):
         exports, error = HEADERS.prepare_exports(REPO / 'engine/aurora/resources.json')
         self.assertEqual(error, '')
@@ -50,6 +116,18 @@ class ShaderHeaderExportTest(unittest.TestCase):
         self.assertIn('#if !AURORA_TARGET_MSL\n    : register(t2, space1)\n#endif\n;', lighting)
         self.assertNotIn('AURORA_SHADER_PASS', lighting)
         self.assertNotIn('#include', lighting)
+
+    def test_medium_passes_share_the_aurora_layout_export(self):
+        configs = [REPO / ('engine/' + name + '/resources.json') for name in ('aurora', 'particle', 'weather')]
+        found = {}
+        for config in configs:
+            exports, error = HEADERS.prepare_exports(config, configs)
+            self.assertEqual(error, '')
+            found.update({name.rsplit('/', 1)[-1]: text for _, name, text in exports})
+        for name in ('SceneEnvironmentPass.h', 'SceneSkyProbePass.h', 'EnvironmentPass.h', 'ParticleSpritePass.h'):
+            self.assertIn('#include <aurora/shader/SceneMediumLayout.slangh>', found[name])
+            self.assertIn('[SCENE_MEDIUM_VECTOR_COUNT];', found[name])
+        self.assertIn('static const uint SCENE_MEDIUM_VECTOR_COUNT = 16;', found['SceneMediumLayout.h'])
 
     def test_owner_identity_is_independent_of_short_names_and_target_registers(self):
         first, error = HEADERS.render_declaration(SOURCE, 'first/Pass.h')
@@ -148,6 +226,44 @@ class ShaderHeaderExportTest(unittest.TestCase):
                 subprocess.run(['cmake', '--build', str(build), '--target', target], check=True, capture_output=True)
             self.assertTrue(output.is_file())
             self.assertEqual(HEADERS.export_headers([config], True), '')
+
+    def test_cmake_owner_exports_resolve_later_registered_context_without_writing_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            consumer = root / 'consumer'
+            provider = root / 'shared provider'
+            consumer.mkdir()
+            provider.mkdir()
+            config, output = module(consumer, SOURCE.replace('#pragma once', '#pragma once\n#include <shared/Layout.h>')
+                                    .replace('colors, 2', 'colors, ::test::shared::VECTOR_COUNT'))
+            data = json.loads(config.read_text())
+            data['resources']['roots'][0]['dependencies'] = ['shared']
+            config.write_text(json.dumps(data))
+            (provider / 'Layout.h').write_text(CONSTANTS, encoding='utf-8')
+            shared = provider / 'resources.json'
+            shared.write_text(json.dumps({'resources': {'owner': 'shared', 'roots': [
+                {'kind': 'shader', 'path': 'assets/shaders', 'exports': [
+                    {'source': 'Layout.h', 'include': 'shared/Layout.h'}]}]}}), encoding='utf-8')
+            shared_output = provider / 'assets/shaders/shared/Layout.slangh'
+            self.assertEqual(HEADERS.export_headers([config], False, [shared]), '')
+            self.assertTrue(output.is_file())
+            self.assertFalse(shared_output.exists())
+            self.assertEqual(HEADERS.export_headers([config], True, [shared, config]), '')
+            helper = (REPO / 'cmake/module_resources.cmake').as_posix()
+            (root / 'CMakeLists.txt').write_text(
+                'cmake_minimum_required(VERSION 3.20)\nproject(ImportedHeaderExport NONE)\n'
+                f'include("{helper}")\n'
+                'sky_register_module_resources(CONFIG "${CMAKE_CURRENT_SOURCE_DIR}/consumer/plugin.json")\n'
+                'sky_register_module_resources(CONFIG "${CMAKE_CURRENT_SOURCE_DIR}/shared provider/resources.json")\n')
+            build = root / 'build'
+            subprocess.run(['cmake', '-S', str(root), '-B', str(build)], check=True, capture_output=True)
+            subprocess.run(['cmake', '--build', str(build), '--target', 'ShaderHeaders.toon.Update'], check=True, capture_output=True)
+            self.assertFalse(shared_output.exists())
+            for target in ('ShaderHeaders.shared.Update', 'ShaderHeaders.Check', 'clean'):
+                subprocess.run(['cmake', '--build', str(build), '--target', target], check=True, capture_output=True)
+            self.assertTrue(output.is_file())
+            self.assertTrue(shared_output.is_file())
+            self.assertEqual(HEADERS.export_headers([config, shared], True), '')
 
 
 if __name__ == '__main__':

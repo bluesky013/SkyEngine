@@ -19,7 +19,11 @@ namespace sky::aurora {
         ~D3D12Sampler() override = default;
         const Device *GetDevice() const noexcept override;
 
-        bool Init(const Descriptor &desc);
+        bool              Init(const Descriptor &desc);
+        const Descriptor *GetDescriptor() const noexcept override
+        {
+            return &descriptor;
+        }
 
         const D3D12_SAMPLER_DESC &GetNativeDesc() const
         {
@@ -28,6 +32,7 @@ namespace sky::aurora {
 
     private:
         D3D12Device       &device;
+        Descriptor         descriptor;
         D3D12_SAMPLER_DESC samplerDesc = {};
     };
 

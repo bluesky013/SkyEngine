@@ -10,9 +10,8 @@
 
 namespace sky::editor {
 
-    // Default widget for the generic leaf kinds: Bool, Integer, Float, String,
-    // Enum (dropdown) and Vector (N float components). Registered under all of
-    // those kinds; specialized widgets (Color/Rotation/Asset) take precedence.
+    // Default widget for generic scalar, enum and floating-point vector fields.
+    // Specialized Color/Rotation/Asset widgets take precedence.
     class GenericReflectedWidget : public ReflectedWidget {
     public:
         PropertyEditorKind Kind() const override
@@ -34,8 +33,8 @@ namespace sky::editor {
         sky::ui::UIRect SliderRect(const sky::ui::UIRect &control) const;
         sky::ui::UIRect VectorCell(const UiMetrics &metrics, const sky::ui::UIRect &control, int index, int count) const;
         float           Fraction(float x, float left, float right) const;
-        static float    ReadComponent(const PropertyField &field, int index);
-        bool            WriteComponent(ReflectedWidgetHost &host, PropertyField &field, int index, float value);
+        static double   ReadComponent(const PropertyField &field, int index);
+        bool            WriteComponent(ReflectedWidgetHost &host, PropertyField &field, int index, const Any &value);
         void            BeginScalarTextEdit(ReflectedWidgetHost &host, PropertyField &field);
 
         PropertyField  *dragField = nullptr;

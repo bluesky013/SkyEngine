@@ -1,5 +1,5 @@
 // Generated from aurora/pipeline/TextureToScreenPass.h; do not edit.
-// Inputs: 36f31dc07f70b8f28a9bf6f2dd806537d732124c44d133c47df42d7d08127b50; exporter: 8a7316ef4656c95d42f78560db00554c54561334746711449c509d1dbc53907c
+// Inputs: 36f31dc07f70b8f28a9bf6f2dd806537d732124c44d133c47df42d7d08127b50; exporter: ee42e0a2c193b06c9b0503fea4a45b1fe22818f0143090d748b907c5ae7d1a91
 #pragma once
 
 #ifndef AURORA_DECLARATION_ATTRIBUTES

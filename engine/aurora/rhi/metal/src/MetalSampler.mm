@@ -68,7 +68,10 @@ namespace sky::aurora {
             return false;
         }
 
-        sampler = (__bridge_retained void *)nativeSampler;
+        sampler                     = (__bridge_retained void *)nativeSampler;
+        descriptor                  = desc;
+        descriptor.anisotropyEnable = anisotropyEnabled;
+        descriptor.maxAnisotropy    = static_cast<float>(samplerDesc.maxAnisotropy);
         return true;
     }
 

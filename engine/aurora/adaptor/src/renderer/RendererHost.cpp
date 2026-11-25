@@ -8,15 +8,27 @@
 #include <aurora/pipeline/SceneRenderFeature.h>
 #include <framework/interface/Interface.h>
 #include <framework/platform/PlatformBase.h>
+#include <utility>
 
 namespace sky::aurora {
     std::optional<RendererError>
     RegisterScenePass(FramePacket &packet, RenderFeatureId id, std::shared_ptr<ShaderFileSystem> sources, FileSystemPtr products)
     {
+        return RegisterScenePass(packet, id, std::move(sources), std::move(products), {});
+    }
+    std::optional<RendererError> RegisterScenePass(FramePacket                      &packet,
+                                                   RenderFeatureId                   id,
+                                                   std::shared_ptr<ShaderFileSystem> sources,
+                                                   FileSystemPtr                     products,
+                                                   const SceneEnvironmentQuality    &quality)
+    {
         if (!id.IsValid())
             return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Scene pass registration requires a feature ID"};
+        if (const auto error = ValidateSceneEnvironmentQuality(quality))
+            return error;
         const Name name("aurora.scene");
-        packet.featureCommands.push_back(RegisterRenderFeature{id, name, CreateSceneRenderFeature(name, std::move(sources), std::move(products))});
+        packet.featureCommands.push_back(
+            RegisterRenderFeature{id, name, CreateSceneRenderFeature(name, std::move(sources), std::move(products), quality)});
         return {};
     }
     RendererHost::RendererHost() = default;

@@ -365,6 +365,63 @@ TEST_P(FrameTransient, CacheBudgetNeverEvictsBorrowedObjectsAndFailureRollsBackP
     EXPECT_EQ(tiny.GetStats().allocations, 1u);
 }
 
+TEST_P(FrameTransient, Float32ImageBudgetAndMipLayerCopyRetainHdrValues)
+{
+    constexpr uint64_t    imageBytes = (4 * 4 + 2 * 2) * 2 * 16;
+    std::array<float, 16> expected{};
+    for (uint32_t i = 0; i < expected.size(); ++i)
+        expected[i] = i % 4 == 0 ? 100000.f + i : i % 4 == 1 ? -3.f : i % 4 == 2 ? 0.125f : 1.f;
+    auto source = Host(true, sizeof(expected)), output = Host(false, sizeof(expected));
+    ASSERT_TRUE(source && output);
+    auto *upload = source->Map();
+    ASSERT_TRUE(upload);
+    std::memcpy(upload, expected.data(), sizeof(expected));
+    source->UnMap();
+
+    FrameGraphBuilder builder;
+    const auto        input = Import(builder, source, true), result = Import(builder, output, false);
+    auto              desc = ImageDesc();
+    desc.format            = PixelFormat::RGBA32_SFLOAT;
+    desc.extent            = {4, 4, 1};
+    desc.mipLevels         = 2;
+    desc.arrayLayers       = 2;
+    const auto      image  = std::get<GraphImageHandle>(builder.CreateTransient(desc));
+    BufferImageCopy region;
+    region.imageExtent = {2, 2, 1};
+    region.subRange    = {1, 1, 1, AspectFlagBit::COLOR_BIT};
+    builder.Copy({input, image, region});
+    builder.Copy({result, image, region, ImageCopyDirection::IMAGE_TO_BUFFER});
+    builder.Export({result, 0, sizeof(expected)});
+    const auto graph    = Freeze(builder);
+    const auto analyzed = AnalyzeFrameGraph(*graph);
+    ASSERT_TRUE(std::holds_alternative<FrameGraphAnalysis>(analyzed));
+    const auto        &analysis = std::get<FrameGraphAnalysis>(analyzed);
+    FrameTransientPool tooSmall(*device, {1, imageBytes - 1});
+    const auto         rejected = tooSmall.Acquire(graph->GetData(), analysis, info.deviceEpoch);
+    ASSERT_TRUE(std::holds_alternative<FrameError>(rejected));
+    EXPECT_EQ(std::get<FrameError>(rejected).code, FrameErrorCode::OUT_OF_MEMORY);
+    EXPECT_EQ(tooSmall.GetStats().allocations, 0u);
+    FrameTransientPool exact(*device, {1, imageBytes});
+    auto               allocated = exact.Acquire(graph->GetData(), analysis, info.deviceEpoch);
+    ASSERT_TRUE(std::holds_alternative<FrameResourceBindings>(allocated));
+    EXPECT_EQ(exact.GetStats().bytes, imageBytes);
+    allocated = FrameError{};
+    EXPECT_EQ(exact.GetStats().borrowed, 0u);
+
+    auto plan = Compile(*context, Begin(*context), graph);
+    ASSERT_TRUE(plan);
+    auto recording = Record(std::move(plan));
+    ASSERT_TRUE(recording);
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recording)));
+    Complete();
+    auto *read = output->Map();
+    ASSERT_TRUE(read);
+    std::array<float, 16> actual{};
+    std::memcpy(actual.data(), read, sizeof(actual));
+    output->UnMap();
+    EXPECT_EQ(actual, expected);
+}
+
 TEST_P(FrameTransient, TransientColorAndDepthClearSurviveReuse)
 {
     auto              output = Host(false);

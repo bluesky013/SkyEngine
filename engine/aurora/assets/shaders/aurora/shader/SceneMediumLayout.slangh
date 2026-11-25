@@ -1,0 +1,23 @@
+// Generated from aurora/shader/SceneMediumLayout.h; do not edit.
+// Inputs: a1315bce2d658371f23eb045637ecca85c70416f9d8f9a737786b45eceaa6771; exporter: ee42e0a2c193b06c9b0503fea4a45b1fe22818f0143090d748b907c5ae7d1a91
+#pragma once
+
+static const uint SCENE_MEDIUM_RAYLEIGH_SLOT = 0;
+static const uint SCENE_MEDIUM_MIE_SLOT = 1;
+static const uint SCENE_MEDIUM_ATMOSPHERE_SLOT = 2;
+static const uint SCENE_MEDIUM_FOG_SCATTERING_SLOT = 3;
+static const uint SCENE_MEDIUM_CLOUD_LAYER_SLOT = 4;
+static const uint SCENE_MEDIUM_CLOUD_SCATTERING_SLOT = 5;
+static const uint SCENE_MEDIUM_CLOUD_MOTION_SLOT = 6;
+static const uint SCENE_MEDIUM_SUN_DIRECTION_SLOT = 7;
+static const uint SCENE_MEDIUM_SUN_RADIANCE_SLOT = 8;
+static const uint SCENE_MEDIUM_MOON_DIRECTION_SLOT = 9;
+static const uint SCENE_MEDIUM_MOON_RADIANCE_SLOT = 10;
+static const uint SCENE_MEDIUM_HEIGHT_FOG_SLOT = 11;
+static const uint SCENE_MEDIUM_FOG_COLOR_SLOT = 12;
+static const uint SCENE_MEDIUM_CLOUD_COLOR_SLOT = 13;
+static const uint SCENE_MEDIUM_SKY_RADIANCE_SLOT = 14;
+static const uint SCENE_MEDIUM_LIGHTING_CACHE_SLOT = 15;
+static const uint SCENE_MEDIUM_VECTOR_COUNT = 16;
+static const uint SCENE_MEDIUM_CLOUD_MOTION_PERIOD = 4096;
+static const uint CLOUD_SCATTERING_MAX_OPTICAL_DEPTH = 160;

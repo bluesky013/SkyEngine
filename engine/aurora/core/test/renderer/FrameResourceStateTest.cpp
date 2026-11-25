@@ -4,6 +4,7 @@
 
 #include "GpuTestSupport.h"
 
+#include "graph/FrameComposer.h"
 #include "graph/FrameGraphBuilder.h"
 #include <D3D12Device.h>
 #include <aurora/rdg/DeviceFrameContext.h>
@@ -481,6 +482,113 @@ TEST_P(ResourceStates, FailedCompletionInvalidatesTheEpochWithoutReleasingPins)
 
 INSTANTIATE_TEST_SUITE_P(NativeCompilers, ResourceStates, testing::Values(0u, 1u, 2u));
 
+TEST_P(ResourceStates, PersistentImageReadinessFollowsAcceptedSubmissionAcrossGraphs)
+{
+    ASSERT_TRUE(Ok(context->UntrackResource(FrameResource{image.image.GetOwned()})));
+    FrameBuildInputs inputs;
+    inputs.lease = Begin();
+    FrameGraphBuilder builder;
+    FrameComposer     composer(*device, *context, builder, inputs);
+    Image::Descriptor descriptor;
+    descriptor.format = PixelFormat::RGBA8_UNORM;
+    descriptor.extent = {4, 4, 1};
+    descriptor.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::SAMPLED;
+    auto created      = composer.CreatePersistentImage(descriptor);
+    ASSERT_TRUE(std::holds_alternative<FramePersistentImage>(created));
+    const auto persistent = std::move(std::get<FramePersistentImage>(created));
+    const auto imported   = composer.ImportPersistentImage(persistent);
+    ASSERT_TRUE(std::holds_alternative<FrameImportedImage>(imported));
+    const auto first = std::get<FrameImportedImage>(imported);
+    EXPECT_FALSE(first.initialized);
+    FrameRasterPass pass;
+    pass.color = first.image;
+    ASSERT_TRUE(Ok(composer.Raster(pass)));
+    ASSERT_TRUE(Ok(composer.Export(first.image)));
+    const auto graph = Freeze(builder);
+    ASSERT_TRUE(graph);
+    const auto nativeImage = graph->GetData().images.front().image.GetOwned();
+    auto       recorded    = Record(Compile(inputs.lease, graph));
+    ASSERT_TRUE(recorded);
+    EXPECT_EQ(State(FrameResource{nativeImage}).accepted.submission.serial, 0u);
+    const auto token = Submit(std::move(recorded));
+    ASSERT_NE(token.serial, 0u);
+    EXPECT_EQ(State(FrameResource{nativeImage}).completed.submission.serial, 0u);
+
+    inputs.lease = Begin();
+    FrameGraphBuilder nextBuilder;
+    FrameComposer     next(*device, *context, nextBuilder, inputs);
+    const auto        reused = next.ImportPersistentImage(persistent);
+    ASSERT_TRUE(std::holds_alternative<FrameImportedImage>(reused));
+    const auto second = std::get<FrameImportedImage>(reused);
+    EXPECT_TRUE(second.initialized);
+    EXPECT_NE(second.image.graph, first.image.graph);
+    const auto nextGraph = Freeze(nextBuilder);
+    ASSERT_TRUE(nextGraph);
+    EXPECT_EQ(nextGraph->GetData().images.front().initial, ImageBoundaryState{ImageLayout::SHADER_READ_ONLY});
+    ASSERT_TRUE(Ok(context->DiscardUnsubmitted(inputs.lease)));
+    EXPECT_EQ(CompleteOne().token, token);
+}
+
+TEST_P(ResourceStates, PersistentImageDiscardAndEncodingFailureDoNotPublishInitialization)
+{
+    ASSERT_TRUE(Ok(context->UntrackResource(FrameResource{image.image.GetOwned()})));
+    FrameBuildInputs inputs;
+    inputs.lease = Begin();
+    FrameGraphBuilder builder;
+    FrameComposer     composer(*device, *context, builder, inputs);
+    Image::Descriptor descriptor;
+    descriptor.format = PixelFormat::RGBA8_UNORM;
+    descriptor.extent = {4, 4, 1};
+    descriptor.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::SAMPLED;
+    auto created      = composer.CreatePersistentImage(descriptor);
+    ASSERT_TRUE(std::holds_alternative<FramePersistentImage>(created));
+    const auto persistent = std::move(std::get<FramePersistentImage>(created));
+    const auto imported   = composer.ImportPersistentImage(persistent);
+    ASSERT_TRUE(std::holds_alternative<FrameImportedImage>(imported));
+    const auto      first = std::get<FrameImportedImage>(imported);
+    FrameRasterPass pass;
+    pass.color = first.image;
+    ASSERT_TRUE(Ok(composer.Raster(pass)));
+    ASSERT_TRUE(Ok(composer.Export(first.image)));
+    const auto graph = Freeze(builder);
+    ASSERT_TRUE(graph);
+    const auto nativeImage = graph->GetData().images.front().image.GetOwned();
+    auto       plan        = Compile(inputs.lease, graph);
+    ASSERT_TRUE(plan);
+    plan.reset();
+    ASSERT_TRUE(Ok(context->DiscardUnsubmitted(inputs.lease)));
+
+    inputs.lease = Begin();
+    FrameGraphBuilder retryBuilder;
+    FrameComposer     retry(*device, *context, retryBuilder, inputs);
+    const auto        importedRetry = retry.ImportPersistentImage(persistent);
+    ASSERT_TRUE(std::holds_alternative<FrameImportedImage>(importedRetry));
+    const auto second = std::get<FrameImportedImage>(importedRetry);
+    EXPECT_FALSE(second.initialized);
+    EXPECT_NE(second.image.graph, first.image.graph);
+    pass.color = second.image;
+    ASSERT_TRUE(Ok(retry.Raster(pass)));
+    ASSERT_TRUE(Ok(retry.Export(second.image)));
+    plan = Compile(inputs.lease, Freeze(retryBuilder));
+    ASSERT_TRUE(plan);
+    LedgerFaults faults(*device);
+    faults.EncodeFailure();
+    const auto dispatched = context->Dispatch(plan);
+    ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
+    const auto collected = Collect(std::get<EncodingTicket>(dispatched));
+    EXPECT_TRUE(std::holds_alternative<EncodingFailed>(collected));
+    faults.Restore();
+    ASSERT_TRUE(Ok(context->DiscardUnsubmitted(inputs.lease)));
+    inputs.lease = Begin();
+    FrameGraphBuilder finalBuilder;
+    FrameComposer     finalComposer(*device, *context, finalBuilder, inputs);
+    const auto        afterFailure = finalComposer.ImportPersistentImage(persistent);
+    ASSERT_TRUE(std::holds_alternative<FrameImportedImage>(afterFailure));
+    EXPECT_FALSE(std::get<FrameImportedImage>(afterFailure).initialized);
+    EXPECT_EQ(State(FrameResource{nativeImage}).accepted.submission.serial, 0u);
+    EXPECT_TRUE(Ok(context->DiscardUnsubmitted(inputs.lease)));
+}
+
 TEST_P(ResourceStates, OwnedTrackingExpiresOnCoordinatorAndNeverUntracksALiveOwner)
 {
     ASSERT_TRUE(Ok(context->UntrackResource(FrameResource{buffer})));
@@ -676,4 +784,189 @@ TEST_P(ResourceStates, ImageCellBudgetValidatesActualStorageAndReclaimsBothOwner
     EXPECT_EQ(std::get<FrameError>(stillFull).code, FrameErrorCode::OUT_OF_MEMORY);
     ASSERT_TRUE(Ok(context->UntrackResource(FrameResource{image.image.GetOwned()})));
     ASSERT_TRUE(Ok(context->TrackResource(FrameResource{large}, ImageLayout::UNDEFINED)));
+}
+
+TEST_P(ResourceStates, AcceptedDiscardInvalidatesPersistentContentsAndRejectedSubmitPreservesThem)
+{
+    ASSERT_TRUE(Ok(context->UntrackResource(FrameResource{image.image.GetOwned()})));
+    FrameBuildInputs inputs;
+    inputs.lease = Begin();
+    FrameGraphBuilder builder;
+    FrameComposer     composer(*device, *context, builder, inputs);
+    Image::Descriptor descriptor;
+    descriptor.format  = PixelFormat::RGBA8_UNORM;
+    descriptor.extent  = {4, 4, 1};
+    descriptor.usage   = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::SAMPLED;
+    const auto created = composer.CreatePersistentImage(descriptor);
+    ASSERT_TRUE(std::holds_alternative<FramePersistentImage>(created));
+    const auto persistent = std::get<FramePersistentImage>(created);
+    const auto imported   = composer.ImportPersistentImage(persistent);
+    ASSERT_TRUE(std::holds_alternative<FrameImportedImage>(imported));
+    FrameRasterPass clear;
+    clear.color = std::get<FrameImportedImage>(imported).image;
+    ASSERT_TRUE(Ok(composer.Raster(clear)));
+    ASSERT_TRUE(Ok(composer.Export(clear.color)));
+    const auto graph = Freeze(builder);
+    ASSERT_TRUE(graph);
+    const auto nativeImage = graph->GetData().images.front().image.GetOwned();
+    const auto first       = Submit(Record(Compile(inputs.lease, graph)));
+    EXPECT_EQ(CompleteOne().token, first);
+    const auto valid = State(FrameResource{nativeImage}).accepted.imageContents;
+    ASSERT_TRUE(valid);
+    EXPECT_EQ(*valid, (std::vector<ImageContentSpan>{{0, 16}}));
+
+    inputs.lease = Begin();
+    FrameGraphBuilder discardBuilder;
+    FrameComposer     discard(*device, *context, discardBuilder, inputs);
+    const auto        reused = discard.ImportPersistentImage(persistent);
+    ASSERT_TRUE(std::holds_alternative<FrameImportedImage>(reused));
+    Image::Descriptor depthDescriptor;
+    depthDescriptor.format = PixelFormat::D32;
+    depthDescriptor.extent = {4, 4, 1};
+    depthDescriptor.usage  = ImageUsageFlagBit::DEPTH_STENCIL;
+    const auto depth       = discard.CreateImage(depthDescriptor);
+    ASSERT_TRUE(std::holds_alternative<GraphImageHandle>(depth));
+    FrameRasterPass wipe;
+    wipe.color = std::get<FrameImportedImage>(reused).image;
+    wipe.store = StoreOp::DONT_CARE;
+    wipe.depth = RasterDepthAttachment{std::get<GraphImageHandle>(depth)};
+    ASSERT_TRUE(Ok(discard.Raster(wipe)));
+    ASSERT_TRUE(Ok(discard.Export(wipe.depth->image)));
+    auto recorded = Record(Compile(inputs.lease, Freeze(discardBuilder)));
+    ASSERT_TRUE(recorded);
+    std::unique_ptr<DeviceFrameContext> other(device->CreateFrameContext(info));
+    ASSERT_TRUE(other);
+    EXPECT_TRUE(std::holds_alternative<SubmissionRejected>(other->Submit(recorded)));
+    EXPECT_EQ(State(FrameResource{nativeImage}).accepted.imageContents, valid);
+    const auto second      = Submit(std::move(recorded));
+    const auto afterSubmit = State(FrameResource{nativeImage});
+    ASSERT_TRUE(afterSubmit.accepted.imageContents);
+    EXPECT_TRUE(afterSubmit.accepted.imageContents->empty());
+    EXPECT_EQ(afterSubmit.completed.imageContents, valid);
+    EXPECT_EQ(CompleteOne().token, second);
+    EXPECT_EQ(State(FrameResource{nativeImage}).completed.imageContents, afterSubmit.accepted.imageContents);
+
+    for (const bool claimInitialized : {false, true}) {
+        inputs.lease = Begin();
+        FrameGraphBuilder readBuilder;
+        FrameComposer     consumer(*device, *context, readBuilder, inputs);
+        GraphImageHandle  handle;
+        if (claimInitialized) {
+            FrameGraphImage claimed;
+            claimed.image      = nativeImage;
+            claimed.descriptor = descriptor;
+            claimed.initial = claimed.final = ImageLayout::SHADER_READ_ONLY;
+            claimed.initialized             = true;
+            const auto importedClaim        = readBuilder.Import(claimed);
+            ASSERT_TRUE(std::holds_alternative<GraphImageHandle>(importedClaim));
+            handle = std::get<GraphImageHandle>(importedClaim);
+        } else {
+            const auto invalidated = consumer.ImportPersistentImage(persistent);
+            ASSERT_TRUE(std::holds_alternative<FrameImportedImage>(invalidated));
+            EXPECT_FALSE(std::get<FrameImportedImage>(invalidated).initialized);
+            handle = std::get<FrameImportedImage>(invalidated).image;
+        }
+        FrameRasterPass read;
+        read.color = handle;
+        read.load  = LoadOp::LOAD;
+        ASSERT_TRUE(Ok(consumer.Raster(read)));
+        ASSERT_TRUE(Ok(consumer.Export(handle)));
+        EXPECT_TRUE(std::holds_alternative<FrameError>(context->Compile(inputs.lease, Freeze(readBuilder))));
+        EXPECT_TRUE(Ok(context->DiscardUnsubmitted(inputs.lease)));
+    }
+}
+
+TEST_P(ResourceStates, PersistentImagePreservesOtherMipLayersAfterPartialDiscard)
+{
+    ASSERT_TRUE(Ok(context->UntrackResource(FrameResource{image.image.GetOwned()})));
+    FrameBuildInputs inputs;
+    inputs.lease = Begin();
+    FrameGraphBuilder builder;
+    FrameComposer     composer(*device, *context, builder, inputs);
+    Image::Descriptor descriptor;
+    descriptor.format    = PixelFormat::RGBA8_UNORM;
+    descriptor.extent    = {4, 4, 1};
+    descriptor.mipLevels = descriptor.arrayLayers = 2;
+    descriptor.usage                              = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::SAMPLED;
+    const auto created                            = composer.CreatePersistentImage(descriptor);
+    ASSERT_TRUE(std::holds_alternative<FramePersistentImage>(created));
+    const auto persistent = std::get<FramePersistentImage>(created);
+    const auto imported   = composer.ImportPersistentImage(persistent);
+    ASSERT_TRUE(std::holds_alternative<FrameImportedImage>(imported));
+    FrameRasterPass clear;
+    clear.color = std::get<FrameImportedImage>(imported).image;
+    for (uint32_t layer = 0; layer < 2; ++layer)
+        for (uint32_t mip = 0; mip < 2; ++mip) {
+            clear.colorView = {mip, layer};
+            ASSERT_TRUE(Ok(composer.Raster(clear)));
+        }
+    ASSERT_TRUE(Ok(composer.Export(clear.color)));
+    const auto graph = Freeze(builder);
+    ASSERT_TRUE(graph);
+    const auto nativeImage = graph->GetData().images.front().image.GetOwned();
+    const auto first       = Submit(Record(Compile(inputs.lease, graph)));
+    EXPECT_EQ(CompleteOne().token, first);
+
+    inputs.lease = Begin();
+    FrameGraphBuilder discardBuilder;
+    FrameComposer     discard(*device, *context, discardBuilder, inputs);
+    const auto        reused = discard.ImportPersistentImage(persistent);
+    ASSERT_TRUE(std::holds_alternative<FrameImportedImage>(reused));
+    FrameRasterPass wipe;
+    wipe.color      = std::get<FrameImportedImage>(reused).image;
+    wipe.colorView  = {1, 0};
+    wipe.store      = StoreOp::DONT_CARE;
+    wipe.sideEffect = true;
+    ASSERT_TRUE(Ok(discard.Raster(wipe)));
+    const auto second = Submit(Record(Compile(inputs.lease, Freeze(discardBuilder))));
+    EXPECT_EQ(CompleteOne().token, second);
+    const auto partial = State(FrameResource{nativeImage}).accepted.imageContents;
+    ASSERT_TRUE(partial);
+    EXPECT_EQ(*partial, (std::vector<ImageContentSpan>{{0, 16}, {20, 40}}));
+
+    for (const bool readDiscarded : {false, true}) {
+        inputs.lease = Begin();
+        FrameGraphBuilder readBuilder;
+        FrameComposer     consumer(*device, *context, readBuilder, inputs);
+        const auto        ready = consumer.ImportPersistentImage(persistent);
+        ASSERT_TRUE(std::holds_alternative<FrameImportedImage>(ready));
+        EXPECT_FALSE(std::get<FrameImportedImage>(ready).initialized);
+        FrameRasterPass read;
+        read.color      = std::get<FrameImportedImage>(ready).image;
+        read.colorView  = readDiscarded ? RasterAttachmentView{1, 0} : RasterAttachmentView{0, 1};
+        read.load       = LoadOp::LOAD;
+        read.sideEffect = true;
+        ASSERT_TRUE(Ok(consumer.Raster(read)));
+        auto compiled = context->Compile(inputs.lease, Freeze(readBuilder));
+        EXPECT_EQ(std::holds_alternative<FrameError>(compiled), readDiscarded);
+        compiled = FrameNoWork{};
+        EXPECT_TRUE(Ok(context->DiscardUnsubmitted(inputs.lease)));
+    }
+    inputs.lease = Begin();
+    FrameGraphBuilder restoreBuilder;
+    FrameComposer     restore(*device, *context, restoreBuilder, inputs);
+    const auto        importedRestore = restore.ImportPersistentImage(persistent);
+    ASSERT_TRUE(std::holds_alternative<FrameImportedImage>(importedRestore));
+    clear.color     = std::get<FrameImportedImage>(importedRestore).image;
+    clear.colorView = {1, 0};
+    ASSERT_TRUE(Ok(restore.Raster(clear)));
+    ASSERT_TRUE(Ok(restore.Export(clear.color)));
+    const auto third = Submit(Record(Compile(inputs.lease, Freeze(restoreBuilder))));
+    EXPECT_EQ(CompleteOne().token, third);
+    EXPECT_EQ(*State(FrameResource{nativeImage}).accepted.imageContents, (std::vector<ImageContentSpan>{{0, 40}}));
+}
+
+TEST_P(ResourceStates, ExternalContentsAreDeclaredUntilTheFirstTrackedSubmission)
+{
+    const auto first = Submit(Record(Compile(Begin(), Graph())));
+    EXPECT_EQ(CompleteOne().token, first);
+    const auto prior = State(FrameResource{image.image.GetOwned()}).accepted;
+    ASSERT_TRUE(Ok(context->UntrackResource(FrameResource{image.image.GetOwned()})));
+    ASSERT_TRUE(Ok(context->TrackResource(FrameResource{image.image.GetOwned()}, prior.state)));
+    EXPECT_FALSE(State(FrameResource{image.image.GetOwned()}).accepted.imageContents);
+    const auto second = Submit(Record(Compile(Begin(), Graph(true))));
+    EXPECT_EQ(CompleteOne().token, second);
+    const auto imported = State(FrameResource{image.image.GetOwned()});
+    ASSERT_TRUE(imported.accepted.imageContents);
+    EXPECT_EQ(*imported.accepted.imageContents, (std::vector<ImageContentSpan>{{0, 16}}));
 }

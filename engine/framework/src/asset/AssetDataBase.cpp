@@ -419,14 +419,14 @@ namespace sky {
     {
         std::unique_lock writeLock(*mutationMutex);
         const auto       cancelled = SourceCancellation();
-        const int       index = FindMountIndex(mount);
+        const int        index     = FindMountIndex(mount);
         if (index < 0 || !mountFsList[index] || !mountFsList[index]->FileExist(path)) {
             LOG_E(TAG, "Source is missing from mount %s: %s", mount.c_str(), path.GetStr().c_str());
             return {};
         }
-        const auto  fs        = mountFsList[index];
+        const auto                fs        = mountFsList[index];
         const bool                writable  = mountInfos[index].writable;
-        const auto  directory = path.Parent();
+        const auto                directory = path.Parent();
         SourceManifestTransaction transaction(manifests, fs, directory, cancelled);
         if (const auto status = transaction.Open(writable); !status) {
             LOG_E(TAG, "%s: %s", path.GetStr().c_str(), status.message.c_str());
@@ -507,7 +507,7 @@ namespace sky {
         if (const auto status = transaction.Open(); !status)
             return {status, "open-manifest"};
         auto       &manifest = transaction.manifest;
-        const auto *entry = manifest.Find(source->path.FileName());
+        const auto *entry    = manifest.Find(source->path.FileName());
         if (entry && entry->id != id)
             return {FileOperationError::AlreadyExists, "Source manifest belongs to a different identity"};
         if (!entry)
@@ -558,7 +558,7 @@ namespace sky {
         std::unique_lock writeLock(*mutationMutex);
         const auto       cancelled = SourceCancellation();
         const auto       source    = FindSource(id);
-        FileSystemPtr   fs;
+        FileSystemPtr    fs;
         if (const auto status = WritableSource(source, fs); !status)
             return {status, "validate"};
         const auto                path = source->path;
@@ -604,7 +604,7 @@ namespace sky {
         std::unique_lock writeLock(*mutationMutex);
         const auto       cancelled = SourceCancellation();
         const auto       source    = FindSource(from);
-        FileSystemPtr   fs;
+        FileSystemPtr    fs;
         if (const auto status = WritableSource(source, fs); !status)
             return {status, "validate"};
         AssetDestination destinationPath;
@@ -627,7 +627,7 @@ namespace sky {
         }
         const auto &original = origin.manifest;
         const auto &target   = sameDirectory ? original : destination.manifest;
-        const auto *entry = original.Find(from.FileName());
+        const auto *entry    = original.Find(from.FileName());
         if (!fs->FileExist(from) || fs->FileExist(to) || !entry || entry->id != source->uuid || target.Find(to.FileName()))
             return {FileOperationError::AlreadyExists, "Move source or destination identity changed"};
         GeneratedAssetManifest children;
@@ -694,10 +694,12 @@ namespace sky {
 
     FileOperationStatus AssetDataBase::ResolveWritableDestination(const FilePath &path, AssetDestination &out, const std::string &mount) const
     {
-        std::lock_guard             lock(*mutationMutex);
-        const auto                  text = path.GetStr();
+        std::lock_guard lock(*mutationMutex);
+        auto            text = path.GetStr();
+        if constexpr (std::filesystem::path::preferred_separator == '\\')
+            std::replace(text.begin(), text.end(), '\\', '/');
         const std::filesystem::path logical(text);
-        if (text.empty() || logical.is_absolute() || logical.has_root_name() || logical.lexically_normal().generic_string() != text ||
+        if (text.empty() || logical.has_root_path() || logical.lexically_normal().generic_string() != text ||
             text.find_first_of("\\:") != std::string::npos || text.find('\0') != std::string::npos || logical.filename().empty() ||
             std::any_of(logical.begin(), logical.end(), [](const auto &part) { return part == ".." || part == "."; }))
             return {FileOperationError::InvalidPath, "Destination must be a canonical mount-relative file path"};
@@ -908,7 +910,7 @@ namespace sky {
     {
         std::lock_guard writeLock(*mutationMutex);
         std::lock_guard lock(assetMutex);
-        auto iter = idMap.find(id);
+        auto            iter = idMap.find(id);
         if (iter == idMap.end()) {
             return;
         }
@@ -920,8 +922,8 @@ namespace sky {
 
     FileScanReport AssetDataBase::Load()
     {
-        std::lock_guard writeLock(*mutationMutex);
-        FileScanReport  cacheReport;
+        std::lock_guard             writeLock(*mutationMutex);
+        std::vector<AssetSourcePtr> cachedSources;
         manifests.Clear();
         const auto scanned = ScanSources();
         if (const auto *error = std::get_if<FileScanError>(&scanned)) {
@@ -968,50 +970,14 @@ namespace sky {
 
                     json.NextArrayElement();
 
-                    if (info.mount.empty()) {
-                        for (size_t index = 0; index < mountFsList.size(); ++index) {
-                            const auto &fs = mountFsList[index];
-                            const auto  snapshot = manifests.Get(fs, info.path.Parent());
-                            const auto *entry    = snapshot->Find(info.path.FileName());
-                            if (entry && entry->id == info.uuid && fs->FileExist(info.path)) {
-                                info.mount = mountInfos[index].id;
-                                break;
-                            }
-                        }
-                        if (info.mount.empty()) {
-                            const int index = FindMountIndex(info.path);
-                            if (index >= 0) {
-                                info.mount = mountInfos[index].id;
-                            }
-                        }
-                    }
-                    const auto fs = ResolveOwningFs(pInfo);
-                    if (!fs || !fs->FileExist(info.path)) {
-                        continue;
-                    }
-                    const auto  snapshot = manifests.Get(fs, info.path.Parent());
-                    const auto *entry    = snapshot->Find(info.path.FileName());
-                    if (entry && entry->id != info.uuid)
-                        cacheReport.warnings.push_back({info.mount, info.path, 0, "Manifest identity supersedes assets.db identity"});
-                    if (!info.uuid || !snapshot->IsComplete() || (entry && entry->id != info.uuid) || idMap.contains(info.uuid) ||
-                        generatedAssets.contains(info.uuid)) {
-                        continue;
-                    }
-                    std::lock_guard publish(assetMutex);
-                    pathMap[info.mount].emplace(info.path, info.uuid);
-                    InvalidatePath(info.path);
-                    idMap.emplace(info.uuid, pInfo);
+                    cachedSources.push_back(std::move(pInfo));
                 }
 
                 json.End();
             }
         }
 
-        auto report = RegisterScannedSources(std::get<std::vector<MountedPath>>(scanned));
-        for (const auto &warning : cacheReport.warnings)
-            LOG_W(TAG, "%s:%s: %s", warning.mount.c_str(), warning.path.GetStr().c_str(), warning.message.c_str());
-        report.warnings.insert(report.warnings.end(), cacheReport.warnings.begin(), cacheReport.warnings.end());
-        return report;
+        return RegisterScannedSources(std::get<std::vector<MountedPath>>(scanned), cachedSources);
     }
 
     void AssetDataBase::Save()
@@ -1094,33 +1060,48 @@ namespace sky {
         return RegisterScannedSources(std::get<std::vector<MountedPath>>(scanned));
     }
 
-    FileScanReport AssetDataBase::RegisterScannedSources(const std::vector<MountedPath> &sources)
+    FileScanReport AssetDataBase::RegisterScannedSources(const std::vector<MountedPath> &sources, std::span<const AssetSourcePtr> cachedSources)
     {
         std::unique_lock writeLock(*mutationMutex);
         const auto       cancelled = SourceCancellation();
         FileScanReport   report;
         struct Directory {
-            std::string           mount;
-            FilePath              path;
-            FileSystemPtr         filesystem;
-            bool                  writable = false;
-            bool                  blocked  = false;
-            AssetIndexFile        manifest{"file", "cook"};
-            std::vector<FilePath> sources;
+            std::string                                  mount;
+            FilePath                                     path;
+            FileSystemPtr                                filesystem;
+            bool                                         writable = false;
+            bool                                         blocked  = false;
+            AssetIndexFile                               manifest{"file", "cook"};
+            std::unordered_set<FilePath>                 sources;
+            std::unordered_map<FilePath, AssetSourcePtr> cached;
         };
         std::map<std::pair<std::string, std::string>, Directory> directories;
+
+        const auto directoryFor = [&](size_t index, const FilePath &path) -> Directory & {
+            const auto &mount     = mountInfos[index];
+            auto       &directory = directories[{mount.id, path.Parent().GetStr()}];
+            directory.mount       = mount.id;
+            directory.path        = path.Parent();
+            directory.filesystem  = mountFsList[index];
+            directory.writable    = mount.writable;
+            return directory;
+        };
         for (const auto &[mount, path] : sources) {
             const int index = FindMountIndex(mount);
             if (index < 0 || !mountFsList[index]) {
                 report.errors.push_back({path, std::make_error_code(std::errc::no_such_device)});
                 continue;
             }
-            auto &directory      = directories[{mount, path.Parent().GetStr()}];
-            directory.mount      = mount;
-            directory.path       = path.Parent();
-            directory.filesystem = mountFsList[index];
-            directory.writable   = mountInfos[index].writable;
-            directory.sources.push_back(path);
+            directoryFor(static_cast<size_t>(index), path).sources.insert(path);
+        }
+        for (const auto &info : cachedSources) {
+            if (!info->uuid)
+                continue;
+            for (size_t index = 0; index < mountFsList.size(); ++index) {
+                const auto &fs = mountFsList[index];
+                if ((info->mount.empty() || info->mount == mountInfos[index].id) && fs && fs->FileExist(info->path))
+                    directoryFor(index, info->path);
+            }
         }
         const auto block = [&](Directory &directory, const std::string &reason, bool recoverable = false) {
             if (!directory.blocked)
@@ -1130,7 +1111,23 @@ namespace sky {
         std::unordered_map<Uuid, Directory *> owners;
         std::unordered_set<Uuid>              conflicts;
         for (auto &[key, directory] : directories) {
-            directory.manifest = *manifests.Get(directory.filesystem, directory.path);
+            {
+                FileLockPtr manifestLock;
+                if (directory.writable && !directory.filesystem->IsReadOnly()) {
+                    const auto status = AcquireManifestLock(directory.filesystem, directory.path, manifestLock, cancelled);
+                    if (!status) {
+                        const bool recoverable = status.error == FileOperationError::Busy;
+                        block(directory, status.message, recoverable);
+                        report.errors.push_back(
+                            {directory.filesystem->GetPath() / directory.path,
+                             std::make_error_code(recoverable ? std::errc::resource_unavailable_try_again : std::errc::io_error)});
+                        // Cross-directory identity checks cannot publish from an incomplete scan.
+                        return report;
+                    }
+                }
+                manifests.Invalidate(directory.filesystem, directory.path);
+                directory.manifest = *manifests.Get(directory.filesystem, directory.path);
+            }
             for (const auto &error : directory.manifest.Errors()) {
                 report.warnings.push_back({directory.mount, directory.path / FilePath("assets.jsonl"), error.line, error.message});
                 block(directory, error.message);
@@ -1147,6 +1144,46 @@ namespace sky {
                     block(directory, status.message);
                     report.warnings.push_back({directory.mount, directory.path / FilePath(entry.key), 0, status.message});
                 }
+            }
+        }
+        std::unordered_set<Uuid> cachedIdentities;
+        for (const auto &info : cachedSources) {
+            if (info->mount.empty()) {
+                for (const auto &mount : mountInfos) {
+                    const auto found = directories.find({mount.id, info->path.Parent().GetStr()});
+                    if (found == directories.end() || !found->second.filesystem->FileExist(info->path))
+                        continue;
+                    const auto *entry = found->second.manifest.Find(info->path.FileName());
+                    if (entry && entry->id == info->uuid) {
+                        info->mount = mount.id;
+                        break;
+                    }
+                }
+                if (info->mount.empty()) {
+                    const int index = FindMountIndex(info->path);
+                    if (index >= 0)
+                        info->mount = mountInfos[index].id;
+                }
+            }
+            const auto found = directories.find({info->mount, info->path.Parent().GetStr()});
+            if (found == directories.end() || !found->second.filesystem->FileExist(info->path))
+                continue;
+            auto       &directory = found->second;
+            const auto *entry     = directory.manifest.Find(info->path.FileName());
+            if (entry && entry->id != info->uuid)
+                report.warnings.push_back({info->mount, info->path, 0, "Manifest identity supersedes assets.db identity"});
+            if (!info->uuid || !directory.manifest.IsComplete() || (entry && entry->id != info->uuid) || idMap.contains(info->uuid) ||
+                generatedAssets.contains(info->uuid) || cachedIdentities.contains(info->uuid))
+                continue;
+            const auto owner = owners.find(info->uuid);
+            if (owner != owners.end() && (owner->second != &directory || !entry)) {
+                block(directory, "Cached identity conflicts with an authoritative source");
+                report.warnings.push_back({info->mount, info->path, 0, "Cached UUID belongs to a different manifest source"});
+                continue;
+            }
+            if (directory.cached.emplace(info->path, info).second) {
+                cachedIdentities.insert(info->uuid);
+                directory.sources.insert(info->path);
             }
         }
         for (const auto &[id, owner] : owners) {
@@ -1205,8 +1242,10 @@ namespace sky {
             for (const auto &path : directory.sources) {
                 if (directory.manifest.Find(path.FileName()) || directory.blocked || !directory.writable)
                     continue;
-                const auto existing = FindSource(directory.mount, path);
-                const auto id       = existing ? existing->uuid : migrationMode ? CalculateLegacyUuid(directory.mount, path) : Uuid::Create();
+                auto existing = FindSource(directory.mount, path);
+                if (const auto cached = directory.cached.find(path); !existing && cached != directory.cached.end())
+                    existing = cached->second;
+                const auto id = existing ? existing->uuid : migrationMode ? CalculateLegacyUuid(directory.mount, path) : Uuid::Create();
                 if (conflicts.contains(id) || generatedAssets.contains(id) || owners.contains(id)) {
                     block(directory, "Cached source UUID conflicts with a manifest identity");
                     break;
@@ -1239,8 +1278,10 @@ namespace sky {
                     }
                     continue;
                 }
-                auto       info = FindSource(directory.mount, path);
-                const auto id   = entry ? entry->id : info ? info->uuid : CalculateUuidByPath(path);
+                auto       info     = FindSource(directory.mount, path);
+                const auto cached   = directory.cached.find(path);
+                const auto previous = info ? info : cached != directory.cached.end() ? cached->second : AssetSourcePtr{};
+                const auto id       = entry ? entry->id : previous ? previous->uuid : CalculateUuidByPath(path);
                 if (info && info->uuid != id) {
                     report.warnings.push_back({directory.mount, path, 0, "Manifest identity supersedes cached source identity"});
                     generatedManifests.erase(info->uuid);
@@ -1258,11 +1299,15 @@ namespace sky {
                     continue;
                 }
                 if (!info) {
-                    info        = new AssetSourceInfo;
-                    info->uuid  = id;
-                    info->path  = path;
-                    info->mount = directory.mount;
-                    info->ext   = path.Extension();
+                    if (cached != directory.cached.end() && cached->second->uuid == id) {
+                        info = cached->second;
+                    } else {
+                        info        = new AssetSourceInfo;
+                        info->uuid  = id;
+                        info->path  = path;
+                        info->mount = directory.mount;
+                        info->ext   = path.Extension();
+                    }
                     InvalidatePath(path);
                     idMap.emplace(id, info);
                     pathMap[directory.mount].emplace(path, id);

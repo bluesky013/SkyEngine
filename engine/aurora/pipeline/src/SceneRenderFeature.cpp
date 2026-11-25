@@ -9,6 +9,7 @@
 #include "OpaquePass.h"
 #include "SceneBatch.h"
 #include "SceneEnvironmentPass.h"
+#include "SceneEnvironmentRenderer.h"
 #include "SceneHighlightRenderer.h"
 #include "SceneLightingPass.h"
 #include "SceneSurfaceBatch.h"
@@ -33,17 +34,6 @@ namespace sky::aurora {
             SceneViewSettings       settings;
             std::array<uint32_t, 3> images{};
         };
-        template <typename T>
-        FrameOperationResult WriteParams(FrameGraphBuildContext &context,
-                                         PassResourceBindings   &bindings,
-                                         ShaderUniformSlot<T>    slot,
-                                         const T                &value,
-                                         ShaderResourceType      type = ShaderResourceType::UNIFORM_BUFFER)
-        {
-            (void)context;
-            return bindings.UniformData(slot, value, type);
-        }
-
         FrameOperationResult BindGlobal(FrameGraphBuildContext &context, PassResourceBindings &bindings)
         {
             const auto                &frame = *context.GetInputs().prepared;
@@ -51,7 +41,7 @@ namespace sky::aurora {
             if (!std::isfinite(params.frameTime.x) || !std::isfinite(params.frameTime.y)) {
                 return FrameError{.code = FrameErrorCode::INVALID_ARGUMENT, .message = "Frame time exceeds shader float range"};
             }
-            return WriteParams(context, bindings, shared::GlobalBlockBindings::gGlobal, params);
+            return bindings.UniformData(shared::GlobalBlockBindings::gGlobal, params);
         }
 
         FrameOperationResult BindSkinning(FrameGraphBuildContext &context, const ResolvedRasterDraw &draw, PassResourceBindings &bindings)
@@ -131,14 +121,18 @@ namespace sky::aurora {
             return FrameOperationComplete{};
         }
 
-        std::variant<FrameError, ShaderPtr>
-        CreateSceneShader(FrameFeaturePrepareContext &context, ShaderFileSystem *files, IFileSystem *products, API backend, const char *path)
+        std::variant<FrameError, ShaderPtr> CreateSceneShader(FrameFeaturePrepareContext &context,
+                                                              ShaderFileSystem           *files,
+                                                              IFileSystem                *products,
+                                                              API                         backend,
+                                                              const char                 *path,
+                                                              const char                 *fragment = "FSMain")
         {
             if (files == nullptr) {
                 return FrameError{.code = FrameErrorCode::INVALID_ARGUMENT, .message = "Scene feature has no shader source provider"};
             }
             const ShaderTechnique technique{.vertex   = {.relativePath = path, .entry = "VSMain"},
-                                            .fragment = {.relativePath = path, .entry = "FSMain"}};
+                                            .fragment = {.relativePath = path, .entry = fragment}};
             const auto            compiled = CompileShaderTechnique(*files, backend, technique, products);
             if (const auto *error = std::get_if<RendererError>(&compiled)) {
                 return FrameError{.code = FrameErrorCode::COMPILE_FAILED, .message = error->message};
@@ -253,6 +247,14 @@ namespace sky::aurora {
             {
                 return context.CreateImage(desc);
             }
+            std::variant<FrameError, FramePersistentImage> CreatePersistentImage(const Image::Descriptor &desc) override
+            {
+                return context.CreatePersistentImage(desc);
+            }
+            std::variant<FrameError, FrameImportedImage> ImportPersistentImage(const FramePersistentImage &image) override
+            {
+                return context.ImportPersistentImage(image);
+            }
             std::variant<FrameError, GraphBufferHandle>
             ImportBuffer(BufferPtr buffer, CopyBufferState initial, CopyBufferState final, bool initialized) override
             {
@@ -309,8 +311,11 @@ namespace sky::aurora {
 
         class SceneRenderFeature final : public IFrameGraphFeature {
         public:
-            SceneRenderFeature(Name name, std::shared_ptr<ShaderFileSystem> sources, FileSystemPtr products)
-                : name(name), sources(sources ? std::move(sources) : std::make_shared<ShaderFileSystem>()), products(std::move(products))
+            SceneRenderFeature(Name name, std::shared_ptr<ShaderFileSystem> sources, FileSystemPtr products, const SceneEnvironmentQuality &quality)
+                : name(name)
+                , sources(sources ? std::move(sources) : std::make_shared<ShaderFileSystem>())
+                , products(std::move(products))
+                , environmentRenderer(quality)
             {
             }
             Name GetName() const override
@@ -321,10 +326,11 @@ namespace sky::aurora {
             {
                 return true;
             }
-            bool HasSceneExtensions(const FrameGraphBuildContext &context, ViewportId output, bool requireDepth) const
+            bool HasSceneExtensions(const FrameGraphBuildContext &context, ViewportId output, bool requireDepth, bool requireSampling = false) const
             {
                 for (const auto &entry : context.GetInputs().sceneExtensions) {
-                    if (entry.scene != name || (requireDepth && !entry.extension->RequiresDepth()))
+                    if (entry.scene != name || (requireDepth && !entry.extension->RequiresDepth() && !entry.extension->RequiresSampledDepth()) ||
+                        (requireSampling && !entry.extension->RequiresSampledDepth()))
                         continue;
                     for (const auto &payload : context.GetInputs().prepared->extensions)
                         if (payload.feature == entry.extension->GetName() &&
@@ -333,10 +339,50 @@ namespace sky::aurora {
                 }
                 return false;
             }
-            FrameOperationResult BuildSceneExtensions(
-                FrameGraphBuildContext &context, const PreparedViewData &view, GraphImageHandle color, GraphImageHandle depth, Extent2D extent)
+            FrameOperationResult ReadSceneMedium(FrameGraphBuildContext &context, const PreparedViewData &view, std::optional<SceneHeightFog> &medium)
             {
-                const SceneRenderStageContext stage{view, color, depth, extent};
+                for (const auto &entry : context.GetInputs().sceneExtensions) {
+                    if (entry.scene != name)
+                        continue;
+                    for (const auto &payload : context.GetInputs().prepared->extensions) {
+                        if (payload.feature != entry.extension->GetName() ||
+                            std::find(payload.outputs.begin(), payload.outputs.end(), view.view.output) == payload.outputs.end())
+                            continue;
+                        auto described = entry.extension->DescribeMedium(payload);
+                        if (const auto *error = std::get_if<RendererError>(&described))
+                            return FrameError{FrameErrorCode::INVALID_ARGUMENT, error->message};
+                        const auto &value = std::get<std::optional<SceneHeightFog>>(described);
+                        if (!value)
+                            continue;
+                        if (medium)
+                            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Multiple scene medium providers for one view"};
+                        if (const auto error = ValidateSceneHeightFog(*value))
+                            return FrameError{FrameErrorCode::INVALID_ARGUMENT, error->message};
+                        medium = value;
+                    }
+                }
+                if (medium) {
+                    const auto inverseView = view.view.view.Inverse();
+                    for (uint32_t i = 0; i < 16; ++i)
+                        if (!std::isfinite(inverseView.v[i]))
+                            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Scene medium requires an invertible view"};
+                    medium->volume.lightingCacheOrigin = {inverseView.v[12], inverseView.v[13], inverseView.v[14]};
+                }
+                return FrameOperationComplete{};
+            }
+            FrameOperationResult BuildSceneExtensions(FrameGraphBuildContext              &context,
+                                                      const PreparedViewData              &view,
+                                                      GraphImageHandle                     color,
+                                                      GraphImageHandle                     depth,
+                                                      Extent2D                             extent,
+                                                      const std::optional<SceneHeightFog> &medium,
+                                                      const SceneMediumLightingResources  &mediumLighting,
+                                                      bool                                 referenceMedium)
+            {
+                auto mediumQuality = environmentRenderer.GetQuality().medium;
+                if (referenceMedium)
+                    mediumQuality.resolutionDivisor = 1;
+                const SceneRenderStageContext stage{view, color, depth, extent, medium, mediumLighting, mediumQuality};
                 SceneExtensionContext         declarations(context, color, depth);
                 for (const auto &entry : context.GetInputs().sceneExtensions) {
                     if (entry.scene != name)
@@ -362,10 +408,8 @@ namespace sky::aurora {
                 SceneInput input;
                 std::memcpy(&input, payload.bytes.data(), sizeof(input));
                 const auto &settings = input.settings;
-                if (settings.hdr > 1 || !std::isfinite(settings.exposure) || settings.exposure < -16 || settings.exposure > 16) {
-                    return RendererError{.code    = RendererErrorCode::INVALID_ARGUMENT,
-                                         .message = "Scene exposure must be finite and between -16 and 16 EV"};
-                }
+                if (auto error = ValidateSceneExposure(settings))
+                    return error;
                 if (!std::isfinite(settings.environmentIntensity) || settings.environmentIntensity < 0 || settings.environmentIntensity > 64) {
                     return RendererError{.code    = RendererErrorCode::INVALID_ARGUMENT,
                                          .message = "Environment intensity must be finite and between 0 and 64"};
@@ -386,13 +430,15 @@ namespace sky::aurora {
             }
             FrameOperationResult Prepare(FrameFeaturePrepareContext &context) override
             {
+                if (const auto error = ValidateSceneEnvironmentQuality(environmentRenderer.GetQuality()))
+                    return FrameError{FrameErrorCode::INVALID_ARGUMENT, error->message};
                 const auto info = context.GetRendererInfo();
                 if (preparedInfo && (preparedInfo->backend != info.backend || preparedInfo->deviceEpoch != info.deviceEpoch))
                     return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Scene feature must belong to one renderer device epoch"};
                 PipelineLayout();
                 if (!pipelineReady)
                     return FrameError{FrameErrorCode::INVALID_ARGUMENT, pipelineError};
-                bool hdr = false, highlight = false;
+                bool hdr = false, highlight = false, authoredSpecular = false;
                 for (const auto &payload : context.GetInputs().prepared->extensions) {
                     if (payload.feature != name)
                         continue;
@@ -401,7 +447,8 @@ namespace sky::aurora {
                     } else if (payload.bytes.size() == sizeof(SceneInput)) {
                         SceneInput input;
                         std::memcpy(&input, payload.bytes.data(), sizeof(input));
-                        hdr = hdr || input.settings.hdr != 0;
+                        hdr              = hdr || input.settings.hdr != 0;
+                        authoredSpecular = authoredSpecular || (input.settings.environmentEnabled && input.images[1] != 0);
                     }
                 }
                 auto toneMap = toneMapShader;
@@ -416,6 +463,37 @@ namespace sky::aurora {
                     if (const auto *error = std::get_if<FrameError>(&prepared))
                         return *error;
                 }
+                bool physicalSky = false, physicalMedium = false, physicalCloud = false;
+                for (const auto &entry : context.GetInputs().sceneExtensions) {
+                    if (entry.scene != name)
+                        continue;
+                    for (const auto &payload : context.GetInputs().prepared->extensions) {
+                        if (payload.feature != entry.extension->GetName())
+                            continue;
+                        bool hasSkyGeometry = false;
+                        for (const auto &view : context.GetInputs().prepared->views) {
+                            if (view.draws.empty() || std::ranges::find(payload.outputs, view.view.output) == payload.outputs.end())
+                                continue;
+                            SceneViewSettings      settings;
+                            SceneEnvironmentInputs images;
+                            if (const auto error = ReadViewSettings(context.GetInputs(), view.view.output, settings, images))
+                                return *error;
+                            hasSkyGeometry |= settings.environmentEnabled != 0;
+                        }
+                        const auto described = entry.extension->DescribeMedium(payload);
+                        if (const auto *error = std::get_if<RendererError>(&described))
+                            return FrameError{FrameErrorCode::INVALID_ARGUMENT, error->message};
+                        const auto &medium   = std::get<std::optional<SceneHeightFog>>(described);
+                        const bool  physical = medium && medium->volume.steps != 0;
+                        physicalMedium       = physicalMedium || physical;
+                        physicalSky          = physicalSky || (physical && hasSkyGeometry);
+                        physicalCloud = physicalCloud || (physical && medium->volume.cloudCoverage > 0.f && medium->volume.cloudExtinction > 0.f);
+                    }
+                }
+                const auto preparedEnvironment =
+                    environmentRenderer.Prepare(context, sources.get(), products.Get(), physicalSky, authoredSpecular, physicalMedium, physicalCloud);
+                if (const auto *error = std::get_if<FrameError>(&preparedEnvironment))
+                    return *error;
                 toneMapShader = std::move(toneMap);
                 preparedInfo  = info;
                 return FrameOperationComplete{};
@@ -430,22 +508,38 @@ namespace sky::aurora {
                 if (!target) {
                     return FrameError{.code = FrameErrorCode::INVALID_ARGUMENT, .message = "Scene pass requires its view output"};
                 }
+                std::optional<SceneHeightFog> medium;
+                if (auto result = ReadSceneMedium(context, view, medium); std::holds_alternative<FrameError>(result))
+                    return result;
                 SceneViewSettings      settings;
                 SceneEnvironmentInputs environmentImages;
-                if (const auto error = ReadViewSettings(context, view.view.output, settings, environmentImages)) {
+                if (const auto error = ReadViewSettings(context.GetInputs(), view.view.output, settings, environmentImages)) {
                     return *error;
                 }
                 if (!pipelineReady || !preparedInfo)
                     return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Scene feature was not prepared before graph construction"};
-                const auto pipelineValues = PipelineValues(settings, environmentImages, view);
+                if (medium) {
+                    medium->volume.cachedLighting =
+                        medium->volume.steps != 0 && settings.referenceMedium == 0 && environmentRenderer.GetQuality().cachedLighting;
+                    medium->volume.atmosphereMultipleScattering = medium->volume.steps != 0 && settings.atmosphereMultipleScattering != 0;
+                    medium->volume.cloudMultipleScattering      = settings.cloudMultipleScattering != 0;
+                    medium->volume.groundAlbedo                 = settings.groundAlbedo;
+                    medium->volume.skyRadiance                  = medium->volume.atmosphereMultipleScattering
+                                                                      ? Vector3{}
+                                                                      : EvaluateSceneSkyRadiance(*medium, medium->volume.lightingCacheOrigin);
+                }
+                const bool dynamicSky =
+                    settings.environmentEnabled && medium && medium->volume.steps && !environmentImages[0] && !environmentImages[1];
+                const auto pipelineValues = PipelineValues(settings, environmentImages, view, dynamicSky);
                 auto       resolved       = context.ResolveDraws(Name("opaque"), {.offset = {.x = 0, .y = 0}, .extent = target->output.extent},
                                                                  PreparedDrawList::VISIBLE, &pipelineValues);
                 if (const auto *error = std::get_if<FrameError>(&resolved)) {
                     return *error;
                 }
                 FrameRasterPass pass;
-                pass.color = target->color;
-                pass.load  = target->exportRequested ? LoadOp::LOAD : LoadOp::CLEAR;
+                pass.color        = target->color;
+                pass.profileLabel = "scene.opaque";
+                pass.load         = target->exportRequested ? LoadOp::LOAD : LoadOp::CLEAR;
                 // Scene projections are Y-up; output mapping consumes top-left logical coordinates.
                 auto sceneToLogical = RenderIdentityMatrix();
                 sceneToLogical.v[5] = -1;
@@ -476,15 +570,20 @@ namespace sky::aurora {
                                           .message = "HDR scene output requires exclusive scene ownership before compositing"};
                     }
                     Image::Descriptor color;
-                    color.format     = PixelFormat::RGBA16_SFLOAT;
-                    color.extent     = {.width = target->output.extent.width, .height = target->output.extent.height, .depth = 1};
-                    color.usage      = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::SAMPLED;
-                    const auto image = context.CreateImage(color);
+                    const bool        fullPrecision = settings.exposureMode == RenderExposureMode::EV100 || (medium && medium->volume.steps != 0);
+                    color.format                    = fullPrecision ? PixelFormat::RGBA32_SFLOAT : PixelFormat::RGBA16_SFLOAT;
+                    color.extent                    = {.width = target->output.extent.width, .height = target->output.extent.height, .depth = 1};
+                    color.usage                     = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::SAMPLED;
+                    const auto image                = context.CreateImage(color);
                     if (const auto *error = std::get_if<FrameError>(&image)) {
                         return *error;
                     }
                     pass.color = std::get<GraphImageHandle>(image);
                 }
+                const auto lightingResources = environmentRenderer.BuildLightingResources(context, medium);
+                if (const auto *error = std::get_if<FrameError>(&lightingResources))
+                    return *error;
+                const auto          &mediumLighting = std::get<SceneMediumLightingResources>(lightingResources);
                 PassResourceBindings lighting(shared::GetSceneLightingPassReflection());
                 PassResourceBindings environment(shared::GetSceneEnvironmentPassReflection());
                 const auto           lit = std::ranges::find_if(draws, [](const auto &draw) {
@@ -499,7 +598,7 @@ namespace sky::aurora {
                     if (std::holds_alternative<FrameError>(result)) {
                         return result;
                     }
-                    const auto bound = BuildEnvironment(context, environmentImages, settings.environmentIntensity, environment);
+                    const auto bound = environmentRenderer.Build(context, view, environmentImages, settings, medium, mediumLighting, environment);
                     if (std::holds_alternative<FrameError>(bound)) {
                         return bound;
                     }
@@ -514,7 +613,7 @@ namespace sky::aurora {
                     depth.format = PixelFormat::D32;
                     depth.extent = {.width = target->output.extent.width, .height = target->output.extent.height, .depth = 1};
                     depth.usage  = ImageUsageFlagBit::DEPTH_STENCIL;
-                    if (!selected.empty())
+                    if (!selected.empty() || HasSceneExtensions(context, view.view.output, true, true))
                         depth.usage |= ImageUsageFlagBit::SAMPLED;
                     const auto image = context.CreateImage(depth);
                     if (const auto *error = std::get_if<FrameError>(&image)) {
@@ -528,12 +627,13 @@ namespace sky::aurora {
                 if (std::holds_alternative<FrameError>(rendered)) {
                     return rendered;
                 }
-                if (auto extensions = BuildSceneExtensions(context, view, color, sceneDepth, target->output.extent);
+                if (auto extensions = BuildSceneExtensions(context, view, color, sceneDepth, target->output.extent, medium, mediumLighting,
+                                                           settings.referenceMedium != 0);
                     std::holds_alternative<FrameError>(extensions)) {
                     return extensions;
                 }
                 if (hdr) {
-                    rendered = ToneMap(context, *target, color, settings.exposure);
+                    rendered = ToneMap(context, *target, color, settings);
                     if (std::holds_alternative<FrameError>(rendered))
                         return rendered;
                 }
@@ -549,19 +649,18 @@ namespace sky::aurora {
                 preparedInfo.reset();
                 shadowSampler.Reset(nullptr);
                 toneMapShader.Reset(nullptr);
+                environmentRenderer.Reset();
                 toneMapSampler.Reset(nullptr);
-                environmentSampler.Reset(nullptr);
-                brdfSampler.Reset(nullptr);
             }
 
         private:
-            std::optional<FrameError> ReadViewSettings(const FrameGraphBuildContext &context,
-                                                       ViewportId                    output,
-                                                       SceneViewSettings            &settings,
-                                                       SceneEnvironmentInputs       &environmentImages) const
+            std::optional<FrameError> ReadViewSettings(const FrameBuildInputs &inputs,
+                                                       ViewportId              output,
+                                                       SceneViewSettings      &settings,
+                                                       SceneEnvironmentInputs &environmentImages) const
             {
                 bool settingsFound = false;
-                for (const auto &input : context.GetInputs().prepared->extensions) {
+                for (const auto &input : inputs.prepared->extensions) {
                     if (input.feature != name) {
                         continue;
                     }
@@ -617,8 +716,7 @@ namespace sky::aurora {
                     const auto           batchResource = find(shared::SceneBatchBindings::gSceneBatch);
                     PassResourceBindings batchBindings(shared::GetSceneBatchReflection());
                     if (batchResource != reflection.resources.end()) {
-                        if (const auto result =
-                                WriteParams(context, batchBindings, shared::SceneBatchBindings::gSceneBatch, batch, batchResource->type);
+                        if (const auto result = batchBindings.UniformData(shared::SceneBatchBindings::gSceneBatch, batch, batchResource->type);
                             std::holds_alternative<FrameError>(result)) {
                             return result;
                         }
@@ -636,7 +734,7 @@ namespace sky::aurora {
                     auto      &passBindings = passes[passIndex].bindings;
                     auto      &ready        = passes[passIndex].ready;
                     if (passResource != reflection.resources.end() && !ready) {
-                        const auto result = WriteParams(context, passBindings, shared::OpaquePassBindings::gOpaquePass, params, passResource->type);
+                        const auto result = passBindings.UniformData(shared::OpaquePassBindings::gOpaquePass, params, passResource->type);
                         if (std::holds_alternative<FrameError>(result)) {
                             return result;
                         }
@@ -647,7 +745,7 @@ namespace sky::aurora {
                     if (surfaceResource != reflection.resources.end()) {
                         const shared::SceneSurfaceParams surfaceParams{{static_cast<float>(resolvedDraw.receiveShadow), 0, 0, 0}};
                         const auto                       result =
-                            WriteParams(context, surface, shared::SceneSurfaceBatchBindings::gSceneSurface, surfaceParams, surfaceResource->type);
+                            surface.UniformData(shared::SceneSurfaceBatchBindings::gSceneSurface, surfaceParams, surfaceResource->type);
                         if (std::holds_alternative<FrameError>(result)) {
                             return result;
                         }
@@ -668,60 +766,7 @@ namespace sky::aurora {
             }
 
             FrameOperationResult
-            BuildEnvironment(FrameGraphBuildContext &context, const SceneEnvironmentInputs &inputs, float intensity, PassResourceBindings &bindings)
-            {
-                for (auto *sampler : {&environmentSampler, &brdfSampler}) {
-                    if (*sampler) {
-                        continue;
-                    }
-                    Sampler::Descriptor desc;
-                    desc.addressModeV = desc.addressModeW = WrapMode::CLAMP_TO_EDGE;
-                    desc.addressModeU                     = sampler == &environmentSampler ? WrapMode::REPEAT : WrapMode::CLAMP_TO_EDGE;
-                    const auto created                    = context.CreateSampler(desc);
-                    if (const auto *error = std::get_if<FrameError>(&created)) {
-                        return *error;
-                    }
-                    *sampler = std::get<SamplerPtr>(created);
-                }
-                using Slots      = shared::SceneEnvironmentPassBindings;
-                const auto slots = std::array{Slots::gDiffuseIrradiance, Slots::gSpecularEnvironment, Slots::gBrdfIntegration};
-                for (size_t i = 0; i < inputs.size(); ++i) {
-                    auto image = inputs[i] ? context.ResolveImage(*inputs[i]) : std::optional<GraphImageHandle>{};
-                    if (!image) {
-                        Image::Descriptor desc;
-                        desc.format        = PixelFormat::RGBA16_SFLOAT;
-                        desc.extent        = {.width = 1, .height = 1, .depth = 1};
-                        desc.usage         = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::SAMPLED;
-                        const auto created = context.CreateImage(desc);
-                        if (const auto *error = std::get_if<FrameError>(&created)) {
-                            return *error;
-                        }
-                        image = std::get<GraphImageHandle>(created);
-                        FrameRasterPass clear;
-                        clear.color       = *image;
-                        const float value = i == 0 ? .03f : 0.f;
-                        clear.clear       = {i == 2 ? 1.f : value, value, value, 1.f};
-                        const auto result = context.Raster(std::move(clear));
-                        if (std::holds_alternative<FrameError>(result)) {
-                            return result;
-                        }
-                    }
-                    const auto bound = bindings.Image(slots[i], *image);
-                    if (std::holds_alternative<FrameError>(bound)) {
-                        return bound;
-                    }
-                }
-                auto result = WriteParams(context, bindings, Slots::gSceneEnvironment, shared::SceneEnvironmentParams{{intensity, 0, 0, 0}});
-                if (std::holds_alternative<FrameError>(result)) {
-                    return result;
-                }
-                result = bindings.Sampler(Slots::gEnvironmentSampler, environmentSampler);
-                if (std::holds_alternative<FrameError>(result)) {
-                    return result;
-                }
-                return bindings.Sampler(Slots::gBrdfSampler, brdfSampler);
-            }
-            FrameOperationResult ToneMap(FrameGraphBuildContext &context, const FrameRenderTarget &target, GraphImageHandle color, float exposure)
+            ToneMap(FrameGraphBuildContext &context, const FrameRenderTarget &target, GraphImageHandle color, const SceneViewSettings &settings)
             {
                 if (!toneMapShader)
                     return FrameError{FrameErrorCode::INVALID_ARGUMENT, "ToneMap program was not prepared before graph construction"};
@@ -737,10 +782,12 @@ namespace sky::aurora {
                 }
                 const auto                  format = target.output.format;
                 const bool                  srgb   = format == PixelFormat::RGBA8_SRGB || format == PixelFormat::BGRA8_SRGB;
-                const shared::ToneMapParams params{{1.f / static_cast<float>(target.output.extent.width),
-                                                    1.f / static_cast<float>(target.output.extent.height), exposure, srgb ? 0.f : 1.f}};
+                const shared::ToneMapParams params{static_cast<uint32_t>(settings.toneMap),
+                                                   {1.f / static_cast<float>(target.output.extent.width),
+                                                    1.f / static_cast<float>(target.output.extent.height), SceneExposureLog2(settings),
+                                                    srgb ? 0.f : 1.f}};
                 PassResourceBindings        bindings(shared::GetToneMapPassReflection());
-                auto                        result = WriteParams(context, bindings, shared::ToneMapPassBindings::gToneMap, params);
+                auto                        result = bindings.UniformData(shared::ToneMapPassBindings::gToneMap, params);
                 if (std::holds_alternative<FrameError>(result)) {
                     return result;
                 }
@@ -762,7 +809,8 @@ namespace sky::aurora {
                     return result;
                 }
                 FrameRasterPass pass;
-                pass.color = target.color;
+                pass.color        = target.color;
+                pass.profileLabel = "scene.tonemap";
                 pass.draws.push_back(std::move(draw));
                 return context.Fullscreen(std::move(pass));
             }
@@ -776,15 +824,14 @@ namespace sky::aurora {
                 if (const auto result = BindGlobal(context, global); std::holds_alternative<FrameError>(result)) {
                     return result;
                 }
-                const auto written = WriteParams(context, pass, shared::ShadowPassBindings::gShadowPass, shared::ShadowPassParams{projection});
+                const auto written = pass.UniformData(shared::ShadowPassBindings::gShadowPass, shared::ShadowPassParams{projection});
                 if (std::holds_alternative<FrameError>(written)) {
                     return written;
                 }
                 for (auto &caster : casters) {
                     auto                &draw = caster.draw;
                     PassResourceBindings batch(shared::GetSceneBatchReflection());
-                    const auto           result =
-                        WriteParams(context, batch, shared::SceneBatchBindings::gSceneBatch, shared::SceneBatchParams{.world = caster.world});
+                    const auto result = batch.UniformData(shared::SceneBatchBindings::gSceneBatch, shared::SceneBatchParams{.world = caster.world});
                     if (std::holds_alternative<FrameError>(result)) {
                         return result;
                     }
@@ -816,7 +863,10 @@ namespace sky::aurora {
                 }
                 return pipelineLayout;
             }
-            ShaderVariant PipelineValues(const SceneViewSettings &settings, const SceneEnvironmentInputs &environment, const PreparedViewData &view)
+            ShaderVariant PipelineValues(const SceneViewSettings      &settings,
+                                         const SceneEnvironmentInputs &environment,
+                                         const PreparedViewData       &view,
+                                         bool                          dynamicSky)
             {
                 bool shadows = false;
                 if (!view.shadowCasters.empty()) {
@@ -824,8 +874,9 @@ namespace sky::aurora {
                         return source.light.kind == RenderLightKind::DIRECTIONAL && source.light.castShadow;
                     });
                 }
-                const bool ibl =
-                    std::ranges::any_of(environment, [](const auto &image) { return image.has_value(); }) && settings.environmentIntensity > 0;
+                const bool ibl = settings.environmentEnabled &&
+                                 (dynamicSky || (std::ranges::any_of(environment, [](const auto &image) { return image.has_value(); }) &&
+                                                 settings.environmentIntensity > 0));
                 ShaderVariant values;
                 for (const auto &entry : PipelineLayout().schema.entries) {
                     uint32_t value = entry.defaultValue;
@@ -854,9 +905,11 @@ namespace sky::aurora {
                 params.shadowViewProjection = RenderIdentityMatrix();
                 params.shadowControl        = {0, .00005f, backend == API::VULKAN ? 1.f : -1.f, 0};
                 for (size_t i = 0; i < view.lights.size(); ++i) {
-                    const auto &source    = view.lights[i];
-                    const auto &light     = source.light;
-                    auto        direction = light.direction;
+                    const auto &source = view.lights[i];
+                    const auto &light  = source.light;
+                    if (light.unit >= RenderLightUnit::END || (light.unit == RenderLightUnit::PHOTOMETRIC && light.intensity > 1.e9f))
+                        return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Invalid light unit or photometric intensity"};
+                    auto direction = light.direction;
                     if (light.kind != RenderLightKind::POINT) {
                         const double length = std::sqrt((double(direction.x) * direction.x) + (double(direction.y) * direction.y) +
                                                         (double(direction.z) * direction.z));
@@ -871,10 +924,15 @@ namespace sky::aurora {
                         !std::isfinite(light.color.z * light.intensity)) {
                         return FrameError{.code = FrameErrorCode::INVALID_ARGUMENT, .message = "Light radiance exceeds the finite range"};
                     }
-                    params.positions[i]  = {source.position.x, source.position.y, source.position.z, light.range};
-                    params.directions[i] = {direction.x, direction.y, direction.z, static_cast<float>(light.kind)};
-                    params.colors[i]     = {light.color.x, light.color.y, light.color.z, light.intensity};
-                    params.cones[i]      = {std::cos(light.innerConeAngle), std::cos(light.outerConeAngle), 0, 0};
+                    params.positions[i]     = {source.position.x, source.position.y, source.position.z, light.range};
+                    params.directions[i]    = {direction.x, direction.y, direction.z, static_cast<float>(light.kind)};
+                    const bool   physical   = light.unit == RenderLightUnit::PHOTOMETRIC;
+                    const double luminance  = double(light.color.x) * .2126 + double(light.color.y) * .7152 + double(light.color.z) * .0722;
+                    const double colorScale = physical && luminance > 0 ? 1. / luminance : 1.;
+                    params.colors[i]        = {static_cast<float>(light.color.x * colorScale), static_cast<float>(light.color.y * colorScale),
+                                               static_cast<float>(light.color.z * colorScale), light.intensity};
+                    params.cones[i]         = {std::cos(light.innerConeAngle), std::cos(light.outerConeAngle), physical ? 1.f : 0.f,
+                                       physical ? 1.f / PHYSICAL_LUMINANCE_SCALE : 1.f};
                     if ((params.shadowControl.x == 0.0f) && light.kind == RenderLightKind::DIRECTIONAL && light.castShadow &&
                         !view.shadowCasters.empty()) {
                         const auto projected = ShadowProjection(view, direction);
@@ -924,7 +982,7 @@ namespace sky::aurora {
                     }
                     shadowSampler = std::get<SamplerPtr>(created);
                 }
-                const auto written = WriteParams(context, bindings, shared::SceneLightingPassBindings::gSceneLighting, params);
+                const auto written = bindings.UniformData(shared::SceneLightingPassBindings::gSceneLighting, params);
                 if (std::holds_alternative<FrameError>(written)) {
                     return written;
                 }
@@ -941,7 +999,7 @@ namespace sky::aurora {
             ShaderPtr                         toneMapShader;
             std::optional<RendererInfo>       preparedInfo;
             SamplerPtr                        toneMapSampler;
-            SamplerPtr                        environmentSampler, brdfSampler;
+            SceneEnvironmentRenderer          environmentRenderer;
             SceneHighlightRenderer            highlights;
             GlobalVariantLayout               pipelineLayout;
             bool                              pipelineReady = false;
@@ -949,6 +1007,33 @@ namespace sky::aurora {
         };
     } // namespace
 
+    std::optional<RendererError> ValidateSceneExposure(const SceneViewSettings &settings)
+    {
+        if (settings.environmentEnabled > 1)
+            return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Scene environment lighting flag must be zero or one"};
+        if (settings.referenceMedium > 1)
+            return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Scene reference medium flag must be zero or one"};
+        if (settings.atmosphereMultipleScattering > 1)
+            return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Scene atmosphere multiple scattering flag must be zero or one"};
+        if (settings.cloudMultipleScattering > 1)
+            return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Scene cloud multiple scattering flag must be zero or one"};
+        for (uint32_t channel = 0; channel < 3; ++channel)
+            if (!std::isfinite(settings.groundAlbedo[channel]) || settings.groundAlbedo[channel] < 0.f || settings.groundAlbedo[channel] > 1.f)
+                return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Scene ground albedo must be finite and between zero and one"};
+        const float maximum = settings.exposureMode == RenderExposureMode::EV100 ? 32.f : 16.f;
+        if (settings.hdr > 1 || settings.exposureMode >= RenderExposureMode::END || !std::isfinite(settings.exposure) || settings.exposure < -16.f ||
+            settings.exposure > maximum || (settings.exposureMode == RenderExposureMode::EV100 && !settings.hdr) ||
+            !std::isfinite(settings.lensTransmittance) || settings.lensTransmittance < 0.01f || settings.lensTransmittance > 1.f ||
+            settings.toneMap >= RenderToneMapMode::END || (settings.toneMap != RenderToneMapMode::REINHARD && !settings.hdr))
+            return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Invalid scene exposure mode, range or HDR state"};
+        return {};
+    }
+    float SceneExposureLog2(const SceneViewSettings &settings)
+    {
+        return settings.exposureMode == RenderExposureMode::EV100
+                   ? std::log2(PHYSICAL_LUMINANCE_SCALE * settings.lensTransmittance / 0.78f) - settings.exposure
+                   : settings.exposure;
+    }
     std::vector<ShaderVariant> ScenePipelineRequests(const ShaderVariantSchema &schema)
     {
         const std::array           requested{std::array{0u, 0u}, std::array{1u, 0u}, std::array{0u, 1u}, std::array{1u, 1u}};
@@ -965,9 +1050,10 @@ namespace sky::aurora {
         }
         return result;
     }
-    std::shared_ptr<IFrameGraphFeature> CreateSceneRenderFeature(Name name, std::shared_ptr<ShaderFileSystem> sources, FileSystemPtr products)
+    std::shared_ptr<IFrameGraphFeature>
+    CreateSceneRenderFeature(Name name, std::shared_ptr<ShaderFileSystem> sources, FileSystemPtr products, const SceneEnvironmentQuality &quality)
     {
-        return std::make_shared<SceneRenderFeature>(name, std::move(sources), std::move(products));
+        return std::make_shared<SceneRenderFeature>(name, std::move(sources), std::move(products), quality);
     }
     FrameExtensionPayload
     SceneViewInput(Name feature, ViewportId output, const SceneViewSettings &settings, const SceneEnvironmentInputs &environment)

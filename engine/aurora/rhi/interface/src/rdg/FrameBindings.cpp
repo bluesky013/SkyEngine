@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <functional>
 #include <initializer_list>
+#include <map>
 #include <tuple>
 
 namespace sky::aurora {
@@ -217,6 +218,62 @@ namespace sky::aurora {
             result.images.push_back({binding.set, binding.binding, binding.image, binding.view});
         result.samplers = bindings.samplers;
         return result;
+    }
+
+    std::optional<FrameError> ValidateFrameFormatFeatures(const FrameGraphData                                      &data,
+                                                          const FrameGraphAnalysis                                  &analysis,
+                                                          const std::function<PixelFormatFeatureFlags(PixelFormat)> &query)
+    {
+        if (!query)
+            return InvalidBindingGroup("Format capability query is unavailable");
+        std::map<PixelFormat, PixelFormatFeatureFlags> cache;
+        const auto                                     features = [&](PixelFormat format) {
+            const auto [entry, inserted] = cache.try_emplace(format);
+            if (inserted)
+                entry->second = query(format);
+            return entry->second;
+        };
+        const auto sampling = [&](const Shader &shader, const FrameBindingGroups &groups) -> std::optional<FrameError> {
+            const auto &resources = shader.GetReflection().resources;
+            for (const auto &image : resources) {
+                if (image.type != ShaderResourceType::SAMPLED_IMAGE)
+                    continue;
+                const auto &group  = groups[image.set].group->GetData();
+                const auto *bound  = FindBinding(group.images, image.binding);
+                const auto  format = data.images[bound->image.index].descriptor.format;
+                if (format != PixelFormat::RGBA32_SFLOAT || features(format).TestBit(PixelFormatFeatureFlagBit::SAMPLE_FILTER))
+                    continue;
+                for (const auto &sampler : resources) {
+                    if (sampler.type != ShaderResourceType::SAMPLER || (image.stages && sampler.stages && !(image.stages & sampler.stages)))
+                        continue;
+                    const auto &samplerGroup = groups[sampler.set].group->GetData();
+                    const auto *binding      = FindBinding(samplerGroup.samplers, sampler.binding);
+                    const auto *descriptor   = binding->sampler->GetDescriptor();
+                    if (!descriptor)
+                        return InvalidBindingGroup("RGBA32F sampling requires a known sampler descriptor");
+                    if (descriptor->minFilter == Filter::LINEAR || descriptor->magFilter == Filter::LINEAR ||
+                        descriptor->mipmapMode == MipFilter::LINEAR || descriptor->anisotropyEnable)
+                        return FrameError{FrameErrorCode::UNSUPPORTED,
+                                          "RGBA32F filtering is unavailable for an active image/sampler stage combination"};
+                }
+            }
+            return {};
+        };
+        for (const auto index : analysis.livePasses) {
+            if (const auto *raster = std::get_if<FrameRasterPass>(&data.passes[index])) {
+                for (const auto &draw : raster->draws) {
+                    if (raster->color != GraphImageHandle{} && draw.blend.blendEn &&
+                        !features(data.images[raster->color.index].descriptor.format).TestBit(PixelFormatFeatureFlagBit::BLEND))
+                        return FrameError{FrameErrorCode::UNSUPPORTED, "Color attachment blending is unavailable for this draw"};
+                    if (auto error = sampling(*draw.shader, draw.groups))
+                        return error;
+                }
+            } else if (const auto *compute = std::get_if<FrameComputePass>(&data.passes[index])) {
+                if (auto error = sampling(*compute->shader, compute->groups))
+                    return error;
+            }
+        }
+        return {};
     }
 
     bool FrameBindingGroupLess::operator()(const FrameBindingGroup *a, const FrameBindingGroup *b) const noexcept

@@ -1,0 +1,13 @@
+{
+    "resources": {
+        "owner": "weather",
+        "roots": [{
+            "kind": "shader", "path": "assets/shaders", "dependencies": ["aurora"],
+            "exports": [{"source": "render/decl/EnvironmentPass.h", "include": "weather/EnvironmentPass.h"}],
+            "programs": [{"path": "weather/Environment.slang", "entries": [
+                {"stage": "vertex", "name": "VSMain"}, {"stage": "fragment", "name": "FSMain"},
+                {"stage": "fragment", "name": "FSIntegrate"}, {"stage": "fragment", "name": "FSResolve"}
+            ], "variants": [{}]}]
+        }]
+    }
+}

@@ -120,6 +120,9 @@ namespace sky::aurora {
         void Encode(const D3D12Functions &, D3D12CommandBuffer &, ID3D12GraphicsCommandList *, uint32_t task, ID3D12GraphicsCommandList1 *extended);
         std::optional<FrameError>     encodeError;
         bool                          requiresDepthResolve = false;
+        ID3D12QueryHeap              *profileHeap          = nullptr;
+        ID3D12Resource               *profileReadback      = nullptr;
+        std::vector<uint32_t>         profilePasses;
         std::vector<D3D12EncodeTask>  tasks;
         std::vector<D3D12RasterScope> scopes;
         ComPtr<ID3D12DescriptorHeap>  renderTargets;
@@ -137,6 +140,7 @@ namespace sky::aurora {
         FramePlanLease                          reservation;
         std::shared_ptr<const FrozenFrameGraph> graph;
         std::vector<uint32_t>                   livePasses;
+        std::vector<ImageContentSnapshot>       finalImageContents;
         std::unique_ptr<D3D12FrameEncoder>      encoder;
         bool                                    coordinatorOnly = false;
     };

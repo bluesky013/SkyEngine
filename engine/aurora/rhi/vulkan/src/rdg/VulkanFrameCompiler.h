@@ -67,6 +67,7 @@ namespace sky::aurora {
         virtual void
         EncodeFragment(const VulkanDeviceFunctions &, VkCommandBuffer, const VulkanRasterPassPlan &, const VulkanEncodeTask &) const noexcept = 0;
         std::optional<FrameError> encodeError;
+        VkQueryPool               profilePool = VK_NULL_HANDLE;
     };
     class VulkanCompiledFrame final : public BackendCompiledFrame {
     public:
@@ -78,6 +79,7 @@ namespace sky::aurora {
         FramePlanLease                          reservation;
         std::shared_ptr<const FrozenFrameGraph> graph;
         std::vector<uint32_t>                   livePasses;
+        std::vector<ImageContentSnapshot>       finalImageContents;
         std::vector<VulkanRasterPassPlan>       rasterPasses;
         // Bindings are frozen; fragment nodes are independent. The coordinator joins in encoder order.
         std::vector<VulkanEncodeTask>       encodeTasks;

@@ -8,7 +8,14 @@ namespace sky::aurora {
     public:
         COMPONENT_RUNTIME_INFO(EnvironmentComponent)
         static void Reflect(SerializationContext *context);
-        void        SetDiffuseIrradiance(const Uuid &value)
+        void        LoadJson(JsonInputArchive &archive) override
+        {
+            EnvironmentData loaded{};
+            archive.LoadValueObject(loaded);
+            if (archive.GetError().empty())
+                data = loaded;
+        }
+        void SetDiffuseIrradiance(const Uuid &value)
         {
             data.diffuseIrradiance = value;
         }
@@ -47,6 +54,54 @@ namespace sky::aurora {
         float GetExposure() const
         {
             return data.exposure;
+        }
+        void SetExposureMode(RenderExposureMode value)
+        {
+            data.exposureMode = value;
+        }
+        RenderExposureMode GetExposureMode() const
+        {
+            return data.exposureMode;
+        }
+        void SetLensTransmittance(float value)
+        {
+            data.lensTransmittance = value;
+        }
+        float GetLensTransmittance() const
+        {
+            return data.lensTransmittance;
+        }
+        void SetToneMap(RenderToneMapMode value)
+        {
+            data.toneMap = value;
+        }
+        RenderToneMapMode GetToneMap() const
+        {
+            return data.toneMap;
+        }
+        void SetAtmosphereMultipleScattering(bool value)
+        {
+            data.atmosphereMultipleScattering = value;
+        }
+        bool GetAtmosphereMultipleScattering() const
+        {
+            return data.atmosphereMultipleScattering;
+        }
+        void SetCloudMultipleScattering(bool value)
+        {
+            data.cloudMultipleScattering = value;
+        }
+        bool GetCloudMultipleScattering() const
+        {
+            return data.cloudMultipleScattering;
+        }
+        void SetGroundAlbedo(const Vector3 &value)
+        {
+            data.groundAlbedo = value;
+        }
+        const Vector3 &GetGroundAlbedo() const
+        {
+            return data.groundAlbedo;
         }
         void SetEnabled(bool value)
         {

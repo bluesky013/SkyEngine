@@ -3,8 +3,12 @@
 //
 
 #include <framework/serialization/JsonArchive.h>
+
+#include <cmath>
 #include <framework/serialization/SerializationContext.h>
 #include <framework/serialization/SerializationUtil.h>
+#include <limits>
+#include <type_traits>
 
 namespace sky {
 
@@ -16,7 +20,7 @@ namespace sky {
     void JsonOutputArchive::SaveValueObject(const void *ptr, const Uuid &typeId)
     {
         if (typeId == TypeInfo<bool>::RegisteredId()) {
-            SaveValue(*static_cast<const bool*>(ptr));
+            SaveValue(*static_cast<const bool *>(ptr));
         } else if (typeId == TypeInfo<uint64_t>::RegisteredId()) {
             SaveValue(*static_cast<const uint64_t *>(ptr));
         } else if (typeId == TypeInfo<uint32_t>::RegisteredId()) {
@@ -43,7 +47,7 @@ namespace sky {
             SaveValue(*static_cast<const std::string *>(ptr));
         } else {
             auto *context = SerializationContext::Get();
-            auto *node = context->FindTypeById(typeId);
+            auto *node    = context->FindTypeById(typeId);
             SKY_ASSERT(node != nullptr && "type not registered");
             if (node == nullptr) {
                 return;
@@ -62,7 +66,7 @@ namespace sky {
 
                 Key("elements");
                 StartObject();
-                for (auto &member: node->members) {
+                for (auto &member : node->members) {
                     std::string memberName = member.first.data();
                     Key(memberName.c_str());
                     Any value = GetValueRawConst(ptr, typeId, memberName);
@@ -90,37 +94,100 @@ namespace sky {
         }
     }
 
+    const JsonInputArchive::Value *JsonInputArchive::ScalarValue()
+    {
+        if (!error.empty())
+            return nullptr;
+        const auto *value = CurrentValue();
+        if (!value || arrays.back().named || value->IsArray() || value->IsObject()) {
+            SetError("Expected a scalar JSON value");
+            return nullptr;
+        }
+        return value;
+    }
+
+    template <typename T>
+    bool JsonInputArchive::LoadScalarValue(T &output)
+    {
+        const auto *value = ScalarValue();
+        if (!value)
+            return false;
+        if constexpr (std::is_same_v<T, bool>) {
+            if (!value->IsBool()) {
+                SetError("Expected a boolean JSON value");
+                return false;
+            }
+            output = value->GetBool();
+        } else if constexpr (std::is_floating_point_v<T>) {
+            if (!value->IsNumber()) {
+                SetError("Expected a numeric JSON value");
+                return false;
+            }
+            const double candidate = value->GetDouble();
+            if (!std::isfinite(candidate) || std::abs(candidate) > std::numeric_limits<T>::max()) {
+                SetError("JSON number exceeds the finite destination range");
+                return false;
+            }
+            output = static_cast<T>(candidate);
+        } else if constexpr (std::is_integral_v<T> && std::is_unsigned_v<T>) {
+            if (!value->IsUint64() || value->GetUint64() > std::numeric_limits<T>::max()) {
+                SetError("Expected an unsigned JSON integer within the destination range");
+                return false;
+            }
+            output = static_cast<T>(value->GetUint64());
+        } else if constexpr (std::is_integral_v<T>) {
+            if (!value->IsInt64() || value->GetInt64() < std::numeric_limits<T>::lowest() || value->GetInt64() > std::numeric_limits<T>::max()) {
+                SetError("Expected a signed JSON integer within the destination range");
+                return false;
+            }
+            output = static_cast<T>(value->GetInt64());
+        } else {
+            static_assert(std::is_same_v<T, std::string>);
+            if (!value->IsString()) {
+                SetError("Expected a string JSON value");
+                return false;
+            }
+            output = value->GetString();
+        }
+        return true;
+    }
+
     void JsonInputArchive::LoadValueById(void *ptr, const Uuid &typeId)
     {
-        SKY_ASSERT(!stack.empty());
-        const auto *value = stack.back();
+        if (!error.empty())
+            return;
+        const auto *value = CurrentValue();
+        if (!value) {
+            SetError("JSON input has no current value");
+            return;
+        }
 
         if (typeId == TypeInfo<bool>::RegisteredId()) {
-            *static_cast<bool *>(ptr) = static_cast<bool>(value->GetBool());
+            LoadScalarValue(*static_cast<bool *>(ptr));
         } else if (typeId == TypeInfo<uint64_t>::RegisteredId()) {
-            *static_cast<uint64_t *>(ptr) = static_cast<uint64_t>(value->GetUint64());
+            LoadScalarValue(*static_cast<uint64_t *>(ptr));
         } else if (typeId == TypeInfo<uint32_t>::RegisteredId()) {
-            *static_cast<uint32_t *>(ptr) = static_cast<uint32_t>(value->GetUint());
+            LoadScalarValue(*static_cast<uint32_t *>(ptr));
         } else if (typeId == TypeInfo<uint16_t>::RegisteredId()) {
-            *static_cast<uint16_t *>(ptr) = static_cast<uint16_t>(value->GetUint());
+            LoadScalarValue(*static_cast<uint16_t *>(ptr));
         } else if (typeId == TypeInfo<uint8_t>::RegisteredId()) {
-            *static_cast<uint8_t *>(ptr) = static_cast<uint8_t>(value->GetUint());
+            LoadScalarValue(*static_cast<uint8_t *>(ptr));
         } else if (typeId == TypeInfo<int64_t>::RegisteredId()) {
-            *static_cast<int64_t *>(ptr) = static_cast<int64_t>(value->GetInt64());
+            LoadScalarValue(*static_cast<int64_t *>(ptr));
         } else if (typeId == TypeInfo<int32_t>::RegisteredId()) {
-            *static_cast<int32_t *>(ptr) = static_cast<int32_t>(value->GetInt());
+            LoadScalarValue(*static_cast<int32_t *>(ptr));
         } else if (typeId == TypeInfo<int16_t>::RegisteredId()) {
-            *static_cast<int16_t *>(ptr) = static_cast<int16_t>(value->GetInt());
+            LoadScalarValue(*static_cast<int16_t *>(ptr));
         } else if (typeId == TypeInfo<int8_t>::RegisteredId()) {
-            *static_cast<int8_t *>(ptr) = static_cast<int8_t>(value->GetInt());
+            LoadScalarValue(*static_cast<int8_t *>(ptr));
         } else if (typeId == TypeInfo<char>::RegisteredId()) {
-            *static_cast<char *>(ptr) = static_cast<char>(value->GetInt());
+            LoadScalarValue(*static_cast<char *>(ptr));
         } else if (typeId == TypeInfo<float>::RegisteredId()) {
-            *static_cast<float *>(ptr) = static_cast<float>(value->GetDouble());
+            LoadScalarValue(*static_cast<float *>(ptr));
         } else if (typeId == TypeInfo<double>::RegisteredId()) {
-            *static_cast<double *>(ptr) = static_cast<double>(value->GetDouble());
+            LoadScalarValue(*static_cast<double *>(ptr));
         } else if (typeId == TypeInfo<std::string>::RegisteredId()) {
-            *static_cast<std::string *>(ptr) = std::string(value->GetString());
+            LoadScalarValue(*static_cast<std::string *>(ptr));
         } else {
             const auto *node = GetTypeNode(typeId);
             SKY_ASSERT(node != nullptr && "type not registered");
@@ -136,16 +203,36 @@ namespace sky {
             if (node->info->staticInfo->isEnum) {
                 LoadValueById(ptr, node->info->underlyingTypeId);
             } else {
-                SKY_ASSERT(value != nullptr && value->IsObject());
-                SKY_ASSERT(Start("classId"));
-                auto id = Uuid::CreateFromString(LoadString());
+                if (arrays.back().named || !value->IsObject()) {
+                    SetError("Expected a reflected JSON object");
+                    return;
+                }
+                if (!Start("classId")) {
+                    SetError("Missing reflected JSON classId");
+                    return;
+                }
+                const auto classId = LoadString();
                 End();
-                SKY_ASSERT(id == typeId);
+                if (!error.empty())
+                    return;
+                if (Uuid::CreateFromString(classId) != typeId) {
+                    SetError("Reflected JSON classId does not match the destination type");
+                    return;
+                }
 
-                SKY_ASSERT(Start("elements"));
+                if (!Start("elements")) {
+                    SetError("Missing reflected JSON elements");
+                    return;
+                }
+                const auto *elements = CurrentValue();
+                if (!elements || arrays.back().named || !elements->IsObject()) {
+                    SetError("Expected a reflected JSON elements object");
+                    End();
+                    return;
+                }
                 for (const auto &member : node->members) {
                     std::string memberName = member.first.data();
-                    auto *memberNode = GetTypeMember(memberName, typeId);
+                    auto       *memberNode = GetTypeMember(memberName, typeId);
                     if (memberNode == nullptr) {
                         continue;
                     }
@@ -155,22 +242,28 @@ namespace sky {
                         member.second.info->containerInfo->valueType != TypeInfo<char>::RegisteredId()) {
 
                         auto *containerInfo = member.second.info->containerInfo;
-                        auto size = StartArray(memberName);
+                        auto  size          = StartArray(memberName);
                         if (containerInfo->sequenceView != nullptr) {
                             SequenceVisitor visitor(containerInfo, any.Data());
                             for (uint32_t i = 0; i < size; ++i) {
                                 auto *arrayInst = visitor.Emplace();
                                 LoadValueById(arrayInst, visitor.GetValueType());
+                                if (!error.empty())
+                                    break;
                                 NextArrayElement();
                             }
                         }
-                        SetValueRaw(ptr, typeId, memberName, any.Data());
+                        if (error.empty())
+                            SetValueRaw(ptr, typeId, memberName, any.Data());
                         End();
-                    } else if(Start(memberName)) {
+                    } else if (Start(memberName)) {
                         LoadValueById(any.Data(), member.second.info->registeredId);
-                        SetValueRaw(ptr, typeId, memberName, any.Data());
+                        if (error.empty())
+                            SetValueRaw(ptr, typeId, memberName, any.Data());
                         End();
                     }
+                    if (!error.empty())
+                        break;
                 }
                 End();
             }
@@ -186,64 +279,56 @@ namespace sky {
 
     bool JsonInputArchive::LoadBool()
     {
-        SKY_ASSERT(!stack.empty());
-        const auto *value = stack.back();
-        SKY_ASSERT(value != nullptr && value->IsBool());
-        return value->GetBool();
+        bool value = false;
+        LoadScalarValue(value);
+        return value;
     }
 
     int32_t JsonInputArchive::LoadInt()
     {
-        SKY_ASSERT(!stack.empty());
-        const auto *value = stack.back();
-        SKY_ASSERT(value != nullptr && value->IsInt());
-
-        return value->GetInt();
+        int32_t value = 0;
+        LoadScalarValue(value);
+        return value;
     }
 
     uint32_t JsonInputArchive::LoadUint()
     {
-        SKY_ASSERT(!stack.empty());
-        const auto *value = stack.back();
-        SKY_ASSERT(value != nullptr && value->IsUint());
-
-        return value->GetUint();
+        uint32_t value = 0;
+        LoadScalarValue(value);
+        return value;
     }
 
     int64_t JsonInputArchive::LoadInt64()
     {
-        SKY_ASSERT(!stack.empty());
-        const auto *value = stack.back();
-        SKY_ASSERT(value != nullptr && value->IsInt64());
-
-        return value->GetInt64();
+        int64_t value = 0;
+        LoadScalarValue(value);
+        return value;
     }
 
     uint64_t JsonInputArchive::LoadUint64()
     {
-        SKY_ASSERT(!stack.empty());
-        const auto *value = stack.back();
-        SKY_ASSERT(value != nullptr && value->IsUint64());
+        uint64_t value = 0;
+        LoadScalarValue(value);
+        return value;
+    }
 
-        return value->GetUint64();
+    bool JsonInputArchive::TryLoadUint64(uint64_t &value)
+    {
+        return LoadScalarValue(value);
     }
 
     double JsonInputArchive::LoadDouble()
     {
-        SKY_ASSERT(!stack.empty());
-        const auto *value = stack.back();
-        SKY_ASSERT(value != nullptr && value->IsDouble());
-
-        return value->GetDouble();
+        double value = 0;
+        LoadScalarValue(value);
+        return value;
     }
 
     std::string JsonInputArchive::LoadString()
     {
-        SKY_ASSERT(!stack.empty());
-        const auto *value = stack.back();
-        SKY_ASSERT(value != nullptr && value->IsString());
-
-        return value->GetString();
+        std::string value;
+        LoadScalarValue(value);
+        return value;
     }
 
-}
+} // namespace sky

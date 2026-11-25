@@ -71,7 +71,8 @@ namespace sky::net {
 
         // Client replica lifecycle.
         virtual IReplicationRecord *CreateReplica(ReplicatedEntityId entity, ReplicationTypeId type) = 0;
-        virtual void                DestroyReplica(ReplicatedEntityId entity, ReplicationTypeId type) = 0;
+        // Returns false when a present replica cannot be removed; an absent replica is already destroyed.
+        virtual bool                DestroyReplica(ReplicatedEntityId entity, ReplicationTypeId type) = 0;
         virtual IReplicationRecord *FindReplica(ReplicatedEntityId entity, ReplicationTypeId type) = 0;
     };
 

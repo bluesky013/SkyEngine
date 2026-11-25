@@ -30,7 +30,7 @@ def collect(configs):
         if len(shader_roots) != 1:
             return None, None, f'Expected one shader root for {owner}'
         description = shader_roots[0]
-        exports, error = prepare_exports(config)
+        exports, error = prepare_exports(config, configs)
         if error:
             return None, None, error
         generated = {path.resolve() for path, _, _ in exports}

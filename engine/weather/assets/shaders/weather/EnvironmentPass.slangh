@@ -1,0 +1,85 @@
+// Generated from weather/EnvironmentPass.h; do not edit.
+// Inputs: 0459ef6e5674b1f1ddb2674a49901864cbb2a6ac60f20bf1792b3253831dd1c6; exporter: ee42e0a2c193b06c9b0503fea4a45b1fe22818f0143090d748b907c5ae7d1a91
+#pragma once
+
+#ifndef AURORA_DECLARATION_ATTRIBUTES
+#define AURORA_DECLARATION_ATTRIBUTES
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraResourceAttribute { int logicalSet; int logicalBinding; string owner; };
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraFieldAttribute { string path; };
+#endif
+
+#include <aurora/shader/SceneMediumLayout.slangh>
+struct EnvironmentParams
+{
+    [AuroraField("inverseViewProjection")] column_major float4x4 inverseViewProjection;
+    [AuroraField("camera")] float4 camera;
+    [AuroraField("display")] float4 display;
+    [AuroraField("reconstruction")] float4 reconstruction;
+    [AuroraField("reconstructionPolicy")] float4 reconstructionPolicy;
+    [AuroraField("horizon")] float4 horizon;
+    [AuroraField("zenith")] float4 zenith;
+    [AuroraField("ground")] float4 ground;
+    [AuroraField("medium")] float4 medium;
+    [AuroraField("mediumColor")] float4 mediumColor;
+    [AuroraField("cloudColor")] float4 cloudColor;
+    [AuroraField("cloud")] float4 cloud;
+    [AuroraField("cloudOffset")] float4 cloudOffset;
+    [AuroraField("volume")] float4 volume[SCENE_MEDIUM_VECTOR_COUNT];
+};
+[AuroraResource(1, 0, "weather/EnvironmentPass.h")]
+[[vk::binding(0, 1)]] ConstantBuffer<EnvironmentParams> gEnvironment
+#if !AURORA_TARGET_MSL
+    : register(b0, space1)
+#endif
+;
+
+[AuroraResource(1, 1, "weather/EnvironmentPass.h")]
+[[vk::binding(1, 1)]] Texture2D<float> gSceneDepth
+#if !AURORA_TARGET_MSL
+    : register(t1, space1)
+#endif
+;
+
+[AuroraResource(1, 2, "weather/EnvironmentPass.h")]
+[[vk::binding(2, 1)]] Texture2D<float4> gAtmosphereTransmittance
+#if !AURORA_TARGET_MSL
+    : register(t2, space1)
+#endif
+;
+
+[AuroraResource(1, 3, "weather/EnvironmentPass.h")]
+[[vk::binding(3, 1)]] Texture2D<float4> gVolumeTransmittance
+#if !AURORA_TARGET_MSL
+    : register(t3, space1)
+#endif
+;
+
+[AuroraResource(1, 4, "weather/EnvironmentPass.h")]
+[[vk::binding(4, 1)]] Texture2D<float4> gVolumeScattering
+#if !AURORA_TARGET_MSL
+    : register(t4, space1)
+#endif
+;
+
+[AuroraResource(1, 5, "weather/EnvironmentPass.h")]
+[[vk::binding(5, 1)]] Texture2D<float4> gEnvironmentCloudOpticalDepth
+#if !AURORA_TARGET_MSL
+    : register(t5, space1)
+#endif
+;
+
+[AuroraResource(1, 6, "weather/EnvironmentPass.h")]
+[[vk::binding(6, 1)]] Texture2D<float4> gAtmosphereMultipleScattering
+#if !AURORA_TARGET_MSL
+    : register(t6, space1)
+#endif
+;
+
+[AuroraResource(1, 7, "weather/EnvironmentPass.h")]
+[[vk::binding(7, 1)]] Texture2D<float4> gCloudScattering
+#if !AURORA_TARGET_MSL
+    : register(t7, space1)
+#endif
+;

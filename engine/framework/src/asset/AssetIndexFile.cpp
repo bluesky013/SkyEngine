@@ -89,7 +89,7 @@ namespace sky {
             }
             const std::filesystem::path path(entry.key);
             if (entry.key.empty() || entry.key.find_first_of("\\:") != std::string::npos || entry.key.find('\0') != std::string::npos ||
-                path.is_absolute() || path.lexically_normal().generic_string() != entry.key ||
+                path.has_root_path() || path.lexically_normal().generic_string() != entry.key ||
                 (keyField == "file" && entry.key.find('/') != std::string::npos) ||
                 std::any_of(path.begin(), path.end(), [](const auto &part) { return part == ".." || part == "."; })) {
                 reject("Index contains an invalid logical path");

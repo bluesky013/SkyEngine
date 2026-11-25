@@ -335,7 +335,7 @@ float4 FSMain(Varying input) : SV_Target { return input.color * material.tint; }
         const auto        buffer = std::get<GraphBufferHandle>(builder.Import(storage, CopyBufferState::COMMON, CopyBufferState::COMMON, false));
         if (computeProducer) {
             const auto         cs = CompileGpuFunction(device, kGpuComputeSource, ShaderStageFlagBit::CS, "CSMain");
-            Shader::Descriptor computeDesc;
+            Shader::Descriptor computeDesc{};
             computeDesc.cs = cs.Get();
             FrameComputePass    compute;
             ComputeBindingDraft computeBindings;

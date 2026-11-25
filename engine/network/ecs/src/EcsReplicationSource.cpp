@@ -33,12 +33,13 @@ namespace sky::net {
         return &scratch;
     }
 
-    void EcsReplicationSource::DestroyReplica(ReplicatedEntityId entity, ReplicationTypeId type)
+    bool EcsReplicationSource::DestroyReplica(ReplicatedEntityId entity, ReplicationTypeId type)
     {
         auto it = byType.find(type);
         if (it != byType.end()) {
             it->second->RemoveEntity(static_cast<EntityId>(entity));
         }
+        return true;
     }
 
     IReplicationRecord *EcsReplicationSource::FindReplica(ReplicatedEntityId entity, ReplicationTypeId type)

@@ -318,6 +318,57 @@ namespace sky::aurora {
     {
         return builder.CreateTransient(desc);
     }
+    std::variant<FrameError, FramePersistentImage> FrameComposer::CreatePersistentImage(const Image::Descriptor &desc)
+    {
+        if (!desc.extent.width || !desc.extent.height || !desc.extent.depth || !desc.mipLevels || !desc.arrayLayers ||
+            desc.format == PixelFormat::UNDEFINED || !desc.usage.TestBit(ImageUsageFlagBit::SAMPLED))
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Persistent image requires valid sampled storage"};
+        if (desc.memory != MemoryType::GPU_ONLY || desc.usage.TestBit(ImageUsageFlagBit::TRANSIENT))
+            return FrameError{FrameErrorCode::UNSUPPORTED, "Persistent image requires non-transient device storage"};
+        ImagePtr image(device.CreateImage(desc));
+        if (!image)
+            return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Persistent image allocation failed"};
+        auto tracked = context.TrackOwnedResource(FrameResource{image}, ImageLayout::UNDEFINED);
+        if (const auto *error = std::get_if<FrameError>(&tracked))
+            return *error;
+        return FramePersistentImage{std::move(image), std::move(std::get<std::shared_ptr<const FrameResourceTracking>>(tracked)),
+                                    context.GetIdentity()};
+    }
+    std::variant<FrameError, FrameImportedImage> FrameComposer::ImportPersistentImage(const FramePersistentImage &persistent)
+    {
+        if (!persistent.image || !persistent.tracking || persistent.image->GetDevice() != &device)
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Persistent image requires its original device and tracking owner"};
+        if (persistent.context != context.GetIdentity())
+            return FrameError{FrameErrorCode::WRONG_CONTEXT, "Persistent image belongs to another frame context"};
+        const auto tracked = context.GetResourceState(FrameResource{persistent.image});
+        if (const auto *error = std::get_if<FrameError>(&tracked))
+            return *error;
+        const auto &accepted = std::get<FrameResourceStateSnapshot>(tracked).accepted;
+        const auto *initial  = std::get_if<ImageBoundaryState>(&accepted.state);
+        if (!initial)
+            return FrameError{FrameErrorCode::INVALID_STATE, "Persistent image has no image boundary state"};
+        FrameGraphImage image;
+        image.image      = persistent.image;
+        image.descriptor = persistent.image->GetDescriptor();
+        image.initial    = *initial;
+        image.final      = ImageLayout::SHADER_READ_ONLY;
+        if (!accepted.imageContents)
+            return FrameError{FrameErrorCode::INVALID_STATE, "Persistent image has no tracked content state"};
+        image.initializedContents = accepted.imageContents;
+        const auto contents       = ResolveInitializedImageContents(image);
+        if (const auto *error = std::get_if<FrameError>(&contents))
+            return *error;
+        const auto &resolved = std::get<ResolvedImageContents>(contents);
+        const bool  initialized =
+            resolved.ranges.size() == 1 && resolved.ranges.front().begin == 0 && resolved.ranges.front().end == resolved.subresourceOffsets.back();
+        const auto imported = builder.Import(std::move(image));
+        if (const auto *error = std::get_if<FrameError>(&imported))
+            return *error;
+        const auto retained = builder.KeepAlive(persistent.tracking);
+        if (const auto *error = std::get_if<FrameError>(&retained))
+            return *error;
+        return FrameImportedImage{std::get<GraphImageHandle>(imported), initialized};
+    }
     FrameOperationResult FrameComposer::Copy(BufferCopyPass pass)
     {
         return builder.Copy(pass);

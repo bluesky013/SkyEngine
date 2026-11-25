@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace sky::particle {
     namespace {
@@ -60,7 +61,7 @@ namespace sky::particle {
     {
         if (sinkAttached) {
             if (auto *sink = Interface<IParticleRenderSink>::Get()->GetApi())
-                sink->RemoveWorld(inWorld.GetRuntimeId());
+                sink->RemoveWorld(publishedWorld);
             sinkAttached = false;
         }
         instances.clear();
@@ -73,12 +74,23 @@ namespace sky::particle {
         running = true;
     }
 
+    void ParticleSystem::OnWorldReset(World &inWorld)
+    {
+        if (sinkAttached) {
+            if (auto *sink = Interface<IParticleRenderSink>::Get()->GetApi())
+                sink->RemoveWorld(publishedWorld);
+            sinkAttached = false;
+        }
+        instances.clear();
+        activeInstances.clear();
+    }
+
     void ParticleSystem::StopSimulation()
     {
         running = false;
         if (world && sinkAttached) {
             if (auto *sink = Interface<IParticleRenderSink>::Get()->GetApi())
-                sink->RemoveWorld(world->GetRuntimeId());
+                sink->RemoveWorld(publishedWorld);
             sinkAttached = false;
         }
         instances.clear();
@@ -105,31 +117,64 @@ namespace sky::particle {
         if (!running || !config.simulate) {
             if (sinkAttached) {
                 if (auto *sink = Interface<IParticleRenderSink>::Get()->GetApi())
-                    sink->RemoveWorld(world->GetRuntimeId());
+                    sink->RemoveWorld(publishedWorld);
                 sinkAttached = false;
             }
             return;
         }
-        Reconcile(*world);
-        ParticleViewInfo view;
+        std::vector<ParticleViewInfo> views;
         if (auto *provider = Interface<IParticleViewProvider>::Get()->GetApi())
-            provider->GetView(world->GetRuntimeId(), view);
-        Simulate(view, time);
+            views = provider->GetViews(world->GetRuntimeId());
+        if (views.size() > MAX_PARTICLE_VIEWS_PER_WORLD || std::any_of(views.begin(), views.end(), [](const auto &view) {
+                return !view.valid || !std::isfinite(view.position.x) || !std::isfinite(view.position.y) || !std::isfinite(view.position.z);
+            })) {
+            lastError = "Particle view list is invalid or exceeds " + std::to_string(MAX_PARTICLE_VIEWS_PER_WORLD) + " views";
+            if (sinkAttached) {
+                if (auto *sink = Interface<IParticleRenderSink>::Get()->GetApi())
+                    sink->RemoveWorld(publishedWorld);
+                sinkAttached = false;
+            }
+            return;
+        }
+        for (size_t i = 0; i < views.size(); ++i)
+            for (size_t j = 0; j < i; ++j)
+                if (views[i].id == views[j].id) {
+                    lastError = "Duplicate Particle view identity";
+                    if (sinkAttached) {
+                        if (auto *sink = Interface<IParticleRenderSink>::Get()->GetApi())
+                            sink->RemoveWorld(publishedWorld);
+                        sinkAttached = false;
+                    }
+                    return;
+                }
+        Reconcile(*world, views);
+        if (!ResolveInputs()) {
+            if (sinkAttached) {
+                if (auto *sink = Interface<IParticleRenderSink>::Get()->GetApi())
+                    sink->RemoveWorld(publishedWorld);
+                sinkAttached = false;
+            }
+            return;
+        }
+        Simulate(views, time);
         SubmitEvents();
         Publish(*world);
     }
 
-    void ParticleSystem::Simulate(const ParticleViewInfo &view, float time)
+    void ParticleSystem::Simulate(std::span<const ParticleViewInfo> views, float time)
     {
         uint32_t remaining = config.maxParticles;
         for (const auto &id : activeInstances) {
             auto &instance     = instances.at(id);
             instance.culled    = false;
             instance.rateScale = 1.f;
-            if (view.valid) {
+            if (!views.empty()) {
                 const auto position = TransformPosition(instance.transform, {});
-                const auto distance = (position - view.position).Length();
-                instance.culled     = distance >= config.cullDistance;
+                float      distance = std::numeric_limits<float>::max();
+                for (const auto &view : views)
+                    if (!instance.view || instance.view == view.id)
+                        distance = std::min(distance, (position - view.position).Length());
+                instance.culled = distance >= config.cullDistance;
                 if (!instance.culled && distance > config.lodStart) {
                     const auto range   = std::max(1.f, config.lodEnd - config.lodStart);
                     const auto t       = std::min(1.f, (distance - config.lodStart) / range);
@@ -139,8 +184,9 @@ namespace sky::particle {
             auto allowed = instance.config.budget ? std::min(remaining, instance.config.budget) : remaining;
             for (auto &emitter : instance.emitters) {
                 emitter.solver.SetSpawnTransform(instance.transform);
-                emitter.solver.SetRateScale(instance.config.rateScale * instance.rateScale);
-                if (!instance.culled && instance.config.autoplay)
+                emitter.solver.SetRateScale(
+                    static_cast<float>(double(instance.config.rateScale) * instance.rateScale * instance.input.rateScale * instance.input.exposure));
+                if (!instance.culled && instance.config.autoplay && !instance.input.paused)
                     emitter.solver.Step(time);
                 emitter.solver.KillExcess(allowed);
                 const auto alive = emitter.solver.GetStorage().aliveCount;
@@ -239,8 +285,13 @@ namespace sky::particle {
         for (const auto &program : programs) {
             EmitterState       state;
             ParticleSolverDesc desc;
-            desc.randomSeed = SeedFrom(instance.attachment) + index++;
-            desc.rateScale  = instance.config.rateScale;
+            desc.randomSeed      = (SeedFrom(instance.attachment) ^ (instance.view ? SeedFrom(instance.view) : 0u)) + index++;
+            desc.spawnHalfExtent = instance.config.cameraRelative ? instance.config.spawnHalfExtent : Vector3{};
+            if (instance.config.cameraRelative && program.space != ParticleSimSpace::WORLD) {
+                instance.error = "Camera-relative particles require WORLD simulation space";
+                return false;
+            }
+            desc.rateScale = instance.config.externalInputs ? 0.f : instance.config.rateScale;
             if (!state.solver.Init(program, desc, instance.transform)) {
                 instance.error = "Particle emitter initialization failed";
                 return false;
@@ -251,7 +302,7 @@ namespace sky::particle {
         return true;
     }
 
-    void ParticleSystem::Reconcile(World &inWorld)
+    void ParticleSystem::Reconcile(World &inWorld, std::span<const ParticleViewInfo> views)
     {
         const auto nextSerial = AssetManager::Get()->GetProductChangeSerial();
         const bool reload     = nextSerial != assetSerial;
@@ -264,38 +315,62 @@ namespace sky::particle {
             const auto *component = actor->GetComponent<ParticleComponent>();
             if (!component || !component->GetData().effect)
                 continue;
-            const auto &data = component->GetData();
-            if (!std::isfinite(data.rateScale) || data.rateScale < 0.f) {
-                lastError = "Particle component rate scale must be finite and nonnegative";
+            const auto &data         = component->GetData();
+            const auto  finiteVector = [](const Vector3 &v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); };
+            if (!std::isfinite(data.rateScale) || data.rateScale < 0.f || !finiteVector(data.cameraOffset) || !finiteVector(data.spawnHalfExtent) ||
+                data.spawnHalfExtent.x < 0 || data.spawnHalfExtent.y < 0 || data.spawnHalfExtent.z < 0 ||
+                data.spawnHalfExtent.x > MAX_PARTICLE_SPAWN_HALF_EXTENT || data.spawnHalfExtent.y > MAX_PARTICLE_SPAWN_HALF_EXTENT ||
+                data.spawnHalfExtent.z > MAX_PARTICLE_SPAWN_HALF_EXTENT) {
+                lastError = "Particle component rate or spawn region is invalid";
                 continue;
             }
-            auto      &instance = instances[actor->GetUuid()];
-            const bool changed  = instance.attachment != component->GetAttachment() || instance.config.effect != data.effect;
-            if (changed) {
-                instance            = {};
-                instance.attachment = component->GetAttachment();
-            }
-            instance.seen         = true;
-            instance.config       = data;
-            const auto *transform = actor->GetComponent<TransformComponent>();
-            instance.transform    = transform ? transform->GetWorldMatrix() : Matrix4::Identity();
-            const bool preview = ParticlePreviewEffectRegistry::Get()->Find(inWorld.GetRuntimeId(), instance.config.effect) != nullptr;
-            if (changed || reload || instance.previewActive != preview) {
-                instance.previewActive = preview;
-                RequestInstance(instance);
-            }
-            PollInstance(instance);
-            if (!instance.error.empty())
-                lastError = instance.error;
-            activeInstances.push_back(actor->GetUuid());
+            const auto reconcile = [&](const ParticleViewInfo *view) {
+                const InstanceKey key{actor->GetUuid(), view ? view->id : Uuid{}};
+                auto             &instance = instances[key];
+                const bool        changed  = instance.attachment != component->GetAttachment() || instance.config.effect != data.effect ||
+                                     instance.config.externalInputs != data.externalInputs || instance.config.cameraRelative != data.cameraRelative ||
+                                     instance.config.spawnHalfExtent != data.spawnHalfExtent;
+                if (changed) {
+                    instance            = {};
+                    instance.attachment = component->GetAttachment();
+                    instance.view       = key.view;
+                }
+                instance.seen         = true;
+                instance.config       = data;
+                const auto *transform = actor->GetComponent<TransformComponent>();
+                instance.transform    = transform ? transform->GetWorldMatrix() : Matrix4::Identity();
+                if (view) {
+                    instance.transform       = Matrix4::Identity();
+                    instance.transform.v[12] = view->position.x + data.cameraOffset.x;
+                    instance.transform.v[13] = view->position.y + data.cameraOffset.y;
+                    instance.transform.v[14] = view->position.z + data.cameraOffset.z;
+                }
+                const bool preview = ParticlePreviewEffectRegistry::Get()->Find(inWorld.GetRuntimeId(), data.effect) != nullptr;
+                if (changed || reload || instance.previewActive != preview) {
+                    instance.previewActive = preview;
+                    RequestInstance(instance);
+                }
+                PollInstance(instance);
+                if (!instance.error.empty())
+                    lastError = instance.error;
+                activeInstances.push_back(key);
+            };
+            if (data.cameraRelative) {
+                for (const auto &view : views)
+                    if (view.id)
+                        reconcile(&view);
+                if (views.empty() || std::any_of(views.begin(), views.end(), [](const auto &view) { return !view.id; }))
+                    lastError = "Camera-relative particles are waiting for identified views";
+            } else
+                reconcile(nullptr);
         }
         std::erase_if(instances, [](const auto &entry) { return !entry.second.seen; });
     }
 
     std::shared_ptr<ParticleRenderFrame> ParticleSystem::BuildFrame(const World &inWorld) const
     {
-        auto frame      = std::make_shared<ParticleRenderFrame>();
-        frame->world    = inWorld.GetRuntimeId();
+        auto frame   = std::make_shared<ParticleRenderFrame>();
+        frame->world = inWorld.GetRuntimeId();
         for (const auto &id : activeInstances)
             frame->emitters.reserve(frame->emitters.size() + instances.at(id).emitters.size());
         for (const auto &id : activeInstances) {
@@ -312,6 +387,8 @@ namespace sky::particle {
                 for (const auto &renderer : program.renderers) {
                     ParticleRenderEmitter out;
                     out.programHash = program.hash;
+                    out.view        = instance.view;
+                    out.inputSource = instance.input.source;
                     out.texture     = renderer.texture;
                     out.type        = renderer.type;
                     out.blend       = renderer.blend;
@@ -342,9 +419,10 @@ namespace sky::particle {
         auto *sink = Interface<IParticleRenderSink>::Get()->GetApi();
         if (!sink)
             return;
-        auto frame = BuildFrame(inWorld);
+        auto frame      = BuildFrame(inWorld);
         frame->revision = ++revision;
-        sinkAttached = true;
+        sinkAttached    = true;
+        publishedWorld  = frame->world;
         sink->Submit(std::move(frame));
     }
 

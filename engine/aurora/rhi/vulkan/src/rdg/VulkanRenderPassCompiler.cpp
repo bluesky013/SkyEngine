@@ -24,6 +24,7 @@ namespace sky::aurora {
             VkFramebuffer                           framebuffer = VK_NULL_HANDLE;
         };
         struct RenderPassStep {
+            std::vector<uint32_t>                logicalPasses;
             VulkanBarriers                       before;
             std::unique_ptr<RenderPassObjects>   objects;
             VkExtent2D                           extent{};
@@ -64,16 +65,23 @@ namespace sky::aurora {
                     info.clearValueCount   = raster.attachmentCount;
                     info.pClearValues      = raster.clear.data();
                     VkSubpassBeginInfo begin{VK_STRUCTURE_TYPE_SUBPASS_BEGIN_INFO};
-                    begin.contents = fragments.empty() ? VK_SUBPASS_CONTENTS_INLINE : VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS;
+                    begin.contents = fragments.empty() || !raster.fragments.front().count ? VK_SUBPASS_CONTENTS_INLINE
+                                                                                          : VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS;
                     fn.vkCmdBeginRenderPass2(command, &info, &begin);
                     VkSubpassEndInfo end{VK_STRUCTURE_TYPE_SUBPASS_END_INFO};
                     for (size_t subpass = 0; subpass < raster.subpasses.size(); ++subpass) {
+                        const bool inlineCommands = fragments.empty() || !raster.fragments[subpass].count;
+                        begin.contents            = inlineCommands ? VK_SUBPASS_CONTENTS_INLINE : VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS;
                         if (subpass)
                             fn.vkCmdNextSubpass2(command, &begin, &end);
+                        if (profilePool && inlineCommands)
+                            fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profilePool, 2 + 2 * raster.logicalPasses[subpass]);
                         if (fragments.empty())
                             EncodeVulkanDraws(fn, command, raster.extent, raster.subpasses[subpass]);
                         else if (raster.fragments[subpass].count)
                             fn.vkCmdExecuteCommands(command, raster.fragments[subpass].count, fragments.data() + raster.fragments[subpass].first);
+                        if (profilePool && inlineCommands)
+                            fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profilePool, 3 + 2 * raster.logicalPasses[subpass]);
                     }
                     fn.vkCmdEndRenderPass2(command, &end);
                 }
@@ -86,8 +94,12 @@ namespace sky::aurora {
             {
                 const auto &raster  = std::get<RenderPassStep>(steps[pass.nativeScope]);
                 const auto  subpass = std::get<VulkanRenderPassInheritance>(pass.inheritance).subpass;
+                if (profilePool && task.firstDraw == 0)
+                    fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profilePool, 2 + 2 * pass.logicalPass);
                 EncodeVulkanDraws(fn, command, raster.extent,
                                   std::span<const VulkanDraw>(raster.subpasses[subpass]).subspan(task.firstDraw, task.drawCount));
+                if (profilePool && task.firstDraw + task.drawCount == raster.subpasses[subpass].size())
+                    fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profilePool, 3 + 2 * pass.logicalPass);
             }
             std::vector<std::variant<VulkanTransferStep, RenderPassStep, VulkanComputeStep, VulkanCustomStep>> steps;
             VulkanBarriers                                                                                     finalBarriers;
@@ -111,10 +123,11 @@ namespace sky::aurora {
         VulkanGraphResources resources(device, data, lease.context.deviceEpoch);
         if (auto error = resources.Resolve(semantic))
             return std::move(*error);
-        auto encoder     = std::make_unique<VulkanRenderPassEncoder>();
-        auto plan        = std::make_unique<VulkanCompiledFrame>();
-        plan->livePasses = semantic.livePasses;
-        const auto &fn   = device.GetDeviceFn();
+        auto encoder             = std::make_unique<VulkanRenderPassEncoder>();
+        auto plan                = std::make_unique<VulkanCompiledFrame>();
+        plan->livePasses         = semantic.livePasses;
+        plan->finalImageContents = semantic.finalImageContents;
+        const auto &fn           = device.GetDeviceFn();
         for (size_t cursor = 0; cursor < semantic.livePasses.size();) {
             const auto  index = semantic.livePasses[cursor++];
             const auto &pass  = data.passes[index];
@@ -356,6 +369,7 @@ namespace sky::aurora {
                     if (auto *error = std::get_if<FrameError>(&draws))
                         return std::move(*error);
                     step.subpasses.push_back(std::move(std::get<std::vector<VulkanDraw>>(draws)));
+                    step.logicalPasses.push_back(logical);
                     VulkanFragmentRange range{static_cast<uint32_t>(plan->encodeTasks.size()), 0};
                     for (uint32_t firstDraw = 0; firstDraw < step.subpasses.back().size();) {
                         const auto count =

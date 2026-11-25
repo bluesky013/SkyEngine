@@ -79,6 +79,21 @@ public:
 int LifecycleComponent::AttachCount = 0;
 int LifecycleComponent::DetachCount = 0;
 
+class ComponentRemovalGuard final : public ComponentBase {
+public:
+    COMPONENT_RUNTIME_INFO(ComponentRemovalGuard)
+    Uuid protectedType;
+
+    bool CanRemoveSibling(const Uuid &type, std::string &error) const override
+    {
+        if (type == protectedType) {
+            error = "Component is required by a sibling";
+            return false;
+        }
+        return true;
+    }
+};
+
 static void ExpectTranslation(const Transform &transform, float x, float y, float z)
 {
     EXPECT_NEAR(transform.translation.x, x, 1e-4f);
@@ -94,6 +109,7 @@ namespace {
             auto *context = SerializationContext::Get();
             TestComponent::Reflect(context);
             LifecycleComponent::Reflect(context);
+            context->Register<ComponentRemovalGuard>("ComponentRemovalGuard");
             ComponentFactory::Get()->RegisterComponent<TestComponent>("Test");
             ComponentFactory::Get()->RegisterComponent<LifecycleComponent>("Test");
         }
@@ -256,6 +272,36 @@ TEST_F(ComponentTest, UnknownComponentTypeIsSafe)
 
     ASSERT_EQ(actor->AddComponent(Uuid::Create()), nullptr);
     actor->RemoveComponent(Uuid::Create());
+}
+
+TEST_F(ComponentTest, RejectedRemovalPreservesComponentsAndWholeActorCanDetach)
+{
+    LifecycleComponent::AttachCount = 0;
+    LifecycleComponent::DetachCount = 0;
+    std::unique_ptr<World> world(World::CreateWorld());
+    auto                  *actor     = world->CreateActor();
+    auto                  *component = actor->AddComponent<LifecycleComponent>();
+    auto                  *guard     = actor->AddComponent<ComponentRemovalGuard>();
+    ASSERT_TRUE(component);
+    ASSERT_TRUE(guard);
+    guard->protectedType = component->GetTypeId();
+
+    EXPECT_FALSE(actor->DetachComponent(component->GetTypeId()));
+    EXPECT_FALSE(actor->RemoveComponent<LifecycleComponent>());
+    EXPECT_EQ(actor->GetLastError(), "Component is required by a sibling");
+    EXPECT_EQ(actor->GetComponent<LifecycleComponent>(), component);
+    EXPECT_EQ(actor->GetComponent<ComponentRemovalGuard>(), guard);
+    EXPECT_EQ(component->GetActor(), actor);
+    EXPECT_EQ(LifecycleComponent::DetachCount, 0);
+
+    auto detached = world->DetachFromWorld(actor);
+    ASSERT_TRUE(detached);
+    EXPECT_EQ(LifecycleComponent::DetachCount, 1);
+    EXPECT_FALSE(detached->RemoveComponent<LifecycleComponent>());
+    EXPECT_TRUE(detached->RemoveComponent<ComponentRemovalGuard>());
+    EXPECT_TRUE(detached->RemoveComponent<LifecycleComponent>());
+    EXPECT_EQ(LifecycleComponent::DetachCount, 1);
+    EXPECT_TRUE(detached->GetLastError().empty());
 }
 
 TEST_F(ComponentTest, WorldResetDetaches)

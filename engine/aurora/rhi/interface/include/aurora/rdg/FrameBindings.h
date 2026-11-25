@@ -5,6 +5,7 @@
 #pragma once
 
 #include <aurora/rdg/FrozenFrameGraph.h>
+#include <functional>
 
 namespace sky::aurora {
 
@@ -29,5 +30,10 @@ namespace sky::aurora {
     // Resolved values are compilation-local; validate group shape before using them.
     RasterBindingDraft  ResolveRasterBindings(const RasterDraw &);
     ComputeBindingDraft ResolveComputeBindings(const FrameComputePass &);
+
+    // Requires successful graph analysis. RGBA32F sampling is conservative across overlapping active stages;
+    // reflection does not yet identify individual image/sampler pairs.
+    std::optional<FrameError>
+    ValidateFrameFormatFeatures(const FrameGraphData &, const FrameGraphAnalysis &, const std::function<PixelFormatFeatureFlags(PixelFormat)> &);
 
 } // namespace sky::aurora

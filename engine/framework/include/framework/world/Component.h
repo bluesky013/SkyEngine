@@ -100,6 +100,12 @@ namespace sky {
         {
         }
 
+        // Queried before removing another component; implementations must not mutate the actor.
+        virtual bool CanRemoveSibling(const Uuid &type, std::string &error) const
+        {
+            return true;
+        }
+
         virtual void OnSerialized()
         {
         }

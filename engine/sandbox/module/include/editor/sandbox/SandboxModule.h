@@ -164,8 +164,12 @@ namespace sky::editor {
         bool                                    autoPlayPending = false;
         std::string                             startupAsset;
         std::string                             screenshotPath;
-        uint32_t                                screenshotFrame     = 60;
-        uint32_t                                tickCount           = 0;
+        uint32_t                                screenshotFrame       = 60;
+        uint32_t                                tickCount             = 0;
+        uint64_t                                completedRenderFrames = 0;
+        std::chrono::steady_clock::time_point   screenshotStarted;
+        bool                                    quitAfterScreenshot = false;
+        bool                                    quitAfterGpuProfile = false;
         bool                                    screenshotRequested = false;
         bool                                    screenshotTimedOut  = false;
 

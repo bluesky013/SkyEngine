@@ -2,7 +2,7 @@
 title: "Shader System"
 description: "Pass declarations, persistent shader exports and module resource inventories."
 module: "aurora"
-updated: "2026-10-25"
+updated: "2026-11-17"
 ---
 
 ## Declaration source and asset paths
@@ -31,6 +31,13 @@ skinning palettes through the same graph transaction. Target layouts may differ 
 size, array stride and matrix major. `UniformUploadPlan` validates semantic compatibility and
 encodes each actual target ABI. Multiple declarations in one header are allowed.
 
+Constant-only shared headers support namespace-scoped `inline constexpr uint32_t` literal values.
+An exported pass may import a declared shader dependency's exported constant header and use its
+qualified constant as a bounded float4 array count. The exporter rejects inaccessible imports,
+conflicting names, unsupported expressions and invalid counts; it is not a general C++ evaluator.
+`--context-config` supplies read-only inventory context for per-owner Check/Update without writing
+the dependency's exports. Aggregate export and project staging pass the full inventory context.
+
 Exports carry `AuroraResource(set,binding,owner)` and `AuroraField(path)` user attributes.
 Handwritten Slang resources must supply the same attributes; register numbers and short-name
 matching do not establish logical identity. The compiler reads only the requested target's
@@ -45,7 +52,8 @@ actual reflection. Vulkan continues to use explicit `vk::binding` addresses.
 
 ## One module resource description
 
-Aurora registers `engine/aurora/resources.json`. Plugins add `resources` to their existing
+Engine resource inventories are discovered nonrecursively from `engine/*/resources.json` by both
+CMake and project packaging. Aurora uses `engine/aurora/resources.json`. Plugins add `resources` to their existing
 `plugin.json`; `sky_plugin_apply_target_dependencies` forwards it to the shared collector.
 A project/native module may use the same descriptor without a business-plugin runtime DLL.
 

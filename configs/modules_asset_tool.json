@@ -70,6 +70,35 @@
       "dependencies": [
         "Curve.Assets"
       ]
+    },
+    {
+      "name": "Weather.Metadata",
+      "buildOption": "SKY_BUILD_WEATHER",
+      "dependencies": []
+    },
+    {
+      "name": "Weather.World",
+      "buildOption": "SKY_BUILD_WEATHER",
+      "dependencies": [
+        "Weather.Metadata"
+      ]
+    },
+    {
+      "name": "Weather.Render",
+      "buildOption": "SKY_BUILD_WEATHER",
+      "dependencies": [
+        "Weather.Metadata",
+        "Aurora.Metadata"
+      ]
+    },
+    {
+      "name": "Weather.Particle",
+      "buildOption": "SKY_BUILD_WEATHER_PARTICLE",
+      "dependencies": [
+        "Weather.Metadata",
+        "Weather.World",
+        "Particle.World"
+      ]
     }
   ]
 }

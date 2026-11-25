@@ -8,6 +8,7 @@
 #include <aurora/adaptor/components/SkeletalMeshComponent.h>
 #include <aurora/adaptor/components/SpotLightComponent.h>
 #include <aurora/adaptor/components/StaticMeshComponent.h>
+#include <aurora/adaptor/renderer/ISceneLightInputProvider.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
 #include <cmath>
 #include <framework/interface/Interface.h>
@@ -34,7 +35,7 @@ namespace sky::aurora {
                    a.properties.subMesh == b.properties.subMesh && a.properties.castShadow == b.properties.castShadow &&
                    a.properties.receiveShadow == b.properties.receiveShadow && a.properties.skinning == b.properties.skinning && x.color == y.color &&
                    x.intensity == y.intensity && x.range == y.range && x.kind == y.kind && x.direction == y.direction &&
-                   x.innerConeAngle == y.innerConeAngle && x.outerConeAngle == y.outerConeAngle && x.castShadow == y.castShadow;
+                   x.innerConeAngle == y.innerConeAngle && x.outerConeAngle == y.outerConeAngle && x.castShadow == y.castShadow && x.unit == y.unit;
         }
         Matrix4 WorldMatrix(Actor &actor)
         {
@@ -107,6 +108,8 @@ namespace sky::aurora {
 
         void Remove(const Uuid &actor, const Uuid *component = nullptr)
         {
+            if (environmentActor == actor && (!component || *component == TypeInfo<EnvironmentComponent>::RegisteredId()))
+                retainedEnvironment.reset();
             ++geometryRevision;
             instanceGenerations.erase(actor);
             std::erase_if(skeletal, [&](const auto &item) { return item.first.first == actor && (!component || item.first.second == *component); });
@@ -147,6 +150,9 @@ namespace sky::aurora {
                 Event<ISceneComponentEvent>::DisConnect(world.Get(), this);
             }
             snapshot.reset();
+            retainedEnvironment.reset();
+            environmentWorld = {};
+            environmentActor = {};
             skeletal.clear();
             snapshotIndex.clear();
             instanceGenerations.clear();
@@ -473,17 +479,20 @@ namespace sky::aurora {
                                 const auto &data = static_cast<const PointLightComponent &>(*component).GetData();
                                 light.color      = data.color;
                                 light.intensity  = data.intensity;
+                                light.unit       = data.unit;
                                 light.range      = data.range;
                             } else if (type == TypeInfo<DirectLightComponent>::RegisteredId()) {
                                 const auto &data = static_cast<const DirectLightComponent &>(*component).GetData();
                                 light.color      = data.color;
                                 light.intensity  = data.intensity;
+                                light.unit       = data.unit;
                                 light.kind       = RenderLightKind::DIRECTIONAL;
                                 light.castShadow = data.castShadow;
                             } else if (type == TypeInfo<SpotLightComponent>::RegisteredId()) {
                                 const auto &data     = static_cast<const SpotLightComponent &>(*component).GetData();
                                 light.color          = data.color;
                                 light.intensity      = data.intensity;
+                                light.unit           = data.unit;
                                 light.range          = data.range;
                                 light.kind           = RenderLightKind::SPOT;
                                 light.innerConeAngle = data.innerConeAngle;
@@ -492,6 +501,18 @@ namespace sky::aurora {
                                 continue;
                             }
                             light.direction = Direction(matrix);
+                            if (light.kind == RenderLightKind::DIRECTIONAL) {
+                                if (auto *provider = Interface<ISceneLightInputProvider>::Get()->GetApi()) {
+                                    auto input = provider->Evaluate(world->GetRuntimeId(), actor->GetUuid(), light);
+                                    if (const auto *error = std::get_if<RendererError>(&input)) {
+                                        issues.push_back(*error);
+                                        seen.insert({actor->GetUuid(), type, 0});
+                                        continue;
+                                    }
+                                    if (const auto &overrideValue = std::get<std::optional<RenderPointLight>>(input))
+                                        light = *overrideValue;
+                                }
+                            }
                             add({actor->GetUuid(), type, 0}, desc);
                         }
                     }
@@ -557,57 +578,89 @@ namespace sky::aurora {
                 }
             }
             if (world && output.IsValid()) {
+                if (environmentWorld != world->GetRuntimeId()) {
+                    retainedEnvironment.reset();
+                    environmentWorld = world->GetRuntimeId();
+                    environmentActor = {};
+                }
                 const EnvironmentComponent *environment = nullptr;
                 uint32_t                    count       = 0;
+                Uuid                        actorId;
+                bool                        retainedOwnerPresent = false;
                 for (const auto &actor : world->GetActors()) {
                     if (const auto *component = actor->GetComponent<EnvironmentComponent>()) {
                         environment = component;
+                        actorId     = actor->GetUuid();
+                        retainedOwnerPresent |= actorId == environmentActor;
                         ++count;
                     }
                 }
+                if (!retainedOwnerPresent)
+                    retainedEnvironment.reset();
                 if (count > 1) {
                     issues.push_back({.code = RendererErrorCode::INVALID_ARGUMENT, .message = "World requires at most one environment component"});
                 } else if (environment != nullptr) {
-                    const auto &data = environment->GetData();
-                    if (!std::isfinite(data.exposure) || data.exposure < -16 || data.exposure > 16 || !std::isfinite(data.intensity) ||
-                        data.intensity < 0 || data.intensity > 64) {
+                    const auto             &data = environment->GetData();
+                    const SceneViewSettings viewSettings{.hdr                          = data.hdr ? 1u : 0u,
+                                                         .exposure                     = data.exposure,
+                                                         .environmentIntensity         = data.enabled ? data.intensity : 0.f,
+                                                         .exposureMode                 = data.exposureMode,
+                                                         .lensTransmittance            = data.lensTransmittance,
+                                                         .toneMap                      = data.toneMap,
+                                                         .atmosphereMultipleScattering = data.atmosphereMultipleScattering ? 1u : 0u,
+                                                         .cloudMultipleScattering      = data.cloudMultipleScattering ? 1u : 0u,
+                                                         .groundAlbedo                 = data.groundAlbedo,
+                                                         .environmentEnabled           = data.enabled ? 1u : 0u};
+                    if (ValidateSceneExposure(viewSettings) || !std::isfinite(data.intensity) || data.intensity < 0 || data.intensity > 64) {
                         issues.push_back({.code    = RendererErrorCode::INVALID_ARGUMENT,
-                                          .message = "Environment exposure or intensity is outside its supported range"});
+                                          .message = "Environment display, medium lighting or intensity is outside its supported range"});
                     } else {
-                        const std::array       ids{data.diffuseIrradiance, data.specularEnvironment, data.brdfIntegration};
-                        SceneEnvironmentInputs images;
-                        for (size_t i = 0; i < ids.size(); ++i) {
-                            if (!data.enabled || !ids[i]) {
-                                continue;
-                            }
-                            const auto result = resources->ResolveImage(ids[i], info);
-                            if (const auto *error = std::get_if<RendererError>(&result)) {
-                                issues.push_back(*error);
-                                continue;
-                            }
-                            const auto *ready = std::get_if<std::shared_ptr<const RenderResourcePayload>>(&result);
-                            if ((ready == nullptr) || !*ready) {
-                                continue;
-                            }
-                            const auto &payload = **ready;
-                            if (!payload.resource.product || (payload.resource.revision == 0u) || payload.resource.deviceEpoch != info.deviceEpoch ||
-                                !payload.metadata.image || payload.metadata.image->arrayLayers != 1 ||
-                                RenderImageByteSize(*payload.metadata.image) != payload.bytes.size()) {
-                                issues.push_back(
-                                    {.code = RendererErrorCode::INVALID_ARGUMENT, .message = "Environment source returned an invalid image version"});
-                                continue;
-                            }
-                            images[i] = payload.resource;
-                            used.emplace(ResourceKey(payload.resource), payload.resource);
-                            if (published.emplace(ResourceKey(payload.resource), payload.resource).second) {
-                                packet.commands.emplace_back(ResourceCpuReady{payload});
-                            }
-                        }
-                        packet.extensions.push_back(SceneViewInput(
-                            Name("aurora.scene"), output,
-                            {.hdr = data.hdr ? 1u : 0u, .exposure = data.exposure, .environmentIntensity = data.enabled ? data.intensity : 0.f},
-                            images));
+                        retainedEnvironment = data;
+                        environmentActor    = actorId;
                     }
+                }
+                if (retainedEnvironment) {
+                    const auto             &data = *retainedEnvironment;
+                    const SceneViewSettings viewSettings{.hdr                          = data.hdr ? 1u : 0u,
+                                                         .exposure                     = data.exposure,
+                                                         .environmentIntensity         = data.enabled ? data.intensity : 0.f,
+                                                         .exposureMode                 = data.exposureMode,
+                                                         .lensTransmittance            = data.lensTransmittance,
+                                                         .toneMap                      = data.toneMap,
+                                                         .atmosphereMultipleScattering = data.atmosphereMultipleScattering ? 1u : 0u,
+                                                         .cloudMultipleScattering      = data.cloudMultipleScattering ? 1u : 0u,
+                                                         .groundAlbedo                 = data.groundAlbedo,
+                                                         .environmentEnabled           = data.enabled ? 1u : 0u};
+                    const std::array        ids{data.diffuseIrradiance, data.specularEnvironment, data.brdfIntegration};
+                    SceneEnvironmentInputs  images;
+                    for (size_t i = 0; i < ids.size(); ++i) {
+                        if (!data.enabled || !ids[i]) {
+                            continue;
+                        }
+                        const auto result = resources->ResolveImage(ids[i], info);
+                        if (const auto *error = std::get_if<RendererError>(&result)) {
+                            issues.push_back(*error);
+                            continue;
+                        }
+                        const auto *ready = std::get_if<std::shared_ptr<const RenderResourcePayload>>(&result);
+                        if ((ready == nullptr) || !*ready) {
+                            continue;
+                        }
+                        const auto &payload = **ready;
+                        if (!payload.resource.product || (payload.resource.revision == 0u) || payload.resource.deviceEpoch != info.deviceEpoch ||
+                            !payload.metadata.image || payload.metadata.image->arrayLayers != 1 ||
+                            RenderImageByteSize(*payload.metadata.image) != payload.bytes.size()) {
+                            issues.push_back(
+                                {.code = RendererErrorCode::INVALID_ARGUMENT, .message = "Environment source returned an invalid image version"});
+                            continue;
+                        }
+                        images[i] = payload.resource;
+                        used.emplace(ResourceKey(payload.resource), payload.resource);
+                        if (published.emplace(ResourceKey(payload.resource), payload.resource).second) {
+                            packet.commands.emplace_back(ResourceCpuReady{payload});
+                        }
+                    }
+                    packet.extensions.push_back(SceneViewInput(Name("aurora.scene"), output, viewSettings, images));
                 }
             }
             std::erase_if(active, [&](const auto &item) {
@@ -635,6 +688,8 @@ namespace sky::aurora {
         RendererInfo                                           info;
         std::shared_ptr<ISceneResourceSource>                  resources;
         WorldPtr                                               world;
+        std::optional<EnvironmentData>                         retainedEnvironment;
+        Uuid                                                   environmentWorld, environmentActor;
         bool                                                   snapshotsEnabled = false;
         uint64_t                                               geometryRevision = 0, resourceRevision = 0;
         std::shared_ptr<const SceneGeometrySnapshot>           snapshot;

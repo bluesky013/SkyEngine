@@ -22,9 +22,10 @@ namespace sky::editor {
         PropertyEditorKind       kind           = PropertyEditorKind::Unknown;
         bool                     readOnly       = false;
         bool                     multiline      = false;
-        bool                     hasRange       = false;
+        bool                     hasRangeMin    = false;
+        bool                     hasRangeMax    = false;
         double                   rangeMin       = 0.0;
-        double                   rangeMax       = 1.0;
+        double                   rangeMax       = 0.0;
         double                   rangeStep      = 0.0;
         uint32_t                 componentCount = 1;
         std::string              label;
@@ -33,6 +34,8 @@ namespace sky::editor {
         std::string              assetType;
         std::vector<int64_t>     enumValues;
         std::vector<std::string> enumNames;
+
+        bool HasSliderRange() const;
     };
 
     // Per-member UI attributes read from the reflected attribute map.
@@ -49,7 +52,8 @@ namespace sky::editor {
         std::string        colorSpace;
         int32_t            order           = 0;
         bool               hasOrder        = false;
-        bool               hasRange        = false;
+        bool               hasRangeMin     = false;
+        bool               hasRangeMax     = false;
         double             rangeMin        = 0.0;
         double             rangeMax        = 0.0;
         double             rangeStep       = 0.0;

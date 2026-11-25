@@ -58,7 +58,7 @@ namespace {
             return Add(entity, type, {});
         }
 
-        void DestroyReplica(ReplicatedEntityId entity, ReplicationTypeId type) override
+        bool DestroyReplica(ReplicatedEntityId entity, ReplicationTypeId type) override
         {
             for (auto it = records.begin(); it != records.end(); ++it) {
                 if ((*it)->entity == entity && (*it)->type == type) {
@@ -66,6 +66,7 @@ namespace {
                     break;
                 }
             }
+            return true;
         }
 
         MockRecord *FindReplica(ReplicatedEntityId entity, ReplicationTypeId type) override

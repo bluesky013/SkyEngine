@@ -9,7 +9,9 @@
 #include <core/util/Uuid.h>
 #include <framework/world/Component.h>
 #include <memory>
+#include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 namespace sky {
@@ -18,23 +20,30 @@ namespace sky {
         ComponentFactory()           = default;
         ~ComponentFactory() override = default;
 
+        // Receives an object of the registered persistence type, without constructing a runtime component.
+        using PersistentDataValidator = bool (*)(const void *, std::string &);
+
         struct ComponentInfo {
             Uuid        typeId;
             std::string name;
             std::unique_ptr<ComponentBase> (*create)() = nullptr;
             const TypeInfoRT *(*queryDataType)()       = nullptr;
-            std::vector<Name> requiredSubSystems;
+            std::vector<Name>       requiredSubSystems;
+            PersistentDataValidator validateData = nullptr;
         };
 
         template <typename T>
-        void RegisterComponent(const std::string &group, std::vector<Name> requiredSubSystems = {})
+        void RegisterComponent(const std::string &group, std::vector<Name> requiredSubSystems = {}, PersistentDataValidator validateData = nullptr)
         {
-            RegisterComponent<T>(*SerializationContext::Get(), group, std::move(requiredSubSystems));
+            RegisterComponent<T>(*SerializationContext::Get(), group, std::move(requiredSubSystems), validateData);
         }
 
         // Core metadata bootstrap uses its constructing context without reentering the singleton.
         template <typename T>
-        void RegisterComponent(SerializationContext &context, const std::string &group, std::vector<Name> requiredSubSystems = {})
+        void RegisterComponent(SerializationContext   &context,
+                               const std::string      &group,
+                               std::vector<Name>       requiredSubSystems = {},
+                               PersistentDataValidator validateData       = nullptr)
         {
             static_assert(std::is_base_of_v<ComponentBase, T>);
 
@@ -42,7 +51,7 @@ namespace sky {
             SKY_ASSERT(Find(info->registeredId) == nullptr)
             if constexpr (requires { typename T::PersistentDataType; }) {
                 const auto schema = persistentSchemas.find(info->registeredId);
-                SKY_ASSERT(schema == persistentSchemas.end() || schema->second == TypeInfoObj<typename T::PersistentDataType>::Get()->RtInfo())
+                SKY_ASSERT(schema == persistentSchemas.end() || schema->second.type == TypeInfoObj<typename T::PersistentDataType>::Get()->RtInfo())
             }
             componentTypes[group].push_back({
                 info->registeredId,
@@ -60,6 +69,7 @@ namespace sky {
                     return nullptr;
                 },
                 std::move(requiredSubSystems),
+                validateData,
             });
         }
 
@@ -85,20 +95,29 @@ namespace sky {
         {
             const auto schema = persistentSchemas.find(id);
             if (schema != persistentSchemas.end())
-                return schema->second;
+                return schema->second.type;
             const auto *info = Find(id);
             return info && info->queryDataType ? info->queryDataType() : nullptr;
         }
 
         // Metadata owners publish persistence without loading runtime component factories into cook tools.
-        bool RegisterPersistentDataType(const Uuid &component, const TypeInfoRT *data)
+        bool RegisterPersistentDataType(const Uuid &component, const TypeInfoRT *data, PersistentDataValidator validateData = nullptr)
         {
             if (!component || !data || !data->registeredId)
                 return false;
             const auto *runtime = Find(component);
             if (runtime && runtime->queryDataType && runtime->queryDataType() != data)
                 return false;
-            return persistentSchemas.emplace(component, data).second;
+            return persistentSchemas.emplace(component, PersistentSchema{data, validateData}).second;
+        }
+
+        PersistentDataValidator GetPersistentDataValidator(const Uuid &component) const
+        {
+            const auto schema = persistentSchemas.find(component);
+            if (schema != persistentSchemas.end() && schema->second.validateData)
+                return schema->second.validateData;
+            const auto *runtime = Find(component);
+            return runtime ? runtime->validateData : nullptr;
         }
 
         const std::unordered_map<std::string, std::vector<ComponentInfo>> &GetTypes() const
@@ -107,8 +126,12 @@ namespace sky {
         }
 
     private:
+        struct PersistentSchema {
+            const TypeInfoRT       *type;
+            PersistentDataValidator validateData;
+        };
         std::unordered_map<std::string, std::vector<ComponentInfo>> componentTypes;
-        std::unordered_map<Uuid, const TypeInfoRT *>                persistentSchemas;
+        std::unordered_map<Uuid, PersistentSchema>                  persistentSchemas;
     };
 
 } // namespace sky

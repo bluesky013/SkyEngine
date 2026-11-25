@@ -31,6 +31,7 @@ namespace sky::aurora {
         struct Change {
             const RefObject           *resource;
             FrameResourceBoundaryState final;
+            ImageContentSnapshot       imageContents;
         };
         std::vector<Change> entries;
     };
@@ -58,14 +59,15 @@ namespace sky::aurora {
             {
                 return identity;
             }
-            CompiledFrameIdentity                    identity;
-            FrameGraphReceipt                        receipt;
-            SubmitInfo                               submission;
-            std::vector<CounterPtr<RefObject>>       resources;
-            std::shared_ptr<const void>              payload;
-            std::shared_ptr<const void>              synchronizationOwner;
-            std::shared_ptr<const uint8_t>           borrower;
-            std::shared_ptr<const FrameStateChanges> states;
+            CompiledFrameIdentity                        identity;
+            FrameGraphReceipt                            receipt;
+            SubmitInfo                                   submission;
+            std::vector<CounterPtr<RefObject>>           resources;
+            std::shared_ptr<const void>                  payload;
+            std::shared_ptr<const FrameGpuProfileReader> profile;
+            std::shared_ptr<const void>                  synchronizationOwner;
+            std::shared_ptr<const uint8_t>               borrower;
+            std::shared_ptr<const FrameStateChanges>     states;
         };
         enum class SlotPhase { IDLE, RECORDING, SUBMITTED, QUARANTINED };
         enum class Protocol { EXPLICIT, DIRECT };
@@ -191,6 +193,8 @@ namespace sky::aurora {
     {
         if (!device || !info.inflightNum || !info.parallelNum || !info.deviceEpoch || !info.maxRecordingsPerSlot)
             return false;
+        if (info.gpuProfiling && device->GetAPI() != API::VULKAN && device->GetAPI() != API::DX12)
+            return false;
         state->device               = device;
         state->protocol             = direct ? Protocol::DIRECT : Protocol::EXPLICIT;
         state->maxTracked           = info.trackedResources;
@@ -250,7 +254,11 @@ namespace sky::aurora {
             return Error(FrameErrorCode::INVALID_STATE);
         if (state->tracked.size() >= state->maxTracked || imageSubresources > state->maxImageSubresources - state->trackedImageSubresources)
             return Error(FrameErrorCode::OUT_OF_MEMORY);
-        state->tracked.emplace(key, State::TrackedResource{std::move(resource), {{initial, {}}, {initial, {}}}, 0, imageSubresources});
+        ImageContentSnapshot contents;
+        if (const auto *imageState = std::get_if<ImageBoundaryState>(&initial); imageState && *imageState == ImageLayout::UNDEFINED)
+            contents = std::make_shared<const std::vector<ImageContentSpan>>();
+        state->tracked.emplace(key,
+                               State::TrackedResource{std::move(resource), {{initial, {}, contents}, {initial, {}, contents}}, 0, imageSubresources});
         state->trackedImageSubresources += imageSubresources;
         return FrameOperationComplete{};
     }
@@ -470,6 +478,7 @@ namespace sky::aurora {
         frame->submission.signalSemaphores = std::move(inputs.signals);
         frame->resources                   = std::move(inputs.resources);
         frame->payload                     = std::move(inputs.payload);
+        frame->profile                     = std::move(inputs.profile);
         frame->receipt                     = std::move(inputs.receipt);
         for (const auto &wait : frame->submission.waitSemaphores)
             if (wait.semaphore)
@@ -540,7 +549,7 @@ namespace sky::aurora {
         if (frame->states)
             for (const auto &change : frame->states->entries) {
                 auto &tracked          = state->tracked.at(change.resource);
-                tracked.state.accepted = {change.final, slot.token};
+                tracked.state.accepted = {change.final, slot.token, change.imageContents};
                 ++tracked.pending;
             }
         slot.phase = SlotPhase::SUBMITTED;
@@ -571,20 +580,23 @@ namespace sky::aurora {
             const auto query = slot.fence->Query();
             if (query.status == FenceStatus::PENDING)
                 continue;
-            auto &completion = destination[written++];
-            completion.token = slot.token;
-            completion.error = {};
-            slot.reported    = true;
+            auto &completion      = destination[written++];
+            completion.token      = slot.token;
+            completion.error      = {};
+            completion.gpuProfile = {};
+            slot.reported         = true;
             if (query.status == FenceStatus::SIGNALED) {
                 completion.status = FrameCompletionStatus::COMPLETE;
                 const auto &frame = static_cast<const SlotRecording &>(*slot.retained);
+                if (frame.profile)
+                    completion.gpuProfile = frame.profile->Read();
                 if (!state->terminal && frame.states)
                     for (const auto &change : frame.states->entries) {
                         auto &tracked   = state->tracked.at(change.resource);
                         auto &completed = tracked.state.completed;
                         --tracked.pending;
                         if (slot.token.serial > completed.submission.serial)
-                            completed = {change.final, slot.token};
+                            completed = {change.final, slot.token, change.imageContents};
                     }
                 slot.retained.reset();
                 slot.phase = SlotPhase::IDLE;
@@ -618,8 +630,10 @@ namespace sky::aurora {
             return Error(FrameErrorCode::INVALID_STATE);
         return FrameOperationComplete{};
     }
-    std::variant<FrameError, FramePlanLease>
-    BackendFrameContext::ReservePlan(const DeviceFrameLease &lease, const FrozenFrameGraph &graph, const FrameResourceBindings &bindings) noexcept
+    std::variant<FrameError, FramePlanLease> BackendFrameContext::ReservePlan(const DeviceFrameLease               &lease,
+                                                                              const FrozenFrameGraph               &graph,
+                                                                              const FrameResourceBindings          &bindings,
+                                                                              std::span<const ImageContentSnapshot> imageContents) noexcept
     {
         auto valid = ValidateCompileLease(lease);
         if (auto *error = std::get_if<FrameError>(&valid))
@@ -631,27 +645,45 @@ namespace sky::aurora {
             return Error(FrameErrorCode::INVALID_STATE);
         auto &slot = state->slots[lease.slot];
 
+        if (imageContents.size() != graph.GetData().images.size())
+            return FrameError{FrameErrorCode::INVALID_STATE, "Image content analysis does not match the graph"};
         std::shared_ptr<FrameStateChanges> changes;
         if (!state->tracked.empty()) {
             changes            = std::make_shared<FrameStateChanges>();
             const auto &data   = graph.GetData();
-            auto        append = [&](const RefObject *key, FrameResourceBoundaryState initial, FrameResourceBoundaryState final) {
+            auto        append = [&](const RefObject *key, FrameResourceBoundaryState initial, FrameResourceBoundaryState final,
+                              ImageContentSnapshot contents = {}) {
                 const auto found = state->tracked.find(key);
                 if (found == state->tracked.end())
                     return true;
                 if (found->second.state.accepted.state != initial)
                     return false;
-                changes->entries.push_back({key, final});
+                changes->entries.push_back({key, final, std::move(contents)});
                 return true;
             };
             for (size_t i = 0; i < bindings.buffers.size(); ++i)
                 if (bindings.buffers[i] && !data.buffers[i].transient &&
                     !append(bindings.buffers[i].Get(), data.buffers[i].initial, data.buffers[i].final))
                     return FrameError{FrameErrorCode::INVALID_STATE, "Buffer initial state differs from the accepted queue state"};
-            for (size_t i = 0; i < bindings.images.size(); ++i)
-                if (bindings.images[i] && !data.images[i].transient &&
-                    !append(bindings.images[i].Get(), data.images[i].initial, data.images[i].final))
+            for (size_t i = 0; i < bindings.images.size(); ++i) {
+                if (!bindings.images[i] || data.images[i].transient)
+                    continue;
+                const auto found = state->tracked.find(bindings.images[i].Get());
+                if (found != state->tracked.end() && found->second.state.accepted.imageContents) {
+                    const auto requested = ResolveInitializedImageContents(data.images[i]);
+                    if (const auto *error = std::get_if<FrameError>(&requested))
+                        return *error;
+                    const auto &accepted = *found->second.state.accepted.imageContents;
+                    for (const auto range : std::get<ResolvedImageContents>(requested).ranges) {
+                        const auto containing = std::lower_bound(accepted.begin(), accepted.end(), range.begin,
+                                                                 [](const auto span, uint64_t start) { return span.end <= start; });
+                        if (containing == accepted.end() || containing->begin > range.begin || containing->end < range.end)
+                            return FrameError{FrameErrorCode::INVALID_STATE, "Image contents exceed the accepted queue contents"};
+                    }
+                }
+                if (!imageContents[i] || !append(bindings.images[i].Get(), data.images[i].initial, data.images[i].final, imageContents[i]))
                     return FrameError{FrameErrorCode::INVALID_STATE, "Image initial state differs from the accepted queue state"};
+            }
         }
         FramePlanLease plan{{lease, graph.GetId(), state->recording + 1}, std::make_shared<const uint8_t>(0), std::move(changes)};
         slot.issuedRecording = nullptr;

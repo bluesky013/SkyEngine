@@ -62,7 +62,7 @@ namespace {
             return Add(entity, type, {});
         }
 
-        void DestroyReplica(ReplicatedEntityId entity, ReplicationTypeId type) override
+        bool DestroyReplica(ReplicatedEntityId entity, ReplicationTypeId type) override
         {
             for (auto it = records.begin(); it != records.end(); ++it) {
                 if ((*it)->entity == entity && (*it)->type == type) {
@@ -70,6 +70,7 @@ namespace {
                     break;
                 }
             }
+            return true;
         }
 
         MockRecord *FindReplica(ReplicatedEntityId entity, ReplicationTypeId type) override
@@ -386,7 +387,10 @@ TEST(ReplicationSnapshotTest, UnchangedRevisionSkipsEncoding)
         Rec *record = nullptr;
         void ForEachRecord(const std::function<void(IReplicationRecord &)> &fn) override { fn(*record); }
         IReplicationRecord *CreateReplica(ReplicatedEntityId, ReplicationTypeId) override { return nullptr; }
-        void DestroyReplica(ReplicatedEntityId, ReplicationTypeId) override {}
+        bool DestroyReplica(ReplicatedEntityId, ReplicationTypeId) override
+        {
+            return true;
+        }
         IReplicationRecord *FindReplica(ReplicatedEntityId, ReplicationTypeId) override { return nullptr; }
     };
 
@@ -443,7 +447,10 @@ TEST(ReplicationSnapshotTest, SharedCacheEncodesOnceAcrossConnections)
             }
         }
         IReplicationRecord *CreateReplica(ReplicatedEntityId, ReplicationTypeId) override { return nullptr; }
-        void DestroyReplica(ReplicatedEntityId, ReplicationTypeId) override {}
+        bool DestroyReplica(ReplicatedEntityId, ReplicationTypeId) override
+        {
+            return true;
+        }
         IReplicationRecord *FindReplica(ReplicatedEntityId, ReplicationTypeId) override { return nullptr; }
     };
 
@@ -493,7 +500,10 @@ TEST(ReplicationSnapshotTest, CacheEraseAndClear)
             }
         }
         IReplicationRecord *CreateReplica(ReplicatedEntityId, ReplicationTypeId) override { return nullptr; }
-        void DestroyReplica(ReplicatedEntityId, ReplicationTypeId) override {}
+        bool DestroyReplica(ReplicatedEntityId, ReplicationTypeId) override
+        {
+            return true;
+        }
         IReplicationRecord *FindReplica(ReplicatedEntityId, ReplicationTypeId) override { return nullptr; }
     };
 
@@ -554,7 +564,10 @@ TEST(ReplicationSnapshotTest, SharedCacheProducesCorrectSnapshots)
         {
             return Add(entity, {});
         }
-        void DestroyReplica(ReplicatedEntityId, ReplicationTypeId) override {}
+        bool DestroyReplica(ReplicatedEntityId, ReplicationTypeId) override
+        {
+            return true;
+        }
         RevRecord *FindReplica(ReplicatedEntityId entity, ReplicationTypeId) override
         {
             for (auto *record : records) {

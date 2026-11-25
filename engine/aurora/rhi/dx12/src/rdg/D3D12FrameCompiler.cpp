@@ -358,6 +358,9 @@ namespace sky::aurora {
         private:
             std::optional<FrameError> ValidateCapabilities()
             {
+                if (auto error =
+                        ValidateFrameFormatFeatures(data, analysis, [&](PixelFormat format) { return device.GetFormatFeatureFlags(format); }))
+                    return error;
                 depthResolve = std::any_of(analysis.livePasses.begin(), analysis.livePasses.end(), [&](auto index) {
                     const auto *raster = std::get_if<FrameRasterPass>(&data.passes[index]);
                     return raster && raster->depth && raster->depth->resolve;
@@ -388,11 +391,11 @@ namespace sky::aurora {
                 }
                 for (auto index : analysis.usedImages) {
                     const auto &desc = data.images[index].descriptor;
-                    if (desc.format == PixelFormat::RGBA16_SFLOAT) {
+                    if (desc.format == PixelFormat::RGBA16_SFLOAT || desc.format == PixelFormat::RGBA32_SFLOAT) {
                         const auto features = device.GetFormatFeatureFlags(desc.format);
                         if ((desc.usage.TestBit(ImageUsageFlagBit::RENDER_TARGET) && !features.TestBit(PixelFormatFeatureFlagBit::COLOR)) ||
                             (desc.usage.TestBit(ImageUsageFlagBit::SAMPLED) && !features.TestBit(PixelFormatFeatureFlagBit::SAMPLE)))
-                            return FrameError{FrameErrorCode::UNSUPPORTED, "RGBA16_FLOAT render/sample usage is unavailable"};
+                            return FrameError{FrameErrorCode::UNSUPPORTED, "Float color render/sample usage is unavailable"};
                     }
                     if (desc.format == PixelFormat::D32 && desc.usage.TestBit(ImageUsageFlagBit::SAMPLED) &&
                         !device.GetFormatFeatureFlags(PixelFormat::R32_SFLOAT).TestBit(PixelFormatFeatureFlagBit::SAMPLE))
@@ -417,6 +420,7 @@ namespace sky::aurora {
                     return std::move(*error);
                 plan->resources               = std::move(std::get<FrameResourceBindings>(allocated));
                 plan->livePasses              = analysis.livePasses;
+                plan->finalImageContents      = analysis.finalImageContents;
                 plan->coordinatorOnly         = std::any_of(analysis.livePasses.begin(), analysis.livePasses.end(), [&](uint32_t index) {
                     return std::holds_alternative<FrameComputePass>(data.passes[index]) ||
                            std::holds_alternative<FrameCustomPass>(data.passes[index]);
@@ -646,7 +650,7 @@ namespace sky::aurora {
                 else
                     ImageBarrier(im, D3D12_RESOURCE_STATE_COPY_SOURCE, task.before, range);
                 const auto &region     = copy.region;
-                const auto  texelBytes = data.images[im].descriptor.format == PixelFormat::RGBA16_SFLOAT ? 8u : 4u;
+                const auto  texelBytes = GetImageFormatInfo(data.images[im].descriptor.format).blockSize;
                 step.bufferRowPitch    = uint64_t(region.bufferRowLength ? region.bufferRowLength : region.imageExtent.width) * texelBytes;
                 step.imageBox          = {static_cast<UINT>(region.imageOffset.x),
                                           static_cast<UINT>(region.imageOffset.y),
@@ -1082,6 +1086,8 @@ namespace sky::aurora {
         if (encodeError)
             return;
         const auto &task = tasks[index];
+        if (profileHeap && index == 0)
+            command->EndQuery(profileHeap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
         if (!task.before.empty())
             command->ResourceBarrier(static_cast<UINT>(task.before.size()), task.before.data());
         if (task.initializeImage) {
@@ -1153,6 +1159,8 @@ namespace sky::aurora {
         } else if (const auto *raster = std::get_if<D3D12RasterFragment>(&task.operation)) {
             const auto &fragment = *raster;
             const auto &scope    = scopes[fragment.scope];
+            if (profileHeap && !fragment.firstDraw)
+                command->EndQuery(profileHeap, D3D12_QUERY_TYPE_TIMESTAMP, 2 + 2 * task.logicalPass);
             command->OMSetRenderTargets(scope.target.ptr ? 1 : 0, scope.target.ptr ? &scope.target : nullptr, FALSE,
                                         scope.depth.ptr ? &scope.depth : nullptr);
             if (!fragment.firstDraw && scope.target.ptr && scope.load == LoadOp::CLEAR)
@@ -1191,8 +1199,17 @@ namespace sky::aurora {
                     fn.draw(command, draw.command.vertexCount, draw.command.instanceCount, draw.command.firstVertex, draw.command.firstInstance);
                 }
             }
+            if (profileHeap && fragment.firstDraw + fragment.drawCount == scope.draws.size())
+                command->EndQuery(profileHeap, D3D12_QUERY_TYPE_TIMESTAMP, 3 + 2 * task.logicalPass);
         }
         if (!task.after.empty())
             command->ResourceBarrier(static_cast<UINT>(task.after.size()), task.after.data());
+        if (profileHeap && index + 1 == tasks.size()) {
+            command->EndQuery(profileHeap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+            command->ResolveQueryData(profileHeap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, profileReadback, 0);
+            for (const auto pass : profilePasses)
+                command->ResolveQueryData(profileHeap, D3D12_QUERY_TYPE_TIMESTAMP, 2 + 2 * pass, 2, profileReadback,
+                                          (2ull + 2ull * pass) * sizeof(uint64_t));
+        }
     }
 } // namespace sky::aurora

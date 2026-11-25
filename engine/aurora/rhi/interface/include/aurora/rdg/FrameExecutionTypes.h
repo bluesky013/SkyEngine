@@ -65,6 +65,19 @@ namespace sky::aurora {
         GpuError       cause;
     };
 
+    struct FrameGpuInterval {
+        uint32_t    pass = 0;
+        std::string label;
+        double      milliseconds = 0;
+    };
+    struct FrameGpuProfile {
+        double                        totalMilliseconds  = 0;
+        uint64_t                      transientPoolBytes = 0;
+        uint64_t                      queryBytes         = 0;
+        std::vector<FrameGpuInterval> intervals;
+    };
+    using FrameGpuProfileResult = std::variant<std::monostate, FrameError, FrameGpuProfile>;
+
     struct FrameBusy {};
     struct FramePending {};
     struct FrameOperationComplete {};
@@ -120,6 +133,7 @@ namespace sky::aurora {
         SubmissionToken       token;
         FrameCompletionStatus status = FrameCompletionStatus::FAILED;
         FrameError            error; // meaningful unless COMPLETE
+        FrameGpuProfileResult gpuProfile;
     };
 
 } // namespace sky::aurora

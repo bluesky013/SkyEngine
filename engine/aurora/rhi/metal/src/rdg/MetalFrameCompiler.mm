@@ -533,6 +533,9 @@ namespace sky::aurora {
         const auto &semantic = std::get<FrameGraphAnalysis>(analysis);
         if (semantic.livePasses.empty() && semantic.usedBuffers.empty() && semantic.usedImages.empty())
             return FrameNoWork{};
+        if (const auto error =
+                ValidateFrameFormatFeatures(graph->GetData(), semantic, [&](PixelFormat format) { return device.GetFormatFeatureFlags(format); }))
+            return *error;
 
         auto acquired = device.GetTransientPool().Acquire(graph->GetData(), semantic, epoch);
         if (auto *error = std::get_if<FrameError>(&acquired))
@@ -564,9 +567,10 @@ namespace sky::aurora {
                 if (!bindings.buffers[use.range.buffer.index]->GetDescriptor().usage.TestBit(FrameBufferUseUsage(use.kind)))
                     return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal frame buffer usage does not match the declared resource use");
 
-        auto plan        = std::make_unique<MetalCompiledFrame>();
-        plan->livePasses = semantic.livePasses;
-        plan->encoder    = std::make_unique<MetalFrameEncoder>();
+        auto plan                = std::make_unique<MetalCompiledFrame>();
+        plan->livePasses         = semantic.livePasses;
+        plan->finalImageContents = semantic.finalImageContents;
+        plan->encoder            = std::make_unique<MetalFrameEncoder>();
         MetalPassCompiler compiler(&device, data, bindings, *plan->encoder, epoch);
         for (auto index : semantic.livePasses) {
             if (auto error = std::visit([&](const auto &pass) { return compiler.Compile(pass); }, data.passes[index]))

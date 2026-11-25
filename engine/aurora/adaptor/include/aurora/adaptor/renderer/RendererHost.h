@@ -10,8 +10,11 @@
 
 namespace sky::aurora {
     class ShaderFileSystem;
+    struct SceneEnvironmentQuality;
     std::optional<RendererError>
     RegisterScenePass(FramePacket &, RenderFeatureId, std::shared_ptr<ShaderFileSystem> sources = {}, FileSystemPtr products = {});
+    std::optional<RendererError> RegisterScenePass(
+        FramePacket &, RenderFeatureId, std::shared_ptr<ShaderFileSystem> sources, FileSystemPtr products, const SceneEnvironmentQuality &quality);
     // One main-thread producer owns the published renderer until shutdown has drained.
     class RendererHost {
     public:

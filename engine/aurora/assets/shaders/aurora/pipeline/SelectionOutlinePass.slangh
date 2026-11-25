@@ -1,5 +1,5 @@
 // Generated from aurora/pipeline/SelectionOutlinePass.h; do not edit.
-// Inputs: 63a3c3436518e9b98ac463232eb13b923d59e9a0f970f7b824e022423e33ab8c; exporter: 8a7316ef4656c95d42f78560db00554c54561334746711449c509d1dbc53907c
+// Inputs: 63a3c3436518e9b98ac463232eb13b923d59e9a0f970f7b824e022423e33ab8c; exporter: ee42e0a2c193b06c9b0503fea4a45b1fe22818f0143090d748b907c5ae7d1a91
 #pragma once
 
 #ifndef AURORA_DECLARATION_ATTRIBUTES

@@ -1,7 +1,7 @@
 ---
 title: "SkyEngine Documentation"
 description: "Index of SkyEngine technical documentation."
-updated: "2026-10-09"
+updated: "2026-11-15"
 ---
 
 ## SkyEngine Documentation
@@ -43,6 +43,10 @@ Markdown, and grounded in the current repository state.
   families, versioned solver/library evidence, mobile tradeoffs, and alternative coexistence architectures.
 - [Multi-Provider Deformable Integration Plan](features/softbody-integration-plan.md) - scene-based selection,
   interaction domains, engine contracts, assets, Aurora presentation, mobile budgets, and delivery gates.
+- [Weather System and Aurora Environment Rendering](features/weather-system-design.md) - weather simulation,
+  engine/weather ownership, W1/E1/W2a/W2b/W2c and physical initial-release status and decoupling audit, adaptor integration and staged delivery.
+- [Weather Sky Atmosphere Fog and Clouds on Aurora](aurora/environment-rendering-design.md) - Weather render
+  features, shared optical transport, fog/cloud lighting, Aurora composition and resource requirements.
 - [Asset Pipeline](features/asset-pipeline.md) - source identities, the mounted source namespace, product bundles,
   loading, on-demand cook, cook configuration and the dependency graph.
 - [Game Project Build & Packaging](features/game-project-build.md) - creating a project, building its module,

@@ -16,6 +16,7 @@
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <unordered_map>
 
 namespace sky {
@@ -86,7 +87,7 @@ namespace sky {
 
     class AssetDataBase : public Singleton<AssetDataBase>, public ISourceCatalog {
     public:
-        AssetDataBase()           = default;
+        AssetDataBase() = default;
         ~AssetDataBase() override
         {
             Reset();
@@ -133,9 +134,9 @@ namespace sky {
         AssetSourceSnapshot CaptureSource(const Uuid &id) const;
         ProductStatus       PrepareBuildInput(const Uuid &id, AssetBuildRequest &out);
         AssetMutationResult WriteSource(const Uuid &id, std::string_view text);
-        AssetSourcePtr FindAsset(const Uuid &id);
-        AssetSourcePtr FindAsset(const FilePath &path);
-        AssetSourcePtr FindAsset(const std::string &mount, const FilePath &path);
+        AssetSourcePtr      FindAsset(const Uuid &id);
+        AssetSourcePtr      FindAsset(const FilePath &path);
+        AssetSourcePtr      FindAsset(const std::string &mount, const FilePath &path);
         // RemoveAsset unregisters identity; DeleteAsset also removes the source file.
         [[nodiscard]] AssetMutationResult RemoveAsset(const Uuid &id);
         [[nodiscard]] AssetMutationResult DeleteAsset(const Uuid &id);
@@ -195,7 +196,7 @@ namespace sky {
         AssetSourcePtr        FindSource(const std::string &mount, const FilePath &path) const;
         std::function<bool()> SourceCancellation() const;
         void                  InvalidatePath(const FilePath &path);
-        FileOperationStatus WritableSource(const AssetSourcePtr &source, FileSystemPtr &out) const;
+        FileOperationStatus   WritableSource(const AssetSourcePtr &source, FileSystemPtr &out) const;
         AssetMutationResult   CreateSource(const AssetDestination       &destination,
                                            std::span<const uint8_t>      bytes,
                                            const std::string            &cook,
@@ -203,7 +204,7 @@ namespace sky {
         using MountedPath      = std::pair<std::string, FilePath>;
         using SourceScanResult = std::variant<std::vector<MountedPath>, FileScanError>;
         SourceScanResult    ScanSources() const;
-        FileScanReport      RegisterScannedSources(const std::vector<MountedPath> &sources);
+        FileScanReport      RegisterScannedSources(const std::vector<MountedPath> &sources, std::span<const AssetSourcePtr> cachedSources = {});
         AssetMutationResult RemoveSource(const Uuid &id, bool deleteFile);
         static Uuid         CalculateUuidByPath(const FilePath &path);
         // Legacy `(bundle, path)` UUID, reproduced via the mount -> legacy `SourceAssetBundle` role

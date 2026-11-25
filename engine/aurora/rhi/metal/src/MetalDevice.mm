@@ -291,14 +291,29 @@ namespace sky::aurora {
         const bool isInteger = (format == PixelFormat::R8_UINT || format == PixelFormat::R32_UINT || format == PixelFormat::RG32_UINT ||
                                 format == PixelFormat::RGBA32_UINT);
 
-        if (!isInteger) {
+        bool filterable = !isInteger;
+        if (format == PixelFormat::RGBA32_SFLOAT) {
+            filterable = false;
+            if (@available(macOS 11.0, iOS 14.0, *))
+                filterable = ((__bridge id<MTLDevice>)metalDevice).supports32BitFloatFiltering;
+        }
+        if (filterable) {
             result |= PixelFormatFeatureFlagBit::SAMPLE_FILTER;
         }
 
         // color attachment: all non-compressed non-depth valid formats
         result |= PixelFormatFeatureFlagBit::COLOR;
 
-        if (!isInteger) {
+        bool blendable = !isInteger;
+        if (format == PixelFormat::RGBA32_SFLOAT) {
+            blendable         = false;
+            const auto native = (__bridge id<MTLDevice>)metalDevice;
+            if (@available(macOS 10.15, iOS 13.0, *))
+                blendable = [native supportsFamily:MTLGPUFamilyMac2];
+            if (@available(macOS 11.0, iOS 13.0, *))
+                blendable = blendable || [native supportsFamily:MTLGPUFamilyApple2];
+        }
+        if (blendable) {
             result |= PixelFormatFeatureFlagBit::BLEND;
         }
 

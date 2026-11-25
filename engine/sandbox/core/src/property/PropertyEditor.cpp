@@ -2,10 +2,13 @@
 // Created on 2026/10/04.
 //
 
-#include <core/type/TypeInfo.h>
 #include <editor/core/property/PropertyEditor.h>
+
+#include <cmath>
+#include <core/type/TypeInfo.h>
 #include <framework/serialization/PropertyCommon.h>
 #include <framework/serialization/SerializationContext.h>
+#include <limits>
 
 namespace sky::editor {
 
@@ -48,6 +51,10 @@ namespace sky::editor {
                 out = static_cast<double>(*i);
                 return true;
             }
+            if (const uint32_t *u = any->GetAsConst<uint32_t>()) {
+                out = static_cast<double>(*u);
+                return true;
+            }
             return false;
         }
 
@@ -62,6 +69,16 @@ namespace sky::editor {
                 return true;
             }
             return false;
+        }
+
+        bool ReadRangeNumber(const serialize::TypeMemberNode &member, CommonPropertyKey key, double &out)
+        {
+            if (FindProperty(member, key) == nullptr) {
+                return false;
+            }
+            out = std::numeric_limits<double>::quiet_NaN();
+            ReadDouble(member, key, out);
+            return true;
         }
 
         bool ReadString(const serialize::TypeMemberNode &member, CommonPropertyKey key, std::string &out)
@@ -120,20 +137,17 @@ namespace sky::editor {
             attrs.kindOverride    = static_cast<PropertyEditorKind>(kind);
         }
 
-        double     minValue  = 0.0;
-        double     maxValue  = 0.0;
-        double     stepValue = 0.0;
-        const bool hasMin    = ReadDouble(member, CommonPropertyKey::RANGE_MIN, minValue);
-        const bool hasMax    = ReadDouble(member, CommonPropertyKey::RANGE_MAX, maxValue);
-        const bool hasStep   = ReadDouble(member, CommonPropertyKey::RANGE_STEP, stepValue);
-        if (hasMin || hasMax || hasStep) {
-            attrs.hasRange  = true;
-            attrs.rangeMin  = minValue;
-            attrs.rangeMax  = hasMax ? maxValue : 1.0;
-            attrs.rangeStep = stepValue;
-        }
+        attrs.hasRangeMin = ReadRangeNumber(member, CommonPropertyKey::RANGE_MIN, attrs.rangeMin);
+        attrs.hasRangeMax = ReadRangeNumber(member, CommonPropertyKey::RANGE_MAX, attrs.rangeMax);
+        ReadRangeNumber(member, CommonPropertyKey::RANGE_STEP, attrs.rangeStep);
 
         return attrs;
+    }
+
+    bool EditorControl::HasSliderRange() const
+    {
+        return hasRangeMin && hasRangeMax && std::isfinite(rangeMin) && std::isfinite(rangeMax) && rangeMin < rangeMax &&
+               std::isfinite(rangeMax - rangeMin) && std::isfinite(rangeStep) && rangeStep >= 0.0;
     }
 
     void PropertyEditorRegistry::RegisterType(const Uuid &typeId, PropertyEditorKind kind)
@@ -171,16 +185,17 @@ namespace sky::editor {
         const serialize::TypeMemberNode *member = descriptor.GetMember();
         const PropertyAttributes         attrs  = ReadPropertyAttributes(*member);
 
-        control.readOnly   = attrs.readOnly;
-        control.multiline  = attrs.multiline;
-        control.hasRange   = attrs.hasRange;
-        control.rangeMin   = attrs.rangeMin;
-        control.rangeMax   = attrs.rangeMax;
-        control.rangeStep  = attrs.rangeStep;
-        control.editorHint = attrs.editorHint;
-        control.assetType  = attrs.assetType;
-        control.label      = attrs.label;
-        control.tooltip    = attrs.tooltip;
+        control.readOnly    = attrs.readOnly;
+        control.multiline   = attrs.multiline;
+        control.hasRangeMin = attrs.hasRangeMin;
+        control.hasRangeMax = attrs.hasRangeMax;
+        control.rangeMin    = attrs.rangeMin;
+        control.rangeMax    = attrs.rangeMax;
+        control.rangeStep   = attrs.rangeStep;
+        control.editorHint  = attrs.editorHint;
+        control.assetType   = attrs.assetType;
+        control.label       = attrs.label;
+        control.tooltip     = attrs.tooltip;
 
         if (attrs.hasKindOverride) {
             control.kind = attrs.kindOverride;

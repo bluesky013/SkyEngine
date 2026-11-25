@@ -171,7 +171,7 @@ namespace sky::net {
 
         void ForEachRecord(const std::function<void(IReplicationRecord &)> &fn) override;
         IReplicationRecord *CreateReplica(ReplicatedEntityId entity, ReplicationTypeId type) override;
-        void DestroyReplica(ReplicatedEntityId entity, ReplicationTypeId type) override;
+        bool                DestroyReplica(ReplicatedEntityId entity, ReplicationTypeId type) override;
         IReplicationRecord *FindReplica(ReplicatedEntityId entity, ReplicationTypeId type) override;
 
         // Per-connection interest/priority (area of interest).

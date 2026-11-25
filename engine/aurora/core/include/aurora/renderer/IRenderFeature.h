@@ -2,20 +2,42 @@
 
 #include <aurora/rdg/FrameBindings.h>
 #include <aurora/renderer/PreparedFrameTypes.h>
+#include <aurora/renderer/SceneMedium.h>
 #include <aurora/rhi/SwapChain.h>
 #include <span>
+#include <utility>
 
 namespace sky::aurora {
 
     class PreparePlanBuilder;
+    class FrameResourceTracking;
     struct FrameRenderTarget {
         FrameOutputInfo  output;
         GraphImageHandle color;
-        uint64_t         revision      = 0;
-        SurfaceTransform transform     = SurfaceTransform::IDENTITY;
+        uint64_t         revision  = 0;
+        SurfaceTransform transform = SurfaceTransform::IDENTITY;
         // A prior producer requested export; Compile still validates content at every read and export.
-        bool             exportRequested = false;
-        Matrix4          logicalToClip = RenderIdentityMatrix();
+        bool    exportRequested = false;
+        Matrix4 logicalToClip   = RenderIdentityMatrix();
+    };
+
+    class FramePersistentImage {
+    public:
+        FramePersistentImage() = default;
+
+    private:
+        friend class FrameComposer;
+        FramePersistentImage(ImagePtr value, std::shared_ptr<const FrameResourceTracking> owner, FrameContextIdentity identity)
+            : image(std::move(value)), tracking(std::move(owner)), context(identity)
+        {
+        }
+        ImagePtr                                     image;
+        std::shared_ptr<const FrameResourceTracking> tracking;
+        FrameContextIdentity                         context;
+    };
+    struct FrameImportedImage {
+        GraphImageHandle image;
+        bool             initialized = false;
     };
 
     class FrameGraphDeclarations {
@@ -70,6 +92,16 @@ namespace sky::aurora {
     class FrameGraphBuildContext : public FrameGraphDeclarations, public FrameGraphServices {
     public:
         ~FrameGraphBuildContext() override = default;
+        virtual std::variant<FrameError, FramePersistentImage> CreatePersistentImage(const Image::Descriptor &)
+        {
+            return FrameError{FrameErrorCode::UNSUPPORTED, "Persistent feature images are unavailable"};
+        }
+        // Import anew in each graph; initialized reports whole-image readiness, while partial contents remain range-checked.
+        // Contents follow accepted submission; imported ownership survives until the graph retires.
+        virtual std::variant<FrameError, FrameImportedImage> ImportPersistentImage(const FramePersistentImage &)
+        {
+            return FrameError{FrameErrorCode::UNSUPPORTED, "Persistent feature image import is unavailable"};
+        }
     };
 
     // Coordinator preparation precedes graph declarations and output acquisition.
@@ -86,12 +118,30 @@ namespace sky::aurora {
         }
     };
 
+    // Borrowed handles from the current frame graph, never persistent history.
+    struct SceneMediumLightingResources {
+        GraphImageHandle transmittance;
+        GraphImageHandle cloudOpticalDepth;
+        GraphImageHandle atmosphereIncident;
+        GraphImageHandle cloudScattering;
+    };
+
+    struct SceneMediumRenderQuality {
+        uint32_t resolutionDivisor           = 1;
+        float    continuityRelativeTolerance = 0.02f;
+        float    depthRelativeTolerance      = 0.04f;
+        float    opticalDepthTolerance       = 0.01f;
+    };
+
     // Borrowed for the callback only; scene color/depth are owned by the scene feature.
     struct SceneRenderStageContext {
-        const PreparedViewData &view;
-        GraphImageHandle        color;
-        GraphImageHandle        depth{};
-        Extent2D                extent{};
+        const PreparedViewData       &view;
+        GraphImageHandle              color;
+        GraphImageHandle              depth{};
+        Extent2D                      extent{};
+        std::optional<SceneHeightFog> medium;
+        SceneMediumLightingResources  mediumLighting;
+        SceneMediumRenderQuality      mediumQuality;
     };
 
     class ISceneRenderExtension {
@@ -105,6 +155,14 @@ namespace sky::aurora {
         virtual bool RequiresDepth() const
         {
             return true;
+        }
+        virtual bool RequiresSampledDepth() const
+        {
+            return false;
+        }
+        virtual std::variant<RendererError, std::optional<SceneHeightFog>> DescribeMedium(const FrameExtensionPayload &) const
+        {
+            return std::optional<SceneHeightFog>{};
         }
         virtual FrameOperationResult Prepare(FrameFeaturePrepareContext &)
         {

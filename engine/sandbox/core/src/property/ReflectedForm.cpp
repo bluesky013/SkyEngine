@@ -14,6 +14,27 @@ namespace sky::editor {
 
     namespace {
 
+        struct StagedFieldValues {
+            std::weak_ptr<void>                generation;
+            std::vector<std::pair<Any *, Any>> snapshots;
+            bool                               committed = false;
+
+            ~StagedFieldValues()
+            {
+                if (committed || generation.expired()) {
+                    return;
+                }
+                // Preserve backing addresses: child descriptors borrow inline and heap Any storage.
+                for (auto &[target, original] : snapshots) {
+                    const auto *type = original.Info();
+                    if (type->destructor != nullptr) {
+                        type->destructor(target->Data());
+                    }
+                    type->copy(original.Data(), target->Data());
+                }
+            }
+        };
+
         std::pair<int, bool> EffectiveOrder(const serialize::TypeMemberNode &member, const MemberAppearance *appearance)
         {
             if (appearance != nullptr && appearance->hasOrder) {
@@ -303,31 +324,39 @@ namespace sky::editor {
             std::shared_ptr<ActiveEdits> state;
         } scope(activeEdits);
 
-        PropertyField *rootField    = &field;
-        Any            newRootValue = std::move(value);
+        PropertyField    *rootField    = &field;
+        Any               newRootValue = std::move(value);
+        StagedFieldValues staged{generation};
 
         if (field.parent != nullptr) {
-            if (!field.descriptor.SetValue(newRootValue))
+            for (auto *node = field.parent; node != nullptr; node = node->parent) {
+                const auto *type = node->ownedValue.Info();
+                if (node->control.readOnly || !node->ownedValue || type == nullptr || type->copy == nullptr) {
+                    return false;
+                }
+                staged.snapshots.emplace_back(&node->ownedValue, node->ownedValue);
+                rootField = node;
+            }
+            const PropertyDescriptor descriptor = field.descriptor;
+            if (!descriptor.SetValue(newRootValue) || generation.expired())
                 return false;
             for (PropertyField *node = field.parent; node != nullptr && node->parent != nullptr; node = node->parent) {
-                if (node->control.readOnly || !node->descriptor.SetValue(node->ownedValue))
+                const PropertyDescriptor parentDescriptor = node->descriptor;
+                if (!parentDescriptor.SetValue(node->ownedValue) || generation.expired())
                     return false;
-            }
-            rootField = &field;
-            while (rootField->parent != nullptr) {
-                rootField = rootField->parent;
             }
             newRootValue = rootField->ownedValue;
         }
 
-        UndoCommandPtr command =
-            factory ? factory(rootField->descriptor, std::move(newRootValue)) : rootField->descriptor.MakeEditCommand(std::move(newRootValue));
-        if (!command) {
+        const PropertyDescriptor rootDescriptor = rootField->descriptor;
+        UndoCommandPtr command = factory ? factory(rootDescriptor, std::move(newRootValue)) : rootDescriptor.MakeEditCommand(std::move(newRootValue));
+        if (!command || generation.expired()) {
             return false;
         }
         if (!commands.Execute(std::move(command))) {
             return false;
         }
+        staged.committed = true;
         if (!generation.expired() && changed) {
             changed();
         }

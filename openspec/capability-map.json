@@ -223,7 +223,8 @@
     "vegetation-surface": "vegetation",
     "vulkan-device-configuration": "aurora-rhi",
     "world-entity-ownership": "world",
-    "world-subsystem-registry": "world"
+    "world-subsystem-registry": "world",
+    "weather": "weather"
   },
   "renamedRequirements": [
     {
@@ -416,6 +417,13 @@
       "spec": "specs/world/spec.md",
       "sourceCapabilities": 3,
       "requirements": 17
+    },
+    "weather": {
+      "spec": "specs/weather/spec.md",
+      "sourceCapabilities": 1,
+      "requirements": 6,
+      "status": "pending-archive",
+      "change": "add-weather-system"
     }
   },
   "migrationProof": {

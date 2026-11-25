@@ -1,5 +1,5 @@
 // Generated from aurora/pipeline/SceneBatch.h; do not edit.
-// Inputs: 9ccc9cff1d8b9bb5ed9ec3e1385719f6c058391f1ccec2dc81f4f08ec43af078; exporter: 8a7316ef4656c95d42f78560db00554c54561334746711449c509d1dbc53907c
+// Inputs: 9ccc9cff1d8b9bb5ed9ec3e1385719f6c058391f1ccec2dc81f4f08ec43af078; exporter: ee42e0a2c193b06c9b0503fea4a45b1fe22818f0143090d748b907c5ae7d1a91
 #pragma once
 
 #ifndef AURORA_DECLARATION_ATTRIBUTES

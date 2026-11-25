@@ -94,6 +94,14 @@ sky_add_test(TARGET EditorShellTest
         3rdParty::googletest
 )
 add_dependencies(EditorShellTest Aurora.Metadata Aurora.Render Aurora.Cook)
+if (TARGET Weather.RenderAdaptor.Static)
+    target_sources(EditorShellTest PRIVATE WeatherAuthoringTest.cpp)
+    target_link_libraries(EditorShellTest Weather.RenderAdaptor.Static Weather.Adaptor.Static Weather.Assets.Static)
+    if (TARGET Weather.Particle.Static AND TARGET Particle.Builder.Static AND SKY_DEVELOP AND SKY_BUILD_SANDBOX)
+        target_sources(EditorShellTest PRIVATE WeatherPrecipitationAuthoringTest.cpp)
+        target_link_libraries(EditorShellTest Weather.Particle.Static Particle.Editor.Static Particle.Builder.Static Particle.Adaptor.Static)
+    endif ()
+endif ()
 endif ()
 
 if (SKY_BUILD_SANDBOX AND SKY_BUILD_TEST)

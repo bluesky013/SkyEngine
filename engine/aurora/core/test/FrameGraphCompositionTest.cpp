@@ -12,9 +12,13 @@
 #include <aurora/renderer/PassResourceBindings.h>
 #include <aurora/renderer/RendererProvider.h>
 #include <deque>
+#include <type_traits>
 
 using namespace sky;
 using namespace sky::aurora;
+
+static_assert(!std::is_aggregate_v<FramePersistentImage>);
+static_assert(!std::is_constructible_v<FramePersistentImage, ImagePtr, std::shared_ptr<const FrameResourceTracking>, FrameContextIdentity>);
 
 namespace {
     struct CpuCompletionQueueProbe {
@@ -770,4 +774,76 @@ TEST_F(PreparedRasterResolution, GraphLocalBuffersAndRepeatedViewsUseTheSameExac
     ++view.draws.front().material.resource.revision;
     EXPECT_FALSE(index.GeometryReady(view.draws.front()));
     EXPECT_TRUE(std::holds_alternative<FrameError>(Resolve(index)));
+}
+
+TEST_F(FrameGraphComposition, PersistentImageImportRetainsTrackingAlongsideOtherGraphOwners)
+{
+    FrameGraphBuilder builder;
+    FrameComposer     composer(*device, *context, builder, inputs);
+    Image::Descriptor descriptor;
+    descriptor.format = PixelFormat::RGBA8_UNORM;
+    descriptor.extent = {4, 4, 1};
+    descriptor.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::SAMPLED;
+    auto created      = composer.CreatePersistentImage(descriptor);
+    ASSERT_TRUE(std::holds_alternative<FramePersistentImage>(created));
+    auto       persistent = std::move(std::get<FramePersistentImage>(created));
+    const auto imported   = composer.ImportPersistentImage(persistent);
+    ASSERT_TRUE(std::holds_alternative<FrameImportedImage>(imported));
+    EXPECT_FALSE(std::get<FrameImportedImage>(imported).initialized);
+    const auto duplicate = composer.ImportPersistentImage(persistent);
+    ASSERT_TRUE(std::holds_alternative<FrameImportedImage>(duplicate));
+    EXPECT_EQ(std::get<FrameImportedImage>(duplicate).image, std::get<FrameImportedImage>(imported).image);
+
+    auto                                owner         = std::make_shared<const uint32_t>(42u);
+    const std::weak_ptr<const uint32_t> retainedOwner = owner;
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.KeepAlive(owner)));
+    auto frozen = builder.Freeze();
+    ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const FrozenFrameGraph>>(frozen));
+    auto       graph       = std::move(std::get<std::shared_ptr<const FrozenFrameGraph>>(frozen));
+    const auto nativeImage = graph->GetData().images.front().image.GetOwned();
+    persistent             = {};
+    owner.reset();
+    EXPECT_FALSE(retainedOwner.expired());
+    EXPECT_EQ(context->PollCompleted({}), 0u);
+    EXPECT_TRUE(std::holds_alternative<FrameResourceStateSnapshot>(context->GetResourceState(FrameResource{nativeImage})));
+    EXPECT_FALSE(graph->GetData().images.front().initialized);
+    EXPECT_EQ(graph->GetData().images.front().initial, ImageBoundaryState{ImageLayout::UNDEFINED});
+    EXPECT_EQ(graph->GetData().images.front().final, ImageBoundaryState{ImageLayout::SHADER_READ_ONLY});
+    graph.reset();
+    EXPECT_TRUE(retainedOwner.expired());
+    EXPECT_EQ(context->PollCompleted({}), 0u);
+    EXPECT_TRUE(std::holds_alternative<FrameError>(context->GetResourceState(FrameResource{nativeImage})));
+}
+
+TEST_F(FrameGraphComposition, PersistentImageCreationAndImportRejectInvalidStorageAndOwners)
+{
+    FrameGraphBuilder builder;
+    FrameComposer     composer(*device, *context, builder, inputs);
+    Image::Descriptor descriptor;
+    descriptor.format = PixelFormat::RGBA8_UNORM;
+    descriptor.extent = {4, 4, 1};
+    descriptor.usage  = ImageUsageFlagBit::RENDER_TARGET;
+    EXPECT_TRUE(std::holds_alternative<FrameError>(composer.CreatePersistentImage(descriptor)));
+    descriptor.usage |= ImageUsageFlagBit::SAMPLED;
+    descriptor.extent.depth = 0;
+    EXPECT_TRUE(std::holds_alternative<FrameError>(composer.CreatePersistentImage(descriptor)));
+    descriptor.extent.depth = 1;
+    auto created            = composer.CreatePersistentImage(descriptor);
+    ASSERT_TRUE(std::holds_alternative<FramePersistentImage>(created));
+    auto                                persistent = std::move(std::get<FramePersistentImage>(created));
+    std::unique_ptr<DeviceFrameContext> otherContext(device->CreateFrameContext({}));
+    ASSERT_TRUE(otherContext);
+    const auto begun = otherContext->TryBeginSlot();
+    ASSERT_TRUE(std::holds_alternative<DeviceFrameLease>(begun));
+    FrameBuildInputs otherInputs;
+    otherInputs.lease = std::get<DeviceFrameLease>(begun);
+    FrameGraphBuilder otherBuilder;
+    FrameComposer     other(*device, *otherContext, otherBuilder, otherInputs);
+    const auto        wrongContext = other.ImportPersistentImage(persistent);
+    ASSERT_TRUE(std::holds_alternative<FrameError>(wrongContext));
+    EXPECT_EQ(std::get<FrameError>(wrongContext).code, FrameErrorCode::WRONG_CONTEXT);
+    const auto moved = std::move(persistent);
+    EXPECT_TRUE(std::holds_alternative<FrameError>(composer.ImportPersistentImage(persistent)));
+    EXPECT_TRUE(std::holds_alternative<FrameImportedImage>(composer.ImportPersistentImage(moved)));
+    EXPECT_TRUE(std::holds_alternative<FrameError>(composer.ImportPersistentImage({})));
 }

@@ -135,6 +135,11 @@ namespace sky::aurora {
         LOAD_DEVICE(vkDestroyDevice);
         LOAD_DEVICE(vkDeviceWaitIdle);
         LOAD_DEVICE(vkGetDeviceQueue);
+        LOAD_DEVICE(vkCreateQueryPool);
+        LOAD_DEVICE(vkDestroyQueryPool);
+        LOAD_DEVICE(vkCmdResetQueryPool);
+        LOAD_DEVICE(vkCmdWriteTimestamp);
+        LOAD_DEVICE(vkGetQueryPoolResults);
 
         LOAD_DEVICE(vkCreateFence);
         LOAD_DEVICE(vkDestroyFence);

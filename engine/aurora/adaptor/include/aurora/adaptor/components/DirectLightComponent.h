@@ -36,6 +36,15 @@ namespace sky::aurora {
             return data.intensity;
         }
 
+        void SetUnit(RenderLightUnit value)
+        {
+            data.unit = value;
+        }
+        RenderLightUnit GetUnit() const
+        {
+            return data.unit;
+        }
+
         void SetCastShadow(bool value)
         {
             data.castShadow = value;

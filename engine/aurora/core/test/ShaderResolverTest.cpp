@@ -289,3 +289,64 @@ TEST(ShaderResolverTest, PublishedNativeCodeDoesNotAuthorizeUnpublishedSelection
     values.entries[0].value = 1;
     EXPECT_FALSE(products.ResolveShader(request, selected, &error));
 }
+
+TEST(ShaderResolverTest, EmptySchemaSkipsInspectionWithoutBypassingCompilationOrVariantValidation)
+{
+    class ContractCompiler final : public TestShaderCompiler {
+    public:
+        bool InspectVariants(const ShaderCompileDesc &, std::vector<ShaderVariantBinding> &, std::string &error) override
+        {
+            ++inspections;
+            error = "injected variant inspection failure";
+            return false;
+        }
+        bool Compile(const ShaderCompileDesc &desc, ShaderCompileResult &out) override
+        {
+            if (!failCompile)
+                return TestShaderCompiler::Compile(desc, out);
+            ++count;
+            out.errorInfo = "injected shader compilation failure";
+            return false;
+        }
+        uint32_t inspections = 0;
+        bool     failCompile = false;
+    };
+    ShaderFileSystem sources;
+    sources.AddVirtualFile("s.slang", "// source");
+    ContractCompiler           compiler;
+    const CompilerRegistration registration(&compiler);
+    ShaderResolver             resolver(nullptr, nullptr, sources, 0, 0);
+    const ShaderVariantSchema  empty;
+    auto                       request = TestRequest(empty);
+    ShaderCompileResult        result;
+    std::string                error;
+    ASSERT_TRUE(resolver.ResolveShader(request, result, &error)) << error;
+    EXPECT_EQ(compiler.inspections, 0u);
+    EXPECT_EQ(compiler.count, 1u);
+
+    compiler.failCompile = true;
+    EXPECT_FALSE(resolver.ResolveShader(request, result, &error));
+    EXPECT_NE(error.find("injected shader compilation failure"), std::string::npos);
+    EXPECT_EQ(compiler.inspections, 0u);
+    EXPECT_EQ(compiler.count, 2u);
+
+    ShaderVariant unknown;
+    unknown.entries = {{Name("UNKNOWN"), 1}};
+    request.variant = &unknown;
+    EXPECT_FALSE(resolver.ResolveShader(request, result, &error));
+    EXPECT_NE(error.find("UNKNOWN"), std::string::npos);
+    EXPECT_EQ(compiler.inspections, 0u);
+    EXPECT_EQ(compiler.count, 2u);
+
+    ShaderVariantSchema schema;
+    schema.sources           = {{Name("material"), 0, 8}};
+    schema.entries           = {{Name("MODE"), Name("material"), 0, 1, 0}};
+    schema.entries[0].symbol = Name("kMode");
+    schema.totalBits         = 8;
+    request                  = TestRequest(schema);
+    compiler.failCompile     = false;
+    EXPECT_FALSE(resolver.ResolveShader(request, result, &error));
+    EXPECT_EQ(error, "injected variant inspection failure");
+    EXPECT_EQ(compiler.inspections, 1u);
+    EXPECT_EQ(compiler.count, 2u);
+}

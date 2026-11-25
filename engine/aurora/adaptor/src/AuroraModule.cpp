@@ -3,6 +3,7 @@
 //
 
 #include <aurora/adaptor/AuroraModule.h>
+#include <aurora/adaptor/renderer/ISceneLightInputProvider.h>
 #include <aurora/adaptor/renderer/ISceneRenderExtensionSource.h>
 #include <aurora/adaptor/renderer/SceneExtensionRetirementQueue.h>
 #include <aurora/adaptor/renderer/SceneRenderExtensionSourceRegistry.h>
@@ -35,7 +36,7 @@ namespace sky::aurora {
 
     namespace {
         // Runtime host scene feature id; extensions register against this scene.
-        constexpr RenderFeatureId RUNTIME_SCENE_FEATURE_ID{0, 1};
+        constexpr RenderFeatureId RUNTIME_SCENE_FEATURE_ID{BuiltinRenderFeatureIndex::RUNTIME_SCENE, 1};
     } // namespace
 
     struct AuroraModule::SceneSession {
@@ -323,8 +324,8 @@ namespace sky::aurora {
             Fail({RendererErrorCode::INVALID_ARGUMENT, "Shader resource registration failed: " + *error});
             return;
         }
-        auto &shaders = std::get<ShaderResources>(resources);
-        if (const auto error = RegisterScenePass(*pending, RUNTIME_SCENE_FEATURE_ID, std::move(shaders.sources), std::move(shaders.products))) {
+        shaderResources = std::move(std::get<ShaderResources>(resources));
+        if (const auto error = RegisterScenePass(*pending, RUNTIME_SCENE_FEATURE_ID, shaderResources.sources, shaderResources.products)) {
             Fail(*error);
             return;
         }
@@ -486,6 +487,15 @@ namespace sky::aurora {
         pending               = std::make_unique<FramePacket>();
         pending->sequence     = ++sequence;
         pending->deltaSeconds = delta;
+        std::unique_ptr<ISceneLightInputExtraction> lightExtraction;
+        if (auto *provider = Interface<ISceneLightInputProvider>::Get()->GetApi()) {
+            auto extraction = provider->BeginExtraction(pending->timeSeconds);
+            if (const auto *error = std::get_if<RendererError>(&extraction)) {
+                Fail(*error);
+                return;
+            }
+            lightExtraction = std::move(std::get<std::unique_ptr<ISceneLightInputExtraction>>(extraction));
+        }
         const bool sceneReady = !closed && UpdateScene(*pending);
         if (!pending)
             return;
@@ -548,12 +558,13 @@ namespace sky::aurora {
             std::vector<SceneExtensionSourceView> extensionViews;
             if (!closed && outputState == OutputState::LIVE && active && active->defaultWorld)
                 extensionViews.push_back({active->defaultWorld->GetRuntimeId(), viewport, viewDescription.cameraPosition});
-            if (const auto error = extensionSources->Append(
-                    *pending, {RUNTIME_SCENE_FEATURE_ID, hostEpoch, host.Get()->GetInfo(), active ? active->resources : nullptr, extensionViews})) {
+            if (const auto error = extensionSources->Append(*pending, {RUNTIME_SCENE_FEATURE_ID, hostEpoch, host.Get()->GetInfo(),
+                                                                       active ? active->resources : nullptr, extensionViews, shaderResources})) {
                 Fail(*error);
                 return;
             }
         }
+        lightExtraction.reset();
         const auto result = host.Get()->TrySubmit(pending);
         if (result.status == PacketSubmitStatus::REJECTED)
             Fail(result.error);
@@ -600,6 +611,7 @@ namespace sky::aurora {
         Event<IWindowEvent>::DisConnect(this);
         pending.reset();
         host.Shutdown();
+        shaderResources = {};
         activeSurfaceLease.reset();
         desiredSurfaceLease.reset();
         scene.OnRendererStopped();

@@ -21,6 +21,73 @@ namespace sky::aurora {
             uint64_t                          generation = 0;
             uint32_t                          issued     = 0;
         };
+        class D3D12Profile final : public FrameGpuProfileReader {
+        public:
+            std::optional<FrameError> Init(D3D12Device &device, D3D12CompiledFrame &plan)
+            {
+                auto *queue = device.GetQueue(QueueType::GRAPHICS);
+                if (!queue)
+                    return FrameError{FrameErrorCode::INVALID_STATE, "Profiling requires a graphics queue"};
+                auto status = queue->GetNativeHandle()->GetTimestampFrequency(&frequency);
+                if (FAILED(status) || !frequency)
+                    return FrameError{FrameErrorCode::UNSUPPORTED, "Graphics timestamp frequency unavailable", D3D12Error(status)};
+                const auto &passes = plan.graph->GetData().passes;
+                if (passes.size() > 4096)
+                    return FrameError{FrameErrorCode::UNSUPPORTED, "Profiling supports at most 4096 graph passes"};
+                const UINT                  count = 2 + 2 * static_cast<UINT>(passes.size());
+                const D3D12_QUERY_HEAP_DESC query{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, count, 0};
+                status = device.GetNativeHandle()->CreateQueryHeap(&query, IID_PPV_ARGS(&heap));
+                if (FAILED(status))
+                    return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Timestamp heap creation failed", D3D12Error(status)};
+                D3D12_HEAP_PROPERTIES memory{};
+                memory.Type = D3D12_HEAP_TYPE_READBACK;
+                D3D12_RESOURCE_DESC buffer{};
+                buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                buffer.Width     = uint64_t(count) * sizeof(uint64_t);
+                buffer.Height = buffer.DepthOrArraySize = buffer.MipLevels = 1;
+                buffer.SampleDesc.Count                                    = 1;
+                buffer.Layout                                              = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                status = device.GetNativeHandle()->CreateCommittedResource(&memory, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                                           nullptr, IID_PPV_ARGS(&readback));
+                if (FAILED(status))
+                    return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Timestamp readback creation failed", D3D12Error(status)};
+                for (const auto pass : plan.livePasses) {
+                    if (const auto *raster = std::get_if<FrameRasterPass>(&passes[pass])) {
+                        profile.intervals.push_back({pass, raster->profileLabel.empty() ? "raster" : raster->profileLabel, 0});
+                        plan.encoder->profilePasses.push_back(pass);
+                    }
+                }
+                profile.transientPoolBytes    = device.GetTransientPool().GetStats().bytes;
+                profile.queryBytes            = 2 * buffer.Width;
+                readbackBytes                 = buffer.Width;
+                plan.encoder->profileHeap     = heap.Get();
+                plan.encoder->profileReadback = readback.Get();
+                return {};
+            }
+            FrameGpuProfileResult Read() const override
+            {
+                void             *data = nullptr;
+                const D3D12_RANGE range{0, static_cast<SIZE_T>(readbackBytes)};
+                const auto        status = readback->Map(0, &range, &data);
+                if (FAILED(status) || !data)
+                    return FrameError{FrameErrorCode::INVALID_STATE, "Timestamp readback mapping failed", D3D12Error(status)};
+                const auto *timestamps   = static_cast<const uint64_t *>(data);
+                const auto  duration     = [&](uint32_t first) { return double(timestamps[first + 1] - timestamps[first]) * 1000.0 / frequency; };
+                auto        result       = profile;
+                result.totalMilliseconds = duration(0);
+                for (auto &interval : result.intervals)
+                    interval.milliseconds = duration(2 + 2 * interval.pass);
+                const D3D12_RANGE written{0, 0};
+                readback->Unmap(0, &written);
+                return result;
+            }
+
+        private:
+            ComPtr<ID3D12QueryHeap> heap;
+            ComPtr<ID3D12Resource>  readback;
+            uint64_t                frequency = 0, readbackBytes = 0;
+            FrameGpuProfile         profile;
+        };
     } // namespace
     struct D3D12DeviceFrameContext::EncodingSession {
         EncodingTicket                         ticket;
@@ -30,6 +97,7 @@ namespace sky::aurora {
         std::vector<CommandBuffer *>           fragments;
         std::vector<std::optional<FrameError>> errors;
         std::atomic_bool                       cancelled{false};
+        std::shared_ptr<D3D12Profile>          profile;
     };
     struct D3D12DeviceFrameContext::State {
         struct Descriptors {
@@ -42,6 +110,7 @@ namespace sky::aurora {
         std::unique_ptr<ThreadPool>               pool;
         std::unique_ptr<EncodingSession>          session;
         uint32_t                                  maxRecordings = 0;
+        bool                                      gpuProfiling  = false;
         const BackendCompiledFrame               *issuedPlan    = nullptr;
         CompiledFrameIdentity                     issuedIdentity;
         bool Encode(D3D12Device &device, EncodingSession &batch, uint32_t task, uint32_t worker, bool serial = false)
@@ -108,7 +177,8 @@ namespace sky::aurora {
     }
     bool D3D12DeviceFrameContext::InitBackend(const DeviceFrameContextInitInfo &info)
     {
-        state->limits = info.allocations;
+        state->gpuProfiling = info.gpuProfiling;
+        state->limits       = info.allocations;
         if (info.allocations.samplerDescriptors > D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE ||
             info.allocations.resourceDescriptors > D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_1)
             return false;
@@ -215,7 +285,7 @@ namespace sky::aurora {
             return FrameNoWork{};
         }
         auto plan     = std::move(std::get<std::unique_ptr<D3D12CompiledFrame>>(result));
-        auto reserved = ReservePlan(lease, *plan->graph, plan->resources);
+        auto reserved = ReservePlan(lease, *plan->graph, plan->resources, plan->finalImageContents);
         if (auto *error = std::get_if<FrameError>(&reserved)) {
             rollback();
             return std::move(*error);
@@ -228,6 +298,7 @@ namespace sky::aurora {
     FrameRecordResult D3D12DeviceFrameContext::Finish(EncodingSession &batch)
     {
         FrameRecordingInputs inputs;
+        inputs.profile  = std::move(batch.profile);
         inputs.commands = std::move(batch.fragments);
         inputs.payload  = std::make_shared<FrameGpuPayload<D3D12FrameEncoder>>(std::move(batch.plan->resources), std::move(batch.plan->encoder));
         inputs.receipt  = {std::move(batch.plan->graph), std::move(batch.plan->livePasses)};
@@ -244,8 +315,15 @@ namespace sky::aurora {
         auto batch    = std::make_unique<EncodingSession>();
         batch->ticket = std::get<EncodingTicket>(started);
         batch->plan.reset(static_cast<D3D12CompiledFrame *>(compiled.release()));
-        state->issuedPlan   = nullptr;
-        const auto   ticket = batch->ticket;
+        state->issuedPlan = nullptr;
+        const auto ticket = batch->ticket;
+        if (state->gpuProfiling) {
+            batch->profile = std::make_shared<D3D12Profile>();
+            if (auto error = batch->profile->Init(*device, *batch->plan)) {
+                PublishEncoding(ticket, *error);
+                return ticket;
+            }
+        }
         const bool   serial = !state->pool || plan->coordinatorOnly;
         const size_t count  = serial ? 1 : plan->encoder->tasks.size();
         const auto   budget =

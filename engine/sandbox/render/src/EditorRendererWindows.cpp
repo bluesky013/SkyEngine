@@ -1,9 +1,6 @@
 //
 // Created on 2026/10/17.
 //
-#include <aurora/adaptor/renderer/ISceneRenderExtensionSource.h>
-#include <aurora/adaptor/renderer/SceneExtensionRetirementQueue.h>
-#include <aurora/adaptor/renderer/SceneRenderExtensionSourceRegistry.h>
 #include <editor/render/EditorRenderer.h>
 
 #include "EditorFramePacer.h"
@@ -11,10 +8,16 @@
 #include "EditorViewportState.h"
 
 #include <array>
+#include <aurora/adaptor/renderer/ISceneLightInputProvider.h>
+#include <aurora/adaptor/renderer/ISceneRenderExtensionSource.h>
 #include <aurora/adaptor/renderer/SceneAssetSource.h>
+#include <aurora/adaptor/renderer/SceneExtensionRetirementQueue.h>
+#include <aurora/adaptor/renderer/SceneRenderExtensionSourceRegistry.h>
 #include <aurora/pipeline/SceneHighlight.h>
 #include <aurora/shader/IShaderCompiler.h>
+#include <cmath>
 #include <core/logger/Logger.h>
+#include <cstdio>
 #include <editor/core/document/EditorWorldContext.h>
 #include <editor/core/resource/SandboxResources.h>
 #include <editor/render/SceneOverlayRegistry.h>
@@ -32,7 +35,7 @@ namespace sky::editor {
         constexpr const char                                            *UI_FEATURE = "editor.ui";
         constexpr ViewportId                                             CONTENT{0, 1};
         constexpr SceneId                                                SCENE{0, 1};
-        constexpr RenderFeatureId                                        SCENE_FEATURE{1, 1};
+        constexpr RenderFeatureId                                        SCENE_FEATURE{BuiltinRenderFeatureIndex::EDITOR_SCENE, 1};
         std::variant<RendererError, std::shared_ptr<IFrameGraphFeature>> CompileUi(API api)
         {
             RenderTechniqueData code;
@@ -69,11 +72,24 @@ namespace sky::editor {
     {
     }
     EditorRenderer::Surface::~Surface() = default;
+    bool EditorRenderer::ConfigureGpuProfiling(uint32_t warmupFrames, uint32_t sampleFrames, bool enableValidation)
+    {
+        if (gpuProfile.initAttempted || host.Get() || started || warmupFrames > 10000 || !sampleFrames || sampleFrames > 10000) {
+            FailGpuProfile("Configure before Init with warmup in [0,10000] and samples in [1,10000]");
+            return false;
+        }
+        gpuProfile                  = {};
+        gpuProfile.warmupFrames     = warmupFrames;
+        gpuProfile.sampleFrames     = sampleFrames;
+        gpuProfile.enableValidation = enableValidation;
+        return true;
+    }
     bool EditorRenderer::Init(const std::string &, uint32_t, uint32_t, API api, bool preview, VulkanConfig vulkan, FileSystemPtr shaderBundle)
     {
         if (host.Get())
             return false;
-        auto *provider = Interface<IRendererProvider>::Get()->GetApi();
+        gpuProfile.initAttempted = true;
+        auto *provider           = Interface<IRendererProvider>::Get()->GetApi();
         if (!provider) {
             Fail({RendererErrorCode::NOT_READY, "Editor requires provider-only Aurora.Render"});
             return false;
@@ -84,6 +100,10 @@ namespace sky::editor {
 #if SKY_ENABLE_GPU_VALIDATION
         init.enableValidation = true;
 #endif
+        if (gpuProfile.sampleFrames) {
+            init.gpuProfiling     = true;
+            init.enableValidation = gpuProfile.enableValidation;
+        }
         if (auto error = host.Init(*provider, init)) {
             Fail(*error);
             Shutdown();
@@ -108,8 +128,8 @@ namespace sky::editor {
             Shutdown();
             return false;
         }
-        shaderFiles      = std::move(std::get<ShaderResources>(resources).sources);
-        auto sceneSource = CreateSceneAssetSource(shaderFiles, {}, {}, {}, SceneMaterialCompilation::Asynchronous);
+        shaderResources  = std::move(std::get<ShaderResources>(resources));
+        auto sceneSource = CreateSceneAssetSource(shaderResources.sources, {}, shaderResources.products, {}, SceneMaterialCompilation::Asynchronous);
         if (!sceneSource) {
             Fail({.code = RendererErrorCode::INVALID_ARGUMENT, .message = "Scene asset source creation failed"});
             Shutdown();
@@ -125,8 +145,8 @@ namespace sky::editor {
             return false;
         }
         auto previewSource = CreateSceneAssetSource(
-            shaderFiles, [](const Uuid &id) { return AssetManager::Get()->LoadAsset(id, AssetLoadPolicy::ProductsOnly); }, {}, {},
-            SceneMaterialCompilation::Asynchronous);
+            shaderResources.sources, [](const Uuid &id) { return AssetManager::Get()->LoadAsset(id, AssetLoadPolicy::ProductsOnly); },
+            shaderResources.products, {}, SceneMaterialCompilation::Asynchronous);
         previewSessions = std::make_unique<EditorPreviewSessions>(host.Get()->GetInfo(), std::move(previewSource), *textures, [this] {
             if (nextViewportId == UINT32_MAX || surfaces.size() + previewSessions->Count() >= 63)
                 return ViewportId{};
@@ -173,8 +193,8 @@ namespace sky::editor {
         surfaces.insert(surfaces.begin(), std::move(surface));
         pending           = std::make_unique<FramePacket>();
         pending->sequence = ++sequence;
-        pending->featureCommands.push_back(RegisterRenderFeature{{0, 1}, Name(UI_FEATURE), feature});
-        if (const auto error = RegisterScenePass(*pending, SCENE_FEATURE, shaderFiles)) {
+        pending->featureCommands.push_back(RegisterRenderFeature{{BuiltinRenderFeatureIndex::EDITOR_UI, 1}, Name(UI_FEATURE), feature});
+        if (const auto error = RegisterScenePass(*pending, SCENE_FEATURE, shaderResources.sources, shaderResources.products)) {
             Fail(*error);
             return;
         }
@@ -189,6 +209,8 @@ namespace sky::editor {
         view.output = CONTENT;
         pending->commands.push_back(CreateView{{0, 1}, view});
         started = true;
+        if (IsGpuProfileActive())
+            gpuProfile.lastProgress = std::chrono::steady_clock::now();
         if (withPreview)
             CreateSurface("SkyEngine Preview", 0, 0, 320, 180);
     }
@@ -196,10 +218,101 @@ namespace sky::editor {
     {
         if (!pending)
             return true;
-        const auto result = framePacer->TrySubmit(*host.Get(), pending);
+        const auto submittedSequence = pending->sequence;
+        const auto result            = framePacer->TrySubmit(*host.Get(), pending);
+        if (result.status == PacketSubmitStatus::ACCEPTED && gpuProfile.pending && gpuProfile.pending->sequence == submittedSequence) {
+            if (IsGpuProfileActive())
+                gpuProfile.submitted.push_back(*gpuProfile.pending);
+            gpuProfile.pending.reset();
+        }
         if (result.status == PacketSubmitStatus::REJECTED)
             Fail(result.error);
         return result.status == PacketSubmitStatus::ACCEPTED;
+    }
+    void EditorRenderer::FailGpuProfile(const std::string &message)
+    {
+        if (gpuProfile.failed || gpuProfile.complete)
+            return;
+        gpuProfile.failed = true;
+        gpuProfile.pending.reset();
+        gpuProfile.submitted.clear();
+        LOG_E("EditorRender", "EDITOR_GPU_ERROR completed=%u validation=%u reason=%s", gpuProfile.completedFrames,
+              gpuProfile.enableValidation ? 1u : 0u, message.c_str());
+        std::fflush(stdout);
+    }
+    void EditorRenderer::ObserveGpuProfile(const RendererEvent &event)
+    {
+        if (!IsGpuProfileActive())
+            return;
+        if (const auto *failure = std::get_if<ScenePrepareFailed>(&event); failure && failure->scene == SCENE) {
+            Fail(failure->error);
+            return;
+        }
+        if (const auto *failure = std::get_if<ViewportFailed>(&event); failure && failure->viewport == CONTENT) {
+            Fail(failure->error);
+            return;
+        }
+        if (std::holds_alternative<RendererStopped>(event)) {
+            FailGpuProfile("Renderer stopped before all requested GPU frames completed");
+            return;
+        }
+        const auto *completed = std::get_if<FrameCompleted>(&event);
+        if (!completed)
+            return;
+        const auto found = std::find_if(gpuProfile.submitted.begin(), gpuProfile.submitted.end(),
+                                        [&](const auto &frame) { return frame.sequence == completed->sequence; });
+        if (found == gpuProfile.submitted.end())
+            return;
+        const auto extent = found->extent;
+        gpuProfile.submitted.erase(found);
+        if (!completed->submissionSerial)
+            return;
+        if (const auto *error = std::get_if<FrameError>(&completed->gpuProfile)) {
+            Fail({RendererErrorCode::INTERNAL_ERROR, "GPU profiling failed: " + error->message});
+            return;
+        }
+        const auto *profile = std::get_if<FrameGpuProfile>(&completed->gpuProfile);
+        if (!profile) {
+            Fail({RendererErrorCode::INTERNAL_ERROR, "GPU submission completed without requested timestamps"});
+            return;
+        }
+        if (std::none_of(profile->intervals.begin(), profile->intervals.end(), [](const auto &interval) { return interval.label == "scene.opaque"; }))
+            return;
+        if (!std::isfinite(profile->totalMilliseconds) || profile->totalMilliseconds <= 0 ||
+            std::any_of(profile->intervals.begin(), profile->intervals.end(),
+                        [](const auto &interval) { return !std::isfinite(interval.milliseconds) || interval.milliseconds < 0; })) {
+            Fail({RendererErrorCode::INTERNAL_ERROR, "GPU timestamps contain invalid durations"});
+            return;
+        }
+        const bool  warmup               = gpuProfile.completedFrames < gpuProfile.warmupFrames;
+        const auto *phase                = warmup ? "warmup" : "sample";
+        const auto  index                = gpuProfile.completedFrames + 1 - (warmup ? 0 : gpuProfile.warmupFrames);
+        const auto  sequence             = static_cast<unsigned long long>(completed->sequence);
+        const auto  serial               = static_cast<unsigned long long>(completed->submissionSerial);
+        const auto  hostUnixMilliseconds = static_cast<long long>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+        LOG_I(
+            "EditorRender",
+            "EDITOR_GPU_FRAME phase=%s index=%u sequence=%llu submissionSerial=%llu width=%u height=%u validation=%u total_ms=%.9f host_unix_ms=%lld",
+            phase, index, sequence, serial, extent.width, extent.height, gpuProfile.enableValidation ? 1u : 0u, profile->totalMilliseconds,
+            hostUnixMilliseconds);
+        for (const auto &interval : profile->intervals)
+            LOG_I("EditorRender",
+                  "EDITOR_GPU_PASS phase=%s index=%u sequence=%llu submissionSerial=%llu width=%u height=%u pass=%u label=\"%s\" ms=%.9f", phase,
+                  index, sequence, serial, extent.width, extent.height, interval.pass, interval.label.c_str(), interval.milliseconds);
+        ++gpuProfile.completedFrames;
+        gpuProfile.lastProgress = std::chrono::steady_clock::now();
+        if (gpuProfile.completedFrames == gpuProfile.warmupFrames + gpuProfile.sampleFrames) {
+            gpuProfile.complete = true;
+            gpuProfile.pending.reset();
+            gpuProfile.submitted.clear();
+            LOG_I("EditorRender",
+                  "EDITOR_GPU_COMPLETE warmup=%u samples=%u sequence=%llu submissionSerial=%llu width=%u height=%u validation=%u host_unix_ms=%lld",
+                  gpuProfile.warmupFrames, gpuProfile.sampleFrames, sequence, serial, extent.width, extent.height,
+                  gpuProfile.enableValidation ? 1u : 0u, hostUnixMilliseconds);
+        }
+        if (gpuProfile.completedFrames == 1 || gpuProfile.completedFrames % 60 == 0 || gpuProfile.complete)
+            std::fflush(stdout);
     }
     void EditorRenderer::Poll()
     {
@@ -217,6 +330,7 @@ namespace sky::editor {
                     previewSessions->OnEvent(event);
                 if (const auto *failure = std::get_if<RendererFailure>(&event))
                     Fail(failure->error);
+                ObserveGpuProfile(event);
                 if (const auto *pixels = std::get_if<ViewportReadback>(&event); pixels && readback) {
                     LOG_I("EditorRender", "scene readback delivered (%ux%u)", pixels->extent.width, pixels->extent.height);
                     readback(*pixels);
@@ -255,6 +369,12 @@ namespace sky::editor {
         if (!started || !host.Get())
             return;
         Poll();
+        const auto profileTimeout = std::chrono::seconds(gpuProfile.completedFrames ? 120 : 600);
+        if (IsGpuProfileActive() && std::chrono::steady_clock::now() - gpuProfile.lastProgress > profileTimeout) {
+            Fail({RendererErrorCode::NOT_READY, gpuProfile.completedFrames ? "GPU profiling made no completed World-frame progress for 120 seconds"
+                                                                           : "GPU profiling received no completed World frame within 600 seconds"});
+            return;
+        }
         if (host.Get()->GetState() != RendererState::RUNNING || !Submit())
             return;
         if (!framePacer->CanBuild())
@@ -262,6 +382,15 @@ namespace sky::editor {
         pending               = std::make_unique<FramePacket>();
         pending->sequence     = ++sequence;
         pending->deltaSeconds = delta;
+        std::unique_ptr<ISceneLightInputExtraction> lightExtraction;
+        if (auto *provider = Interface<ISceneLightInputProvider>::Get()->GetApi()) {
+            auto extraction = provider->BeginExtraction(pending->timeSeconds);
+            if (const auto *error = std::get_if<RendererError>(&extraction)) {
+                Fail(*error);
+                return;
+            }
+            lightExtraction = std::move(std::get<std::unique_ptr<ISceneLightInputExtraction>>(extraction));
+        }
         std::vector<std::string> closed;
         for (auto &surface : surfaces) {
             if (surface->closed && !surface->closeNotified) {
@@ -363,12 +492,13 @@ namespace sky::editor {
             }
             if (previewSessions)
                 previewSessions->CollectExtensionViews(extensionViews);
-            if (const auto error =
-                    extensionSources->Append(*pending, {SCENE_FEATURE, extensionEpoch, host.Get()->GetInfo(), sceneResources, extensionViews})) {
+            if (const auto error = extensionSources->Append(
+                    *pending, {SCENE_FEATURE, extensionEpoch, host.Get()->GetInfo(), sceneResources, extensionViews, shaderResources})) {
                 Fail(*error);
                 return;
             }
         }
+        lightExtraction.reset();
         // All windows finish glyph generation before snapshots select the final atlas revision.
         for (const auto &surface : surfaces) {
             if (surface->closed || surface->output->IsRetiring() || !surface->extent.width || !surface->extent.height)
@@ -387,6 +517,8 @@ namespace sky::editor {
             sceneReadbackRequested = false;
             LOG_I("EditorRender", "scene readback queued (packet %llu)", static_cast<unsigned long long>(pending->sequence));
         }
+        if (IsGpuProfileActive() && sceneWorldBound && sceneBridge && !sceneSource)
+            gpuProfile.pending = GpuProfileFrame{pending->sequence, sceneExtent};
         Submit();
         std::erase_if(surfaces, [&](const auto &surface) {
             if (!surface->closed || surface->output->IsCreated())
@@ -401,6 +533,8 @@ namespace sky::editor {
     }
     void EditorRenderer::Fail(const RendererError &error)
     {
+        if (IsGpuProfileActive())
+            FailGpuProfile(error.message);
         LOG_E("EditorRender", "%s", error.message.c_str());
         if (host.Get())
             host.Get()->RequestShutdown();
@@ -421,6 +555,8 @@ namespace sky::editor {
     }
     void EditorRenderer::Shutdown()
     {
+        if (IsGpuProfileActive())
+            FailGpuProfile("Editor shutdown before all requested GPU frames completed");
         started               = false;
         rendererEventObserver = {};
         for (const auto &surface : surfaces)
@@ -441,7 +577,7 @@ namespace sky::editor {
         sceneBridge.reset();
         sceneResources.reset();
         sceneWorldBound = false;
-        shaderFiles.reset();
+        shaderResources = {};
         scene.OnRendererStopped();
         feature.reset();
         textSystem.reset();

@@ -95,14 +95,18 @@ namespace sky::particle {
         return true;
     }
 
-    std::variant<aurora::RendererError, aurora::FrameExtensionPayload>
-    EncodeParticleRenderFrame(const ParticleRenderFrame &frame, aurora::ViewportId output, std::span<const ParticleRenderTexture> textures)
+    std::variant<aurora::RendererError, aurora::FrameExtensionPayload> EncodeParticleRenderFrame(const ParticleRenderFrame             &frame,
+                                                                                                 aurora::ViewportId                     output,
+                                                                                                 std::span<const ParticleRenderTexture> textures,
+                                                                                                 const Uuid                            &view)
     {
         aurora::FrameExtensionPayload payload;
         payload.feature = Name("particle.sprite");
         payload.outputs.push_back(output);
         size_t byteCount = sizeof(PayloadHeader);
         for (const auto &emitter : frame.emitters) {
+            if (emitter.view && emitter.view != view)
+                continue;
             if (emitter.type != ParticleRendererType::SPRITE || emitter.instances.empty() ||
                 std::none_of(textures.begin(), textures.end(), [&](const auto &entry) { return entry.id == emitter.texture; }))
                 continue;
@@ -115,6 +119,8 @@ namespace sky::particle {
         PayloadHeader header;
         AppendBytes(payload.bytes, header);
         for (const auto &emitter : frame.emitters) {
+            if (emitter.view && emitter.view != view)
+                continue;
             if (emitter.type != ParticleRendererType::SPRITE || emitter.instances.empty())
                 continue;
             const auto texture = std::find_if(textures.begin(), textures.end(), [&](const auto &entry) { return entry.id == emitter.texture; });

@@ -144,7 +144,7 @@ namespace sky::aurora {
             // Logical texel bytes bound this cache; native allocation padding is backend-dependent.
             uint64_t       bytes      = 0;
             const uint64_t copies     = uint64_t(desc.arrayLayers) * static_cast<uint32_t>(desc.samples);
-            const uint32_t texelBytes = desc.format == PixelFormat::RGBA16_SFLOAT ? 8 : 4;
+            const uint32_t texelBytes = GetImageFormatInfo(desc.format).blockSize;
             for (uint32_t mip = 0; mip < desc.mipLevels; ++mip) {
                 const uint64_t texels = uint64_t(std::max(1u, desc.extent.width >> mip)) * std::max(1u, desc.extent.height >> mip);
                 if (texels > (limits.bytes - bytes) / copies / texelBytes)

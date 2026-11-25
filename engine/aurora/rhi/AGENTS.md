@@ -44,7 +44,7 @@
 
 - B10 第十二子批 TrackResource/GetResourceState/UntrackResource 只管理同一 context/graphics queue 的边界（第十四子批支持逐 mip/layer）。资源必须由该 context 独占状态修改；纳管后不允许 legacy、其它 context/queue 或外部直接改写。强 pin 固定精确 backing 身份，默认最多 1024 条，手动 owner 在全部使用回执退休后显式移出；第十三子批的拥有租约条目由安全入口自动退休。
 - Compile 候选只来自裁剪后使用的非 transient bindings；initial 必须匹配 accepted 状态，native compiler 仍各自生成同步。Accepted 才发布 final/token，completed 按 serial 单调推进；旧 slot 未退休或计划借用存活时不允许移出/重登记。取消/失败/Rejected 不误发布，Indeterminate/完成错误关闭账本并保活至安全 teardown。
-- 状态账本不存储有效内容，不扩大 initialized 声明、不发布 Resident、不新增 GPU wait。ResourceUploader 自动纳管/退休已在第十三子批接通；单 context 已纳管资源不可走手动 AllocateCommand/FinishRecording，Metal 新入口已接 slot/tracking；不支持的操作仍显式返回错误。
+- `complete-weather-initial-release` 将状态账本扩展为分别维护 layout 与 image 的 accepted/completed 有效内容快照；后续 initialized 声明不得超出已知内容，允许保守子集，未知外部内容仍使用显式导入声明。不发布 Resident、不新增 GPU wait。ResourceUploader 自动纳管/退休已在第十三子批接通；单 context 已纳管资源不可走手动 AllocateCommand/FinishRecording，Metal 新入口已接 slot/tracking；不支持的操作仍显式返回错误。
 
 - TrackOwnedResource 的返回租约不保存 context 指针，账本只弱引用 owner；最后 owner 释放不调用 GPU/context。Track/TryBeginSlot/DiscardUnsubmitted/PollCompleted 在协调线程确认 owner 过期、pending=0 且无计划借用后回收；终态只走安全 teardown。不可 Untrack 活跃的受管租约，不允许为腾容量驱逐 Resident/回退/冻结快照仍拥有的条目。
 - uploader backing 的租约随 Resident 版本转交；Compile 前须保留版本/租约，裸 native 指针图不自动持有此 owner。frame accepted 状态才是后续导入依据，backing.state 仅记录上传发布边界；CPU 内容有效性与账本状态仍分离。

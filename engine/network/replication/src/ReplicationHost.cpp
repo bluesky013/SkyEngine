@@ -4,6 +4,8 @@
 
 #include <network/replication/ReplicationHost.h>
 
+#include <core/logger/Logger.h>
+
 namespace sky::net {
 
     ReplicationHost::ReplicationHost(NetworkHost &host, IReplicationSource &source, const ReplicationConfig &config)
@@ -151,7 +153,9 @@ namespace sky::net {
                     record->Apply(recordData);
                 }
             } else if (message == ReplicationMessage::Despawn) {
-                source.DestroyReplica(entity, type);
+                if (!source.DestroyReplica(entity, type)) {
+                    LOG_E("Replication", "Replica removal rejected for entity %llu, type %u", static_cast<unsigned long long>(entity), type);
+                }
             }
         }
     }

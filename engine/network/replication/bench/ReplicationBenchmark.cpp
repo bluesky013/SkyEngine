@@ -100,7 +100,10 @@ namespace {
             return cullEveryN == 0 || (record.Entity() % cullEveryN) != 0;
         }
         IReplicationRecord *CreateReplica(ReplicatedEntityId, ReplicationTypeId) override { return nullptr; }
-        void DestroyReplica(ReplicatedEntityId, ReplicationTypeId) override {}
+        bool DestroyReplica(ReplicatedEntityId, ReplicationTypeId) override
+        {
+            return true;
+        }
         IReplicationRecord *FindReplica(ReplicatedEntityId, ReplicationTypeId) override { return nullptr; }
     };
 
@@ -124,7 +127,10 @@ namespace {
             }
         }
         IReplicationRecord *CreateReplica(ReplicatedEntityId, ReplicationTypeId) override { return nullptr; }
-        void DestroyReplica(ReplicatedEntityId, ReplicationTypeId) override {}
+        bool DestroyReplica(ReplicatedEntityId, ReplicationTypeId) override
+        {
+            return true;
+        }
         IReplicationRecord *FindReplica(ReplicatedEntityId, ReplicationTypeId) override { return nullptr; }
     };
 

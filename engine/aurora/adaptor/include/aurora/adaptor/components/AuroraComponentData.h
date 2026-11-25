@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <aurora/renderer/RendererTypes.h>
 #include <core/math/Vector3.h>
 #include <core/util/Uuid.h>
 
@@ -43,29 +44,38 @@ namespace sky::aurora {
     };
 
     struct DirectLightData {
-        Vector3 color      = {1.f, 1.f, 1.f};
-        float   intensity  = 1.f;
-        bool    castShadow = true;
+        Vector3         color      = {1.f, 1.f, 1.f};
+        float           intensity  = 1.f;
+        bool            castShadow = true;
+        RenderLightUnit unit       = RenderLightUnit::LEGACY_RELATIVE;
     };
 
     struct PointLightData {
-        Vector3 color     = {1.f, 1.f, 1.f};
-        float   intensity = 1.f;
-        float   range     = 10.f;
+        Vector3         color     = {1.f, 1.f, 1.f};
+        float           intensity = 1.f;
+        float           range     = 10.f;
+        RenderLightUnit unit      = RenderLightUnit::LEGACY_RELATIVE;
     };
 
     struct SpotLightData {
-        Vector3 color          = {1.f, 1.f, 1.f};
-        float   intensity      = 1.f;
-        float   range          = 10.f;
-        float   innerConeAngle = 0.f;
-        float   outerConeAngle = 0.785398f; // radians (~45 deg)
+        Vector3         color          = {1.f, 1.f, 1.f};
+        float           intensity      = 1.f;
+        float           range          = 10.f;
+        float           innerConeAngle = 0.f;
+        float           outerConeAngle = 0.785398f; // radians (~45 deg)
+        RenderLightUnit unit           = RenderLightUnit::LEGACY_RELATIVE;
     };
 
     struct EnvironmentData {
-        Uuid  diffuseIrradiance, specularEnvironment, brdfIntegration;
-        float intensity = 1, exposure = 0;
-        bool  enabled = true, hdr = true;
+        Uuid               diffuseIrradiance, specularEnvironment, brdfIntegration;
+        float              intensity = 1, exposure = 0;
+        bool               enabled = true, hdr = true;
+        RenderExposureMode exposureMode                 = RenderExposureMode::RELATIVE_STOPS;
+        float              lensTransmittance            = 0.65f;
+        RenderToneMapMode  toneMap                      = RenderToneMapMode::REINHARD;
+        bool               atmosphereMultipleScattering = true;
+        bool               cloudMultipleScattering      = true;
+        Vector3            groundAlbedo{};
     };
 
 } // namespace sky::aurora

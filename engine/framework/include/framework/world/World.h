@@ -50,6 +50,9 @@ namespace sky {
         virtual void OnDetachFromWorld(World &world)
         {
         }
+        virtual void OnWorldReset(World &world)
+        {
+        }
 
         virtual void StartSimulation()
         {
@@ -58,6 +61,10 @@ namespace sky {
         {
         }
 
+        // Publishes committed inputs before actors; peers in this phase have no ordering guarantee.
+        virtual void PreTick(float time)
+        {
+        }
         virtual void Tick(float time)
         {
         }

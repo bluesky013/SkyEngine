@@ -102,21 +102,25 @@ sky_resolve_module_manifest(selected "${CMAKE_CURRENT_SOURCE_DIR}/manifest.json"
         self.assertIn("Enabled module target is unavailable", result.stdout)
 
     def test_asset_tool_static_inventory_excludes_legacy_dynamic_modules(self):
-        for softbody in (False, True):
-            with self.subTest(softbody=softbody):
+        for softbody, weather, particle in ((False, False, False), (True, False, False),
+                                          (False, True, False), (False, True, True)):
+            with self.subTest(softbody=softbody, weather=weather, particle=particle):
                 result, build = self.configure(f'''
 set(SKY_DEVELOP ON)
 set(SKY_MODULE_PACKAGING static)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${{CMAKE_BINARY_DIR}}/bin")
-set_property(GLOBAL PROPERTY SKY_RUNTIME_BUILD_OPTIONS SKY_BUILD_AUDIO SKY_BUILD_JOLT SKY_BUILD_RECAST SKY_BUILD_TERRAIN SKY_BUILD_ANIMATION SKY_BUILD_PARTICLE SKY_BUILD_SOFTBODY)
-foreach(option SKY_BUILD_AUDIO SKY_BUILD_JOLT SKY_BUILD_RECAST SKY_BUILD_TERRAIN SKY_BUILD_ANIMATION SKY_BUILD_PARTICLE SKY_BUILD_SOFTBODY)
+set_property(GLOBAL PROPERTY SKY_RUNTIME_BUILD_OPTIONS SKY_BUILD_AUDIO SKY_BUILD_JOLT SKY_BUILD_RECAST SKY_BUILD_TERRAIN SKY_BUILD_ANIMATION SKY_BUILD_PARTICLE SKY_BUILD_SOFTBODY SKY_BUILD_WEATHER SKY_BUILD_WEATHER_PARTICLE)
+foreach(option SKY_BUILD_AUDIO SKY_BUILD_JOLT SKY_BUILD_RECAST SKY_BUILD_TERRAIN SKY_BUILD_ANIMATION SKY_BUILD_PARTICLE SKY_BUILD_SOFTBODY SKY_BUILD_WEATHER SKY_BUILD_WEATHER_PARTICLE)
     set(${{option}} OFF)
 endforeach()
 set(SKY_BUILD_SOFTBODY {"ON" if softbody else "OFF"})
-foreach(module Framework Aurora.Cook Aurora.Metadata Content.Builder.Module Content.Metadata Curve.Builder Curve.Assets SoftBody.Builder SoftBody.Assets)
+set(SKY_BUILD_WEATHER {"ON" if weather else "OFF"})
+set(SKY_BUILD_PARTICLE {"ON" if particle else "OFF"})
+set(SKY_BUILD_WEATHER_PARTICLE {"ON" if weather and particle else "OFF"})
+foreach(module Framework Aurora.Cook Aurora.Metadata Content.Builder.Module Content.Metadata Curve.Builder Curve.Assets SoftBody.Builder SoftBody.Assets Weather.Metadata Weather.World Weather.Render Weather.Particle Particle.World Particle.Assets Particle.Builder)
     add_library(${{module}} INTERFACE)
 endforeach()
-set_property(GLOBAL PROPERTY SKY_STATIC_MODULE_TARGETS Curve.Builder Curve.Assets SoftBody.Builder SoftBody.Assets)
+set_property(GLOBAL PROPERTY SKY_STATIC_MODULE_TARGETS Curve.Builder Curve.Assets SoftBody.Builder SoftBody.Assets Weather.Metadata Weather.World Weather.Render Weather.Particle)
 function(sky_add_exe)
     file(WRITE "${{CMAKE_CURRENT_BINARY_DIR}}/main.cpp" "int main() {{ return 0; }}\n")
     set_source_files_properties("${{CMAKE_CURRENT_BINARY_DIR}}/main.cpp" PROPERTIES GENERATED TRUE)
@@ -140,6 +144,10 @@ file(GENERATE OUTPUT "${{CMAKE_BINARY_DIR}}/runtime-directory-$<CONFIG>.txt" CON
                     self.assertEqual("sky_module_create_" + module.replace(".", "_") in factories, softbody)
                     self.assertEqual(module in dependencies, softbody)
                 self.assertNotIn("sky_module_create_SoftBody_World", factories)
+                for module in ("Weather.Metadata", "Weather.World", "Weather.Render", "Weather.Particle"):
+                    selected = weather and (module != "Weather.Particle" or particle)
+                    self.assertEqual("sky_module_create_" + module.replace(".", "_") in factories, selected)
+                    self.assertEqual(module in dependencies, selected)
                 if softbody:
                     self.assertEqual(set((build / "softbody-builder-dependencies").read_text().split(";")),
                                      {"SoftBody.Assets", "Aurora.Cook"})

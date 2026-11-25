@@ -402,6 +402,29 @@ namespace sky {
             return (out.Info() && out.Info()->registeredId == type->registeredId) || Fail(error, "World default constructor type mismatch");
         }
 
+        bool EnumInteger(const TypeInfoRT *type, const void *object, uint64_t &value, size_t &width, std::string &error)
+        {
+#define ENUM_INTEGER(T)                                                                                                                              \
+    if (type->underlyingTypeId == TypeInfo<T>::RegisteredId()) {                                                                                     \
+        T number{};                                                                                                                                  \
+        std::memcpy(&number, object, sizeof(number));                                                                                                \
+        value = number;                                                                                                                              \
+        width = sizeof(number);                                                                                                                      \
+        return true;                                                                                                                                 \
+    }
+            ENUM_INTEGER(uint8_t)
+            ENUM_INTEGER(uint16_t)
+            ENUM_INTEGER(uint32_t)
+            ENUM_INTEGER(uint64_t)
+#undef ENUM_INTEGER
+            return Fail(error, "Bounded World enum requires an unsigned underlying type");
+        }
+        bool EnumRange(const TypeNode &node, uint64_t value, std::string &error)
+        {
+            return (!node.enumRange || (value >= node.enumRange->first && value < node.enumRange->end)) ||
+                   Fail(error, "World enum is outside its registered range");
+        }
+
         bool ReadValue(Reader &reader, const TypeInfoRT *type, void *object, Budget &budget, uint32_t depth)
         {
             if (!budget.Enter(depth, reader.error))
@@ -452,10 +475,24 @@ namespace sky {
                     std::memcpy(object, numbers.data(), count * sizeof(float));
                 break;
             }
-            case Kind::ENUM:
-                if (!ReadValue(value, FindType(type->underlyingTypeId), object, budget, depth + 1))
-                    return false;
+            case Kind::ENUM: {
+                const auto *node = GetTypeNode(id);
+                if (!node->enumRange) {
+                    if (!ReadValue(value, FindType(type->underlyingTypeId), object, budget, depth + 1))
+                        return false;
+                } else {
+                    Any      candidate;
+                    uint64_t number = 0;
+                    size_t   width  = 0;
+                    if (!DefaultAny(FindType(type->underlyingTypeId), candidate, reader.error) ||
+                        !ReadValue(value, candidate.Info(), candidate.Data(), budget, depth + 1) ||
+                        !EnumInteger(type, candidate.Data(), number, width, reader.error) || !EnumRange(*node, number, reader.error))
+                        return false;
+                    if (object)
+                        std::memcpy(object, candidate.Data(), width);
+                }
                 break;
+            }
             case Kind::SEQUENCE: {
                 uint32_t count = 0;
                 if (!value.Count(count, WorldAssetData::MAX_ELEMENTS, VALUE_HEADER))
@@ -557,10 +594,25 @@ namespace sky {
                         return false;
                 break;
             }
-            case Kind::ENUM:
+            case Kind::ENUM: {
+                const auto *node = GetTypeNode(id);
+                if (node->enumRange) {
+                    uint64_t number = 0;
+                    size_t   width  = 0;
+                    if (!EnumInteger(type, object, number, width, writer.error) || !EnumRange(*node, number, writer.error))
+                        return false;
+                    Any candidate;
+                    if (!DefaultAny(FindType(type->underlyingTypeId), candidate, writer.error))
+                        return false;
+                    std::memcpy(candidate.Data(), object, width);
+                    if (!CaptureValue(writer, candidate.Info(), candidate.Data(), budget, depth + 1))
+                        return false;
+                    break;
+                }
                 if (!CaptureValue(writer, FindType(type->underlyingTypeId), object, budget, depth + 1))
                     return false;
                 break;
+            }
             case Kind::SEQUENCE: {
                 SequenceVisitor visitor(type->containerInfo, const_cast<void *>(object));
                 const auto      count = visitor.Count();
@@ -636,10 +688,14 @@ namespace sky {
                         return false;
                 break;
             }
-            case Kind::ENUM:
+            case Kind::ENUM: {
+                const auto *node = GetTypeNode(id);
+                if (node->enumRange && (!json.IsUint64() || !EnumRange(*node, json.GetUint64(), writer.error)))
+                    return Fail(writer.error, "Invalid bounded World enum JSON integer");
                 if (!JsonValue(writer, FindType(type->underlyingTypeId), json, budget, depth + 1))
                     return false;
                 break;
+            }
             case Kind::SEQUENCE:
                 if (!json.IsArray() || json.Size() > WorldAssetData::MAX_ELEMENTS || !writer.Integer(json.Size(), 4))
                     return Fail(writer.error, "Invalid World sequence");
@@ -669,7 +725,7 @@ namespace sky {
                     return Fail(writer.error, "World reflected classId disagrees with its schema");
                 const auto &elements = json["elements"];
                 const auto *node     = GetTypeNode(id);
-                if (!elements.IsObject() || elements.MemberCount() != node->members.size() || !writer.Integer(node->members.size(), 4))
+                if (!elements.IsObject() || elements.MemberCount() > node->members.size() || !writer.Integer(node->members.size(), 4))
                     return Fail(writer.error, "World object fields disagree with its schema");
                 std::set<std::string_view> seen;
                 for (auto member = elements.MemberBegin(); member != elements.MemberEnd(); ++member) {
@@ -680,8 +736,19 @@ namespace sky {
                 for (const auto &[name, member] : node->members) {
                     if (!member.getterConstFn || !member.setterFn)
                         return Fail(writer.error, "World persistence field is not readable and writable");
-                    if (!writer.Text(name) || !JsonValue(writer, member.info, elements[std::string(name).c_str()], budget, depth + 1))
+                    if (!writer.Text(name))
                         return false;
+                    const auto field = elements.FindMember(std::string(name).c_str());
+                    if (field != elements.MemberEnd()) {
+                        if (!JsonValue(writer, member.info, field->value, budget, depth + 1))
+                            return false;
+                    } else {
+                        const auto fallback = member.properties.find(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT));
+                        if (fallback == member.properties.end() || !fallback->second.Info() ||
+                            fallback->second.Info()->registeredId != member.info->registeredId ||
+                            !CaptureValue(writer, member.info, fallback->second.Data(), budget, depth + 1))
+                            return Fail(writer.error, "Missing required World field or invalid persistence default");
+                    }
                 }
                 break;
             }
@@ -953,8 +1020,17 @@ namespace sky {
                     return Fail(error, "World component has no static persistence schema");
                 if (type->registeredId != component.dataType)
                     return Fail(error, "World component data schema mismatch");
-                if (!Payload(component.dataType, component.payload, nullptr, budget, error))
+                const auto validate = ComponentFactory::Get()->GetPersistentDataValidator(component.componentType);
+                Any        candidate;
+                if (validate) {
+                    candidate = MakeAny(component.dataType);
+                    if (!candidate.Info() || candidate.Info()->registeredId != component.dataType)
+                        return Fail(error, "World component validation requires constructible persistence data");
+                }
+                if (!Payload(component.dataType, component.payload, validate ? candidate.Data() : nullptr, budget, error))
                     return false;
+                if (validate && !validate(candidate.Data(), error))
+                    return Fail(error, error.empty() ? "World component data validation failed" : error);
             }
         }
         std::set<std::string> systems;

@@ -1,5 +1,5 @@
 // Generated from aurora/pipeline/MaterialBlock.h; do not edit.
-// Inputs: 49fd73f8e5de51bb12e73a69560bcb0abfb41a343ea4a4f9767f96db3d983ba4; exporter: 8a7316ef4656c95d42f78560db00554c54561334746711449c509d1dbc53907c
+// Inputs: 49fd73f8e5de51bb12e73a69560bcb0abfb41a343ea4a4f9767f96db3d983ba4; exporter: ee42e0a2c193b06c9b0503fea4a45b1fe22818f0143090d748b907c5ae7d1a91
 #pragma once
 
 #ifndef AURORA_DECLARATION_ATTRIBUTES

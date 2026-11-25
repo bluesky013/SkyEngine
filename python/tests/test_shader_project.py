@@ -5,7 +5,8 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from shader_project import ENGINE_RESOURCE_INVENTORIES, append_program, project_requirements, project_modules, target_environments, stage_products
+from module_resources import collect
+from shader_project import append_program, project_requirements, project_modules, target_environments, stage_products
 
 
 class ShaderProjectTest(unittest.TestCase):
@@ -45,7 +46,8 @@ class ShaderProjectTest(unittest.TestCase):
         self.assertEqual(error, '')
         particle = engine / 'engine/particle/resources.json'
         self.assertIn(particle, configs)
-        self.assertEqual(len(configs), len(ENGINE_RESOURCE_INVENTORIES))
+        self.assertIn(engine / 'engine/aurora/resources.json', configs)
+        self.assertIn(engine / 'engine/weather/resources.json', configs)
         for path in configs:
             self.assertTrue(path.is_relative_to(engine / 'engine'))
             self.assertNotIn('test', path.parts)
@@ -54,6 +56,43 @@ class ShaderProjectTest(unittest.TestCase):
         self.assertEqual(append_program(program, ['vulkan', 'metal'], {program['path']: b''}, entries, self.environments), '')
         self.assertEqual(len(entries), 4)
         self.assertEqual({entry['entry'] for entry in entries.values()}, {'VSMain', 'FSMain'})
+
+    def test_engine_resource_declarations_are_discovered_without_a_parallel_owner_list(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            engine = Path(temporary)
+            expected = []
+            for owner in ('aurora', 'particle', 'weather', 'new_subsystem'):
+                config = engine / 'engine' / owner / 'resources.json'
+                config.parent.mkdir(parents=True)
+                config.write_text(json.dumps({'resources': {'owner': owner, 'roots': []}}), encoding='utf-8')
+                expected.append(config)
+            nested = engine / 'engine/aurora/pipeline/test/resources.json'
+            nested.parent.mkdir(parents=True)
+            nested.write_text(json.dumps({'resources': {'owner': 'test', 'roots': []}}), encoding='utf-8')
+            configs, error = project_modules(engine, engine / 'project', {})
+            self.assertEqual(error, '')
+            self.assertEqual(configs, sorted(expected))
+            self.assertNotIn(nested, configs)
+
+    def test_weather_inventory_collects_all_environment_entries_for_each_target(self):
+        engine = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as temporary:
+            project = Path(temporary)
+            configs, error = project_modules(engine, project, {'plugins': []})
+            self.assertEqual(error, '')
+            self.assertIn(engine / 'engine/weather/resources.json', configs)
+            _, available, error = collect(configs)
+            self.assertEqual(error, '')
+            self.assertIn('weather/Environment.slang', available)
+            environments, error = target_environments('windows', ['vulkan', 'd3d12'])
+            self.assertEqual(error, '')
+            usage, error = project_requirements(project, configs, ['vulkan', 'd3d12'], ['common'], available, environments)
+            self.assertEqual(error, '')
+        requests = [entry for entry in usage['entries'] if entry['path'] == 'weather/Environment.slang']
+        self.assertEqual(len(requests), 8)
+        for target in (0, 2):
+            self.assertEqual({(entry['entry'], entry['stage']) for entry in requests if entry['target'] == target},
+                             {('VSMain', 1), ('FSMain', 2), ('FSIntegrate', 2), ('FSResolve', 2)})
 
     def test_invalid_program_and_variant_fail_without_a_default_shader(self):
         entries = {}

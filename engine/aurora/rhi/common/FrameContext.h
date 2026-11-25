@@ -13,13 +13,21 @@ namespace sky::aurora {
     // Read results only after all workers have completed; preserve the first error at the highest priority.
     FrameError *FindEncodingFailure(std::span<std::optional<FrameError>> errors) noexcept;
 
+    class FrameGpuProfileReader {
+    public:
+        virtual ~FrameGpuProfileReader() = default;
+        // Called once after the submission fence signals, before recording resources are released.
+        virtual FrameGpuProfileResult Read() const = 0;
+    };
+
     struct FrameRecordingInputs {
-        FrameGraphReceipt                  receipt;
-        std::vector<CommandBuffer *>       commands;
-        std::vector<SemaphoreSubmitInfo>   waits;
-        std::vector<SemaphoreSubmitInfo>   signals;
-        std::vector<CounterPtr<RefObject>> resources;
-        std::shared_ptr<const void>        payload;
+        FrameGraphReceipt                            receipt;
+        std::vector<CommandBuffer *>                 commands;
+        std::vector<SemaphoreSubmitInfo>             waits;
+        std::vector<SemaphoreSubmitInfo>             signals;
+        std::vector<CounterPtr<RefObject>>           resources;
+        std::shared_ptr<const void>                  payload;
+        std::shared_ptr<const FrameGpuProfileReader> profile;
     };
     using CommandAllocationResult = std::variant<FrameError, CommandBuffer *>;
     using FrameRecordResult       = std::variant<FrameError, std::unique_ptr<RecordedFrame>>;
@@ -89,7 +97,7 @@ namespace sky::aurora {
 
         DirectFrameBeginResult TryBeginFrame() noexcept override;
         FrameOperationResult   EndFrame() noexcept override;
-        Fence *GetFrameFence() const noexcept override;
+        Fence                 *GetFrameFence() const noexcept override;
 
     protected:
         virtual bool InitBackend(const DeviceFrameContextInitInfo &)
@@ -110,16 +118,18 @@ namespace sky::aurora {
         virtual void          SelectDirectSlot(uint32_t) noexcept
         {
         }
-        FrameOperationResult ValidateCompileLease(const DeviceFrameLease &) const noexcept;
-        std::variant<FrameError, FramePlanLease>
-                                ReservePlan(const DeviceFrameLease &, const FrozenFrameGraph &, const FrameResourceBindings &) noexcept;
-        FrameOperationResult    ValidatePlan(const FramePlanLease &) const noexcept;
-        FrameDispatchResult     BeginEncoding(const FramePlanLease &) noexcept;
-        CommandAllocationResult AllocatePlanCommand(const FramePlanLease &, uint32_t ordinal) noexcept;
-        FrameRecordResult       FinishPlanRecording(const FramePlanLease &, FrameRecordingInputs) noexcept;
-        void                    PublishEncoding(const EncodingTicket &, FrameRecordResult) noexcept;
-        void                    PublishCancelledEncoding(const EncodingTicket &) noexcept;
-        void                    ObserveFailure(const FrameError &) noexcept;
+        FrameOperationResult                     ValidateCompileLease(const DeviceFrameLease &) const noexcept;
+        std::variant<FrameError, FramePlanLease> ReservePlan(const DeviceFrameLease &,
+                                                             const FrozenFrameGraph &,
+                                                             const FrameResourceBindings &,
+                                                             std::span<const ImageContentSnapshot>) noexcept;
+        FrameOperationResult                     ValidatePlan(const FramePlanLease &) const noexcept;
+        FrameDispatchResult                      BeginEncoding(const FramePlanLease &) noexcept;
+        CommandAllocationResult                  AllocatePlanCommand(const FramePlanLease &, uint32_t ordinal) noexcept;
+        FrameRecordResult                        FinishPlanRecording(const FramePlanLease &, FrameRecordingInputs) noexcept;
+        void                                     PublishEncoding(const EncodingTicket &, FrameRecordResult) noexcept;
+        void                                     PublishCancelledEncoding(const EncodingTicket &) noexcept;
+        void                                     ObserveFailure(const FrameError &) noexcept;
 
     private:
         FrameBufferAllocation   AllocateBuffer(const DeviceFrameLease &, uint32_t kind, uint64_t size, uint64_t alignment);

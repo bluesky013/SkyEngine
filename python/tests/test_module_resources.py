@@ -138,6 +138,8 @@ class ModuleResourcesTest(unittest.TestCase):
                        if custom_develop_output else '')
                     + 'include("' + (repository / 'cmake/build_configurations.cmake').as_posix() + '")\n'
                     + 'include("' + (repository / 'cmake/module_resources.cmake').as_posix() + '")\n'
+                    'get_property(test_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)\n'
+                    'file(WRITE "${CMAKE_BINARY_DIR}/generator-mode.txt" "${test_multi_config}")\n'
                     'sky_register_module_resources(CONFIG "' + (repository / 'engine/aurora/resources.json').as_posix() + '")\n'
                     'add_library(Aurora.Render SHARED IMPORTED GLOBAL)\n'
                     'set_target_properties(Aurora.Render PROPERTIES IMPORTED_LOCATION "' + (output / 'libAurora.Render.so').as_posix() + '")\n'
@@ -145,13 +147,14 @@ class ModuleResourcesTest(unittest.TestCase):
                 configure = ['cmake', '-S', str(source), '-B', str(source / 'build'), '-DCMAKE_BUILD_TYPE=' + configuration]
                 if generator:
                     configure += ['-G', generator]
-                subprocess.run(configure, check=True, capture_output=True, text=True)
+                subprocess.run(configure, check=True, capture_output=True)
                 result = subprocess.run(['cmake', '--build', str(source / 'build'), '--config', configuration or 'Debug',
-                                         '--target', 'ShaderResources.Stage'], capture_output=True, text=True)
+                                         '--target', 'ShaderResources.Stage'], capture_output=True)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                multi_config = (source / 'build/generator-mode.txt').read_text() == '1'
                 if custom_develop_output:
                     output = develop_output
-                elif generator:
+                elif configuration and multi_config:
                     output /= configuration
                 self.assertTrue((output / 'assets/shaders' / MANIFEST).is_file())
                 self.assertFalse((output / configuration / 'assets/shaders' / MANIFEST).is_file() if configuration else False)

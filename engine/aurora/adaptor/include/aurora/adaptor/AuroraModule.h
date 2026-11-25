@@ -9,6 +9,7 @@
 #include <aurora/adaptor/renderer/RendererHost.h>
 #include <aurora/rhi/Core.h>
 #include <aurora/rhi/VulkanConfig.h>
+#include <aurora/shader/ShaderFileSystem.h>
 #include <framework/interface/IModule.h>
 #include <framework/window/IWindowEvent.h>
 
@@ -56,6 +57,7 @@ namespace sky::aurora {
         std::unique_ptr<FramePacket>  pending;
         NativeWindow                 *window = nullptr;
         FileSystemPtr                 bundle;
+        ShaderResources               shaderResources;
         std::shared_ptr<const void>   desiredSurfaceLease;
         std::shared_ptr<const void>   activeSurfaceLease;
         uintptr_t                     desiredSurface = 0;

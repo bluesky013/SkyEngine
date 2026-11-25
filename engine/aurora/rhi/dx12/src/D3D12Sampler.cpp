@@ -41,6 +41,9 @@ namespace sky::aurora {
         samplerDesc.MinLOD         = desc.minLod;
         samplerDesc.MaxLOD         = desc.maxLod;
 
+        descriptor                  = desc;
+        descriptor.anisotropyEnable = anisotropyEnabled;
+        descriptor.maxAnisotropy    = static_cast<float>(samplerDesc.MaxAnisotropy);
         return true;
     }
 

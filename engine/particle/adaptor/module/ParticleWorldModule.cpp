@@ -5,25 +5,12 @@
 #include <particle/world/ParticleSystem.h>
 
 namespace sky::particle {
-    namespace {
-        void ReflectConfig(SerializationContext *context)
-        {
-            context->Register<ParticleWorldConfig>("ParticleWorldConfig")
-                .Member<&ParticleWorldConfig::maxParticles>("maxParticles")
-                .Member<&ParticleWorldConfig::simulate>("simulate")
-                .Member<&ParticleWorldConfig::lodStart>("lodStart")
-                .Member<&ParticleWorldConfig::lodEnd>("lodEnd")
-                .Member<&ParticleWorldConfig::lodMinRate>("lodMinRate")
-                .Member<&ParticleWorldConfig::cullDistance>("cullDistance");
-        }
-    } // namespace
-
     class ParticleWorldModule final : public IModule {
     public:
         void RegisterMeta() override
         {
             ParticleComponent::Reflect(SerializationContext::Get());
-            ReflectConfig(SerializationContext::Get());
+            ParticleWorldConfig::Reflect(SerializationContext::Get());
         }
         bool Init(const StartArguments &) override
         {

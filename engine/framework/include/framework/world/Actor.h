@@ -78,18 +78,18 @@ namespace sky {
         }
 
         template <typename T>
-        void RemoveComponent()
+        bool RemoveComponent()
         {
             static_assert(std::is_base_of_v<ComponentBase, T>);
             const auto &id = TypeInfoObj<T>::Get()->RtInfo()->registeredId;
             SKY_ASSERT(static_cast<bool>(id));
 
-            RemoveComponent(id);
+            return RemoveComponent(id);
         }
 
         ComponentBase *GetComponent(const Uuid &typeId);
         ComponentBase *AddComponent(const Uuid &typeId);
-        void           RemoveComponent(const Uuid &typeId);
+        bool           RemoveComponent(const Uuid &typeId);
         ComponentPtr   DetachComponent(const Uuid &typeId);
         bool           AttachComponent(ComponentPtr &component);
 

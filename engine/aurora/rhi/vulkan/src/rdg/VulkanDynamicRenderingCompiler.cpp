@@ -7,6 +7,7 @@
 namespace sky::aurora {
     namespace {
         struct DynamicRasterStep {
+            uint32_t                              logicalPass = 0;
             VulkanBarriers                        before;
             VkRenderingAttachmentInfo             color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
             VkRenderingAttachmentInfo             depth{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
@@ -39,6 +40,8 @@ namespace sky::aurora {
                         continue;
                     }
                     const auto &raster = std::get<DynamicRasterStep>(step);
+                    if (profilePool)
+                        fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profilePool, 2 + 2 * raster.logicalPass);
                     raster.before.Encode(fn, command);
                     VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};
                     info.flags                = fragments.empty() ? 0 : VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
@@ -53,6 +56,8 @@ namespace sky::aurora {
                     else if (raster.fragments.count)
                         fn.vkCmdExecuteCommands(command, raster.fragments.count, fragments.data() + raster.fragments.first);
                     fn.vkCmdEndRendering(command);
+                    if (profilePool)
+                        fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profilePool, 3 + 2 * raster.logicalPass);
                 }
                 finalBarriers.Encode(fn, command);
             }
@@ -86,9 +91,10 @@ namespace sky::aurora {
         VulkanGraphResources resources(device, data, lease.context.deviceEpoch);
         if (auto error = resources.Resolve(semantic))
             return std::move(*error);
-        auto encoder     = std::make_unique<VulkanDynamicRenderingEncoder>();
-        auto plan        = std::make_unique<VulkanCompiledFrame>();
-        plan->livePasses = semantic.livePasses;
+        auto encoder             = std::make_unique<VulkanDynamicRenderingEncoder>();
+        auto plan                = std::make_unique<VulkanCompiledFrame>();
+        plan->livePasses         = semantic.livePasses;
+        plan->finalImageContents = semantic.finalImageContents;
         for (auto index : semantic.livePasses) {
             const auto &pass = data.passes[index];
             if (const auto *copy = std::get_if<BufferCopyPass>(&pass)) {
@@ -191,6 +197,7 @@ namespace sky::aurora {
                     ++step.fragments.count;
                 }
                 // Separate scopes keep intervening attachment hazards outside dynamic rendering.
+                step.logicalPass = index;
                 plan->rasterPasses.push_back(
                     {index, static_cast<uint32_t>(encoder->steps.size()),
                      VulkanRenderingInheritance{hasColor ? image->GetVkFormat() : VK_FORMAT_UNDEFINED, FromSampleCount(desc.samples), 0,

@@ -5,7 +5,7 @@
             {
                 "kind": "shader",
                 "path": "adaptor/render/shaders",
-                "dependencies": [],
+                "dependencies": ["aurora"],
                 "exports": [
                     {
                         "source": "adaptor/render/decl/ParticleSpritePass.h",

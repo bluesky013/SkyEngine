@@ -16,6 +16,96 @@ SPEC.loader.exec_module(PACKAGE)
 
 
 class RuntimeResourceStagingTest(unittest.TestCase):
+    def test_created_project_stages_weather_modules_for_development_and_shipping(self):
+        with tempfile.TemporaryDirectory() as temp:
+            created = subprocess.run([sys.executable, str(PACKAGE.REPO_ROOT / 'python/package_project.py'),
+                                      'create', '--dir', temp, '--name', 'WeatherSmoke'],
+                                     capture_output=True, text=True)
+            self.assertEqual(created.returncode, 0, created.stdout + created.stderr)
+            project = Path(temp) / 'WeatherSmoke'
+            expected = {
+                'Weather.Metadata': ('SKY_BUILD_WEATHER', set()),
+                'Weather.World': ('SKY_BUILD_WEATHER', {'Weather.Metadata'}),
+                'Weather.Render': ('SKY_BUILD_WEATHER', {'Weather.Metadata', 'Aurora.Render'}),
+                'Weather.Particle': ('SKY_BUILD_WEATHER_PARTICLE', {'Weather.Metadata', 'Weather.World', 'Particle.World'}),
+            }
+            for development in (True, False):
+                with self.subTest(development=development):
+                    destination = Path(temp) / ('stage-' + str(development))
+                    self.assertTrue(PACKAGE.stage_configs(PACKAGE.REPO_ROOT, project, destination, development))
+                    startup = json.loads((destination / 'modules_game.json').read_text(encoding='utf-8'))
+                    modules = {module['name']: module for module in startup['modules']}
+                    for name, (option, dependencies) in expected.items():
+                        self.assertIn(name, modules)
+                        self.assertEqual(modules[name]['buildOption'], option)
+                        self.assertEqual(set(modules[name]['dependencies']), dependencies)
+
+    def test_default_world_matches_packaged_asset_paths(self):
+        with tempfile.TemporaryDirectory() as temp:
+            project = Path(temp) / 'project'
+            world = project / 'assets/worlds/default.world'
+            world.parent.mkdir(parents=True)
+            world.write_text('{"assetRoots":[]}', encoding='utf-8')
+            descriptor = {'name': 'World staging test', 'defaultScene': 'worlds/default.world'}
+            (project / 'Stage.skyproj').write_text(json.dumps(descriptor), encoding='utf-8')
+            worlds, _, error = PACKAGE.collect_world_documents(project, {'platform': 'windows'})
+            self.assertIsNone(error)
+            asset_paths = {world.relative_to(project / 'assets').as_posix() for world in worlds}
+            self.assertIn(descriptor['defaultScene'], asset_paths)
+            for development in (True, False):
+                with self.subTest(development=development):
+                    destination = Path(temp) / ('stage-' + str(development))
+                    self.assertTrue(PACKAGE.stage_configs(PACKAGE.REPO_ROOT, project, destination, development))
+                    startup = json.loads((destination / 'modules_game.json').read_text(encoding='utf-8'))
+                    self.assertEqual(startup['game']['defaultScene'], descriptor['defaultScene'])
+
+    def test_weather_cook_products_survive_development_and_shipping_staging(self):
+        with tempfile.TemporaryDirectory() as temp, mock.patch('builtins.print'):
+            project = Path(temp) / 'project'
+            project.mkdir()
+            (project / 'Smoke.skyproj').write_text('{"name":"Smoke"}', encoding='utf-8')
+            tool = project / 'ShaderCookTool.exe'
+            tool.touch()
+            preset = {'name': 'shipping', 'platform': 'windows', 'shaderTargets': ['vulkan']}
+            index = b'compiler product index'
+
+            def compile_requests(command, **kwargs):
+                usage, sources, products = map(Path, command[1:])
+                requests = json.loads(usage.read_text(encoding='utf-8'))['entries']
+                self.assertEqual({entry['entry'] for entry in requests if entry['path'] == 'weather/Environment.slang'},
+                                 {'VSMain', 'FSMain', 'FSIntegrate', 'FSResolve'})
+                manifest = json.loads((sources / 'shader-sources.json').read_text(encoding='utf-8'))
+                weather = next(module for module in manifest['modules'] if module['owner'] == 'weather')
+                self.assertEqual(weather['dependencies'], ['aurora'])
+                self.assertIn('weather/Environment.slang', weather['files'])
+                self.assertTrue((sources / 'weather/Environment.slang').is_file())
+                (products / 'vulkan').mkdir(parents=True)
+                (products / 'vulkan/index.bin').write_bytes(index)
+                return SimpleNamespace(returncode=0, stdout='', stderr='')
+
+            with mock.patch.object(PACKAGE, 'shader_cook_tool', return_value=tool), \
+                    mock.patch('shader_project.subprocess.run', side_effect=compile_requests) as compiler:
+                self.assertTrue(PACKAGE.prepare_shader_products(PACKAGE.REPO_ROOT, project, preset))
+                compiler.assert_called_once()
+
+            destination = Path(temp) / 'stage'
+            for development in (True, False):
+                with self.subTest(development=development):
+                    self.assertTrue(PACKAGE.stage_runtime_resources(PACKAGE.REPO_ROOT, project, preset, destination, development))
+                    shader_sources = destination / 'assets/shaders'
+                    self.assertEqual(shader_sources.exists(), development)
+                    if development:
+                        self.assertTrue((shader_sources / 'weather/Environment.slang').is_file())
+                    products = destination / 'products/shaders'
+                    self.assertEqual((products / 'vulkan/index.bin').read_bytes(), index)
+                    usage = json.loads((products / 'requirements.json').read_text(encoding='utf-8'))
+                    self.assertEqual({entry['entry'] for entry in usage['entries'] if entry['path'] == 'weather/Environment.slang'},
+                                     {'VSMain', 'FSMain', 'FSIntegrate', 'FSResolve'})
+                    startup = json.loads((destination / 'configs/modules_game.json').read_text(encoding='utf-8'))
+                    modules = {module['name'] for module in startup['modules']}
+                    self.assertIn('Weather.Render', modules)
+                    self.assertEqual('Aurora.ShaderCompiler' in modules, development)
+
     def test_native_build_has_one_resource_owner(self):
         template = (PACKAGE.REPO_ROOT / 'engine/templates/game/native/CMakeLists.txt').read_text()
         defaults = template[template.index('set(_sky_deploy_resources_default ON)'):

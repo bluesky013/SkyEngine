@@ -41,6 +41,19 @@ namespace {
             return FrameOperationComplete{};
         }
     };
+    class AnalysisSampler final : public Sampler {
+    public:
+        explicit AnalysisSampler(Descriptor descriptor) : descriptor(descriptor)
+        {
+        }
+        const Descriptor *GetDescriptor() const noexcept override
+        {
+            return &descriptor;
+        }
+
+    private:
+        Descriptor descriptor;
+    };
     ShaderPtr UniformShader(ShaderStageFlags stages)
     {
         ShaderReflection reflection;
@@ -105,7 +118,200 @@ namespace {
         color.descriptor.memory = MemoryType::GPU_ONLY;
         return color;
     }
+    FrameGraphData
+    SamplingFormatGraph(bool compute, ShaderStageFlags imageStages, const std::optional<Sampler::Descriptor> &sampler, ShaderStageFlags samplerStages)
+    {
+        FrameGraphData data;
+        data.images.push_back(ColorTarget());
+        auto source              = ColorTarget();
+        source.descriptor.format = PixelFormat::RGBA32_SFLOAT;
+        source.descriptor.usage |= ImageUsageFlagBit::SAMPLED;
+        data.images.push_back(source);
+        FrameRasterPass initialize;
+        initialize.color = {1, 1};
+        data.passes.push_back(initialize);
+
+        ShaderReflection reflection;
+        ShaderResource   image;
+        image.name    = "Source";
+        image.type    = ShaderResourceType::SAMPLED_IMAGE;
+        image.texture = {ShaderTextureDimension::D2, ShaderScalarType::FLOAT, 4};
+        image.stages  = imageStages;
+        reflection.resources.push_back(image);
+        if (sampler) {
+            ShaderResource resource;
+            resource.name    = "Sampler";
+            resource.binding = 1;
+            resource.type    = ShaderResourceType::SAMPLER;
+            resource.sampler = ShaderSamplerType::REGULAR;
+            resource.stages  = samplerStages;
+            reflection.resources.push_back(resource);
+        }
+        reflection.declarations = reflection.resources;
+        if (compute) {
+            reflection.threadGroupSize[0] = reflection.threadGroupSize[1] = reflection.threadGroupSize[2] = 1;
+            FrameComputePass pass;
+            pass.shader     = ShaderPtr(new AnalysisShader(std::move(reflection)));
+            pass.sideEffect = true;
+            ComputeBindingDraft bindings;
+            bindings.images.push_back({0, 0, {1, 1}, {}});
+            if (sampler)
+                bindings.samplers.push_back({0, 1, SamplerPtr(new AnalysisSampler(*sampler))});
+            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(SetComputeBindings(pass, std::move(bindings))));
+            data.passes.push_back(std::move(pass));
+        } else {
+            RasterDraw draw;
+            draw.shader         = ShaderPtr(new AnalysisShader(std::move(reflection)));
+            draw.command        = {3, 1, 0, 0};
+            draw.scissor.extent = {8, 8};
+            RasterBindingDraft bindings;
+            bindings.images.push_back({0, 0, {1, 1}, {}});
+            if (sampler)
+                bindings.samplers.push_back({0, 1, SamplerPtr(new AnalysisSampler(*sampler))});
+            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, std::move(bindings))));
+            FrameRasterPass pass;
+            pass.color      = {1, 0};
+            pass.sideEffect = true;
+            pass.draws.push_back(std::move(draw));
+            data.passes.push_back(std::move(pass));
+        }
+        return data;
+    }
 } // namespace
+
+TEST(FrameFormatFeatures, BlendRequirementFollowsLiveDrawStateInsteadOfAttachmentUsage)
+{
+    FrameGraphData data;
+    auto           target    = ColorTarget();
+    target.descriptor.format = PixelFormat::RGBA32_SFLOAT;
+    data.images.push_back(target);
+    FrameRasterPass pass;
+    pass.color      = {1, 0};
+    pass.sideEffect = true;
+    RasterDraw draw;
+    draw.shader         = ShaderPtr(new AnalysisShader(ShaderReflection{}));
+    draw.command        = {3, 1, 0, 0};
+    draw.scissor.extent = {8, 8};
+    pass.draws.push_back(draw);
+    data.passes.push_back(pass);
+    const auto noBlend  = [](PixelFormat) { return PixelFormatFeatureFlags(PixelFormatFeatureFlagBit::COLOR); };
+    auto       analyzed = AnalyzeFrameGraph(FrozenFrameGraph(1, data));
+    ASSERT_TRUE(std::holds_alternative<FrameGraphAnalysis>(analyzed));
+    EXPECT_FALSE(ValidateFrameFormatFeatures(data, std::get<FrameGraphAnalysis>(analyzed), noBlend));
+
+    std::get<FrameRasterPass>(data.passes[0]).draws[0].blend.blendEn = true;
+    analyzed                                                         = AnalyzeFrameGraph(FrozenFrameGraph(1, data));
+    ASSERT_TRUE(std::holds_alternative<FrameGraphAnalysis>(analyzed));
+    const auto rejected = ValidateFrameFormatFeatures(data, std::get<FrameGraphAnalysis>(analyzed), noBlend);
+    ASSERT_TRUE(rejected);
+    EXPECT_EQ(rejected->code, FrameErrorCode::UNSUPPORTED);
+    EXPECT_FALSE(ValidateFrameFormatFeatures(data, std::get<FrameGraphAnalysis>(analyzed),
+                                             [](PixelFormat) { return PixelFormatFeatureFlagBit::COLOR | PixelFormatFeatureFlagBit::BLEND; }));
+
+    std::get<FrameRasterPass>(data.passes[0]).sideEffect = false;
+    analyzed                                             = AnalyzeFrameGraph(FrozenFrameGraph(1, data));
+    ASSERT_TRUE(std::holds_alternative<FrameGraphAnalysis>(analyzed));
+    EXPECT_TRUE(std::get<FrameGraphAnalysis>(analyzed).livePasses.empty());
+    EXPECT_FALSE(ValidateFrameFormatFeatures(data, std::get<FrameGraphAnalysis>(analyzed), noBlend));
+}
+
+TEST(FrameFormatFeatures, Float32FilteringRequiresAnActiveOverlappingStageSampler)
+{
+    Sampler::Descriptor nearest;
+    nearest.minFilter = nearest.magFilter = Filter::NEAREST;
+    nearest.mipmapMode                    = MipFilter::NEAREST;
+    const auto noFilter                   = [](PixelFormat) { return PixelFormatFeatureFlagBit::COLOR | PixelFormatFeatureFlagBit::SAMPLE; };
+    for (const bool compute : {false, true}) {
+        const ShaderStageFlags stage = compute ? ShaderStageFlagBit::CS : ShaderStageFlagBit::FS;
+        for (const auto sampler : {std::optional<Sampler::Descriptor>{}, std::optional{nearest}}) {
+            const auto data     = SamplingFormatGraph(compute, stage, sampler, stage);
+            const auto analyzed = AnalyzeFrameGraph(FrozenFrameGraph(1, data));
+            ASSERT_TRUE(std::holds_alternative<FrameGraphAnalysis>(analyzed));
+            EXPECT_FALSE(ValidateFrameFormatFeatures(data, std::get<FrameGraphAnalysis>(analyzed), noFilter));
+        }
+        for (uint32_t mode = 0; mode < 4; ++mode) {
+            auto filtered = nearest;
+            if (mode == 0)
+                filtered.minFilter = Filter::LINEAR;
+            else if (mode == 1)
+                filtered.magFilter = Filter::LINEAR;
+            else if (mode == 2)
+                filtered.mipmapMode = MipFilter::LINEAR;
+            else
+                filtered.anisotropyEnable = true;
+            const auto data     = SamplingFormatGraph(compute, stage, filtered, stage);
+            const auto analyzed = AnalyzeFrameGraph(FrozenFrameGraph(1, data));
+            ASSERT_TRUE(std::holds_alternative<FrameGraphAnalysis>(analyzed));
+            const auto rejected = ValidateFrameFormatFeatures(data, std::get<FrameGraphAnalysis>(analyzed), noFilter);
+            ASSERT_TRUE(rejected);
+            EXPECT_EQ(rejected->code, FrameErrorCode::UNSUPPORTED);
+            EXPECT_FALSE(ValidateFrameFormatFeatures(data, std::get<FrameGraphAnalysis>(analyzed), [](PixelFormat) {
+                return PixelFormatFeatureFlagBit::COLOR | PixelFormatFeatureFlagBit::SAMPLE | PixelFormatFeatureFlagBit::SAMPLE_FILTER;
+            }));
+        }
+    }
+    const auto data     = SamplingFormatGraph(false, ShaderStageFlagBit::VS, Sampler::Descriptor{}, ShaderStageFlagBit::FS);
+    const auto analyzed = AnalyzeFrameGraph(FrozenFrameGraph(1, data));
+    ASSERT_TRUE(std::holds_alternative<FrameGraphAnalysis>(analyzed));
+    EXPECT_FALSE(ValidateFrameFormatFeatures(data, std::get<FrameGraphAnalysis>(analyzed), noFilter));
+    auto otherFormat                        = SamplingFormatGraph(false, ShaderStageFlagBit::FS, Sampler::Descriptor{}, ShaderStageFlagBit::FS);
+    otherFormat.images[1].descriptor.format = PixelFormat::RGBA16_SFLOAT;
+    const auto otherAnalysis                = AnalyzeFrameGraph(FrozenFrameGraph(1, otherFormat));
+    ASSERT_TRUE(std::holds_alternative<FrameGraphAnalysis>(otherAnalysis));
+    EXPECT_FALSE(ValidateFrameFormatFeatures(otherFormat, std::get<FrameGraphAnalysis>(otherAnalysis), noFilter));
+}
+
+TEST(FrameResourceUses, Float32ImagesPreserveSixteenByteCopyRangesAndRejectMsaa)
+{
+    FrameGraphData data;
+    data.buffers.push_back(
+        {BufferPtr(new AnalysisBuffer(BufferUsageFlagBit::TRANSFER_SRC)), 64, CopyBufferState::COMMON, CopyBufferState::COMMON, true});
+    data.buffers.push_back(
+        {BufferPtr(new AnalysisBuffer(BufferUsageFlagBit::TRANSFER_DST)), 64, CopyBufferState::COMMON, CopyBufferState::COMMON, false});
+    auto image              = ColorTarget();
+    image.descriptor.format = PixelFormat::RGBA32_SFLOAT;
+    image.descriptor.extent = {2, 2, 1};
+    image.descriptor.usage |= ImageUsageFlagBit::TRANSFER_SRC | ImageUsageFlagBit::TRANSFER_DST | ImageUsageFlagBit::SAMPLED;
+    data.images.push_back(image);
+    BufferImageCopyPass copy;
+    copy.buffer             = {1, 0};
+    copy.image              = {1, 0};
+    copy.region.imageExtent = {2, 2, 1};
+    copy.region.subRange    = {0, 0, 1, AspectFlagBit::COLOR_BIT};
+    data.passes.push_back(copy);
+    copy.buffer    = {1, 1};
+    copy.direction = ImageCopyDirection::IMAGE_TO_BUFFER;
+    data.passes.push_back(copy);
+    data.exports.push_back({{1, 1}, 0, 64});
+    const auto analyzed = AnalyzeFrameGraph(FrozenFrameGraph(1, data));
+    ASSERT_TRUE(std::holds_alternative<FrameGraphAnalysis>(analyzed));
+    const auto &uses = std::get<FrameGraphAnalysis>(analyzed).passResourceUses;
+    ASSERT_EQ(uses.size(), 2u);
+    for (const auto &pass : uses) {
+        ASSERT_EQ(pass.buffers.size(), 1u);
+        EXPECT_EQ(pass.buffers[0].range.size, 64u);
+    }
+    EXPECT_TRUE(std::holds_alternative<ResolvedRasterAttachmentView>(ResolveRasterAttachmentView({}, image.descriptor)));
+    EXPECT_TRUE(std::holds_alternative<RasterImageView>(ResolveRasterImageView({}, image.descriptor)));
+    for (const bool paddedPitch : {false, true}) {
+        auto  invalid = data;
+        auto &region  = std::get<BufferImageCopyPass>(invalid.passes[0]).region;
+        if (paddedPitch)
+            region.bufferRowLength = 3;
+        else {
+            region.bufferOffset      = 4;
+            region.imageExtent.width = 1;
+        }
+        const auto rejected = AnalyzeFrameGraph(FrozenFrameGraph(1, std::move(invalid)));
+        ASSERT_TRUE(std::holds_alternative<FrameError>(rejected));
+        EXPECT_EQ(std::get<FrameError>(rejected).code, FrameErrorCode::COMPILE_FAILED);
+        EXPECT_EQ(std::get<FrameError>(rejected).message,
+                  paddedPitch ? "pass=0: Invalid image copy buffer range/alignment buffer=0 graph=1 offset=0 size=80"
+                              : "pass=0: Invalid image copy buffer range/alignment buffer=0 graph=1 offset=4 size=32");
+    }
+    image.descriptor.samples = SampleCount::X2;
+    EXPECT_TRUE(std::holds_alternative<FrameError>(ResolveRasterAttachmentView({}, image.descriptor)));
+}
 
 TEST(FrameResourceUses, EffectiveRangesStagesAndCustomOrderAreCompileLocal)
 {
@@ -526,4 +732,74 @@ TEST(FrameAnalysisDiagnostics, InvalidImageCopyReportsRequestedMipAndLayer)
     EXPECT_EQ(error.code, FrameErrorCode::COMPILE_FAILED);
     for (const auto *part : {"pass=0", "image=0", "mip=7", "layer=9"})
         EXPECT_NE(error.message.find(part), std::string::npos) << error.message;
+}
+
+TEST(FrameImageContents, NormalizedSnapshotsPreserveHolesAndRejectInvalidDeclarations)
+{
+    FrameGraphImage image;
+    image.descriptor.format    = PixelFormat::RGBA8_UNORM;
+    image.descriptor.extent    = {4, 4, 1};
+    image.descriptor.mipLevels = 2;
+    image.initial              = ImageLayout::SHADER_READ_ONLY;
+    const std::vector<ImageContentSpan> ranges{{0, 4}, {8, 12}, {16, 20}};
+    image.initializedContents = std::make_shared<const std::vector<ImageContentSpan>>(ranges);
+    const auto resolved       = ResolveInitializedImageContents(image);
+    ASSERT_TRUE(std::holds_alternative<ResolvedImageContents>(resolved));
+    EXPECT_EQ(std::get<ResolvedImageContents>(resolved).ranges, ranges);
+    EXPECT_TRUE(std::holds_alternative<FrameError>(ResolveInitializedImageContents(image, 2)));
+    for (const auto &invalid :
+         std::vector<std::vector<ImageContentSpan>>{{{0, 0}}, {{0, 21}}, {{8, 12}, {0, 4}}, {{0, 4}, {4, 8}}, {{0, 8}, {4, 12}}}) {
+        auto copy                = image;
+        copy.initializedContents = std::make_shared<const std::vector<ImageContentSpan>>(invalid);
+        EXPECT_TRUE(std::holds_alternative<FrameError>(ResolveInitializedImageContents(copy)));
+    }
+    for (uint32_t mode = 0; mode < 4; ++mode) {
+        auto copy = image;
+        switch (mode) {
+        case 0: copy.initialized = true; break;
+        case 1: copy.initializedRegions = {{0, 0, {{0, 0}, {4, 1}}}}; break;
+        case 2: copy.transient = true; break;
+        case 3: copy.initial = ImageLayout::UNDEFINED; break;
+        }
+        EXPECT_TRUE(std::holds_alternative<FrameError>(ResolveInitializedImageContents(copy)));
+    }
+    image.initial             = ImageLayout::UNDEFINED;
+    image.initializedContents = std::make_shared<const std::vector<ImageContentSpan>>();
+    EXPECT_TRUE(std::holds_alternative<ResolvedImageContents>(ResolveInitializedImageContents(image)));
+}
+
+TEST(FrameImageContents, FinalContentsFollowLiveWritesAndPreservePartialRows)
+{
+    FrameGraphData data;
+    auto           color    = ColorTarget();
+    color.descriptor.extent = {4, 4, 1};
+    color.transient         = false;
+    color.image             = ImagePtr(new Image());
+    data.images.push_back(color);
+    FrameRasterPass clear;
+    clear.color = {1, 0};
+    data.passes.push_back(clear);
+    auto dead  = clear;
+    dead.store = StoreOp::DONT_CARE;
+    data.passes.push_back(dead);
+    data.passes.push_back(clear);
+    data.imageExports.push_back({1, 0});
+    const auto result = AnalyzeFrameGraph(FrozenFrameGraph(1, data));
+    ASSERT_TRUE(std::holds_alternative<FrameGraphAnalysis>(result));
+    const auto &analysis = std::get<FrameGraphAnalysis>(result);
+    EXPECT_EQ(analysis.livePasses, (std::vector<uint32_t>{2}));
+    ASSERT_TRUE(analysis.finalImageContents.front());
+    EXPECT_EQ(*analysis.finalImageContents.front(), (std::vector<ImageContentSpan>{{0, 16}}));
+
+    FrameGraphImage imported;
+    imported.descriptor = color.descriptor;
+    imported.initial = imported.final = ImageLayout::SHADER_READ_ONLY;
+    imported.initializedRegions       = {{0, 0, {{0, 0}, {2, 2}}}};
+    const auto initial                = ResolveInitializedImageContents(imported);
+    ASSERT_TRUE(std::holds_alternative<ResolvedImageContents>(initial));
+    imported.initializedRegions.clear();
+    imported.initializedContents = std::make_shared<const std::vector<ImageContentSpan>>(std::get<ResolvedImageContents>(initial).ranges);
+    const auto replayed          = ResolveInitializedImageContents(imported);
+    ASSERT_TRUE(std::holds_alternative<ResolvedImageContents>(replayed));
+    EXPECT_EQ(std::get<ResolvedImageContents>(replayed).ranges, (std::vector<ImageContentSpan>{{0, 2}, {4, 6}}));
 }

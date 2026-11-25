@@ -121,7 +121,7 @@ namespace sky::aurora {
         }
     }
 
-    Queue *D3D12Device::GetQueue(QueueType type)
+    D3D12Queue *D3D12Device::GetQueue(QueueType type)
     {
         return queues[static_cast<size_t>(type)].get();
     }
@@ -267,7 +267,7 @@ namespace sky::aurora {
 
     std::variant<FrameError, ComPtr<ID3D12CommandSignature>> D3D12Device::GetIndirectSignature(IndirectCommandKind kind, uint32_t stride)
     {
-        const uint64_t key  = (static_cast<uint64_t>(kind) << 32) | stride;
+        const uint64_t key = (static_cast<uint64_t>(kind) << 32) | stride;
         return indirectSignatures.Acquire(key, [&]() -> std::variant<FrameError, ComPtr<ID3D12CommandSignature>> {
             D3D12_INDIRECT_ARGUMENT_DESC argument = {};
             switch (kind) {
@@ -426,10 +426,10 @@ namespace sky::aurora {
         if (s1 & D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL) {
             result |= PixelFormatFeatureFlagBit::DEPTH_STENCIL;
         }
-        if (s1 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE) {
+        if (s1 & (D3D12_FORMAT_SUPPORT1_SHADER_LOAD | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE)) {
             result |= PixelFormatFeatureFlagBit::SAMPLE;
         }
-        if (s1 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE_COMPARISON) {
+        if (s1 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE) {
             result |= PixelFormatFeatureFlagBit::SAMPLE_FILTER;
         }
         if (s1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) {

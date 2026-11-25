@@ -2,6 +2,7 @@
 #include <framework/asset/AssetDataBase.h>
 #include <framework/asset/AssetDependencyProvider.h>
 #include <framework/asset/AssetExecutor.h>
+#include <framework/asset/AssetIndexFile.h>
 #include <gtest/gtest.h>
 
 #include <array>
@@ -9,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <system_error>
 #include <thread>
 
 using namespace sky;
@@ -41,13 +43,14 @@ namespace {
         }
         FileOperationStatus ReplaceFileAtomic(const FilePath &from, const FilePath &to) const override
         {
-            if (failDestinationRestore && to.GetStr() == "moved/assets.jsonl") {
+            const auto destination = MakeCanonicalPath(to.GetStr());
+            if (failDestinationRestore && destination == "moved/assets.jsonl") {
                 std::string contents;
                 const auto  file = const_cast<ManifestFileSystem *>(this)->NativeFileSystem::OpenFile(from);
                 if (file && file->ReadString(contents) && contents.find("character.model") == std::string::npos)
                     return {FileOperationError::IOError, "injected manifest restoration failure"};
             }
-            if (!failManifestOnce.empty() && to.GetStr() == failManifestOnce) {
+            if (!failManifestOnce.empty() && destination == failManifestOnce) {
                 failManifestOnce.clear();
                 return {FileOperationError::IOError, "injected manifest failure"};
             }
@@ -70,7 +73,7 @@ namespace {
         }
         FileOperationStatus AcquireFileLock(const FilePath &path, FileLockPtr &out) const override
         {
-            lockOrder.push_back(path.GetStr());
+            lockOrder.push_back(MakeCanonicalPath(path.GetStr()));
             return NativeFileSystem::AcquireFileLock(path, out);
         }
     };
@@ -422,7 +425,7 @@ TEST_F(GeneratedAssetCatalogTest, UnreadableAndMalformedManifestRejectMutationsW
     EXPECT_TRUE(filesystem->FileExist(source->path));
     EXPECT_TRUE(database.Exists(generated.records.front().uuid));
     {
-        std::ofstream output(root / "assets.jsonl", std::ios::app);
+        std::ofstream output(root / "assets.jsonl", std::ios::app | std::ios::binary);
         output << "not-json\n";
     }
     EXPECT_FALSE(database.RegisterAsset("other.world", false));
@@ -658,9 +661,46 @@ TEST_F(GeneratedAssetCatalogTest, GeneratedIdentityCommitRejectsAnOutdatedCookIn
     EXPECT_TRUE(children.empty());
 }
 
+TEST_F(GeneratedAssetCatalogTest, BusyWarmScanPreservesPublishedIdentitiesUntilWriterReleasesLock)
+{
+    ASSERT_TRUE(database.MoveAsset(source->path, "character.world"));
+    const auto generated = Generate();
+    ASSERT_EQ(generated.records.size(), descriptors.size());
+    ASSERT_TRUE(database.RebuildCacheFromScan().Complete());
+    std::map<std::string, Uuid> originalDefaults;
+    ASSERT_TRUE(database.GetGeneratedDefaults(source->uuid, originalDefaults));
+
+    FileLockPtr held;
+    ASSERT_TRUE(filesystem->AcquireFileLock("assets.jsonl.lock", held));
+    const auto report = database.RebuildCacheFromScan();
+    EXPECT_FALSE(report.Succeeded());
+    EXPECT_FALSE(report.Complete());
+    ASSERT_EQ(report.errors.size(), 1U);
+    EXPECT_EQ(report.errors.front().code, std::make_error_code(std::errc::resource_unavailable_try_again));
+    ASSERT_EQ(report.blockedDirs.size(), 1U);
+    EXPECT_TRUE(report.blockedDirs.front().recoverable);
+    EXPECT_TRUE(report.warnings.empty());
+    EXPECT_EQ(database.FindAsset(source->uuid).Get(), source.Get());
+    for (const auto &record : generated.records)
+        EXPECT_TRUE(database.Exists(record.uuid));
+    std::map<std::string, Uuid> currentDefaults;
+    ASSERT_TRUE(database.GetGeneratedDefaults(source->uuid, currentDefaults));
+    EXPECT_EQ(currentDefaults, originalDefaults);
+
+    held.reset();
+    ASSERT_TRUE(database.RebuildCacheFromScan().Complete());
+    EXPECT_EQ(database.FindAsset(source->uuid).Get(), source.Get());
+    for (const auto &record : generated.records)
+        EXPECT_TRUE(database.Exists(record.uuid));
+    ASSERT_TRUE(database.GetGeneratedDefaults(source->uuid, currentDefaults));
+    EXPECT_EQ(currentDefaults, originalDefaults);
+}
+
 TEST_F(GeneratedAssetCatalogTest, ConcurrentWorkerPublicationAndWarmScanPreserveGeneratedIdentities)
 {
     ASSERT_TRUE(database.MoveAsset(source->path, "character.world"));
+    const auto generated = Generate();
+    ASSERT_EQ(generated.records.size(), descriptors.size());
     AssetDataBase worker;
     worker.SetWorkSpaceFs(new NativeFileSystem(FilePath(root)));
     ASSERT_TRUE(worker.RegisterAsset(source->path, false));
@@ -676,9 +716,25 @@ TEST_F(GeneratedAssetCatalogTest, ConcurrentWorkerPublicationAndWarmScanPreserve
         return true;
     });
     start.set_value();
-    for (size_t i = 0; i < 32; ++i)
-        EXPECT_TRUE(database.RebuildCacheFromScan().Complete());
+    for (size_t i = 0; i < 32; ++i) {
+        const auto report = database.RebuildCacheFromScan();
+        if (!report.Complete()) {
+            EXPECT_FALSE(report.errors.empty());
+            EXPECT_FALSE(report.blockedDirs.empty());
+            EXPECT_TRUE(report.warnings.empty());
+            for (const auto &error : report.errors)
+                EXPECT_EQ(error.code, std::make_error_code(std::errc::resource_unavailable_try_again));
+            for (const auto &directory : report.blockedDirs)
+                EXPECT_TRUE(directory.recoverable) << directory.reason;
+        }
+        EXPECT_EQ(database.FindAsset(source->uuid).Get(), source.Get());
+        for (const auto &record : generated.records)
+            EXPECT_TRUE(database.Exists(record.uuid));
+    }
     EXPECT_TRUE(writing.get());
+    ASSERT_TRUE(database.RebuildCacheFromScan().Complete());
+    for (const auto &record : generated.records)
+        EXPECT_TRUE(database.Exists(record.uuid));
     ASSERT_TRUE(database.RefreshOwner(source->uuid));
     std::map<std::string, Uuid> resolved;
     ASSERT_TRUE(database.GetGeneratedDefaults(source->uuid, resolved));

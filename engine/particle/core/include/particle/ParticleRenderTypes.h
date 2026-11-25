@@ -4,6 +4,7 @@
 #include <core/math/Vector3.h>
 #include <core/util/Uuid.h>
 #include <particle/ParticleEffect.h>
+#include <particle/ParticleInputs.h>
 
 #include <cstdint>
 #include <memory>
@@ -25,6 +26,8 @@ namespace sky::particle {
 
     struct ParticleRenderEmitter {
         uint64_t                            programHash = 0;
+        Uuid                                view;
+        std::optional<ParticleInputStamp>   inputSource;
         Uuid                                texture;
         ParticleRendererType                type  = ParticleRendererType::SPRITE;
         ParticleBlendMode                   blend = ParticleBlendMode::ALPHA;

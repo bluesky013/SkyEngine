@@ -64,6 +64,12 @@ namespace sky::aurora {
         uint32_t index                                      = UINT32_MAX;
         bool     operator==(const GraphImageHandle &) const = default;
     };
+    struct ImageContentSpan {
+        uint64_t begin = 0, end = 0;
+        bool     operator==(const ImageContentSpan &) const = default;
+    };
+    using ImageContentSnapshot = std::shared_ptr<const std::vector<ImageContentSpan>>;
+
     struct ImageContentRegion {
         uint32_t mip = 0, layer = 0;
         Rect2D   rectangle{};
@@ -150,6 +156,7 @@ namespace sky::aurora {
         bool                            transient   = false;
         std::vector<ImageSubRange>      initializedRanges;
         std::vector<ImageContentRegion> initializedRegions;
+        ImageContentSnapshot            initializedContents;
     };
     enum class ImageCopyDirection : uint8_t { BUFFER_TO_IMAGE, IMAGE_TO_BUFFER };
     struct BufferImageCopyPass {
@@ -333,6 +340,7 @@ namespace sky::aurora {
         RasterAttachmentView                 colorView;
         // Resolve preserves its result even when the multisampled color is discarded.
         std::optional<RasterColorResolve> colorResolve;
+        std::string                       profileLabel;
     };
     struct FrameBufferBinding {
         uint32_t               set = 0, binding = 0;
@@ -470,6 +478,7 @@ namespace sky::aurora {
         std::vector<FrameResourceLifetime> bufferLifetimes;
         std::vector<FrameResourceLifetime> imageLifetimes;
         std::vector<FramePassResourceUses> passResourceUses;
+        std::vector<ImageContentSnapshot>  finalImageContents;
     };
     using FrameGraphAnalysisResult = std::variant<FrameError, FrameGraphAnalysis>;
 
@@ -489,10 +498,6 @@ namespace sky::aurora {
     constexpr uint32_t MAX_FRAME_IMAGE_SUBRESOURCES    = 65536;
     constexpr uint32_t MAX_FRAME_IMAGE_COPY_RANGES     = 65536;
     constexpr uint32_t MAX_FRAME_IMAGE_INITIAL_RANGES  = 65536;
-    struct ImageContentSpan {
-        uint64_t begin = 0, end = 0;
-        bool     operator==(const ImageContentSpan &) const = default;
-    };
     struct ResolvedImageContents {
         // Texel addresses are layer-major, then mip-major; spans are sorted and merged.
         std::vector<uint64_t>         subresourceOffsets;

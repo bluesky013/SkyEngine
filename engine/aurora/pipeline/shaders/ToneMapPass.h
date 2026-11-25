@@ -2,7 +2,9 @@
 
 #include <aurora/shader/SharedShader.h>
 
-#define AURORA_TONE_MAP_PASS_FIELDS(F, A, T) F(T, FLOAT4, display)
+#define AURORA_TONE_MAP_PASS_FIELDS(F, A, T)                                                                                                         \
+    F(T, UINT, mode)                                                                                                                                 \
+    F(T, FLOAT4, display)
 
 #define AURORA_TONE_MAP_PASS_RESOURCES(R)                                                                                                            \
     R(UNIFORM, ToneMapParams, gToneMap, 1, 0, AURORA_TONE_MAP_PASS_FIELDS)                                                                           \

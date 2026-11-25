@@ -127,6 +127,7 @@ namespace sky::aurora {
                 if (!output)
                     return FrameOperationComplete{};
                 FrameRasterPass pass;
+                pass.profileLabel  = "editor.ui";
                 pass.color         = output->color;
                 pass.load          = output->exportRequested ? LoadOp::LOAD : LoadOp::CLEAR;
                 const auto resolve = [&](const RenderUiDraw &draw) {

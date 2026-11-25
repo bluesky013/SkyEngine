@@ -18,6 +18,7 @@
 | 渲染与 shader | `refactor-aurora-framegraph-contracts`、`refactor-aurora-target-shader-artifacts`、`refactor-aurora-shader-source-techniques`、`refactor-aurora-slang-usage`；跨平台剩余验收统一看 `aurora-renderer-platform-parity` 的六项 P02 矩阵 |
 | 模块与生命周期 | `remove-module-code-leases`；代码进程常驻已经落地，仍保留三个 picking 原生用例的明确验收缺口；实际对象/任务/GPU 退休约束继续成立 |
 | 资产与 IO | `add-common-async-io` 仍为设计方案；`refactor-asset-tool-module-config` 的进一步重构单独待排期 |
+| 天气系统 | [add-weather-system](changes/add-weather-system/tasks.md)：W1 CPU 状态、快照、持久化与 World 对接；[add-weather-environment-rendering](changes/add-weather-environment-rendering/tasks.md)：E1 静态天空、2D 云层、高度雾及透明粒子雾化；[add-weather-environment-binding](changes/add-weather-environment-binding/tasks.md)：W2a 环境快照绑定；[add-weather-particle-binding](changes/add-weather-particle-binding/tasks.md)：W2b 场景粒子的雨雪、风、暴露与暂停输入；[complete-weather-initial-release](changes/complete-weather-initial-release/tasks.md)：W2c 多视口降水、昼夜灯光、物理大气/雾/云与动态天空 IBL；LUT/DFG 缓存、World 求值复用、UE 同场景性能比较与桌面验收已完成；task 13-15 的 authoring/交付修复及 task 16-17 的共享契约、宿主 shader context、渲染质量配置均已完成集中验证，73/73 初版任务完成；本轮 307 项 C++/原生、72 项 Python、真实 Vulkan/DX12 shader cook 与开发/发布 staging 通过；按用户要求暂不提交或归档，自动曝光保持独立；时域重建为后续工作，现有比较不代表 UE 效果或性能等价 |
 | Apple 适配修复 | [fix-apple-platform-parity](changes/fix-apple-platform-parity/tasks.md)：修复 UIKit 原生回归入口、Apple 架构/导出、Cocoa 等待与签名归档；具体实测见该 change 的 verification |
 | 平台交付 | HarmonyOS、Linux、Python SSL/Android Python；基础运行证据与专项恢复、输入、WSI、长期矩阵分开记录 |
 | 动画与物理制作 | [Animation engine 迁移已归档](changes/archive/2026-11-04-refactor-animation-engine-ownership/verification.md)；骨骼动画、碰撞制作继续按现有 workflow 收口；已有 target/入口不再重复计为待实现；`navigation-terrain-build-tests` 继续推进 terrain+collision→Recast 测试矩阵 |
@@ -69,6 +70,8 @@
 
 `curve` 领域由 `add-curve-asset` 引入，已登记到 `capability-map.json`；主规范
 `specs/curve/spec.md` 在该 change 归档时生成。
+`weather` 领域由 `add-weather-system` 引入，已登记到 `capability-map.json`；主规范
+`specs/weather/spec.md` 在该 change 经用户确认归档时生成。
 
 ## 维护方式
 

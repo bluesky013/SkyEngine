@@ -129,6 +129,63 @@ namespace {
         FieldSequenceHolder sequences;
     };
 
+    struct CheckedFieldBranch {
+        InlineFieldLeaf      leaf;
+        InlineFieldLeaf      sibling;
+        std::vector<int32_t> items{2, 4};
+
+        bool SetLeaf(const InlineFieldLeaf &value)
+        {
+            if (value.value < 0)
+                return false;
+            leaf = value;
+            return true;
+        }
+        const InlineFieldLeaf &GetLeaf() const
+        {
+            return leaf;
+        }
+    };
+
+    struct CheckedFieldObject {
+        CheckedFieldBranch config;
+
+        bool SetConfig(const CheckedFieldBranch &value)
+        {
+            if (value.sibling.value < 0 || (!value.items.empty() && value.items.front() < 0))
+                return false;
+            config = value;
+            return true;
+        }
+        const CheckedFieldBranch &GetConfig() const
+        {
+            return config;
+        }
+    };
+    static_assert(sizeof(CheckedFieldBranch) > sky::Any::BLOCK_SIZE);
+
+    class FailingFormCommand : public UndoCommand {
+    public:
+        explicit FailingFormCommand(std::function<void()> action) : action(std::move(action))
+        {
+        }
+        void Do() override
+        {
+            TryDo();
+        }
+        void Undo() override
+        {
+        }
+        bool TryDo() override
+        {
+            action();
+            return false;
+        }
+
+    private:
+        std::function<void()> action;
+    };
+
     const auto *reflectionEnvironment = sky::editor::test::AddReflectionEnvironment([] {
         auto *context = sky::SerializationContext::Get();
         context->Register<InlineFieldLeaf>("ReflectedFieldInlineLeaf")
@@ -151,6 +208,12 @@ namespace {
             .Member<&FieldStorageObject::epsilon>("epsilon")
             .Member<&FieldStorageObject::zeta>("zeta")
             .Member<&FieldStorageObject::sequences>("sequences");
+        context->Register<CheckedFieldBranch>("ReflectedCheckedFieldBranch")
+            .Member<&CheckedFieldBranch::SetLeaf, &CheckedFieldBranch::GetLeaf>("leaf")
+            .Member<&CheckedFieldBranch::sibling>("sibling")
+            .Member<&CheckedFieldBranch::items>("items");
+        context->Register<CheckedFieldObject>("ReflectedCheckedFieldObject")
+            .Member<&CheckedFieldObject::SetConfig, &CheckedFieldObject::GetConfig>("config");
     });
 
     const sky::TypeNode *StorageType()
@@ -411,6 +474,140 @@ TEST(ReflectedFormTest, InlineNestedEditAndResetPropagateThroughStableParents)
     EXPECT_EQ(object.alpha.right.value, 73);
     ASSERT_TRUE(commands.Undo());
     EXPECT_EQ(object.alpha.left.value, 41);
+}
+
+TEST(ReflectedFormTest, RejectedNestedEditsRestoreScratchStorageAndAllowImmediateSiblingEdits)
+{
+    const std::pair<const char *, sky::Any> rejected[] = {
+        {"config.leaf", sky::Any(InlineFieldLeaf{-1, true})},
+        {"config.leaf.value", sky::Any(int32_t{-1})},
+        {"config.sibling.value", sky::Any(int32_t{-1})},
+        {"config.items[0]", sky::Any(int32_t{-1})},
+    };
+    for (const auto &[path, value] : rejected) {
+        SCOPED_TRACE(path);
+        CheckedFieldObject     object;
+        PropertyEditorRegistry registry;
+        CommandService         commands;
+        ReflectedForm          form;
+        form.Build({&object, sky::GetTypeNode(sky::TypeInfo<CheckedFieldObject>::RegisteredId())}, registry);
+        ASSERT_TRUE(form.Edit(*FindNestedField(form, "config.sibling.enabled"), sky::Any(false), commands));
+        ASSERT_TRUE(commands.Undo());
+        form.Rebuild();
+        auto *field   = FindNestedField(form, path);
+        auto *sibling = FindNestedField(form, "config.sibling.enabled");
+        auto *leaf    = FindNestedField(form, "config.leaf.value");
+        auto *item    = FindNestedField(form, "config.items[0]");
+        ASSERT_NE(field, nullptr);
+        ASSERT_NE(sibling, nullptr);
+        ASSERT_NE(leaf, nullptr);
+        ASSERT_NE(item, nullptr);
+        std::vector<std::pair<PropertyField *, const void *>> storage;
+        for (auto *parent = field->parent; parent != nullptr; parent = parent->parent)
+            storage.emplace_back(parent, parent->ownedValue.Data());
+        int changed = 0;
+        form.SetOnChanged([&] { ++changed; });
+
+        EXPECT_FALSE(form.Edit(*field, value, commands));
+        EXPECT_EQ(changed, 0);
+        EXPECT_EQ(commands.GetUndoCount(), 0u);
+        EXPECT_EQ(commands.GetRedoCount(), 1u);
+        EXPECT_EQ(object.config.leaf.value, 7);
+        EXPECT_EQ(object.config.sibling.value, 7);
+        EXPECT_EQ(object.config.items, (std::vector<int32_t>{2, 4}));
+        EXPECT_EQ(*leaf->descriptor.GetValue().GetAsConst<int32_t>(), 7);
+        EXPECT_EQ(*item->descriptor.GetValue().GetAsConst<int32_t>(), 2);
+        EXPECT_EQ(*FindNestedField(form, "config.sibling.value")->descriptor.GetValue().GetAsConst<int32_t>(), 7);
+        for (const auto &[parent, address] : storage)
+            EXPECT_EQ(parent->ownedValue.Data(), address);
+
+        ASSERT_TRUE(form.Edit(*sibling, sky::Any(false), commands));
+        EXPECT_FALSE(object.config.sibling.enabled);
+        EXPECT_EQ(object.config.leaf.value, 7);
+        EXPECT_EQ(object.config.sibling.value, 7);
+        EXPECT_EQ(object.config.items, (std::vector<int32_t>{2, 4}));
+        EXPECT_EQ(changed, 1);
+        EXPECT_EQ(commands.GetUndoCount(), 1u);
+        EXPECT_EQ(commands.GetRedoCount(), 0u);
+        ASSERT_TRUE(commands.Undo());
+        EXPECT_TRUE(object.config.sibling.enabled);
+        ASSERT_TRUE(commands.Redo());
+        EXPECT_FALSE(object.config.sibling.enabled);
+    }
+}
+
+TEST(ReflectedFormTest, RejectedCommandFactoryRestoresNestedScratchWithoutRebuilding)
+{
+    CheckedFieldObject     object;
+    PropertyEditorRegistry registry;
+    CommandService         commands;
+    ReflectedForm          form;
+    form.Build({&object, sky::GetTypeNode(sky::TypeInfo<CheckedFieldObject>::RegisteredId())}, registry);
+    auto *leaf    = FindNestedField(form, "config.leaf.value");
+    auto *sibling = FindNestedField(form, "config.sibling.value");
+    ASSERT_NE(leaf, nullptr);
+    ASSERT_NE(sibling, nullptr);
+    form.SetEditCommandFactory([](const PropertyDescriptor &, sky::Any) -> UndoCommandPtr { return nullptr; });
+    EXPECT_FALSE(form.Edit(*leaf, sky::Any(int32_t{9}), commands));
+    EXPECT_EQ(*leaf->descriptor.GetValue().GetAsConst<int32_t>(), 7);
+    EXPECT_EQ(commands.GetUndoCount(), 0u);
+    form.SetEditCommandFactory({});
+    ASSERT_TRUE(form.Edit(*sibling, sky::Any(int32_t{12}), commands));
+    EXPECT_EQ(object.config.leaf.value, 7);
+    EXPECT_EQ(object.config.sibling.value, 12);
+    ASSERT_TRUE(commands.Undo());
+    EXPECT_EQ(object.config.sibling.value, 7);
+}
+
+TEST(ReflectedFormTest, FailedNestedCommandSkipsRollbackAfterFactoryOrExecutionInvalidatesBinding)
+{
+    for (const bool duringCommand : {false, true}) {
+        for (const bool destroy : {false, true}) {
+            SCOPED_TRACE(duringCommand);
+            SCOPED_TRACE(destroy);
+            CheckedFieldObject object;
+            CheckedFieldObject replacement;
+            replacement.config.leaf.value = 31;
+            PropertyEditorRegistry registry;
+            CommandService         commands;
+            auto                   form = std::make_unique<ReflectedForm>();
+            const auto            *type = sky::GetTypeNode(sky::TypeInfo<CheckedFieldObject>::RegisteredId());
+            form->Build({&object, type}, registry);
+            int changed    = 0;
+            int executions = 0;
+            form->SetOnChanged([&] { ++changed; });
+            const auto invalidate = [&] {
+                if (destroy)
+                    form.reset();
+                else
+                    form->Build({&replacement, type}, registry);
+            };
+            form->SetEditCommandFactory([&](const PropertyDescriptor &property, sky::Any) -> UndoCommandPtr {
+                if (!duringCommand)
+                    invalidate();
+                EXPECT_EQ(property.GetName(), "config");
+                return std::make_unique<FailingFormCommand>([&] {
+                    ++executions;
+                    if (duringCommand)
+                        invalidate();
+                });
+            });
+            auto *editing = form.get();
+            auto *field   = FindNestedField(*form, "config.leaf.value");
+            ASSERT_NE(field, nullptr);
+            EXPECT_FALSE(editing->Edit(*field, sky::Any(int32_t{9}), commands));
+            EXPECT_EQ(executions, duringCommand ? 1 : 0);
+            EXPECT_EQ(changed, 0);
+            EXPECT_EQ(object.config.leaf.value, 7);
+            EXPECT_EQ(commands.GetUndoCount(), 0u);
+            if (destroy) {
+                EXPECT_EQ(form, nullptr);
+            } else {
+                EXPECT_FALSE(form->IsEditing());
+                EXPECT_EQ(*FindNestedField(*form, "config.leaf.value")->descriptor.GetValue().GetAsConst<int32_t>(), 31);
+            }
+        }
+    }
 }
 
 TEST(ReflectedFormTest, MetadataOrderUsesStableReflectionTiesAndDistinguishesExplicitZero)

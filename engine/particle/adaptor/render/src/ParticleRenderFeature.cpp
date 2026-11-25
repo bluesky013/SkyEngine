@@ -5,11 +5,11 @@
 #include <particle/render/ParticleSpritePacking.h>
 
 #include <algorithm>
-#include <span>
 #include <aurora/renderer/PassResourceBindings.h>
 #include <aurora/shader/ShaderFileSystem.h>
 #include <aurora/shader/ShaderTechnique.h>
 #include <cmath>
+#include <span>
 
 namespace sky::particle {
     namespace {
@@ -57,17 +57,6 @@ namespace sky::particle {
         const auto info = context.GetRendererInfo();
         if (spriteShader && shaderBackend == info.backend && shaderEpoch == info.deviceEpoch)
             return aurora::FrameOperationComplete{};
-        if (!bundle)
-            return aurora::FrameError{aurora::FrameErrorCode::INVALID_STATE, "Particle shader bundle is unavailable"};
-#if SKY_DEVELOP
-        constexpr auto mode = aurora::ShaderResourceMode::DEVELOPMENT;
-#else
-        constexpr auto mode = aurora::ShaderResourceMode::PRODUCTS;
-#endif
-        auto resources = aurora::LoadShaderResources(*bundle, info.backend, mode);
-        if (const auto *error = std::get_if<std::string>(&resources))
-            return aurora::FrameError{aurora::FrameErrorCode::INVALID_ARGUMENT, *error};
-        auto &files = std::get<aurora::ShaderResources>(resources);
         if (!files.sources)
             return aurora::FrameError{aurora::FrameErrorCode::INVALID_STATE, "Particle shader sources are unavailable"};
         aurora::ShaderTechnique technique;
@@ -114,13 +103,20 @@ namespace sky::particle {
         const auto viewInverse = stage.view.view.view.Inverse();
         params.cameraRight     = {viewInverse.v[0], viewInverse.v[1], viewInverse.v[2], 0.f};
         params.cameraUp        = {viewInverse.v[4], viewInverse.v[5], viewInverse.v[6], 0.f};
+        params.cameraPosition  = {viewInverse.v[12], viewInverse.v[13], viewInverse.v[14], stage.view.view.projection.v[15] != 0.f ? 1.f : 0.f};
+        const auto fog         = stage.medium.value_or(aurora::SceneHeightFog{});
+        params.medium          = {fog.extinction, fog.baseHeight, 1.f / fog.scaleHeight, fog.maxDistance};
+        params.mediumColor     = {fog.color.x, fog.color.y, fog.color.z, 0.f};
+        const auto volume      = aurora::PackSceneMedium(fog);
+        std::copy(volume.begin(), volume.end(), params.volume);
         aurora::FrameRasterPass pass;
-        pass.color = stage.color;
-        pass.load  = aurora::LoadOp::LOAD;
-        pass.store = aurora::StoreOp::STORE;
-        pass.depth = aurora::RasterDepthAttachment{stage.depth, aurora::LoadOp::LOAD, aurora::StoreOp::STORE, 1.f};
+        pass.profileLabel = "particle.sprites";
+        pass.color        = stage.color;
+        pass.load         = aurora::LoadOp::LOAD;
+        pass.store        = aurora::StoreOp::STORE;
+        pass.depth        = aurora::RasterDepthAttachment{stage.depth, aurora::LoadOp::LOAD, aurora::StoreOp::STORE, 1.f};
 
-        ParticleRenderPayloadReader reader(std::as_bytes(std::span{payload.bytes}));
+        ParticleRenderPayloadReader  reader(std::as_bytes(std::span{payload.bytes}));
         ParticleRenderPayloadEmitter emitter;
         while (reader.Next(emitter)) {
             if (!emitter.count || emitter.texture >= payload.resources.size())
@@ -134,7 +130,7 @@ namespace sky::particle {
             if (!spriteSampler) {
                 aurora::Sampler::Descriptor sampler;
                 sampler.addressModeU = sampler.addressModeV = sampler.addressModeW = aurora::WrapMode::CLAMP_TO_EDGE;
-                auto created = context.CreateSampler(sampler);
+                auto created                                                       = context.CreateSampler(sampler);
                 if (const auto *error = std::get_if<aurora::FrameError>(&created))
                     return *error;
                 spriteSampler = std::get<aurora::SamplerPtr>(created);
@@ -144,14 +140,30 @@ namespace sky::particle {
             draw.blend   = BlendFor(emitter.blend);
             draw.command = {6, emitter.count, 0, 0};
             draw.scissor = {{0, 0}, stage.extent};
-            draw.vertices.push_back({std::get<aurora::RasterBufferRange>(uploaded), sizeof(ParticleSpriteInstance), aurora::VertexInputRate::PER_INSTANCE});
+            draw.vertices.push_back(
+                {std::get<aurora::RasterBufferRange>(uploaded), sizeof(ParticleSpriteInstance), aurora::VertexInputRate::PER_INSTANCE});
             draw.attributes.assign(attributes.begin(), attributes.end());
             draw.depth = {true, false, aurora::CompareOp::LESS_OR_EQUAL};
             aurora::PassResourceBindings bindings(shared::GetParticleSpritePassReflection());
+            params.mediumColor.w = emitter.blend == ParticleBlendMode::ALPHA ? 0.f : emitter.blend == ParticleBlendMode::PREMULTIPLIED ? 1.f : 2.f;
             if (const auto bound = bindings.UniformData(shared::ParticleSpritePassBindings::gParticleSprite, params);
                 std::holds_alternative<aurora::FrameError>(bound))
                 return bound;
             if (const auto bound = bindings.Image(shared::ParticleSpritePassBindings::gSpriteTexture, *image);
+                std::holds_alternative<aurora::FrameError>(bound))
+                return bound;
+            if (const auto bound = bindings.Image(shared::ParticleSpritePassBindings::gParticleTransmittance, stage.mediumLighting.transmittance);
+                std::holds_alternative<aurora::FrameError>(bound))
+                return bound;
+            if (const auto bound =
+                    bindings.Image(shared::ParticleSpritePassBindings::gParticleCloudOpticalDepth, stage.mediumLighting.cloudOpticalDepth);
+                std::holds_alternative<aurora::FrameError>(bound))
+                return bound;
+            if (const auto bound =
+                    bindings.Image(shared::ParticleSpritePassBindings::gParticleMultipleScattering, stage.mediumLighting.atmosphereIncident);
+                std::holds_alternative<aurora::FrameError>(bound))
+                return bound;
+            if (const auto bound = bindings.Image(shared::ParticleSpritePassBindings::gParticleCloudScattering, stage.mediumLighting.cloudScattering);
                 std::holds_alternative<aurora::FrameError>(bound))
                 return bound;
             if (const auto bound = bindings.Sampler(shared::ParticleSpritePassBindings::gSpriteSampler, spriteSampler);

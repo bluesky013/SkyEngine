@@ -18,14 +18,14 @@ namespace sky::particle {
     };
 
     struct ParticleRenderPayloadEmitter {
-        ParticleBlendMode              blend = ParticleBlendMode::ALPHA;
-        uint32_t                       texture = 0;
-        uint32_t                       count = 0;
-        std::span<const std::byte>     instances;
+        ParticleBlendMode          blend   = ParticleBlendMode::ALPHA;
+        uint32_t                   texture = 0;
+        uint32_t                   count   = 0;
+        std::span<const std::byte> instances;
     };
 
     std::variant<aurora::RendererError, aurora::FrameExtensionPayload>
-    EncodeParticleRenderFrame(const ParticleRenderFrame &, aurora::ViewportId, std::span<const ParticleRenderTexture>);
+    EncodeParticleRenderFrame(const ParticleRenderFrame &, aurora::ViewportId, std::span<const ParticleRenderTexture>, const Uuid &view = {});
 
     std::optional<aurora::RendererError> ValidateParticleRenderPayload(const aurora::FrameExtensionPayload &, bool validateValues = false);
 
@@ -37,7 +37,7 @@ namespace sky::particle {
 
     private:
         std::span<const std::byte> bytes;
-        size_t                     offset = 0;
+        size_t                     offset    = 0;
         uint32_t                   remaining = 0;
     };
 
