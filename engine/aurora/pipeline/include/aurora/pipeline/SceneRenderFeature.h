@@ -11,6 +11,7 @@
 
 namespace sky::aurora {
     class ShaderFileSystem;
+    struct FramePacket;
     struct SceneEnvironmentQuality {
         static constexpr uint32_t MAX_IMAGE_DIMENSION     = 4096;
         static constexpr uint32_t MAX_INTEGRATION_SAMPLES = 4096;
@@ -59,4 +60,8 @@ namespace sky::aurora {
                                                                  std::shared_ptr<ShaderFileSystem> sources  = {},
                                                                  FileSystemPtr                     products = {},
                                                                  const SceneEnvironmentQuality    &quality  = {});
+    std::optional<RendererError>
+    RegisterScenePass(FramePacket &, RenderFeatureId, std::shared_ptr<ShaderFileSystem> sources = {}, FileSystemPtr products = {});
+    std::optional<RendererError> RegisterScenePass(
+        FramePacket &, RenderFeatureId, std::shared_ptr<ShaderFileSystem> sources, FileSystemPtr products, const SceneEnvironmentQuality &quality);
 } // namespace sky::aurora

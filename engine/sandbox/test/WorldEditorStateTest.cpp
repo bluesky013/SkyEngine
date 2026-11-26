@@ -1,5 +1,6 @@
 #include "WorldEditorState.h"
 #include "ReflectionTestEnvironment.h"
+#include <animation/assets/SkeletonAssetReflection.h>
 
 #include <algorithm>
 #include <animation/IAnimationInstanceControl.h>
@@ -166,6 +167,7 @@ namespace {
         const std::unique_ptr<IModule> editorModule(start(Environment::Get()));
         ASSERT_TRUE(editorModule);
         auto *context = SerializationContext::Get();
+        animation::RegisterSkeletonAssetTypes(context);
         aurora::RegisterAuroraAssetTypes(context);
         aurora::RegisterAuroraRuntimeTypes(context);
         aurora::editor::ReflectMeshCreationSettings(context);
@@ -862,8 +864,8 @@ TEST_F(RepositoryCreationTest, CreationUndoCannotDetachAnActorWithReusedUuid)
 TEST_F(WorldSkinDefaultsTest, ComponentUndoRejectsReplacementComponentAndRelatedSkeletalTarget)
 {
     AuthoringAnimationControl control;
-    WorldDocument document((root / "replacement-component.world").string());
-    SelectionService selection;
+    WorldDocument             document((root / "replacement-component.world").string());
+    SelectionService          selection;
     WorldEditorState          editor(selection, &extensions);
     editor.Bind(&document);
     editor.Create("empty");

@@ -1,7 +1,7 @@
 //
 // EditorExtensionRegistry: cross-DLL staging for plugin editor extensions.
 //
-// Plugin editor modules (e.g. Aurora.Render.Editor / Content.Views) add their EditorExtension here
+// Domain editor modules (e.g. Aurora.Render.Editor / Animation.Editor) add their EditorExtension here
 // during Init; the editor host (SandboxModule) drains it into its EditorExtensionHost before
 // RegisterAll, so loaded modules contribute asset/actor creators, actions, etc. without linking the
 // host. See docs/editor/ui-standards.md.

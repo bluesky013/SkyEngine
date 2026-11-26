@@ -14,17 +14,29 @@ sky_add_library(TARGET AudioBuilder.Static STATIC
     PUBLIC_INC
         include
     LINK_LIBS
-        Audio
+        Audio.Assets.Static
         Framework
+    PRIVATE_LINK_LIBS
         3rdParty::miniaudio
 )
 
 file(GLOB_RECURSE MODULE_SRC module/*)
 
-sky_add_library(TARGET SkyAudio.Builder SHARED
+sky_add_module(TARGET SkyAudio.Builder
     SOURCES
         ${MODULE_SRC}
     LINK_LIBS
         AudioBuilder.Static
 )
-sky_add_dependency(TARGET SkyAudio.Builder DEPENDENCIES Launcher SandboxEditor AssetTool)
+add_dependencies(SkyAudio.Builder Audio.Metadata)
+sky_add_dependency(TARGET SkyAudio.Builder DEPENDENCIES SandboxEditor AssetTool)
+
+if (SKY_BUILD_TEST)
+    file(GLOB_RECURSE TEST_FILES test/*)
+    sky_add_test(TARGET AudioBuilderTest
+        SOURCES ${TEST_FILES}
+        LIBS AudioBuilder.Static 3rdParty::googletest
+    )
+    add_dependencies(AudioBuilderTest Audio.Metadata SkyAudio.Builder)
+    sky_audio_test_modules(AudioBuilderTest Audio.Metadata SkyAudio.Builder)
+endif ()

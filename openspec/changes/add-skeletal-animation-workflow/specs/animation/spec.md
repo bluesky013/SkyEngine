@@ -133,7 +133,7 @@ The first graph version SHALL support Clip, Blend2 and Output pose nodes, bool/f
 
 ### Requirement: Deterministic graph validation and cook
 
-The Graph builder SHALL reject duplicate identities/names, unknown node types, missing or mistyped pins, multiple root outputs, missing entry state, invalid defaults/ranges and missing catalog dependencies. It SHALL emit a normalized definition and register skeleton/clip dependencies only after structural validation succeeds. The builder SHALL NOT load a World, renderer, runtime animation adaptor or Content.Adaptor. Runtime binding SHALL additionally validate exact asset contents and rig compatibility before Ready.
+The Graph builder SHALL reject duplicate identities/names, unknown node types, missing or mistyped pins, multiple root outputs, missing entry state, invalid defaults/ranges and missing catalog dependencies. It SHALL emit a normalized definition and register skeleton/clip dependencies only after structural validation succeeds. The builder SHALL consume Animation assets and SHALL NOT load a World, renderer or runtime animation adaptor. Runtime binding SHALL additionally validate exact asset contents and rig compatibility before Ready.
 
 #### Scenario: Invalid graph does not replace a product
 - **WHEN** an edited graph contains a dangling clip reference or incompatible pin
@@ -189,10 +189,10 @@ An exit-time condition SHALL identify one Clip node owned by its source state as
 
 ### Requirement: Single graph registration owner and migration
 
-The targets under engine/animation SHALL be the sole owners of the AnimationGraph handler (Animation.GraphAssets), `.graph` builder (Animation.Builder) and Graph editor (Animation.Editor). Content SHALL stop registering its placeholder graph path. Existing source UUIDs SHALL be preserved. Version-only products SHALL be rejected with a recook diagnostic; an empty old source SHALL open as an incomplete document requiring a valid output before successful cook.
+The targets under engine/animation SHALL be the sole owners of the AnimationGraph handler (Animation.GraphAssets), `.graph` builder (Animation.Builder) and Graph editor (Animation.Editor). Content SHALL own no animation handler, builder or view. Existing source UUIDs SHALL be preserved. Version-only products SHALL be rejected with a recook diagnostic; an empty old source SHALL open as an incomplete document requiring a valid output before successful cook.
 
 #### Scenario: Module load order does not select a different handler
-- **WHEN** Content and animation modules are loaded in either valid dependency order
+- **WHEN** animation runtime, builder and editor modules are loaded in any valid dependency order
 - **THEN** exactly one AnimationGraph handler and builder SHALL own the type and neither SHALL overwrite another live registration
 
 #### Scenario: Old empty graph

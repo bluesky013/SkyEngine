@@ -1,3 +1,5 @@
+> Ownership successor (2026-11-26): [refactor-animation-clip-ownership](../refactor-animation-clip-ownership/design.md) 与 [decouple-animation-skeleton-lifecycle](../decouple-animation-skeleton-lifecycle/design.md) 承接 Clip/Skeleton 职责迁移。下文现行 owner 与装载关系按后继方案同步；本 workflow 的历史记录和未完成的功能、视觉与平台验收保持不变。
+
 > Ownership update (2026-11-02): [refactor-animation-engine-ownership](../archive/2026-11-04-refactor-animation-engine-ownership/design.md) 按用户确认收拢至 engine/animation，取代 D1 原 plugin 目录/注册归属；2026-11-03 进一步将原算法与 Graph 合入 core/Animation、资产归 assets，2026-11-04 已归档；模块名和本 workflow 剩余功能验收不变。
 
 > Status (2026-11-01): **active**；owner：本 change。target 分层和模块入口已有实现；剩余多实例/CPU oracle、GPU palette/退休、Graph/Preview 和人工平台复合验收。
@@ -41,15 +43,15 @@ None.
 
 - `assets`: 持久化 generated 子身份及 owner 关系、默认导入绑定元数据，不改变源 UUID 规则。
   产品组原子发布、精确 revision 读取、generated child 按需 cook 与完成通知。
-  移除 Content 对空 Graph handler/builder 的规范所有权，Clip 继续由原模块维护。
+  Clip/Graph/Skeleton 持久化归 Animation.Assets.Static，由 Animation.GraphAssets 唯一注册；具体职责迁移由上述后继 change 承接。
 
 - `editor-assets`: 将 bool 预览占位接口扩展为 session 生命周期，Skin 提供反射只读摘要。
 
 ## Impact
 
-既有 `engine/framework` 资产链、`engine/animation`、`engine/content/{adaptor,builder,editor}`、`engine/aurora/{core,pipeline,adaptor,cook,assets}`、`engine/sandbox/{core,widgets,render,shell}`；动画集成归 `engine/animation/{core,assets,adaptor,builder,editor}` 与明确编译/加载配置。不创建 Aurora plugin，不引入新 RHI 后端或并行 Renderer，不搬迁既有目录。
+既有 `engine/framework` 资产链、`engine/animation`、`engine/content/builder`、`engine/aurora/{core,pipeline,adaptor,cook,assets}`、`engine/sandbox/{core,widgets,render,shell}`；动画集成归 `engine/animation/{core,assets,adaptor,builder,editor}` 与明确编译/加载配置。不创建 Aurora plugin，不引入新 RHI 后端或并行 Renderer；目录迁移单独归上述后继 change。
 
-`design.md` 的模块表已确认，保留旧 `Animation` Core-only 库作为现有基础，与集成实现保持独立 target。旧 Content 的空 Graph handler/builder/view 将在原位置移除注册，由动画集成模块 唯一接管 Graph；Clip/Skeleton 原 handler 保持单一归属。
+`design.md` 的模块表已确认，保留 `Animation` Core-only 库作为基础，与集成实现保持独立 target。Animation.GraphAssets 唯一拥有 Clip/Graph/Skeleton metadata，Animation.World 发布 Clip/Skeleton provider，Animation.Builder/Editor 拥有对应工具集成；Content 保留 WorldBuilder。
 
 ## Scope and status
 

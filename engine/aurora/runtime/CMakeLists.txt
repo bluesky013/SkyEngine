@@ -4,6 +4,7 @@ sky_add_module(TARGET Aurora.Metadata
     LINK_LIBS Aurora.Assets.Static Framework
 )
 sky_add_dependency(TARGET Aurora.Metadata DEPENDENCIES Launcher SandboxEditor AssetTool)
+add_dependencies(Aurora.Metadata Animation.GraphAssets)
 
 sky_add_module(TARGET Aurora.Render
     SOURCES
@@ -35,7 +36,7 @@ if (SKY_BUILD_TEST)
         WORKING_DIR $<TARGET_FILE_DIR:Aurora.Renderer.ModuleTest>)
     if (SKY_MODULE_PACKAGING STREQUAL "static")
         target_compile_definitions(Aurora.Renderer.ModuleTest PRIVATE AURORA_RENDERER_PACKAGED_STATIC)
-        target_link_libraries(Aurora.Renderer.ModuleTest Aurora.Render Aurora.Metadata)
+        target_link_libraries(Aurora.Renderer.ModuleTest Aurora.Render Aurora.Metadata Animation.GraphAssets)
     else()
         add_dependencies(Aurora.Renderer.ModuleTest Aurora.Render Aurora.Metadata)
         if (SKY_DEVELOP AND (CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR CMAKE_SYSTEM_NAME STREQUAL "Windows"))

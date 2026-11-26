@@ -81,7 +81,7 @@ def add_native_programs(project):
 def copy_consumer(binary, destination, backend=None):
     destination.mkdir(parents=True, exist_ok=True)
     shutil.copy2(binary, destination / binary.name)
-    modules = ['Aurora.Metadata', 'Aurora.Render', 'Aurora.' + {'metal': 'Metal', 'vulkan': 'Vulkan', 'd3d12': 'DX12'}[backend]] if backend else []
+    modules = ['Animation.GraphAssets', 'Aurora.Metadata', 'Aurora.Render', 'Aurora.' + {'metal': 'Metal', 'vulkan': 'Vulkan', 'd3d12': 'DX12'}[backend]] if backend else []
     extension = '.dll' if os.name == 'nt' else '.dylib' if sys.platform == 'darwin' else '.so'
     for module in modules:
         library = binary.parent / (('' if os.name == 'nt' else 'lib') + module + extension)

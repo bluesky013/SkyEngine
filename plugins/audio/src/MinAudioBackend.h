@@ -21,7 +21,10 @@ namespace sky {
         MinAudioBus(ma_engine *engine, const std::string &busName);
         ~MinAudioBus() override;
 
-        ma_sound_group *GetGroup() { return &group; }
+        ma_sound_group *GetGroup()
+        {
+            return &group;
+        }
 
     protected:
         void OnVolumeChanged(float effective) override;
@@ -33,7 +36,9 @@ namespace sky {
 
     class MinAudioListener : public AudioListener {
     public:
-        explicit MinAudioListener(ma_engine *engine) : engine(engine) {}
+        explicit MinAudioListener(ma_engine *engine) : engine(engine)
+        {
+        }
 
         void SetPosition(const Vector3 &position) override;
         void SetOrientation(const Vector3 &forward, const Vector3 &up) override;
@@ -44,19 +49,24 @@ namespace sky {
 
     class MinAudioClip : public AudioClip {
     public:
-        MinAudioClip(ma_engine *engine, const AudioClipDesc &desc);
+        explicit MinAudioClip(const AudioClipDesc &desc);
         ~MinAudioClip() override;
 
         bool Load() override;
         void Unload() override;
-        bool IsLoaded() const override { return loaded; }
+        bool IsLoaded() const override
+        {
+            return loaded;
+        }
 
-        const std::string &GetSource() const { return desc.source; }
+        const std::string &GetSource() const
+        {
+            return desc.source;
+        }
         ma_uint32 GetSoundFlags() const;
 
     private:
-        ma_engine *engine = nullptr;
-        bool       loaded = false;
+        bool loaded = false;
     };
 
     class MinAudioSource : public AudioSource {
@@ -115,16 +125,16 @@ namespace sky {
         bool OnInitDevice() override;
         void OnShutdownDevice() override;
 
-        AudioBus *CreateBusImpl(const std::string &busName) override;
+        AudioBus      *CreateBusImpl(const std::string &busName) override;
         AudioListener *CreateListenerImpl() override;
-        AudioSource *CreateSourceImpl() override;
-        AudioClip *CreateClipImpl(const AudioClipDesc &desc) override;
+        AudioSource   *CreateSourceImpl() override;
+        AudioClip     *CreateClipImpl(const AudioClipDesc &desc) override;
 
     private:
         ma_engine  engine;
         ma_context context;
-        bool       nullBackend = false;
-        bool       engineValid = false;
+        bool       nullBackend  = false;
+        bool       engineValid  = false;
         bool       contextValid = false;
     };
 

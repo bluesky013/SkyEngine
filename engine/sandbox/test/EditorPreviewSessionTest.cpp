@@ -21,6 +21,7 @@ namespace {
         {
             AssetManager::Get()->SetSourceCatalog(&catalog);
             modules = std::make_unique<ModuleManager>();
+            ASSERT_TRUE(modules->RegisterModule({"Aurora.Metadata", {"Animation.GraphAssets"}}));
             ASSERT_TRUE(modules->RegisterModule({"Aurora.Render", {"Aurora.Metadata"}}));
             ASSERT_TRUE(modules->TopoSort());
             StartArguments args;

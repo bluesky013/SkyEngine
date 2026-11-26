@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <aurora/pipeline/GlobalVariantLayout.h>
 #include <aurora/renderer/PassResourceBindings.h>
+#include <aurora/renderer/RenderCommands.h>
 #include <aurora/rhi/Device.h>
 #include <aurora/shader/ShaderFileSystem.h>
 #include <aurora/shader/ShaderTechnique.h>
@@ -1054,6 +1055,26 @@ namespace sky::aurora {
     CreateSceneRenderFeature(Name name, std::shared_ptr<ShaderFileSystem> sources, FileSystemPtr products, const SceneEnvironmentQuality &quality)
     {
         return std::make_shared<SceneRenderFeature>(name, std::move(sources), std::move(products), quality);
+    }
+    std::optional<RendererError>
+    RegisterScenePass(FramePacket &packet, RenderFeatureId id, std::shared_ptr<ShaderFileSystem> sources, FileSystemPtr products)
+    {
+        return RegisterScenePass(packet, id, std::move(sources), std::move(products), {});
+    }
+    std::optional<RendererError> RegisterScenePass(FramePacket                      &packet,
+                                                   RenderFeatureId                   id,
+                                                   std::shared_ptr<ShaderFileSystem> sources,
+                                                   FileSystemPtr                     products,
+                                                   const SceneEnvironmentQuality    &quality)
+    {
+        if (!id.IsValid())
+            return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Scene pass registration requires a feature ID"};
+        if (const auto error = ValidateSceneEnvironmentQuality(quality))
+            return error;
+        const Name name("aurora.scene");
+        packet.featureCommands.push_back(
+            RegisterRenderFeature{id, name, CreateSceneRenderFeature(name, std::move(sources), std::move(products), quality)});
+        return {};
     }
     FrameExtensionPayload
     SceneViewInput(Name feature, ViewportId output, const SceneViewSettings &settings, const SceneEnvironmentInputs &environment)

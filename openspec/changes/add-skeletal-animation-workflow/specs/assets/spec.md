@@ -65,7 +65,7 @@ The source catalog SHALL expose generated child UUID/type/owner records as metad
 
 ### Requirement: 动画资产（AnimationClip / Animation graph）
 
-Content Adaptor SHALL 保留 AnimationClipAssetData、AssetTraits<AnimationClip>、Clip handler、反射和 CreateAnimationClipFromAsset。Clip 产品 SHALL 保存版本、name/frameRate、权威 sourceFrameCount、Skeleton UUID、通道 header/bulk，并校验格式与通道。ContentReflection SHALL 只注册其拥有的 Clip 资产，不再注册空 AnimationAssetData 或 AnimationGraph handler。Graph 的 schema/handler/反射 SHALL 唯一归 engine/animation 的 Animation.GraphAssets；原资产类型字符串 AnimationGraph 与源 UUID SHALL 保持。
+Animation.Assets.Static SHALL 拥有 AnimationClipAssetData、AssetTraits<AnimationClip>、Clip 转换与验证，以及 Graph/Skeleton 持久化实现；Animation.GraphAssets SHALL 为其唯一 metadata 与 handler owner。Clip 产品 SHALL 保存版本、name/frameRate、权威 sourceFrameCount、Skeleton UUID、通道 header/bulk，并校验格式与通道。兼容函数 ContentReflection SHALL 仅注册 Clip，并由 Animation.GraphAssets 的 definition 调用一次。资产类型字符串、源 UUID、公开兼容头与产品格式 SHALL 在本轮职责迁移中保持不变。
 
 #### Scenario: 动画资产往返
 - **WHEN** 一个有效新版本 Clip 产品完成 Save/Load
@@ -76,33 +76,33 @@ Content Adaptor SHALL 保留 AnimationClipAssetData、AssetTraits<AnimationClip>
 - **THEN** loader SHALL 返回格式/recook 诊断，SHALL NOT 按新布局读取旧 payload
 
 #### Scenario: Graph owner 唯一
-- **WHEN** Content.Module 与 Animation.World 加载
-- **THEN** Content SHALL 仅提供 Clip handler，AnimationGraph SHALL 由 Animation.GraphAssets 唯一注册
+- **WHEN** Animation.World 与 Animation.Builder 加载
+- **THEN** Clip/Graph/Skeleton handler SHALL 由 Animation.GraphAssets 唯一注册，运行时与工具 SHALL 不重复注册
 
 ### Requirement: Animation builder（.clip / .graph）
 
-Content 的 AnimationBuilder SHALL 仅声明 .clip，QueryType SHALL 返回 AnimationClip 资产类型。Request SHALL 读取支持的 Clip 源版本，验证压缩前长度/原始通道、压缩后保持 sourceFrameCount，并登记 Skeleton 产品 UUID 与其真实 owner source 依赖。产品发布 SHALL 使用显式结果，失败 SHALL 不被 FinishProduct 报告为成功。Content.Builder.Module SHALL 注册 Clip builder；.graph SHALL 唯一由 Animation.Builder 提供。Content.Module SHALL 不注册任何 builder。
+Animation builder target 中的兼容类 AnimationBuilder SHALL 仅声明 .clip，QueryType SHALL 返回 AnimationClip 资产类型。Request SHALL 读取支持的 Clip 源版本，验证压缩前长度/原始通道、压缩后保持 sourceFrameCount，并登记 Skeleton 产品 UUID 与其真实 owner source 依赖。产品发布 SHALL 使用显式结果，失败 SHALL 不被 FinishProduct 报告为成功。Animation.Builder SHALL 唯一注册 Clip、Graph 与独立 Skeleton builder；Content.Builder.Module SHALL 仅注册 WorldBuilder，Animation.World SHALL 不注册任何 builder。
 
 #### Scenario: .clip 产出 AnimationClip
 - **WHEN** 构建有效 .clip 源
 - **THEN** SHALL 输出保持原始长度的压缩 Clip 并登记 Skeleton 依赖，包括 generated Skeleton 的 owner source
 
 #### Scenario: 注册 builder
-- **WHEN** Content.Builder.Module 初始化但 Animation.Builder 未加载
-- **THEN** .clip SHALL 可构建，Content SHALL 不提供 .graph 的占位成功路径
+- **WHEN** Animation.GraphAssets 与 Animation.Builder 加载但 Animation.World 未加载
+- **THEN** .clip、.graph 与 .skeleton SHALL 可构建，工具 SHALL 不启动运行时 provider
 
-#### Scenario: Graph plugin 接管
+#### Scenario: Graph builder 接管
 - **WHEN** Animation.Builder 随工具模块加载
 - **THEN** .graph SHALL 由其唯一处理，卸载或缺失时 SHALL 明确不可用而非退回旧空 Graph
 
 ### Requirement: Content 模块与 adaptor / builder 分层
 
-Content SHALL retain its existing adaptor, offline builder and runtime targets. Content.Adaptor SHALL provide Clip schema/conversion and the Clip source implementation using Animation and Framework interfaces. Content.Metadata SHALL own ContentReflection and persistent Clip handlers once per process definition. Content.Builder.Module SHALL depend on metadata and register Clip builders through RegisterMeta; it SHALL NOT depend on the runtime service. Content.Module SHALL depend on metadata and publish/revoke IAnimationClipSource in Init/Shutdown without registering reflection again. Graph schema/handlers SHALL belong to Animation.GraphAssets and Graph builders SHALL belong to Animation.Builder under engine/animation. Animation core SHALL remain independent of rendering and Framework implementation.
+Animation SHALL own Clip/Graph/Skeleton persistence in Animation.Assets.Static and source implementations in its adaptor. Animation.GraphAssets SHALL be their unique process metadata owner. Animation.Builder SHALL consume assets and Framework cook APIs without depending on World, renderer or editor runtime. Animation.World SHALL publish/revoke Clip/Skeleton source services in Init/Shutdown without repeating metadata registration or requiring Aurora.Render initialization. Content SHALL retain WorldBuilder and its offline builder module, with no Clip schema, source, builder or view ownership. Animation core SHALL remain independent of rendering and Framework implementation.
 
 #### Scenario: Offline cook without runtime service
-- **WHEN** Content.Metadata and Content.Builder.Module load without Content.Module
-- **THEN** Clip schema, handler and builder are available without starting a runtime Clip provider
+- **WHEN** Animation.GraphAssets and Animation.Builder load without Animation.World
+- **THEN** Clip/Graph/Skeleton schema, handlers and builders are available without starting runtime source providers
 
 #### Scenario: Runtime session restart
-- **WHEN** Content.Module shuts down and initializes again
-- **THEN** its service is revoked and republished while the same metadata definition remains registered
+- **WHEN** Animation.World shuts down and initializes again
+- **THEN** its Clip/Skeleton services are revoked and republished while the same metadata definition remains registered

@@ -4,13 +4,8 @@
 
 #include "MinAudioBackend.h"
 
-#include <audio/AudioClipAsset.h>
 #include <audio/AudioRegistry.h>
-#include <audio/components/AudioListenerComponent.h>
-#include <audio/components/AudioSourceComponent.h>
-#include <framework/asset/AssetManager.h>
 #include <framework/interface/IModule.h>
-#include <framework/serialization/SerializationContext.h>
 
 #include <core/logger/Logger.h>
 
@@ -34,33 +29,32 @@ namespace sky {
         AudioModule()           = default;
         ~AudioModule() override = default;
 
-        void RegisterMeta() override
-        {
-            auto *context = SerializationContext::Get();
-            AudioRegistry::Reflect(context);
-            AudioSourceComponent::Reflect(context);
-            AudioListenerComponent::Reflect(context);
-
-            AssetManager::Get()->RegisterAssetHandler<AudioClip>();
-        }
-
         bool Init(const StartArguments &args) override
         {
-            return true;
-        }
-
-        void Start() override
-        {
+            if (registered) {
+                return true;
+            }
+            if (AudioRegistry::Get()->HasBackend()) {
+                return false;
+            }
             AudioRegistry::Get()->Register(new MinAudioFactory());
+            registered = true;
             if (!AudioRegistry::Get()->CreateEngine()) {
                 LOG_W(TAG, "Audio engine unavailable, audio runs in silent mode.");
             }
+            return true;
         }
 
         void Shutdown() override
         {
-            AudioRegistry::Get()->UnRegister();
+            if (registered) {
+                AudioRegistry::Get()->UnRegister();
+                registered = false;
+            }
         }
+
+    private:
+        bool registered = false;
     };
 
 } // namespace sky

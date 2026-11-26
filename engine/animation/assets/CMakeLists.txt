@@ -1,15 +1,18 @@
-file(GLOB_RECURSE ASSET_HEADERS include/*)
-sky_add_library(TARGET Animation.GraphAssets.Static STATIC
-    SOURCES
-        src/AnimationComponentData.cpp
-        src/GraphAsset.cpp
-        src/GraphSource.cpp
-        ${ASSET_HEADERS}
+file(GLOB_RECURSE ASSET_FILES src/* include/*)
+sky_add_library(TARGET Animation.Assets.Static STATIC
+    SOURCES ${ASSET_FILES}
     PUBLIC_INC include
     LINK_LIBS Animation Framework
 )
 sky_add_module(TARGET Animation.GraphAssets
     SOURCES module/GraphAssetsModule.cpp
-    LINK_LIBS Animation.GraphAssets.Static
+    LINK_LIBS Animation.Assets.Static
 )
 sky_add_dependency(TARGET Animation.GraphAssets DEPENDENCIES Launcher SandboxEditor AssetTool)
+if (SKY_BUILD_TEST)
+    file(GLOB_RECURSE TEST_FILES test/*)
+    sky_add_test(TARGET Animation.AssetsTest
+        SOURCES ${TEST_FILES}
+        LIBS Animation.Assets.Static 3rdParty::googletest
+    )
+endif ()

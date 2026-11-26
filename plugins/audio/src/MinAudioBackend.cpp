@@ -14,11 +14,11 @@ namespace sky {
         ma_attenuation_model ToMaAttenuation(AttenuationModel model)
         {
             switch (model) {
-                case AttenuationModel::None:        return ma_attenuation_model_none;
-                case AttenuationModel::Linear:      return ma_attenuation_model_linear;
-                case AttenuationModel::Exponential: return ma_attenuation_model_exponential;
-                case AttenuationModel::Inverse:
-                default:                            return ma_attenuation_model_inverse;
+            case AttenuationModel::None: return ma_attenuation_model_none;
+            case AttenuationModel::Linear: return ma_attenuation_model_linear;
+            case AttenuationModel::Exponential: return ma_attenuation_model_exponential;
+            case AttenuationModel::Inverse:
+            default: return ma_attenuation_model_inverse;
             }
         }
     } // namespace
@@ -61,7 +61,7 @@ namespace sky {
         ma_engine_listener_set_world_up(engine, 0, up.x, up.y, up.z);
     }
 
-    MinAudioClip::MinAudioClip(ma_engine *engine, const AudioClipDesc &desc) : engine(engine)
+    MinAudioClip::MinAudioClip(const AudioClipDesc &desc)
     {
         this->desc = desc;
     }
@@ -82,7 +82,7 @@ namespace sky {
         ma_result result = MA_ERROR;
         if (HasEncodedData()) {
             const auto &bytes = GetEncodedData();
-            result = ma_decoder_init_memory(bytes.data(), bytes.size(), &config, &decoder);
+            result            = ma_decoder_init_memory(bytes.data(), bytes.size(), &config, &decoder);
         } else if (!desc.source.empty()) {
             result = ma_decoder_init_file(desc.source.c_str(), &config, &decoder);
         } else {
@@ -119,7 +119,9 @@ namespace sky {
         return desc.loadMode == AudioLoadMode::Streaming ? MA_SOUND_FLAG_STREAM : MA_SOUND_FLAG_DECODE;
     }
 
-    MinAudioSource::MinAudioSource(ma_engine *engine) : engine(engine) {}
+    MinAudioSource::MinAudioSource(ma_engine *engine) : engine(engine)
+    {
+    }
 
     MinAudioSource::~MinAudioSource()
     {
@@ -143,7 +145,7 @@ namespace sky {
         ma_sound_group *group = bus != nullptr ? bus->GetGroup() : nullptr;
 
         if (clip->HasEncodedData()) {
-            const auto &bytes = clip->GetEncodedData();
+            const auto       &bytes  = clip->GetEncodedData();
             ma_decoder_config config = ma_decoder_config_init(ma_format_f32, 0, 0);
             if (ma_decoder_init_memory(bytes.data(), bytes.size(), &config, &decoder) != MA_SUCCESS) {
                 LOG_W(TAG, "Failed to decode embedded audio data.");
@@ -296,7 +298,9 @@ namespace sky {
         ApplyState();
     }
 
-    MinAudioEngine::MinAudioEngine(bool useNullBackend) : nullBackend(useNullBackend) {}
+    MinAudioEngine::MinAudioEngine(bool useNullBackend) : nullBackend(useNullBackend)
+    {
+    }
 
     MinAudioEngine::~MinAudioEngine()
     {
@@ -321,7 +325,7 @@ namespace sky {
                 LOG_W(TAG, "Failed to init miniaudio null context.");
                 return false;
             }
-            contextValid  = true;
+            contextValid    = true;
             config.pContext = &context;
         }
 
@@ -363,7 +367,7 @@ namespace sky {
 
     AudioClip *MinAudioEngine::CreateClipImpl(const AudioClipDesc &desc)
     {
-        return new MinAudioClip(&engine, desc);
+        return new MinAudioClip(desc);
     }
 
 } // namespace sky

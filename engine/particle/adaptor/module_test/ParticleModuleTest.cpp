@@ -8,7 +8,6 @@ using namespace sky;
 TEST(ParticleModules, WorldSubsystemRegistersAndUnregisters)
 {
     auto manager = std::make_unique<ModuleManager>();
-    manager->RegisterModule({"Content.Module", {"Content.Metadata"}});
     manager->RegisterModule({"Particle.Assets", {}});
     manager->RegisterModule({"Particle.World", {"Particle.Assets"}});
     manager->TopoSort();
@@ -17,7 +16,7 @@ TEST(ParticleModules, WorldSubsystemRegistersAndUnregisters)
     ASSERT_TRUE(manager->LoadModules(arguments));
     manager->StartModules();
     ASSERT_TRUE(WorldSubSystemRegistry::Get().IsRegistered(Name("Particle")));
-    auto world = WorldPtr(World::CreateWorld());
+    auto      world = WorldPtr(World::CreateWorld());
     WorldDesc desc;
     desc.subSystems.push_back({Name("Particle"), {}, true});
     ASSERT_TRUE(world->Build(desc));
@@ -26,4 +25,3 @@ TEST(ParticleModules, WorldSubsystemRegistersAndUnregisters)
     ASSERT_TRUE(manager->UnLoadModules());
     EXPECT_FALSE(WorldSubSystemRegistry::Get().IsRegistered(Name("Particle")));
 }
-

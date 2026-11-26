@@ -2,11 +2,9 @@
 // Aurora runtime service assembly and module entry points.
 //
 
-#include <aurora/adaptor/AnimationSkeletonSource.h>
 #include <aurora/adaptor/AuroraModule.h>
 #include <aurora/adaptor/AuroraReflection.h>
-#include <core/logger/Logger.h>
-#include <framework/interface/Interface.h>
+#include <framework/interface/IModule.h>
 #include <framework/serialization/SerializationContext.h>
 
 namespace sky::aurora {
@@ -26,18 +24,7 @@ namespace sky::aurora {
         {
             if (initialized)
                 return true;
-            auto *service = Interface<IAnimationSkeletonSource>::Get();
-            if (service->GetApi()) {
-                LOG_E("AuroraRuntime", "Skeleton source already has a registration owner");
-                return false;
-            }
-            skeletonSource = CreateAnimationSkeletonSource();
-            if (!skeletonSource) {
-                LOG_E("AuroraRuntime", "Skeleton source initialization failed");
-                return false;
-            }
-            service->Register(*skeletonSource);
-            if (!renderer.Init(args)) {
+            if (!host.Init(args)) {
                 Shutdown();
                 return false;
             }
@@ -47,29 +34,23 @@ namespace sky::aurora {
 
         void Start() override
         {
-            renderer.Start();
+            host.Start();
         }
 
         void Tick(float delta) override
         {
-            renderer.Tick(delta);
+            host.Tick(delta);
         }
 
         void Shutdown() override
         {
-            auto *service = Interface<IAnimationSkeletonSource>::Get();
-            if (skeletonSource && service->GetApi() == skeletonSource.get())
-                service->UnRegister();
-            // Stop new requests before draining the host and releasing the source.
-            renderer.Shutdown();
-            skeletonSource.reset();
+            host.Shutdown();
             initialized = false;
         }
 
     private:
-        AuroraModule                              renderer;
-        std::unique_ptr<IAnimationSkeletonSource> skeletonSource;
-        bool                                      initialized = false;
+        AuroraModule host;
+        bool         initialized = false;
     };
 } // namespace sky::aurora
 

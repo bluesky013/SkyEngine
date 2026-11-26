@@ -31,7 +31,7 @@ TEST(WeatherModules, ProcessMetadataSurvivesManagerReplacementAndLiveSessionShut
         ModuleManager manager;
         ASSERT_TRUE(manager.RegisterModule({"Weather.Metadata", {}}));
         ASSERT_TRUE(manager.RegisterModule({"Weather.World", {"Weather.Metadata"}}));
-        ASSERT_TRUE(manager.RegisterModule({"Aurora.Metadata", {}}));
+        ASSERT_TRUE(manager.RegisterModule({"Aurora.Metadata", {"Animation.GraphAssets"}}));
         ASSERT_TRUE(manager.RegisterModule({"Aurora.Render", {"Aurora.Metadata"}}));
         ASSERT_TRUE(manager.RegisterModule({"Weather.Render", {"Weather.Metadata", "Aurora.Render"}}));
 #if WEATHER_TEST_PARTICLE

@@ -1,3 +1,5 @@
+> Ownership successor (2026-11-26): [refactor-animation-clip-ownership](../refactor-animation-clip-ownership/design.md) 与 [decouple-animation-skeleton-lifecycle](../decouple-animation-skeleton-lifecycle/design.md) 承接 Clip/Skeleton 职责迁移。下列历史证据及勾选状态保持不变；结构迁移不替代本 workflow 剩余功能、视觉或平台验收。
+
 > Status (2026-11-01): **active**；owner：本 change。target 分层和模块入口已有实现；剩余多实例/CPU oracle、GPU palette/退休、Graph/Preview 和人工平台复合验收。
 
 Status: applying；2026-10-24 用户以 `apply` 确认严格 review 后的 D1 模块、装载和首版范围。只勾选已实施并验证的任务；提交与 archive 仍需单独确认。
@@ -29,7 +31,7 @@ Status: applying；2026-10-24 用户以 `apply` 确认严格 review 后的 D1 �
 ## 2. 动画 feature 模块与消费方接口
 
 - [ ] 2.1 Graph 已合入 Animation core，assets、World adaptor、Builder、Editor 的独立 target/开关已有实现（`engine/CMakeLists.txt` 与 `engine/animation/*/CMakeLists.txt`）；待按已批准 D1 完成全依赖图审计，确认无 engine -> plugin、core -> adaptor/editor/builder，不能把“存在 target”当作完整验收。
-- [x] 2.2 在 engine/animation 定义 Clip/Skeleton source 接口及状态/诊断数据；在现有 Content/Aurora provider 中实现，沿 AssetManager 请求而非另建 loader。
+- [x] 2.2 在 engine/animation 定义 Clip/Skeleton source 接口及状态/诊断数据；在现有 Content/Aurora provider 中实现，沿 AssetManager 请求而非另建 loader。（原实现记录保留；2026-11-26 后继结构 change 将两个 provider 迁至 Animation adaptor，由 Animation.World 会话拥有。）
 - [x] 2.3 在 Aurora renderer 接口定义 ISkeletalPoseSource；由 World adaptor 实现，明确 main-thread 查询、World/Actor generation 和 owned result。
 - [ ] 2.4 game/editor/cook 模块入口和实际依赖已有配置（`configs/modules_game.json`、`configs/modules_editor.json`、`tools/asset_tool/main.cpp`）；待验证插件关闭、无 editor 构建、provider 缺失及合法装载顺序，保留未勾选。
 - [x] 2.5 为共享注册表采用 Singleton；每份反射数据由唯一 owner 在进程内注册一次，禁止 Once/查表跳过/scratchNode 吞重。实施 provider 注册/撤销及任务 drain，验证关闭 World 和模块会话后不留失效回调和借用。原代码 lease 方案已由 `remove-module-code-leases` 的进程常驻 DLL 契约替代，实际对象保活不变。（2026-10-25 唯一 owner 方案获批并实施；Framework 205/205、真实模块重载/窗口回归 2/2 通过，详见 refactor-process-owned-reflection。）
@@ -74,7 +76,7 @@ Status: applying；2026-10-24 用户以 `apply` 确认严格 review 后的 D1 �
 - [x] 6.2 实现 Clip/Blend2/Output 与 bool/float 描述符、纯结构校验；区分 pose 环和合法 state 循环，拒绝共享有状态节点及嵌套/多状态机。
 - [x] 6.3 实现规范化 Graph cooked 定义与序列化，包含控制数据、依赖及 node 诊断映射；往返后无需 source 运行。
 - [x] 6.4 实现 Animation.Graph builder 的 catalog 依赖校验/登记和失败不发布；不加载 Content.Adaptor、World 或 renderer。
-- [ ] 6.5 在原 Content 文件移除空 Graph handler、`.graph` builder 分支/扩展和 view 注册；由 Animation.GraphAssets/Builder 唯一接管，验证装载顺序及缺动画集成模块时明确不可用。
+- [ ] 6.5 在原 Content 文件移除空 Graph handler、`.graph` builder 分支/扩展和 view 注册；由 Animation.GraphAssets/Builder 唯一接管，验证装载顺序及缺动画集成模块时明确不可用。（职责迁移由页首后继 change 承接；资产与开发 Builder 独立于 World 开关，缺失对应资产/工具模块时仍须明确不可用。本项复合验收保持未完成。）
 - [x] 6.6 实现旧空 Graph source 的编辑迁移、旧产品 recook 诊断、source UUID 保持；覆盖无输出/坏节点/缺资产的负例。
 
 ## 7. Graph 实例与状态控制

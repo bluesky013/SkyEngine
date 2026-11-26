@@ -1,4 +1,6 @@
+#include <animation/assets/ClipAssetReflection.h>
 #include <animation/assets/GraphAsset.h>
+#include <animation/assets/SkeletonAssetReflection.h>
 #include <framework/interface/IModule.h>
 #include <framework/serialization/SerializationContext.h>
 
@@ -7,7 +9,9 @@ namespace sky::animation {
     public:
         void RegisterMeta() override
         {
+            ContentReflection(SerializationContext::Get());
             RegisterGraphAssets(SerializationContext::Get());
+            RegisterSkeletonAssetTypes(SerializationContext::Get());
         }
     };
 } // namespace sky::animation

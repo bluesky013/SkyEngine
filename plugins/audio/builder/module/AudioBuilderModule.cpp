@@ -1,11 +1,13 @@
 //
-// Audio builder module: registers the audio asset builder with the framework
-// offline builder. Owned by the audio subsystem, not by any renderer.
+// Created on 2026/09/21.
 //
 
 #include <builder/audio/AudioBuilder.h>
+#include <framework/application/ModuleManager.h>
 #include <framework/asset/AssetBuilderManager.h>
 #include <framework/interface/IModule.h>
+#include <framework/interface/ISystem.h>
+#include <framework/interface/Interface.h>
 
 namespace sky::builder {
 
@@ -19,15 +21,13 @@ namespace sky::builder {
             AssetBuilderManager::Get()->RegisterBuilder(new AudioBuilder());
         }
 
-        bool Init(const StartArguments &args) override
+        bool Init(const StartArguments &) override
         {
-            return true;
-        }
-
-        void Tick(float delta) override
-        {
+            const auto *system  = Interface<ISystemNotify>::Get()->GetApi();
+            const auto *manager = system ? system->GetModuleManager() : nullptr;
+            return manager && manager->IsModuleInitialized("Audio.Metadata");
         }
     };
 
 } // namespace sky::builder
-REGISTER_MODULE(sky::builder::AudioBuilderModule)
+REGISTER_MODULE_TAGGED(sky::builder::AudioBuilderModule)

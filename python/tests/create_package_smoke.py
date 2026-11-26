@@ -34,8 +34,8 @@ def main(argv=None):
     (project / 'configs/modules_game.json').write_text(json.dumps({
         'modules': [
             {'name': 'Aurora.Render', 'dependencies': ['Aurora.Metadata']},
-            {'name': 'Content.Module', 'dependencies': ['Content.Metadata']},
-            {'name': identifier + 'Module', 'dependencies': ['Aurora.Render', 'Content.Module']},
+            {'name': 'Aurora.Metadata', 'dependencies': ['Animation.GraphAssets']},
+            {'name': identifier + 'Module', 'dependencies': ['Aurora.Render']},
         ]
     }, indent=2) + '\n', encoding='utf-8')
     (project / 'configs/package_smoke.json').write_text(json.dumps({

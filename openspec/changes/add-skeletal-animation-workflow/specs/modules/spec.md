@@ -2,8 +2,8 @@
 
 ### Requirement: Shared metadata module consumers
 
-Aurora.Metadata, Content.Metadata and Animation.GraphAssets SHALL own their shared reflection and persistent asset handlers. Runtime, builder and editor modules SHALL declare dependencies on the matching owner. Content.Module SHALL publish the Clip source service through Init/Shutdown and SHALL NOT call ContentReflection. Builder registration SHALL have one process definition owner and retain its callback code; runtime sessions SHALL NOT repeat registration.
+Animation.GraphAssets SHALL uniquely own Clip/Graph/Skeleton reflection and persistent asset handlers. Aurora.Metadata SHALL own the remaining Aurora asset metadata and declare its Animation.GraphAssets dependency. Runtime, builder and editor modules SHALL declare dependencies on their metadata owner. Animation.World SHALL publish and revoke the Clip/Skeleton source services through Init/Shutdown without repeating metadata registration. Animation.Builder SHALL register its Clip/Graph/Skeleton builders once per process definition; Content.Builder.Module SHALL retain only WorldBuilder. Runtime sessions SHALL NOT repeat builder registration.
 
-#### Scenario: Content runtime and cook coexist
-- **WHEN** Content.Module and Content.Builder.Module load in one process
-- **THEN** Content.Metadata registers the shared Clip schema and handler once, while the builder module registers its builder once through RegisterMeta
+#### Scenario: Animation runtime and cook coexist
+- **WHEN** Animation.World and Animation.Builder load in one process
+- **THEN** Animation.GraphAssets registers the shared Clip/Graph/Skeleton schema and handlers once, while Animation.Builder registers its builders once through RegisterMeta

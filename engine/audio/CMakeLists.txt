@@ -1,27 +1,18 @@
-set(CURRENT_FOLDER Engine)
+set(CURRENT_FOLDER Engine/Audio)
 
-file(GLOB_RECURSE SRC_FILES src/*)
-file(GLOB_RECURSE INC_FILES include/*)
-file(GLOB_RECURSE TEST_FILES test/*)
+function(sky_audio_test_modules target)
+    if (SKY_MODULE_PACKAGING STREQUAL "static")
+        get_property(_all_modules GLOBAL PROPERTY SKY_STATIC_MODULE_TARGETS)
+        set_property(GLOBAL PROPERTY SKY_STATIC_MODULE_TARGETS "${ARGN}")
+        set(_registration "${CMAKE_CURRENT_BINARY_DIR}/${target}StaticModules.cpp")
+        sky_generate_static_modules("${_registration}")
+        set_property(GLOBAL PROPERTY SKY_STATIC_MODULE_TARGETS "${_all_modules}")
+        target_sources(${target} PRIVATE "${_registration}")
+        target_link_libraries(${target} ${ARGN})
+        target_compile_definitions(${target} PRIVATE SKY_AUDIO_TEST_STATIC_MODULES=1)
+    endif ()
+endfunction()
 
-sky_add_library(TARGET Audio STATIC
-    SOURCES
-        ${SRC_FILES}
-        ${INC_FILES}
-    PRIVATE_INC
-        src
-    PUBLIC_INC
-        include
-    LINK_LIBS
-        Framework
-)
-
-if (SKY_BUILD_TEST)
-    sky_add_test(TARGET AudioTest
-        SOURCES
-            ${TEST_FILES}
-        LIBS
-            Audio
-            3rdParty::googletest
-            )
-endif ()
+add_subdirectory(core)
+add_subdirectory(assets)
+add_subdirectory(adaptor)

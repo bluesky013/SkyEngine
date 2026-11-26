@@ -17,6 +17,7 @@ sky_add_library(TARGET AudioBackend.Static STATIC
         src
     LINK_LIBS
         Audio
+    PRIVATE_LINK_LIBS
         3rdParty::miniaudio
 )
 
@@ -28,9 +29,13 @@ sky_add_module(TARGET AudioModule
     LINK_LIBS
         AudioBackend.Static
         Framework
+    PRIVATE_LINK_LIBS
+        3rdParty::miniaudio
 )
 
-add_subdirectory(builder)
+if (SKY_DEVELOP)
+    add_subdirectory(builder)
+endif ()
 
 sky_plugin_apply_target_dependencies(CONFIG "${CMAKE_CURRENT_LIST_DIR}/plugin.json")
 
@@ -43,9 +48,17 @@ if (SKY_BUILD_TEST)
             ${CMAKE_CURRENT_SOURCE_DIR}/src
         LIBS
             AudioBackend.Static
+            Audio.World.Static
+            Framework
+            3rdParty::miniaudio
             3rdParty::googletest
         WORKING_DIR
             $<TARGET_FILE_DIR:AudioModule>
         )
-    add_dependencies(AudioBackendTest AudioModule)
+    add_dependencies(AudioBackendTest AudioModule Audio.Metadata Audio.World)
+    set(_audio_test_modules AudioModule Audio.Metadata Audio.World)
+    if (TARGET SkyAudio.Builder)
+        list(APPEND _audio_test_modules SkyAudio.Builder)
+    endif ()
+    sky_audio_test_modules(AudioBackendTest ${_audio_test_modules})
 endif ()

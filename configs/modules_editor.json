@@ -1,14 +1,26 @@
 {
   "modules": [
     {
+      "name": "Aurora.Metadata",
+      "dependencies": [
+        "Animation.GraphAssets"
+      ]
+    },
+    {
       "name": "SoftBody.Builder",
       "buildOption": "SKY_BUILD_SOFTBODY",
-      "dependencies": ["SoftBody.Assets", "Aurora.Cook"]
+      "dependencies": [
+        "SoftBody.Assets",
+        "Aurora.Cook"
+      ]
     },
     {
       "name": "SoftBody.Editor",
       "buildOption": "SKY_BUILD_SOFTBODY",
-      "dependencies": ["SoftBody.Assets", "Aurora.Render.Editor"]
+      "dependencies": [
+        "SoftBody.Assets",
+        "Aurora.Render.Editor"
+      ]
     },
     {
       "name": "SoftBody.Assets",
@@ -18,7 +30,10 @@
     {
       "name": "SoftBody.World",
       "buildOption": "SKY_BUILD_SOFTBODY",
-      "dependencies": ["SoftBody.Assets", "Animation.World"]
+      "dependencies": [
+        "SoftBody.Assets",
+        "Animation.World"
+      ]
     },
     {
       "name": "JoltPhysics.Builder",
@@ -28,16 +43,8 @@
       ]
     },
     {
-      "name": "Content.Module",
-      "dependencies": [
-        "Content.Metadata"
-      ]
-    },
-    {
       "name": "Content.Builder.Module",
-      "dependencies": [
-        "Content.Metadata"
-      ]
+      "dependencies": []
     },
     {
       "name": "Aurora.Render",
@@ -63,22 +70,17 @@
       ]
     },
     {
-      "name": "Content.Views",
-      "dependencies": [
-        "Content.Metadata"
-      ]
-    },
-    {
       "name": "SandboxModule",
       "dependencies": [
         "Aurora.Render",
         "Aurora.ShaderCompiler",
         "Aurora.Render.Editor",
-        "Content.Views",
-        "Content.Builder.Module"
+        "Content.Builder.Module",
+        "Animation.Builder"
       ],
       "optionalDependencies": [
-        "RecastNavigation.Editor"
+        "RecastNavigation.Editor",
+        "Animation.Editor"
       ]
     },
     {
@@ -100,14 +102,11 @@
       "name": "Animation.World",
       "buildOption": "SKY_BUILD_ANIMATION",
       "dependencies": [
-        "Animation.GraphAssets",
-        "Content.Module",
-        "Aurora.Render"
+        "Animation.GraphAssets"
       ]
     },
     {
       "name": "Animation.Builder",
-      "buildOption": "SKY_BUILD_ANIMATION",
       "dependencies": [
         "Animation.GraphAssets"
       ]
@@ -118,8 +117,7 @@
       "dependencies": [
         "Animation.GraphAssets",
         "Animation.World",
-        "Aurora.Render.Editor",
-        "Content.Views"
+        "Aurora.Render.Editor"
       ]
     },
     {
@@ -216,6 +214,31 @@
         "Weather.Metadata",
         "Weather.World",
         "Particle.World"
+      ]
+    },
+    {
+      "name": "AudioModule",
+      "buildOption": "SKY_BUILD_AUDIO",
+      "dependencies": []
+    },
+    {
+      "name": "Audio.Metadata",
+      "dependencies": []
+    },
+    {
+      "name": "Audio.World",
+      "dependencies": [
+        "Audio.Metadata"
+      ],
+      "optionalDependencies": [
+        "AudioModule"
+      ]
+    },
+    {
+      "name": "SkyAudio.Builder",
+      "buildOption": "SKY_BUILD_AUDIO",
+      "dependencies": [
+        "Audio.Metadata"
       ]
     }
   ]

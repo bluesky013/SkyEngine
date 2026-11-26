@@ -12,6 +12,7 @@
 #include <aurora/adaptor/renderer/IRuntimeSceneSource.h>
 #include <aurora/adaptor/renderer/RenderSceneBridge.h>
 #include <aurora/adaptor/renderer/SceneAssetSource.h>
+#include <aurora/pipeline/SceneRenderFeature.h>
 #include <aurora/renderer/RendererProvider.h>
 #include <aurora/shader/ShaderFileSystem.h>
 #include <aurora/shader/ShaderUsage.h>
@@ -20,6 +21,7 @@
 #include <core/logger/Logger.h>
 #include <core/name/Name.h>
 #include <framework/asset/AssetManager.h>
+#include <framework/interface/IModule.h>
 #include <framework/interface/ISystem.h>
 #include <framework/interface/Interface.h>
 #include <framework/platform/PlatformBase.h>

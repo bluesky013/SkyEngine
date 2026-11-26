@@ -45,5 +45,5 @@ if (SKY_BUILD_TEST)
             Framework
             3rdParty::googletest
     )
-    add_dependencies(Particle.ModuleTest Particle.Assets Particle.World Content.Module Content.Metadata)
+    add_dependencies(Particle.ModuleTest Particle.Assets Particle.World)
 endif ()

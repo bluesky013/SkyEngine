@@ -31,9 +31,14 @@
 #include <gtest/gtest.h>
 #include <span>
 #include <string_view>
+#include <type_traits>
 
 using namespace sky;
 using namespace sky::aurora;
+
+static_assert(!std::is_base_of_v<IModule, AuroraModule>);
+static_assert(std::is_base_of_v<IWindowEvent, AuroraModule>);
+static_assert(std::is_base_of_v<ILauncherSceneSource, AuroraModule>);
 
 namespace {
     struct HostTrace {

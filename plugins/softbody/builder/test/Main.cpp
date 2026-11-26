@@ -1,3 +1,4 @@
+#include <animation/assets/SkeletonAssetReflection.h>
 #include <aurora/adaptor/assets/AuroraAssetReflection.h>
 #include <aurora/cook/mesh/AuroraMeshBuilder.h>
 #include <framework/asset/AssetBuilderManager.h>
@@ -9,6 +10,7 @@
 int main(int argc, char **argv)
 {
     testing::InitGoogleTest(&argc, argv);
+    sky::animation::RegisterSkeletonAssetTypes(sky::SerializationContext::Get());
     sky::aurora::RegisterAuroraAssetTypes(sky::SerializationContext::Get());
     sky::softbody::RegisterSoftBodyAssets();
     sky::AssetBuilderManager::Get()->RegisterBuilder(new sky::aurora::AuroraMeshBuilder());

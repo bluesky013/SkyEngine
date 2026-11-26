@@ -10,7 +10,6 @@
 #include <aurora/adaptor/assets/MaterialInstanceAsset.h>
 #include <aurora/adaptor/assets/MaterialReflection.h>
 #include <aurora/adaptor/assets/MeshAsset.h>
-#include <aurora/adaptor/assets/SkeletonAsset.h>
 #include <aurora/adaptor/assets/SkinAsset.h>
 #include <aurora/adaptor/components/AuroraComponentData.h>
 #include <core/hash/Fnv1a.h>
@@ -56,10 +55,6 @@ namespace sky::aurora {
             .BinLoad<&sky::aurora::MeshAssetData::Load>()
             .BinSave<&sky::aurora::MeshAssetData::Save>();
 
-        context->Register<sky::aurora::SkeletonAssetData>("SkeletonAssetData")
-            .BinLoad<&sky::aurora::SkeletonAssetData::Load>()
-            .BinSave<&sky::aurora::SkeletonAssetData::Save>();
-
         context->Register<sky::aurora::SkinAssetData>("SkinAssetData")
             .BinLoad<&sky::aurora::SkinAssetData::Load>()
             .BinSave<&sky::aurora::SkinAssetData::Save>();
@@ -80,7 +75,6 @@ namespace sky::aurora {
 
         auto *manager = AssetManager::Get();
         manager->RegisterAssetHandler<sky::aurora::Mesh>();
-        manager->RegisterAssetHandler<sky::Skeleton>();
         manager->RegisterAssetHandler<sky::aurora::Skin>();
         manager->RegisterAssetHandler<sky::aurora::Material>();
         manager->RegisterAssetHandler<sky::aurora::MaterialInstance>();

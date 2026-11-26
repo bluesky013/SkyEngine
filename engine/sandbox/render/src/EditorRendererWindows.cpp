@@ -14,6 +14,7 @@
 #include <aurora/adaptor/renderer/SceneExtensionRetirementQueue.h>
 #include <aurora/adaptor/renderer/SceneRenderExtensionSourceRegistry.h>
 #include <aurora/pipeline/SceneHighlight.h>
+#include <aurora/pipeline/SceneRenderFeature.h>
 #include <aurora/shader/IShaderCompiler.h>
 #include <cmath>
 #include <core/logger/Logger.h>

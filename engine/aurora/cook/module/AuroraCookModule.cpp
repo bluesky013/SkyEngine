@@ -10,7 +10,6 @@
 #include <aurora/cook/material/AuroraMaterialInstanceBuilder.h>
 #include <aurora/cook/mesh/AuroraMeshBuilder.h>
 #include <aurora/cook/mesh/MeshAuthoringCompiler.h>
-#include <aurora/cook/skeleton/AuroraSkeletonBuilder.h>
 #include <framework/asset/AssetBuilderManager.h>
 #include <framework/interface/IModule.h>
 #include <framework/serialization/SerializationContext.h>
@@ -52,7 +51,6 @@ namespace sky::aurora {
         AssetBuilderManager::Get()->RegisterBuilder(new AuroraMaterialBuilder());
         AssetBuilderManager::Get()->RegisterBuilder(new AuroraMaterialInstanceBuilder());
         AssetBuilderManager::Get()->RegisterBuilder(new AuroraLodGroupBuilder());
-        AssetBuilderManager::Get()->RegisterBuilder(new AuroraSkeletonBuilder());
     }
 
     bool AuroraCookModule::Init(const StartArguments &args)

@@ -1,5 +1,6 @@
 #include "SceneAssetFixtures.h"
 #include <animation/IAnimationSkeletonSource.h>
+#include <animation/assets/SkeletonAssetReflection.h>
 #include <array>
 
 #include <aurora/adaptor/assets/AuroraAssetReflection.h>
@@ -9,6 +10,7 @@
 #include <aurora/adaptor/renderer/RendererHost.h>
 #include <aurora/adaptor/renderer/SceneAssetSource.h>
 #include <aurora/pipeline/SceneHighlight.h>
+#include <aurora/pipeline/SceneRenderFeature.h>
 #include <aurora/rdg/DeviceFrameContext.h>
 #include <aurora/rdg/FrameBindings.h>
 #include <aurora/rdg/FrozenFrameGraph.h>
@@ -57,6 +59,7 @@ extern "C" IModule *sky_module_create_Aurora_Render_Contract();
 #elif defined(AURORA_RENDERER_PACKAGED_STATIC)
 extern "C" IModule *sky_module_create_Aurora_Render();
 extern "C" IModule *sky_module_create_Aurora_Metadata();
+extern "C" IModule *sky_module_create_Animation_GraphAssets();
 #endif
 
 namespace {
@@ -66,6 +69,7 @@ namespace {
     class MetadataFixture final : public IModule {
         void RegisterMeta() override
         {
+            animation::RegisterSkeletonAssetTypes(SerializationContext::Get());
             RegisterAuroraAssetTypes(SerializationContext::Get());
         }
     };
@@ -75,9 +79,11 @@ namespace {
 #if defined(AURORA_RENDERER_STATIC_FIXTURE)
         manager.AddStaticModule("Aurora.Metadata", [&] { return std::make_unique<MetadataFixture>(); });
 #elif defined(AURORA_RENDERER_PACKAGED_STATIC)
+        manager.AddStaticModule("Animation.GraphAssets", [&] { return std::unique_ptr<IModule>(sky_module_create_Animation_GraphAssets()); });
         manager.AddStaticModule("Aurora.Metadata", [&] { return std::unique_ptr<IModule>(sky_module_create_Aurora_Metadata()); });
+        manager.RegisterModule({"Aurora.Metadata", {"Animation.GraphAssets"}});
 #else
-        manager.RegisterModule({"Aurora.Metadata", {}});
+        manager.RegisterModule({"Aurora.Metadata", {"Animation.GraphAssets"}});
 #endif
         manager.RegisterModule({"Aurora.Render", {"Aurora.Metadata"}});
     }
@@ -117,33 +123,24 @@ namespace {
     };
 } // namespace
 
-TEST(RendererModule, SkeletonSourceWithdrawsWhileOwnedRequestsRemainUsable)
+TEST(RendererModule, DoesNotPublishAnimationSources)
 {
     auto *skeletons = Interface<IAnimationSkeletonSource>::Get();
     ASSERT_EQ(skeletons->GetApi(), nullptr);
     ASSERT_EQ(Interface<ISystemNotify>::Get()->GetApi(), nullptr);
-    AnimationSourceRequest<Skeleton> request;
     {
         LoadedProvider loaded(true);
         ASSERT_TRUE(loaded.succeeded);
         ASSERT_NE(ProviderService::Get()->GetApi(), nullptr);
         EXPECT_EQ(Interface<IRenderer>::Get()->GetApi(), nullptr);
-        auto *source = skeletons->GetApi();
-        ASSERT_NE(source, nullptr);
-        request = source->Request({});
-        ASSERT_TRUE(request);
-        EXPECT_EQ(request.Poll().state, AnimationSourceState::Error);
+        EXPECT_EQ(skeletons->GetApi(), nullptr);
         loaded.manager.UnLoadModules();
         EXPECT_EQ(skeletons->GetApi(), nullptr);
         EXPECT_EQ(ProviderService::Get()->GetApi(), nullptr);
     }
-    const auto result = request.Poll();
-    EXPECT_EQ(result.state, AnimationSourceState::Error);
-    EXPECT_FALSE(result.status.message.empty());
-    request = {};
 }
 
-TEST(RendererModule, RendererRegistrationFailureRollsBackSkeletonSourceAndPreservesExternalProvider)
+TEST(RendererModule, RendererRegistrationFailurePreservesExternalProvider)
 {
     ASSERT_EQ(ProviderService::Get()->GetApi(), nullptr);
     ASSERT_EQ(Interface<IAnimationSkeletonSource>::Get()->GetApi(), nullptr);
@@ -160,6 +157,42 @@ TEST(RendererModule, RendererRegistrationFailureRollsBackSkeletonSourceAndPreser
         EXPECT_EQ(ProviderService::Get()->GetApi(), provider.get());
         EXPECT_EQ(Interface<IAnimationSkeletonSource>::Get()->GetApi(), nullptr);
     }
+}
+
+TEST(RendererModule, ExternalSkeletonSourceSurvivesRendererSessionsAndFailure)
+{
+    struct ExternalSkeletonSource final : IAnimationSkeletonSource {
+        AnimationSourceRequest<Skeleton> Request(const Uuid &) override
+        {
+            return {};
+        }
+        ~ExternalSkeletonSource() override
+        {
+            auto *service = Interface<IAnimationSkeletonSource>::Get();
+            if (service->GetApi() == this)
+                service->UnRegister();
+        }
+    } skeleton;
+    auto *skeletons = Interface<IAnimationSkeletonSource>::Get();
+    ASSERT_EQ(skeletons->GetApi(), nullptr);
+    skeletons->Register(skeleton);
+    {
+        LoadedProvider loaded(true);
+        ASSERT_TRUE(loaded.succeeded);
+        EXPECT_EQ(skeletons->GetApi(), &skeleton);
+    }
+    EXPECT_EQ(skeletons->GetApi(), &skeleton);
+    auto provider = CreateRendererProvider();
+    ASSERT_TRUE(provider);
+    ProviderService::Get()->Register(*provider);
+    ScopedProviderRegistration registration{provider.get()};
+    {
+        LoadedProvider loaded(true);
+        EXPECT_FALSE(loaded.succeeded);
+        EXPECT_EQ(skeletons->GetApi(), &skeleton);
+        EXPECT_EQ(ProviderService::Get()->GetApi(), provider.get());
+    }
+    EXPECT_EQ(skeletons->GetApi(), &skeleton);
 }
 
 TEST(RendererModule, RegistersInHostEnvironmentAndReloads)
@@ -1195,7 +1228,7 @@ TEST(RendererModule, DuplicateRegistrationDoesNotReplaceOrUnregisterOwner)
     auto *provider = ProviderService::Get()->GetApi();
     ASSERT_NE(provider, nullptr);
     auto *skeletons = Interface<IAnimationSkeletonSource>::Get()->GetApi();
-    ASSERT_NE(skeletons, nullptr);
+    ASSERT_EQ(skeletons, nullptr);
     EXPECT_TRUE(owner->Init({}));
     EXPECT_EQ(Interface<IAnimationSkeletonSource>::Get()->GetApi(), skeletons);
     EXPECT_FALSE(duplicate->Init({}));

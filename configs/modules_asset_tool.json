@@ -1,6 +1,12 @@
 {
   "modules": [
     {
+      "name": "Aurora.Metadata",
+      "dependencies": [
+        "Animation.GraphAssets"
+      ]
+    },
+    {
       "name": "Aurora.Cook",
       "dependencies": [
         "Aurora.Metadata"
@@ -8,7 +14,9 @@
     },
     {
       "name": "SkyAudio.Builder",
-      "dependencies": [],
+      "dependencies": [
+        "Audio.Metadata"
+      ],
       "buildOption": "SKY_BUILD_AUDIO"
     },
     {
@@ -32,16 +40,13 @@
     },
     {
       "name": "Content.Builder.Module",
-      "dependencies": [
-        "Content.Metadata"
-      ]
+      "dependencies": []
     },
     {
       "name": "Animation.Builder",
       "dependencies": [
         "Animation.GraphAssets"
-      ],
-      "buildOption": "SKY_BUILD_ANIMATION"
+      ]
     },
     {
       "name": "SoftBody.Builder",
@@ -99,6 +104,10 @@
         "Weather.World",
         "Particle.World"
       ]
+    },
+    {
+      "name": "Audio.Metadata",
+      "dependencies": []
     }
   ]
 }

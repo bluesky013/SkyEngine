@@ -1,7 +1,5 @@
 #include <aurora/adaptor/renderer/SceneAssetSource.h>
 
-#include "MaterialBlock.h"
-#include "SkinningBatch.h"
 #include <algorithm>
 #include <atomic>
 #include <aurora/adaptor/assets/MaterialAsset.h>
@@ -9,6 +7,7 @@
 #include <aurora/adaptor/assets/SkeletonAsset.h>
 #include <aurora/adaptor/assets/SkinResource.h>
 #include <aurora/pipeline/GlobalVariantLayout.h>
+#include <aurora/pipeline/SceneMaterialContract.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
 #include <aurora/pipeline/ShaderVariantAssembler.h>
 #include <aurora/rhi/ShaderParameters.h>
@@ -711,7 +710,7 @@ namespace sky::aurora {
             {
                 auto &program = technique.program;
                 program.parameterAliases.clear();
-                technique.parameters.set = shared::MaterialBlockBindings::gMaterial.set;
+                technique.parameters.set = GetSceneMaterialResourceSet();
                 ShaderParameterTable table;
                 std::string          error;
                 if (!BuildShaderParameterTable(program.reflection, 1, program.parameterAliases, table, error))
@@ -720,7 +719,7 @@ namespace sky::aurora {
                     const auto           *property = &propertyValue;
                     const Name            name(property->name.c_str());
                     ShaderParameterHandle handle;
-                    const auto            status = table.Resolve(name, shared::MaterialBlockBindings::gMaterial.set, handle);
+                    const auto            status = table.Resolve(name, GetSceneMaterialResourceSet(), handle);
                     if (status == ShaderParameterLookup::UNKNOWN)
                         continue;
                     if (status != ShaderParameterLookup::READY && status != ShaderParameterLookup::INACTIVE)
@@ -888,16 +887,8 @@ namespace sky::aurora {
                         if (const auto *error = std::get_if<RendererError>(&*compiled)) {
                             return *error;
                         }
-                        auto        program    = std::get<RenderTechniqueData>(std::move(*compiled));
-                        const auto &palette    = shared::GetSkinningBatchReflection().resources.front();
-                        const auto  slot       = std::ranges::find_if(program.reflection.resources, [&](const auto &resource) {
-                            return resource.set == palette.set && resource.binding == palette.binding;
-                        });
-                        const bool  hasPalette = slot != program.reflection.resources.end();
-                        if ((skeletal && (!hasPalette || slot->type != palette.type || slot->bufferKind != palette.bufferKind ||
-                                          slot->elementStride != palette.elementStride || slot->access != ShaderResourceAccess::READ_ONLY ||
-                                          slot->count != 1 || slot->descriptorArray)) ||
-                            (!skeletal && hasPalette)) {
+                        auto program = std::get<RenderTechniqueData>(std::move(*compiled));
+                        if (!MatchesSceneSkinningPalette(program.reflection, skeletal)) {
                             return RendererError{RendererErrorCode::UNSUPPORTED,
                                                  "Material technique does not match the component SkinningBatch palette contract: " + authored.tag};
                         }
@@ -933,7 +924,8 @@ namespace sky::aurora {
                         !MergeMaterialSchemas(generated, material.schema, validation))
                         return Invalid(validation);
                     for (auto &variant : technique.variants) {
-                        if (RenderMaterialInterfaceFingerprint(variant.program, 2) != RenderMaterialInterfaceFingerprint(technique.program, 2))
+                        if (RenderMaterialInterfaceFingerprint(variant.program, GetSceneMaterialResourceSet()) !=
+                            RenderMaterialInterfaceFingerprint(technique.program, GetSceneMaterialResourceSet()))
                             return Invalid("Material declaration changes across Pipeline or Vertex variants");
                     }
                     layoutFp = LayoutFingerprint(technique.program.reflection, layoutFp);

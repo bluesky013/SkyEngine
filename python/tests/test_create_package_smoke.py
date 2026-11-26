@@ -48,8 +48,8 @@ class PackageSmokeFixtureTest(unittest.TestCase):
             modules = json.loads((project / 'configs/modules_game.json').read_text())['modules']
             self.assertEqual(modules, [
                 {'name': 'Aurora.Render', 'dependencies': ['Aurora.Metadata']},
-                {'name': 'Content.Module', 'dependencies': ['Content.Metadata']},
-                {'name': 'SceneSmokeModule', 'dependencies': ['Aurora.Render', 'Content.Module']},
+                {'name': 'Aurora.Metadata', 'dependencies': ['Animation.GraphAssets']},
+                {'name': 'SceneSmokeModule', 'dependencies': ['Aurora.Render']},
             ])
 
     def test_empty_smoke_stays_empty_and_builds_the_launcher_with_lean_flags(self):

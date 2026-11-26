@@ -10,26 +10,30 @@
 #include <aurora/rhi/Core.h>
 #include <aurora/rhi/VulkanConfig.h>
 #include <aurora/shader/ShaderFileSystem.h>
-#include <framework/interface/IModule.h>
 #include <framework/window/IWindowEvent.h>
 
 #include <memory>
 #include <thread>
 
+namespace sky {
+    struct StartArguments;
+}
+
 namespace sky::aurora {
 
     class IRendererProvider;
 
-    class AuroraModule : public sky::IModule, public sky::IWindowEvent, public ILauncherSceneSource {
+    // Reusable launcher host; Aurora.Render owns module lifecycle and runtime metadata.
+    class AuroraModule : public sky::IWindowEvent, public ILauncherSceneSource {
     public:
         AuroraModule();
         AuroraModule(std::unique_ptr<IRendererProvider>, FileSystemPtr bundle);
         ~AuroraModule() override;
 
-        bool                                                   Init(const sky::StartArguments &args) override;
-        void                                                   Start() override;
-        void                                                   Tick(float delta) override;
-        void                                                   Shutdown() override;
+        bool                                                   Init(const sky::StartArguments &args);
+        void                                                   Start();
+        void                                                   Tick(float delta);
+        void                                                   Shutdown();
         std::variant<RendererError, LauncherSceneRegistration> RegisterSceneSession(std::shared_ptr<ILauncherSceneSession> session) override;
         std::optional<RendererError>                           UnregisterSceneSession(LauncherSceneRegistration registration) override;
         void                                                   OnWindowResize(const WindowResizeEvent &) override;

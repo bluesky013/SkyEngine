@@ -6,7 +6,6 @@
 #include <aurora/cook/mesh/MeshAssetWriter.h>
 #include <aurora/cook/mesh/MeshOptimizer.h>
 #include <aurora/cook/mesh/MeshSource.h>
-#include <aurora/cook/skeleton/AuroraSkeletonBuilder.h>
 #include <aurora/rhi/VertexSemantic.h>
 #include <core/archive/MemoryStreamArchive.h>
 #include <framework/asset/AssetDataBase.h>
@@ -406,63 +405,6 @@ TEST(MeshSkinCook, BuilderPublishesOneMeshTwoSkinsAndStableRigProducts)
         database->Reset();
         database->SetEngineFs({});
         database->SetWorkSpaceFs({});
-        AssetExecutor::Get()->WaitForAll();
-    }
-    std::filesystem::remove_all(root, error);
-    EXPECT_FALSE(error) << error.message();
-}
-
-TEST(MeshSkinCook, StandaloneSkeletonRecookNeverMutatesLiveSnapshot)
-{
-    std::error_code error;
-    const auto      root = std::filesystem::temp_directory_path(error) / ("sky-rig-builder-" + Uuid::Create().ToString());
-    ASSERT_FALSE(error);
-    {
-        CounterPtr<MeshProductFiles> fs      = new MeshProductFiles(FilePath(root));
-        auto                        *manager = AssetManager::Get();
-        manager->AddAssetProductBundle(new HashedAssetBundle(fs, "rig-snapshot-test"));
-        AssetBuildRequest request;
-        request.assetInfo       = new AssetSourceInfo;
-        request.assetInfo->uuid = Uuid::Create();
-        request.assetInfo->path = "test.skeleton";
-        request.assetInfo->ext  = ".skeleton";
-        request.bundle = request.target = "rig-snapshot-test";
-        const auto write                = [&](int translation, int parent) {
-            const auto json = "{\"bones\":[{\"name\":\"root\",\"parent\":" + std::to_string(parent) + ",\"translation\":[" +
-                              std::to_string(translation) + ",0,0]}]}";
-            request.file      = fs->CreateOrOpenFile("test.skeleton");
-            const auto output = request.file->WriteAsArchive();
-            EXPECT_TRUE(output->SaveRaw(json.data(), json.size()));
-        };
-        AuroraSkeletonBuilder builder;
-        AssetBuildResult      result{};
-        write(1, -1);
-        builder.Request(request, result);
-        ASSERT_EQ(result.retCode, AssetBuildRetCode::SUCCESS) << result.error;
-        const auto first = manager->LoadAsset<Skeleton>(request.assetInfo->uuid);
-        ASSERT_NE(first, nullptr);
-        first->BlockUntilLoaded();
-        ASSERT_TRUE(first->IsLoaded());
-        const auto firstRig = FetchOrCreateSkeletonByAsset(first);
-        write(2, -1);
-        builder.Request(request, result);
-        ASSERT_EQ(result.retCode, AssetBuildRetCode::SUCCESS) << result.error;
-        const auto second = manager->LoadAsset<Skeleton>(request.assetInfo->uuid);
-        ASSERT_NE(second, nullptr);
-        second->BlockUntilLoaded();
-        ASSERT_TRUE(second->IsLoaded());
-        EXPECT_NE(first.get(), second.get());
-        EXPECT_FLOAT_EQ(firstRig->GetRefPos()->transforms[0].translation.x, 1.f);
-        EXPECT_FLOAT_EQ(FetchOrCreateSkeletonByAsset(second)->GetRefPos()->transforms[0].translation.x, 2.f);
-        write(3, 0);
-        builder.Request(request, result);
-        EXPECT_EQ(result.retCode, AssetBuildRetCode::FAILED);
-        EXPECT_EQ(manager->LoadAsset<Skeleton>(request.assetInfo->uuid).get(), second.get());
-        fs->fail = true;
-        write(4, -1);
-        builder.Request(request, result);
-        EXPECT_EQ(result.retCode, AssetBuildRetCode::FAILED);
-        EXPECT_EQ(manager->LoadAsset<Skeleton>(request.assetInfo->uuid).get(), second.get());
         AssetExecutor::Get()->WaitForAll();
     }
     std::filesystem::remove_all(root, error);

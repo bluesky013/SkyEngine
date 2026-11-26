@@ -51,7 +51,7 @@ option(SKY_MATH_SIMD   "enable simd math"     OFF)
 # physics). Off by default; enable for deterministic/replay builds.
 option(SKY_DETERMINISTIC_FP "deterministic floating point (no FMA contraction)" OFF)
 option(SKY_ANIMATION_ACL "enable acl2 animation compression" ON)
-option(SKY_BUILD_ANIMATION "enable engine animation assets, world and tool integration" ON)
+option(SKY_BUILD_ANIMATION "enable animation World and editor integration" ON)
 option(SKY_BUILD_PARTICLE "enable engine particle assets, world, render and tool integration" ON)
 option(SKY_BUILD_WEATHER "enable engine weather assets and world integration" ON)
 option(SKY_BUILD_COMPRESSION "enable Framework built-in LZ4 compression" ON)

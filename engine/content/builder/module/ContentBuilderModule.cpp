@@ -1,8 +1,7 @@
 //
-// Content.Metadata owns asset handlers; this module owns builders.
+// Framework owns World persistence; this module owns offline World cooking.
 //
 
-#include <content/builder/AnimationBuilder.h>
 #include <content/builder/WorldBuilder.h>
 
 #include <framework/asset/AssetBuilderManager.h>
@@ -18,7 +17,6 @@ namespace sky::builder {
 
         void RegisterMeta() override
         {
-            AssetBuilderManager::Get()->RegisterBuilder(new AnimationBuilder());
             AssetBuilderManager::Get()->RegisterBuilder(new WorldBuilder());
         }
 

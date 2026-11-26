@@ -1,6 +1,7 @@
 """Configure the real animation targets against lightweight engine dependencies."""
 
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -9,7 +10,12 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-MODULES = ('Animation.GraphAssets', 'Animation.World', 'Animation.Builder', 'Animation.Editor')
+MODULE_IMPLEMENTATIONS = {
+    'Animation.GraphAssets': 'Animation.Assets.Static',
+    'Animation.World': 'Animation.World.Static',
+    'Animation.Builder': 'Animation.Builder.Static',
+    'Animation.Editor': 'Animation.Editor.Static',
+}
 
 
 @unittest.skipUnless(shutil.which('cmake'), 'CMake is required')
@@ -53,13 +59,14 @@ include("@ROOT@/cmake/plugin_switches.cmake")
 
     def fixture(self, root):
         self.write(root, 'engine/CMakeLists.txt', (ROOT / 'engine/CMakeLists.txt').read_text())
+        self.write(root, 'cmake/module_resources.cmake',
+                   (ROOT / 'cmake/module_resources.cmake').read_text())
         shutil.copytree(ROOT / 'engine/animation', root / 'engine/animation')
         stubs = {
             'core': 'add_library(Core INTERFACE)\n',
             'framework': 'add_library(Framework INTERFACE)\n',
-            'content': 'add_custom_target(Content.Module)\nadd_custom_target(Content.Metadata)\n'
-                       'add_custom_target(Content.Builder.Module)\n',
-            'content/editor': 'add_custom_target(Content.Views)\n',
+            'content': 'add_custom_target(Content.Builder.Module)\n',
+            'content/editor': '',
             'aurora': 'add_library(Aurora.Renderer.Interface INTERFACE)\n'
                       'add_custom_target(Aurora.Render)\nadd_custom_target(Aurora.Metadata)\n'
                       'add_custom_target(Aurora.Cook)\n',
@@ -67,7 +74,9 @@ include("@ROOT@/cmake/plugin_switches.cmake")
             'sandbox': 'add_library(EditorCore INTERFACE)\nadd_library(EditorUi INTERFACE)\n'
                        'add_library(EditorWidgets INTERFACE)\nadd_custom_target(SandboxEditor)\n',
         }
-        for directory in ('audio', 'ui', 'physics', 'network', 'navigation', 'terrain', 'vegetation'):
+        for directory in ('audio', 'ui', 'physics', 'network', 'navigation', 'terrain', 'vegetation',
+                          'particle', 'particle/editor', 'weather', 'curve', 'curve/assets',
+                          'curve/builder', 'curve/editor'):
             stubs[directory] = ''
         for directory, body in stubs.items():
             self.write(root, 'engine/' + directory + '/CMakeLists.txt', body)
@@ -82,7 +91,7 @@ add_library(3rdParty::googletest INTERFACE IMPORTED)
 add_subdirectory(engine)
 file(WRITE "${CMAKE_BINARY_DIR}/animation-targets.txt" "")
 foreach(target Animation AnimationTest Animation.Graph.Static Animation.GraphTest
-        Animation.GraphAssets.Static Animation.GraphAssets Animation.World.Static
+        Animation.Assets.Static Animation.GraphAssets.Static Animation.GraphAssets Animation.World.Static
         Animation.World Animation.WorldTest Animation.ModuleTest Animation.Builder.Static
         Animation.Builder Animation.BuilderTest Animation.Editor.Static Animation.Editor
         Animation.EditorTest)
@@ -107,7 +116,12 @@ file(WRITE "${CMAKE_BINARY_DIR}/static-modules.txt" "${modules}")
             ('editor', ('-DSKY_BUILD_SANDBOX=ON', '-DSKY_BUILD_TEST=ON'), True, True, True, True, False),
             ('static', ('-DSKY_BUILD_SANDBOX=ON', '-DSKY_MODULE_PACKAGING=static'), True, True, True, False, True),
             ('disabled', ('-DSKY_BUILD_SANDBOX=ON', '-DSKY_BUILD_TEST=ON', '-DSKY_BUILD_ANIMATION=OFF'),
-             False, False, False, True, False),
+             False, True, False, True, False),
+            ('disabled-shipping', ('-DSKY_BUILD_ANIMATION=OFF',),
+             False, False, False, False, False),
+            ('disabled-static-tool', ('-DSKY_BUILD_ANIMATION=OFF', '-DSKY_BUILD_TOOL=ON',
+                                      '-DSKY_MODULE_PACKAGING=static'),
+             False, True, False, False, True),
         )
         for name, options, enabled, builder, editor, tests, static in cases:
             with self.subTest(case=name), tempfile.TemporaryDirectory(prefix='sky-animation-config-') as temporary:
@@ -121,23 +135,25 @@ file(WRITE "${CMAKE_BINARY_DIR}/static-modules.txt" "${modules}")
                 self.assertTrue(targets['Animation'][1].endswith('/engine/animation/core'))
                 self.assertNotIn('Animation.Graph.Static', targets)
                 self.assertNotIn('Animation.GraphTest', targets)
+                self.assertNotIn('Animation.GraphAssets.Static', targets)
                 self.assertEqual('AnimationTest' in targets, tests)
+                self.assertEqual(targets['Animation.Assets.Static'][2].split(';'),
+                                 ['Animation', 'Framework'])
+                self.assertTrue(targets['Animation.Assets.Static'][1].endswith('/engine/animation/assets'))
                 if enabled:
-                    self.assertEqual(targets['Animation.GraphAssets.Static'][2].split(';'),
-                                     ['Animation', 'Framework'])
-                    self.assertTrue(targets['Animation.GraphAssets.Static'][1].endswith('/engine/animation/assets'))
                     self.assertEqual(targets['Animation.World.Static'][2].split(';'),
-                                     ['Animation.GraphAssets.Static', 'Framework', 'Aurora.Renderer.Interface'])
+                                     ['Animation.Assets.Static', 'Framework', 'Aurora.Renderer.Interface'])
                 if builder:
                     self.assertEqual(targets['Animation.Builder.Static'][2].split(';'),
-                                     ['Animation.GraphAssets.Static', 'Framework'])
+                                     ['Animation.Assets.Static', 'Framework'])
                 if editor:
                     self.assertEqual(targets['Animation.Editor.Static'][2].split(';'),
-                                     ['Animation.GraphAssets.Static', 'EditorCore', 'EditorUi',
+                                     ['Animation.Assets.Static', 'EditorCore', 'EditorUi',
                                       'EditorWidgets', 'Aurora.Renderer.Interface'])
-                for module, present in zip(MODULES, (enabled, enabled, builder, editor)):
+                presence = (True, enabled, builder, editor)
+                for (module, implementation), present in zip(MODULE_IMPLEMENTATIONS.items(), presence):
                     self.assertEqual(module in targets, present)
-                    self.assertEqual(module + '.Static' in targets, present)
+                    self.assertEqual(implementation in targets, present)
                     if present:
                         self.assertEqual(targets[module][0], 'STATIC_LIBRARY' if static else 'SHARED_LIBRARY')
                         self.assertIn('/engine/animation/', targets[module][1])
@@ -148,13 +164,17 @@ file(WRITE "${CMAKE_BINARY_DIR}/static-modules.txt" "${modules}")
                                       ('EditorTest', editor and tests)):
                     self.assertEqual('Animation.' + test in targets, present)
                 modules = (root / 'build/static-modules.txt').read_text().split(';')
-                self.assertEqual(set(modules) - {''}, set(MODULES) if static else set())
+                expected_modules = {module for module, present in zip(MODULE_IMPLEMENTATIONS, presence) if present}
+                self.assertEqual(set(modules) - {''}, expected_modules if static else set())
                 ownership = (root / 'build/source-ownership.txt').read_text()
                 self.assertNotIn('/plugins/animation/', ownership)
+                records = [line.split(' | ', 1) for line in ownership.splitlines()]
                 for source in ('GraphDefinition.cpp', 'GraphInstance.cpp'):
-                    owners = [line for line in ownership.splitlines() if '/src/graph/' + source + ' | ' in line]
-                    self.assertEqual(len(owners), 1)
-                    self.assertTrue(owners[0].endswith(' | Animation'))
+                    expected_path = (root / 'engine/animation/core/src/graph' / source).resolve().as_posix()
+                    if os.name == 'nt':
+                        expected_path = expected_path.lower()
+                    owners = [row[1].split(';') for row in records if row[0] == expected_path]
+                    self.assertEqual(owners, [['Animation']], expected_path)
 
 
 if __name__ == '__main__':

@@ -1,24 +1,22 @@
 {
   "modules": [
     {
+      "name": "Aurora.Metadata",
+      "dependencies": [
+        "Animation.GraphAssets"
+      ]
+    },
+    {
       "name": "Aurora.Render",
       "dependencies": [
         "Aurora.Metadata"
       ]
     },
     {
-      "name": "Content.Module",
-      "dependencies": [
-        "Content.Metadata"
-      ]
-    },
-    {
       "name": "Animation.World",
       "buildOption": "SKY_BUILD_ANIMATION",
       "dependencies": [
-        "Animation.GraphAssets",
-        "Content.Module",
-        "Aurora.Render"
+        "Animation.GraphAssets"
       ]
     },
     {
@@ -94,6 +92,19 @@
         "Weather.Metadata",
         "Weather.World",
         "Particle.World"
+      ]
+    },
+    {
+      "name": "Audio.Metadata",
+      "dependencies": []
+    },
+    {
+      "name": "Audio.World",
+      "dependencies": [
+        "Audio.Metadata"
+      ],
+      "optionalDependencies": [
+        "AudioModule"
       ]
     }
   ]

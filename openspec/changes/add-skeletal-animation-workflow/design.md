@@ -1,3 +1,5 @@
+> Ownership successor (2026-11-26): [refactor-animation-clip-ownership](../refactor-animation-clip-ownership/design.md) 与 [decouple-animation-skeleton-lifecycle](../decouple-animation-skeleton-lifecycle/design.md) 承接 Clip/Skeleton 职责迁移。D1 与现行 owner 约束按后继方案同步；初始背景、历史验证与本 workflow 未完成验收保持不变。
+
 > Ownership update (2026-11-02): [refactor-animation-engine-ownership](../archive/2026-11-04-refactor-animation-engine-ownership/design.md) 按用户确认收拢至 engine/animation，取代 D1 原 plugin 目录/注册归属；2026-11-03 进一步将原算法与 Graph 合入 core/Animation、资产归 assets，2026-11-04 已归档；模块名和本 workflow 剩余功能验收不变。
 
 ## Context
@@ -28,41 +30,41 @@
 - 不实现 GPU 动画求值/compute skinning、morph、动画 LOD/人群、ACL 的资产链路、BlendSpace、嵌套状态机、IK、重定向、挂点、Motion Matching 或网络复制。
 - 单个绘制实例只绑定一套已解析的 Skin / 骨架姿势；不做两套独立骨架同时驱动一个实例，也不实现不同绑定的权重流覆盖。不同权重须使用不同 Mesh 产品。
 - 不将现有 root 相对参考姿势输出当作角色位移；物理 Root Motion、Notify 与音频联动不在首版。
-- 不搬迁现有 Animation/Content 目录，不以功能 change 消化整个历史分层债务。
+- 本功能 change 不搬迁既有目录；Clip/Skeleton 的职责与目录迁移由页首两个后继结构 change 承接，不据此完成本 workflow 的功能验收。
 
 ## Decisions
 
-### D1. 模块和装载方案（2026-10-24 已确认）
+### D1. 模块和装载方案（2026-10-24 已确认；2026-11-26 同步后继职责）
 
 | 归属 | target / 入口方案 | 依赖和职责 |
 |---|---|---|
 | `engine/animation/core` | `Animation` | 修复既有采样/播放/校验；新增消费方 `IAnimationClipSource`、`IAnimationSkeletonSource`，以及 Animation.Editor 消费的 `IAnimationInstanceControl` 和签名数据，不放 World/资产/编辑器实现 |
 | `engine/animation/core` 的 Graph | 合入 `Animation` | 纯 Graph 定义、结构校验、控制逻辑、实例构建；复用同库的求值计划，无 renderer/editor/asset manager |
-| `engine/animation/assets` | 新 `Animation.GraphAssets.Static` | Graph core + Framework 的资产/归档契约；Graph schema、序列化、反射与 handler 注册；不依赖 World/adaptor/editor/builder |
-| `engine/animation/adaptor` | 新 `Animation.World.Static` + `Animation.World` 装载入口 | Graph core/assets + Framework + Aurora.Renderer.Interface；组件、World 系统、资产请求与 Pose provider；入口同属 adaptor，不增加依赖 adaptor 的核心 runtime target |
-| `engine/animation/builder` | 新 `Animation.Builder.Static` + `Animation.Builder` 装载入口 | Graph core/assets + Framework AssetBuilder；仅负责 `.graph`，不得链接 Animation.World、Content.Adaptor 或 Aurora.Adaptor |
-| `engine/animation/editor` | 新 `Animation.Editor` 装载入口 | Graph core/assets + Sandbox EditorCore/EditorUi/EditorWidgets/EditorRender；通过 World/组件注册与接口驱动预览，不 include World 实现头 |
-| `engine/aurora` | 现有 Core/Pipeline/Adaptor/Render/Render.Editor | 保有 Skin、蒙皮执行、SkeletalMeshComponent 和场景桥；不 link/include 动画集成模块 |
+| `engine/animation/assets` | `Animation.Assets.Static` + `Animation.GraphAssets` metadata 入口 | Animation core + Framework 的资产/归档契约；Clip/Graph/Skeleton schema、序列化、反射与 handler 注册；不依赖 World/adaptor/editor/builder |
+| `engine/animation/adaptor` | `Animation.World.Static` + `Animation.World` 装载入口 | Animation core/assets + Framework + Aurora.Renderer.Interface；组件、World 系统、Clip/Skeleton 请求服务与 Pose provider；会话不依赖 Aurora.Render 初始化 |
+| `engine/animation/builder` | `Animation.Builder.Static` + `Animation.Builder` 装载入口 | Animation core/assets + Framework AssetBuilder；负责 `.clip`、`.graph`、`.skeleton`，不得链接 World 或 Aurora adaptor/runtime |
+| `engine/animation/editor` | 新 `Animation.Editor` 装载入口 | Animation assets + Sandbox EditorCore/EditorUi/EditorWidgets + Aurora.Renderer.Interface；通过 World/组件注册与接口驱动预览，不 include World 实现头 |
+| `engine/aurora` | 现有 Core/Pipeline/Adaptor/Render/Render.Editor | 保有 Mesh/Skin、蒙皮执行、SkeletalMeshComponent 和场景桥；消费 Animation 算法/资产，不依赖 Animation.World/Editor 会话 |
 | `engine/framework` | 现有 Framework / AssetTool 路径 | 扩展 generated subproduct catalog、显式保存结果和产品组发布 / revision 读取；不增加动画语义或另一套 loader |
-| `engine/content` | 原 targets | 保持 Clip 资产/构建/provider；在原文件删除空 Graph 的注册、builder 分支和只读摘要，不移动目录 |
+| `engine/content` | Content.Builder.Static + Content.Builder.Module | 保留 Framework WorldBuilder，不拥有动画 schema、provider、builder 或 view |
 | `engine/sandbox` | 原 targets | 通用 GraphCanvas、预览宿主、文档/actions 接入；不含动画节点语义或动画实现具体类型 |
 
-`Animation.GraphAssets.Static` 是 feature 内共享的资产层，允许使用 Framework 归档接口；它不是运行时 adaptor，不引用 World、renderer 或 editor。物理路径位于 engine/animation/assets，schema 仅由 GraphAssets 实现 target 暴露。`Animation` 合并原有算法与 Graph，保留 Core-only 算法边界；目录收拢已由 [refactor-animation-engine-ownership](../archive/2026-11-04-refactor-animation-engine-ownership/design.md) 独立完成。
+`Animation.Assets.Static` 是共享的动画资产层，允许使用 Framework 归档接口，不引用 World、renderer 或 editor。物理路径位于 engine/animation/assets；保留 `Animation.GraphAssets` 为唯一 metadata 入口，统一注册 Clip/Graph/Skeleton。`Animation` 保留算法与 Graph 的 Core-only 边界；此前目录收拢见 [refactor-animation-engine-ownership](../archive/2026-11-04-refactor-animation-engine-ownership/design.md)，本轮资产职责迁移归页首后继 change。
 
-Skin 的纯绑定数据留在 Aurora core；资产 handler / 反射 / 创建入口归既有 Aurora Adaptor，模型子产品生成归既有 Aurora Cook，Skin 摘要视图归 Aurora 编辑扩展。新增 Skin 格式读写只使用 Core 数据与 Framework archive，不调用 adaptor 运行时服务；现有 Cook -> Aurora.Adaptor.Static 是实际存在的 schema 分层债务，列入 review 风险，不通过增加目标或搬迁旧 schema 在本次顺带解决，也不把该依赖当作新 Graph builder 的先例。
+Skin 的纯绑定数据留在 Aurora core；持久资产实现归 Aurora.Assets.Static，由 Aurora.Metadata 注册，模型子产品生成归 Aurora Cook，Skin 摘要视图归 Aurora 编辑扩展。Aurora Cook 消费 Animation 的 Skeleton 数据与校验能力，保持 Mesh/Skin/Skeleton 完整产品发布，不依赖 Animation.Builder/World 或 Aurora adaptor 运行时服务；独立 `.skeleton` cook 归 Animation.Builder。本轮不搬迁 Aurora 的 Mesh/Skin 资产目录。
 
-编译开关拟为 `SKY_BUILD_ANIMATION`，由 `cmake/options.cmake` 定义，不在 `plugins/plugins.json` 注册。基础集成模块可用于 game；Editor target 受 Sandbox 开关约束，Builder 受 develop/tool 条件约束。配置分别显式加载 `Animation.World`（game/editor）、`Animation.Builder`（cook/editor）和 `Animation.Editor`（editor）。装载依赖与静态链接不同，不能只改 modules_editor.json 就声称 AssetTool 可用。
+`SKY_BUILD_ANIMATION` 由 `cmake/options.cmake` 定义，不在 `plugins/plugins.json` 注册，只控制 World 与依赖它的 Editor 集成。算法、资产和 metadata 独立配置；Builder 受 develop/tool 条件约束，不随 World 开关关闭。Editor 另受 Sandbox 开关约束。配置分别显式加载 `Animation.World`（game/editor）、`Animation.Builder`（cook/editor）和 `Animation.Editor`（editor）。装载依赖与静态链接须同时覆盖 game/editor/AssetTool 与项目模板。
 
 | 宿主 | 拟接入的装载关系 |
 |---|---|
-| game/editor 生产 World | `Content.Module` 提供 Clip 服务，已有 `Aurora.Render` 提供 Skeleton 服务，二者在 `Animation.World` 前可用；`Animation.World` 不反向成为 Aurora 的依赖 |
-| editor | `Animation.Editor` 在 `Animation.World` 与 Sandbox 编辑服务可用后注册；沿既有扩展注册/发现路径，不要求 Sandbox 编译链接动画实现 |
-| AssetTool/cook | 在 `tools/asset_tool/main.cpp` 的实际模块注册路径接 `Animation.Builder`；保留已有 `Content.Builder.Module` / `Aurora.Cook`，不加载 Animation.World/Animation.Editor |
+| game/editor 生产 World | `Animation.GraphAssets` 提供持久 metadata；`Animation.World` 会话拥有 Clip/Skeleton provider 与求值服务，无需 Aurora.Render 初始化 |
+| editor | `Animation.Editor` 依赖 Animation.World 和 Aurora 编辑服务；在 Sandbox 排空扩展队列前完成 Init，通过装载依赖保证顺序，不要求 Sandbox 编译链接动画实现 |
+| AssetTool/cook | 加载 `Animation.GraphAssets` 和 `Animation.Builder`；Content.Builder.Module 仅提供 World cook，Aurora.Cook 提供模型等渲染资产 cook，不加载 Animation.World/Animation.Editor |
 | headless core/World 测试 | 直接提供 fake Clip/Skeleton services，不初始化 Aurora renderer；测试结果不替代生产模块装载验证 |
 
-实现时还须核验项目覆盖配置/静态模块聚合路径，将此关系落实到实际合并后的装载图。当前 configs 未列 Content.Module，不能假定它已经为游戏加载。
+项目覆盖配置、模板与静态模块聚合路径须使用同一依赖关系；关闭 World 时，cook 与 Aurora 参考姿势使用的资产/metadata 仍须可用。
 
-Clip provider 由 Content 原模块发布，Skeleton provider 由 Aurora Adaptor 原模块发布；两个接口定义在消费方 `engine/animation`，用 Uuid、状态、诊断和既有 renderer-neutral clip/skeleton 数据返回。发布后的 clip/skeleton 内容不可由实例修改。Animation.World 不链接这些提供方实现。Aurora 消费 Pose 的 `ISkeletalPoseSource` 定义在 `aurora/renderer`，由 Animation.World 实现；Animation.Editor 经 `IAnimationInstanceControl` 发送播放 / 参数命令并查询状态，不包含 World adaptor 实现头。两者使用同一 World epoch / Actor / instance generation 身份。跨模块服务复用 Framework `Interface<T>`。所有新共享注册表用 Singleton；每份反射数据由唯一 owner 在进程内注册一次，调用源头须明确，禁止通过 Once、已存在跳过或 scratchNode 吞掉重复注册。runtime 重启与窗口创建只消费已注册元数据，不重复反射。服务仅在主线程访问，撤销早于依赖对象销毁；借用/完成回调保留实际资产、请求和 provider owner，并在会话关闭时完整 drain。DLL 代码保持进程常驻，不把 Interface 内裸指针或代码常驻误认为对象所有权。2026-10-25 用户再次确认该约束；原“反射幂等用 Once”方案撤销；用户已回复“按此方案实施”批准 Aurora.Metadata、Content.Metadata、Animation.GraphAssets，详见 `openspec/changes/archive/2026-11-01-refactor-process-owned-reflection/design.md`。
+Clip/Skeleton provider 实现归 Animation adaptor，由 Animation.World 会话统一发布与撤销；两个接口仍定义在消费方 `engine/animation`，用 Uuid、状态、诊断和 renderer-neutral clip/skeleton 数据返回。发布后的内容不可由实例修改。Aurora 消费 Pose 的 `ISkeletalPoseSource` 仍定义在 `aurora/renderer`，由 Animation.World 实现；Animation.Editor 经 `IAnimationInstanceControl` 控制预览，不包含 World adaptor 实现头。两者使用同一 World epoch / Actor / instance generation 身份。跨模块服务复用 Framework `Interface<T>` 与 Singleton，每份 metadata 由唯一进程 definition owner 注册；runtime 重启与窗口绑定不重复反射，不用 Once 或查表跳过掩盖重复 owner。服务仅在主线程访问，失败只回滚本会话注册；关闭时撤销入口、drain 工作并释放实际 provider，已发布请求与结果保留各自资产/资源 owner。DLL 代码常驻不替代对象所有权。2026-10-25 的原 metadata owner 批准记录保留在 `openspec/changes/archive/2026-11-01-refactor-process-owned-reflection/design.md`；本轮 owner 调整由页首后继 change 承接。
 
 替代方案：把组件/Graph/编辑器继续塞入 Content 或 Aurora，短期 target 少但扩大跨领域职责和渲染耦合；整体搬迁 Animation/Content 则混入无关目录 diff。推荐上述新增实现使用独立 target、原算法就地修复的边界。此表与装载列表须确认后才改 CMake/注册入口。
 
@@ -116,7 +118,7 @@ Mesh/Skin/Skeleton 候选须完整校验输入槽、骨架布局、参考姿势�
 
 复核表明 GetFrameCount 已使用最后 key time，问题不是稀疏 key 数量，而是 Compress 删除末尾重复 key 后原始时间丢失。新增权威 sourceFrameCount，在压缩前由原始通道最后时刻和显式时长确定；产品保存它，压缩不得缩短时长。无元数据的代码构造 Clip 保持 `(lastKey + 1) / frameRate` 回退。元数据小于最后 key、不同步的 time/value 数量、非单调/重复时间和非有限值均失败。
 
-已有 v2 `.clip` source 可读入并在压缩前推导长度；新 source 可显式携带长度；新产品版本不尝试从已压缩的旧产品恢复丢失时间，要求 recook。Content 保留 Clip handler/builder；不把其迁到 plugin，也不重复注册同一资产类型。ACL 类当前独立存在，仍不宣称本资产路径已采用 ACL。
+已有 v2 `.clip` source 可读入并在压缩前推导长度；新 source 可显式携带长度；新产品版本不尝试从已压缩的旧产品恢复丢失时间，要求 recook。Clip handler/builder 的现行 owner 分别为 Animation.GraphAssets/Animation.Builder；本轮结构迁移不更改资产格式或重复注册同一类型。ACL 类当前独立存在，仍不宣称本资产路径已采用 ACL。
 
 ### D6. Skin 绑定、实例调色板与 GPU 运输
 
@@ -177,7 +179,7 @@ Cook 为每个输入槽保存所有正权重关联顶点的 mesh-space AABB，�
 
 v1 pose 节点为 Clip、Blend2、Output；Blend2 的 alpha 可为常量或 float 参数。Graph 可以是普通 pose tree，或一个顶层平面状态机；每个 state 拥有自己的 pose tree。pose 输入不允许环，v1 不共享同一有状态节点给多个父节点；参数可多处读取。状态转移环（Idle -> Walk -> Idle）合法，不可套用 pose DAG 的无环规则。未知节点、重复 ID/name、悬空/错型 pin、多个输出、无入口、缺依赖、骨架不兼容均给出文档/node/pin 诊断。
 
-Graph builder 只做文档校验、源/产品依赖登记和规范化控制/pose 定义的 cook，不同步加载 runtime Clip 或依赖 Content.Adaptor。纯结构校验失败不产出新版本；骨架/Clip 内容兼容校验在 runtime 绑定前再次完成。产品包含参数槽、状态/条件/过渡、节点索引、Clip UUID、拓扑和 source node ID 映射，不能只保存 AnimationPlanBlob（它没有完整控制平面）。
+Graph builder 只做文档校验、源/产品依赖登记和规范化控制/pose 定义的 cook，不同步加载 runtime Clip 或依赖运行时 adaptor。纯结构校验失败不产出新版本；骨架/Clip 内容兼容校验在 runtime 绑定前再次完成。产品包含参数槽、状态/条件/过渡、节点索引、Clip UUID、拓扑和 source node ID 映射，不能只保存 AnimationPlanBlob（它没有完整控制平面）。
 
 加载流程：Graph product -> 请求 skeleton/clip providers -> 核验精确版本 -> 为实例构造控制对象 -> 使用既有 LowerToPlan 生成该实例 Plan -> 预分配 Pose -> 发布 Ready。只在创建/rebind 编译，不每帧重编。core 编译不持 AssetManager/renderer；Graph cooked 定义可共享，任何 node raw pointer、player 和 posePool 不共享。
 
@@ -211,7 +213,7 @@ dirty 文档关闭或替换时，宿主立即显示模态 Save and Close / Disca
 
 Graph 内容向宿主声明适配可用视口，画布保持可见，Graph/选中节点/预览配置通过 scoped actions 驱动的页签切换；属性继续使用有独立滚动的反射表单。页签复用 ToolBar 的输入/状态解析，以 UiSkin.DrawTab 呈现，不另写配置控件。默认展示预览配置，选择节点切到节点属性。画布坐标以逻辑单位保存，DPI 只在绘制和命中转换处应用一次；提供 Frame all，节点优先显示 Clip 资产名和 Output 所属 state 名。
 
-预览缺失或加载失败时，视口内部显示可换行的诊断和后续操作，不仅显示黑色空框；骨骼/包围盒不遮挡未就绪提示，无 Mesh 时明确为骨骼预览。首次可用时按 bounds/骨姿势居中相机；配置 Mesh 时必须等 Mesh bounds，不能提前按先到达的骨架结束聚焦，取景距离同时考虑视场角与窗口宽高比。Mesh/Skin/Skeleton 位于配置首部。选择 Mesh 后只在导入绑定唯一、既有 Skeleton 未指定或匹配时补齐空 Skin，作为同一次可撤销配置编辑。编辑器启用已有 Content.Builder.Module 以识别 .clip；命令行项目在全部模块注册完成后刷新目录，避免 Init 阶段尚未注册的 builder 造成资产遗漏。以上复用既有 target、provider 与 renderer。
+预览缺失或加载失败时，视口内部显示可换行的诊断和后续操作，不仅显示黑色空框；骨骼/包围盒不遮挡未就绪提示，无 Mesh 时明确为骨骼预览。首次可用时按 bounds/骨姿势居中相机；配置 Mesh 时必须等 Mesh bounds，不能提前按先到达的骨架结束聚焦，取景距离同时考虑视场角与窗口宽高比。Mesh/Skin/Skeleton 位于配置首部。选择 Mesh 后只在导入绑定唯一、既有 Skeleton 未指定或匹配时补齐空 Skin，作为同一次可撤销配置编辑。编辑器在首次扫描资产前加载 Animation.Builder 以识别 .clip/.graph/.skeleton；Content.Builder.Module 仅提供 World cook。命令行项目在全部模块注册完成后刷新目录，避免 Init 阶段尚未注册的 builder 造成资产遗漏。以上复用既有 target、provider 与 renderer。
 
 ### D11. 性能、错误与验收约束
 
@@ -223,7 +225,7 @@ Graph 内容向宿主声明适配可用视口，画布保持可见，Graph/选�
 
 ## Risks / Trade-offs
 
-- [既有 Animation/Content 分层债务] -> 原路径局部修改，新增动画实现归 engine/animation 独立 target；不让 Aurora 反向依赖 Animation 实现，结构收拢已由 [refactor-animation-engine-ownership](../archive/2026-11-04-refactor-animation-engine-ownership/design.md) 独立完成。
+- [Animation/Content/Aurora 职责迁移] -> 由页首后继 change 独立整理；Aurora 消费动画算法/资产与离线构建能力，运行时不依赖 Animation.World/Editor 会话。原目录收拢记录见 [refactor-animation-engine-ownership](../archive/2026-11-04-refactor-animation-engine-ownership/design.md)。
 - [目标数增加] -> 每个 target 有明确不可跨越的依赖预算；D1 已于 2026-10-24 确认，实施中改变归属或入口须重新说明。
 - [缺少模型动画 take 导出] -> 首版交付组件/Graph 工作流，使用确定的 `.clip` fixture；导入功能只有独立 change 明确格式/子资产契约后才算可用。
 - [256 骨/四权重与 TRS 限制] -> 明确错误与 UI 诊断；扩大格式另行升版，不能截断或变形近似。

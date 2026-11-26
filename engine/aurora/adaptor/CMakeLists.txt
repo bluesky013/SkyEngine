@@ -18,7 +18,7 @@ sky_add_library(TARGET Aurora.Assets.Static STATIC
         include
     LINK_LIBS
         Aurora.Core.Static
-        Animation
+        Animation.Assets.Static
         Framework
         Core
 )
@@ -30,8 +30,6 @@ sky_add_library(TARGET Aurora.Adaptor.Static STATIC
         ${INC_FILES}
     PUBLIC_INC
         include
-    PRIVATE_INC
-        ${CMAKE_CURRENT_SOURCE_DIR}/../pipeline/shaders
     LINK_LIBS
         Aurora.Assets.Static
         Aurora.Core.Static
