@@ -1,4 +1,5 @@
-#include "WorldEditorState.h"
+#include <content/editor/WorldDocument.h>
+#include <content/editor/WorldEditorState.h>
 #include "ReflectionTestEnvironment.h"
 #include <animation/assets/SkeletonAssetReflection.h>
 

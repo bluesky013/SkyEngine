@@ -75,8 +75,8 @@ include("@ROOT@/cmake/plugin_switches.cmake")
                        'add_library(EditorWidgets INTERFACE)\nadd_custom_target(SandboxEditor)\n',
         }
         for directory in ('audio', 'ui', 'physics', 'network', 'navigation', 'terrain', 'vegetation',
-                          'particle', 'particle/editor', 'weather', 'curve', 'curve/assets',
-                          'curve/builder', 'curve/editor'):
+                          'particle', 'particle/editor', 'weather', 'content/editor',
+                          'content/assets', 'content/adaptor'):
             stubs[directory] = ''
         for directory, body in stubs.items():
             self.write(root, 'engine/' + directory + '/CMakeLists.txt', body)

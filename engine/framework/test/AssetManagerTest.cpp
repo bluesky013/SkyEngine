@@ -19,7 +19,6 @@
 #include <framework/platform/PlatformBase.h>
 #include <framework/serialization/CoreReflection.h>
 #include <framework/serialization/SerializationContext.h>
-#include <framework/world/WorldAsset.h>
 #include <test/EngineRoot.h>
 
 #include <array>
@@ -32,18 +31,12 @@
 
 using namespace sky;
 
-TEST(AssetManagerBuiltins, RecreatedManagerProvidesWorldWithoutModuleRegistration)
+TEST(AssetManagerBuiltins, ConcreteContentHandlersRequireExplicitRegistration)
 {
     for (uint32_t iteration = 0; iteration < 2; ++iteration) {
         AssetManager manager;
-        const auto   id    = Uuid::Create();
-        const auto   asset = manager.CreateBuildAsset(id, Name(AssetTraits<World>::ASSET_TYPE.data()));
-        ASSERT_NE(asset, nullptr);
-        EXPECT_EQ(asset->GetUuid(), id);
-        ASSERT_EQ(asset->GetType(), Name("World"));
-        const auto typed = std::static_pointer_cast<Asset<World>>(asset);
-        EXPECT_TRUE(typed->Data().IsLoadValid());
-        EXPECT_TRUE(typed->Data().actors.empty());
+        EXPECT_EQ(manager.CreateBuildAsset(Uuid::Create(), Name("World")), nullptr);
+        EXPECT_EQ(manager.CreateBuildAsset(Uuid::Create(), Name("Curve")), nullptr);
     }
 }
 

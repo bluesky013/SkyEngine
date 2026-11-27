@@ -21,6 +21,8 @@
 
 - **Audio 通用能力属于 engine 子系统**：`engine/audio/core` 的 `Audio` 只依赖 Core；资产与持久数据归 `assets` 的 `Audio.Assets.Static`，唯一 metadata owner 为 `Audio.Metadata`；World 组件、会话和播放资源适配归 `adaptor` 的 `Audio.World.Static` / `Audio.World`。miniaudio 设备实现与离线 decoder 保留在 `plugins/audio`，`AudioModule` 只管理设备，`SkyAudio.Builder` 显式依赖 `Audio.Metadata`，不得链接 World 或设备后端。`SKY_BUILD_AUDIO` 只控制该后端及开发期 Builder，不控制 engine 核心、资产或 World；World 会话须在设备关闭前释放播放资源。
 
+- **Content 是 foundation 内容层**：World/Curve 等基础对象的资产 schema、源文件/产品编解码与 handler 归 `engine/content/assets` 的 `Content.Assets.Static`，唯一 metadata owner 为 `Content.Metadata`；World 资产加载服务归 `adaptor` 的 `Content.World.Static` / `Content.World`；离线构建归现有 `Content.Builder.Static` / `Content.Builder.Module`，专属文档与编辑视图归 `Content.Editor.Static` / `Content.Editor`。Curve 纯数据/算法并入 Core；World/Actor/Component 与通用装配留 Framework。Framework 只通过自身定义的接口消费 Content 服务，不得 include/link Content；Sandbox 编辑基础层同样只消费编辑器侧接口。builder 不依赖 World 会话或 editor。Content 不收纳 Animation/Aurora 等已有领域归属的资产。
+
 ## 异常与错误处理规范
 
 - **禁止主动抛异常**：不得新增 `throw`（包括重新抛出 `throw;`），不得以异常作为业务或基础设施的错误返回方式。
@@ -58,7 +60,7 @@
 ## 模块分层与跨模块交互规范
 
 ### 分层
-- 以下 `engine/<feature>` 接口 / `plugins/<feature>` 实现规则用于业务 feature，不适用于 Aurora foundation 与 Animation engine 子系统；这些 engine 子系统内部仍分离接口与实现 target，且不得反向依赖业务 plugin。动态库、模块注册或可选开关本身不意味着 plugin 归属。
+- 以下 `engine/<feature>` 接口 / `plugins/<feature>` 实现规则用于业务 feature，不适用于 Aurora/Content foundation 与 Animation engine 子系统；这些 engine 子系统内部仍分离接口与实现 target，且不得反向依赖业务 plugin。动态库、模块注册或可选开关本身不意味着 plugin 归属。
 - 业务 feature 的 `engine/<feature>`：只放**接口** + **接口签名引用到的数据** + 对这批数据的纯函数；**不含实现**。
 - 业务 feature 的 `plugins/<feature>`：**实现**（子系统、资产 schema/序列化/注册、组件、builder、module、渲染/编辑器对接）。
 - 依赖方向恒为 **plugin → engine**；`engine` 不得 include/link 任何 plugin。

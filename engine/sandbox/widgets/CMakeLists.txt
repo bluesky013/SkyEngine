@@ -26,6 +26,5 @@ sky_add_library(TARGET EditorWidgets STATIC
         EditorCore
         Framework
         Core
-        Curve
         UI
 )

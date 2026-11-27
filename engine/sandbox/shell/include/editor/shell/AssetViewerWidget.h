@@ -11,7 +11,7 @@
 #include <editor/core/asset/EditorAssetCatalog.h>
 #include <editor/core/command/CommandService.h>
 #include <editor/shell/AssetViewFlags.h>
-#include <editor/shell/ModalDialog.h>
+#include <editor/widgets/ModalDialog.h>
 #include <editor/ui/AssetViewProvider.h>
 #include <editor/widgets/UiSkin.h>
 
@@ -94,7 +94,7 @@ namespace sky::editor {
         bool Undo();
         bool Redo();
         // Consume property/command/theme notifications before incremental layout.
-        void SynchronizeLayout();
+        void SynchronizeLayout() override;
 
         // Chrome command targets (driven by the scoped actions registered by the host).
         void OpenAsset();

@@ -9,7 +9,7 @@
 #include <cstdlib>
 #include <editor/core/EditorCore.h>
 #include <editor/core/asset/EditorAssetCatalog.h>
-#include <editor/core/document/WorldDocument.h>
+#include <content/editor/WorldDocument.h>
 #include <editor/core/extension/EditorActionRegistry.h>
 #include <editor/core/extension/EditorScopeStack.h>
 #include <editor/core/filebrowser/FileBrowserModel.h>
@@ -22,7 +22,7 @@
 #include <editor/shell/EditorShell.h>
 #include <editor/shell/FileBrowserDialog.h>
 #include <editor/shell/ReflectionDemoPanel.h>
-#include <editor/shell/WorldConfigPanel.h>
+#include <content/editor/WorldConfigPanel.h>
 #include <editor/shell/panels/AssetBrowserPanel.h>
 #include <editor/ui/AssetViewProvider.h>
 #include <editor/ui/UiTheme.h>

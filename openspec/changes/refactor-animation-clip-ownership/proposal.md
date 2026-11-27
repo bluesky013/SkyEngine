@@ -1,3 +1,5 @@
+> Ownership successor (2026-11-27): [refactor-foundation-content](../refactor-foundation-content/design.md) owns the approved Core/Content consolidation. Historical implementation and validation below remain evidence for the earlier layout; current ownership follows that successor.
+
 ## Why
 
 Clip assets, conversion, providers, cook and editor integration currently belong to Content while Graph and animation evaluation belong to Animation. This splits one domain across unrelated implementation owners and forces Content runtime loading to supply a Clip provider. The approved restructuring moves the Clip chain into Animation without changing playback or asset formats.

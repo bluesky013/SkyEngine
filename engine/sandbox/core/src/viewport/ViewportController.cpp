@@ -23,7 +23,7 @@ namespace sky::editor {
         }
         class TransformCommand final : public UndoCommand {
         public:
-            TransformCommand(WorldDocument &document, Uuid id, Transform before, Transform after, PropertyChangeNotifier &changes)
+            TransformCommand(IWorldDocument &document, Uuid id, Transform before, Transform after, PropertyChangeNotifier &changes)
                 : UndoCommand("Transform object")
                 , document(document)
                 , world(document.GetWorld())
@@ -55,7 +55,7 @@ namespace sky::editor {
                 document.MarkDirty();
                 changes.Notify();
             }
-            WorldDocument          &document;
+            IWorldDocument         &document;
             WorldPtr                world;
             Uuid                    id;
             Transform               before, after;
@@ -75,7 +75,7 @@ namespace sky::editor {
         selection.RemoveChangedCallback(selectionCallback);
         commands.RemoveBeforeHistoryCallback(historyCallback);
     }
-    void ViewportController::Bind(WorldDocument *value)
+    void ViewportController::Bind(IWorldDocument *value)
     {
         if (value == document && (!value || world.Get() == value->GetWorld()))
             return;

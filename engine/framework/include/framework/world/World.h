@@ -8,8 +8,6 @@
 #include <core/name/Name.h>
 #include <core/template/ReferenceObject.h>
 #include <core/util/Uuid.h>
-#include <framework/serialization/BinaryArchive.h>
-#include <framework/serialization/JsonArchive.h>
 #include <framework/world/Actor.h>
 
 #include <functional>
@@ -22,7 +20,6 @@ namespace sky {
 
     class World;
     struct WorldDesc;
-    struct WorldAssetData;
     class WorldStreaming;
     using WorldPtr = CounterPtr<World>;
 
@@ -120,9 +117,8 @@ namespace sky {
             return persistID;
         }
 
-        void SaveJson(JsonOutputArchive &archive);
-        // Loads detached actors; Build must succeed before this world can run.
-        bool LoadJson(JsonInputArchive &archive);
+        // Takes detached actors without hooks; Build attaches subsystems before actor components. Failure retains caller ownership.
+        bool SetInitialActors(std::vector<std::unique_ptr<Actor>> &initialActors);
 
         Actor                                     *CreateActor(bool withTrans = true);
         Actor                                     *CreateActor(const char *name, bool withTrans = true);
@@ -139,10 +135,14 @@ namespace sky {
         // Retains caller ownership on failure. Attachment hooks must not mutate world actor membership.
         Actor *TryAttachToWorld(std::unique_ptr<Actor> &actor);
         // Bounded host safe point: no Tick/query callbacks may mutate membership until publication.
-        bool            TryAttachGroup(std::vector<std::unique_ptr<Actor>> &group);
-        bool            CanDetachGroup(std::span<Actor *const> group) const;
-        bool            DetachGroup(std::span<Actor *const> group);
-        WorldStreaming &GetStreaming();
+        bool                  TryAttachGroup(std::vector<std::unique_ptr<Actor>> &group);
+        bool                  CanDetachGroup(std::span<Actor *const> group) const;
+        bool                  DetachGroup(std::span<Actor *const> group);
+        WorldStreaming       &GetStreaming();
+        const WorldStreaming *FindStreaming() const
+        {
+            return streaming.get();
+        }
         // Releases ownership of the actor (returns it) so the caller can retain or move it.
         std::unique_ptr<Actor> DetachFromWorld(Actor *actor);
         void                   Reset();
@@ -156,7 +156,6 @@ namespace sky {
         void StopSimulation();
 
     private:
-        friend bool InstantiateWorldAsset(const WorldAssetData &data, WorldPtr &out, std::string &error);
         World() = default;
 
         std::vector<std::unique_ptr<Actor>>                        actors;

@@ -5,7 +5,7 @@
 #include <content/builder/WorldBuilder.h>
 
 #include <framework/asset/AssetManager.h>
-#include <framework/world/WorldAsset.h>
+#include <content/assets/WorldAsset.h>
 #include <unordered_set>
 #include <utility>
 

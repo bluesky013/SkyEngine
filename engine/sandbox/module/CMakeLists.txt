@@ -25,6 +25,7 @@ sky_add_library(TARGET SandboxModule.Static STATIC
         Core
         Framework
         EditorCore
+        Content.Editor.Static
         EditorShell
         EditorRender
         3rdParty::nanosvg

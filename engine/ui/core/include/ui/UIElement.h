@@ -147,8 +147,8 @@ namespace sky::ui {
         // or descendants. Changed final rectangles propagate during arrangement.
         void MarkLayoutDirty();
         // Allocation-only changes (e.g. scrolling) preserve desired-size caches.
-        void MarkArrangeDirty();
-        void MarkPaintDirty();
+        void     MarkArrangeDirty();
+        void     MarkPaintDirty();
         uint64_t GetLayoutRevision() const
         {
             return layoutGeneration;
@@ -256,6 +256,10 @@ namespace sky::ui {
         }
 
     public:
+        virtual void SynchronizeLayout()
+        {
+        }
+
         virtual void OnPaint(UIPaintContext &context)
         {
             (void)context;

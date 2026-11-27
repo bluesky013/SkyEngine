@@ -8,7 +8,7 @@
 #include <editor/sandbox/SandboxModule.h>
 
 #include "ScreenshotWriter.h"
-#include "WorldEditorState.h"
+#include <content/editor/WorldEditorState.h>
 #include <editor/shell/SceneViewport.h>
 #include <editor/widgets/ReflectedFormView.h>
 

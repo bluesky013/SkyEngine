@@ -78,62 +78,6 @@ namespace {
 
 } // namespace
 
-TEST_F(WorldSubSystemRegistryTest, MissingJsonConfigUsesRegisteredDefault)
-{
-    auto registration              = MakeRegistration(1);
-    registration.configType        = TypeInfoObj<int32_t>::Get()->RtInfo();
-    registration.makeDefaultConfig = [] { return Any(int32_t{17}); };
-    ASSERT_TRUE(WorldSubSystemRegistry::Get().Register(Name("Test"), std::move(registration)));
-    std::istringstream text(R"({"actors":[],"subSystems":[{"name":"Test","enabled":true}]})");
-    IStreamArchive     stream(text);
-    JsonInputArchive   archive(stream);
-    WorldPtr           world = World::CreateWorld();
-    ASSERT_TRUE(world->LoadJson(archive)) << world->GetLastError();
-    ASSERT_TRUE(world->GetWorldDesc());
-    const auto *config = world->GetWorldDesc()->subSystems.front().config.GetAsConst<int32_t>();
-    ASSERT_TRUE(config);
-    EXPECT_EQ(*config, 17);
-}
-
-TEST_F(WorldSubSystemRegistryTest, MissingJsonConfigWithoutValidDefaultReturnsError)
-{
-    for (bool wrongType : {false, true}) {
-        auto registration       = MakeRegistration(1);
-        registration.configType = TypeInfoObj<int32_t>::Get()->RtInfo();
-        if (wrongType)
-            registration.makeDefaultConfig = [] { return Any(1.f); };
-        ASSERT_TRUE(WorldSubSystemRegistry::Get().Register(Name("Test"), std::move(registration)));
-        std::istringstream text(R"({"actors":[],"subSystems":[{"name":"Test","enabled":true}]})");
-        IStreamArchive     stream(text);
-        JsonInputArchive   archive(stream);
-        WorldPtr           world = World::CreateWorld();
-        EXPECT_FALSE(world->LoadJson(archive));
-        EXPECT_NE(world->GetLastError().find("Missing World subsystem config"), std::string::npos);
-        EXPECT_EQ(world->GetWorldDesc(), nullptr);
-        WorldSubSystemRegistry::Get().Unregister(Name("Test"));
-    }
-}
-
-TEST_F(WorldSubSystemRegistryTest, HeaderScalarErrorsCannotUseTheMissingConfigDefault)
-{
-    auto registration              = MakeRegistration(1);
-    registration.configType        = TypeInfoObj<int32_t>::Get()->RtInfo();
-    registration.makeDefaultConfig = [] { return Any(int32_t{17}); };
-    ASSERT_TRUE(WorldSubSystemRegistry::Get().Register(Name("Test"), std::move(registration)));
-    for (const char *entry :
-         {R"({"name":["Test"],"enabled":true})", R"({"name":"Test","enabled":[true]})", R"({"name":"Test","enabled":[true,false]})"}) {
-        SCOPED_TRACE(entry);
-        std::istringstream text(std::string("{\"actors\":[],\"subSystems\":[") + entry + "]}");
-        IStreamArchive     stream(text);
-        JsonInputArchive   archive(stream);
-        WorldPtr           world = World::CreateWorld();
-        EXPECT_FALSE(world->LoadJson(archive));
-        EXPECT_FALSE(archive.GetError().empty());
-        EXPECT_EQ(world->GetLastError(), archive.GetError());
-        EXPECT_EQ(world->GetWorldDesc(), nullptr);
-    }
-}
-
 TEST_F(WorldSubSystemRegistryTest, RegisterRejectsDuplicateOwner)
 {
     auto &registry = WorldSubSystemRegistry::Get();

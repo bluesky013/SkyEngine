@@ -15,5 +15,5 @@ if (SKY_BUILD_TEST)
     file(GLOB TEST_FILES test/*.cpp)
     sky_add_test(TARGET Weather.ParticleTest
         SOURCES ${TEST_FILES}
-        LIBS Weather.Particle.Static Weather.Assets.Static Weather.Adaptor.Static Particle.Adaptor.Static 3rdParty::googletest)
+        LIBS Weather.Particle.Static Weather.Assets.Static Weather.Adaptor.Static Particle.Adaptor.Static Content.Assets.Static 3rdParty::googletest)
 endif ()

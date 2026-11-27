@@ -1,6 +1,10 @@
 {
   "modules": [
     {
+      "name": "Content.Metadata",
+      "dependencies": []
+    },
+    {
       "name": "Aurora.Metadata",
       "dependencies": [
         "Animation.GraphAssets"
@@ -29,7 +33,8 @@
     {
       "name": "SkyNavigation.Builder",
       "dependencies": [
-        "RecastNavigation"
+        "RecastNavigation",
+        "Content.Metadata"
       ],
       "buildOption": "SKY_BUILD_RECAST"
     },
@@ -40,7 +45,9 @@
     },
     {
       "name": "Content.Builder.Module",
-      "dependencies": []
+      "dependencies": [
+        "Content.Metadata"
+      ]
     },
     {
       "name": "Animation.Builder",
@@ -69,12 +76,6 @@
         "Particle.Assets"
       ],
       "buildOption": "SKY_BUILD_PARTICLE"
-    },
-    {
-      "name": "Curve.Builder",
-      "dependencies": [
-        "Curve.Assets"
-      ]
     },
     {
       "name": "Weather.Metadata",

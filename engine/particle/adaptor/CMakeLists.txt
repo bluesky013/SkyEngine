@@ -31,6 +31,7 @@ if (SKY_BUILD_TEST)
         LIBS
             Particle.Adaptor.Static
             Particle.Builder.Static
+            Content.Assets.Static
             3rdParty::googletest
     )
     sky_add_test(TARGET Particle.ModuleTest

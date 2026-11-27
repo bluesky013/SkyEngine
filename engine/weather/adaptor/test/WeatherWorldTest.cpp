@@ -2,6 +2,8 @@
 // Created on 2026/11/10.
 //
 
+#include <content/assets/ContentReflection.h>
+#include <content/assets/WorldSource.h>
 #include <core/archive/StreamArchive.h>
 #include <framework/interface/Interface.h>
 #include <framework/serialization/JsonArchive.h>
@@ -203,9 +205,10 @@ TEST_F(WeatherWorld, DirectJsonRejectsMistypedDoubleConfigBeforePublishingWorld)
             IStreamArchive    input(text);
             JsonInputArchive  archive(input);
             WorldPtr          world(World::CreateWorld());
-            EXPECT_FALSE(world->LoadJson(archive));
+            std::string       error;
+            EXPECT_FALSE(LoadWorldJson(archive, world, error));
             EXPECT_FALSE(archive.GetError().empty());
-            EXPECT_EQ(world->GetLastError(), archive.GetError());
+            EXPECT_EQ(error, archive.GetError());
             EXPECT_EQ(world->GetWorldDesc(), nullptr);
             EXPECT_EQ(world->GetSubSystem(Name("Weather")), nullptr);
         }
@@ -230,7 +233,8 @@ TEST_F(WeatherWorld, DirectJsonPreservesSupportedDoubleConfigBoundaries)
         IStreamArchive    input(text);
         JsonInputArchive  archive(input);
         WorldPtr          world(World::CreateWorld());
-        ASSERT_TRUE(world->LoadJson(archive)) << world->GetLastError();
+        std::string       error;
+        ASSERT_TRUE(LoadWorldJson(archive, world, error)) << error;
         ASSERT_TRUE(archive.GetError().empty());
         const auto *desc = world->GetWorldDesc();
         ASSERT_NE(desc, nullptr);
@@ -245,6 +249,7 @@ TEST_F(WeatherWorld, DirectJsonPreservesSupportedDoubleConfigBoundaries)
 int main(int argc, char **argv)
 {
     testing::InitGoogleTest(&argc, argv);
+    sky::content::RegisterContentAssets(sky::SerializationContext::Get());
     RegisterWeatherMetadata(SerializationContext::Get());
     SerializationContext::Get()->Register<WeatherReader>("WeatherTestReader");
     return RUN_ALL_TESTS();

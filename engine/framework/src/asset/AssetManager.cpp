@@ -17,7 +17,6 @@
 #include <framework/asset/ISourceCatalog.h>
 #include <framework/platform/PlatformBase.h>
 #include <framework/serialization/SerializationContext.h>
-#include <framework/world/WorldAsset.h>
 #include <limits>
 
 static const char *TAG = "AssetManager";
@@ -102,7 +101,6 @@ namespace sky {
 
     AssetManager::AssetManager()
     {
-        assetHandlers.emplace(Name(AssetTraits<World>::ASSET_TYPE.data()), std::make_unique<AssetHandler<World>>());
     }
 
     void AssetManager::SetWorkFileSystem(const FileSystemPtr &fs)

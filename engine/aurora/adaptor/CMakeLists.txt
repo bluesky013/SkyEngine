@@ -51,6 +51,7 @@ if (SKY_BUILD_TEST)
             ${CMAKE_CURRENT_SOURCE_DIR}/../core/test
         LIBS
             Aurora.Adaptor.Static
+            Content.Assets.Static
             Aurora.RHI.Static
             Aurora.ShaderCompiler.Static
             Core

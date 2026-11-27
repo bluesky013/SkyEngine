@@ -12,5 +12,5 @@ if (SKY_BUILD_TEST)
     file(GLOB TEST_FILES test/*.cpp)
     sky_add_test(TARGET Weather.RenderAdaptorTest
         SOURCES ${TEST_FILES}
-        LIBS Weather.RenderAdaptor.Static Weather.Adaptor.Static Weather.Assets.Static 3rdParty::googletest)
+        LIBS Weather.RenderAdaptor.Static Weather.Adaptor.Static Weather.Assets.Static Content.Assets.Static 3rdParty::googletest)
 endif ()

@@ -117,9 +117,8 @@ namespace sky::editor::sandbox {
 
     bool EditorApplication::LoadConfigs()
     {
-        // Load the editor module list from the builtin config deployed next to
-        // the executable; fall back to SandboxModule when the config is absent
-        // (e.g. the editor is launched without the launcher's configs/).
+        // Without a deployed manifest, the fallback must provide the editor services
+        // before SandboxModule constructs the shell.
         const std::string configPath = Platform::Get()->GetBundlePath() + "/" + EDITOR_CONFIG_PATH;
 
         std::string             json;
@@ -144,9 +143,17 @@ namespace sky::editor::sandbox {
         }
 
         LOG_W(TAG, "editor config '%s' not found; falling back to SandboxModule", EDITOR_CONFIG_PATH);
-        moduleManager->RegisterModule(ModuleInfo{"Aurora.Metadata", {"Animation.GraphAssets"}});
-        moduleManager->RegisterModule(ModuleInfo{"Aurora.Render", {"Aurora.Metadata"}});
-        moduleManager->RegisterModule(ModuleInfo{"SandboxModule", {"Aurora.Render", "Aurora.ShaderCompiler"}});
+        modules = {
+            {"Content.Metadata", {}},
+            {"Content.Editor", {"Content.Metadata"}},
+            {"Aurora.Metadata", {"Animation.GraphAssets"}},
+            {"Aurora.Render", {"Aurora.Metadata"}},
+            {"SandboxModule", {"Aurora.Render", "Aurora.ShaderCompiler", "Content.Editor"}},
+        };
+        for (const auto &info : modules) {
+            if (!moduleManager->RegisterModule(info))
+                return false;
+        }
         return true;
     }
 

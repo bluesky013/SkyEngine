@@ -14,6 +14,6 @@ if (SKY_BUILD_TEST)
     file(GLOB_RECURSE TEST_FILES test/*)
     sky_add_test(TARGET Audio.AssetsTest
         SOURCES ${TEST_FILES}
-        LIBS Audio.Assets.Static 3rdParty::googletest
+        LIBS Audio.Assets.Static Content.Assets.Static 3rdParty::googletest
     )
 endif ()

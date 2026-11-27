@@ -2,7 +2,7 @@
 
 ### Requirement: Curve data model
 
-The `Curve` core type SHALL store an ordered key list with `time` in `[0, 1]`, a `Vector4` value and per-channel `tangentIn`/`tangentOut` slopes, plus a channel count in `[1, 4]`, an interpolation mode (`LINEAR`, `STEP` or `CUBIC`) and separate pre/post extrapolation modes (`CLAMP`, `REPEAT`, `MIRROR` or `LINEAR`). It SHALL depend only on `Core`.
+The `Curve` core type SHALL store an ordered key list with `time` in `[0, 1]`, a `Vector4` value and per-channel `tangentIn`/`tangentOut` slopes, plus a channel count in `[1, 4]`, an interpolation mode (`LINEAR`, `STEP` or `CUBIC`) and separate pre/post extrapolation modes (`CLAMP`, `REPEAT`, `MIRROR` or `LINEAR`). It SHALL be implemented in `Core` without asset or editor dependencies.
 
 #### Scenario: Valid curve description
 
@@ -58,12 +58,12 @@ The cooked product SHALL be a binary payload with a magic tag, a format version 
 
 ### Requirement: Asset registration and dependency boundary
 
-The curve asset SHALL register the type name `Curve`, an `AssetTraits` specialization with a binary serialize type, an asset handler, authoring reflection, and the `.curve` extension mapping. Consumers SHALL be able to depend on `Curve.Assets.Static` without linking cook or editor targets; `Curve` SHALL depend only on `Core`, and `Curve.Assets.Static` only on `Curve` and `Framework`.
+The curve asset SHALL register the type name `Curve`, an `AssetTraits` specialization with a binary serialize type, an asset handler, authoring reflection, and the `.curve` extension mapping. Consumers SHALL be able to depend on `Content.Assets.Static` without linking cook or editor targets; Curve evaluation SHALL belong to `Core`, and `Content.Assets.Static` SHALL depend only on `Core` and `Framework`.
 
 #### Scenario: Runtime consumer links assets only
 
-- **WHEN** a subsystem links `Curve.Assets.Static` and its host activates the `Curve.Assets` metadata owner
-- **THEN** it can load and evaluate curve products without linking `Curve.Builder` or `Curve.Editor`
+- **WHEN** a subsystem links `Content.Assets.Static` and its host activates the `Content.Metadata` metadata owner
+- **THEN** it can load and evaluate curve products without linking `Content.Builder.Module` or `Content.Editor`
 
 #### Scenario: Duplicate asset registration is rejected
 
@@ -72,7 +72,7 @@ The curve asset SHALL register the type name `Curve`, an `AssetTraits` specializ
 
 ### Requirement: Cook pipeline
 
-`Curve.Builder` SHALL register a builder for the `.curve` extension that reads the source document, validates and compiles it, writes the binary product atomically, and reports diagnostics without partial output. `AssetTool` SHALL load the builder module and cook `.curve` assets.
+`Content.Builder.Module` SHALL register a builder for the `.curve` extension that reads the source document, validates and compiles it, writes the binary product atomically, and reports diagnostics without partial output. `AssetTool` SHALL load the builder module and cook `.curve` assets.
 
 #### Scenario: Cook succeeds
 
@@ -143,4 +143,4 @@ The change SHALL register the `curve` domain in `openspec/README.md` and `opensp
 #### Scenario: Module activation
 
 - **WHEN** the editor starts with `SKY_DEVELOP` and `SKY_BUILD_SANDBOX`
-- **THEN** `Curve.Assets` and `Curve.Editor` load and `.curve` assets are registered and openable
+- **THEN** `Content.Metadata` and `Content.Editor` load and `.curve` assets are registered and openable

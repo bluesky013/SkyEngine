@@ -1,6 +1,6 @@
 #pragma once
 
-#include <curve/Curve.h>
+#include <core/math/Curve.h>
 #include <editor/core/command/CommandService.h>
 #include <ui/UIElement.h>
 

@@ -6,12 +6,12 @@
 #include <audio/AudioComponentData.h>
 #include <audio/AudioImport.h>
 #include <audio/AudioRegistry.h>
+#include <content/assets/WorldAsset.h>
 #include <core/archive/MemoryStreamArchive.h>
 #include <core/hash/Fnv1a.h>
 #include <framework/asset/AssetManager.h>
 #include <framework/serialization/BinaryArchive.h>
 #include <framework/world/ComponentFactory.h>
-#include <framework/world/WorldAsset.h>
 #include <framework/world/WorldSubSystemRegistry.h>
 #include <gtest/gtest.h>
 

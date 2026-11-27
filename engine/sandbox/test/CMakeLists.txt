@@ -26,7 +26,6 @@ sky_add_test(TARGET EditorCoreTest
         PreferencesPersistenceTest.cpp
         PreferencesApplyResultTest.cpp
         PreferencesCopyLifetimeTest.cpp
-        WorldDocumentTest.cpp
         PlaySessionTest.cpp
         ReflectedFormTest.cpp
         EditorAssetCatalogTest.cpp
@@ -37,6 +36,7 @@ sky_add_test(TARGET EditorCoreTest
         ${CMAKE_SOURCE_DIR}
     LIBS
         EditorCore
+        Content.Editor.Documents
         Framework
         Core
         3rdParty::googletest
@@ -87,12 +87,14 @@ sky_add_test(TARGET EditorShellTest
         ${CMAKE_SOURCE_DIR}
     LIBS
         EditorShell
+        Content.Editor.Static
         Aurora.Render.Editor
         UI
         EditorCore
         Core
         3rdParty::googletest
 )
+target_compile_definitions(EditorShellTest PRIVATE SKY_TEST_CONTENT_EDITOR=1)
 add_dependencies(EditorShellTest Aurora.Metadata Aurora.Render Aurora.Cook)
 if (TARGET Weather.RenderAdaptor.Static)
     target_sources(EditorShellTest PRIVATE WeatherAuthoringTest.cpp)
@@ -148,6 +150,7 @@ if (SKY_BUILD_SANDBOX AND SKY_BUILD_TEST)
         WORKING_DIR ${CMAKE_SOURCE_DIR}
         LIBS SandboxModule.Static Aurora.Render.Editor 3rdParty::googletest
     )
+    target_compile_definitions(SandboxProjectTest PRIVATE SKY_TEST_CONTENT_EDITOR=1)
     target_include_directories(SandboxProjectTest PRIVATE ../module/src)
     target_compile_definitions(SandboxProjectTest PRIVATE
         SKY_TEST_ENGINE_ROOT="${CMAKE_SOURCE_DIR}"

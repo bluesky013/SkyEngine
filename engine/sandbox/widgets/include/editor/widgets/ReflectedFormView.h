@@ -90,7 +90,7 @@ namespace sky::editor {
         // arranges a retained form. Active edits defer rebuilding until safe.
         // Specialized ticking panels and widgets with unnotified dynamic row
         // counts keep the default volatile layout behavior.
-        void SynchronizeLayout();
+        void SynchronizeLayout() override;
         bool HasActiveInteraction() const
         {
             return IsInteracting();

@@ -13,13 +13,14 @@
 #include <aurora/renderer/IRenderer.h>
 #include <aurora/renderer/ISkeletalPoseSource.h>
 #include <aurora/rhi/VertexSemantic.h>
+#include <content/assets/WorldAsset.h>
+#include <content/assets/WorldSource.h>
 #include <core/math/Vector2.h>
 #include <cstring>
 #include <framework/asset/AssetEvent.h>
 #include <framework/interface/Interface.h>
 #include <framework/world/TransformComponent.h>
 #include <framework/world/World.h>
-#include <framework/world/WorldAsset.h>
 #include <gtest/gtest.h>
 #include <limits>
 #include <rapidjson/stringbuffer.h>
@@ -461,7 +462,7 @@ TEST(ScenePhysicalLightingJson, WorldCookDefaultsOnlyNewFieldsAndValidatesProvid
     OStreamArchive    output(source);
     {
         JsonOutputArchive writer(output);
-        world->SaveJson(writer);
+        SaveWorldJson(*world, writer);
     }
     rapidjson::Document json;
     json.Parse(source.str().c_str());

@@ -4,6 +4,8 @@
 #include <aurora/adaptor/components/DirectLightComponent.h>
 #include <aurora/adaptor/renderer/RenderSceneBridge.h>
 #include <aurora/shader/ShaderFileSystem.h>
+#include <content/assets/ContentReflection.h>
+#include <content/assets/WorldSource.h>
 #include <framework/interface/Interface.h>
 #include <weather/adaptor/CelestialLightComponent.h>
 #include <weather/adaptor/EnvironmentComponent.h>
@@ -14,9 +16,9 @@
 #include <aurora/adaptor/assets/AuroraAssetReflection.h>
 #include <aurora/adaptor/components/EnvironmentComponent.h>
 #include <aurora/adaptor/renderer/SceneExtensionRetirementQueue.h>
+#include <content/assets/WorldAsset.h>
 #include <framework/serialization/BinaryArchive.h>
 #include <framework/world/World.h>
-#include <framework/world/WorldAsset.h>
 #include <framework/world/WorldDesc.h>
 #include <gtest/gtest.h>
 #include <rapidjson/document.h>
@@ -154,6 +156,7 @@ TEST(EnvironmentSource, RealComponentRejectsDuplicatesAndDetachesOnReset)
 int main(int argc, char **argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
+    sky::content::RegisterContentAssets(sky::SerializationContext::Get());
     aurora::RegisterAuroraAssetTypes(SerializationContext::Get());
     aurora::RegisterAuroraRuntimeTypes(SerializationContext::Get());
     RegisterWeatherMetadata(SerializationContext::Get());
@@ -197,7 +200,7 @@ TEST(EnvironmentSource, PhysicalEnvironmentRoundTripsWorldAndReattachesAfterRest
     OStreamArchive    output(stream);
     {
         JsonOutputArchive writer(output);
-        world->SaveJson(writer);
+        SaveWorldJson(*world, writer);
     }
     const auto saved = stream.str();
     world->Reset();
@@ -206,7 +209,8 @@ TEST(EnvironmentSource, PhysicalEnvironmentRoundTripsWorldAndReattachesAfterRest
         std::stringstream source(saved);
         IStreamArchive    input(source);
         JsonInputArchive  reader(input);
-        ASSERT_TRUE(restored->LoadJson(reader));
+        std::string       error;
+        ASSERT_TRUE(LoadWorldJson(reader, restored, error)) << error;
         ASSERT_TRUE(restored->Build({}));
         ASSERT_EQ(restored->GetActors().size(), 3u);
         const auto *config = EnvironmentRegistry::Get()->Find(restored->GetRuntimeId());
@@ -330,7 +334,7 @@ TEST(EnvironmentSource, PhysicalUnitJsonRejectsWideAndMalformedIntegersWithoutPu
     OStreamArchive    output(text);
     {
         JsonOutputArchive writer(output);
-        world->SaveJson(writer);
+        SaveWorldJson(*world, writer);
     }
     const auto valid = text.str();
     const auto at    = valid.find("\"unit\": 1");
@@ -351,7 +355,7 @@ TEST(EnvironmentSource, PhysicalUnitJsonRejectsWideAndMalformedIntegersWithoutPu
         IStreamArchive    input(source);
         JsonInputArchive  reader(input);
         WorldPtr          restored(World::CreateWorld());
-        EXPECT_FALSE(restored->LoadJson(reader)) << value;
+        EXPECT_FALSE(LoadWorldJson(reader, restored, error)) << value;
         EXPECT_FALSE(reader.GetError().empty());
         EXPECT_TRUE(restored->GetActors().empty());
         EXPECT_FALSE(cook(invalid, product, error));
@@ -381,7 +385,7 @@ TEST(EnvironmentSource, InvalidJsonAndCookPreserveAttachedEnvironmentAndPrevious
     OStreamArchive    output(source);
     {
         JsonOutputArchive writer(output);
-        world->SaveJson(writer);
+        SaveWorldJson(*world, writer);
     }
     const auto original = source.str();
     const auto encode   = [](const rapidjson::Value &value) {
@@ -450,7 +454,7 @@ TEST(EnvironmentSource, MissingFogFieldsCookWithExplicitDefaultsAndPreserveAutho
     OStreamArchive    output(source);
     {
         JsonOutputArchive writer(output);
-        world->SaveJson(writer);
+        SaveWorldJson(*world, writer);
     }
     const auto original = source.str();
     const auto encode   = [](const WorldAssetData &value) {
@@ -502,7 +506,7 @@ TEST(EnvironmentSource, MissingFogFieldsCookWithExplicitDefaultsAndPreserveAutho
         IStreamArchive    directInput(directText);
         JsonInputArchive  directReader(directInput);
         WorldPtr          direct(World::CreateWorld());
-        ASSERT_TRUE(direct->LoadJson(directReader)) << directReader.GetError();
+        ASSERT_TRUE(LoadWorldJson(directReader, direct, error)) << error;
         const auto *directComponent = direct->GetActors().front()->GetComponent<EnvironmentComponent>();
         ASSERT_NE(directComponent, nullptr);
         const auto &directValues = directComponent->GetSettings().values;

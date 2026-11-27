@@ -6,7 +6,7 @@
 
 #include <array>
 #include <editor/core/command/CommandService.h>
-#include <editor/core/document/WorldDocument.h>
+#include <editor/core/document/IWorldDocument.h>
 #include <editor/core/property/PropertyChangeNotifier.h>
 #include <editor/core/selection/SelectionService.h>
 #include <editor/core/viewport/IViewportPicker.h>
@@ -23,7 +23,7 @@ namespace sky::editor {
     public:
         ViewportController(SelectionService &selection, CommandService &commands, PropertyChangeNotifier &changes);
         ~ViewportController();
-        void                             Bind(WorldDocument *document);
+        void                             Bind(IWorldDocument *document);
         void                             SetEditing(bool value);
         bool                             IsEditing() const;
         bool                             CanTransform() const;
@@ -83,7 +83,7 @@ namespace sky::editor {
         PropertyChangeNotifier                     &changes;
         SelectionService::CallbackId                selectionCallback = 0;
         CommandService::CallbackId                  historyCallback   = 0;
-        WorldDocument                              *document          = nullptr;
+        IWorldDocument                             *document          = nullptr;
         WorldPtr                                    world;
         std::shared_ptr<const IGizmoVisualProvider> visualProvider;
         GizmoTool                                   tool    = GizmoTool::TRANSLATE;

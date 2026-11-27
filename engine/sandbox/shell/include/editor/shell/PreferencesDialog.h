@@ -6,7 +6,7 @@
 
 #include <editor/core/preferences/PreferencesSession.h>
 #include <editor/core/property/PropertyDescriptor.h>
-#include <editor/shell/ModalDialog.h>
+#include <editor/widgets/ModalDialog.h>
 #include <editor/widgets/UiSkin.h>
 
 #include <ui/UIElement.h>

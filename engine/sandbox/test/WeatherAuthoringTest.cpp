@@ -4,7 +4,7 @@
 #include "ReflectionTestEnvironment.h"
 
 #include <aurora/adaptor/components/DirectLightComponent.h>
-#include <editor/core/document/WorldDocument.h>
+#include <content/editor/WorldDocument.h>
 #include <editor/widgets/ReflectedFormView.h>
 #include <filesystem>
 #include <weather/adaptor/CelestialLightComponent.h>

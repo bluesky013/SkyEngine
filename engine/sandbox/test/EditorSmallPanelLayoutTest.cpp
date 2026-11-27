@@ -1,9 +1,10 @@
+#include <content/editor/WorldDocument.h>
 #include "ReflectionTestEnvironment.h"
 #include <core/type/TypeInfoObj.h>
 #include <editor/core/EditorCore.h>
 #include <editor/core/input/KeyModifiers.h>
-#include <editor/shell/NewWorldDialog.h>
-#include <editor/shell/WorldConfigPanel.h>
+#include <content/editor/NewWorldDialog.h>
+#include <content/editor/WorldConfigPanel.h>
 #include <editor/ui/UiTheme.h>
 #include <framework/serialization/SerializationContext.h>
 #include <framework/world/WorldSubSystemRegistry.h>

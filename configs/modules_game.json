@@ -1,6 +1,16 @@
 {
   "modules": [
     {
+      "name": "Content.Metadata",
+      "dependencies": []
+    },
+    {
+      "name": "Content.World",
+      "dependencies": [
+        "Content.Metadata"
+      ]
+    },
+    {
       "name": "Aurora.Metadata",
       "dependencies": [
         "Animation.GraphAssets"

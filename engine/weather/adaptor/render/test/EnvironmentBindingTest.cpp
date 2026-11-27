@@ -1,6 +1,7 @@
 //
 // Created on 2026/11/10.
 //
+#include <content/assets/WorldSource.h>
 #include <weather/adaptor/EnvironmentRenderSource.h>
 
 #include <aurora/adaptor/components/DirectLightComponent.h>
@@ -563,12 +564,13 @@ TEST(CelestialLightEditing, DirectionalLightRemovalIsRejectedUntilCelestialBindi
         OStreamArchive    output(bytes);
         {
             JsonOutputArchive archive(output);
-            world->SaveJson(archive);
+            SaveWorldJson(*world, archive);
         }
         WorldPtr         restored(World::CreateWorld());
         IStreamArchive   input(bytes);
         JsonInputArchive archive(input);
-        ASSERT_TRUE(restored->LoadJson(archive));
+        std::string      error;
+        ASSERT_TRUE(LoadWorldJson(archive, restored, error)) << error;
         ASSERT_TRUE(restored->Build(*restored->GetMutableWorldDesc()));
         auto *restoredActor = restored->GetActorByUuid(actorId);
         ASSERT_TRUE(restoredActor);

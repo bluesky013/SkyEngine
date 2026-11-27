@@ -9,7 +9,7 @@
 #include <editor/core/property/EditorPropertySource.h>
 #include <editor/core/property/PropertyModel.h>
 #include <editor/core/selection/SelectionService.h>
-#include <editor/shell/PanelView.h>
+#include <editor/ui/PanelChrome.h>
 #include <editor/ui/UiDraw.h>
 #include <editor/ui/UiTheme.h>
 #include <editor/widgets/UiSkin.h>

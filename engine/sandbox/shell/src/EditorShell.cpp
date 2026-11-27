@@ -2,8 +2,10 @@
 // Created on 2026/09/22.
 //
 
+#include <editor/shell/EditorShell.h>
+
 #include <editor/core/EditorCore.h>
-#include <editor/core/document/WorldDocument.h>
+#include <editor/core/document/IWorldDocument.h>
 #include <editor/core/extension/EditorActionRegistry.h>
 #include <editor/core/extension/EditorScopeStack.h>
 #include <editor/core/extension/IconRegistry.h>
@@ -12,17 +14,16 @@
 #include <editor/core/preferences/BuiltinPreferencePages.h>
 #include <editor/core/shell/ShellModels.h>
 #include <editor/shell/AssetViewerWidget.h>
-#include <editor/shell/EditorShell.h>
 #include <editor/shell/FileBrowserDialog.h>
-#include <editor/shell/NewWorldDialog.h>
-#include <editor/shell/PanelView.h>
 #include <editor/shell/PreferencesDialog.h>
+#include <editor/ui/PanelChrome.h>
+#include <editor/widgets/IWorldEditorUi.h>
+#include <framework/interface/Interface.h>
 
 #include <editor/shell/AssetViewFlags.h>
 #include <editor/shell/PresetEditorPanel.h>
 #include <editor/shell/ReflectedInspectorPanel.h>
 #include <editor/shell/ReflectionDemoPanel.h>
-#include <editor/shell/WorldConfigPanel.h>
 #include <editor/ui/UiDraw.h>
 #include <editor/ui/UiTheme.h>
 #include <editor/widgets/UiSkin.h>
@@ -60,13 +61,8 @@ namespace sky::editor {
 
         void SynchronizePanelLayout(sky::ui::UIElement *element)
         {
-            if (auto *panel = dynamic_cast<WorldConfigPanel *>(element)) {
-                panel->SynchronizeLayout();
-            } else if (auto *viewer = dynamic_cast<AssetViewerWidget *>(element)) {
-                viewer->SynchronizeLayout();
-            } else if (auto *form = dynamic_cast<ReflectedFormView *>(element)) {
-                form->SynchronizeLayout();
-            }
+            if (element)
+                element->SynchronizeLayout();
         }
 
         // Child rectangles of a split, via the shared core geometry helper.
@@ -247,9 +243,8 @@ namespace sky::editor {
             return std::unique_ptr<sky::ui::UIElement>(new ReflectedInspectorPanel(textSystem, propertySource, selection, t));
         });
         RegisterPanelView("config", [this, t = titleOf("config", "Config")]() {
-            auto panel = std::make_unique<WorldConfigPanel>(textSystem, WorldConfigPanel::DocumentProvider{}, t);
-            panel->SetDocument(worldDocument);
-            return panel;
+            auto *provider = Interface<IWorldEditorUi>::Get()->GetApi();
+            return provider ? provider->CreateConfigPanel(textSystem, t, worldDocument) : std::unique_ptr<sky::ui::UIElement>{};
         });
         RegisterPanelView("export-presets", [this, t = titleOf("export-presets", "Export Presets")]() {
             return std::unique_ptr<sky::ui::UIElement>(new PresetEditorPanel(
@@ -1213,11 +1208,14 @@ namespace sky::editor {
         if (preferencesOpen)
             preferencesElement->RequestTarget(openedSettings);
 
-        auto newWorld   = std::make_unique<NewWorldDialog>(textSystem);
+        auto *worldUi   = Interface<IWorldEditorUi>::Get()->GetApi();
+        auto  newWorld  = worldUi ? worldUi->CreateNewWorldDialog(textSystem) : std::unique_ptr<INewWorldDialog>{};
         newWorldElement = newWorld.get();
-        newWorld->SetOnClosed([this]() { newWorldOpen = false; });
-        context->AddChild(std::move(newWorld));
-        if (newWorldOpen) {
+        if (newWorld) {
+            newWorld->SetOnClosed([this]() { newWorldOpen = false; });
+            context->AddChild(std::move(newWorld));
+        }
+        if (newWorldOpen && newWorldElement) {
             newWorldElement->SetOnCreate(newWorldCreate);
             newWorldElement->Open(newWorldLocation, newWorldName);
         }
@@ -1343,17 +1341,13 @@ namespace sky::editor {
         newWorldElement->Arrange({0.0f, 0.0f, width, height});
     }
 
-    void EditorShell::SetWorldDocument(WorldDocument *document)
+    void EditorShell::SetWorldDocument(IWorldDocument *document)
     {
         const bool sameDocument = worldDocument == document;
         worldDocument           = document;
         const auto notify       = [document, sameDocument](sky::ui::UIElement *element) {
-            if (auto *panel = dynamic_cast<WorldConfigPanel *>(element)) {
-                panel->SetDocument(document);
-                if (sameDocument) {
-                    panel->RefreshDocument();
-                }
-            }
+            if (auto *provider = Interface<IWorldEditorUi>::Get()->GetApi())
+                provider->BindDocument(element, document, sameDocument);
         };
         for (const auto &entry : attachedViews) {
             notify(entry.second);
@@ -1375,8 +1369,8 @@ namespace sky::editor {
     void EditorShell::SetPreferences(PreferencePageRegistry *registry, std::function<void()> onApplied)
     {
         const bool replacesOpen = !registry || (preferencesOpen && openedSettings.registry == preferenceRegistry);
-        preferenceRegistry = registry;
-        preferencesApplied = std::move(onApplied);
+        preferenceRegistry      = registry;
+        preferencesApplied      = std::move(onApplied);
         if (replacesOpen) {
             openedSettings  = {};
             preferencesOpen = false;

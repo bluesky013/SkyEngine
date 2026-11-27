@@ -1,13 +1,15 @@
 //
 // Created on 2026/11/11.
 //
+#include <content/assets/ContentReflection.h>
+#include <content/assets/WorldSource.h>
 #include <weather/particle/WeatherParticleInputs.h>
 
+#include <content/assets/WorldAsset.h>
 #include <framework/interface/Interface.h>
 #include <framework/serialization/BinaryArchive.h>
 #include <framework/serialization/SerializationUtil.h>
 #include <framework/world/TransformComponent.h>
-#include <framework/world/WorldAsset.h>
 #include <framework/world/WorldDesc.h>
 #include <gtest/gtest.h>
 #include <particle/assets/ParticlePreviewEffectRegistry.h>
@@ -408,7 +410,7 @@ TEST_F(WeatherParticles, InvalidJsonAndCookPreservePreviousSettingsAndProduct)
     OStreamArchive    output(source);
     {
         JsonOutputArchive writer(output);
-        world->SaveJson(writer);
+        SaveWorldJson(*world, writer);
     }
     const auto original = source.str();
     const auto encode   = [](const rapidjson::Value &value) {
@@ -612,6 +614,7 @@ TEST_F(WeatherParticles, CameraRelativeViewsOwnSeparateStorageAndPruneIndependen
 int main(int argc, char **argv)
 {
     testing::InitGoogleTest(&argc, argv);
+    sky::content::RegisterContentAssets(sky::SerializationContext::Get());
     auto *context = SerializationContext::Get();
     RegisterWeatherMetadata(context);
     RegisterParticleAssets(context);

@@ -1,3 +1,5 @@
+> Ownership successor (2026-11-27): [refactor-foundation-content](../refactor-foundation-content/design.md) owns the approved Core/Content consolidation. Historical implementation and validation below remain evidence for the earlier layout; current ownership follows that successor.
+
 ## Context
 
 Curve introduces a reusable core evaluator, source/product assets, cook module and editor without changing Particle or Animation asset formats. The architecture review found unsafe input boundaries and duplicated document/interaction state. This change also closes those gaps using the existing EditorCore, EditorWidgets and UI targets.

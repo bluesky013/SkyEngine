@@ -1,6 +1,7 @@
 #include "JoltBackend.h"
 #include "JoltWorld.h"
 #include "PhysicsAssets.h"
+#include <content/assets/WorldSource.h>
 
 #include <builder/physics/PhysicsAssetBuilder.h>
 #include <core/archive/MemoryStreamArchive.h>
@@ -36,14 +37,14 @@ namespace {
             ASSERT_FALSE(error);
             fs = new NativeFileSystem(FilePath(root));
             AssetManager::Get()->AddAssetProductBundle(new HashedAssetBundle(fs, bundle));
-            host.reset(World::CreateWorld());
+            host.Reset(World::CreateWorld());
             system = AttachPhysicsSystem(*host);
             ASSERT_NE(system, nullptr);
             system->SetSimulating(false);
         }
         void TearDown() override
         {
-            host.reset();
+            host.Reset(nullptr);
             AssetExecutor::Get()->WaitForAll();
             PhysicsBackendRegistry::Get().Unregister();
             fs.Reset(nullptr);
@@ -123,15 +124,15 @@ namespace {
             OMemoryArchive memory;
             {
                 JsonOutputArchive output(memory);
-                host->SaveJson(output);
+                SaveWorldJson(*host, output);
             }
             return {memory.Data(), memory.Size()};
         }
-        std::filesystem::path  root;
-        NativeFileSystemPtr    fs;
-        std::string            bundle;
-        std::unique_ptr<World> host;
-        PhysicsSystem         *system = nullptr;
+        std::filesystem::path root;
+        NativeFileSystemPtr   fs;
+        std::string           bundle;
+        WorldPtr              host;
+        PhysicsSystem        *system = nullptr;
     };
 } // namespace
 
@@ -271,7 +272,7 @@ TEST_F(PhysicsAssetStreamingTest, CancelledConsumerDoesNotCancelSharedShapeAndWo
     auto second = system->GetWorld()->PrepareShape(shape, VEC3_ONE);
     ASSERT_EQ(first, second);
     first.reset();
-    host.reset();
+    host.Reset(nullptr);
     PhysicsBackendRegistry::Get().Unregister();
     AssetExecutor::Get()->WaitForAll();
     EXPECT_EQ(second->GetState(), ShapePreparationState::Ready);
@@ -324,10 +325,11 @@ TEST_F(PhysicsAssetStreamingTest, UnloadedCellsSurviveSceneSaveWithPackageRoots)
     const auto saved = Save();
     EXPECT_NE(saved.find(collision.ToString()), std::string::npos);
     EXPECT_NE(saved.find("PhysicsCollision"), std::string::npos);
-    IMemoryArchive         memory(saved.data(), saved.size());
-    JsonInputArchive       input(memory);
-    std::unique_ptr<World> restored(World::CreateWorld());
-    ASSERT_TRUE(restored->LoadJson(input)) << restored->GetLastError();
+    IMemoryArchive   memory(saved.data(), saved.size());
+    JsonInputArchive input(memory);
+    WorldPtr         restored;
+    std::string      error;
+    ASSERT_TRUE(LoadWorldJson(input, restored, error)) << error;
     auto *physics = AttachPhysicsSystem(*restored);
     ASSERT_NE(physics, nullptr);
     EXPECT_TRUE(restored->GetActors().empty());
@@ -400,10 +402,10 @@ TEST_F(PhysicsAssetStreamingTest, SceneInitialTargetDrivesStreamingAndReadyDemot
     std::string error;
     ASSERT_TRUE(host->GetStreaming().AddCell(cell, actors, error, WorldCellTarget::Active));
     const auto saved = Save();
-    host.reset(World::CreateWorld());
+    host.Reset(nullptr);
     IMemoryArchive   stream(saved.data(), saved.size());
     JsonInputArchive input(stream);
-    ASSERT_TRUE(host->LoadJson(input));
+    ASSERT_TRUE(LoadWorldJson(input, host, error)) << error;
     system = AttachPhysicsSystem(*host);
     ASSERT_NE(system, nullptr);
     system->SetSimulating(false);
@@ -508,12 +510,13 @@ TEST(PhysicsAssetCodecTest, MalformedCellEnvelopesReturnErrors)
                                         R"([{"uuid":12,"actors":[]}])",
                                         R"([{"uuid":"00000000-0000-0000-0000-000000000001","actors":[{"uuid":12}]}])"};
     for (const auto &cells : invalidCells) {
-        const auto             text = std::string(R"({"actors":[],"subSystems":[],"cells":)") + cells + "}";
-        IMemoryArchive         memory(text.data(), text.size());
-        JsonInputArchive       input(memory);
-        std::unique_ptr<World> world(World::CreateWorld());
-        EXPECT_FALSE(world->LoadJson(input));
-        EXPECT_FALSE(world->GetLastError().empty());
+        const auto       text = std::string(R"({"actors":[],"subSystems":[],"cells":)") + cells + "}";
+        IMemoryArchive   memory(text.data(), text.size());
+        JsonInputArchive input(memory);
+        WorldPtr         world(World::CreateWorld());
+        std::string      error;
+        EXPECT_FALSE(LoadWorldJson(input, world, error));
+        EXPECT_FALSE(error.empty());
         EXPECT_TRUE(world->GetActors().empty());
     }
 }
@@ -563,8 +566,9 @@ TEST_F(PhysicsAssetStreamingTest, SavedProjectFixtureLoadsBothCellsFromIndepende
     auto stream = file->ReadAsArchive();
     ASSERT_NE(stream, nullptr);
     JsonInputArchive input(*stream);
-    host.reset(World::CreateWorld());
-    ASSERT_TRUE(host->LoadJson(input)) << host->GetLastError();
+    host.Reset(nullptr);
+    std::string error;
+    ASSERT_TRUE(LoadWorldJson(input, host, error)) << error;
     system = AttachPhysicsSystem(*host);
     ASSERT_NE(system, nullptr);
     system->SetSimulating(false);

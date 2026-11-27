@@ -3,6 +3,7 @@
 //
 
 #include "JoltBackend.h"
+#include <content/assets/WorldSource.h>
 #include <core/archive/StreamArchive.h>
 #include <jolt/PhysicsSystem.h>
 #include <jolt/components/PhysicsBodyComponent.h>
@@ -296,11 +297,12 @@ TEST(PhysicsComponentTest, LoadedActorsBindWhenPhysicsSubsystemIsBuilt)
         actor->GetComponent<TransformComponent>()->SetLocalTranslation({0, 5, 0});
         actor->AddComponent<PhysicsBodyComponent>()->SetKind(BodyKind::Dynamic);
         JsonOutputArchive output(archive);
-        source->SaveJson(output);
+        SaveWorldJson(*source, output);
     }
-    std::unique_ptr<World> loaded(World::CreateWorld());
-    JsonInputArchive       input(archive);
-    ASSERT_TRUE(loaded->LoadJson(input));
+    WorldPtr         loaded;
+    JsonInputArchive input(archive);
+    std::string      error;
+    ASSERT_TRUE(LoadWorldJson(input, loaded, error)) << error;
     auto *body = loaded->GetActors().front()->GetComponent<PhysicsBodyComponent>();
     ASSERT_NE(body, nullptr);
     EXPECT_FALSE(IsValid(body->GetObjectId()));

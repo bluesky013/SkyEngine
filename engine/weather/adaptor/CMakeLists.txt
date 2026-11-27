@@ -14,7 +14,7 @@ if (SKY_BUILD_TEST)
     file(GLOB TEST_FILES test/*.cpp)
     sky_add_test(TARGET Weather.WorldTest
         SOURCES ${TEST_FILES}
-        LIBS Weather.Adaptor.Static Weather.Assets.Static 3rdParty::googletest)
+        LIBS Weather.Adaptor.Static Weather.Assets.Static Content.Assets.Static 3rdParty::googletest)
     sky_add_test(TARGET Weather.ModuleTest
         SOURCES module_test/WeatherModuleTest.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../../aurora/rhi/test/main.cpp
         LIBS Weather.Interface Framework Aurora.Adaptor.Static 3rdParty::googletest)

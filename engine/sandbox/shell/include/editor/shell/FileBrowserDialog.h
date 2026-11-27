@@ -6,7 +6,7 @@
 
 #include <editor/core/filebrowser/FileBrowserModel.h>
 #include <editor/core/text/TextEditState.h>
-#include <editor/shell/ModalDialog.h>
+#include <editor/widgets/ModalDialog.h>
 #include <editor/widgets/UiSkin.h>
 
 #include <ui/UIElement.h>

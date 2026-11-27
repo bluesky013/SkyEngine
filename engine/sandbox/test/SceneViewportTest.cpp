@@ -1,3 +1,4 @@
+#include <content/editor/WorldDocument.h>
 //
 // Created on 2026/10/22.
 //

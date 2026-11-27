@@ -3,6 +3,7 @@
 //
 
 #include "PhysicsAssets.h"
+#include <content/assets/ContentReflection.h>
 #include <framework/application/ModuleManager.h>
 #include <framework/serialization/SerializationContext.h>
 #include <framework/world/World.h>
@@ -113,6 +114,7 @@ int main(int argc, char *argv[])
     }
     sky::phy::RegisterPhysicsAssets();
     testing::InitGoogleTest(&argc, argv);
+    sky::content::RegisterContentAssets(sky::SerializationContext::Get());
     sky::phy::PhysicsBodyComponent::Reflect(sky::SerializationContext::Get());
     sky::phy::PhysicsSubSystemConfig::Reflect(sky::SerializationContext::Get());
     return RUN_ALL_TESTS();

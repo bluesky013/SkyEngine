@@ -8,7 +8,7 @@
 #include <editor/core/input/KeyModifiers.h>
 #include <editor/core/selection/SelectionService.h>
 #include <editor/core/text/TextEditState.h>
-#include <editor/shell/PanelView.h>
+#include <editor/ui/PanelChrome.h>
 #include <editor/widgets/UiSkin.h>
 
 #include <ui/UIElement.h>

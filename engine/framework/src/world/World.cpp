@@ -4,8 +4,6 @@
 
 #include <framework/world/World.h>
 
-#include <framework/serialization/JsonArchive.h>
-#include <framework/serialization/SerializationContext.h>
 #include <framework/world/ComponentFactory.h>
 #include <framework/world/TransformComponent.h>
 #include <framework/world/WorldDesc.h>
@@ -58,6 +56,26 @@ namespace sky {
             worldDesc = std::make_unique<WorldDesc>();
         }
         return worldDesc.get();
+    }
+
+    bool World::SetInitialActors(std::vector<std::unique_ptr<Actor>> &initialActors)
+    {
+        lastError.clear();
+        if (built || membershipLocked || !actors.empty() || streaming || !subSystems.empty()) {
+            lastError = "Initial actors require a fresh world";
+            return false;
+        }
+        std::unordered_map<Uuid, size_t> index;
+        for (size_t i = 0; i < initialActors.size(); ++i) {
+            const auto &actor = initialActors[i];
+            if (!actor || actor->GetWorld() || !actor->GetUuid() || !index.emplace(actor->GetUuid(), i).second) {
+                lastError = "Initial actors require unique valid UUIDs and detached ownership";
+                return false;
+            }
+        }
+        actors     = std::move(initialActors);
+        actorIndex = std::move(index);
+        return true;
     }
 
     bool World::Build(const WorldDesc &desc)
@@ -173,161 +191,6 @@ namespace sky {
         }
         for (auto &actor : actors)
             actor->PostTick(time);
-    }
-
-    void World::SaveJson(JsonOutputArchive &archive)
-    {
-        archive.StartObject();
-
-        std::vector<ComponentAssetReference> assets;
-        for (const auto &actor : actors)
-            for (const auto &[type, component] : actor->GetComponents())
-                component->CollectAssetReferences(assets);
-        if (streaming)
-            streaming->CollectAssetReferences(assets);
-        archive.Key("assetRoots");
-        archive.StartArray();
-        for (const auto &asset : assets) {
-            archive.StartObject();
-            archive.Key("uuid");
-            archive.SaveValue(asset.uuid.ToString());
-            archive.Key("type");
-            archive.SaveValue(asset.type);
-            archive.EndObject();
-        }
-        archive.EndArray();
-
-        archive.Key("actors");
-        archive.StartArray();
-
-        for (auto &actor : actors) {
-            if (!streaming || !streaming->OwnsActor(actor->GetUuid()))
-                actor->SaveJson(archive);
-        }
-
-        archive.EndArray();
-
-        if (streaming) {
-            archive.Key("cells");
-            streaming->SaveJson(archive);
-        }
-        archive.Key("subSystems");
-        archive.StartArray();
-        if (worldDesc != nullptr) {
-            for (const WorldSubSystemDesc &entry : worldDesc->subSystems) {
-                archive.StartObject();
-                archive.Key("name");
-                archive.SaveValue(entry.name.GetStr());
-                archive.Key("enabled");
-                archive.SaveValue(entry.enabled);
-                if (entry.config) {
-                    archive.Key("config");
-                    archive.SaveValueObject(entry.config);
-                }
-                archive.EndObject();
-            }
-        }
-        archive.EndArray();
-
-        archive.EndObject();
-    }
-
-    bool World::LoadJson(JsonInputArchive &archive)
-    {
-        if (!actors.empty() || built) {
-            lastError = "Scene loading requires a fresh world";
-            return false;
-        }
-        auto num = archive.StartArray("actors");
-        for (uint32_t i = 0; i < num; ++i) {
-            auto actor = std::make_unique<Actor>();
-            if (!actor->LoadJson(archive, &lastError) || !actor->GetUuid() || actorIndex.contains(actor->GetUuid())) {
-                if (lastError.empty()) {
-                    lastError = "Invalid or duplicate actor UUID";
-                }
-                Reset();
-                archive.End();
-                return false;
-            }
-            actorIndex.emplace(actor->GetUuid(), actors.size());
-            actors.push_back(std::move(actor));
-            archive.NextArrayElement();
-        }
-        archive.End();
-
-        const uint32_t subCount = archive.StartArray("subSystems");
-        if (subCount > 0) {
-            auto desc = std::make_unique<WorldDesc>();
-            for (uint32_t i = 0; i < subCount; ++i) {
-                WorldSubSystemDesc entry;
-                std::string        name;
-                archive.Start("name");
-                name = archive.LoadString();
-                archive.End();
-                entry.name = Name(name.c_str());
-
-                bool enabled = true;
-                archive.Start("enabled");
-                enabled = archive.LoadBool();
-                archive.End();
-                entry.enabled = enabled;
-                if (!archive.GetError().empty()) {
-                    lastError = archive.GetError();
-                    Reset();
-                    archive.End();
-                    return false;
-                }
-
-                const WorldSubSystemRegistration *registration = WorldSubSystemRegistry::Get().GetRegistration(entry.name);
-                if (registration != nullptr && registration->configType != nullptr) {
-                    if (archive.Start("config")) {
-                        entry.config = archive.LoadValueById(registration->configType->registeredId);
-                        archive.End();
-                        if (!archive.GetError().empty()) {
-                            lastError = archive.GetError();
-                            Reset();
-                            archive.End();
-                            return false;
-                        }
-                    } else {
-                        entry.config = registration->makeDefaultConfig ? registration->makeDefaultConfig() : Any{};
-                        if (!entry.config.Info() || entry.config.Info()->registeredId != registration->configType->registeredId) {
-                            lastError = "Missing World subsystem config or valid default: " + name;
-                            Reset();
-                            archive.End();
-                            return false;
-                        }
-                    }
-                }
-
-                desc->subSystems.push_back(std::move(entry));
-                archive.NextArrayElement();
-            }
-            worldDesc = std::move(desc);
-        }
-        archive.End();
-
-        if (archive.HasMember("cells") && !GetStreaming().LoadJson(archive, lastError)) {
-            Reset();
-            return false;
-        }
-
-        // resolve hierarchy
-        for (auto &actor : actors) {
-            auto *trans = actor->GetComponent<TransformComponent>();
-            if (trans != nullptr) {
-                auto parentActor = GetActorByUuid(trans->GetData().parent);
-
-                if (parentActor != nullptr) {
-                    auto *parentTrans = parentActor->GetComponent<TransformComponent>();
-                    if (parentTrans != nullptr) {
-                        // Preserve the serialized local transform and derive the world transform.
-                        trans->SetParentPreserveLocal(parentTrans);
-                    }
-                }
-            }
-        }
-        return true;
     }
 
     Actor *World::CreateActor(const char *name, bool withTrans)

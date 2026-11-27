@@ -3,12 +3,12 @@
 //
 
 #include <aurora/adaptor/components/AuroraComponentData.h>
+#include <content/assets/WorldAsset.h>
 #include <core/archive/MemoryStreamArchive.h>
 #include <core/hash/Hash.h>
 #include <framework/serialization/JsonArchive.h>
 #include <framework/serialization/SerializationContext.h>
 #include <framework/world/ComponentFactory.h>
-#include <framework/world/WorldAsset.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>

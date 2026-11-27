@@ -1,12 +1,14 @@
 #pragma once
 
 #include <framework/world/Actor.h>
+#include <functional>
 #include <map>
 #include <set>
+#include <span>
 
 namespace sky {
     enum class WorldCellState : uint8_t { Unloaded, Preparing, Ready, Active, Retiring, Failed };
-    enum class WorldCellTarget : uint8_t { Unloaded, Ready, Active };
+    enum class WorldCellTarget : uint8_t { Unloaded, Ready, Active, END };
 
     // Host-thread controller. Spatial policy chooses targets; Tick applies them before world simulation.
     class WorldStreaming {
@@ -24,9 +26,9 @@ namespace sky {
         std::string    GetError(const Uuid &id) const;
         bool           OwnsActor(const Uuid &id) const;
         void           Tick();
-        void           SaveJson(JsonOutputArchive &archive) const;
-        bool           LoadJson(JsonInputArchive &archive, std::string &error);
-        void           CollectAssetReferences(std::vector<ComponentAssetReference> &out) const;
+        using CellVisitor = std::function<void(const Uuid &, WorldCellTarget, std::span<Actor *const>)>;
+        void VisitCells(const CellVisitor &visitor) const;
+        void CollectAssetReferences(std::vector<ComponentAssetReference> &out) const;
 
     private:
         struct Cell {

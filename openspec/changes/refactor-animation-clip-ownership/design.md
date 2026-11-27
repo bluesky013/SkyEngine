@@ -1,3 +1,5 @@
+> Ownership successor (2026-11-27): [refactor-foundation-content](../refactor-foundation-content/design.md) owns the approved Core/Content consolidation. Historical implementation and validation below remain evidence for the earlier layout; current ownership follows that successor.
+
 ## Context
 
 Content currently owns Clip persistence, conversion, source publication, builder and asset views. Animation owns the algorithms, Graph assets, World evaluation and Graph/character editing. `Animation.GraphAssets.Static` is already independent of Aurora, while `Animation.World` currently consumes the Skeleton provider published by Aurora. This change moves the Clip chain only; the existing Skeleton dependency remains visible until the successor change.

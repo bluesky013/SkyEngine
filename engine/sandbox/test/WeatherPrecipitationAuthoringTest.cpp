@@ -5,7 +5,7 @@
 
 #include <core/file/FileSystem.h>
 #include <editor/core/asset/AssetCookService.h>
-#include <editor/core/document/WorldDocument.h>
+#include <content/editor/WorldDocument.h>
 #include <editor/widgets/ReflectedFormView.h>
 #include <framework/asset/AssetBuilderManager.h>
 #include <framework/asset/AssetDataBase.h>

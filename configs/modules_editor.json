@@ -1,6 +1,22 @@
 {
   "modules": [
     {
+      "name": "Content.Metadata",
+      "dependencies": []
+    },
+    {
+      "name": "Content.World",
+      "dependencies": [
+        "Content.Metadata"
+      ]
+    },
+    {
+      "name": "Content.Editor",
+      "dependencies": [
+        "Content.Metadata"
+      ]
+    },
+    {
       "name": "Aurora.Metadata",
       "dependencies": [
         "Animation.GraphAssets"
@@ -44,7 +60,9 @@
     },
     {
       "name": "Content.Builder.Module",
-      "dependencies": []
+      "dependencies": [
+        "Content.Metadata"
+      ]
     },
     {
       "name": "Aurora.Render",
@@ -76,7 +94,8 @@
         "Aurora.ShaderCompiler",
         "Aurora.Render.Editor",
         "Content.Builder.Module",
-        "Animation.Builder"
+        "Animation.Builder",
+        "Content.Editor"
       ],
       "optionalDependencies": [
         "RecastNavigation.Editor",
@@ -124,7 +143,8 @@
       "name": "SkyNavigation.Builder",
       "buildOption": "SKY_BUILD_RECAST",
       "dependencies": [
-        "RecastNavigation"
+        "RecastNavigation",
+        "Content.Metadata"
       ]
     },
     {
@@ -169,22 +189,6 @@
         "Particle.Assets",
         "Particle.World",
         "Particle.Render"
-      ]
-    },
-    {
-      "name": "Curve.Assets",
-      "dependencies": []
-    },
-    {
-      "name": "Curve.Builder",
-      "dependencies": [
-        "Curve.Assets"
-      ]
-    },
-    {
-      "name": "Curve.Editor",
-      "dependencies": [
-        "Curve.Assets"
       ]
     },
     {

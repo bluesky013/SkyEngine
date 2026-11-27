@@ -4,7 +4,8 @@
 #include <framework/platform/PlatformBase.h>
 #include <framework/platform/Process.h>
 #include <framework/world/ComponentFactory.h>
-#include <framework/world/WorldAsset.h>
+#include <framework/world/World.h>
+#include <framework/world/WorldDesc.h>
 #include <framework/world/WorldSubSystemRegistry.h>
 #include <gtest/gtest.h>
 
@@ -86,10 +87,11 @@ namespace {
         bool InitStartupData() override
         {
             events.push_back(StartupStep::StartupData);
-            sky::WorldAssetData data;
-            data.subSystems.push_back({"StartupWorldProbe", true, {}, {}});
-            std::string error;
-            return sky::InstantiateWorldAsset(data, world, error) && !failStartup;
+            sky::WorldDesc description;
+            description.subSystems.push_back({sky::Name("StartupWorldProbe"), {}, true});
+            world = sky::World::CreateWorld();
+            world->Init();
+            return world->Build(description) && !failStartup;
         }
         void PostInit() override
         {

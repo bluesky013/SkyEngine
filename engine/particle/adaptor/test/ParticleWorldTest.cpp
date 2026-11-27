@@ -1,6 +1,6 @@
+#include <content/assets/WorldAsset.h>
 #include <core/archive/MemoryStreamArchive.h>
 #include <framework/world/World.h>
-#include <framework/world/WorldAsset.h>
 #include <framework/world/WorldSubSystemRegistry.h>
 #include <gtest/gtest.h>
 #include <limits>
@@ -137,22 +137,22 @@ TEST_F(ParticleWorldPersistence, MissingOriginalFieldsRejectCookAndPreserveValid
 
 TEST(ParticleWorld, InMemoryPreviewEffectDrivesSimulationWithoutACookedProduct)
 {
-    ParticleEffectDesc                 effect;
-    effect.fixedBounds                 = {{-1.f, -1.f, -1.f}, {1.f, 1.f, 1.f}};
-    ParticleEmitterDesc                emitter;
-    emitter.name                       = Name("spark");
-    emitter.capacity                   = 32;
-    emitter.spawn.rate                 = 40.f;
-    emitter.bounds                     = effect.fixedBounds;
+    ParticleEffectDesc effect;
+    effect.fixedBounds = {{-1.f, -1.f, -1.f}, {1.f, 1.f, 1.f}};
+    ParticleEmitterDesc emitter;
+    emitter.name       = Name("spark");
+    emitter.capacity   = 32;
+    emitter.spawn.rate = 40.f;
+    emitter.bounds     = effect.fixedBounds;
     emitter.modules.push_back({ParticleModuleType::INITIALIZE, Name("Initialize"), {}});
     emitter.renderers.push_back({});
     effect.emitters.push_back(emitter);
     const auto compiled = CompileParticleEffect(effect);
     ASSERT_TRUE(compiled.succeeded);
 
-    auto data       = std::make_shared<ParticleEffectAssetData>();
-    data->programs  = compiled.programs;
-    data->valid     = true;
+    auto data      = std::make_shared<ParticleEffectAssetData>();
+    data->programs = compiled.programs;
+    data->valid    = true;
 
     CounterPtr<World> world(World::CreateWorld());
     ASSERT_TRUE(world);

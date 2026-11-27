@@ -11,6 +11,7 @@
 #include <core/math/Quaternion.h>
 #include <core/math/Transform.h>
 #include <core/math/Color.h>
+#include <core/name/Name.h>
 #include <core/util/Uuid.h>
 
 #include <algorithm>
@@ -19,7 +20,6 @@
 #include <framework/serialization/SerializationContext.h>
 #include <framework/world/SimpleRotateComponent.h>
 #include <framework/world/TransformComponent.h>
-#include <framework/world/WorldAsset.h>
 
 namespace sky {
     template <uint32_t N>
@@ -101,7 +101,6 @@ namespace sky {
     {
         context->Register<Name>("Name").JsonSave<&JsonSaveName>().JsonLoad<&JsonLoadName>();
         context->Register<Any>("Any");
-        context->Register<WorldAssetData>("WorldAssetData").BinLoad<&WorldAssetData::Load>().BinSave<&WorldAssetData::Save>();
         context->Register<Vector2>("Vector2").Member<&Vector2::x>("x").Member<&Vector2::y>("y").JsonSave<&JsonSaveVec2>().JsonLoad<&JsonLoadVec2>();
 
         context->Register<Vector3>("Vector3")

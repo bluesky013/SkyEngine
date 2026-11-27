@@ -50,6 +50,7 @@ if (SKY_BUILD_TEST)
             ${CMAKE_CURRENT_SOURCE_DIR}/../rhi/test
         LIBS
             AuroraCook.Static
+            Content.Assets.Static
             Aurora.RHI.Static
             Core
             3rdParty::googletest

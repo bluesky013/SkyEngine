@@ -1,12 +1,8 @@
-//
-// Framework owns World persistence; this module owns offline World cooking.
-//
-
+#include <content/builder/CurveBuilder.h>
 #include <content/builder/WorldBuilder.h>
 
 #include <framework/asset/AssetBuilderManager.h>
 #include <framework/interface/IModule.h>
-#include <framework/serialization/SerializationContext.h>
 
 namespace sky::builder {
 
@@ -18,6 +14,7 @@ namespace sky::builder {
         void RegisterMeta() override
         {
             AssetBuilderManager::Get()->RegisterBuilder(new WorldBuilder());
+            curve::RegisterCurveBuilder();
         }
 
         bool Init(const StartArguments &args) override
@@ -31,4 +28,4 @@ namespace sky::builder {
     };
 
 } // namespace sky::builder
-REGISTER_MODULE(sky::builder::ContentBuilderModule)
+REGISTER_MODULE_TAGGED(sky::builder::ContentBuilderModule)

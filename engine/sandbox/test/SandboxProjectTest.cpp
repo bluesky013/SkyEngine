@@ -1,4 +1,5 @@
-#include "WorldEditorState.h"
+#include <content/editor/WorldDocument.h>
+#include <content/editor/WorldEditorState.h>
 #include <editor/core/EditorCore.h>
 #include <editor/core/actor/EditorActorCreation.h>
 #include <editor/core/extension/EditorActionRegistry.h>

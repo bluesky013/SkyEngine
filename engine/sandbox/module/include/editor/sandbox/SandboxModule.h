@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include <editor/core/document/WorldDocument.h>
+#include <content/editor/WorldDocument.h>
 #include <editor/core/extension/EditorExtensionHost.h>
 #include <editor/core/play/PlaySession.h>
 #include <editor/core/preferences/BuiltinPreferencePages.h>

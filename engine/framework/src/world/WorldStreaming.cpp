@@ -22,7 +22,7 @@ namespace sky {
 
     bool WorldStreaming::AddCell(const Uuid &id, std::vector<std::unique_ptr<Actor>> &definitions, std::string &error, WorldCellTarget initialTarget)
     {
-        if (initialTarget > WorldCellTarget::Active || !id || cells.contains(id) || definitions.size() > 128 || cells.size() >= 4096) {
+        if (initialTarget >= WorldCellTarget::END || !id || cells.contains(id) || definitions.size() > 128 || cells.size() >= 4096) {
             error = "Cell requires a unique UUID, at most 128 actors and at most 4096 cells per manifest";
             return false;
         }
@@ -66,7 +66,7 @@ namespace sky {
     bool WorldStreaming::Request(const Uuid &id, WorldCellTarget target)
     {
         auto found = cells.find(id);
-        if (found == cells.end() || target > WorldCellTarget::Active)
+        if (found == cells.end() || target >= WorldCellTarget::END)
             return false;
         auto &cell  = found->second;
         cell.target = target;
@@ -243,111 +243,16 @@ namespace sky {
                     component->CollectAssetReferences(out);
     }
 
-    void WorldStreaming::SaveJson(JsonOutputArchive &archive) const
+    void WorldStreaming::VisitCells(const CellVisitor &visitor) const
     {
-        archive.StartArray();
         for (const auto &[id, cell] : cells) {
-            archive.StartObject();
-            archive.Key("uuid");
-            archive.SaveValue(id.ToString());
-            archive.Key("initialTarget");
-            archive.SaveEnum(cell.initialTarget);
-            archive.Key("actors");
-            archive.StartArray();
+            std::vector<Actor *> definitions;
+            definitions.reserve(cell.definitions.size());
             for (const auto &actor : cell.definitions) {
                 auto *active = world.GetActorByUuid(actor->GetUuid());
-                (active ? active : actor.get())->SaveJson(archive);
+                definitions.push_back(active ? active : actor.get());
             }
-            archive.EndArray();
-            archive.EndObject();
+            visitor(id, cell.initialTarget, definitions);
         }
-        archive.EndArray();
-    }
-
-    bool WorldStreaming::LoadJson(JsonInputArchive &archive, std::string &error)
-    {
-        const rapidjson::Value *manifest = nullptr;
-        archive.ForEachMember([&](const std::string &name, const rapidjson::Value &value) {
-            if (name == "cells")
-                manifest = &value;
-        });
-        const auto has = [](const rapidjson::Value &value, const char *name, rapidjson::Type type) {
-            return value.IsObject() && value.HasMember(name) && value[name].GetType() == type;
-        };
-        if (!manifest || !manifest->IsArray() || manifest->Size() > 4096) {
-            error = "World cells must be a bounded array";
-            return false;
-        }
-        for (const auto &cell : manifest->GetArray()) {
-            if (!has(cell, "uuid", rapidjson::kStringType) || !has(cell, "actors", rapidjson::kArrayType) || cell["actors"].Size() > 128 ||
-                (cell.HasMember("initialTarget") && (!cell["initialTarget"].IsUint() || cell["initialTarget"].GetUint() > 2))) {
-                error = "Malformed cell identity, actors or initial target";
-                return false;
-            }
-            for (const auto &actor : cell["actors"].GetArray()) {
-                if (!has(actor, "uuid", rapidjson::kStringType) || !has(actor, "name", rapidjson::kStringType) ||
-                    !has(actor, "components", rapidjson::kArrayType)) {
-                    error = "Malformed cell actor record";
-                    return false;
-                }
-                for (const auto &component : actor["components"].GetArray()) {
-                    if (!has(component, "type", rapidjson::kStringType) || !has(component, "data", rapidjson::kObjectType)) {
-                        error = "Malformed cell component record";
-                        return false;
-                    }
-                }
-            }
-        }
-        const auto count = archive.StartArray("cells");
-        if (count > 4096) {
-            error = "World cell manifest exceeds cell budget";
-            archive.End();
-            return false;
-        }
-        for (uint32_t i = 0; i < count; ++i) {
-            if (!archive.Start("uuid")) {
-                error = "Cell identity is missing";
-                archive.End();
-                return false;
-            }
-            const auto id = Uuid::CreateFromString(archive.LoadString());
-            archive.End();
-            auto initialTarget = WorldCellTarget::Unloaded;
-            if (archive.Start("initialTarget")) {
-                initialTarget = static_cast<WorldCellTarget>(archive.LoadUint());
-                archive.End();
-            }
-            std::vector<std::unique_ptr<Actor>> definitions;
-            if (!archive.HasMember("actors")) {
-                error = "Cell actor definitions are missing";
-                archive.End();
-                return false;
-            }
-            const auto actors = archive.StartArray("actors");
-            if (actors > 128) {
-                error = "Cell activation group exceeds actor budget";
-                archive.End();
-                archive.End();
-                return false;
-            }
-            for (uint32_t j = 0; j < actors; ++j) {
-                auto actor = std::make_unique<Actor>();
-                if (!actor->LoadJson(archive, &error)) {
-                    archive.End();
-                    archive.End();
-                    return false;
-                }
-                definitions.push_back(std::move(actor));
-                archive.NextArrayElement();
-            }
-            archive.End();
-            if (!AddCell(id, definitions, error, initialTarget)) {
-                archive.End();
-                return false;
-            }
-            archive.NextArrayElement();
-        }
-        archive.End();
-        return true;
     }
 } // namespace sky

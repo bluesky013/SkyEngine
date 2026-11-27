@@ -14,6 +14,7 @@ sky_add_library(TARGET NavigationBuilder.Static STATIC
     LINK_LIBS
         RecastNavigation.Shared.Static
         Navigation
+        Content.Assets.Static
         Framework
 )
 

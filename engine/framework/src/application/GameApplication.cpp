@@ -22,7 +22,8 @@
 #include <framework/asset/AssetProductBundle.h>
 #include <framework/platform/PlatformBase.h>
 #include <framework/world/IGameWorld.h>
-#include <framework/world/WorldAsset.h>
+#include <framework/world/IWorldAssetLoader.h>
+#include <framework/world/World.h>
 
 #include <vector>
 
@@ -225,18 +226,8 @@ namespace sky {
         if (hasProject) {
             MountProductBundles(workFs);
         }
-        const auto product = AssetManager::Get()->LoadAssetFromPath<World>(defaultScene, AssetLoadPolicy::ProductsOnly);
-        if (!product) {
-            LOG_E(TAG, "Default World product is missing or has the wrong type: %s", defaultScene.c_str());
-            return false;
-        }
-        product->BlockUntilLoaded();
-        if (!product->IsLoaded() || !product->Data().IsLoadValid()) {
-            LOG_E(TAG, "Default World binary product is invalid: %s (%s)", defaultScene.c_str(), product->Data().GetLoadError().c_str());
-            return false;
-        }
         std::string error;
-        if (!InstantiateWorldAsset(product->Data(), world, error)) {
+        if (!LoadWorldAsset(defaultScene, world, error)) {
             LOG_E(TAG, "Default World failed to load: %s (%s)", defaultScene.c_str(), error.c_str());
             return false;
         }
@@ -247,6 +238,7 @@ namespace sky {
     bool GameApplication::LoadConfigs()
     {
         std::unordered_map<std::string, ModuleInfo> modules = {};
+        modules.emplace("Content.World", ModuleInfo{"Content.World", {"Content.Metadata"}});
         modules.emplace("Aurora.Metadata", ModuleInfo{"Aurora.Metadata", {"Animation.GraphAssets"}});
         modules.emplace("Aurora.Render", ModuleInfo{"Aurora.Render", {"Aurora.Metadata"}});
         for (auto &[key, info] : modules) {

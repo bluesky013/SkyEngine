@@ -4,13 +4,13 @@
 #include <core/type/TypeInfoObj.h>
 #include <editor/core/EditorCore.h>
 #include <editor/core/command/CommandService.h>
-#include <editor/core/document/WorldDocument.h>
+#include <content/editor/WorldDocument.h>
 #include <editor/core/extension/EditorActionRegistry.h>
 #include <editor/core/layout/LayoutModel.h>
 #include <editor/core/layout/PanelRegistry.h>
 #include <editor/shell/AssetViewerWidget.h>
 #include <editor/shell/EditorShell.h>
-#include <editor/shell/WorldConfigPanel.h>
+#include <content/editor/WorldConfigPanel.h>
 #include <editor/ui/UiTheme.h>
 #include <editor/widgets/ReflectedFormView.h>
 #include <framework/asset/AssetBuilderManager.h>

@@ -11,6 +11,7 @@
 #include <navigation/NaviMeshSource.h>
 #include <recast/NavigationSubSystemConfig.h>
 
+#include <content/assets/WorldSource.h>
 #include <core/async/Task.h>
 #include <core/file/FileSystem.h>
 #include <core/name/Name.h>
@@ -53,7 +54,7 @@ namespace sky::builder {
             return;
         }
 
-        WorldPtr world = World::CreateWorld();
+        WorldPtr world;
         {
             const auto scenePath = AssetDataBase::Get()->GetWorkSpaceFs()->GetPath() / FilePath(source.scene);
             NativeFile sceneFile(scenePath);
@@ -63,7 +64,7 @@ namespace sky::builder {
                 return;
             }
             JsonInputArchive json(*sceneArchive);
-            if (!world->LoadJson(json)) {
+            if (!LoadWorldJson(json, world, result.error)) {
                 result.retCode = AssetBuildRetCode::FAILED;
                 return;
             }

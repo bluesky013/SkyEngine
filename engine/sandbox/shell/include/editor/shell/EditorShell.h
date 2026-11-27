@@ -46,8 +46,8 @@ namespace sky::editor {
     class PreferencesDialog;
     class PreferencePageRegistry;
     class PreferencesPersistence;
-    class WorldDocument;
-    class NewWorldDialog;
+    class IWorldDocument;
+    class INewWorldDialog;
     class EditorAssetCatalog;
     class AssetBrowserPanel;
     class AssetViewerWidget;
@@ -129,7 +129,7 @@ namespace sky::editor {
         // Project-level world configuration. The shell hosts the dialog over the
         // supplied world document.
         // Repeating the same pointer also notifies in-place document reloads.
-        void SetWorldDocument(WorldDocument *document);
+        void SetWorldDocument(IWorldDocument *document);
 
         // Project export presets (`export_presets.json`), edited by the reflected
         // "Export Presets" panel; `path` is where edits are persisted.
@@ -271,8 +271,8 @@ namespace sky::editor {
                           std::function<void()>                   onApplied);
         // Topmost open modal dialog (preferences over file browser); nullptr if
         // none. Used to route input while a modal is open.
-        sky::ui::UIElement *ActiveModal() const;
-        sky::ui::UIElement *TooltipRoot(uint32_t surfaceId) const;
+        sky::ui::UIElement     *ActiveModal() const;
+        sky::ui::UIElement     *TooltipRoot(uint32_t surfaceId) const;
         TooltipInteractionScope TooltipScope(uint32_t surfaceId) const;
 
         // Texture for a registered icon name (UI_INVALID_TEXTURE if unknown).
@@ -412,9 +412,9 @@ namespace sky::editor {
         SettingsTarget                          openedSettings;
         bool                                    preferencesOpen = false;
 
-        WorldDocument                           *worldDocument   = nullptr;
+        IWorldDocument                          *worldDocument   = nullptr;
         PlayState                                playState       = PlayState::Editing;
-        NewWorldDialog                          *newWorldElement = nullptr;
+        INewWorldDialog                         *newWorldElement = nullptr;
         bool                                     newWorldOpen    = false;
         std::string                              newWorldLocation;
         std::string                              newWorldName;
