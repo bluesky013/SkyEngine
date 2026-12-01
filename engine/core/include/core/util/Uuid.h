@@ -24,10 +24,6 @@ namespace sky {
         return it;
     }
 
-    /**
-     * Version 4
-     * RFC_4122
-     */
     class Uuid {
     public:
         using BinarySerializable = void;
@@ -43,6 +39,10 @@ namespace sky {
         static Uuid Create();
 
         static Uuid CreateWithSeed(uint32_t);
+
+        // RFC 9562 v5: name bytes are verbatim (UTF-8 for text), including embedded NULs; no normalization.
+        // Returns nil if namespace + name exceeds SHA-1's 64-bit bit-length field. Empty names/nil namespaces are valid.
+        static Uuid CreateNameV5(const Uuid &nameSpace, std::string_view name);
 
         /**
          * create uuid from string view
