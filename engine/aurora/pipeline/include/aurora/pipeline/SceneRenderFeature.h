@@ -5,6 +5,7 @@
 #pragma once
 
 #include <array>
+#include <aurora/pipeline/SceneGi.h>
 #include <aurora/renderer/IRenderFeature.h>
 #include <core/file/FileSystem.h>
 #include <core/math/Vector3.h>
@@ -48,6 +49,7 @@ namespace sky::aurora {
         uint32_t           cloudMultipleScattering      = 1;
         Vector3            groundAlbedo{};
         uint32_t           environmentEnabled = 1;
+        SceneGiSettings    gi;
     };
     std::optional<RendererError> ValidateSceneExposure(const SceneViewSettings &settings);
     float                        SceneExposureLog2(const SceneViewSettings &settings);

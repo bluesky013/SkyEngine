@@ -78,12 +78,15 @@ namespace {
             Ready(Request(entity, ResourceBindingSlot::MESH));
             Ready(Request(entity, ResourceBindingSlot::MATERIAL), {}, {});
         }
-        std::shared_ptr<const PreparedFrame> Run(uint32_t workers = 3, size_t chunk = 2, bool serial = false, bool shuffled = false)
+        std::shared_ptr<const PreparedFrame>
+        Run(uint32_t workers = 3, size_t chunk = 2, bool serial = false, bool shuffled = false, bool geometry = false)
         {
             auto resources = catalog->Freeze(store);
             auto frame     = store.Freeze();
             EXPECT_TRUE(frame);
-            auto built = BuildPreparedSceneProgram(*frame, resources.cpu, chunk);
+            const std::array outputs{output};
+            auto             built = BuildPreparedSceneProgram(*frame, resources.cpu, chunk, {},
+                                                   geometry ? std::span<const ViewportId>{outputs} : std::span<const ViewportId>{});
             if (auto *error = std::get_if<RendererError>(&built)) {
                 ADD_FAILURE() << error->message;
                 return {};
@@ -136,6 +139,28 @@ namespace {
         uint64_t                         sequence = 0;
     };
 } // namespace
+
+TEST_F(PreparedSceneTest, SceneGeometryAndLightsRemainUnculledOnlyWhenRequested)
+{
+    auto outside             = Entity(20);
+    outside.properties.light = {{1, 0, 0}, 2, .25f};
+    Apply({CreateRenderEntity{{a, {0, 1}}, outside}});
+    Bind({a, {0, 1}});
+    const auto ordinary = Run();
+    ASSERT_TRUE(ordinary);
+    EXPECT_TRUE(ordinary->views.front().draws.empty());
+    EXPECT_TRUE(ordinary->views.front().sceneGeometry.empty());
+    const auto complete = Run(3, 2, false, false, true);
+    ASSERT_TRUE(complete);
+    const auto &first = complete->views.front();
+    EXPECT_TRUE(first.draws.empty());
+    EXPECT_TRUE(first.lights.empty());
+    ASSERT_EQ(first.sceneGeometry.size(), 1u);
+    EXPECT_EQ(first.sceneGeometry.front().lod, 0u);
+    EXPECT_EQ(first.sceneGeometry.front().mesh.resource, Resource(1));
+    ASSERT_EQ(first.sceneLights.size(), 1u);
+    EXPECT_EQ(first.sceneLights.front().position.x, 20.f);
+}
 
 TEST_F(PreparedSceneTest, SharedSceneTwoCamerasAndAnotherSceneAreIsolated)
 {

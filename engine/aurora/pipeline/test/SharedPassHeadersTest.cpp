@@ -3,6 +3,7 @@
 #include "OpaquePass.h"
 #include "SceneBatch.h"
 #include "SceneEnvironmentPass.h"
+#include "SceneGiPass.h"
 #include "SceneLightingPass.h"
 #include "ScenePass.h"
 #include "SceneSkyProbePass.h"
@@ -22,6 +23,7 @@
 #include <aurora/shader/ShaderTechnique.h>
 #include <filesystem>
 #include <gtest/gtest.h>
+#include <string_view>
 
 using namespace sky;
 using namespace sky::aurora;
@@ -80,6 +82,13 @@ TEST_P(SharedPassHeaders, EveryDeclarationMatchesNativeCppLayoutAndResourceShape
     const Declaration declarations[]{
         {.header = "GlobalBlock.h", .schema = shared::GetGlobalBlockReflection(), .expression = "gGlobal.frameTime"},
         {.header = "MaterialBlock.h", .schema = shared::GetMaterialBlockReflection(), .expression = "gMaterial.tint"},
+        {.header     = "SceneGiPass.h",
+         .schema     = shared::GetSceneGiPassReflection(),
+         .expression = "gSceneGi.originSpacing + gGiIrradiance.Sample(gGiSampler, uv) + gGiDistance.Load(int3(0,0,0)) + "
+                       "gGiNodes[uint(uv.x)] + gGiTriangles[uint(uv.y)] + gGiInstances[uint(uv.x)] + gGiRays.Load(int3(0,0,0)) + "
+                       "gSceneGi.vct + gSceneGi.vctExtent + gVctTransforms[0] + gVctSource.Load(int3(0,0,0)) + "
+                       "gVct0.Sample(gGiSampler,uv) + gVct1.Sample(gGiSampler,uv) + gVct2.Sample(gGiSampler,uv) + "
+                       "gVct3.Sample(gGiSampler,uv) + gVct4.Sample(gGiSampler,uv) + gVct5.Sample(gGiSampler,uv) + gVct6.Sample(gGiSampler,uv)"},
         {.header     = "SceneSkyProbePass.h",
          .schema     = shared::GetSceneSkyProbePassReflection(),
          .expression = "gSkyProbe.camera + gSkyProbe.display + gSkyProbe.medium[uint(uv.x) % 16] + gSkyRadiance.Sample(gSkySampler, uv) + "
@@ -182,6 +191,44 @@ TEST_P(SharedPassHeaders, PackagedSourcesCompileWithoutFilesystemSearchPaths)
     }
 }
 
+TEST_P(SharedPassHeaders, LitUsesGiSamplingResourcesWithoutUpdateBuffers)
+{
+    ShaderFileSystem files;
+    ASSERT_TRUE(LoadTestShaderSources(files));
+    ShaderCompilerSlang compiler;
+    const char *sampled[]{"gSceneGi", "gGiIrradiance", "gGiDistance", "gGiSampler", "gVct0", "gVct1", "gVct2", "gVct3", "gVct4", "gVct5", "gVct6"};
+    for (const bool vertex : {false, true}) {
+        for (const bool skinned : {false, true}) {
+            for (uint32_t pipeline = 0; pipeline < 4; ++pipeline) {
+                SCOPED_TRACE(vertex);
+                SCOPED_TRACE(skinned);
+                SCOPED_TRACE(pipeline);
+                ShaderVariant variant;
+                variant.entries = {{Name("SKINNED"), skinned ? 1u : 0u}, {Name("SHADOWS"), pipeline & 1u}, {Name("IBL"), pipeline >> 1}};
+                ShaderCompileDesc desc;
+                desc.sourcePath = "aurora/materials/Lit.slang";
+                ASSERT_TRUE(files.ReadFile(desc.sourcePath, desc.source));
+                desc.entry      = vertex ? "VSMain" : "FSMain";
+                desc.stage      = vertex ? ShaderStageFlagBit::VS : ShaderStageFlagBit::FS;
+                desc.target     = GetParam();
+                desc.fileSystem = &files;
+                desc.variant    = &variant;
+                ShaderCompileResult result;
+                ASSERT_TRUE(compiler.Compile(desc, result)) << result.errorInfo;
+                for (const auto &resource : shared::GetSceneGiPassReflection().resources) {
+                    const auto active   = std::ranges::find_if(result.reflection.resources, [&](const auto &value) {
+                        return value.set == resource.set && value.binding == resource.binding;
+                    });
+                    const bool required = !vertex && std::ranges::any_of(sampled, [&](const char *name) { return resource.name == name; });
+                    EXPECT_EQ(active != result.reflection.resources.end(), required) << resource.name;
+                    if (active != result.reflection.resources.end())
+                        CheckResource(resource, *active);
+                }
+            }
+        }
+    }
+}
+
 TEST_P(SharedPassHeaders, PhysicalSkyProbeProgramsCompileFromPackagedSources)
 {
     ShaderFileSystem files;
@@ -192,6 +239,44 @@ TEST_P(SharedPassHeaders, PhysicalSkyProbeProgramsCompileFromPackagedSources)
         SCOPED_TRACE(entry);
         ShaderCompileDesc desc;
         desc.sourcePath = "aurora/pipeline/SceneSkyEnvironment.slang";
+        ASSERT_TRUE(files.ReadFile(desc.sourcePath, desc.source));
+        desc.entry      = entry;
+        desc.stage      = std::string_view(entry) == "VSMain" ? ShaderStageFlagBit::VS : ShaderStageFlagBit::FS;
+        desc.target     = GetParam();
+        desc.fileSystem = &files;
+        ShaderCompileResult result;
+        ASSERT_TRUE(compiler.Compile(desc, result)) << result.errorInfo;
+    }
+}
+
+TEST_P(SharedPassHeaders, DynamicGiProgramsCompileFromPackagedSources)
+{
+    ShaderFileSystem files;
+    ASSERT_TRUE(LoadTestShaderSources(files));
+    ShaderCompilerSlang compiler;
+    for (const char *entry : {"VSMain", "FSTrace", "FSIrradiance", "FSDistance", "FSVctVisibility", "FSVctTrace"}) {
+        SCOPED_TRACE(entry);
+        ShaderCompileDesc desc;
+        desc.sourcePath = "aurora/pipeline/SceneGi.slang";
+        ASSERT_TRUE(files.ReadFile(desc.sourcePath, desc.source));
+        desc.entry      = entry;
+        desc.stage      = std::string_view(entry) == "VSMain" ? ShaderStageFlagBit::VS : ShaderStageFlagBit::FS;
+        desc.target     = GetParam();
+        desc.fileSystem = &files;
+        ShaderCompileResult result;
+        ASSERT_TRUE(compiler.Compile(desc, result)) << result.errorInfo;
+    }
+}
+
+TEST_P(SharedPassHeaders, VctProgramsCompileFromPackagedSources)
+{
+    ShaderFileSystem files;
+    ASSERT_TRUE(LoadTestShaderSources(files));
+    ShaderCompilerSlang compiler;
+    for (const char *entry : {"VSMain", "FSVoxelize", "FSRelight", "FSFilter"}) {
+        SCOPED_TRACE(entry);
+        ShaderCompileDesc desc;
+        desc.sourcePath = "aurora/pipeline/SceneVct.slang";
         ASSERT_TRUE(files.ReadFile(desc.sourcePath, desc.source));
         desc.entry      = entry;
         desc.stage      = std::string_view(entry) == "VSMain" ? ShaderStageFlagBit::VS : ShaderStageFlagBit::FS;

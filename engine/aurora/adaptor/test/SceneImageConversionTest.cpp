@@ -1,9 +1,11 @@
 #include "SceneAssetFixtures.h"
+#include "ShaderSourcesFixture.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <aurora/adaptor/assets/MaterialAsset.h>
 #include <aurora/adaptor/renderer/SceneAssetSource.h>
+#include <aurora/pipeline/SceneMaterialContract.h>
 #include <aurora/shader/IShaderCompiler.h>
 #include <aurora/shader/ShaderCompilerSlang.h>
 #include <chrono>
@@ -16,6 +18,33 @@
 
 using namespace sky;
 using namespace sky::aurora;
+
+TEST(SceneMaterialSource, PipelineRecognizesBuiltInLitFromShaderIdentity)
+{
+    ShaderCompilerSlang compiler;
+    struct Registration {
+        IShaderCompiler *previous;
+        ~Registration()
+        {
+            ShaderCompilerFactory::Get().Register(previous);
+        }
+    } registration{ShaderCompilerFactory::Get().GetCompiler()};
+    ShaderCompilerFactory::Get().Register(&compiler);
+    auto files = TestShaderSources();
+    ASSERT_TRUE(files);
+    auto               source = CreateTestSceneAssetSource(files);
+    VertexSemanticMask mask;
+    mask.Set(VertexSemantic::POSITION);
+    for (const auto id : {SceneLitMaterialId(), SceneUnlitMaterialId()}) {
+        const auto result = source->ResolveMaterial(id, {API::VULKAN, 9}, mask);
+        if (const auto *error = std::get_if<RendererError>(&result))
+            ADD_FAILURE() << error->message;
+        ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMaterialResources>>(result));
+        const auto &ready = std::get<std::shared_ptr<const SceneMaterialResources>>(result);
+        ASSERT_TRUE(ready->material.material);
+        EXPECT_EQ(std::holds_alternative<Vector3>(ResolveSceneGiDiffuse(*ready->material.material)), id == SceneLitMaterialId());
+    }
+}
 
 TEST(SceneImageConversion, CompleteEnvironmentMipChainKeepsAllCookedBytes)
 {

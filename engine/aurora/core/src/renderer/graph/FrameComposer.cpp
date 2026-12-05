@@ -167,23 +167,8 @@ namespace sky::aurora {
     }
     std::variant<FrameError, RasterBufferRange> FrameComposer::Upload(std::span<const std::byte> bytes, BufferUsageFlags usage)
     {
-        if (usage == BufferUsageFlagBit::STORAGE) {
-            if (bytes.empty() || bytes.size() % 4) {
-                return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Storage upload requires nonempty four-byte aligned data"};
-            }
-            auto written = context.WriteFrameBuffer(inputs.lease, FrameBufferKind::STORAGE, bytes, 64);
-            if (const auto *error = std::get_if<FrameError>(&written)) {
-                return *error;
-            }
-            const auto &slice    = std::get<FrameBufferSlice>(written);
-            auto        imported = builder.Import(slice.buffer, CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, true);
-            if (const auto *error = std::get_if<FrameError>(&imported)) {
-                return *error;
-            }
-            return RasterBufferRange{std::get<GraphBufferHandle>(imported), slice.offset, bytes.size()};
-        }
-        if (bytes.empty() || bytes.size() % 4 || !(usage & (BufferUsageFlagBit::VERTEX | BufferUsageFlagBit::INDEX)))
-            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Feature geometry requires aligned vertex/index bytes"};
+        if (bytes.empty() || bytes.size() % 4 || !(usage & (BufferUsageFlagBit::VERTEX | BufferUsageFlagBit::INDEX | BufferUsageFlagBit::STORAGE)))
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Feature uploads require aligned vertex/index/storage bytes"};
         auto written = context.WriteFrameBuffer(inputs.lease, FrameBufferKind::STAGING, bytes, 4);
         if (const auto *error = std::get_if<FrameError>(&written))
             return *error;
@@ -291,7 +276,7 @@ namespace sky::aurora {
     {
         if (!view || !rasterIndex)
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Prepared draws require an active BuildView snapshot"};
-        if (tag.Empty() || (list != PreparedDrawList::VISIBLE && list != PreparedDrawList::SHADOW_CASTERS))
+        if (tag.Empty() || list >= PreparedDrawList::END)
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Scene queue requires a Tag and a known draw list"};
         const auto         &packets  = list == PreparedDrawList::VISIBLE ? view->draws : view->shadowCasters;
         const auto          skinning = view->skinning ? std::span<const std::shared_ptr<const RenderSkinningData>>{*view->skinning}

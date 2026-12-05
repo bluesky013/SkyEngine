@@ -824,6 +824,76 @@ TEST_P(CopyGraph, SubmissionReleasesCpuGraphBeforeGpuRetirement)
     EXPECT_EQ(Collect(1).size(), 1u);
 }
 
+TEST_P(CopyGraph, NamedCopiesProfileOnlyLiveWorkAndPreserveContents)
+{
+    for (bool dynamicRendering : {true, false}) {
+        if (!dynamicRendering && GetParam() != API::VULKAN)
+            continue;
+        ASSERT_TRUE(ResetDevice(dynamicRendering));
+        for (bool profiling : {false, true}) {
+            context.reset();
+            DeviceFrameContextInitInfo info;
+            info.parallelNum  = 2;
+            info.gpuProfiling = profiling;
+            context.reset(device->CreateFrameContext(info));
+            ASSERT_TRUE(context);
+            auto upload       = BufferOf(MemoryType::CPU_TO_GPU, BufferUsageFlagBit::TRANSFER_SRC);
+            auto deviceBuffer = BufferOf(MemoryType::GPU_ONLY, BufferUsageFlagBit::TRANSFER_SRC | BufferUsageFlagBit::TRANSFER_DST);
+            auto readback     = BufferOf(MemoryType::GPU_TO_CPU, BufferUsageFlagBit::TRANSFER_DST);
+            ASSERT_TRUE(upload && deviceBuffer && readback);
+            std::array<uint32_t, 16> expected;
+            for (uint32_t i = 0; i < expected.size(); ++i)
+                expected[i] = i * 17 + 3;
+            auto *mapped = upload->Map();
+            ASSERT_TRUE(mapped);
+            std::memcpy(mapped, expected.data(), sizeof(expected));
+            upload->UnMap();
+            FrameGraphBuilder builder;
+            const auto        src = Import(builder, upload, CopyBufferState::HOST_WRITE, true);
+            const auto        mid = Import(builder, deviceBuffer, CopyBufferState::COMMON, false);
+            const auto        dst = Import(builder, readback, CopyBufferState::HOST_READ, false);
+            const auto unused     = Import(builder, BufferOf(MemoryType::GPU_ONLY, BufferUsageFlagBit::TRANSFER_DST), CopyBufferState::COMMON, false);
+            ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy({src, mid, 0, 0, 64, false, "test.transfer"})));
+            ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy({mid, dst, 0, 0, 64})));
+            ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy({src, unused, 0, 0, 64, false, "test.dead"})));
+            ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export({dst, 0, 64})));
+            const auto graph    = Freeze(builder);
+            const auto lease    = Begin();
+            auto       compiled = context->Compile(lease, graph);
+            ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
+            auto       plan       = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
+            const auto dispatched = context->Dispatch(plan);
+            ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
+            auto       collected = context->TryCollect(std::get<EncodingTicket>(dispatched));
+            const auto deadline  = std::chrono::steady_clock::now() + 5s;
+            while (std::holds_alternative<FramePending>(collected) && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::yield();
+                collected = context->TryCollect(std::get<EncodingTicket>(dispatched));
+            }
+            ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
+            auto recording = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
+            ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recording)));
+            const auto complete = Collect(1);
+            ASSERT_EQ(complete.size(), 1u);
+            ASSERT_EQ(complete[0].status, FrameCompletionStatus::COMPLETE);
+            if (profiling) {
+                const auto *profile = std::get_if<FrameGpuProfile>(&complete[0].gpuProfile);
+                ASSERT_TRUE(profile);
+                ASSERT_EQ(profile->intervals.size(), 1u);
+                EXPECT_EQ(profile->intervals[0].label, "test.transfer");
+                EXPECT_EQ(profile->intervals[0].pass, 0u);
+                EXPECT_GE(profile->intervals[0].milliseconds, 0);
+                EXPECT_LE(profile->intervals[0].milliseconds, profile->totalMilliseconds + .000001);
+            } else
+                EXPECT_TRUE(std::holds_alternative<std::monostate>(complete[0].gpuProfile));
+            mapped = readback->Map();
+            ASSERT_TRUE(mapped);
+            EXPECT_EQ(std::memcmp(mapped, expected.data(), sizeof(expected)), 0);
+            readback->UnMap();
+        }
+    }
+}
+
 TEST_P(CopyGraph, FrozenGraphSurvivesBuilderAndInputsAcrossTwoSlots)
 {
     for (uint32_t round = 0; round < 3; ++round) {

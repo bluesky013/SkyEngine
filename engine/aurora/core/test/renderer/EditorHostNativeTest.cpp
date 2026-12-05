@@ -13,6 +13,7 @@
 #include <aurora/shader/ShaderCompilerSlang.h>
 #include <aurora/shader/ShaderResolver.h>
 #include <chrono>
+#include <content/editor/WorldDocument.h>
 #include <editor/render/EditorRenderer.h>
 #include <editor/shell/EditorShell.h>
 #include <editor/shell/ReflectedInspectorPanel.h>

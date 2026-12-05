@@ -60,7 +60,9 @@ namespace sky {
             .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MIN), Any(0.f))
             .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MAX), Any(1.f))
             .Member<&aurora::EnvironmentComponent::SetEnabled, &aurora::EnvironmentComponent::GetEnabled>("enabled")
-            .Member<&aurora::EnvironmentComponent::SetHdr, &aurora::EnvironmentComponent::GetHdr>("hdr");
+            .Member<&aurora::EnvironmentComponent::SetHdr, &aurora::EnvironmentComponent::GetHdr>("hdr")
+            .Member<&aurora::EnvironmentComponent::SetGiSettings, &aurora::EnvironmentComponent::GetGiSettings>("gi")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::LABEL), Any(std::string("Dynamic Diffuse GI")));
     }
 
     void aurora::SkeletalMeshComponent::Reflect(SerializationContext *context)

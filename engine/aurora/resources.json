@@ -12,6 +12,10 @@
                 ],
                 "exports": [
                     {
+                        "source": "pipeline/shaders/SceneGiPass.h",
+                        "include": "aurora/pipeline/SceneGiPass.h"
+                    },
+                    {
                         "source": "core/include/aurora/shader/SceneMediumLayout.h",
                         "include": "aurora/shader/SceneMediumLayout.h"
                     },
@@ -77,6 +81,26 @@
                     }
                 ],
                 "programs": [
+                    {
+                        "path": "aurora/pipeline/SceneVct.slang",
+                        "entries": [
+                            {"stage": "vertex", "name": "VSMain"},
+                            {"stage": "fragment", "name": "FSVoxelize"},
+                            {"stage": "fragment", "name": "FSRelight"},
+                            {"stage": "fragment", "name": "FSFilter"}
+                        ]
+                    },
+                    {
+                        "path": "aurora/pipeline/SceneGi.slang",
+                        "entries": [
+                            {"stage": "vertex", "name": "VSMain"},
+                            {"stage": "fragment", "name": "FSTrace"},
+                            {"stage": "fragment", "name": "FSIrradiance"},
+                            {"stage": "fragment", "name": "FSDistance"},
+                            {"stage": "fragment", "name": "FSVctVisibility"},
+                            {"stage": "fragment", "name": "FSVctTrace"}
+                        ]
+                    },
                     {
                         "path": "aurora/materials/Unlit.slang",
                         "entries": [

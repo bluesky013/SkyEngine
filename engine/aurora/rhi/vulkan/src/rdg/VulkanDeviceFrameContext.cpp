@@ -63,9 +63,11 @@ namespace sky::aurora {
                 const auto created = fn.vkCreateQueryPool(device.GetNativeHandle(), &info, nullptr, &pool);
                 if (created != VK_SUCCESS)
                     return VulkanFrameError(created, FrameErrorCode::OUT_OF_MEMORY);
-                for (const auto &pass : plan.rasterPasses) {
-                    const auto &raster = std::get<FrameRasterPass>(passes[pass.logicalPass]);
-                    profile.intervals.push_back({pass.logicalPass, raster.profileLabel.empty() ? "raster" : raster.profileLabel, 0});
+                for (const auto pass : plan.livePasses) {
+                    if (const auto *raster = std::get_if<FrameRasterPass>(&passes[pass]))
+                        profile.intervals.push_back({pass, raster->profileLabel.empty() ? "raster" : raster->profileLabel, 0});
+                    else if (const auto *copy = std::get_if<BufferCopyPass>(&passes[pass]); copy && !copy->profileLabel.empty())
+                        profile.intervals.push_back({pass, copy->profileLabel, 0});
                 }
                 profile.transientPoolBytes = device.GetTransientPool().GetStats().bytes;
                 profile.queryBytes         = uint64_t(queryCount) * sizeof(uint64_t);

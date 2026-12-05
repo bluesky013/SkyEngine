@@ -15,21 +15,27 @@
 #include <D3D12Device.h>
 #include <VulkanDevice.h>
 #include <VulkanInstance.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <aurora/adaptor/renderer/RendererHost.h>
 #include <aurora/adaptor/renderer/UiRenderFeature.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
 #include <aurora/pipeline/TextureToScreenFeature.h>
+#include <aurora/renderer/ISceneGeometryResolver.h>
 #include <aurora/renderer/RendererProvider.h>
 #include <aurora/rhi/Instance.h>
 #include <aurora/shader/ShaderCompilerSlang.h>
 #include <aurora/shader/ShaderTechnique.h>
 #include <chrono>
+#include <core/math/MathUtil.h>
+#include <core/shapes/TriangleMesh.h>
+#include <cstdlib>
 #include <cstring>
 #include <d3d12sdklayers.h>
 #include <editor/render/UiSnapshotProducer.h>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <gtest/gtest.h>
 #include <limits>
@@ -332,6 +338,26 @@ namespace {
         D3D12Functions            *dx                   = nullptr;
         HRESULT (*savedDx)(ID3D12GraphicsCommandList *) = nullptr;
     };
+    struct SubmitFault {
+        explicit SubmitFault(VulkanDevice &device)
+            : functions(const_cast<VulkanDeviceFunctions &>(device.GetDeviceFn())), saved(functions.vkQueueSubmit2)
+        {
+            active                   = this;
+            functions.vkQueueSubmit2 = [](VkQueue queue, uint32_t count, const VkSubmitInfo2 *submits, VkFence fence) -> VkResult {
+                return !active->triggered.exchange(true) ? VK_ERROR_OUT_OF_HOST_MEMORY : active->saved(queue, count, submits, fence);
+            };
+        }
+        ~SubmitFault()
+        {
+            functions.vkQueueSubmit2 = saved;
+            active                   = nullptr;
+        }
+        static inline SubmitFault *active = nullptr;
+        VulkanDeviceFunctions     &functions;
+        PFN_vkQueueSubmit2         saved;
+        std::atomic_bool           triggered = false;
+    };
+
     struct RotatedSurfaceProbe {
         RotatedSurfaceProbe(VulkanDevice &device, std::function<void()> stop)
             : owner(&device)
@@ -401,7 +427,7 @@ namespace {
             ASSERT_TRUE(renderer);
             EXPECT_EQ(renderer->GetInfo().backend, info.backend);
             EXPECT_NE(renderer->GetInfo().deviceEpoch, 0u);
-            if (info.backend == API::DX12) {
+            if (info.backend == API::DX12 && info.enableValidation) {
                 ASSERT_TRUE(
                     SUCCEEDED(static_cast<D3D12Device *>(Instance::Get()->GetDevice())->GetNativeHandle()->QueryInterface(IID_PPV_ARGS(&debug))));
                 debug->ClearStoredMessages();
@@ -433,7 +459,10 @@ namespace {
                 Pump();
                 if (predicate())
                     return true;
-                std::this_thread::sleep_for(1ms);
+                if (benchmarkPolling)
+                    std::this_thread::yield();
+                else
+                    std::this_thread::sleep_for(1ms);
             } while (std::chrono::steady_clock::now() < deadline);
             return false;
         }
@@ -512,6 +541,9 @@ namespace {
         {
             return HostMesh(renderer->GetInfo());
         }
+        void CheckGiLocalScale(SceneGiMethod method);
+        enum class GiHistoryChange { LIGHTING, DISABLE, LAYOUT, RESOLUTION };
+        void                  CheckGiRejectedHistory(SceneGiMethod method, GiHistoryChange change = GiHistoryChange::LIGHTING);
         RenderResourcePayload Material()
         {
             return HostMaterial(renderer->GetInfo());
@@ -584,9 +616,1849 @@ namespace {
         std::unique_ptr<IRendererProvider> provider;
         std::unique_ptr<IRenderer>         renderer;
         std::vector<RendererEvent>         events;
-        uint64_t                           sequence = 0;
+        uint64_t                           sequence         = 0;
+        bool                               benchmarkPolling = false;
     };
 } // namespace
+
+void RendererRuntimeTest::CheckGiLocalScale(SceneGiMethod method)
+{
+    constexpr uint32_t   size = 64;
+    constexpr SceneId    scaledScene{1, 1};
+    constexpr ViewportId scaledOutput{1, 1};
+    struct CompilerScope {
+        ShaderCompilerSlang compiler;
+        IShaderCompiler    *previous = ShaderCompilerFactory::Get().GetCompiler();
+        CompilerScope()
+        {
+            ShaderCompilerFactory::Get().Register(&compiler);
+        }
+        ~CompilerScope()
+        {
+            ShaderCompilerFactory::Get().Register(previous);
+        }
+    } compiler;
+    const auto compiled = CompileShaderTechnique(*TestShaderSources(), renderer->GetInfo().backend,
+                                                 {.vertex   = {.relativePath = "aurora/materials/Lit.slang", .entry = "VSMain"},
+                                                  .fragment = {.relativePath = "aurora/materials/Lit.slang", .entry = "FSMain"}});
+    ASSERT_TRUE(std::holds_alternative<RenderTechniqueData>(compiled));
+    auto program  = std::get<RenderTechniqueData>(compiled);
+    program.depth = {.test = true, .write = true};
+    auto packet   = Scene();
+    for (auto &command : packet->commands)
+        if (auto *output = std::get_if<CreateViewport>(&command))
+            output->desc.extent = {size, size};
+    packet->commands.emplace_back(CreateScene{scaledScene, {}});
+    packet->commands.emplace_back(CreateViewport{scaledOutput, {.extent = {size, size}}});
+    packet->commands.emplace_back(CreateView{{1, 1}, {.scene = scaledScene, .output = scaledOutput}});
+    std::array<RenderEntityDesc, 3> entities;
+    for (uint32_t i = 0; i < entities.size(); ++i) {
+        RenderResourcePayload material;
+        material.resource    = Key(1301 + i);
+        material.format      = Name("runtime-material");
+        material.material    = TestSceneMaterial(program, i == 0 ? Vector4{1, 1, 1, 1} : i == 1 ? Vector4{1, .02f, .02f, 1} : Vector4{0, 0, 0, 1});
+        entities[i].mesh     = {Key(1201), 1};
+        entities[i].material = {material.resource, 1};
+        packet->commands.emplace_back(ResourceCpuReady{std::move(material)});
+    }
+    entities[0].world.v[14] = .5f;
+    entities[1].world.v[0] = entities[1].world.v[5] = -4;
+    entities[1].world.v[10]                         = -1;
+    entities[1].world.v[14]                         = -1;
+    entities[2].world.v[0] = entities[2].world.v[5] = 4;
+    entities[2].world.v[12]                         = 10;
+    entities[2].world.v[14]                         = -.25f;
+    RenderEntityDesc light;
+    light.properties.light = {{1, 1, 1}, 1, 0, RenderLightKind::DIRECTIONAL, {0, 0, -1}};
+    for (const auto target : {scene, scaledScene}) {
+        for (uint32_t i = 0; i < entities.size(); ++i)
+            packet->commands.emplace_back(CreateRenderEntity{{target, {i, 1}}, entities[i]});
+        packet->commands.emplace_back(CreateRenderEntity{{target, {3, 1}}, light});
+    }
+    packet->commands.emplace_back(ResourceCpuReady{Mesh()});
+    Submit(std::move(packet));
+    Complete(sequence, 60s);
+    const auto waitResident = [&](RenderResourceKey key) {
+        ASSERT_TRUE(Until(
+            [&] {
+                return std::ranges::any_of(events, [&](const auto &event) {
+                    const auto *ready = std::get_if<ResourceStateChanged>(&event);
+                    return ready && ready->resource == key && ready->state == RenderResourceState::RESIDENT;
+                });
+            },
+            60s));
+    };
+    waitResident(Key(1201));
+    SceneViewSettings settings;
+    settings.gi.enabled = 1;
+    settings.gi.method  = method;
+    settings.gi.debug   = SceneGiDebug::INDIRECT_ONLY;
+    settings.gi.origin  = method != SceneGiMethod::PROBES ? Vector3{-4, -4, -2} : Vector3{-.75f, -.75f, -.5f};
+    settings.gi.spacing = method != SceneGiMethod::PROBES ? 1.f : .5f;
+    settings.gi.countX = settings.gi.countY = method != SceneGiMethod::PROBES ? 9 : 4;
+    settings.gi.countZ                      = method != SceneGiMethod::PROBES ? 5 : 3;
+    settings.gi.vctResolution               = 32;
+    settings.gi.raysPerProbe                = 256;
+    settings.gi.probesPerFrame              = 4096;
+    settings.gi.maxDistance                 = 16;
+    settings.gi.normalBias                  = .05f;
+    settings.gi.historyWeight               = 0;
+    const auto render                       = [&](std::vector<RenderCommand> commands = {}) {
+        auto frame        = Packet(std::move(commands));
+        frame->extensions = {SceneViewInput(Name("aurora.scene"), viewport, settings), SceneViewInput(Name("aurora.scene"), scaledOutput, settings)};
+        frame->readbacks  = {viewport, scaledOutput};
+        Submit(std::move(frame));
+        Complete(sequence, 60s);
+    };
+    // Two views in the same packet share the probe ray phase, independent of asset replacement timing.
+    const std::array scales{Vector3{1, 1, 1},
+                            Vector3{1.f / 4096, 1.f / 4096, 1.f / 4096},
+                            Vector3{1.f / 32768, 1.f / 32768, 1.f / 32768},
+                            Vector3{0x1p-30f, 0x1p-30f, 0x1p-30f},
+                            Vector3{65536, 65536, 65536},
+                            Vector3{1.f / 32768, 512, 1.f / 4096},
+                            Vector3{.001f, .01f, 1000}};
+    uint64_t         revision = 1;
+    const size_t     center   = ((size / 2) * size + size / 2) * 4;
+    for (size_t variant = 0; variant < scales.size(); ++variant) {
+        SCOPED_TRACE(variant);
+        const auto scale = scales[variant];
+        auto       mesh  = Mesh();
+        mesh.resource    = Key(1202, variant + 1);
+        for (size_t vertex = 0; vertex < 4; ++vertex)
+            for (uint32_t axis = 0; axis < 3; ++axis) {
+                float coordinate;
+                std::memcpy(&coordinate, mesh.bytes.data() + vertex * 12 + axis * 4, 4);
+                coordinate *= scale.v[axis];
+                std::memcpy(mesh.bytes.data() + vertex * 12 + axis * 4, &coordinate, 4);
+            }
+        ASSERT_TRUE(mesh.metadata.bounds);
+        for (uint32_t axis = 0; axis < 3; ++axis) {
+            mesh.metadata.bounds->min.v[axis] *= scale.v[axis];
+            mesh.metadata.bounds->max.v[axis] *= scale.v[axis];
+        }
+        const auto key = mesh.resource;
+        Submit(Packet({ResourceCpuReady{std::move(mesh)}}));
+        Complete(sequence, 60s);
+        waitResident(key);
+        for (uint32_t state = 0; state < 3; ++state) {
+            SCOPED_TRACE(state);
+            entities[2].world.v[12]          = state == 1 ? 0.f : 10.f;
+            light.properties.light.intensity = state == 2 ? 0.f : 1.f;
+            std::vector<RenderCommand> commands;
+            for (uint32_t i = 0; i < entities.size(); ++i) {
+                auto scaled = entities[i];
+                scaled.mesh = {key, 1};
+                for (uint32_t column = 0; column < 3; ++column)
+                    for (uint32_t row = 0; row < 3; ++row)
+                        scaled.world.v[column * 4 + row] /= scale.v[column];
+                commands.emplace_back(UpdateRenderEntity{{scene, {i, 1}}, entities[i], revision});
+                commands.emplace_back(UpdateRenderEntity{{scaledScene, {i, 1}}, scaled, revision});
+            }
+            for (const auto target : {scene, scaledScene})
+                commands.emplace_back(UpdateRenderEntity{{target, {3, 1}}, light, revision});
+            ++revision;
+            render(std::move(commands));
+            ASSERT_TRUE(Pixels(sequence, viewport));
+            ASSERT_TRUE(Pixels(sequence, scaledOutput));
+            const auto reference = Pixels(sequence, viewport)->bytes;
+            const auto actual    = Pixels(sequence, scaledOutput)->bytes;
+            ASSERT_EQ(reference.size(), actual.size());
+            uint32_t maximum    = 0;
+            uint64_t difference = 0;
+            for (size_t i = 0; i < reference.size(); ++i) {
+                const auto delta = uint32_t(std::abs(int(reference[i]) - int(actual[i])));
+                maximum          = std::max(maximum, delta);
+                difference += delta;
+            }
+            RecordProperty("scale_" + std::to_string(variant) + "_state_" + std::to_string(state) + "_max_error", int(maximum));
+            RecordProperty("scale_" + std::to_string(variant) + "_state_" + std::to_string(state) + "_mean_error",
+                           std::to_string(double(difference) / reference.size()));
+            if (maximum > 1 && std::getenv("SKY_GI_CAPTURE")) {
+                const auto record = [&](const char *label, const std::vector<uint8_t> &pixels) {
+                    constexpr char hex[] = "0123456789abcdef";
+                    std::string    bytes;
+                    bytes.reserve(pixels.size() * 2);
+                    for (const auto value : pixels) {
+                        bytes.push_back(hex[value >> 4]);
+                        bytes.push_back(hex[value & 15]);
+                    }
+                    RecordProperty(label, bytes);
+                };
+                record("scale_reference_rgba8", reference);
+                record("scale_actual_rgba8", actual);
+            }
+            ASSERT_LE(maximum, variant + 1 == scales.size() ? 1u : 0u);
+            EXPECT_LE(double(difference) / reference.size(), .02);
+            if (state == 0) {
+                EXPECT_GT(reference[center], 8);
+                EXPECT_GT(reference[center], 3 * reference[center + 1]);
+            } else {
+                EXPECT_LT(reference[center], 4);
+            }
+            if (method == SceneGiMethod::VCT) {
+                settings.gi.vctForceFullUpdate = 1;
+                render();
+                ASSERT_TRUE(Pixels(sequence, scaledOutput));
+                EXPECT_EQ(actual, Pixels(sequence, scaledOutput)->bytes);
+                settings.gi.vctForceFullUpdate = 0;
+            }
+        }
+    }
+    settings.gi.enabled = 0;
+    render();
+    ASSERT_TRUE(Pixels(sequence, viewport));
+    ASSERT_TRUE(Pixels(sequence, scaledOutput));
+    EXPECT_EQ(Pixels(sequence, viewport)->bytes, Pixels(sequence, scaledOutput)->bytes);
+}
+
+TEST_P(RendererRuntimeTest, ProbeEquivalentWorldGeometryAcrossLocalScales)
+{
+    CheckGiLocalScale(SceneGiMethod::PROBES);
+}
+
+TEST_P(RendererRuntimeTest, VctEquivalentWorldGeometryAcrossLocalScales)
+{
+    CheckGiLocalScale(SceneGiMethod::VCT);
+}
+
+TEST_P(RendererRuntimeTest, VctProbeCacheEquivalentWorldGeometryAcrossLocalScales)
+{
+    CheckGiLocalScale(SceneGiMethod::VCT_PROBES);
+}
+
+TEST_P(RendererRuntimeTest, DynamicGiOffscreenBounceLightAndOccluderChanges)
+{
+    constexpr uint32_t size = 64;
+    Stop();
+    events.clear();
+    info.gpuProfiling = true;
+    Create();
+    struct CompilerScope {
+        ShaderCompilerSlang compiler;
+        IShaderCompiler    *previous = ShaderCompilerFactory::Get().GetCompiler();
+        CompilerScope()
+        {
+            ShaderCompilerFactory::Get().Register(&compiler);
+        }
+        ~CompilerScope()
+        {
+            ShaderCompilerFactory::Get().Register(previous);
+        }
+    } compiler;
+    const ShaderTechnique technique{.vertex   = {.relativePath = "aurora/materials/Lit.slang", .entry = "VSMain"},
+                                    .fragment = {.relativePath = "aurora/materials/Lit.slang", .entry = "FSMain"}};
+    const auto            compiled = CompileShaderTechnique(*TestShaderSources(), renderer->GetInfo().backend, technique);
+    ASSERT_TRUE(std::holds_alternative<RenderTechniqueData>(compiled));
+    auto program = std::get<RenderTechniqueData>(compiled);
+    ASSERT_TRUE(program.vertex && program.fragment);
+    program.depth.test  = true;
+    program.depth.write = true;
+    const auto material = [&](uint32_t id, const Vector4 &color) {
+        RenderResourcePayload result;
+        result.resource = Key(id);
+        result.format   = Name("runtime-material");
+        result.material = TestSceneMaterial(program, color);
+        return result;
+    };
+    auto packet = Scene();
+    for (auto &command : packet->commands)
+        if (auto *output = std::get_if<CreateViewport>(&command))
+            output->desc.extent = {size, size};
+    const auto capture = [&](const char *label, uint64_t frame) {
+        if (!std::getenv("SKY_GI_CAPTURE"))
+            return;
+        const auto *pixels = Pixels(frame, viewport);
+        ASSERT_TRUE(pixels);
+        constexpr char hex[] = "0123456789abcdef";
+        std::string    bytes;
+        bytes.reserve(pixels->bytes.size() * 2);
+        for (const uint8_t value : pixels->bytes) {
+            bytes.push_back(hex[value >> 4]);
+            bytes.push_back(hex[value & 15]);
+        }
+        RecordProperty(label, bytes);
+        RecordProperty("capture_size", int(size));
+    };
+    RenderEntityDesc receiver;
+    receiver.mesh            = {Key(1201), 1};
+    receiver.material        = {Key(1301), 1};
+    receiver.world.v[14]     = .5f;
+    RenderEntityDesc bounce  = receiver;
+    bounce.material          = {Key(1302), 1};
+    bounce.world.v[0]        = -4;
+    bounce.world.v[5]        = -4;
+    bounce.world.v[10]       = -1;
+    bounce.world.v[14]       = -1;
+    RenderEntityDesc blocker = receiver;
+    blocker.material         = {Key(1303), 1};
+    blocker.world.v[0] = blocker.world.v[5] = 4;
+    blocker.world.v[12]                     = 10;
+    blocker.world.v[14]                     = -.25f;
+    RenderEntityDesc light;
+    light.properties.light = {{1, 1, 1}, 1, 0, RenderLightKind::DIRECTIONAL, {0, 0, -1}};
+    packet->commands.emplace_back(CreateRenderEntity{{scene, {0, 1}}, receiver});
+    packet->commands.emplace_back(CreateRenderEntity{{scene, {1, 1}}, bounce});
+    packet->commands.emplace_back(CreateRenderEntity{{scene, {2, 1}}, blocker});
+    packet->commands.emplace_back(CreateRenderEntity{{scene, {3, 1}}, light});
+    packet->commands.emplace_back(ResourceCpuReady{Mesh()});
+    packet->commands.emplace_back(ResourceCpuReady{material(1301, {1, 1, 1, 1})});
+    packet->commands.emplace_back(ResourceCpuReady{material(1302, {1, .02f, .02f, 1})});
+    packet->commands.emplace_back(ResourceCpuReady{material(1303, {0, 0, 0, 1})});
+    SceneViewSettings settings;
+    settings.gi.origin  = {-.75f, -.75f, -.5f};
+    settings.gi.spacing = .5f;
+    settings.gi.countX = settings.gi.countY = 4;
+    settings.gi.countZ                      = 3;
+    settings.gi.raysPerProbe                = 256;
+    settings.gi.probesPerFrame              = 48;
+    settings.gi.maxDistance                 = 16;
+    settings.gi.normalBias                  = .05f;
+    settings.gi.historyWeight               = 0;
+    packet->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+    Submit(std::move(packet));
+    Complete(sequence, 60s);
+    const auto render = [&] {
+        auto frame = Packet();
+        frame->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+        frame->readbacks.push_back(viewport);
+        Submit(std::move(frame));
+        Complete(sequence, 60s);
+    };
+    render();
+    const auto baseline = sequence;
+    settings.gi.enabled = true;
+    settings.gi.debug   = SceneGiDebug::INDIRECT_ONLY;
+    render();
+    const auto first = sequence;
+    render();
+    const auto second = sequence;
+    ASSERT_TRUE(Pixels(baseline, viewport));
+    ASSERT_TRUE(Pixels(first, viewport));
+    ASSERT_TRUE(Pixels(second, viewport));
+    const size_t center = ((size / 2) * size + size / 2) * 4;
+    const int    red    = Pixels(second, viewport)->bytes[center];
+    EXPECT_GT(red, Pixels(baseline, viewport)->bytes[center] + 8);
+    EXPECT_LT(red, 250);
+    EXPECT_GT(red, 4 * Pixels(second, viewport)->bytes[center + 1]);
+    for (const auto &event : events)
+        if (const auto *complete = std::get_if<FrameCompleted>(&event); complete && complete->sequence == second) {
+            const auto *profile = std::get_if<FrameGpuProfile>(&complete->gpuProfile);
+            ASSERT_TRUE(profile);
+            for (const auto &interval : profile->intervals)
+                if (interval.label.starts_with("scene.gi."))
+                    RecordProperty(interval.label, std::to_string(interval.milliseconds));
+        }
+    RecordProperty("bounce_red", red);
+    capture("baseline_rgba8", baseline);
+    capture("bounce_rgba8", second);
+    blocker.world.v[12] = 0;
+    auto changed        = Packet({UpdateRenderEntity{{scene, {2, 1}}, blocker, 1}});
+    changed->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+    changed->readbacks.push_back(viewport);
+    Submit(std::move(changed));
+    Complete(sequence, 60s);
+    ASSERT_TRUE(Pixels(sequence, viewport));
+    EXPECT_LT(Pixels(sequence, viewport)->bytes[center], std::max(3, red / 3));
+    RecordProperty("occluded_red", int(Pixels(sequence, viewport)->bytes[center]));
+    capture("occluded_rgba8", sequence);
+    light.properties.light.intensity = 0;
+    blocker.world.v[12]              = 10;
+    changed                          = Packet({UpdateRenderEntity{{scene, {3, 1}}, light, 1}, UpdateRenderEntity{{scene, {2, 1}}, blocker, 2}});
+    changed->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+    changed->readbacks.push_back(viewport);
+    Submit(std::move(changed));
+    Complete(sequence, 60s);
+    Pixel(sequence, viewport, size / 2, size / 2, {0, 0, 0});
+
+    light.properties.light.intensity = 1;
+    const SceneId    otherScene{1, 1};
+    const ViewId     otherView{1, 1};
+    const ViewportId otherOutput{1, 1};
+    changed =
+        Packet({UpdateRenderEntity{{scene, {3, 1}}, light, 2}, CreateScene{otherScene, {}}, CreateViewport{otherOutput, {.extent = {size, size}}},
+                CreateView{otherView, {.scene = otherScene, .output = otherOutput}}, CreateRenderEntity{{otherScene, {0, 1}}, receiver}});
+    changed->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+    changed->extensions.push_back(SceneViewInput(Name("aurora.scene"), otherOutput, settings));
+    changed->readbacks = {viewport, otherOutput};
+    Submit(std::move(changed));
+    Complete(sequence, 60s);
+    ASSERT_TRUE(Pixels(sequence, viewport));
+    EXPECT_GT(Pixels(sequence, viewport)->bytes[center], 8);
+    Pixel(sequence, otherOutput, size / 2, size / 2, {0, 0, 0});
+
+    settings.gi.enabled = false;
+    render();
+    ASSERT_TRUE(Pixels(sequence, viewport));
+    EXPECT_EQ(Pixels(sequence, viewport)->bytes, Pixels(baseline, viewport)->bytes);
+    settings.gi.enabled              = true;
+    settings.gi.historyWeight        = .99f;
+    light.properties.light.intensity = 0;
+    changed                          = Packet({UpdateRenderEntity{{scene, {3, 1}}, light, 3}});
+    changed->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+    changed->readbacks.push_back(viewport);
+    Submit(std::move(changed));
+    Complete(sequence, 60s);
+    Pixel(sequence, viewport, size / 2, size / 2, {0, 0, 0});
+
+    light.properties.light.intensity = 1;
+    settings.gi.origin.x             = 100;
+    changed                          = Packet({UpdateRenderEntity{{scene, {3, 1}}, light, 4}});
+    changed->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+    changed->readbacks.push_back(viewport);
+    Submit(std::move(changed));
+    Complete(sequence, 60s);
+    Pixel(sequence, viewport, size / 2, size / 2, {0, 0, 0});
+
+    settings.gi.origin         = {-.75f, -.75f, -.5f};
+    settings.gi.probesPerFrame = 1;
+    render();
+    Pixel(sequence, viewport, size / 2, size / 2, {0, 0, 0});
+    settings.gi.probesPerFrame = 48;
+    render();
+    ASSERT_TRUE(Pixels(sequence, viewport));
+    EXPECT_GT(Pixels(sequence, viewport)->bytes[center], 8);
+
+    auto unsupported   = material(1304, {1, 0, 0, 1});
+    auto customProgram = CompileHostRaster(renderer->GetInfo(), "#include <aurora/materials/Lit.slang>\n");
+    ASSERT_TRUE(customProgram.vertex && customProgram.fragment);
+    customProgram.depth  = program.depth;
+    unsupported.material = TestSceneMaterial(customProgram, {1, 0, 0, 1});
+    bounce.material      = {Key(1304), 1};
+    changed              = Packet({ResourceCpuReady{std::move(unsupported)}, UpdateRenderEntity{{scene, {1, 1}}, bounce, 1}});
+    bool rejected        = false;
+    for (uint32_t attempt = 0; attempt < 3 && !rejected; ++attempt) {
+        if (!changed)
+            changed = Packet();
+        changed->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+        Submit(std::move(changed));
+        ASSERT_TRUE(Until(
+            [&] {
+                return std::ranges::any_of(events, [&](const auto &event) {
+                    const auto *failed    = std::get_if<RendererFailure>(&event);
+                    const auto *completed = std::get_if<FrameCompleted>(&event);
+                    return (failed && failed->packetSequence == sequence) || (completed && completed->sequence == sequence);
+                });
+            },
+            60s));
+        for (const auto &event : events)
+            if (const auto *failed = std::get_if<RendererFailure>(&event); failed && failed->packetSequence == sequence) {
+                EXPECT_NE(failed->error.message.find("uniform opaque Lit surface contract"), std::string::npos);
+                rejected = true;
+            }
+    }
+    ASSERT_TRUE(rejected);
+    events.clear();
+    bounce.material           = {Key(1302), 1};
+    settings.gi.historyWeight = 0;
+    changed                   = Packet({ResourceCpuReady{material(1302, {1, .02f, .02f, 1})}, UpdateRenderEntity{{scene, {1, 1}}, bounce, 2}});
+    changed->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+    changed->readbacks.push_back(viewport);
+    Submit(std::move(changed));
+    Complete(sequence, 60s);
+    ASSERT_TRUE(Pixels(sequence, viewport));
+    EXPECT_GT(Pixels(sequence, viewport)->bytes[center], 8);
+    if (!std::getenv("SKY_GI_BENCHMARK"))
+        return;
+
+    struct GeometryProbe final : IFrameGraphFeature {
+        std::atomic<uint32_t> triangles{0};
+        std::atomic<float>    bounceX{0};
+        Name                  GetName() const override
+        {
+            return Name("gi.benchmark.geometry");
+        }
+        FrameOperationResult BuildFrame(FrameGraphBuildContext &, const FrameExtensionPayload &) override
+        {
+            return FrameOperationComplete{};
+        }
+        FrameOperationResult BuildView(FrameGraphBuildContext &context, const PreparedViewData &prepared) override
+        {
+            if (prepared.id != view)
+                return FrameOperationComplete{};
+            const auto &resolver = context.GetInputs().sceneGeometry;
+            if (!resolver)
+                return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Benchmark requires scene geometry"};
+            const auto resolved = resolver->Resolve(prepared.sceneGeometry);
+            if (const auto *error = std::get_if<RendererError>(&resolved))
+                return FrameError{FrameErrorCode::INVALID_ARGUMENT, error->message};
+            uint32_t count = 0;
+            for (const auto &instance : std::get<std::vector<ResolvedSceneGeometry>>(resolved)) {
+                count += instance.geometry->views[instance.instance.subMesh].numTris;
+                if (instance.instance.entity.entity.index == 1)
+                    bounceX.store(instance.instance.world.v[12]);
+            }
+            triangles.store(count);
+            return FrameOperationComplete{};
+        }
+    };
+    auto geometryProbe = std::make_shared<GeometryProbe>();
+    changed            = Packet();
+    changed->featureCommands.push_back(RegisterRenderFeature{{62, 1}, geometryProbe->GetName(), geometryProbe});
+    changed->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+    Submit(std::move(changed));
+    Complete(sequence, 60s);
+    benchmarkPolling = true;
+
+    settings.gi.historyWeight = 0;
+    settings.gi.origin        = {-1.75f, -.75f, -.5f};
+    settings.gi.countX = settings.gi.countZ = 8;
+    settings.gi.countY                      = 4;
+    settings.gi.raysPerProbe = settings.gi.probesPerFrame = 64;
+    const auto grid                                       = [&](uint32_t subdivisions) {
+        auto mesh     = Mesh();
+        mesh.resource = Key(1400 + subdivisions);
+        std::vector<Vector3>  positions;
+        std::vector<uint32_t> indices;
+        for (uint32_t y = 0; y <= subdivisions; ++y)
+            for (uint32_t x = 0; x <= subdivisions; ++x)
+                positions.push_back({-.8f + 1.6f * x / subdivisions, -.8f + 1.6f * y / subdivisions, 0});
+        for (uint32_t y = 0; y < subdivisions; ++y)
+            for (uint32_t x = 0; x < subdivisions; ++x) {
+                const uint32_t a = y * (subdivisions + 1) + x, b = a + subdivisions + 1;
+                indices.insert(indices.end(), {a, b, a + 1, a + 1, b, b + 1});
+            }
+        const uint64_t vertexBytes = positions.size() * sizeof(Vector3), indexBytes = indices.size() * sizeof(uint32_t);
+        mesh.bytes.resize(vertexBytes + indexBytes);
+        std::memcpy(mesh.bytes.data(), positions.data(), vertexBytes);
+        std::memcpy(mesh.bytes.data() + vertexBytes, indices.data(), indexBytes);
+        mesh.mesh = RenderMeshData{{{0, vertexBytes, sizeof(Vector3)}},
+                                                                         {{0, 0, 0, Format::F_RGB32, "POSITION", 0}},
+                                                                         {{vertexBytes, indexBytes, sky::aurora::IndexType::U32, {static_cast<uint32_t>(indices.size())}}}};
+        return mesh;
+    };
+    uint64_t transformRevision = 10;
+    for (const uint32_t subdivisions : {1u, 16u, 64u, 128u}) {
+        auto mesh     = grid(subdivisions);
+        receiver.mesh = bounce.mesh = blocker.mesh = {mesh.resource, 1};
+        changed = Packet({ResourceCpuReady{std::move(mesh)}, UpdateRenderEntity{{scene, {0, 1}}, receiver, ++transformRevision},
+                          UpdateRenderEntity{{scene, {1, 1}}, bounce, ++transformRevision},
+                          UpdateRenderEntity{{scene, {2, 1}}, blocker, ++transformRevision}});
+        changed->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+        Submit(std::move(changed));
+        Complete(sequence, 60s);
+        for (uint32_t mode = 0; mode < (subdivisions == 64 ? 3u : 2u); ++mode) {
+            const bool moving          = mode == 1;
+            settings.gi.raysPerProbe   = mode == 2 ? 256 : 64;
+            settings.gi.probesPerFrame = mode == 2 ? 256 : 64;
+            std::vector<double> gpu, wall;
+            for (uint32_t sample = 0; sample < 24; ++sample) {
+                events.clear();
+                auto frame = Packet();
+                if (moving) {
+                    bounce.world.v[12] = sample % 2 ? .05f : 0;
+                    frame->commands.emplace_back(UpdateRenderEntity{{scene, {1, 1}}, bounce, ++transformRevision});
+                }
+                frame->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+                const auto start = std::chrono::steady_clock::now();
+                Submit(std::move(frame));
+                Complete(sequence, 60s);
+                const double elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+                ASSERT_EQ(geometryProbe->triangles.load(), subdivisions * subdivisions * 6);
+                ASSERT_FLOAT_EQ(geometryProbe->bounceX.load(), bounce.world.v[12]);
+                if (sample < 4)
+                    continue;
+                double   total     = 0;
+                uint32_t intervals = 0;
+                for (const auto &event : events)
+                    if (const auto *complete = std::get_if<FrameCompleted>(&event); complete && complete->sequence == sequence) {
+                        const auto *profile = std::get_if<FrameGpuProfile>(&complete->gpuProfile);
+                        ASSERT_TRUE(profile);
+                        for (const auto &interval : profile->intervals)
+                            if (interval.label == "scene.gi.trace" || interval.label == "scene.gi.irradiance" ||
+                                interval.label == "scene.gi.visibility") {
+                                total += interval.milliseconds;
+                                ++intervals;
+                            }
+                    }
+                ASSERT_EQ(intervals, 3u);
+                gpu.push_back(total);
+                wall.push_back(elapsed);
+            }
+            std::ranges::sort(gpu);
+            std::ranges::sort(wall);
+            const std::string label = "bench_" + std::to_string(subdivisions * subdivisions * 6) +
+                                      (moving      ? "_moving"
+                                       : mode == 2 ? "_high"
+                                                   : "_static");
+            RecordProperty(label + "_gpu_median_ms", std::to_string(gpu[gpu.size() / 2]));
+            RecordProperty(label + "_gpu_p95_ms", std::to_string(gpu[18]));
+            RecordProperty(label + "_wall_median_ms", std::to_string(wall[wall.size() / 2]));
+            RecordProperty(label + "_wall_p95_ms", std::to_string(wall[18]));
+        }
+    }
+    benchmarkPolling = false;
+}
+
+TEST_P(RendererRuntimeTest, VctIncrementalMatchesFullRebuildAndRecoversAfterRejectedFrames)
+{
+    constexpr uint32_t size = 64;
+    Stop();
+    events.clear();
+    info.gpuProfiling = true;
+    Create();
+    struct CompilerScope {
+        ShaderCompilerSlang compiler;
+        IShaderCompiler    *previous = ShaderCompilerFactory::Get().GetCompiler();
+        CompilerScope()
+        {
+            ShaderCompilerFactory::Get().Register(&compiler);
+        }
+        ~CompilerScope()
+        {
+            ShaderCompilerFactory::Get().Register(previous);
+        }
+    } compiler;
+    const ShaderTechnique technique{.vertex   = {.relativePath = "aurora/materials/Lit.slang", .entry = "VSMain"},
+                                    .fragment = {.relativePath = "aurora/materials/Lit.slang", .entry = "FSMain"}};
+    const auto            compiled = CompileShaderTechnique(*TestShaderSources(), renderer->GetInfo().backend, technique);
+    ASSERT_TRUE(std::holds_alternative<RenderTechniqueData>(compiled));
+    auto program = std::get<RenderTechniqueData>(compiled);
+    ASSERT_TRUE(program.vertex && program.fragment);
+    program.depth.test  = true;
+    program.depth.write = true;
+    const auto material = [&](uint32_t id, const Vector4 &color) {
+        RenderResourcePayload result;
+        result.resource = Key(id);
+        result.format   = Name("runtime-material");
+        result.material = TestSceneMaterial(program, color);
+        return result;
+    };
+    auto packet = Scene();
+    for (auto &command : packet->commands)
+        if (auto *output = std::get_if<CreateViewport>(&command))
+            output->desc.extent = {size, size};
+    const auto capture = [&](const char *label, uint64_t frame) {
+        if (!std::getenv("SKY_GI_CAPTURE"))
+            return;
+        const auto *pixels = Pixels(frame, viewport);
+        ASSERT_TRUE(pixels);
+        constexpr char hex[] = "0123456789abcdef";
+        std::string    bytes;
+        bytes.reserve(pixels->bytes.size() * 2);
+        for (const uint8_t value : pixels->bytes) {
+            bytes.push_back(hex[value >> 4]);
+            bytes.push_back(hex[value & 15]);
+        }
+        RecordProperty(label, bytes);
+        RecordProperty("capture_size", int(size));
+    };
+    RenderEntityDesc receiver;
+    receiver.mesh            = {Key(1201), 1};
+    receiver.material        = {Key(1301), 1};
+    receiver.world.v[14]     = .5f;
+    RenderEntityDesc bounce  = receiver;
+    bounce.material          = {Key(1302), 1};
+    bounce.world.v[0]        = -4;
+    bounce.world.v[5]        = -4;
+    bounce.world.v[10]       = -1;
+    bounce.world.v[14]       = -1;
+    RenderEntityDesc blocker = receiver;
+    blocker.material         = {Key(1303), 1};
+    blocker.world.v[0] = blocker.world.v[5] = 4;
+    blocker.world.v[12]                     = 10;
+    blocker.world.v[14]                     = -.25f;
+    RenderEntityDesc light;
+    light.properties.light = {{1, 1, 1}, 1, 0, RenderLightKind::DIRECTIONAL, {0, 0, -1}};
+    packet->commands.emplace_back(CreateRenderEntity{{scene, {0, 1}}, receiver});
+    packet->commands.emplace_back(CreateRenderEntity{{scene, {1, 1}}, bounce});
+    packet->commands.emplace_back(CreateRenderEntity{{scene, {2, 1}}, blocker});
+    packet->commands.emplace_back(CreateRenderEntity{{scene, {3, 1}}, light});
+    packet->commands.emplace_back(ResourceCpuReady{Mesh()});
+    packet->commands.emplace_back(ResourceCpuReady{material(1301, {1, 1, 1, 1})});
+    packet->commands.emplace_back(ResourceCpuReady{material(1302, {1, .02f, .02f, 1})});
+    packet->commands.emplace_back(ResourceCpuReady{material(1303, {0, 0, 0, 1})});
+    SceneViewSettings settings;
+    settings.gi.origin        = {-4, -4, -2};
+    settings.gi.method        = SceneGiMethod::VCT;
+    settings.gi.vctResolution = 32;
+    settings.gi.spacing       = 1;
+    settings.gi.countX = settings.gi.countY = 9;
+    settings.gi.countZ                      = 5;
+    settings.gi.raysPerProbe                = 256;
+    settings.gi.probesPerFrame              = 48;
+    settings.gi.maxDistance                 = 16;
+    settings.gi.normalBias                  = .05f;
+    settings.gi.historyWeight               = 0;
+    packet->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+    Submit(std::move(packet));
+    Complete(sequence, 60s);
+    const auto render = [&] {
+        auto frame = Packet();
+        frame->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+        frame->readbacks.push_back(viewport);
+        Submit(std::move(frame));
+        Complete(sequence, 60s);
+    };
+
+    render();
+    ASSERT_TRUE(Pixels(sequence, viewport));
+    const auto baseline = Pixels(sequence, viewport)->bytes;
+    settings.gi.enabled = true;
+    settings.gi.debug   = SceneGiDebug::INDIRECT_ONLY;
+    render();
+    render();
+    ASSERT_TRUE(Pixels(sequence, viewport));
+    const size_t center  = ((size / 2) * size + size / 2) * 4;
+    const auto   initial = Pixels(sequence, viewport)->bytes;
+    const int    red     = initial[center];
+    EXPECT_GT(red, 8);
+    EXPECT_GT(red, 3 * initial[center + 1]);
+    RecordProperty("vct_bounce_red", red);
+    capture("vct_bounce_rgba8", sequence);
+    const auto reference = [&] {
+        ASSERT_TRUE(Pixels(sequence, viewport));
+        const auto incremental         = Pixels(sequence, viewport)->bytes;
+        settings.gi.vctForceFullUpdate = 1;
+        render();
+        ASSERT_TRUE(Pixels(sequence, viewport));
+        EXPECT_EQ(incremental, Pixels(sequence, viewport)->bytes);
+        settings.gi.vctForceFullUpdate = 0;
+    };
+    reference();
+    render();
+    for (const auto &event : events)
+        if (const auto *complete = std::get_if<FrameCompleted>(&event); complete && complete->sequence == sequence) {
+            const auto *profile = std::get_if<FrameGpuProfile>(&complete->gpuProfile);
+            ASSERT_TRUE(profile);
+            for (const auto &interval : profile->intervals)
+                EXPECT_FALSE(interval.label.starts_with("scene.vct."));
+        }
+    uint64_t   revision = 1;
+    const auto move     = [&](float x) {
+        blocker.world.v[12] = x;
+        auto changed        = Packet({UpdateRenderEntity{{scene, {2, 1}}, blocker, revision++}});
+        changed->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+        changed->readbacks.push_back(viewport);
+        Submit(std::move(changed));
+        Complete(sequence, 60s);
+    };
+    move(0);
+    ASSERT_TRUE(Pixels(sequence, viewport));
+    EXPECT_LT(Pixels(sequence, viewport)->bytes[center], std::max(3, red / 2));
+    capture("vct_occluded_rgba8", sequence);
+    reference();
+    move(10);
+    ASSERT_TRUE(Pixels(sequence, viewport));
+    EXPECT_EQ(initial, Pixels(sequence, viewport)->bytes);
+    reference();
+    move(0);
+    auto removed = Packet({DestroyRenderEntity{{scene, {2, 1}}}});
+    removed->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+    removed->readbacks.push_back(viewport);
+    Submit(std::move(removed));
+    Complete(sequence, 60s);
+    ASSERT_TRUE(Pixels(sequence, viewport));
+    EXPECT_EQ(initial, Pixels(sequence, viewport)->bytes);
+    reference();
+    for (uint32_t fault = 0; fault < (info.backend == API::VULKAN ? 2u : 1u); ++fault) {
+        light.properties.light.intensity = 0;
+        auto rejected                    = Packet({UpdateRenderEntity{{scene, {3, 1}}, light, revision++}});
+        rejected->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+        rejected->readbacks.push_back(viewport);
+        events.clear();
+        const auto waitFailure = [&] {
+            ASSERT_TRUE(Until([&] { return Find<RendererFailure>() != nullptr; }, 60s));
+            EXPECT_FALSE(Pixels(sequence, viewport));
+            EXPECT_EQ(renderer->GetState(), RendererState::RUNNING);
+        };
+        if (fault == 0) {
+            EncodeFault injection(*Instance::Get()->GetDevice());
+            Submit(std::move(rejected));
+            waitFailure();
+            EXPECT_TRUE(injection.triggered);
+        } else {
+            SubmitFault injection(*static_cast<VulkanDevice *>(Instance::Get()->GetDevice()));
+            Submit(std::move(rejected));
+            waitFailure();
+            EXPECT_TRUE(injection.triggered);
+        }
+        events.clear();
+        render();
+        Pixel(sequence, viewport, size / 2, size / 2, {0, 0, 0});
+        reference();
+        light.properties.light.intensity = 1;
+        auto restored                    = Packet({UpdateRenderEntity{{scene, {3, 1}}, light, revision++}});
+        restored->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+        restored->readbacks.push_back(viewport);
+        Submit(std::move(restored));
+        Complete(sequence, 60s);
+        ASSERT_TRUE(Pixels(sequence, viewport));
+        EXPECT_EQ(initial, Pixels(sequence, viewport)->bytes);
+    }
+    settings.gi.enabled = false;
+    render();
+    ASSERT_TRUE(Pixels(sequence, viewport));
+    // The original direct-only image remains the expected output after GI is disabled.
+    EXPECT_EQ(Pixels(sequence, viewport)->bytes, baseline);
+    settings.gi.enabled = true;
+    render();
+    ASSERT_TRUE(Pixels(sequence, viewport));
+    EXPECT_EQ(initial, Pixels(sequence, viewport)->bytes);
+    settings.gi.vctResolution = 64;
+    render();
+    reference();
+    capture("vct64_bounce_rgba8", sequence);
+    settings.gi.method         = SceneGiMethod::PROBES;
+    settings.gi.probesPerFrame = 4096;
+    render();
+    ASSERT_TRUE(Pixels(sequence, viewport));
+    settings.gi.method = SceneGiMethod::VCT;
+    render();
+    reference();
+    auto green      = material(1302, {.02f, 1, .02f, 1});
+    green.resource  = Key(1302, 2);
+    bounce.material = {green.resource, 1};
+    auto recolored  = Packet({ResourceCpuReady{std::move(green)}, UpdateRenderEntity{{scene, {1, 1}}, bounce, revision++}});
+    recolored->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+    Submit(std::move(recolored));
+    Complete(sequence, 60s);
+    render();
+    ASSERT_TRUE(Pixels(sequence, viewport));
+    EXPECT_GT(Pixels(sequence, viewport)->bytes[center + 1], 3 * Pixels(sequence, viewport)->bytes[center]);
+    reference();
+    const auto greenImage  = Pixels(sequence, viewport)->bytes;
+    auto       redMaterial = material(1305, {1, .02f, .02f, 1});
+    auto       overlap     = bounce;
+    overlap.material       = {redMaterial.resource, 1};
+    auto added             = Packet({ResourceCpuReady{std::move(redMaterial)}, CreateRenderEntity{{scene, {4, 1}}, overlap}});
+    added->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+    Submit(std::move(added));
+    Complete(sequence, 60s);
+    render();
+    ASSERT_TRUE(Pixels(sequence, viewport));
+    EXPECT_GT(Pixels(sequence, viewport)->bytes[center], 3 * Pixels(sequence, viewport)->bytes[center + 1]);
+    reference();
+    auto uncovered = Packet({DestroyRenderEntity{{scene, {4, 1}}}});
+    uncovered->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+    Submit(std::move(uncovered));
+    Complete(sequence, 60s);
+    render();
+    ASSERT_TRUE(Pixels(sequence, viewport));
+    EXPECT_EQ(greenImage, Pixels(sequence, viewport)->bytes);
+    reference();
+    for (uint32_t scenario = 0; scenario < 4; ++scenario) {
+        const bool meshRevision = scenario >= 2;
+        if (meshRevision) {
+            auto mesh     = Mesh();
+            mesh.resource = Key(1201, scenario);
+            for (size_t vertex = 0; vertex < 4; ++vertex) {
+                float x;
+                std::memcpy(&x, mesh.bytes.data() + vertex * 12, sizeof(float));
+                x *= .6f;
+                std::memcpy(mesh.bytes.data() + vertex * 12, &x, sizeof(float));
+            }
+            const auto readyKey = mesh.resource;
+            events.clear();
+            Submit(Packet({ResourceCpuReady{std::move(mesh)}}));
+            Complete(sequence, 60s);
+            ASSERT_TRUE(Until(
+                [&] {
+                    return std::ranges::any_of(events, [&](const auto &event) {
+                        const auto *ready = std::get_if<ResourceStateChanged>(&event);
+                        return ready && ready->resource == readyKey && ready->state == RenderResourceState::RESIDENT;
+                    });
+                },
+                60s));
+            bounce.mesh = {readyKey, 1};
+        }
+        bounce.world.v[12] = scenario % 2 ? -.75f : .75f;
+        auto rejected      = Packet({UpdateRenderEntity{{scene, {1, 1}}, bounce, revision++}});
+        rejected->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+        events.clear();
+        const auto waitFailure = [&] {
+            ASSERT_TRUE(Until([&] { return Find<RendererFailure>() != nullptr; }, 60s));
+            EXPECT_EQ(renderer->GetState(), RendererState::RUNNING);
+        };
+        if (scenario % 2 && info.backend == API::VULKAN) {
+            SubmitFault injection(*static_cast<VulkanDevice *>(Instance::Get()->GetDevice()));
+            Submit(std::move(rejected));
+            waitFailure();
+            EXPECT_TRUE(injection.triggered);
+        } else {
+            EncodeFault injection(*Instance::Get()->GetDevice());
+            Submit(std::move(rejected));
+            waitFailure();
+            EXPECT_TRUE(injection.triggered);
+        }
+        events.clear();
+        render();
+        ASSERT_TRUE(Pixels(sequence, viewport));
+        const auto retried = Pixels(sequence, viewport)->bytes;
+        reference();
+        settings.gi.enabled = false;
+        render();
+        settings.gi.enabled = true;
+        render();
+        ASSERT_TRUE(Pixels(sequence, viewport));
+        EXPECT_EQ(retried, Pixels(sequence, viewport)->bytes) << "scenario=" << scenario;
+    }
+    std::array<std::vector<uint8_t>, 2> queuedReference;
+    const auto                          enqueueBounce = [&](uint32_t position) {
+        bounce.world.v[12] = position ? -.75f : .75f;
+        auto frame         = Packet({UpdateRenderEntity{{scene, {1, 1}}, bounce, revision++}});
+        frame->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+        frame->readbacks.push_back(viewport);
+        const auto frameSequence = sequence;
+        Submit(std::move(frame));
+        return frameSequence;
+    };
+    for (uint32_t position = 0; position < 2; ++position) {
+        settings.gi.enabled = false;
+        render();
+        settings.gi.enabled = true;
+        Complete(enqueueBounce(position), 60s);
+        ASSERT_TRUE(Pixels(sequence, viewport));
+        queuedReference[position] = Pixels(sequence, viewport)->bytes;
+    }
+    events.clear();
+    std::vector<uint64_t> queued;
+    for (uint32_t frame = 0; frame < 6; ++frame)
+        queued.push_back(enqueueBounce(frame % 2));
+    Complete(queued.back(), 60s);
+    for (size_t i = 0; i < queued.size(); ++i) {
+        Complete(queued[i], 60s);
+        ASSERT_TRUE(Pixels(queued[i], viewport));
+        EXPECT_EQ(queuedReference[i % 2], Pixels(queued[i], viewport)->bytes);
+    }
+}
+
+TEST_P(RendererRuntimeTest, SceneGeometrySameVersionCpuRetryAfterBudgetRelease)
+{
+    Stop();
+    events.clear();
+    info.maxPendingResourceBytes = 4 * 1024 * 1024;
+    Create();
+    struct GeometryProbe final : IFrameGraphFeature {
+        std::atomic<uint32_t> successes{0}, budgetFailures{0};
+        Name                  GetName() const override
+        {
+            return Name("test.scene.geometry.retry");
+        }
+        FrameOperationResult BuildFrame(FrameGraphBuildContext &context, const FrameExtensionPayload &) override
+        {
+            const auto &inputs = context.GetInputs();
+            if (!inputs.sceneGeometry || inputs.prepared->views.empty())
+                return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Expected frozen scene geometry"};
+            const auto result = inputs.sceneGeometry->Resolve(inputs.prepared->views.front().sceneGeometry);
+            if (const auto *error = std::get_if<RendererError>(&result)) {
+                if (error->code != RendererErrorCode::OUT_OF_MEMORY)
+                    return FrameError{FrameErrorCode::INVALID_ARGUMENT, error->message};
+                ++budgetFailures;
+            } else {
+                const auto &instances = std::get<std::vector<ResolvedSceneGeometry>>(result);
+                if (instances.empty())
+                    return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Expected a retained mesh"};
+                ++successes;
+            }
+            return FrameOperationComplete{};
+        }
+    };
+    auto probe      = std::make_shared<GeometryProbe>();
+    auto filler     = Mesh();
+    filler.resource = Key(1209);
+    filler.bytes.resize(2 * 1024 * 1024);
+    auto mesh = Mesh();
+    mesh.bytes.resize(2 * 1024 * 1024);
+    auto initial = Scene();
+    initial->featureCommands.emplace_back(RegisterRenderFeature{{62, 1}, probe->GetName(), probe});
+    RenderEntityDesc entity;
+    entity.mesh     = {filler.resource, 1};
+    entity.material = {Key(1202), 1};
+    initial->commands.emplace_back(CreateRenderEntity{{scene, {1, 1}}, entity});
+    initial->commands.emplace_back(ResourceCpuReady{std::move(filler)});
+    initial->commands.emplace_back(ResourceCpuReady{Material()});
+    Submit(std::move(initial));
+    Complete(sequence, 60s);
+    const auto render = [&](std::unique_ptr<FramePacket> frame, bool inspect = true) {
+        frame->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, {}));
+        if (inspect) {
+            FrameExtensionPayload payload;
+            payload.feature              = probe->GetName();
+            payload.outputs              = {viewport};
+            payload.requireSceneGeometry = true;
+            frame->extensions.push_back(std::move(payload));
+        }
+        Submit(std::move(frame));
+        Complete(sequence, 60s);
+    };
+    entity.mesh = {mesh.resource, 1};
+    render(Packet({ResourceCpuReady{mesh}, CreateRenderEntity{{scene, {0, 1}}, entity}}));
+    ASSERT_GT(probe->budgetFailures.load(), 0u);
+    ASSERT_EQ(probe->successes.load(), 0u);
+    auto release = Packet({DestroyRenderEntity{{scene, {1, 1}}}});
+    release->releasedResources.push_back(Key(1209));
+    render(std::move(release), false);
+    render(Packet(), false);
+    render(Packet({ResourceCpuReady{mesh}}));
+    EXPECT_EQ(probe->successes.load(), 1u);
+    render(Packet());
+    EXPECT_EQ(probe->successes.load(), 2u);
+}
+
+TEST_P(RendererRuntimeTest, VctLargeOriginIncrementalMatchesFullRebuild)
+{
+    constexpr uint32_t  size = 64;
+    ShaderCompilerSlang compiler;
+    auto               *previous = ShaderCompilerFactory::Get().GetCompiler();
+    ShaderCompilerFactory::Get().Register(&compiler);
+    struct RestoreCompiler {
+        IShaderCompiler *previous;
+        ~RestoreCompiler()
+        {
+            ShaderCompilerFactory::Get().Register(previous);
+        }
+    } restore{previous};
+    const auto compiled = CompileShaderTechnique(*TestShaderSources(), renderer->GetInfo().backend,
+                                                 {.vertex   = {.relativePath = "aurora/materials/Lit.slang", .entry = "VSMain"},
+                                                  .fragment = {.relativePath = "aurora/materials/Lit.slang", .entry = "FSMain"}});
+    ASSERT_TRUE(std::holds_alternative<RenderTechniqueData>(compiled));
+    auto program  = std::get<RenderTechniqueData>(compiled);
+    program.depth = {.test = true, .write = true};
+    auto packet   = Scene();
+    for (auto &command : packet->commands)
+        if (auto *output = std::get_if<CreateViewport>(&command))
+            output->desc.extent = {size, size};
+    std::vector<RenderResourcePayload> materials;
+    for (uint32_t i = 0; i < 2; ++i) {
+        RenderResourcePayload material;
+        material.resource = Key(1301 + i);
+        material.format   = Name("runtime-material");
+        material.material = TestSceneMaterial(program, i ? Vector4{1, .02f, .02f, 1} : Vector4{1, 1, 1, 1});
+        materials.push_back(material);
+        packet->commands.emplace_back(ResourceCpuReady{std::move(material)});
+    }
+    packet->commands.emplace_back(ResourceCpuReady{Mesh()});
+    Submit(std::move(packet));
+    Complete(sequence, 60s);
+    uint64_t          revision       = 1;
+    uint32_t          nextGeneration = 1;
+    SceneViewSettings settings;
+    settings.gi.enabled = 1;
+    settings.gi.method  = SceneGiMethod::VCT;
+    settings.gi.debug   = SceneGiDebug::INDIRECT_ONLY;
+    settings.gi.spacing = .05f;
+    settings.gi.countX = settings.gi.countY = settings.gi.countZ = 2;
+    settings.gi.normalBias                                       = .008f;
+    settings.gi.maxDistance                                      = 1;
+    const auto render                                            = [&](std::vector<RenderCommand> commands = {}) {
+        auto frame = Packet(std::move(commands));
+        frame->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+        frame->readbacks.push_back(viewport);
+        Submit(std::move(frame));
+        Complete(sequence, 60s);
+    };
+    uint32_t   comparison = 0;
+    const auto compare    = [&] {
+        ASSERT_TRUE(Pixels(sequence, viewport));
+        const auto incremental         = Pixels(sequence, viewport)->bytes;
+        settings.gi.vctForceFullUpdate = 1;
+        render();
+        ASSERT_TRUE(Pixels(sequence, viewport));
+        const auto &full = Pixels(sequence, viewport)->bytes;
+        ASSERT_EQ(incremental.size(), full.size());
+        uint32_t maximum = 0;
+        for (size_t i = 0; i < full.size(); ++i)
+            maximum = std::max(maximum, uint32_t(std::abs(int(incremental[i]) - int(full[i]))));
+        RecordProperty("large_origin_comparison_" + std::to_string(comparison++) + "_max_error", int(maximum));
+        EXPECT_EQ(maximum, 0u);
+        settings.gi.vctForceFullUpdate = 0;
+    };
+    for (const float origin : {-100000.f, 100000.f}) {
+        for (const uint32_t resolution : {32u, 64u}) {
+            SCOPED_TRACE(origin);
+            SCOPED_TRACE(resolution);
+            settings.gi.origin        = {-.025f, -.025f, origin};
+            settings.gi.vctResolution = resolution;
+            ViewDesc camera;
+            camera.scene           = scene;
+            camera.output          = viewport;
+            camera.projection.v[0] = camera.projection.v[5] = 40;
+            camera.view.v[14]                               = -origin - .0390625f;
+            camera.cameraPosition                           = {0, 0, origin - .1f};
+            RenderEntityDesc receiver;
+            receiver.mesh       = {Key(1201), 1};
+            receiver.material   = {Key(1301), 1};
+            receiver.world.v[0] = receiver.world.v[5] = .025f;
+            receiver.world.v[14]                      = origin + .046875f;
+            auto bounce                               = receiver;
+            bounce.material                           = {Key(1302), 1};
+            bounce.world.v[0] = bounce.world.v[5] = -.025f;
+            bounce.world.v[10]                    = -1;
+            bounce.world.v[14]                    = origin + .0234375f;
+            RenderEntityDesc light;
+            light.properties.light    = {{1, 1, 1}, 4, 0, RenderLightKind::DIRECTIONAL, {-1, 0, -.25f}};
+            const uint32_t generation = nextGeneration++;
+            render({ResourceCpuReady{Mesh()}, ResourceCpuReady{materials[0]}, ResourceCpuReady{materials[1]}, UpdateView{view, camera, revision++},
+                    CreateRenderEntity{{scene, {0, generation}}, receiver}, CreateRenderEntity{{scene, {1, generation}}, bounce},
+                    CreateRenderEntity{{scene, {2, generation}}, light}});
+            render();
+            ASSERT_TRUE(Pixels(sequence, viewport));
+            const size_t center = ((size / 2) * size + size / 2) * 4;
+            RecordProperty("large_origin_case_" + std::to_string(generation) + "_red", int(Pixels(sequence, viewport)->bytes[center]));
+            EXPECT_GT(Pixels(sequence, viewport)->bytes[center], 8);
+            compare();
+            bounce.world.v[14] += .0078125f;
+            render({UpdateRenderEntity{{scene, {1, generation}}, bounce, revision++}});
+            compare();
+            render({DestroyRenderEntity{{scene, {1, generation}}}});
+            compare();
+            Pixel(sequence, viewport, size / 2, size / 2, {0, 0, 0});
+            render({DestroyRenderEntity{{scene, {0, generation}}}, DestroyRenderEntity{{scene, {2, generation}}}});
+        }
+    }
+}
+
+TEST_P(RendererRuntimeTest, ProbeHistoryRejectedFrameMatchesSkippedSubmission)
+{
+    CheckGiRejectedHistory(SceneGiMethod::PROBES);
+}
+
+TEST_P(RendererRuntimeTest, VctProbeCacheRejectedFrameAndRefreshRecovery)
+{
+    CheckGiRejectedHistory(SceneGiMethod::VCT_PROBES);
+}
+
+TEST_P(RendererRuntimeTest, ProbeRejectedSettingsRollbackPreservesAcceptedHistory)
+{
+    for (const auto change : {GiHistoryChange::DISABLE, GiHistoryChange::LAYOUT})
+        CheckGiRejectedHistory(SceneGiMethod::PROBES, change);
+}
+
+TEST_P(RendererRuntimeTest, VctProbeCacheRejectedSettingsRollbackPreservesAcceptedHistory)
+{
+    for (const auto change : {GiHistoryChange::DISABLE, GiHistoryChange::LAYOUT, GiHistoryChange::RESOLUTION})
+        CheckGiRejectedHistory(SceneGiMethod::VCT_PROBES, change);
+}
+
+TEST_P(RendererRuntimeTest, VctRejectedSettingsRollbackPreservesAcceptedHistory)
+{
+    for (const auto change : {GiHistoryChange::DISABLE, GiHistoryChange::LAYOUT, GiHistoryChange::RESOLUTION})
+        CheckGiRejectedHistory(SceneGiMethod::VCT, change);
+}
+
+void RendererRuntimeTest::CheckGiRejectedHistory(SceneGiMethod method, GiHistoryChange change)
+{
+    SCOPED_TRACE(int(change));
+    std::vector<std::vector<uint8_t>> expected;
+    for (uint32_t rejected = 0; rejected < 2; ++rejected) {
+
+        constexpr uint32_t size = 64;
+        Stop();
+        sequence = 0;
+        events.clear();
+        info.gpuProfiling = true;
+        Create();
+        struct CompilerScope {
+            ShaderCompilerSlang compiler;
+            IShaderCompiler    *previous = ShaderCompilerFactory::Get().GetCompiler();
+            CompilerScope()
+            {
+                ShaderCompilerFactory::Get().Register(&compiler);
+            }
+            ~CompilerScope()
+            {
+                ShaderCompilerFactory::Get().Register(previous);
+            }
+        } compiler;
+        const ShaderTechnique technique{.vertex   = {.relativePath = "aurora/materials/Lit.slang", .entry = "VSMain"},
+                                        .fragment = {.relativePath = "aurora/materials/Lit.slang", .entry = "FSMain"}};
+        const auto            compiled = CompileShaderTechnique(*TestShaderSources(), renderer->GetInfo().backend, technique);
+        ASSERT_TRUE(std::holds_alternative<RenderTechniqueData>(compiled));
+        auto program = std::get<RenderTechniqueData>(compiled);
+        ASSERT_TRUE(program.vertex && program.fragment);
+        program.depth.test  = true;
+        program.depth.write = true;
+        const auto material = [&](uint32_t id, const Vector4 &color) {
+            RenderResourcePayload result;
+            result.resource = Key(id);
+            result.format   = Name("runtime-material");
+            result.material = TestSceneMaterial(program, color);
+            return result;
+        };
+        auto packet = Scene();
+        for (auto &command : packet->commands)
+            if (auto *output = std::get_if<CreateViewport>(&command))
+                output->desc.extent = {size, size};
+        const auto capture = [&](const char *label, uint64_t frame) {
+            if (!std::getenv("SKY_GI_CAPTURE"))
+                return;
+            const auto *pixels = Pixels(frame, viewport);
+            ASSERT_TRUE(pixels);
+            constexpr char hex[] = "0123456789abcdef";
+            std::string    bytes;
+            bytes.reserve(pixels->bytes.size() * 2);
+            for (const uint8_t value : pixels->bytes) {
+                bytes.push_back(hex[value >> 4]);
+                bytes.push_back(hex[value & 15]);
+            }
+            RecordProperty(label, bytes);
+            RecordProperty("capture_size", int(size));
+        };
+        RenderEntityDesc receiver;
+        receiver.mesh            = {Key(1201), 1};
+        receiver.material        = {Key(1301), 1};
+        receiver.world.v[14]     = .5f;
+        RenderEntityDesc bounce  = receiver;
+        bounce.material          = {Key(1302), 1};
+        bounce.world.v[0]        = -4;
+        bounce.world.v[5]        = -4;
+        bounce.world.v[10]       = -1;
+        bounce.world.v[14]       = -1;
+        RenderEntityDesc blocker = receiver;
+        blocker.material         = {Key(1303), 1};
+        blocker.world.v[0] = blocker.world.v[5] = 4;
+        blocker.world.v[12]                     = 10;
+        blocker.world.v[14]                     = -.25f;
+        RenderEntityDesc light;
+        light.properties.light = {{1, 1, 1}, 1, 0, RenderLightKind::DIRECTIONAL, {0, 0, -1}};
+        packet->commands.emplace_back(CreateRenderEntity{{scene, {0, 1}}, receiver});
+        packet->commands.emplace_back(CreateRenderEntity{{scene, {1, 1}}, bounce});
+        packet->commands.emplace_back(CreateRenderEntity{{scene, {2, 1}}, blocker});
+        packet->commands.emplace_back(CreateRenderEntity{{scene, {3, 1}}, light});
+        packet->commands.emplace_back(ResourceCpuReady{Mesh()});
+        packet->commands.emplace_back(ResourceCpuReady{material(1301, {1, 1, 1, 1})});
+        packet->commands.emplace_back(ResourceCpuReady{material(1302, {1, .02f, .02f, 1})});
+        packet->commands.emplace_back(ResourceCpuReady{material(1303, {0, 0, 0, 1})});
+        SceneViewSettings settings;
+        settings.gi.origin  = {-.75f, -.75f, -.5f};
+        settings.gi.spacing = .5f;
+        settings.gi.countX = settings.gi.countY = 4;
+        settings.gi.countZ                      = 3;
+        settings.gi.raysPerProbe                = 256;
+        settings.gi.probesPerFrame              = 48;
+        settings.gi.maxDistance                 = 16;
+        settings.gi.normalBias                  = .05f;
+        settings.gi.historyWeight               = 0;
+        settings.gi.method                      = method;
+        if (method != SceneGiMethod::PROBES) {
+            settings.gi.origin  = {-4, -4, -2};
+            settings.gi.spacing = 1;
+            settings.gi.countX = settings.gi.countY = 9;
+            settings.gi.countZ                      = 5;
+            settings.gi.vctResolution               = 32;
+        }
+        packet->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+        Submit(std::move(packet));
+        Complete(sequence, 60s);
+        const auto render = [&](std::vector<RenderCommand> commands = {}) {
+            auto frame = Packet(std::move(commands));
+            frame->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+            frame->readbacks.push_back(viewport);
+            Submit(std::move(frame));
+            Complete(sequence, 60s);
+        };
+
+        settings.gi.enabled       = true;
+        settings.gi.debug         = SceneGiDebug::INDIRECT_ONLY;
+        settings.gi.historyWeight = .7f;
+        if (method == SceneGiMethod::VCT_PROBES) {
+            settings.gi.probesPerFrame = 4096;
+            render();
+            ASSERT_TRUE(Pixels(sequence, viewport));
+            EXPECT_GT(Pixels(sequence, viewport)->bytes[((size / 2) * size + size / 2) * 4], 8);
+        }
+        settings.gi.probesPerFrame = 7;
+        for (uint32_t frame = 0; frame < 18; ++frame)
+            render();
+        std::vector<RenderCommand> changes;
+        if (change == GiHistoryChange::LIGHTING && method == SceneGiMethod::VCT_PROBES) {
+            light.properties.light.intensity = .5f;
+            blocker.world.v[12]              = .5f;
+            changes                          = {UpdateRenderEntity{{scene, {3, 1}}, light, 2}, UpdateRenderEntity{{scene, {2, 1}}, blocker, 2}};
+        }
+        const auto acceptedSettings = settings;
+        switch (change) {
+        case GiHistoryChange::DISABLE: settings.gi.enabled = 0; break;
+        case GiHistoryChange::LAYOUT: settings.gi.origin.x += .25f; break;
+        case GiHistoryChange::RESOLUTION: settings.gi.vctResolution = 64; break;
+        default: break;
+        }
+        if (!rejected) {
+            ++sequence;
+        } else {
+            events.clear();
+            auto failed = Packet(changes);
+            failed->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+            const auto failure = [&] {
+                ASSERT_TRUE(Until([&] { return Find<RendererFailure>() != nullptr; }, 60s));
+                EXPECT_FALSE(Pixels(sequence, viewport));
+            };
+            if (info.backend == API::VULKAN) {
+                SubmitFault injection(*static_cast<VulkanDevice *>(Instance::Get()->GetDevice()));
+                Submit(std::move(failed));
+                failure();
+                EXPECT_TRUE(injection.triggered);
+            } else {
+                EncodeFault injection(*Instance::Get()->GetDevice());
+                Submit(std::move(failed));
+                failure();
+                EXPECT_TRUE(injection.triggered);
+            }
+            events.clear();
+        }
+        settings                        = acceptedSettings;
+        const uint32_t comparisonFrames = change == GiHistoryChange::LIGHTING && method == SceneGiMethod::VCT_PROBES ? 60 : 8;
+        for (uint32_t frame = 0; frame < comparisonFrames; ++frame) {
+            render(frame == 0 && !rejected ? changes : std::vector<RenderCommand>{});
+            ASSERT_TRUE(Pixels(sequence, viewport));
+            if (!rejected)
+                expected.push_back(Pixels(sequence, viewport)->bytes);
+            else {
+                const auto &actual = Pixels(sequence, viewport)->bytes;
+                ASSERT_EQ(actual.size(), expected[frame].size());
+                uint32_t maximum = 0;
+                for (size_t i = 0; i < actual.size(); ++i)
+                    maximum = std::max(maximum, uint32_t(std::abs(int(actual[i]) - int(expected[frame][i]))));
+                EXPECT_EQ(maximum, 0u) << "frame=" << frame;
+            }
+        }
+        if (change != GiHistoryChange::LIGHTING)
+            continue;
+        if (method == SceneGiMethod::VCT_PROBES) {
+            light.properties.light.intensity = 0;
+            render({UpdateRenderEntity{{scene, {3, 1}}, light, 3}});
+            const uint32_t sweep =
+                (settings.gi.countX * settings.gi.countY * settings.gi.countZ + settings.gi.probesPerFrame - 1) / settings.gi.probesPerFrame;
+            for (uint32_t frame = 1; frame < sweep; ++frame)
+                render();
+            ASSERT_TRUE(Pixels(sequence, viewport));
+            const size_t center = ((size / 2) * size + size / 2) * 4;
+            EXPECT_LT(Pixels(sequence, viewport)->bytes[center], 4);
+            settings.gi.enabled = 0;
+            render();
+            for (const auto &event : events)
+                if (const auto *completed = std::get_if<FrameCompleted>(&event); completed && completed->sequence == sequence)
+                    if (const auto *profile = std::get_if<FrameGpuProfile>(&completed->gpuProfile))
+                        for (const auto &interval : profile->intervals) {
+                            EXPECT_FALSE(interval.label.starts_with("scene.gi."));
+                            EXPECT_FALSE(interval.label.starts_with("scene.vct."));
+                        }
+            light.properties.light.intensity = 1;
+            blocker.world.v[12]              = 10;
+            settings.gi.enabled              = 1;
+            render({UpdateRenderEntity{{scene, {3, 1}}, light, 4}, UpdateRenderEntity{{scene, {2, 1}}, blocker, 3}});
+            for (uint32_t frame = 1; frame < sweep; ++frame)
+                render();
+            ASSERT_TRUE(Pixels(sequence, viewport));
+            EXPECT_GT(Pixels(sequence, viewport)->bytes[center], 8);
+        }
+    }
+}
+
+TEST_P(RendererRuntimeTest, SponzaVctComparisonBenchmark)
+{
+    const char *fixture     = std::getenv("SKY_GI_SPONZA_FILE");
+    const char *destination = std::getenv("SKY_GI_SPONZA_OUTPUT");
+    if (!fixture || !destination)
+        GTEST_SKIP() << "Set Sponza fixture and output paths to run the comparison";
+    Stop();
+    events.clear();
+    info.gpuProfiling     = true;
+    info.enableValidation = std::getenv("SKY_GI_BENCH_VALIDATION") != nullptr;
+    Create();
+    ShaderCompilerSlang compiler;
+    auto               *previousCompiler = ShaderCompilerFactory::Get().GetCompiler();
+    ShaderCompilerFactory::Get().Register(&compiler);
+    struct RestoreCompiler {
+        IShaderCompiler *previous;
+        ~RestoreCompiler()
+        {
+            ShaderCompilerFactory::Get().Register(previous);
+        }
+    } restore{previousCompiler};
+    auto compiled = CompileShaderTechnique(*TestShaderSources(), renderer->GetInfo().backend,
+                                           {.vertex   = {.relativePath = "aurora/materials/Lit.slang", .entry = "VSMain"},
+                                            .fragment = {.relativePath = "aurora/materials/Lit.slang", .entry = "FSMain"}});
+    ASSERT_TRUE(std::holds_alternative<RenderTechniqueData>(compiled));
+    auto program              = std::get<RenderTechniqueData>(compiled);
+    program.depth             = {.test = true, .write = true};
+    auto               packet = Scene();
+    constexpr uint32_t width = 1280, height = 720;
+    ViewDesc           camera;
+    camera.scene          = scene;
+    camera.output         = viewport;
+    camera.cameraPosition = {10, 1.8f, 0};
+    const float inverse   = 1.f / std::sqrt(1.01f);
+    Matrix4     cameraWorld{{0, 0, -1, 0}, {.1f * inverse, inverse, 0, 0}, {inverse, -.1f * inverse, 0, 0}, {10, 1.8f, 0, 1}};
+    camera.view       = cameraWorld.Inverse();
+    camera.projection = MakePerspective(1.047197551f, float(width) / height, .1f, 100);
+    for (auto &command : packet->commands) {
+        if (auto *output = std::get_if<CreateViewport>(&command))
+            output->desc.extent = {width, height};
+        if (auto *view = std::get_if<CreateView>(&command))
+            view->desc = camera;
+    }
+    std::ifstream input(fixture, std::ios::binary);
+    ASSERT_TRUE(input);
+    uint32_t magic = 0, count = 0, triangles = 0;
+    input.read(reinterpret_cast<char *>(&magic), 4);
+    input.read(reinterpret_cast<char *>(&count), 4);
+    ASSERT_EQ(magic, 0x31494753u);
+    ASSERT_EQ(count, 25u);
+    const bool                           meshOnly = std::getenv("SKY_GI_SPONZA_MESH_ONLY") != nullptr;
+    std::optional<RenderResourcePayload> revisionMesh;
+    std::vector<RenderEntityDesc>        entities;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t vertices = 0, indices = 0;
+        input.read(reinterpret_cast<char *>(&vertices), 4);
+        input.read(reinterpret_cast<char *>(&indices), 4);
+        ASSERT_LT(vertices, 1000000u);
+        ASSERT_LT(indices, 1572864u);
+        ASSERT_EQ(indices % 3, 0u);
+        RenderResourcePayload mesh;
+        mesh.resource     = Key(2000 + i);
+        mesh.format       = Name("runtime-mesh");
+        const uint64_t vb = uint64_t(vertices) * sizeof(Vector3), ib = uint64_t(indices) * 4;
+        mesh.bytes.resize(vb + ib);
+        input.read(reinterpret_cast<char *>(mesh.bytes.data()), mesh.bytes.size());
+        ASSERT_TRUE(input);
+        mesh.mesh = RenderMeshData{
+            {{0, vb, sizeof(Vector3)}}, {{0, 0, 0, Format::F_RGB32, "POSITION", 0}}, {{vb, ib, sky::aurora::IndexType::U32, {indices}}}};
+        AABB bounds;
+        for (uint32_t v = 0; v < vertices; ++v) {
+            Vector3 point;
+            std::memcpy(&point, mesh.bytes.data() + size_t(v) * sizeof(Vector3), sizeof(point));
+            if (v == 0)
+                bounds = {point, point};
+            else
+                for (uint32_t axis = 0; axis < 3; ++axis) {
+                    bounds.min.v[axis] = std::min(bounds.min.v[axis], point.v[axis]);
+                    bounds.max.v[axis] = std::max(bounds.max.v[axis], point.v[axis]);
+                }
+        }
+        mesh.metadata.bounds = bounds;
+        if (meshOnly && i == 0)
+            revisionMesh = mesh;
+        Vector4 tint{.58f, .50f, .38f, 1};
+        if (i == 3)
+            tint = {.08f, .22f, .045f, 1};
+        if (i >= 13 && i <= 16 && i != 14)
+            tint = {.42f, .25f, .12f, 1};
+        if (i >= 18 && i <= 23)
+            tint = {.55f, .055f, .025f, 1};
+        if (i == 18)
+            tint = {.10f, .38f, .13f, 1};
+        if (i == 20)
+            tint = {.08f, .15f, .42f, 1};
+        if (i == 23)
+            tint = {.12f, .32f, .10f, 1};
+        if (i == 24)
+            tint = {.24f, .13f, .07f, 1};
+        RenderResourcePayload material;
+        material.resource = Key(2100 + i);
+        material.format   = Name("runtime-material");
+        material.material = TestSceneMaterial(program, tint);
+        RenderEntityDesc entity;
+        entity.mesh                  = {mesh.resource, 1};
+        entity.material              = {material.resource, 1};
+        entity.properties.castShadow = entity.properties.receiveShadow = true;
+        entities.push_back(entity);
+        packet->commands.emplace_back(CreateRenderEntity{{scene, {i, 1}}, entity});
+        packet->commands.emplace_back(ResourceCpuReady{std::move(mesh)});
+        packet->commands.emplace_back(ResourceCpuReady{std::move(material)});
+        triangles += indices / 3;
+    }
+    ASSERT_EQ(triangles, 262241u);
+    RenderEntityDesc light;
+    light.properties.light = {{1, .94f, .84f}, 2, 0, RenderLightKind::DIRECTIONAL, {.45f, -1, .3f}, 0, .785398f, true};
+    packet->commands.emplace_back(CreateRenderEntity{{scene, {25, 1}}, light});
+    auto movingMesh     = Mesh();
+    movingMesh.resource = Key(2200);
+    RenderEntityDesc blocker;
+    blocker.mesh        = {movingMesh.resource, 1};
+    blocker.material    = {Key(2105), 1};
+    blocker.world.v[13] = 2;
+    packet->commands.emplace_back(ResourceCpuReady{std::move(movingMesh)});
+    packet->commands.emplace_back(CreateRenderEntity{{scene, {26, 1}}, blocker});
+    SceneViewSettings settings;
+    settings.hdr                  = 1;
+    settings.exposure             = 1;
+    settings.toneMap              = RenderToneMapMode::ACES_FITTED;
+    settings.environmentIntensity = 0;
+    settings.gi.origin            = {-14, -1.5f, -6};
+    settings.gi.spacing           = 1.5f;
+    settings.gi.countX            = 20;
+    settings.gi.countY            = 11;
+    settings.gi.countZ            = 10;
+    settings.gi.raysPerProbe      = 64;
+    settings.gi.probesPerFrame    = 128;
+    settings.gi.maxDistance       = 40;
+    settings.gi.normalBias        = .12f;
+    settings.gi.historyWeight     = .85f;
+    packet->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+    Submit(std::move(packet));
+    Complete(sequence, 60s);
+    ASSERT_TRUE(Until(
+        [&] {
+            return std::count_if(events.begin(), events.end(), [](const auto &e) {
+                       const auto *r = std::get_if<ResourceStateChanged>(&e);
+                       return r && r->state == RenderResourceState::RESIDENT;
+                   }) >= 51;
+        },
+        60s));
+    benchmarkPolling    = true;
+    uint64_t   revision = 10;
+    const auto render   = [&](std::vector<RenderCommand> commands = {}, bool capture = false) {
+        events.clear();
+        auto frame = Packet(std::move(commands));
+        frame->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+        if (capture)
+            frame->readbacks.push_back(viewport);
+        Submit(std::move(frame));
+        Complete(sequence, 60s);
+    };
+    const auto save = [&](const std::string &name) {
+        render({}, true);
+        const auto *pixels = Pixels(sequence, viewport);
+        ASSERT_TRUE(pixels);
+        std::ofstream file(std::filesystem::path(destination) / (name + ".ppm"), std::ios::binary);
+        ASSERT_TRUE(file);
+        file << "P6\n" << width << " " << height << "\n255\n";
+        for (size_t i = 0; i < pixels->bytes.size(); i += 4)
+            file.write(reinterpret_cast<const char *>(pixels->bytes.data() + i), 3);
+    };
+    if (const char *attribution = std::getenv("SKY_GI_ATTRIBUTION_PAIRS")) {
+        const uint32_t pairs = static_cast<uint32_t>(std::strtoul(attribution, nullptr, 10));
+        ASSERT_GE(pairs, 1u);
+        ASSERT_LE(pairs, 100u);
+        const char *method = std::getenv("SKY_GI_ATTRIBUTION_METHOD");
+        ASSERT_TRUE(!method || std::strcmp(method, "vct") == 0 || std::strcmp(method, "probes") == 0 || std::strcmp(method, "vct-probes") == 0);
+        settings.gi.method        = method && std::strcmp(method, "probes") == 0       ? SceneGiMethod::PROBES
+                                    : method && std::strcmp(method, "vct-probes") == 0 ? SceneGiMethod::VCT_PROBES
+                                                                                       : SceneGiMethod::VCT;
+        settings.gi.vctResolution = 64;
+        settings.gi.vctConeCount  = 4;
+        const char    *warmupText = std::getenv("SKY_GI_ATTRIBUTION_WARMUP");
+        const uint32_t warmup     = warmupText ? static_cast<uint32_t>(std::strtoul(warmupText, nullptr, 10)) : 64;
+        ASSERT_LE(warmup, 4096u);
+        settings.gi.enabled = true;
+        for (uint32_t i = 0; i < warmup; ++i)
+            render();
+        struct Times {
+            uint64_t sequence = 0, begin = 0, end = 0;
+            double   total = 0, opaque = 0, voxelize = 0, relight = 0, filter = 0, upload = 0, repack = 0;
+            double   trace = 0, irradiance = 0, visibility = 0, cache = 0;
+            uint32_t uploadCopies = 0, repackCopies = 0;
+        };
+        const auto collect = [&] {
+            Times result;
+            result.sequence = sequence;
+            for (const auto &event : events)
+                if (const auto *completed = std::get_if<FrameCompleted>(&event); completed && completed->sequence == sequence) {
+                    const auto *profile = std::get_if<FrameGpuProfile>(&completed->gpuProfile);
+                    EXPECT_TRUE(profile);
+                    if (!profile)
+                        return result;
+                    result.total = profile->totalMilliseconds;
+                    for (const auto &interval : profile->intervals) {
+                        if (interval.label == "scene.opaque")
+                            result.opaque += interval.milliseconds;
+                        if (interval.label == "scene.vct.voxelize")
+                            result.voxelize += interval.milliseconds;
+                        if (interval.label == "scene.vct.relight")
+                            result.relight += interval.milliseconds;
+                        if (interval.label == "scene.vct.filter")
+                            result.filter += interval.milliseconds;
+                        if (interval.label == "scene.gi.trace")
+                            result.trace += interval.milliseconds;
+                        if (interval.label == "scene.gi.cache")
+                            result.cache += interval.milliseconds;
+                        if (interval.label == "scene.gi.irradiance")
+                            result.irradiance += interval.milliseconds;
+                        if (interval.label == "scene.gi.visibility")
+                            result.visibility += interval.milliseconds;
+                        if (interval.label == "scene.gi.upload") {
+                            result.upload += interval.milliseconds;
+                            ++result.uploadCopies;
+                        }
+                        if (interval.label == "scene.gi.repack") {
+                            result.repack += interval.milliseconds;
+                            ++result.repackCopies;
+                        }
+                    }
+                }
+            return result;
+        };
+        const auto wallTime = [] {
+            return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+        };
+        const auto print = [&](const char *mode, int32_t pair, const char *state, const Times &t) {
+            std::printf("GI_ATTR mode=%s pair=%d state=%s sequence=%llu begin_ms=%llu end_ms=%llu total_ms=%.6f opaque_ms=%.6f "
+                        "voxelize_ms=%.6f relight_ms=%.6f filter_ms=%.6f upload_ms=%.6f repack_ms=%.6f upload_copies=%u repack_copies=%u "
+                        "trace_ms=%.6f irradiance_ms=%.6f visibility_ms=%.6f cache_ms=%.6f\n",
+                        mode, pair, state, t.sequence, t.begin, t.end, t.total, t.opaque, t.voxelize, t.relight, t.filter, t.upload, t.repack,
+                        t.uploadCopies, t.repackCopies, t.trace, t.irradiance, t.visibility, t.cache);
+        };
+        const auto change = [&](uint32_t mode, bool target) {
+            blocker.world.v[12]                = mode == 1 && target ? .3f : 0;
+            entities[0].world.v[12]            = mode == 2 && target ? .05f : 0;
+            light.properties.light.direction.x = mode == 3 && target ? .5f : .45f;
+            return std::vector<RenderCommand>{UpdateRenderEntity{{scene, {26, 1}}, blocker, ++revision},
+                                              UpdateRenderEntity{{scene, {0, 1}}, entities[0], ++revision},
+                                              UpdateRenderEntity{{scene, {25, 1}}, light, ++revision}};
+        };
+        const char        *modes[]{"static", "small-motion", "mesh-motion", "light"};
+        const char        *states[]{"on", "no-sampling", "off"};
+        constexpr uint32_t orders[6][3]{{0, 1, 2}, {2, 1, 0}, {1, 0, 2}, {2, 0, 1}, {0, 2, 1}, {1, 2, 0}};
+        for (uint32_t mode = 0; mode < 4; ++mode) {
+            std::array<std::vector<uint8_t>, 3> images;
+            for (int32_t pair = -2; pair < int32_t(pairs); ++pair) {
+                for (uint32_t state : orders[(pair + 2) % 6]) {
+                    // Each state follows the same cold warmup; only the subsequent warm frame is compared.
+                    settings.gi.enabled = false;
+                    render(change(mode, false));
+                    settings.gi.enabled  = true;
+                    settings.gi.strength = 1;
+                    // Initialize the complete probe volume, then measure the ordinary 128-probe budget.
+                    if (settings.gi.method != SceneGiMethod::VCT)
+                        settings.gi.probesPerFrame = 4096;
+                    render();
+                    settings.gi.probesPerFrame = 128;
+                    if (pair == 0 && state == 0) {
+                        const auto cold = collect();
+                        print(modes[mode], pair, "cold", cold);
+                        EXPECT_GT(cold.uploadCopies, 0u);
+                    }
+                    settings.gi.enabled  = state != 2;
+                    settings.gi.strength = state == 1 ? 0.f : 1.f;
+                    const auto begin     = wallTime();
+                    render(change(mode, true));
+                    auto timing  = collect();
+                    timing.begin = begin;
+                    timing.end   = wallTime();
+                    if (pair >= 0)
+                        print(modes[mode], pair, states[state], timing);
+                    const bool moved = mode == 1 || mode == 2;
+                    EXPECT_EQ(timing.uploadCopies, state != 2 && moved ? 2u : 0u);
+                    EXPECT_EQ(timing.repackCopies, 0u);
+                    if (state == 2) {
+                        EXPECT_EQ(timing.voxelize, 0);
+                        EXPECT_EQ(timing.relight, 0);
+                        EXPECT_EQ(timing.filter, 0);
+                        EXPECT_EQ(timing.trace, 0);
+                        EXPECT_EQ(timing.cache, 0);
+                        EXPECT_EQ(timing.irradiance, 0);
+                        EXPECT_EQ(timing.visibility, 0);
+                    }
+                    if (pair == 0) {
+                        render({}, true);
+                        ASSERT_TRUE(Pixels(sequence, viewport));
+                        images[state] = Pixels(sequence, viewport)->bytes;
+                    }
+                }
+                if (pair == 0) {
+                    EXPECT_EQ(images[1], images[2]) << modes[mode];
+                    EXPECT_NE(images[0], images[2]) << modes[mode];
+                }
+            }
+        }
+        benchmarkPolling = false;
+        return;
+    }
+    for (uint32_t method = 0; method < (meshOnly ? 0u : 7u); ++method) {
+        settings.gi.enabled       = method != 0;
+        settings.gi.method        = method < 2 ? SceneGiMethod::PROBES : method == 6 ? SceneGiMethod::VCT_PROBES : SceneGiMethod::VCT;
+        settings.gi.vctResolution = method < 4 ? 32 : 64;
+        settings.gi.vctConeCount  = method % 2 ? 7 : 4;
+        const char       *names[]{"off", "probes", "vct32", "vct32-7", "vct64", "vct64-7", "vct-probes"};
+        const std::string prefix = names[method];
+        for (uint32_t warmup = 0; warmup < (settings.gi.method != SceneGiMethod::VCT ? 512u : 24u); ++warmup)
+            render();
+        save(prefix);
+        if (method != 0) {
+            settings.gi.debug = SceneGiDebug::INDIRECT_ONLY;
+            save(prefix + "-indirect");
+            settings.gi.debug = SceneGiDebug::COMPOSITE;
+        }
+        for (uint32_t mode = 0; mode < (method == 0 ? 1u : 5u); ++mode) {
+            settings.gi.vctForceFullUpdate = method >= 2 && mode == 4;
+            const char *modeName           = mode == 0   ? "static"
+                                             : mode == 1 ? "small-motion"
+                                             : mode == 2 ? "mesh-motion"
+                                             : mode == 3 ? "light"
+                                                         : "full-small-motion";
+            for (uint32_t sample = 0; sample < 28; ++sample) {
+                std::vector<RenderCommand> commands;
+                if (mode == 1 || mode == 4) {
+                    blocker.world.v[12] = sample % 2 ? .3f : 0;
+                    commands.emplace_back(UpdateRenderEntity{{scene, {26, 1}}, blocker, ++revision});
+                }
+                if (mode == 2) {
+                    entities[0].world.v[12] = sample % 2 ? .05f : 0;
+                    commands.emplace_back(UpdateRenderEntity{{scene, {0, 1}}, entities[0], ++revision});
+                }
+                if (mode == 3) {
+                    light.properties.light.direction.x = sample % 2 ? .5f : .45f;
+                    commands.emplace_back(UpdateRenderEntity{{scene, {25, 1}}, light, ++revision});
+                }
+                const auto started = std::chrono::steady_clock::now();
+                render(std::move(commands));
+                const double wall = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+                if (sample < 8)
+                    continue;
+                double total = 0, update = 0, opaque = 0, voxelize = 0, relight = 0, filter = 0;
+                for (const auto &event : events)
+                    if (const auto *completed = std::get_if<FrameCompleted>(&event); completed && completed->sequence == sequence) {
+                        const auto *profile = std::get_if<FrameGpuProfile>(&completed->gpuProfile);
+                        ASSERT_TRUE(profile);
+                        for (const auto &interval : profile->intervals) {
+                            total = profile->totalMilliseconds;
+                            if ((interval.label.starts_with("scene.gi.") && interval.label != "scene.gi.upload" &&
+                                 interval.label != "scene.gi.repack") ||
+                                interval.label.starts_with("scene.vct."))
+                                update += interval.milliseconds;
+                            if (interval.label == "scene.vct.voxelize")
+                                voxelize += interval.milliseconds;
+                            if (interval.label == "scene.vct.relight")
+                                relight += interval.milliseconds;
+                            if (interval.label == "scene.vct.filter")
+                                filter += interval.milliseconds;
+                            if (interval.label == "scene.opaque")
+                                opaque += interval.milliseconds;
+                        }
+                    }
+                std::printf("SPONZA_VCT method=%s mode=%s sample=%u sequence=%llu total_ms=%.4f update_ms=%.4f opaque_ms=%.4f voxelize_ms=%.4f "
+                            "relight_ms=%.4f "
+                            "filter_ms=%.4f wall_ms=%.4f\n",
+                            prefix.c_str(), modeName, sample - 8, sequence, total, update, opaque, voxelize, relight, filter, wall);
+            }
+            if (settings.gi.method == SceneGiMethod::VCT && (mode == 1 || mode == 2)) {
+                render({}, true);
+                ASSERT_TRUE(Pixels(sequence, viewport));
+                const auto incremental         = Pixels(sequence, viewport)->bytes;
+                settings.gi.vctForceFullUpdate = 1;
+                render({}, true);
+                ASSERT_TRUE(Pixels(sequence, viewport));
+                EXPECT_EQ(incremental, Pixels(sequence, viewport)->bytes) << prefix << " " << modeName;
+                settings.gi.vctForceFullUpdate = 0;
+            }
+        }
+        settings.gi.vctForceFullUpdate = 0;
+        blocker.world.v[12] = entities[0].world.v[12] = 0;
+        light.properties.light.direction.x            = .45f;
+        render({UpdateRenderEntity{{scene, {26, 1}}, blocker, ++revision}, UpdateRenderEntity{{scene, {0, 1}}, entities[0], ++revision},
+                UpdateRenderEntity{{scene, {25, 1}}, light, ++revision}});
+        if (settings.gi.method == SceneGiMethod::VCT_PROBES) {
+            settings.gi.debug                = SceneGiDebug::INDIRECT_ONLY;
+            light.properties.light.intensity = 0;
+            render({UpdateRenderEntity{{scene, {25, 1}}, light, ++revision}});
+            save("vct-probes-light-off-frame2");
+            const uint32_t sweep =
+                (settings.gi.countX * settings.gi.countY * settings.gi.countZ + settings.gi.probesPerFrame - 1) / settings.gi.probesPerFrame;
+            for (uint32_t frame = 2; frame < sweep - 1; ++frame)
+                render();
+            save("vct-probes-light-off-converged");
+            ASSERT_TRUE(Pixels(sequence, viewport));
+            const auto dark      = Pixels(sequence, viewport)->bytes;
+            settings.gi.strength = 0;
+            render({}, true);
+            ASSERT_TRUE(Pixels(sequence, viewport));
+            EXPECT_EQ(dark, Pixels(sequence, viewport)->bytes);
+            settings.gi.strength             = 1;
+            light.properties.light.intensity = 2;
+            render({UpdateRenderEntity{{scene, {25, 1}}, light, ++revision}});
+            for (uint32_t frame = 1; frame < sweep - 1; ++frame)
+                render();
+            save("vct-probes-light-on-converged");
+            ASSERT_TRUE(Pixels(sequence, viewport));
+            EXPECT_NE(dark, Pixels(sequence, viewport)->bytes);
+            std::printf("SPONZA_CACHE_REFRESH probes=%u budget=%u accepted_frames=%u\n", settings.gi.countX * settings.gi.countY * settings.gi.countZ,
+                        settings.gi.probesPerFrame, sweep);
+            settings.gi.debug = SceneGiDebug::COMPOSITE;
+        }
+    }
+    settings.gi.enabled = true;
+    settings.gi.method  = SceneGiMethod::VCT;
+    if (!meshOnly)
+        for (uint32_t resolution : {32u, 64u}) {
+            settings.gi.vctResolution = resolution;
+            for (uint32_t pair = 0; pair < 38; ++pair) {
+                for (uint32_t side = 0; side < 2; ++side) {
+                    settings.gi.vctConeCount = (pair + side) % 2 ? 7 : 4;
+                    render();
+                    if (pair < 8)
+                        continue;
+                    double total = 0, opaque = 0;
+                    for (const auto &event : events)
+                        if (const auto *completed = std::get_if<FrameCompleted>(&event); completed && completed->sequence == sequence) {
+                            const auto *profile = std::get_if<FrameGpuProfile>(&completed->gpuProfile);
+                            ASSERT_TRUE(profile);
+                            total = profile->totalMilliseconds;
+                            for (const auto &interval : profile->intervals) {
+                                if (interval.label == "scene.opaque")
+                                    opaque += interval.milliseconds;
+                                EXPECT_FALSE(interval.label.starts_with("scene.vct."));
+                            }
+                        }
+                    std::printf("SPONZA_VCT_PAIR resolution=%u pair=%u cones=%u total_ms=%.4f opaque_ms=%.4f\n", resolution, pair - 8,
+                                settings.gi.vctConeCount, total, opaque);
+                }
+            }
+        }
+    if (meshOnly) {
+        settings.gi.vctResolution = 64;
+        settings.gi.vctConeCount  = 4;
+        render();
+        for (uint32_t sample = 0; sample < 4; ++sample) {
+            auto mesh         = *revisionMesh;
+            mesh.resource     = Key(2000, sample + 2);
+            const float shift = sample % 2 ? -.05f : .05f;
+            for (size_t offset = 0; offset < mesh.mesh->streams[0].size; offset += sizeof(Vector3)) {
+                float x;
+                std::memcpy(&x, mesh.bytes.data() + offset, sizeof(float));
+                x += shift;
+                std::memcpy(mesh.bytes.data() + offset, &x, sizeof(float));
+            }
+            mesh.metadata.bounds->min.x += shift;
+            mesh.metadata.bounds->max.x += shift;
+            const auto readyKey = mesh.resource;
+            render({ResourceCpuReady{std::move(mesh)}});
+            ASSERT_TRUE(Until(
+                [&] {
+                    return std::ranges::any_of(events, [&](const auto &event) {
+                        const auto *ready = std::get_if<ResourceStateChanged>(&event);
+                        return ready && ready->resource == readyKey && ready->state == RenderResourceState::RESIDENT;
+                    });
+                },
+                60s));
+            entities[0].mesh   = {readyKey, 1};
+            const auto started = std::chrono::steady_clock::now();
+            render({UpdateRenderEntity{{scene, {0, 1}}, entities[0], ++revision}}, true);
+            const double wall = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+            ASSERT_TRUE(Pixels(sequence, viewport));
+            const auto updated = Pixels(sequence, viewport)->bytes;
+            double     upload = 0, repack = 0;
+            uint32_t   uploadCopies = 0, repackCopies = 0;
+            for (const auto &event : events)
+                if (const auto *completed = std::get_if<FrameCompleted>(&event); completed && completed->sequence == sequence) {
+                    const auto *profile = std::get_if<FrameGpuProfile>(&completed->gpuProfile);
+                    ASSERT_TRUE(profile);
+                    for (const auto &interval : profile->intervals) {
+                        if (interval.label == "scene.gi.upload") {
+                            upload += interval.milliseconds;
+                            ++uploadCopies;
+                        }
+                        if (interval.label == "scene.gi.repack") {
+                            repack += interval.milliseconds;
+                            ++repackCopies;
+                        }
+                    }
+                }
+            EXPECT_GT(uploadCopies, 0u);
+            EXPECT_GT(repackCopies, 0u);
+            std::printf("SPONZA_VCT_MESH sample=%u sequence=%llu wall_ms=%.4f upload_ms=%.6f repack_ms=%.6f upload_copies=%u repack_copies=%u\n",
+                        sample, sequence, wall, upload, repack, uploadCopies, repackCopies);
+            settings.gi.enabled = false;
+            render();
+            settings.gi.enabled = true;
+            render({}, true);
+            ASSERT_TRUE(Pixels(sequence, viewport));
+            EXPECT_EQ(updated, Pixels(sequence, viewport)->bytes);
+        }
+    }
+    benchmarkPolling = false;
+}
 
 TEST_P(RendererRuntimeTest, WorldBridgeProductionAssetsTransformAndRemovalReachPixels)
 {

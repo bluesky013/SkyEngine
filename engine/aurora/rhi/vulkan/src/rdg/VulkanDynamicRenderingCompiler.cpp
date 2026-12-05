@@ -25,7 +25,7 @@ namespace sky::aurora {
             {
                 for (const auto &step : steps) {
                     if (const auto *copy = std::get_if<VulkanTransferStep>(&step)) {
-                        copy->Encode(fn, command);
+                        copy->Encode(fn, command, profilePool);
                         continue;
                     }
                     if (const auto *compute = std::get_if<VulkanComputeStep>(&step)) {
@@ -101,7 +101,9 @@ namespace sky::aurora {
                 auto step = resources.Copy(*copy, semantic.passResourceUses[index]);
                 if (auto *error = std::get_if<FrameError>(&step))
                     return std::move(*error);
-                encoder->steps.emplace_back(std::move(std::get<VulkanTransferStep>(step)));
+                auto transfer        = std::move(std::get<VulkanTransferStep>(step));
+                transfer.profilePass = copy->profileLabel.empty() ? UINT32_MAX : index;
+                encoder->steps.emplace_back(std::move(transfer));
             } else if (const auto *copy = std::get_if<BufferImageCopyPass>(&pass)) {
                 auto step = resources.Copy(*copy, semantic.passResourceUses[index]);
                 if (auto *error = std::get_if<FrameError>(&step))

@@ -211,6 +211,14 @@ TEST_F(SceneBridgeTest, PhysicalLightUnitsAndExposureRoundTripAndTriggerExtracti
     environment.SetAtmosphereMultipleScattering(false);
     environment.SetCloudMultipleScattering(false);
     environment.SetGroundAlbedo({0.1f, 0.25f, 0.75f});
+    SceneGiSettings gi;
+    gi.SetEnabled(true);
+    gi.origin       = {-3, 2, -7};
+    gi.countZ       = 12;
+    gi.method       = SceneGiMethod::VCT_PROBES;
+    gi.vctConeCount = 7;
+    gi.debug        = SceneGiDebug::INDIRECT_ONLY;
+    environment.SetGiSettings(gi);
     std::stringstream environmentText;
     StreamArchive     environmentStorage(environmentText);
     {
@@ -230,6 +238,7 @@ TEST_F(SceneBridgeTest, PhysicalLightUnitsAndExposureRoundTripAndTriggerExtracti
     EXPECT_FLOAT_EQ(loaded.GetGroundAlbedo().x, 0.1f);
     EXPECT_FLOAT_EQ(loaded.GetGroundAlbedo().y, 0.25f);
     EXPECT_FLOAT_EQ(loaded.GetGroundAlbedo().z, 0.75f);
+    EXPECT_EQ(loaded.GetGiSettings(), gi);
 }
 
 TEST(ScenePhysicalLightingJson, RejectsEnumSentinelsWideIntegersAndWrongTypesTransactionally)
@@ -249,6 +258,8 @@ TEST(ScenePhysicalLightingJson, RejectsEnumSentinelsWideIntegersAndWrongTypesTra
     check(RenderLightUnit::PHOTOMETRIC);
     check(RenderExposureMode::EV100);
     check(RenderToneMapMode::FILMIC_CALIBRATED);
+    check(SceneGiDebug::INDIRECT_ONLY);
+    check(SceneGiMethod::VCT_PROBES);
 }
 
 TEST(ScenePhysicalLightingJson, LegacyEnvironmentRestoresDisplayDefaultsOnReusedComponent)
@@ -272,6 +283,7 @@ TEST(ScenePhysicalLightingJson, LegacyEnvironmentRestoresDisplayDefaultsOnReused
     fields.RemoveMember("atmosphereMultipleScattering");
     fields.RemoveMember("cloudMultipleScattering");
     fields.RemoveMember("groundAlbedo");
+    fields.RemoveMember("gi");
     rapidjson::StringBuffer                    buffer;
     rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
     json.Accept(writer);
@@ -281,6 +293,9 @@ TEST(ScenePhysicalLightingJson, LegacyEnvironmentRestoresDisplayDefaultsOnReused
     environment.SetAtmosphereMultipleScattering(false);
     environment.SetCloudMultipleScattering(false);
     environment.SetGroundAlbedo({0.1f, 0.25f, 0.75f});
+    SceneGiSettings gi;
+    gi.SetEnabled(true);
+    environment.SetGiSettings(gi);
     std::stringstream text(buffer.GetString());
     IStreamArchive    input(text);
     JsonInputArchive  reader(input);
@@ -294,6 +309,64 @@ TEST(ScenePhysicalLightingJson, LegacyEnvironmentRestoresDisplayDefaultsOnReused
     for (uint32_t channel = 0; channel < 3; ++channel)
         EXPECT_FLOAT_EQ(environment.GetGroundAlbedo()[channel], 0.f);
     EXPECT_FLOAT_EQ(environment.GetExposure(), 3.f);
+    EXPECT_EQ(environment.GetGiSettings(), SceneGiSettings{});
+}
+
+TEST(SceneGiJson, InvalidVolumePreservesPreviouslyLoadedEnvironment)
+{
+    EnvironmentComponent source;
+    source.SetExposure(8.f);
+    SceneGiSettings invalid;
+    invalid.SetEnabled(true);
+    invalid.countX = UINT32_MAX;
+    source.SetGiSettings(invalid);
+    std::stringstream text;
+    StreamArchive     storage(text);
+    {
+        JsonOutputArchive writer(storage);
+        source.SaveJson(writer);
+    }
+    EnvironmentComponent environment;
+    environment.SetExposure(3.f);
+    JsonInputArchive reader(storage);
+    environment.LoadJson(reader);
+    EXPECT_FALSE(reader.GetError().empty());
+    EXPECT_FLOAT_EQ(environment.GetExposure(), 3.f);
+    EXPECT_EQ(environment.GetGiSettings(), SceneGiSettings{});
+}
+
+TEST_F(SceneBridgeTest, GiExtractsOwnedSettingsAndRejectsInvalidEdits)
+{
+    auto *environment = world->CreateActor()->AddComponent<EnvironmentComponent>();
+    environment->SetHdr(false);
+    bridge.SetWorld(world.Get());
+    const auto sync = [&] {
+        FramePacket packet;
+        packet.sequence = ++sequence;
+        EXPECT_FALSE(bridge.Append(packet, SCENE, {0, 1}));
+        return packet;
+    };
+    const auto disabled = sync();
+    ASSERT_EQ(disabled.extensions.size(), 1u);
+    EXPECT_FALSE(disabled.extensions.front().requireSceneGeometry);
+    SceneGiSettings gi;
+    gi.SetEnabled(true);
+    environment->SetGiSettings(gi);
+    const auto enabled = sync();
+    ASSERT_EQ(enabled.extensions.size(), 1u);
+    EXPECT_TRUE(enabled.extensions.front().requireSceneGeometry);
+    SceneViewSettings expected;
+    expected.gi = gi;
+    EXPECT_EQ(enabled.extensions.front().bytes, SceneViewInput(Name("aurora.scene"), {0, 1}, expected).bytes);
+    gi.spacing = 0;
+    environment->SetGiSettings(gi);
+    const auto retained = sync();
+    ASSERT_EQ(retained.extensions.size(), 1u);
+    EXPECT_EQ(retained.extensions.front().bytes, enabled.extensions.front().bytes);
+    EXPECT_TRUE(retained.extensions.front().requireSceneGeometry);
+    EXPECT_FALSE(bridge.GetIssues().empty());
+    environment->SetGiSettings({});
+    EXPECT_FALSE(sync().extensions.front().requireSceneGeometry);
 }
 
 TEST(ScenePhysicalLightingJson, InvalidEnvironmentJsonPreservesAllPreviouslyLoadedFields)

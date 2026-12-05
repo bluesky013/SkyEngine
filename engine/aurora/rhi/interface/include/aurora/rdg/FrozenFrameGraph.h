@@ -51,6 +51,7 @@ namespace sky::aurora {
         uint64_t          destinationOffset = 0;
         uint64_t          size              = 0;
         bool              sideEffect        = false;
+        std::string       profileLabel;
     };
 
     struct GraphBufferExport {

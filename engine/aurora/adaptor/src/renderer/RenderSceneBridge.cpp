@@ -610,8 +610,10 @@ namespace sky::aurora {
                                                          .atmosphereMultipleScattering = data.atmosphereMultipleScattering ? 1u : 0u,
                                                          .cloudMultipleScattering      = data.cloudMultipleScattering ? 1u : 0u,
                                                          .groundAlbedo                 = data.groundAlbedo,
-                                                         .environmentEnabled           = data.enabled ? 1u : 0u};
-                    if (ValidateSceneExposure(viewSettings) || !std::isfinite(data.intensity) || data.intensity < 0 || data.intensity > 64) {
+                                                         .environmentEnabled           = data.enabled ? 1u : 0u,
+                                                         .gi                           = data.gi};
+                    if (ValidateSceneExposure(viewSettings) || ValidateSceneGi(data.gi) || !std::isfinite(data.intensity) || data.intensity < 0 ||
+                        data.intensity > 64) {
                         issues.push_back({.code    = RendererErrorCode::INVALID_ARGUMENT,
                                           .message = "Environment display, medium lighting or intensity is outside its supported range"});
                     } else {
@@ -630,7 +632,8 @@ namespace sky::aurora {
                                                          .atmosphereMultipleScattering = data.atmosphereMultipleScattering ? 1u : 0u,
                                                          .cloudMultipleScattering      = data.cloudMultipleScattering ? 1u : 0u,
                                                          .groundAlbedo                 = data.groundAlbedo,
-                                                         .environmentEnabled           = data.enabled ? 1u : 0u};
+                                                         .environmentEnabled           = data.enabled ? 1u : 0u,
+                                                         .gi                           = data.gi};
                     const std::array        ids{data.diffuseIrradiance, data.specularEnvironment, data.brdfIntegration};
                     SceneEnvironmentInputs  images;
                     for (size_t i = 0; i < ids.size(); ++i) {

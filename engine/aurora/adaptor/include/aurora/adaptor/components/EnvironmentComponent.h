@@ -13,11 +13,22 @@ namespace sky::aurora {
             EnvironmentData loaded{};
             archive.LoadValueObject(loaded);
             if (archive.GetError().empty())
+                if (const auto error = ValidateSceneGi(loaded.gi))
+                    archive.SetError(error->message);
+            if (archive.GetError().empty())
                 data = loaded;
         }
         void SetDiffuseIrradiance(const Uuid &value)
         {
             data.diffuseIrradiance = value;
+        }
+        void SetGiSettings(const SceneGiSettings &value)
+        {
+            data.gi = value;
+        }
+        const SceneGiSettings &GetGiSettings() const
+        {
+            return data.gi;
         }
         const Uuid &GetDiffuseIrradiance() const
         {

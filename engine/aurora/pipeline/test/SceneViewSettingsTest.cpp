@@ -405,8 +405,10 @@ namespace {
         {
             return {};
         }
-        std::variant<FrameError, ShaderPtr> CreateShader(const RenderTechniqueData &) override
+        std::variant<FrameError, ShaderPtr> CreateShader(const RenderTechniqueData &program) override
         {
+            if (program.fragment)
+                shaderRequests.push_back(program.fragment->identity.sourcePath);
             return Unsupported();
         }
         std::variant<FrameError, SamplerPtr> CreateSampler(const Sampler::Descriptor &) override
@@ -480,6 +482,7 @@ namespace {
         FrameRenderTarget              target;
         std::vector<Image::Descriptor> images;
         std::vector<FrameRasterPass>   passes;
+        std::vector<std::string>       shaderRequests;
         ShaderVariant                  pipelineValues;
     };
     class SceneExtensionCapture final : public ISceneRenderExtension {
@@ -527,6 +530,38 @@ namespace {
         std::vector<uint8_t>          bytes;
     };
 } // namespace
+
+TEST(SceneViewSettingsTest, GiPreparesOnlyTheRequestedShaderFamily)
+{
+    struct CompilerScope {
+        ShaderCompilerSlang compiler;
+        IShaderCompiler    *previous = ShaderCompilerFactory::Get().GetCompiler();
+        CompilerScope()
+        {
+            ShaderCompilerFactory::Get().Register(&compiler);
+        }
+        ~CompilerScope()
+        {
+            ShaderCompilerFactory::Get().Register(previous);
+        }
+    } compiler;
+    for (const auto method : {SceneGiMethod::PROBES, SceneGiMethod::VCT, SceneGiMethod::VCT_PROBES}) {
+        SceneStageContext context;
+        SceneViewSettings settings;
+        settings.gi.method        = method;
+        const auto feature        = CreateSceneRenderFeature(Name("scene"), TestShaderSources());
+        context.frame->extensions = {SceneViewInput(Name("scene"), {0, 1}, settings)};
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(feature->Prepare(context)));
+        EXPECT_TRUE(context.shaderRequests.empty());
+        settings.gi.enabled       = 1;
+        context.frame->extensions = {SceneViewInput(Name("scene"), {0, 1}, settings)};
+        const auto result         = feature->Prepare(context);
+        ASSERT_TRUE(std::holds_alternative<FrameError>(result));
+        EXPECT_EQ(std::get<FrameError>(result).message, SceneStageContext::Unsupported().message);
+        ASSERT_EQ(context.shaderRequests.size(), 1u);
+        EXPECT_EQ(context.shaderRequests.front(), method == SceneGiMethod::VCT ? "aurora/pipeline/SceneVct.slang" : "aurora/pipeline/SceneGi.slang");
+    }
+}
 
 TEST(SceneViewSettingsTest, InvalidEnvironmentBudgetsFailBeforeGraphPreparation)
 {

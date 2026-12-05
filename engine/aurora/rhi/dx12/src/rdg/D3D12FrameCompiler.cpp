@@ -614,6 +614,7 @@ namespace sky::aurora {
             {
                 D3D12EncodeTask task;
                 task.logicalPass = index;
+                task.profileCopy = !copy.profileLabel.empty();
 
                 const auto src = copy.source.index, dst = copy.destination.index;
                 if (const auto error = PrepareTransferBuffers(index, task))
@@ -1088,6 +1089,8 @@ namespace sky::aurora {
         const auto &task = tasks[index];
         if (profileHeap && index == 0)
             command->EndQuery(profileHeap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+        if (profileHeap && task.profileCopy)
+            command->EndQuery(profileHeap, D3D12_QUERY_TYPE_TIMESTAMP, 2 + 2 * task.logicalPass);
         if (!task.before.empty())
             command->ResourceBarrier(static_cast<UINT>(task.before.size()), task.before.data());
         if (task.initializeImage) {
@@ -1204,6 +1207,8 @@ namespace sky::aurora {
         }
         if (!task.after.empty())
             command->ResourceBarrier(static_cast<UINT>(task.after.size()), task.after.data());
+        if (profileHeap && task.profileCopy)
+            command->EndQuery(profileHeap, D3D12_QUERY_TYPE_TIMESTAMP, 3 + 2 * task.logicalPass);
         if (profileHeap && index + 1 == tasks.size()) {
             command->EndQuery(profileHeap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
             command->ResolveQueryData(profileHeap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, profileReadback, 0);

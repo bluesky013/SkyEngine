@@ -17,7 +17,8 @@ namespace sky::aurora {
 
     std::variant<RendererError, PreparedSceneProgram>                 BuildPreparedSceneProgram(const FrozenCpuFrame &,
                                                                                                 std::shared_ptr<const std::vector<ResolvedResourceBinding>>,
-                                                                                                size_t                   rowsPerChunk = 256,
-                                                                                                std::span<const SceneId> paused       = {});
+                                                                                                size_t                      rowsPerChunk    = 256,
+                                                                                                std::span<const SceneId>    paused          = {},
+                                                                                                std::span<const ViewportId> geometryOutputs = {});
     std::variant<RendererError, std::shared_ptr<const PreparedFrame>> CollectPreparedScene(const PreparedSceneProgram &, const PrepareResult &);
 } // namespace sky::aurora

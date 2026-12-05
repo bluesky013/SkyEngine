@@ -1,12 +1,14 @@
 #pragma once
 
 #include <aurora/shader/ShaderFileSystem.h>
+#include <cstdlib>
 #include <gtest/gtest.h>
 
 namespace sky::aurora {
     inline bool LoadTestShaderSources(ShaderFileSystem &files)
     {
-        NativeFileSystem root{FilePath(SHADER_TEST_SOURCE_ROOT)};
+        const char      *overrideRoot = std::getenv("SKY_SHADER_TEST_SOURCE_ROOT");
+        NativeFileSystem root{FilePath(overrideRoot ? overrideRoot : SHADER_TEST_SOURCE_ROOT)};
         std::string      error;
         const bool       loaded = files.LoadBundles(root, "", &error);
         EXPECT_TRUE(loaded) << error;

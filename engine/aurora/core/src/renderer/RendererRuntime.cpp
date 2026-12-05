@@ -13,6 +13,7 @@
 #include "graph/PreparedRaster.h"
 #include "prepare/PreparedScene.h"
 #include "resource/ResourceUploader.h"
+#include "resource/SceneGeometryCache.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -93,6 +94,7 @@ namespace sky::aurora {
             EncodingTicket                              ticket;
             std::vector<std::shared_ptr<RuntimeOutput>> offscreen;
             std::vector<PendingReadback>                readbacks;
+            std::vector<FrameFeatureUse>                features;
         };
         struct FrameFeatureOwners {
             std::vector<FrameFeatureUse>   features;
@@ -152,7 +154,11 @@ namespace sky::aurora {
                         }
                     }
                 }
-                auto built = BuildPreparedSceneProgram(frame, prepareResources.cpu, 1024, pausedScenes);
+                std::vector<ViewportId> geometryOutputs;
+                for (const auto &payload : pendingExtensions)
+                    if (payload.requireSceneGeometry)
+                        geometryOutputs.insert(geometryOutputs.end(), payload.outputs.begin(), payload.outputs.end());
+                auto built = BuildPreparedSceneProgram(frame, prepareResources.cpu, 1024, pausedScenes, geometryOutputs);
                 if (const auto *error = std::get_if<RendererError>(&built))
                     return *error;
                 scenePreparation                     = std::move(std::get<PreparedSceneProgram>(built));
@@ -252,6 +258,7 @@ namespace sky::aurora {
             std::map<uint32_t, OutputFailureDisposition>       failedOutputs;
             std::map<ResourceKey, ResourceTicket>              tickets;
             std::map<ResourceKey, RenderResourceState>         resourceStates;
+            SceneGeometryCache                                 sceneGeometry;
             std::map<ResourceKey, PreparedMeshLayout>          meshes;
             std::map<ResourceKey, PreparedMaterialTechniques>  materials;
             FrameFeatureRegistry                               features;
@@ -488,16 +495,23 @@ namespace sky::aurora {
                 }
                 const auto request = std::get<ResourceRequest>(requested);
                 tickets[Key(key)]  = request.ticket;
-                if (!request.needsCpuData)
+                if (!request.needsCpuData) {
+                    if (sceneGeometry.NeedsRetry(key))
+                        sceneGeometry.Store(std::make_shared<const RenderResourcePayload>(std::move(payload)), init.maxPendingResourceBytes);
                     continue;
+                }
                 const bool material = payload.material.has_value();
                 if (auto error = CacheRaster(payload)) {
                     catalog->Fail(request.ticket, *error);
                 } else if (auto error = catalog->Supply(request.ticket, payload)) {
                     catalog->Fail(request.ticket, *error);
-                } else if (material) {
-                    if (auto error = catalog->AdoptResident(request.ticket, key, std::make_shared<const ResourceBacking>(ResourceBufferBacking{})))
-                        catalog->Fail(request.ticket, *error);
+                } else {
+                    sceneGeometry.Store(catalog->BorrowPayload(request.ticket), init.maxPendingResourceBytes);
+                    if (material) {
+                        if (auto error =
+                                catalog->AdoptResident(request.ticket, key, std::make_shared<const ResourceBacking>(ResourceBufferBacking{})))
+                            catalog->Fail(request.ticket, *error);
+                    }
                 }
             }
         }
@@ -581,6 +595,8 @@ namespace sky::aurora {
             PreparedRenderFrame frame;
             frame.inputs.prepared = std::move(prepared);
             frame.resources       = std::move(prepareResources);
+            if (std::ranges::any_of(frame.inputs.prepared->extensions, [](const auto &payload) { return payload.requireSceneGeometry; }))
+                frame.inputs.sceneGeometry = sceneGeometry.Freeze(frame.resources);
             frame.outputs         = std::move(snapshots);
             frame.readbacks       = std::move(requestedReadbacks);
             frame.outputVersions  = outputs;
@@ -850,7 +866,8 @@ namespace sky::aurora {
         std::optional<FrameError>
         RendererRuntime::BuildFeaturePasses(const PreparedRenderFrame &frame, FrameGraphWork &graph, FrameComposer &composer)
         {
-            auto indexed = BuildPreparedRasterIndex(frame.resources, frame.meshes, frame.materials, graph.localBuffers);
+            graph.encoding.features = frame.features;
+            auto indexed            = BuildPreparedRasterIndex(frame.resources, frame.meshes, frame.materials, graph.localBuffers);
             if (const auto *error = std::get_if<FrameError>(&indexed))
                 return *error;
             const auto &index = std::get<PreparedRasterIndex>(indexed);
@@ -1051,6 +1068,8 @@ namespace sky::aurora {
                 if (auto *recording = std::get_if<std::unique_ptr<RecordedFrame>>(&result)) {
                     auto submitted = scheduler->Submit(*recording, it->upload ? uploader.get() : nullptr, it->upload);
                     if (const auto *accepted = std::get_if<SubmissionAccepted>(&submitted)) {
+                        for (const auto &feature : it->features)
+                            feature.lease->registration.feature->OnFrameSubmitted(it->sequence);
                         submissions[accepted->token.serial] = {it->sequence, std::move(it->readbacks)};
                         for (const auto &output : it->offscreen)
                             output->initialized = true;
@@ -1141,6 +1160,7 @@ namespace sky::aurora {
             outputs.clear();
             materials.clear();
             meshes.clear();
+            sceneGeometry.Clear();
             uploader.reset();
             if (catalog) {
                 for (const auto &[key, ticket] : tickets) {
@@ -1286,6 +1306,7 @@ namespace sky::aurora {
                     resourceStates.erase(it->first);
                     materials.erase(it->first);
                     meshes.erase(it->first);
+                    sceneGeometry.Erase(it->second.resource);
                     it = tickets.erase(it);
                     continue;
                 }
@@ -1297,6 +1318,7 @@ namespace sky::aurora {
                 if (current->state == RenderResourceState::FAILED || current->state == RenderResourceState::CANCELLED) {
                     materials.erase(it->first);
                     meshes.erase(it->first);
+                    sceneGeometry.Erase(it->second.resource);
                 }
                 ++it;
             }

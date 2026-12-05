@@ -27,6 +27,7 @@ if (SKY_BUILD_TEST)
             ${TEST_FILES}
             ${CMAKE_CURRENT_SOURCE_DIR}/../rhi/test/main.cpp
         INCS
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
             ${CMAKE_CURRENT_SOURCE_DIR}/../rhi/test
             ${CMAKE_CURRENT_SOURCE_DIR}/../core/test
             ${CMAKE_CURRENT_SOURCE_DIR}/shaders

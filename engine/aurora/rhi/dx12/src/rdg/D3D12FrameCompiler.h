@@ -102,6 +102,7 @@ namespace sky::aurora {
     };
     struct D3D12EncodeTask {
         uint32_t                            logicalPass = 0;
+        bool                                profileCopy = false;
         std::vector<D3D12_RESOURCE_BARRIER> before;
         std::variant<std::monostate,
                      D3D12BufferCopyStep,

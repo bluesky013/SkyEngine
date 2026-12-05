@@ -55,6 +55,9 @@ namespace sky::aurora {
                     if (const auto *raster = std::get_if<FrameRasterPass>(&passes[pass])) {
                         profile.intervals.push_back({pass, raster->profileLabel.empty() ? "raster" : raster->profileLabel, 0});
                         plan.encoder->profilePasses.push_back(pass);
+                    } else if (const auto *copy = std::get_if<BufferCopyPass>(&passes[pass]); copy && !copy->profileLabel.empty()) {
+                        profile.intervals.push_back({pass, copy->profileLabel, 0});
+                        plan.encoder->profilePasses.push_back(pass);
                     }
                 }
                 profile.transientPoolBytes    = device.GetTransientPool().GetStats().bytes;

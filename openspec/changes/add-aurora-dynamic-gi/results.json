@@ -1,0 +1,4097 @@
+{
+  "recorded_date": "2026-12-04",
+  "scope": "Three P2 fixes only; identical harness, shader bundle, fixture and shared backend DLLs for before/after.",
+  "environment": {
+    "gpu": "NVIDIA GeForce RTX 3080",
+    "driver": "617.42",
+    "build": "Release",
+    "viewport": [
+      1280,
+      720
+    ],
+    "scene_triangles": 262243,
+    "source_sponza_triangles": 262241,
+    "probe_grid": [
+      20,
+      11,
+      10
+    ],
+    "rays_per_probe": 64,
+    "probes_per_frame": 128,
+    "vct_resolution": 64,
+    "vct_cones": 4,
+    "pairs_per_run_mode": 48,
+    "warmup_frames": 256,
+    "clock_lock": false,
+    "temporary_per_executable_power_preference": "prefer maximum performance; removed and verified after testing",
+    "global_power_policy_changed": false
+  },
+  "provenance": {
+    "production_sources": {
+      "engine/aurora/pipeline/src/SceneGiRenderer.cpp": {
+        "before_sha256": "e584de4eafd9da06cf2127bb4d0a6052ce32d8bbc248b806f9b78a2de25d9003",
+        "after_sha256": "56cc7b3f9f06757d7f3977c84518f3b59f39f16c1e769800a3d5c873113a42cb"
+      },
+      "engine/aurora/pipeline/src/SceneGiRenderer.h": {
+        "before_sha256": "6034e7108903ec43b0f2961c8e43fa51a1bbf077eb89c2153ff2d16013222617",
+        "after_sha256": "e0600f171bffadd103d6962c65d0d1342ff1e3416652cc7541746290975ddc33"
+      },
+      "engine/aurora/pipeline/src/SceneVctRenderer.cpp": {
+        "before_sha256": "0411bd883b6f61315e6ea672613b712a980171ace77d67effde7b48952797ae4",
+        "after_sha256": "a745bce7f58dd688f0f003d9fbf605822e40503eb7d1073714e6d7e639dfa8bb"
+      },
+      "engine/aurora/core/src/renderer/RendererRuntime.cpp": {
+        "before_sha256": "727ec14303c1c7f1dff86c3f697d3eb4da9e02bb1642a6d2d55c1b1966fc6a46",
+        "after_sha256": "c4031dba6ee54ae363167dc98e7740c8f0a03dede17d6918a78cc730421e4053"
+      },
+      "engine/aurora/core/src/renderer/resource/SceneGeometryCache.cpp": {
+        "before_sha256": "c7b36e2b80cd352aff67037fd3985dab025c51dc6a0409af0d2691a23120e5e8",
+        "after_sha256": "f2bc69e1128ba8352369a84f9d3680093e15dc0db9a0da038f45bd15996608db"
+      },
+      "engine/aurora/core/src/renderer/resource/SceneGeometryCache.h": {
+        "before_sha256": "d25a9157582e36f067a95706833297ad7adb7918326f9dc7d60ff316dfd2b711",
+        "after_sha256": "1161ebb7a05fad64eea109765c95ce7150517c87084e0b18faf98f8316ab901f"
+      }
+    },
+    "regression_test_sources": {
+      "engine/aurora/pipeline/test/SceneGiTest.cpp": {
+        "before_sha256": "e6b06033ca5c94ec5a9df34731a276edaf8c322cfd4d50d3015473a3cd4184d0",
+        "after_sha256": "a43f36dcaa9db06b66d6e3672c2373ca49af35b054a3bdf0222d66a403ccdda9"
+      },
+      "engine/aurora/core/test/renderer/RendererRuntimeTest.cpp": {
+        "before_sha256": "4518565ee3bb1a7d071c44e212e5fa0de1d257845946bfd21a2c333772af0952",
+        "after_sha256": "2538715d027e757f4bf1a26921b6b13be26cf2bf8d8a69c43c6ec64710a55189"
+      },
+      "engine/aurora/core/test/renderer/SceneGeometryResolverTest.cpp": {
+        "before_sha256": "bc5c7118611c52fdb4fec0b2d1b3b9d857f2f385733a27974b34399b250e40ab",
+        "after_sha256": "2f68478b53a3f707724b0daf78bb4619c1579f3faeefaa4aa670fd40735e7237"
+      }
+    },
+    "executables": {
+      "before": {
+        "path": "output/bin/Release/Aurora.Renderer.GpuSubmissionTest.p2-before.exe",
+        "sha256": "c1f1c623ee3766374a13051d3ab8a63c334f20644a45690154198e1bfd455349"
+      },
+      "after": {
+        "path": "output/bin/Release/Aurora.Renderer.GpuSubmissionTest.p2-after.exe",
+        "sha256": "cb1a08f22e132389b0f8d46f82fb9d3301c4b4391ec62eb34222fb43e202d2a4"
+      }
+    },
+    "harness_sha256": "2538715d027e757f4bf1a26921b6b13be26cf2bf8d8a69c43c6ec64710a55189",
+    "fixture_sha256": "2b3145d23d24fa2a511d6dcf18a1a818d2dfbaf982e5ef22676776dbe9147d3b",
+    "shader_files_sha256": {
+      "shader-sources.json": "d6b9c432d7a74d80b8acdc1642943b3d6f3b087e0892b8f9feca699d141552b0",
+      "aurora/CloudScattering.slang": "7b32ef4c70cd2f0a4197dce3be339eb2451b2d049fc524c6ce84b383a8a21af1",
+      "aurora/HeightFog.slang": "f5787c5a21172a26523dc0362e5b3f795c702812477bca94150f5998265759b7",
+      "aurora/MediumParameters.slang": "91105ec3b19214b3bf5fa28aca0f2ab2147b64b088a3ff64c46f3a69e7363084",
+      "aurora/MediumTransport.slang": "1d8ea2b1fca4ba13170b23a0289c95bac76bc4e2f7b9913059852186c2515762",
+      "particle/ParticleSprite.slang": "53e54ad95789a2872db36ffa04517d6af9d22ca87e727854f609dd8efb7f2a5e",
+      "particle/ParticleSprite.slang.json": "2675d47c8c2f8d663cdd968e14ff92da46dda44c188359bc435fd2991221006d",
+      "particle/ParticleSpritePass.slangh": "3e1bd2e9fa20484eca6b30c12190a10130d4f696a4dc652b6209e40ec16a2a81",
+      "weather/Environment.slang": "535d4bfe6230c22e7f006708a0a52ca2a54a6eabb1342d83d120f23810e99f78",
+      "weather/Environment.slang.json": "6d3c9f4693eb38c6d14418fd872c59d40eefa53aba05ab8939fa472f6386050f",
+      "weather/EnvironmentPass.slangh": "8a5bb06f346ca3787f61f4580de65bc2998ff2fddd7a5e38e2afff5d1661c110",
+      "aurora/config/pipeline_variants.slang": "b0952bdf250204a252341257d415f9b3eab5ff293494d37d6ba259370a8b10b5",
+      "aurora/materials/Lit.slang": "fb37618924d1eca21d8649babd910c6e70812efe3ce05fb886a31786df63346c",
+      "aurora/materials/Lit.slang.json": "34a5a6bf57ded6e812c8d9298825a6bc66a6f5fc7333f29655e9197954044c85",
+      "aurora/materials/Shadow.slang": "70c0aa49021fe528181432bc5cb170364840165b60056c491121835c670e9d88",
+      "aurora/materials/Shadow.slang.json": "34a5a6bf57ded6e812c8d9298825a6bc66a6f5fc7333f29655e9197954044c85",
+      "aurora/materials/Skinning.slangh": "2501198f0e982dbebbf926ac7372db00ada5ded56ba3cc8ee058531df1f8e024",
+      "aurora/materials/SurfaceLighting.slang": "029cb9e19cdd6532ed86eb2072e13689a5feda325f1b3f5401c92786b93f87c7",
+      "aurora/materials/Unlit.slang": "db047b51eedbc923fde6f77411815e3c6019bc06b9477fe4544fe252613f329f",
+      "aurora/materials/Unlit.slang.json": "34a5a6bf57ded6e812c8d9298825a6bc66a6f5fc7333f29655e9197954044c85",
+      "aurora/pipeline/GlobalBlock.slangh": "b1d071e3b4257474cb5193735d91d120d32a4bb72081d0010d9b57118494d5cf",
+      "aurora/pipeline/MaterialBlock.slangh": "155814be913a0e6a85b7169f5a48cc31b84ee62f9dbd37c3e68448c07d1f77e8",
+      "aurora/pipeline/OpaquePass.slangh": "48aa4838bbd7ec9243bd4c1c861e3f2e03c1f40facb892e7f3c5be6ead1bc4f3",
+      "aurora/pipeline/SceneBatch.slangh": "1df4938fae62c1b370edbeedd62784dfc4aeede0da6ab31ecd8ce4b89afd6bfe",
+      "aurora/pipeline/SceneEnvironmentPass.slangh": "23fd441b64149c6a4eb1c85285c9774e6b3b404be7517b683da63c5348504d85",
+      "aurora/pipeline/SceneGi.slang": "847c46866b735ccb654b8f84b03ee0f80dffdb2fddaf3c02a88a740de47cdab3",
+      "aurora/pipeline/SceneGi.slang.json": "17bd0568fddccf946cb18beb3fd5d90baffdb284ea3639083a5658b30db4a5fd",
+      "aurora/pipeline/SceneGiCommon.slang": "ea1f70c49391d57c58f31b5e739ab00c48fbdcd5d6013f95219a6ec16ef575f5",
+      "aurora/pipeline/SceneGiPass.slangh": "fdd3ef423cc25f2f860534d792bb35f73c513998f66a22f160e12942e77b956c",
+      "aurora/pipeline/SceneGiTrace.slang": "62dfaf4f0633932f5f94d420424bf45b171a532508e366f83092fecea21e96af",
+      "aurora/pipeline/SceneLightingPass.slangh": "fdff631bb2257d223d19abea85a3792ee7c591723fed36a0bf626f710125f674",
+      "aurora/pipeline/ScenePass.slangh": "be4c36ab80a64c9e1bdac046603f7be460b81ccf1e7f51fbecbd0b6f746e0048",
+      "aurora/pipeline/SceneSkyEnvironment.slang": "9e33565777111eb892bbf7d8e2b9497d6b8b0dd2361ee7fcf054cd2a2105670b",
+      "aurora/pipeline/SceneSkyEnvironment.slang.json": "891e37de043f270e700eda7129d3275102daadfbc2a16476365ebac70c3b1db9",
+      "aurora/pipeline/SceneSkyProbePass.slangh": "151014d391e70530082b660bd8d84027bb3a768ddf7b885eb1f7bc982f4b53f4",
+      "aurora/pipeline/SceneSurfaceBatch.slangh": "01850efdce57055ad4971b2d4a188adc994c9ef38b9fe21968fe6ed1404e429e",
+      "aurora/pipeline/SceneVct.slang": "4d4e670be39ff9241f60914b6ee19d9c472eb034a7def1f34afa650a442ba806",
+      "aurora/pipeline/SceneVct.slang.json": "5d654ad9c6904ecea7d68839f31eb6b09d130ea723d70a0a5e76d679e674ab28",
+      "aurora/pipeline/SceneVctCommon.slang": "f25ffc87cf52b635be4b3c598c96a7a4bd756ab5fd46dccddfd8101d4816488e",
+      "aurora/pipeline/SelectionMask.slang": "048a259b5959950c564db83ceae20616c071fd2ab1692de4eb1b751b9bf9e6d8",
+      "aurora/pipeline/SelectionMask.slang.json": "0b0890a8f1633a78e1ca6b29e55857a67ba203e6027c9e0418863f19db980425",
+      "aurora/pipeline/SelectionMaskPass.slangh": "dabb6a564ca3ac368950622a0b6fb4adc80dcbaf9575573ebb7f128cac367b27",
+      "aurora/pipeline/SelectionOutline.slang": "d82f93fb4392b36635b2c408b66eab54802f147db964733274f3205fd51483c7",
+      "aurora/pipeline/SelectionOutline.slang.json": "0b0890a8f1633a78e1ca6b29e55857a67ba203e6027c9e0418863f19db980425",
+      "aurora/pipeline/SelectionOutlinePass.slangh": "53cb0ee6e65fb1d307a9fe41f7832006771d12124bda8e1ff016f6776b992fbe",
+      "aurora/pipeline/ShadowPass.slangh": "33a042385d94dc31ea417cde344a659c414d2dec5a21d069526e4efe635cf9a4",
+      "aurora/pipeline/SkinningBatch.slangh": "7ece1fb20a61a5d5e2924241ec8a02207acd23dcb5bd0c22701ebb74d4d16f6c",
+      "aurora/pipeline/TextureToScreenPass.slangh": "69b510ea196d04b34cefdf479d76641c365834d2a16ce66ab85ef5113cefa42c",
+      "aurora/pipeline/ToneMap.slang": "1d332b71ceaaa1d31fcc770fdecacbc49b2853fb1445ae658ed1f73c613b1e7a",
+      "aurora/pipeline/ToneMap.slang.json": "0b0890a8f1633a78e1ca6b29e55857a67ba203e6027c9e0418863f19db980425",
+      "aurora/pipeline/ToneMapPass.slangh": "deacb3100693ed564fa6ebbbbfbd33b0b93b0bf9e17c82b5c9c101ac922df481",
+      "aurora/shader/SceneMediumLayout.slangh": "601ee246f645342384b8a8280fe6ee62cf16cd053c15d8ef649f5dee58a68f12"
+    },
+    "shared_dlls_sha256": {
+      "Animation.GraphAssets.dll": "79385ff4b4c8e655f7ff9deb08f299b610d155f7a714cdfa71b3798da9c776fa",
+      "assimp-vc143-mt.dll": "42397860e5ea14a3c3a3727d9c38e85a2e19c3ff05b474896a7c2fffe486e9c9",
+      "Aurora.Cook.dll": "0bc66286c6565e230f3e716f89280858e27255766129a2334439796a8a782a49",
+      "Aurora.DX12.dll": "ba50ae43699744afab3c713d552fe11eff150c157fb5a597d4267ec62c71b375",
+      "Aurora.Metadata.dll": "66e8728b5dbaf8c5bbd3d5852bdd79537e165687825e232c777335de2e928b94",
+      "Aurora.Render.dll": "9dc233b26d26716d1b69a5d68ba69e8c9c3ac76293648d5ef656df37a3ade87b",
+      "Aurora.Render.Editor.dll": "5a62916a5d9480aa63c577ab374210f60d22f74ff3d42df9fc15ff7538e7d3f4",
+      "Aurora.ShaderCompiler.dll": "fb08fdf6ba9bc4f408233ed770ae1d923027b8aea30c33a0013168bb4ea9917f",
+      "Aurora.Vulkan.dll": "c13976322a91d5a65b17aa9a536a699594b7f9f4ccf4d10a9ad3772b21df70b7",
+      "Content.Builder.Module.dll": "9efe77c6d6d4ece351fb2ee4e46f93117eb3a79c729d8b8a1934fc471ac68462",
+      "Content.Metadata.dll": "b36c82b04cc3dd95646ec21e07a3b32426deb12095360d6aa01cd8e649efbaf0",
+      "Content.Module.dll": "79a1f30983f53507170be4973d0b045c63536afc4d9b9373fe8bcf8826fe24ce",
+      "Content.Views.dll": "ab6ffe766bf67cbd292f7864dce6d52863ed3e391d36931fc6b5a4fe73c54dd6",
+      "dxcompiler.dll": "8197de0dcd27ed30ed4f70f087d1dff7fdfb80508a4b3ff7ff42145322ca4c84",
+      "dxil.dll": "4439a7f13259a5790fe1592714396e22adbe1aa9c4fcc7d49c099e9a0f312892",
+      "ispc_texcomp.dll": "b11a6805936959966e96bdac19ca0cfef2a9506ad74e9181635078168ca66e62",
+      "JoltPhysics.Builder.dll": "f80b8b6592cb10e706d523afe10065c51da6653afd99e4a15813f2ca81636e21",
+      "JoltPhysicsModule.dll": "e3d3bc0940097af3940fc31f132fd1d7b9b03542f72d3550132e97e9f1bcd757",
+      "JoltPhysicsRenderModule.dll": "dbb4ff4ce04f6f9342b53ae33c3f71980db32fd2c00d083aba22340479e35f66",
+      "Particle.Assets.dll": "63f61017a72a86f977f4a97275f77855ff769a125110b71547e598d580827379",
+      "Particle.Builder.dll": "33affe343e247230d01a1bf95f35cf34e976bdb3d7aeea941f151170f61e17c6",
+      "Particle.Editor.dll": "b18179662c9f6ec66159ea7fdb4fbdc85d628dae6ffe15ed4a14047e1940cc46",
+      "Particle.Render.dll": "4cbef4f78db6240a2c4b12c16769fa632355388c5c838a9273125b16203281c2",
+      "Particle.World.dll": "85df9fe2bb50e542e736806ea15d1bc9b8a63b16552162040fd6707cfcc50c85",
+      "SandboxModule.dll": "8981d6a39f09a2bf6f58beddbc80ce4c5767474cb59099124d8d8aaeed68050b",
+      "Weather.Metadata.dll": "8d1e636956b0426baad5688e1bf31fe657ee0fbc8f40aaac130df80dbdb7812a",
+      "Weather.Particle.dll": "7bfa72ed68687fe388a2e2a648adaed19707eeea2860cd6a037d03bb6dba9597",
+      "Weather.Render.dll": "1821bc90053cf39474d7947956348b9982f06d3c39e0327ea11b812571dcedec",
+      "Weather.World.dll": "84c81e45e91594fad25404f76c7a3f025055bc95098cd7e3b7f8227c85990c56"
+    }
+  },
+  "validation": {
+    "build_before_release": "passed",
+    "build_restored_real_module_and_native": "passed",
+    "native_runs": 56,
+    "native_failures": 0,
+    "native_perf_runs": 48,
+    "native_quality_runs": 8,
+    "warm_perf_frames": 20736,
+    "images_compared": 32,
+    "max_image_error_8bit": 0,
+    "net_gi_verdicts": {
+      "within-budget": 16,
+      "inconclusive": 8
+    },
+    "direct_nonzero_gi_stage_verdicts": {
+      "within-budget": 98,
+      "inconclusive": 2
+    },
+    "power_policy_restored": true,
+    "source_ownership_passed": 26
+  },
+  "p2_regression": {
+    "pipeline-final": {
+      "passed": 92,
+      "skipped": 1,
+      "failures": 0,
+      "errors": 0
+    },
+    "resources": {
+      "passed": 46,
+      "skipped": 0,
+      "failures": 0,
+      "errors": 0
+    },
+    "native-final": {
+      "passed": 22,
+      "skipped": 0,
+      "failures": 0,
+      "errors": 0
+    },
+    "debug-pipeline": {
+      "passed": 10,
+      "skipped": 0,
+      "failures": 0,
+      "errors": 0
+    },
+    "debug-resources": {
+      "passed": 46,
+      "skipped": 0,
+      "failures": 0,
+      "errors": 0
+    },
+    "scale": {
+      "comparisons": 126,
+      "max_error_8bit": 0
+    },
+    "large_origin": {
+      "comparisons": 24,
+      "max_error_8bit": 0
+    },
+    "large_origin_nonblack_red": [
+      63,
+      79,
+      63,
+      79,
+      63,
+      79,
+      63,
+      79
+    ],
+    "pre_fix_large_origin": {
+      "comparisons": 24,
+      "nonzero": 8,
+      "max_error_8bit": 69,
+      "real_recompile_log": "build-red-vct.log"
+    },
+    "pre_fix_settings_budget": {
+      "SceneGeometrySameVersionCpuRetryAfterBudgetRelease/0": {
+        "failed": true
+      },
+      "ProbeRejectedSettingsRollbackPreservesAcceptedHistory/0": {
+        "failed": true
+      },
+      "VctProbeCacheRejectedSettingsRollbackPreservesAcceptedHistory/0": {
+        "failed": true
+      },
+      "VctRejectedSettingsRollbackPreservesAcceptedHistory/0": {
+        "failed": false
+      }
+    }
+  },
+  "incremental_work": {
+    "comparison_groups": 48,
+    "different_groups": 0,
+    "per_api_full_function_run": {
+      "voxel_updates": 565,
+      "gi_upload_records": 1799,
+      "before_after_records_identical": true
+    },
+    "static_or_light_upload_bytes": 0,
+    "rigid_motion_upload_bytes": 32,
+    "rigid_motion_copy_count": 2,
+    "mesh_revision_upload_bytes": 1296736,
+    "mesh_revision_gpu_reuse_bytes": 18806592
+  },
+  "gpu_definition": {
+    "order": "ABBA; identical Release harness, explicit source/executable manifests",
+    "conditions": "common memory clock, graphics +/-2.5%, no observed throttling, median temperature difference <=5C",
+    "confidence": "2000 joint six-pair block bootstrap resamples of adjacent AB/BA runs with identical frame sequences; equal weighting of run medians; conditional on these runs",
+    "regression_budget": "max(5% of baseline, 0.02 ms); within-budget requires upper 95% delta bound <= budget",
+    "minimum": "12 selected triplets/version/mode across at least two runs",
+    "units": "ms",
+    "stage_fields": [
+      "before_ms",
+      "after_ms",
+      "delta_ci95_ms",
+      "verdict"
+    ],
+    "sampling_delta_ms": "opaque(on) minus opaque(no-sampling); includes Lit evaluation/composition, not a separate cone-loop timestamp",
+    "net_gi_ms": "total(on) minus total(off); excludes CPU time, not whole on-frame time",
+    "components_ms": "sampling_delta plus on-frame update/copy intervals; medians of stages do not sum to median of totals",
+    "copy_intervals": "Include leading synchronization; not pure PCIe transfer time",
+    "initial_default_power_runs": "24 pairs/128 warmup; low-power transitions observed; retained locally and excluded from stable comparison"
+  },
+  "gpu_comparison": [
+    {
+      "api": "vulkan",
+      "method": "vct",
+      "mode": "static",
+      "selected_pairs": {
+        "before": 69,
+        "after": 69
+      },
+      "runs": {
+        "before": [
+          0,
+          3
+        ],
+        "after": [
+          1,
+          2
+        ]
+      },
+      "clock_band": {
+        "graphics_center_mhz": 1740.0,
+        "graphics_tolerance": 0.025,
+        "memory_mhz": 9501.0
+      },
+      "temperature_c": {
+        "before": {
+          "min": 54.0,
+          "max": 64.0,
+          "median": 63.0
+        },
+        "after": {
+          "min": 58.0,
+          "max": 61.0,
+          "median": 60.0
+        }
+      },
+      "conditions_pass": true,
+      "stages": {
+        "sampling_delta_ms": {
+          "before_ms": 3.0520320000000005,
+          "after_ms": 3.0528,
+          "delta_ci95_ms": [
+            -0.1205759999999998,
+            0.0046080000000001675
+          ],
+          "verdict": "within-budget"
+        },
+        "voxelize_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "relight_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "filter_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "trace_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "cache_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "irradiance_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "visibility_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "upload_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "repack_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "components_ms": {
+          "before_ms": 3.0520320000000005,
+          "after_ms": 3.0528,
+          "delta_ci95_ms": [
+            -0.1205759999999998,
+            0.0046080000000001675
+          ],
+          "verdict": "within-budget"
+        },
+        "net_gi_ms": {
+          "before_ms": 3.0558959999999997,
+          "after_ms": 3.05368,
+          "delta_ci95_ms": [
+            -0.2763119999999999,
+            0.0032719999999999416
+          ],
+          "verdict": "within-budget"
+        }
+      }
+    },
+    {
+      "api": "vulkan",
+      "method": "vct",
+      "mode": "small-motion",
+      "selected_pairs": {
+        "before": 96,
+        "after": 96
+      },
+      "runs": {
+        "before": [
+          0,
+          3
+        ],
+        "after": [
+          1,
+          2
+        ]
+      },
+      "clock_band": {
+        "graphics_center_mhz": 1710.0,
+        "graphics_tolerance": 0.025,
+        "memory_mhz": 9501.0
+      },
+      "temperature_c": {
+        "before": {
+          "min": 54.0,
+          "max": 63.0,
+          "median": 59.0
+        },
+        "after": {
+          "min": 58.0,
+          "max": 61.0,
+          "median": 59.5
+        }
+      },
+      "conditions_pass": true,
+      "stages": {
+        "sampling_delta_ms": {
+          "before_ms": 3.053312,
+          "after_ms": 3.0556159999999997,
+          "delta_ci95_ms": [
+            -0.23475199999999985,
+            0.007168000000000063
+          ],
+          "verdict": "within-budget"
+        },
+        "voxelize_ms": {
+          "before_ms": 0.089248,
+          "after_ms": 0.089632,
+          "delta_ci95_ms": [
+            5.6000000000000494e-05,
+            0.0007199999999999984
+          ],
+          "verdict": "within-budget"
+        },
+        "relight_ms": {
+          "before_ms": 0.263168,
+          "after_ms": 0.264448,
+          "delta_ci95_ms": [
+            -0.0015359999999999818,
+            0.0033279999999999976
+          ],
+          "verdict": "within-budget"
+        },
+        "filter_ms": {
+          "before_ms": 0.024576,
+          "after_ms": 0.024576,
+          "delta_ci95_ms": [
+            -0.0015359999999999957,
+            0.0023040000000000005
+          ],
+          "verdict": "within-budget"
+        },
+        "trace_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "cache_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "irradiance_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "visibility_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "upload_ms": {
+          "before_ms": 0.004424,
+          "after_ms": 0.00448,
+          "delta_ci95_ms": [
+            -0.00020800000000000072,
+            0.00016799999999999975
+          ],
+          "verdict": "within-budget"
+        },
+        "repack_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "components_ms": {
+          "before_ms": 3.44096,
+          "after_ms": 3.4432639999999997,
+          "delta_ci95_ms": [
+            -0.22578399999999998,
+            0.007151999999999603
+          ],
+          "verdict": "within-budget"
+        },
+        "net_gi_ms": {
+          "before_ms": 3.4400239999999997,
+          "after_ms": 3.442064,
+          "delta_ci95_ms": [
+            -0.22604799999999958,
+            0.008007999999999793
+          ],
+          "verdict": "within-budget"
+        }
+      }
+    },
+    {
+      "api": "vulkan",
+      "method": "vct",
+      "mode": "mesh-motion",
+      "selected_pairs": {
+        "before": 62,
+        "after": 62
+      },
+      "runs": {
+        "before": [
+          0,
+          3
+        ],
+        "after": [
+          1,
+          2
+        ]
+      },
+      "clock_band": {
+        "graphics_center_mhz": 1747.5,
+        "graphics_tolerance": 0.025,
+        "memory_mhz": 9501.0
+      },
+      "temperature_c": {
+        "before": {
+          "min": 55.0,
+          "max": 63.0,
+          "median": 63.0
+        },
+        "after": {
+          "min": 59.0,
+          "max": 62.0,
+          "median": 61.0
+        }
+      },
+      "conditions_pass": true,
+      "stages": {
+        "sampling_delta_ms": {
+          "before_ms": 3.045376,
+          "after_ms": 2.98752,
+          "delta_ci95_ms": [
+            -0.06272000000000011,
+            0.1735679999999995
+          ],
+          "verdict": "inconclusive"
+        },
+        "voxelize_ms": {
+          "before_ms": 1.671856,
+          "after_ms": 1.654,
+          "delta_ci95_ms": [
+            -0.039343999999999824,
+            0.011248000000000147
+          ],
+          "verdict": "within-budget"
+        },
+        "relight_ms": {
+          "before_ms": 0.26316799999999996,
+          "after_ms": 0.26112,
+          "delta_ci95_ms": [
+            -0.006143999999999983,
+            0.0020480000000000498
+          ],
+          "verdict": "within-budget"
+        },
+        "filter_ms": {
+          "before_ms": 0.0256,
+          "after_ms": 0.023552,
+          "delta_ci95_ms": [
+            -0.0035840000000000004,
+            0.0010240000000000006
+          ],
+          "verdict": "within-budget"
+        },
+        "trace_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "cache_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "irradiance_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "visibility_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "upload_ms": {
+          "before_ms": 0.004288,
+          "after_ms": 0.004368,
+          "delta_ci95_ms": [
+            -0.00021600000000000005,
+            0.0003199999999999991
+          ],
+          "verdict": "within-budget"
+        },
+        "repack_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "components_ms": {
+          "before_ms": 5.0363679999999995,
+          "after_ms": 5.161312,
+          "delta_ci95_ms": [
+            -0.04072000000000031,
+            0.4044799999999995
+          ],
+          "verdict": "inconclusive"
+        },
+        "net_gi_ms": {
+          "before_ms": 5.045088,
+          "after_ms": 5.368656,
+          "delta_ci95_ms": [
+            -0.06811200000000017,
+            0.4563839999999999
+          ],
+          "verdict": "inconclusive"
+        }
+      }
+    },
+    {
+      "api": "vulkan",
+      "method": "vct",
+      "mode": "light",
+      "selected_pairs": {
+        "before": 95,
+        "after": 95
+      },
+      "runs": {
+        "before": [
+          0,
+          3
+        ],
+        "after": [
+          1,
+          2
+        ]
+      },
+      "clock_band": {
+        "graphics_center_mhz": 1740.0,
+        "graphics_tolerance": 0.025,
+        "memory_mhz": 9501.0
+      },
+      "temperature_c": {
+        "before": {
+          "min": 56.0,
+          "max": 64.0,
+          "median": 57.0
+        },
+        "after": {
+          "min": 59.0,
+          "max": 62.0,
+          "median": 60.0
+        }
+      },
+      "conditions_pass": true,
+      "stages": {
+        "sampling_delta_ms": {
+          "before_ms": 3.052544,
+          "after_ms": 3.05152,
+          "delta_ci95_ms": [
+            -0.2892800000000002,
+            0.1059840000000003
+          ],
+          "verdict": "within-budget"
+        },
+        "voxelize_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "relight_ms": {
+          "before_ms": 0.29337599999999997,
+          "after_ms": 0.292864,
+          "delta_ci95_ms": [
+            -0.0033279999999999976,
+            0.0046079999999999455
+          ],
+          "verdict": "within-budget"
+        },
+        "filter_ms": {
+          "before_ms": 0.025599999999999998,
+          "after_ms": 0.025088,
+          "delta_ci95_ms": [
+            -0.0025599999999999998,
+            0.002048000000000001
+          ],
+          "verdict": "within-budget"
+        },
+        "trace_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "cache_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "irradiance_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "visibility_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "upload_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "repack_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "components_ms": {
+          "before_ms": 3.377664,
+          "after_ms": 3.3751040000000003,
+          "delta_ci95_ms": [
+            -0.2864639999999996,
+            0.10214399999999957
+          ],
+          "verdict": "within-budget"
+        },
+        "net_gi_ms": {
+          "before_ms": 3.374752,
+          "after_ms": 3.3728480000000003,
+          "delta_ci95_ms": [
+            -0.28639999999999954,
+            0.1012000000000004
+          ],
+          "verdict": "within-budget"
+        }
+      }
+    },
+    {
+      "api": "vulkan",
+      "method": "probes",
+      "mode": "static",
+      "selected_pairs": {
+        "before": 96,
+        "after": 96
+      },
+      "runs": {
+        "before": [
+          0,
+          3
+        ],
+        "after": [
+          1,
+          2
+        ]
+      },
+      "clock_band": {
+        "graphics_center_mhz": 1710.0,
+        "graphics_tolerance": 0.025,
+        "memory_mhz": 9501.0
+      },
+      "temperature_c": {
+        "before": {
+          "min": 61.0,
+          "max": 62.0,
+          "median": 61.0
+        },
+        "after": {
+          "min": 61.0,
+          "max": 61.0,
+          "median": 61.0
+        }
+      },
+      "conditions_pass": true,
+      "stages": {
+        "sampling_delta_ms": {
+          "before_ms": 0.429312,
+          "after_ms": 0.43008,
+          "delta_ci95_ms": [
+            -0.0007679999999999909,
+            0.0012799999999999478
+          ],
+          "verdict": "within-budget"
+        },
+        "voxelize_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "relight_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "filter_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "trace_ms": {
+          "before_ms": 0.681728,
+          "after_ms": 0.685824,
+          "delta_ci95_ms": [
+            -0.005887999999999893,
+            0.009216000000000002
+          ],
+          "verdict": "within-budget"
+        },
+        "cache_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "irradiance_ms": {
+          "before_ms": 0.022528,
+          "after_ms": 0.022528,
+          "delta_ci95_ms": [
+            -0.0002559999999999993,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "visibility_ms": {
+          "before_ms": 0.023039999999999998,
+          "after_ms": 0.023039999999999998,
+          "delta_ci95_ms": [
+            -0.000512000000000002,
+            0.000512000000000002
+          ],
+          "verdict": "within-budget"
+        },
+        "upload_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "repack_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "components_ms": {
+          "before_ms": 1.169152,
+          "after_ms": 1.16736,
+          "delta_ci95_ms": [
+            -0.017407999999999868,
+            0.011776000000000009
+          ],
+          "verdict": "within-budget"
+        },
+        "net_gi_ms": {
+          "before_ms": 1.166504,
+          "after_ms": 1.164768,
+          "delta_ci95_ms": [
+            -0.017648000000000108,
+            0.010967999999999867
+          ],
+          "verdict": "within-budget"
+        }
+      }
+    },
+    {
+      "api": "vulkan",
+      "method": "probes",
+      "mode": "small-motion",
+      "selected_pairs": {
+        "before": 96,
+        "after": 96
+      },
+      "runs": {
+        "before": [
+          0,
+          3
+        ],
+        "after": [
+          1,
+          2
+        ]
+      },
+      "clock_band": {
+        "graphics_center_mhz": 1710.0,
+        "graphics_tolerance": 0.025,
+        "memory_mhz": 9501.0
+      },
+      "temperature_c": {
+        "before": {
+          "min": 61.0,
+          "max": 61.0,
+          "median": 61.0
+        },
+        "after": {
+          "min": 61.0,
+          "max": 61.0,
+          "median": 61.0
+        }
+      },
+      "conditions_pass": true,
+      "stages": {
+        "sampling_delta_ms": {
+          "before_ms": 0.429056,
+          "after_ms": 0.43008,
+          "delta_ci95_ms": [
+            0.0005120000000000124,
+            0.0015359999999999818
+          ],
+          "verdict": "within-budget"
+        },
+        "voxelize_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "relight_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "filter_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "trace_ms": {
+          "before_ms": 0.661856,
+          "after_ms": 0.660088,
+          "delta_ci95_ms": [
+            -0.013032000000000044,
+            0.007743999999999973
+          ],
+          "verdict": "within-budget"
+        },
+        "cache_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "irradiance_ms": {
+          "before_ms": 0.022528,
+          "after_ms": 0.022528,
+          "delta_ci95_ms": [
+            -0.0005119999999999986,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "visibility_ms": {
+          "before_ms": 0.023039999999999998,
+          "after_ms": 0.023552,
+          "delta_ci95_ms": [
+            0.0,
+            0.0010240000000000006
+          ],
+          "verdict": "within-budget"
+        },
+        "upload_ms": {
+          "before_ms": 0.004384,
+          "after_ms": 0.0043760000000000005,
+          "delta_ci95_ms": [
+            -0.00023999999999999976,
+            0.00015999999999999955
+          ],
+          "verdict": "within-budget"
+        },
+        "repack_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "components_ms": {
+          "before_ms": 1.179216,
+          "after_ms": 1.157952,
+          "delta_ci95_ms": [
+            -0.06605599999999989,
+            0.007144000000000261
+          ],
+          "verdict": "within-budget"
+        },
+        "net_gi_ms": {
+          "before_ms": 1.176008,
+          "after_ms": 1.15536,
+          "delta_ci95_ms": [
+            -0.06565600000000016,
+            0.007503999999999955
+          ],
+          "verdict": "within-budget"
+        }
+      }
+    },
+    {
+      "api": "vulkan",
+      "method": "probes",
+      "mode": "mesh-motion",
+      "selected_pairs": {
+        "before": 96,
+        "after": 96
+      },
+      "runs": {
+        "before": [
+          0,
+          3
+        ],
+        "after": [
+          1,
+          2
+        ]
+      },
+      "clock_band": {
+        "graphics_center_mhz": 1710.0,
+        "graphics_tolerance": 0.025,
+        "memory_mhz": 9501.0
+      },
+      "temperature_c": {
+        "before": {
+          "min": 61.0,
+          "max": 62.0,
+          "median": 61.0
+        },
+        "after": {
+          "min": 61.0,
+          "max": 61.0,
+          "median": 61.0
+        }
+      },
+      "conditions_pass": true,
+      "stages": {
+        "sampling_delta_ms": {
+          "before_ms": 0.429056,
+          "after_ms": 0.429568,
+          "delta_ci95_ms": [
+            5.551115123125783e-17,
+            0.0010240000000000249
+          ],
+          "verdict": "within-budget"
+        },
+        "voxelize_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "relight_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "filter_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "trace_ms": {
+          "before_ms": 0.6615359999999999,
+          "after_ms": 0.6601680000000001,
+          "delta_ci95_ms": [
+            -0.006896000000000013,
+            0.006199999999999983
+          ],
+          "verdict": "within-budget"
+        },
+        "cache_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "irradiance_ms": {
+          "before_ms": 0.022528,
+          "after_ms": 0.022528,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "visibility_ms": {
+          "before_ms": 0.023039999999999998,
+          "after_ms": 0.023039999999999998,
+          "delta_ci95_ms": [
+            -0.0005119999999999986,
+            0.0007680000000000013
+          ],
+          "verdict": "within-budget"
+        },
+        "upload_ms": {
+          "before_ms": 0.0044,
+          "after_ms": 0.004224,
+          "delta_ci95_ms": [
+            -0.00044799999999999875,
+            -2.3999999999999716e-05
+          ],
+          "verdict": "within-budget"
+        },
+        "repack_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "components_ms": {
+          "before_ms": 1.1566800000000002,
+          "after_ms": 1.147456,
+          "delta_ci95_ms": [
+            -0.02047999999999983,
+            0.011007999999999907
+          ],
+          "verdict": "within-budget"
+        },
+        "net_gi_ms": {
+          "before_ms": 1.152304,
+          "after_ms": 1.149816,
+          "delta_ci95_ms": [
+            -0.016888000000000236,
+            0.017047999999999952
+          ],
+          "verdict": "within-budget"
+        }
+      }
+    },
+    {
+      "api": "vulkan",
+      "method": "probes",
+      "mode": "light",
+      "selected_pairs": {
+        "before": 96,
+        "after": 96
+      },
+      "runs": {
+        "before": [
+          0,
+          3
+        ],
+        "after": [
+          1,
+          2
+        ]
+      },
+      "clock_band": {
+        "graphics_center_mhz": 1710.0,
+        "graphics_tolerance": 0.025,
+        "memory_mhz": 9501.0
+      },
+      "temperature_c": {
+        "before": {
+          "min": 61.0,
+          "max": 62.0,
+          "median": 61.0
+        },
+        "after": {
+          "min": 61.0,
+          "max": 61.0,
+          "median": 61.0
+        }
+      },
+      "conditions_pass": true,
+      "stages": {
+        "sampling_delta_ms": {
+          "before_ms": 0.429056,
+          "after_ms": 0.43008,
+          "delta_ci95_ms": [
+            0.000512000000000068,
+            0.0015359999999999818
+          ],
+          "verdict": "within-budget"
+        },
+        "voxelize_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "relight_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "filter_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "trace_ms": {
+          "before_ms": 0.669696,
+          "after_ms": 0.671488,
+          "delta_ci95_ms": [
+            -0.005632000000000081,
+            0.009215999999999891
+          ],
+          "verdict": "within-budget"
+        },
+        "cache_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "irradiance_ms": {
+          "before_ms": 0.022528,
+          "after_ms": 0.022528,
+          "delta_ci95_ms": [
+            0.0,
+            0.0002559999999999993
+          ],
+          "verdict": "within-budget"
+        },
+        "visibility_ms": {
+          "before_ms": 0.023039999999999998,
+          "after_ms": 0.023552,
+          "delta_ci95_ms": [
+            -0.0002559999999999993,
+            0.0010240000000000006
+          ],
+          "verdict": "within-budget"
+        },
+        "upload_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "repack_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "components_ms": {
+          "before_ms": 1.173248,
+          "after_ms": 1.1573760000000002,
+          "delta_ci95_ms": [
+            -0.03276800000000013,
+            0.0048640000000004235
+          ],
+          "verdict": "within-budget"
+        },
+        "net_gi_ms": {
+          "before_ms": 1.16964,
+          "after_ms": 1.154392,
+          "delta_ci95_ms": [
+            -0.032927999999999846,
+            0.006039999999999823
+          ],
+          "verdict": "within-budget"
+        }
+      }
+    },
+    {
+      "api": "vulkan",
+      "method": "vct-probes",
+      "mode": "static",
+      "selected_pairs": {
+        "before": 79,
+        "after": 79
+      },
+      "runs": {
+        "before": [
+          0,
+          3
+        ],
+        "after": [
+          1,
+          2
+        ]
+      },
+      "clock_band": {
+        "graphics_center_mhz": 1710.0,
+        "graphics_tolerance": 0.025,
+        "memory_mhz": 9501.0
+      },
+      "temperature_c": {
+        "before": {
+          "min": 62.0,
+          "max": 64.0,
+          "median": 63.0
+        },
+        "after": {
+          "min": 62.0,
+          "max": 63.0,
+          "median": 63.0
+        }
+      },
+      "conditions_pass": true,
+      "stages": {
+        "sampling_delta_ms": {
+          "before_ms": 0.429568,
+          "after_ms": 0.43008,
+          "delta_ci95_ms": [
+            -0.0005120000000000124,
+            0.0015360000000000373
+          ],
+          "verdict": "within-budget"
+        },
+        "voxelize_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "relight_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "filter_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "trace_ms": {
+          "before_ms": 0.508928,
+          "after_ms": 0.5114879999999999,
+          "delta_ci95_ms": [
+            -0.005375999999999936,
+            0.012799999999999923
+          ],
+          "verdict": "within-budget"
+        },
+        "cache_ms": {
+          "before_ms": 0.014336,
+          "after_ms": 0.014336,
+          "delta_ci95_ms": [
+            -0.0005120000000000003,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "irradiance_ms": {
+          "before_ms": 0.023552,
+          "after_ms": 0.023552,
+          "delta_ci95_ms": [
+            -0.000512000000000002,
+            0.000512000000000002
+          ],
+          "verdict": "within-budget"
+        },
+        "visibility_ms": {
+          "before_ms": 0.024064000000000002,
+          "after_ms": 0.024064000000000002,
+          "delta_ci95_ms": [
+            0.0,
+            0.000512000000000002
+          ],
+          "verdict": "within-budget"
+        },
+        "upload_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "repack_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "components_ms": {
+          "before_ms": 1.0104320000000002,
+          "after_ms": 1.0078719999999999,
+          "delta_ci95_ms": [
+            -0.01331199999999999,
+            0.019200000000000106
+          ],
+          "verdict": "within-budget"
+        },
+        "net_gi_ms": {
+          "before_ms": 1.006456,
+          "after_ms": 1.0058,
+          "delta_ci95_ms": [
+            -0.013943999999999956,
+            0.02108000000000021
+          ],
+          "verdict": "within-budget"
+        }
+      }
+    },
+    {
+      "api": "vulkan",
+      "method": "vct-probes",
+      "mode": "small-motion",
+      "selected_pairs": {
+        "before": 96,
+        "after": 96
+      },
+      "runs": {
+        "before": [
+          0,
+          3
+        ],
+        "after": [
+          1,
+          2
+        ]
+      },
+      "clock_band": {
+        "graphics_center_mhz": 1710.0,
+        "graphics_tolerance": 0.025,
+        "memory_mhz": 9501.0
+      },
+      "temperature_c": {
+        "before": {
+          "min": 62.0,
+          "max": 64.0,
+          "median": 62.5
+        },
+        "after": {
+          "min": 63.0,
+          "max": 63.0,
+          "median": 63.0
+        }
+      },
+      "conditions_pass": true,
+      "stages": {
+        "sampling_delta_ms": {
+          "before_ms": 0.429056,
+          "after_ms": 0.42956800000000006,
+          "delta_ci95_ms": [
+            0.000512000000000068,
+            0.0010240000000000804
+          ],
+          "verdict": "within-budget"
+        },
+        "voxelize_ms": {
+          "before_ms": 0.08956,
+          "after_ms": 0.089488,
+          "delta_ci95_ms": [
+            -0.0004639999999999922,
+            0.0003120000000000067
+          ],
+          "verdict": "within-budget"
+        },
+        "relight_ms": {
+          "before_ms": 0.263936,
+          "after_ms": 0.264448,
+          "delta_ci95_ms": [
+            -0.0023040000000000282,
+            0.003072000000000019
+          ],
+          "verdict": "within-budget"
+        },
+        "filter_ms": {
+          "before_ms": 0.024576,
+          "after_ms": 0.024576,
+          "delta_ci95_ms": [
+            -0.001792000000000002,
+            0.0010239999999999971
+          ],
+          "verdict": "within-budget"
+        },
+        "trace_ms": {
+          "before_ms": 0.500224,
+          "after_ms": 0.49996799999999997,
+          "delta_ci95_ms": [
+            -0.0040959999999999885,
+            0.0007680000000001019
+          ],
+          "verdict": "within-budget"
+        },
+        "cache_ms": {
+          "before_ms": 0.014336,
+          "after_ms": 0.014336,
+          "delta_ci95_ms": [
+            -0.0005120000000000003,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "irradiance_ms": {
+          "before_ms": 0.023552,
+          "after_ms": 0.023552,
+          "delta_ci95_ms": [
+            -0.000512000000000002,
+            0.000512000000000002
+          ],
+          "verdict": "within-budget"
+        },
+        "visibility_ms": {
+          "before_ms": 0.024064000000000002,
+          "after_ms": 0.024064000000000002,
+          "delta_ci95_ms": [
+            -0.000512000000000002,
+            0.000512000000000002
+          ],
+          "verdict": "within-budget"
+        },
+        "upload_ms": {
+          "before_ms": 0.004432,
+          "after_ms": 0.004416,
+          "delta_ci95_ms": [
+            -0.00019999999999999966,
+            0.00019199999999999946
+          ],
+          "verdict": "within-budget"
+        },
+        "repack_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "components_ms": {
+          "before_ms": 1.377608,
+          "after_ms": 1.377608,
+          "delta_ci95_ms": [
+            -0.015360000000000262,
+            0.0358480000000001
+          ],
+          "verdict": "within-budget"
+        },
+        "net_gi_ms": {
+          "before_ms": 1.383944,
+          "after_ms": 1.379384,
+          "delta_ci95_ms": [
+            -0.018824000000000174,
+            0.005639999999999867
+          ],
+          "verdict": "within-budget"
+        }
+      }
+    },
+    {
+      "api": "vulkan",
+      "method": "vct-probes",
+      "mode": "mesh-motion",
+      "selected_pairs": {
+        "before": 96,
+        "after": 96
+      },
+      "runs": {
+        "before": [
+          0,
+          3
+        ],
+        "after": [
+          1,
+          2
+        ]
+      },
+      "clock_band": {
+        "graphics_center_mhz": 1710.0,
+        "graphics_tolerance": 0.025,
+        "memory_mhz": 9501.0
+      },
+      "temperature_c": {
+        "before": {
+          "min": 62.0,
+          "max": 64.0,
+          "median": 63.0
+        },
+        "after": {
+          "min": 63.0,
+          "max": 63.0,
+          "median": 63.0
+        }
+      },
+      "conditions_pass": true,
+      "stages": {
+        "sampling_delta_ms": {
+          "before_ms": 0.429056,
+          "after_ms": 0.42956800000000006,
+          "delta_ci95_ms": [
+            -0.000256000000000034,
+            0.0012800000000000034
+          ],
+          "verdict": "within-budget"
+        },
+        "voxelize_ms": {
+          "before_ms": 1.6808239999999999,
+          "after_ms": 1.686944,
+          "delta_ci95_ms": [
+            -0.010704000000000047,
+            0.01767199999999991
+          ],
+          "verdict": "within-budget"
+        },
+        "relight_ms": {
+          "before_ms": 0.266752,
+          "after_ms": 0.264448,
+          "delta_ci95_ms": [
+            -0.0040959999999999885,
+            0.00025599999999997847
+          ],
+          "verdict": "within-budget"
+        },
+        "filter_ms": {
+          "before_ms": 0.022528,
+          "after_ms": 0.023552,
+          "delta_ci95_ms": [
+            -0.002048000000000001,
+            0.0025599999999999998
+          ],
+          "verdict": "within-budget"
+        },
+        "trace_ms": {
+          "before_ms": 0.488704,
+          "after_ms": 0.48793600000000004,
+          "delta_ci95_ms": [
+            -0.00870399999999999,
+            0.0033279999999999976
+          ],
+          "verdict": "within-budget"
+        },
+        "cache_ms": {
+          "before_ms": 0.014079999999999999,
+          "after_ms": 0.013824,
+          "delta_ci95_ms": [
+            -0.0010240000000000006,
+            0.0005120000000000003
+          ],
+          "verdict": "within-budget"
+        },
+        "irradiance_ms": {
+          "before_ms": 0.023552,
+          "after_ms": 0.023552,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "visibility_ms": {
+          "before_ms": 0.023552,
+          "after_ms": 0.023552,
+          "delta_ci95_ms": [
+            -0.000512000000000002,
+            0.000512000000000002
+          ],
+          "verdict": "within-budget"
+        },
+        "upload_ms": {
+          "before_ms": 0.00432,
+          "after_ms": 0.0044080000000000005,
+          "delta_ci95_ms": [
+            -7.999999999999934e-05,
+            0.00024799999999999996
+          ],
+          "verdict": "within-budget"
+        },
+        "repack_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "components_ms": {
+          "before_ms": 3.208768,
+          "after_ms": 2.9832400000000003,
+          "delta_ci95_ms": [
+            -0.2895520000000005,
+            -0.024816000000000393
+          ],
+          "verdict": "within-budget"
+        },
+        "net_gi_ms": {
+          "before_ms": 3.206208,
+          "after_ms": 2.9814559999999997,
+          "delta_ci95_ms": [
+            -0.2938320000000001,
+            -0.01764800000000033
+          ],
+          "verdict": "within-budget"
+        }
+      }
+    },
+    {
+      "api": "vulkan",
+      "method": "vct-probes",
+      "mode": "light",
+      "selected_pairs": {
+        "before": 96,
+        "after": 96
+      },
+      "runs": {
+        "before": [
+          0,
+          3
+        ],
+        "after": [
+          1,
+          2
+        ]
+      },
+      "clock_band": {
+        "graphics_center_mhz": 1710.0,
+        "graphics_tolerance": 0.025,
+        "memory_mhz": 9501.0
+      },
+      "temperature_c": {
+        "before": {
+          "min": 62.0,
+          "max": 64.0,
+          "median": 63.0
+        },
+        "after": {
+          "min": 63.0,
+          "max": 64.0,
+          "median": 63.0
+        }
+      },
+      "conditions_pass": true,
+      "stages": {
+        "sampling_delta_ms": {
+          "before_ms": 0.429056,
+          "after_ms": 0.42956800000000006,
+          "delta_ci95_ms": [
+            0.000256000000000034,
+            0.0010240000000000249
+          ],
+          "verdict": "within-budget"
+        },
+        "voxelize_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "relight_ms": {
+          "before_ms": 0.292608,
+          "after_ms": 0.292864,
+          "delta_ci95_ms": [
+            -0.0040959999999999885,
+            0.0028160000000000407
+          ],
+          "verdict": "within-budget"
+        },
+        "filter_ms": {
+          "before_ms": 0.024832,
+          "after_ms": 0.024576,
+          "delta_ci95_ms": [
+            -0.002815999999999999,
+            0.0020479999999999977
+          ],
+          "verdict": "within-budget"
+        },
+        "trace_ms": {
+          "before_ms": 0.488448,
+          "after_ms": 0.485632,
+          "delta_ci95_ms": [
+            -0.004608000000000001,
+            0.0017920000000000158
+          ],
+          "verdict": "within-budget"
+        },
+        "cache_ms": {
+          "before_ms": 0.014336,
+          "after_ms": 0.014336,
+          "delta_ci95_ms": [
+            -0.0010240000000000006,
+            0.0005120000000000003
+          ],
+          "verdict": "within-budget"
+        },
+        "irradiance_ms": {
+          "before_ms": 0.023552,
+          "after_ms": 0.023552,
+          "delta_ci95_ms": [
+            -0.0007680000000000013,
+            0.000512000000000002
+          ],
+          "verdict": "within-budget"
+        },
+        "visibility_ms": {
+          "before_ms": 0.024064000000000002,
+          "after_ms": 0.024576,
+          "delta_ci95_ms": [
+            -0.0010240000000000006,
+            0.0010240000000000006
+          ],
+          "verdict": "within-budget"
+        },
+        "upload_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "repack_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "components_ms": {
+          "before_ms": 1.2933120000000002,
+          "after_ms": 1.2999680000000002,
+          "delta_ci95_ms": [
+            -0.016383999999999954,
+            0.02867200000000003
+          ],
+          "verdict": "within-budget"
+        },
+        "net_gi_ms": {
+          "before_ms": 1.3095759999999999,
+          "after_ms": 1.312008,
+          "delta_ci95_ms": [
+            -0.013456000000000135,
+            0.02407999999999988
+          ],
+          "verdict": "within-budget"
+        }
+      }
+    },
+    {
+      "api": "dx12",
+      "method": "vct",
+      "mode": "static",
+      "selected_pairs": {
+        "before": 82,
+        "after": 82
+      },
+      "runs": {
+        "before": [
+          0,
+          3
+        ],
+        "after": [
+          1,
+          2
+        ]
+      },
+      "clock_band": {
+        "graphics_center_mhz": 1740.0,
+        "graphics_tolerance": 0.025,
+        "memory_mhz": 9501.0
+      },
+      "temperature_c": {
+        "before": {
+          "min": 60.0,
+          "max": 63.0,
+          "median": 62.0
+        },
+        "after": {
+          "min": 60.0,
+          "max": 63.0,
+          "median": 60.0
+        }
+      },
+      "conditions_pass": true,
+      "stages": {
+        "sampling_delta_ms": {
+          "before_ms": 3.440896,
+          "after_ms": 3.6249599999999997,
+          "delta_ci95_ms": [
+            -0.0030720000000004077,
+            0.2718720000000001
+          ],
+          "verdict": "inconclusive"
+        },
+        "voxelize_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "relight_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "filter_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "trace_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "cache_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "irradiance_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "visibility_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "upload_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "repack_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "components_ms": {
+          "before_ms": 3.440896,
+          "after_ms": 3.6249599999999997,
+          "delta_ci95_ms": [
+            -0.0030720000000004077,
+            0.2718720000000001
+          ],
+          "verdict": "inconclusive"
+        },
+        "net_gi_ms": {
+          "before_ms": 3.442432,
+          "after_ms": 3.657472,
+          "delta_ci95_ms": [
+            -0.009472000000000147,
+            0.3082239999999996
+          ],
+          "verdict": "inconclusive"
+        }
+      }
+    },
+    {
+      "api": "dx12",
+      "method": "vct",
+      "mode": "small-motion",
+      "selected_pairs": {
+        "before": 88,
+        "after": 88
+      },
+      "runs": {
+        "before": [
+          0,
+          3
+        ],
+        "after": [
+          1,
+          2
+        ]
+      },
+      "clock_band": {
+        "graphics_center_mhz": 1710.0,
+        "graphics_tolerance": 0.025,
+        "memory_mhz": 9501.0
+      },
+      "temperature_c": {
+        "before": {
+          "min": 60.0,
+          "max": 67.0,
+          "median": 62.0
+        },
+        "after": {
+          "min": 59.0,
+          "max": 62.0,
+          "median": 60.0
+        }
+      },
+      "conditions_pass": true,
+      "stages": {
+        "sampling_delta_ms": {
+          "before_ms": 3.5056640000000003,
+          "after_ms": 3.6293119999999996,
+          "delta_ci95_ms": [
+            -0.13209599999999977,
+            0.3100159999999996
+          ],
+          "verdict": "inconclusive"
+        },
+        "voxelize_ms": {
+          "before_ms": 0.084224,
+          "after_ms": 0.08448,
+          "delta_ci95_ms": [
+            -0.0015359999999999957,
+            0.0023040000000000005
+          ],
+          "verdict": "within-budget"
+        },
+        "relight_ms": {
+          "before_ms": 0.352256,
+          "after_ms": 0.35993600000000003,
+          "delta_ci95_ms": [
+            -0.0005120000000000124,
+            0.016639999999999988
+          ],
+          "verdict": "within-budget"
+        },
+        "filter_ms": {
+          "before_ms": 0.018944000000000003,
+          "after_ms": 0.021504,
+          "delta_ci95_ms": [
+            0.0025599999999999963,
+            0.0030719999999999983
+          ],
+          "verdict": "within-budget"
+        },
+        "trace_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "cache_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "irradiance_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "visibility_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "upload_ms": {
+          "before_ms": 0.002048,
+          "after_ms": 0.002048,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "repack_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "components_ms": {
+          "before_ms": 3.9644159999999995,
+          "after_ms": 4.105728,
+          "delta_ci95_ms": [
+            -0.10316800000000015,
+            0.30566399999999927
+          ],
+          "verdict": "inconclusive"
+        },
+        "net_gi_ms": {
+          "before_ms": 4.043264000000001,
+          "after_ms": 4.178176000000001,
+          "delta_ci95_ms": [
+            -0.016896000000000022,
+            0.672256
+          ],
+          "verdict": "inconclusive"
+        }
+      }
+    },
+    {
+      "api": "dx12",
+      "method": "vct",
+      "mode": "mesh-motion",
+      "selected_pairs": {
+        "before": 96,
+        "after": 96
+      },
+      "runs": {
+        "before": [
+          0,
+          3
+        ],
+        "after": [
+          1,
+          2
+        ]
+      },
+      "clock_band": {
+        "graphics_center_mhz": 1717.5,
+        "graphics_tolerance": 0.025,
+        "memory_mhz": 9501.0
+      },
+      "temperature_c": {
+        "before": {
+          "min": 62.0,
+          "max": 65.0,
+          "median": 62.0
+        },
+        "after": {
+          "min": 59.0,
+          "max": 63.0,
+          "median": 60.0
+        }
+      },
+      "conditions_pass": true,
+      "stages": {
+        "sampling_delta_ms": {
+          "before_ms": 3.6331520000000004,
+          "after_ms": 3.4368,
+          "delta_ci95_ms": [
+            -0.3914240000000002,
+            0.04403199999999963
+          ],
+          "verdict": "within-budget"
+        },
+        "voxelize_ms": {
+          "before_ms": 1.7976320000000001,
+          "after_ms": 1.80352,
+          "delta_ci95_ms": [
+            -0.016128000000000142,
+            0.019967999999999986
+          ],
+          "verdict": "within-budget"
+        },
+        "relight_ms": {
+          "before_ms": 0.338944,
+          "after_ms": 0.35251200000000005,
+          "delta_ci95_ms": [
+            0.007168000000000008,
+            0.019967999999999986
+          ],
+          "verdict": "within-budget"
+        },
+        "filter_ms": {
+          "before_ms": 0.019456,
+          "after_ms": 0.021504,
+          "delta_ci95_ms": [
+            -0.063488,
+            0.0025599999999999963
+          ],
+          "verdict": "within-budget"
+        },
+        "trace_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "cache_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "irradiance_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "visibility_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "upload_ms": {
+          "before_ms": 0.002048,
+          "after_ms": 0.002048,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "repack_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "components_ms": {
+          "before_ms": 6.04416,
+          "after_ms": 5.771776,
+          "delta_ci95_ms": [
+            -0.45158400000000043,
+            -0.017408000000000534
+          ],
+          "verdict": "within-budget"
+        },
+        "net_gi_ms": {
+          "before_ms": 6.073855999999999,
+          "after_ms": 5.7687040000000005,
+          "delta_ci95_ms": [
+            -0.5271039999999996,
+            -0.05631999999999948
+          ],
+          "verdict": "within-budget"
+        }
+      }
+    },
+    {
+      "api": "dx12",
+      "method": "vct",
+      "mode": "light",
+      "selected_pairs": {
+        "before": 96,
+        "after": 96
+      },
+      "runs": {
+        "before": [
+          0,
+          3
+        ],
+        "after": [
+          1,
+          2
+        ]
+      },
+      "clock_band": {
+        "graphics_center_mhz": 1710.0,
+        "graphics_tolerance": 0.025,
+        "memory_mhz": 9501.0
+      },
+      "temperature_c": {
+        "before": {
+          "min": 62.0,
+          "max": 64.0,
+          "median": 63.0
+        },
+        "after": {
+          "min": 59.0,
+          "max": 62.0,
+          "median": 60.0
+        }
+      },
+      "conditions_pass": true,
+      "stages": {
+        "sampling_delta_ms": {
+          "before_ms": 3.7429759999999996,
+          "after_ms": 3.874816,
+          "delta_ci95_ms": [
+            -0.033279999999999976,
+            0.7690239999999999
+          ],
+          "verdict": "inconclusive"
+        },
+        "voxelize_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "relight_ms": {
+          "before_ms": 0.376576,
+          "after_ms": 0.375296,
+          "delta_ci95_ms": [
+            -0.007168000000000008,
+            0.0033279999999999976
+          ],
+          "verdict": "within-budget"
+        },
+        "filter_ms": {
+          "before_ms": 0.019456,
+          "after_ms": 0.019456,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "trace_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "cache_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "irradiance_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "visibility_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "upload_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "repack_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "components_ms": {
+          "before_ms": 4.131072,
+          "after_ms": 4.272384000000001,
+          "delta_ci95_ms": [
+            -0.019199999999999662,
+            0.7738879999999995
+          ],
+          "verdict": "inconclusive"
+        },
+        "net_gi_ms": {
+          "before_ms": 4.189952,
+          "after_ms": 4.283648,
+          "delta_ci95_ms": [
+            -0.10393599999999914,
+            0.7674879999999997
+          ],
+          "verdict": "inconclusive"
+        }
+      }
+    },
+    {
+      "api": "dx12",
+      "method": "probes",
+      "mode": "static",
+      "selected_pairs": {
+        "before": 96,
+        "after": 96
+      },
+      "runs": {
+        "before": [
+          0,
+          3
+        ],
+        "after": [
+          1,
+          2
+        ]
+      },
+      "clock_band": {
+        "graphics_center_mhz": 1710.0,
+        "graphics_tolerance": 0.025,
+        "memory_mhz": 9501.0
+      },
+      "temperature_c": {
+        "before": {
+          "min": 62.0,
+          "max": 63.0,
+          "median": 62.0
+        },
+        "after": {
+          "min": 62.0,
+          "max": 65.0,
+          "median": 64.0
+        }
+      },
+      "conditions_pass": true,
+      "stages": {
+        "sampling_delta_ms": {
+          "before_ms": 0.489472,
+          "after_ms": 0.49049600000000004,
+          "delta_ci95_ms": [
+            0.0,
+            0.003072000000000019
+          ],
+          "verdict": "within-budget"
+        },
+        "voxelize_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "relight_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "filter_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "trace_ms": {
+          "before_ms": 0.8207359999999999,
+          "after_ms": 0.818944,
+          "delta_ci95_ms": [
+            -0.010239999999999916,
+            0.005120000000000013
+          ],
+          "verdict": "within-budget"
+        },
+        "cache_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "irradiance_ms": {
+          "before_ms": 0.022528,
+          "after_ms": 0.023039999999999998,
+          "delta_ci95_ms": [
+            -0.0005119999999999986,
+            0.0005119999999999986
+          ],
+          "verdict": "within-budget"
+        },
+        "visibility_ms": {
+          "before_ms": 0.023552,
+          "after_ms": 0.023552,
+          "delta_ci95_ms": [
+            0.0,
+            0.000512000000000002
+          ],
+          "verdict": "within-budget"
+        },
+        "upload_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "repack_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "components_ms": {
+          "before_ms": 1.354496,
+          "after_ms": 1.353728,
+          "delta_ci95_ms": [
+            -0.024831999999999965,
+            0.043007999999999935
+          ],
+          "verdict": "within-budget"
+        },
+        "net_gi_ms": {
+          "before_ms": 1.3660160000000001,
+          "after_ms": 1.377024,
+          "delta_ci95_ms": [
+            -0.0023039999999998617,
+            0.10342399999999996
+          ],
+          "verdict": "inconclusive"
+        }
+      }
+    },
+    {
+      "api": "dx12",
+      "method": "probes",
+      "mode": "small-motion",
+      "selected_pairs": {
+        "before": 96,
+        "after": 96
+      },
+      "runs": {
+        "before": [
+          0,
+          3
+        ],
+        "after": [
+          1,
+          2
+        ]
+      },
+      "clock_band": {
+        "graphics_center_mhz": 1710.0,
+        "graphics_tolerance": 0.025,
+        "memory_mhz": 9501.0
+      },
+      "temperature_c": {
+        "before": {
+          "min": 62.0,
+          "max": 64.0,
+          "median": 62.0
+        },
+        "after": {
+          "min": 62.0,
+          "max": 65.0,
+          "median": 64.0
+        }
+      },
+      "conditions_pass": true,
+      "stages": {
+        "sampling_delta_ms": {
+          "before_ms": 0.489472,
+          "after_ms": 0.49049599999999993,
+          "delta_ci95_ms": [
+            -5.551115123125783e-17,
+            0.0017919999999999048
+          ],
+          "verdict": "within-budget"
+        },
+        "voxelize_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "relight_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "filter_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "trace_ms": {
+          "before_ms": 0.803072,
+          "after_ms": 0.805632,
+          "delta_ci95_ms": [
+            -0.0012799999999999478,
+            0.006143999999999927
+          ],
+          "verdict": "within-budget"
+        },
+        "cache_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "irradiance_ms": {
+          "before_ms": 0.022528,
+          "after_ms": 0.025856,
+          "delta_ci95_ms": [
+            0.0025600000000000032,
+            0.0035840000000000004
+          ],
+          "verdict": "within-budget"
+        },
+        "visibility_ms": {
+          "before_ms": 0.023552,
+          "after_ms": 0.023552,
+          "delta_ci95_ms": [
+            0.0,
+            0.000512000000000002
+          ],
+          "verdict": "within-budget"
+        },
+        "upload_ms": {
+          "before_ms": 0.002048,
+          "after_ms": 0.002048,
+          "delta_ci95_ms": [
+            0.0,
+            0.00025599999999999993
+          ],
+          "verdict": "within-budget"
+        },
+        "repack_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "components_ms": {
+          "before_ms": 1.339648,
+          "after_ms": 1.377024,
+          "delta_ci95_ms": [
+            0.0002559999999995899,
+            0.07398399999999983
+          ],
+          "verdict": "inconclusive"
+        },
+        "net_gi_ms": {
+          "before_ms": 1.37088,
+          "after_ms": 1.382144,
+          "delta_ci95_ms": [
+            -0.013824000000000058,
+            0.043775999999999815
+          ],
+          "verdict": "within-budget"
+        }
+      }
+    },
+    {
+      "api": "dx12",
+      "method": "probes",
+      "mode": "mesh-motion",
+      "selected_pairs": {
+        "before": 96,
+        "after": 96
+      },
+      "runs": {
+        "before": [
+          0,
+          3
+        ],
+        "after": [
+          1,
+          2
+        ]
+      },
+      "clock_band": {
+        "graphics_center_mhz": 1710.0,
+        "graphics_tolerance": 0.025,
+        "memory_mhz": 9501.0
+      },
+      "temperature_c": {
+        "before": {
+          "min": 62.0,
+          "max": 64.0,
+          "median": 62.0
+        },
+        "after": {
+          "min": 62.0,
+          "max": 65.0,
+          "median": 63.0
+        }
+      },
+      "conditions_pass": true,
+      "stages": {
+        "sampling_delta_ms": {
+          "before_ms": 0.48998400000000003,
+          "after_ms": 0.49100799999999994,
+          "delta_ci95_ms": [
+            -1.1102230246251565e-16,
+            0.0017919999999999603
+          ],
+          "verdict": "within-budget"
+        },
+        "voxelize_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "relight_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "filter_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "trace_ms": {
+          "before_ms": 0.8,
+          "after_ms": 0.798208,
+          "delta_ci95_ms": [
+            -0.0033279999999999976,
+            0.0023039999999999727
+          ],
+          "verdict": "within-budget"
+        },
+        "cache_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "irradiance_ms": {
+          "before_ms": 0.022528,
+          "after_ms": 0.025856,
+          "delta_ci95_ms": [
+            0.0025600000000000032,
+            0.0035840000000000004
+          ],
+          "verdict": "within-budget"
+        },
+        "visibility_ms": {
+          "before_ms": 0.023552,
+          "after_ms": 0.023552,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "upload_ms": {
+          "before_ms": 0.002048,
+          "after_ms": 0.002048,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "repack_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "components_ms": {
+          "before_ms": 1.339648,
+          "after_ms": 1.3504,
+          "delta_ci95_ms": [
+            -0.014080000000000092,
+            0.04787200000000014
+          ],
+          "verdict": "within-budget"
+        },
+        "net_gi_ms": {
+          "before_ms": 1.3527040000000001,
+          "after_ms": 1.3578240000000001,
+          "delta_ci95_ms": [
+            -0.02099200000000012,
+            0.04556799999999983
+          ],
+          "verdict": "within-budget"
+        }
+      }
+    },
+    {
+      "api": "dx12",
+      "method": "probes",
+      "mode": "light",
+      "selected_pairs": {
+        "before": 96,
+        "after": 96
+      },
+      "runs": {
+        "before": [
+          0,
+          3
+        ],
+        "after": [
+          1,
+          2
+        ]
+      },
+      "clock_band": {
+        "graphics_center_mhz": 1710.0,
+        "graphics_tolerance": 0.025,
+        "memory_mhz": 9501.0
+      },
+      "temperature_c": {
+        "before": {
+          "min": 62.0,
+          "max": 64.0,
+          "median": 63.0
+        },
+        "after": {
+          "min": 62.0,
+          "max": 63.0,
+          "median": 62.5
+        }
+      },
+      "conditions_pass": true,
+      "stages": {
+        "sampling_delta_ms": {
+          "before_ms": 0.49024,
+          "after_ms": 0.49049600000000004,
+          "delta_ci95_ms": [
+            -0.0007679999999999909,
+            0.0007680000000000464
+          ],
+          "verdict": "within-budget"
+        },
+        "voxelize_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "relight_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "filter_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "trace_ms": {
+          "before_ms": 0.813312,
+          "after_ms": 0.80768,
+          "delta_ci95_ms": [
+            -0.01817599999999997,
+            0.008959999999999968
+          ],
+          "verdict": "within-budget"
+        },
+        "cache_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "irradiance_ms": {
+          "before_ms": 0.022528,
+          "after_ms": 0.022528,
+          "delta_ci95_ms": [
+            -0.0005119999999999986,
+            0.0005119999999999986
+          ],
+          "verdict": "within-budget"
+        },
+        "visibility_ms": {
+          "before_ms": 0.023552,
+          "after_ms": 0.023552,
+          "delta_ci95_ms": [
+            0.0,
+            0.00025600000000000275
+          ],
+          "verdict": "within-budget"
+        },
+        "upload_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "repack_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "components_ms": {
+          "before_ms": 1.377536,
+          "after_ms": 1.353728,
+          "delta_ci95_ms": [
+            -0.03891200000000028,
+            0.022528000000000103
+          ],
+          "verdict": "within-budget"
+        },
+        "net_gi_ms": {
+          "before_ms": 1.379584,
+          "after_ms": 1.35808,
+          "delta_ci95_ms": [
+            -0.04403200000000007,
+            -0.0017920000000000158
+          ],
+          "verdict": "within-budget"
+        }
+      }
+    },
+    {
+      "api": "dx12",
+      "method": "vct-probes",
+      "mode": "static",
+      "selected_pairs": {
+        "before": 96,
+        "after": 96
+      },
+      "runs": {
+        "before": [
+          0,
+          3
+        ],
+        "after": [
+          1,
+          2
+        ]
+      },
+      "clock_band": {
+        "graphics_center_mhz": 1710.0,
+        "graphics_tolerance": 0.025,
+        "memory_mhz": 9501.0
+      },
+      "temperature_c": {
+        "before": {
+          "min": 60.0,
+          "max": 62.0,
+          "median": 62.0
+        },
+        "after": {
+          "min": 62.0,
+          "max": 63.0,
+          "median": 63.0
+        }
+      },
+      "conditions_pass": true,
+      "stages": {
+        "sampling_delta_ms": {
+          "before_ms": 0.489728,
+          "after_ms": 0.489984,
+          "delta_ci95_ms": [
+            -0.0010239999999999139,
+            0.0010239999999999694
+          ],
+          "verdict": "within-budget"
+        },
+        "voxelize_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "relight_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "filter_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "trace_ms": {
+          "before_ms": 0.599296,
+          "after_ms": 0.599552,
+          "delta_ci95_ms": [
+            -0.0030720000000000747,
+            0.005888000000000004
+          ],
+          "verdict": "within-budget"
+        },
+        "cache_ms": {
+          "before_ms": 0.013312,
+          "after_ms": 0.013312,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "irradiance_ms": {
+          "before_ms": 0.023552,
+          "after_ms": 0.023552,
+          "delta_ci95_ms": [
+            -0.000512000000000002,
+            0.000512000000000002
+          ],
+          "verdict": "within-budget"
+        },
+        "visibility_ms": {
+          "before_ms": 0.023552,
+          "after_ms": 0.023039999999999998,
+          "delta_ci95_ms": [
+            -0.0007680000000000013,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "upload_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "repack_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "components_ms": {
+          "before_ms": 1.15328,
+          "after_ms": 1.16736,
+          "delta_ci95_ms": [
+            -0.0025600000000001177,
+            0.06630400000000014
+          ],
+          "verdict": "inconclusive"
+        },
+        "net_gi_ms": {
+          "before_ms": 1.154048,
+          "after_ms": 1.166592,
+          "delta_ci95_ms": [
+            -0.0043519999999999115,
+            0.06400000000000006
+          ],
+          "verdict": "inconclusive"
+        }
+      }
+    },
+    {
+      "api": "dx12",
+      "method": "vct-probes",
+      "mode": "small-motion",
+      "selected_pairs": {
+        "before": 89,
+        "after": 89
+      },
+      "runs": {
+        "before": [
+          0,
+          3
+        ],
+        "after": [
+          1,
+          2
+        ]
+      },
+      "clock_band": {
+        "graphics_center_mhz": 1710.0,
+        "graphics_tolerance": 0.025,
+        "memory_mhz": 9501.0
+      },
+      "temperature_c": {
+        "before": {
+          "min": 60.0,
+          "max": 62.0,
+          "median": 62.0
+        },
+        "after": {
+          "min": 62.0,
+          "max": 64.0,
+          "median": 62.0
+        }
+      },
+      "conditions_pass": true,
+      "stages": {
+        "sampling_delta_ms": {
+          "before_ms": 0.49049600000000004,
+          "after_ms": 0.49049600000000004,
+          "delta_ci95_ms": [
+            -0.0005119999999999569,
+            0.0010240000000000249
+          ],
+          "verdict": "within-budget"
+        },
+        "voxelize_ms": {
+          "before_ms": 0.08192,
+          "after_ms": 0.085504,
+          "delta_ci95_ms": [
+            0.002559999999999993,
+            0.0038399999999999823
+          ],
+          "verdict": "within-budget"
+        },
+        "relight_ms": {
+          "before_ms": 0.350976,
+          "after_ms": 0.35584,
+          "delta_ci95_ms": [
+            0.0005119999999999569,
+            0.007423999999999986
+          ],
+          "verdict": "within-budget"
+        },
+        "filter_ms": {
+          "before_ms": 0.018432,
+          "after_ms": 0.02048,
+          "delta_ci95_ms": [
+            0.002048000000000001,
+            0.0025599999999999998
+          ],
+          "verdict": "within-budget"
+        },
+        "trace_ms": {
+          "before_ms": 0.5862400000000001,
+          "after_ms": 0.580096,
+          "delta_ci95_ms": [
+            -0.014847999999999972,
+            0.0030719999999999636
+          ],
+          "verdict": "within-budget"
+        },
+        "cache_ms": {
+          "before_ms": 0.013312,
+          "after_ms": 0.013312,
+          "delta_ci95_ms": [
+            0.0,
+            0.0005120000000000003
+          ],
+          "verdict": "within-budget"
+        },
+        "irradiance_ms": {
+          "before_ms": 0.024064000000000002,
+          "after_ms": 0.024576,
+          "delta_ci95_ms": [
+            0.0,
+            0.0005119999999999986
+          ],
+          "verdict": "within-budget"
+        },
+        "visibility_ms": {
+          "before_ms": 0.023552,
+          "after_ms": 0.023552,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "upload_ms": {
+          "before_ms": 0.002048,
+          "after_ms": 0.002048,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "repack_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "components_ms": {
+          "before_ms": 1.5920640000000001,
+          "after_ms": 1.609216,
+          "delta_ci95_ms": [
+            0.008703999999999823,
+            0.02508800000000022
+          ],
+          "verdict": "within-budget"
+        },
+        "net_gi_ms": {
+          "before_ms": 1.597952,
+          "after_ms": 1.612544,
+          "delta_ci95_ms": [
+            0.0030719999999999636,
+            0.03430399999999989
+          ],
+          "verdict": "within-budget"
+        }
+      }
+    },
+    {
+      "api": "dx12",
+      "method": "vct-probes",
+      "mode": "mesh-motion",
+      "selected_pairs": {
+        "before": 83,
+        "after": 83
+      },
+      "runs": {
+        "before": [
+          0,
+          3
+        ],
+        "after": [
+          1,
+          2
+        ]
+      },
+      "clock_band": {
+        "graphics_center_mhz": 1747.5,
+        "graphics_tolerance": 0.025,
+        "memory_mhz": 9501.0
+      },
+      "temperature_c": {
+        "before": {
+          "min": 59.0,
+          "max": 63.0,
+          "median": 60.0
+        },
+        "after": {
+          "min": 62.0,
+          "max": 67.0,
+          "median": 62.0
+        }
+      },
+      "conditions_pass": true,
+      "stages": {
+        "sampling_delta_ms": {
+          "before_ms": 0.489984,
+          "after_ms": 0.491008,
+          "delta_ci95_ms": [
+            -0.004351999999999967,
+            0.12902400000000003
+          ],
+          "verdict": "inconclusive"
+        },
+        "voxelize_ms": {
+          "before_ms": 1.788928,
+          "after_ms": 1.7927680000000001,
+          "delta_ci95_ms": [
+            -0.023552000000000017,
+            0.022015999999999813
+          ],
+          "verdict": "within-budget"
+        },
+        "relight_ms": {
+          "before_ms": 0.339456,
+          "after_ms": 0.357376,
+          "delta_ci95_ms": [
+            0.007168000000000063,
+            0.02099200000000001
+          ],
+          "verdict": "inconclusive"
+        },
+        "filter_ms": {
+          "before_ms": 0.018432,
+          "after_ms": 0.02048,
+          "delta_ci95_ms": [
+            0.002048000000000001,
+            0.067072
+          ],
+          "verdict": "inconclusive"
+        },
+        "trace_ms": {
+          "before_ms": 0.581888,
+          "after_ms": 0.5816319999999999,
+          "delta_ci95_ms": [
+            -0.009983999999999993,
+            0.005120000000000013
+          ],
+          "verdict": "within-budget"
+        },
+        "cache_ms": {
+          "before_ms": 0.013312,
+          "after_ms": 0.013312,
+          "delta_ci95_ms": [
+            -0.0005120000000000003,
+            0.0005120000000000003
+          ],
+          "verdict": "within-budget"
+        },
+        "irradiance_ms": {
+          "before_ms": 0.023552,
+          "after_ms": 0.023552,
+          "delta_ci95_ms": [
+            -0.000512000000000002,
+            0.00025600000000000275
+          ],
+          "verdict": "within-budget"
+        },
+        "visibility_ms": {
+          "before_ms": 0.023552,
+          "after_ms": 0.023552,
+          "delta_ci95_ms": [
+            -0.00025600000000000275,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "upload_ms": {
+          "before_ms": 0.002048,
+          "after_ms": 0.002048,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "repack_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "components_ms": {
+          "before_ms": 3.316224,
+          "after_ms": 3.469056,
+          "delta_ci95_ms": [
+            0.06809600000000016,
+            0.3412480000000002
+          ],
+          "verdict": "inconclusive"
+        },
+        "net_gi_ms": {
+          "before_ms": 3.3105919999999998,
+          "after_ms": 3.49824,
+          "delta_ci95_ms": [
+            0.12185600000000019,
+            0.34406400000000037
+          ],
+          "verdict": "inconclusive"
+        }
+      }
+    },
+    {
+      "api": "dx12",
+      "method": "vct-probes",
+      "mode": "light",
+      "selected_pairs": {
+        "before": 96,
+        "after": 96
+      },
+      "runs": {
+        "before": [
+          0,
+          3
+        ],
+        "after": [
+          1,
+          2
+        ]
+      },
+      "clock_band": {
+        "graphics_center_mhz": 1710.0,
+        "graphics_tolerance": 0.025,
+        "memory_mhz": 9501.0
+      },
+      "temperature_c": {
+        "before": {
+          "min": 59.0,
+          "max": 63.0,
+          "median": 63.0
+        },
+        "after": {
+          "min": 62.0,
+          "max": 65.0,
+          "median": 62.0
+        }
+      },
+      "conditions_pass": true,
+      "stages": {
+        "sampling_delta_ms": {
+          "before_ms": 0.491776,
+          "after_ms": 0.49203199999999997,
+          "delta_ci95_ms": [
+            -0.0005119999999999569,
+            0.0015360000000000928
+          ],
+          "verdict": "within-budget"
+        },
+        "voxelize_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "relight_ms": {
+          "before_ms": 0.377344,
+          "after_ms": 0.379392,
+          "delta_ci95_ms": [
+            -0.0025600000000000067,
+            0.006655999999999995
+          ],
+          "verdict": "within-budget"
+        },
+        "filter_ms": {
+          "before_ms": 0.018688000000000003,
+          "after_ms": 0.019200000000000002,
+          "delta_ci95_ms": [
+            -0.0007679999999999979,
+            0.0010240000000000006
+          ],
+          "verdict": "within-budget"
+        },
+        "trace_ms": {
+          "before_ms": 0.5683199999999999,
+          "after_ms": 0.568832,
+          "delta_ci95_ms": [
+            -0.006144000000000038,
+            0.00563199999999997
+          ],
+          "verdict": "within-budget"
+        },
+        "cache_ms": {
+          "before_ms": 0.013312,
+          "after_ms": 0.012544,
+          "delta_ci95_ms": [
+            -0.0010239999999999989,
+            0.0007679999999999996
+          ],
+          "verdict": "within-budget"
+        },
+        "irradiance_ms": {
+          "before_ms": 0.023552,
+          "after_ms": 0.024064000000000002,
+          "delta_ci95_ms": [
+            0.0,
+            0.000512000000000002
+          ],
+          "verdict": "within-budget"
+        },
+        "visibility_ms": {
+          "before_ms": 0.023552,
+          "after_ms": 0.023552,
+          "delta_ci95_ms": [
+            -0.000512000000000002,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "upload_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "repack_ms": {
+          "before_ms": 0.0,
+          "after_ms": 0.0,
+          "delta_ci95_ms": [
+            0.0,
+            0.0
+          ],
+          "verdict": "within-budget"
+        },
+        "components_ms": {
+          "before_ms": 1.529344,
+          "after_ms": 1.545472,
+          "delta_ci95_ms": [
+            -0.006399999999999961,
+            0.04377600000000026
+          ],
+          "verdict": "within-budget"
+        },
+        "net_gi_ms": {
+          "before_ms": 1.5334400000000001,
+          "after_ms": 1.577728,
+          "delta_ci95_ms": [
+            0.01664000000000021,
+            0.09983999999999993
+          ],
+          "verdict": "inconclusive"
+        }
+      }
+    }
+  ],
+  "local_evidence": {
+    "project": "cmake-build-debug/tests/sponza-gi",
+    "history": "cmake-build-debug/gi-review-history/2026-12-05/add-aurora-dynamic-gi",
+    "files_preserved": 388,
+    "complete_history_manifest": "cmake-build-debug/gi-review-history/2026-12-05/pre-cleanup-manifest.json",
+    "sha256": {
+      "evidence/p2-sponza-ab/runs.zip": "86c871f0c292d5fa01849d4115465b388461c2812d0a296788fe03b188c4f590",
+      "evidence/p2-sponza-ab/scripts.zip": "d38a56087a9dd65b397bba29d86af1514087654da75e0b8521cfc0b8d7f77ac7",
+      "evidence/p2-sponza-ab/source-manifest.json": "49f29e4fc88f39086d1de7cd345f606e86d0514bb9f8fe6b8bf4624538afd828",
+      "evidence/p2-sponza-ab/p2-stable-comparison.json": "f698ed467b04d80599fbd0cb572ed9aa6ce30f08f154bb2086141ff1ee06c1d5",
+      "evidence/p2-sponza-ab/p2-final-comparison.json": "75ed4831f85d5e21d7940f641db694e9817d8d4d489fe6ce8bfcbfa8e5de22ac"
+    }
+  },
+  "single_frame_examples": [
+    {
+      "api": "vulkan",
+      "method": "vct",
+      "run": "r1-after",
+      "mode": "small-motion",
+      "pair": 0,
+      "frames": {
+        "no-sampling": {
+          "mode": "small-motion",
+          "pair": 0,
+          "state": "no-sampling",
+          "sequence": 731,
+          "begin_ms": 1796317569701,
+          "end_ms": 1796317569708,
+          "total_ms": 0.5864,
+          "opaque_ms": 0.182272,
+          "voxelize_ms": 0.089056,
+          "relight_ms": 0.263168,
+          "filter_ms": 0.024576,
+          "upload_ms": 0.003968,
+          "repack_ms": 0.0,
+          "upload_copies": 2,
+          "repack_copies": 0,
+          "trace_ms": 0.0,
+          "irradiance_ms": 0.0,
+          "visibility_ms": 0.0,
+          "cache_ms": 0.0,
+          "upload_bytes": 32,
+          "repack_bytes": 0
+        },
+        "on": {
+          "mode": "small-motion",
+          "pair": 0,
+          "state": "on",
+          "sequence": 735,
+          "begin_ms": 1796317569755,
+          "end_ms": 1796317569767,
+          "total_ms": 3.65008,
+          "opaque_ms": 3.243008,
+          "voxelize_ms": 0.089728,
+          "relight_ms": 0.265216,
+          "filter_ms": 0.024576,
+          "upload_ms": 0.004288,
+          "repack_ms": 0.0,
+          "upload_copies": 2,
+          "repack_copies": 0,
+          "trace_ms": 0.0,
+          "irradiance_ms": 0.0,
+          "visibility_ms": 0.0,
+          "cache_ms": 0.0,
+          "upload_bytes": 32,
+          "repack_bytes": 0
+        },
+        "off": {
+          "mode": "small-motion",
+          "pair": 0,
+          "state": "off",
+          "sequence": 739,
+          "begin_ms": 1796317569815,
+          "end_ms": 1796317569823,
+          "total_ms": 0.205504,
+          "opaque_ms": 0.182272,
+          "voxelize_ms": 0.0,
+          "relight_ms": 0.0,
+          "filter_ms": 0.0,
+          "upload_ms": 0.0,
+          "repack_ms": 0.0,
+          "upload_copies": 0,
+          "repack_copies": 0,
+          "trace_ms": 0.0,
+          "irradiance_ms": 0.0,
+          "visibility_ms": 0.0,
+          "cache_ms": 0.0,
+          "upload_bytes": 0,
+          "repack_bytes": 0
+        }
+      },
+      "sampling_delta_ms": 3.0607360000000003,
+      "components_ms": 3.444544,
+      "net_gi_ms": 3.444576,
+      "residual_ms": 3.2000000000032e-05
+    },
+    {
+      "api": "dx12",
+      "method": "vct",
+      "run": "r1-after",
+      "mode": "small-motion",
+      "pair": 0,
+      "frames": {
+        "no-sampling": {
+          "mode": "small-motion",
+          "pair": 0,
+          "state": "no-sampling",
+          "sequence": 731,
+          "begin_ms": 1796317918751,
+          "end_ms": 1796317918781,
+          "total_ms": 0.743424,
+          "opaque_ms": 0.23552,
+          "voxelize_ms": 0.084992,
+          "relight_ms": 0.380928,
+          "filter_ms": 0.021504,
+          "upload_ms": 0.002048,
+          "repack_ms": 0.0,
+          "upload_copies": 2,
+          "repack_copies": 0,
+          "trace_ms": 0.0,
+          "irradiance_ms": 0.0,
+          "visibility_ms": 0.0,
+          "cache_ms": 0.0,
+          "upload_bytes": 32,
+          "repack_bytes": 0
+        },
+        "on": {
+          "mode": "small-motion",
+          "pair": 0,
+          "state": "on",
+          "sequence": 735,
+          "begin_ms": 1796317918871,
+          "end_ms": 1796317918902,
+          "total_ms": 4.163584,
+          "opaque_ms": 3.67104,
+          "voxelize_ms": 0.084992,
+          "relight_ms": 0.365568,
+          "filter_ms": 0.021504,
+          "upload_ms": 0.002048,
+          "repack_ms": 0.0,
+          "upload_copies": 2,
+          "repack_copies": 0,
+          "trace_ms": 0.0,
+          "irradiance_ms": 0.0,
+          "visibility_ms": 0.0,
+          "cache_ms": 0.0,
+          "upload_bytes": 32,
+          "repack_bytes": 0
+        },
+        "off": {
+          "mode": "small-motion",
+          "pair": 0,
+          "state": "off",
+          "sequence": 739,
+          "begin_ms": 1796317918993,
+          "end_ms": 1796317919023,
+          "total_ms": 0.259072,
+          "opaque_ms": 0.238592,
+          "voxelize_ms": 0.0,
+          "relight_ms": 0.0,
+          "filter_ms": 0.0,
+          "upload_ms": 0.0,
+          "repack_ms": 0.0,
+          "upload_copies": 0,
+          "repack_copies": 0,
+          "trace_ms": 0.0,
+          "irradiance_ms": 0.0,
+          "visibility_ms": 0.0,
+          "cache_ms": 0.0,
+          "upload_bytes": 0,
+          "repack_bytes": 0
+        }
+      },
+      "sampling_delta_ms": 3.43552,
+      "components_ms": 3.9096319999999998,
+      "net_gi_ms": 3.904512,
+      "residual_ms": -0.005119999999999791
+    }
+  ],
+  "mesh_copy_examples_after": [
+    {
+      "api": "vulkan",
+      "samples": 4,
+      "validation": true,
+      "use_for_regression_verdict": false,
+      "upload_ms_median": 0.016912,
+      "repack_ms_median": 0.178576
+    },
+    {
+      "api": "dx12",
+      "samples": 4,
+      "validation": true,
+      "use_for_regression_verdict": false,
+      "upload_ms_median": 0.060927999999999996,
+      "repack_ms_median": 0.228352
+    }
+  ],
+  "cleanup_verification": {
+    "date": "2026-12-06",
+    "scope": "Existing Pipeline files only: GPU allocation helper, VCT image output, centralized sampling bindings and direct includes.",
+    "source_changes": {
+      "engine/aurora/pipeline/src/SceneGiRenderer.cpp": {
+        "before_sha256": "56cc7b3f9f06757d7f3977c84518f3b59f39f16c1e769800a3d5c873113a42cb",
+        "after_sha256": "cc9e2211eea5daa9dacd6473de56396f5c454af719794726d59496fbaa4cbc63"
+      },
+      "engine/aurora/pipeline/src/SceneGiRenderer.h": {
+        "before_sha256": "e0600f171bffadd103d6962c65d0d1342ff1e3416652cc7541746290975ddc33",
+        "after_sha256": "52966eac36e50a135af9c9cd1a8d89290a88ac6942b608e8a96cee88702d9114"
+      },
+      "engine/aurora/pipeline/src/SceneVctRenderer.cpp": {
+        "before_sha256": "a745bce7f58dd688f0f003d9fbf605822e40503eb7d1073714e6d7e639dfa8bb",
+        "after_sha256": "d5b1b877963216916ef8503d7a5664ad85b26e0a75525950cde34f042cea237a"
+      },
+      "engine/aurora/pipeline/src/SceneVctRenderer.h": {
+        "before_sha256": "1d84b6f834d8b5ebb2c07d12d1081080006087458efda69f6f3c8fcf892b44c7",
+        "after_sha256": "374bbe15f3d9398e60dc0268630dba85ce6fe8de070dc960657f8e8cc3ca2769"
+      },
+      "engine/aurora/pipeline/test/SceneGiTest.cpp": {
+        "before_sha256": "a43f36dcaa9db06b66d6e3672c2373ca49af35b054a3bdf0222d66a403ccdda9",
+        "after_sha256": "0ba2002dfbd8640d3e97ecdc6d75e03a772a583b896559814b49d18f41d0a101"
+      }
+    },
+    "release_build": {
+      "status": "passed",
+      "targets": [
+        "Aurora.Pipeline.Static",
+        "Aurora.PipelineTest",
+        "Aurora.Renderer.ResourceTest",
+        "Aurora.Renderer.GpuSubmissionTest",
+        "Aurora.Render"
+      ]
+    },
+    "pipeline": {
+      "passed": 92,
+      "skipped": 1,
+      "failures": 0,
+      "errors": 0
+    },
+    "resources": {
+      "passed": 46,
+      "skipped": 0,
+      "failures": 0,
+      "errors": 0
+    },
+    "native_vulkan_dx12": {
+      "passed": 24,
+      "skipped": 0,
+      "failures": 0,
+      "errors": 0
+    },
+    "sponza": {
+      "native_runs": 2,
+      "pixel_identical_pairs": 32,
+      "max_8bit_channel_difference": 0,
+      "baseline": "vct-{api}-p2-final-after",
+      "current": "vct-{api}-cleanup-final",
+      "identical_incremental_work_records": {
+        "vulkan_GI_GPU_UPLOAD": 1799,
+        "vulkan_VCT_UPDATE": 565,
+        "dx12_GI_GPU_UPLOAD": 1799,
+        "dx12_VCT_UPDATE": 565
+      }
+    },
+    "executable_sha256": "d04dcb5095bae580a5effacd14de2bb5772bb31c492be02318a8a555982d6205",
+    "fixture_sha256": "2b3145d23d24fa2a511d6dcf18a1a818d2dfbaf982e5ef22676776dbe9147d3b",
+    "protected_graph_rhi_shader_files_unchanged": 264,
+    "clang_format": "passed",
+    "openspec_strict": "passed",
+    "new_target_or_module": false,
+    "new_controlled_gpu_performance_ab": false,
+    "performance_note": "GPU A/B values above remain the 2026-12-04 measurements of their recorded source hashes; this cleanup reran functional/image checks only.",
+    "local_evidence": "cmake-build-debug/gi-final-cleanup",
+    "commit_performed": false,
+    "archive_performed": false
+  }
+}

@@ -18,6 +18,7 @@ sky_add_library(TARGET Aurora.Assets.Static STATIC
         include
     LINK_LIBS
         Aurora.Core.Static
+        Aurora.Pipeline.Static
         Animation.Assets.Static
         Framework
         Core

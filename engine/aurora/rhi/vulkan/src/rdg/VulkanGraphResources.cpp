@@ -84,8 +84,11 @@ namespace sky::aurora {
         info.pImageMemoryBarriers     = images.data();
         fn.vkCmdPipelineBarrier2(command, &info);
     }
-    void VulkanTransferStep::Encode(const VulkanDeviceFunctions &fn, VkCommandBuffer command) const noexcept
+    void VulkanTransferStep::Encode(const VulkanDeviceFunctions &fn, VkCommandBuffer command, VkQueryPool pool) const noexcept
     {
+        const bool profiled = pool && profilePass != UINT32_MAX;
+        if (profiled)
+            fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, 2 + 2 * profilePass);
         before.Encode(fn, command);
         if (!image)
             fn.vkCmdCopyBuffer(command, source, destination, 1, &bufferRegion);
@@ -93,6 +96,8 @@ namespace sky::aurora {
             fn.vkCmdCopyBufferToImage(command, source, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &imageRegion);
         else
             fn.vkCmdCopyImageToBuffer(command, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, destination, 1, &imageRegion);
+        if (profiled)
+            fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, 3 + 2 * profilePass);
     }
     std::optional<FrameError> VulkanGraphResources::Resolve(const FrameGraphAnalysis &analysis)
     {
@@ -647,7 +652,7 @@ namespace sky::aurora {
             step.indirect         = resources.buffers[arguments.buffer.index]->GetNativeHandle();
             step.indirectOffset   = arguments.offset;
         }
-        step.layout  = shader->GetPipelineLayout();
+        step.layout   = shader->GetPipelineLayout();
         auto pipeline = device.GetFrameComputePipelineCache().Acquire(
             FrameComputePipelineKey{pass.shader, lease.context.deviceEpoch}, [&]() -> std::variant<FrameError, CounterPtr<ComputePipeline>> {
                 CounterPtr<VulkanComputePipeline> created(new VulkanComputePipeline(device));

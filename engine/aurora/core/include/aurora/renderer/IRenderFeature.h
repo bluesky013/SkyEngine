@@ -203,7 +203,12 @@ namespace sky::aurora {
             return FrameOperationComplete{};
         }
         virtual FrameOperationResult BuildFrame(FrameGraphBuildContext &, const FrameExtensionPayload &) = 0;
-        virtual bool                 SupportsSceneExtensions() const
+        // Coordinator notification of accepted submission, not GPU completion. Rejected frames receive no notification.
+        virtual void OnFrameSubmitted(uint64_t sequence)
+        {
+            (void)sequence;
+        }
+        virtual bool SupportsSceneExtensions() const
         {
             return false;
         }

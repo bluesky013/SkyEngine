@@ -129,6 +129,7 @@ namespace sky::aurora {
         std::vector<uint8_t>           bytes;
         std::vector<ViewportId>        outputs;
         std::vector<RenderResourceKey> resources;
+        bool                           requireSceneGeometry = false;
     };
 
     struct RegisterRenderFeature {

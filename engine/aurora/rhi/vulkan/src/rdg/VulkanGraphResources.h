@@ -27,7 +27,8 @@ namespace sky::aurora {
         VkImage           image       = VK_NULL_HANDLE;
         VkBufferCopy      bufferRegion{};
         VkBufferImageCopy imageRegion{};
-        void              Encode(const VulkanDeviceFunctions &, VkCommandBuffer) const noexcept;
+        uint32_t          profilePass = UINT32_MAX;
+        void              Encode(const VulkanDeviceFunctions &, VkCommandBuffer, VkQueryPool = VK_NULL_HANDLE) const noexcept;
     };
     struct VulkanDescriptorSet {
         uint32_t              set        = 0;
@@ -60,7 +61,7 @@ namespace sky::aurora {
         VkDeviceSize                                       indirectOffset    = 0;
         uint32_t                                           indirectDrawCount = 0;
         uint32_t                                           indirectStride    = 0;
-        VkPipelineLayout                                   layout = VK_NULL_HANDLE;
+        VkPipelineLayout                                   layout            = VK_NULL_HANDLE;
         std::vector<VulkanDescriptorSet>                   sets;
         std::vector<std::shared_ptr<VulkanGraphImageView>> views;
     };

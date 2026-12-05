@@ -16,6 +16,7 @@
 #include <functional>
 #include <limits>
 #include <numeric>
+#include <span>
 #include <vector>
 
 namespace sky {
@@ -127,6 +128,16 @@ namespace sky {
         uint32_t GetNodeCount() const
         {
             return static_cast<uint32_t>(nodes_.size());
+        }
+
+        // Leaf ranges address this reordered element view; both views expire on rebuild.
+        std::span<const BvhNode> GetNodes() const
+        {
+            return nodes_;
+        }
+        std::span<const T> GetElements() const
+        {
+            return elements_;
         }
 
         size_t GetMemoryUsage() const

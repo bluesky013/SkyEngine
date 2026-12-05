@@ -9,6 +9,7 @@
 #define AURORA_MEDIUM_CLOUD_OPTICAL_TEXTURE gCloudOpticalDepth
 #include <aurora/MediumTransport.slang>
 #include <aurora/materials/SurfaceLighting.slang>
+#include <aurora/pipeline/SceneGiCommon.slang>
 #if SKINNED
 #include <aurora/materials/Skinning.slangh>
 #endif
@@ -91,6 +92,10 @@ float4 ShadeLitSurface(float3 worldPosition, float3 normal, float4 tint, float r
     float3 diffuse = gDiffuseIrradiance.SampleLevel(gEnvironmentSampler, EnvironmentUv(normal), 0).rgb * environmentIntensity;
     float incidentDiffuseTransmission = dynamicEnvironment ? 1.0 : SURFACE_DIFFUSE_AVERAGE_TRANSMISSION;
     float3 radiance = diffuse * baseColor * (1.0 - metallic) * SurfaceDiffuseTransmission(NoV) * incidentDiffuseTransmission;
+    float3 indirect = SampleSceneGi(worldPosition, normal) * baseColor * (1.0 - metallic) * SurfaceDiffuseTransmission(NoV)
+        * SURFACE_DIFFUSE_AVERAGE_TRANSMISSION;
+    if (gSceneGi.controls.w > 0.5) return float4(indirect, tint.a);
+    radiance += indirect;
     for (uint i = 0; i < (uint)gSceneLighting.lightCount.x; ++i) {
         float kind = gSceneLighting.directions[i].w;
         float3 delta = gSceneLighting.positions[i].xyz - worldPosition;

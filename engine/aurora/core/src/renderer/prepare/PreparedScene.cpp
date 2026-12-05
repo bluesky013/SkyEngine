@@ -20,7 +20,7 @@ namespace sky::aurora {
             return {entity.scene.index, entity.scene.generation, entity.entity.index, entity.entity.generation, slot};
         }
         using Bindings          = std::map<BindingKey, ResolvedResourceBinding>;
-        constexpr uint64_t DRAW = 1, LIGHT = 2, SHADOW_CASTER = 3;
+        constexpr uint64_t DRAW = 1, LIGHT = 2, SHADOW_CASTER = 3, GEOMETRY = 4, SCENE_LIGHT = 5;
 
         bool Finite(const AABB &b)
         {
@@ -112,6 +112,7 @@ namespace sky::aurora {
         void ExtractView(const FrozenPrepareContext                           &context,
                          const ViewDesc                                       &view,
                          const Matrix4                                        &clip,
+                         bool                                                  sceneGeometry,
                          const std::map<const RenderSkinningData *, uint32_t> &skinning)
         {
             context.Read<RenderObjectData>(view.scene).ForEach([&](RenderEntityId id, const RenderObjectData &data) {
@@ -124,6 +125,8 @@ namespace sky::aurora {
                     return;
                 const Vector3 position{object.world.v[12], object.world.v[13], object.world.v[14]};
                 const auto   &light = object.properties.light;
+                if (sceneGeometry && light.intensity > 0 && (light.kind == RenderLightKind::DIRECTIONAL || object.lightBounds))
+                    Emit(context, SCENE_LIGHT, PreparedPointLight{{view.scene, id}, position, light});
                 if ((light.kind == RenderLightKind::DIRECTIONAL && light.intensity > 0) || (object.lightBounds && Visible(*object.lightBounds, clip)))
                     Emit(context, LIGHT, PreparedPointLight{{view.scene, id}, position, light});
                 if (!object.selectedMesh || !object.selectedMaterial || !(object.properties.tags & view.drawTags))
@@ -154,6 +157,11 @@ namespace sky::aurora {
                 }
                 if (object.properties.castShadow)
                     Emit(context, SHADOW_CASTER, draw);
+                if (sceneGeometry) {
+                    auto geometry = draw;
+                    geometry.lod  = 0;
+                    Emit(context, GEOMETRY, geometry);
+                }
                 if (!object.worldBounds || Visible(*object.worldBounds, clip))
                     Emit(context, DRAW, draw);
             });
@@ -175,8 +183,9 @@ namespace sky::aurora {
 
     std::variant<RendererError, PreparedSceneProgram> BuildPreparedSceneProgram(const FrozenCpuFrame                                       &frame,
                                                                                 std::shared_ptr<const std::vector<ResolvedResourceBinding>> resources,
-                                                                                size_t                   rowsPerChunk,
-                                                                                std::span<const SceneId> paused)
+                                                                                size_t                      rowsPerChunk,
+                                                                                std::span<const SceneId>    paused,
+                                                                                std::span<const ViewportId> geometryOutputs)
     {
         if (!resources || !rowsPerChunk || rowsPerChunk > 65536)
             return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Invalid scene preparation inputs or chunk size"};
@@ -197,6 +206,7 @@ namespace sky::aurora {
             SceneId                 scene;
             std::optional<ViewDesc> view;
             Matrix4                 clip;
+            bool                    sceneGeometry = false;
         };
         std::vector<Work>                              work;
         std::map<const RenderSkinningData *, uint32_t> skinning;
@@ -227,20 +237,24 @@ namespace sky::aurora {
             system.after    = {producers.at({view.desc.scene.index, view.desc.scene.generation})};
             program.work.systems.push_back(std::move(system));
             program.work.partitions.push_back({id, view.desc.scene, rowsPerChunk});
-            program.work.outputs.push_back({id, rowsPerChunk * 3, rowsPerChunk * (2 * sizeof(PreparedDrawPacket) + sizeof(PreparedPointLight)), 0});
+            const bool   geometry = std::ranges::find(geometryOutputs, view.desc.output) != geometryOutputs.end();
+            const size_t records  = geometry ? 5 : 3;
+            const size_t bytes    = geometry ? 3 * sizeof(PreparedDrawPacket) + 2 * sizeof(PreparedPointLight)
+                                             : 2 * sizeof(PreparedDrawPacket) + sizeof(PreparedPointLight);
+            program.work.outputs.push_back({id, rowsPerChunk * records, rowsPerChunk * bytes, 0});
             program.frame.views.push_back({view.id, view.desc, input.sceneRevision, {}});
             program.frame.views.back().skinning = frame.Skinning();
             program.viewSystems.push_back(id);
             const auto clip = view.desc.projection * view.desc.view;
             if (!std::all_of(std::begin(clip.v), std::end(clip.v), [](float v) { return std::isfinite(v); }))
                 return RendererError{RendererErrorCode::INVALID_ARGUMENT, "View projection overflows"};
-            work.push_back({view.desc.scene, view.desc, clip});
+            work.push_back({view.desc.scene, view.desc, clip, geometry});
         }
         program.work.kernel = [work = std::move(work), bindings = std::move(bindings),
                                skinning = std::move(skinning)](const FrozenPrepareContext &context) {
             const auto &item = work[context.Id() - 1];
             if (item.view)
-                ExtractView(context, *item.view, item.clip, skinning);
+                ExtractView(context, *item.view, item.clip, item.sceneGeometry, skinning);
             else
                 PrepareScene(context, item.scene, *bindings);
         };
@@ -261,14 +275,15 @@ namespace sky::aurora {
                     return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Unknown view output producer"};
                 auto      &view  = frame->views[it - program.viewSystems.begin()];
                 const auto bytes = result.products->Read(record);
-                if ((record.channel == DRAW || record.channel == SHADOW_CASTER) && bytes.size() == sizeof(PreparedDrawPacket)) {
+                if ((record.channel == DRAW || record.channel == SHADOW_CASTER || record.channel == GEOMETRY) &&
+                    bytes.size() == sizeof(PreparedDrawPacket)) {
                     PreparedDrawPacket draw;
                     std::memcpy(&draw, bytes.data(), bytes.size());
-                    (record.channel == DRAW ? view.draws : view.shadowCasters).push_back(draw);
-                } else if (record.channel == LIGHT && bytes.size() == sizeof(PreparedPointLight)) {
+                    (record.channel == DRAW ? view.draws : record.channel == SHADOW_CASTER ? view.shadowCasters : view.sceneGeometry).push_back(draw);
+                } else if ((record.channel == LIGHT || record.channel == SCENE_LIGHT) && bytes.size() == sizeof(PreparedPointLight)) {
                     PreparedPointLight light;
                     std::memcpy(&light, bytes.data(), bytes.size());
-                    view.lights.push_back(light);
+                    (record.channel == LIGHT ? view.lights : view.sceneLights).push_back(light);
                 } else {
                     return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Invalid view output schema"};
                 }
@@ -277,6 +292,9 @@ namespace sky::aurora {
         for (auto &view : frame->views) {
             std::sort(view.draws.begin(), view.draws.end(), DrawLess);
             std::sort(view.shadowCasters.begin(), view.shadowCasters.end(), DrawLess);
+            std::sort(view.sceneGeometry.begin(), view.sceneGeometry.end(), DrawLess);
+            std::sort(view.sceneLights.begin(), view.sceneLights.end(),
+                      [](const auto &a, const auto &b) { return EntityOrder(a.entity) < EntityOrder(b.entity); });
             std::sort(view.lights.begin(), view.lights.end(),
                       [](const auto &a, const auto &b) { return EntityOrder(a.entity) < EntityOrder(b.entity); });
         }

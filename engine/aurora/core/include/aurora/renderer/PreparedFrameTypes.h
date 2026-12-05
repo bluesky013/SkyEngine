@@ -5,6 +5,7 @@
 #include <memory>
 
 namespace sky::aurora {
+    class ISceneGeometryResolver;
 
     // Freeze exact bindings/fallbacks before prepare and pin their versions in provider caches.
     // Finalize must not replace the mesh used for bounds/culling.
@@ -35,9 +36,11 @@ namespace sky::aurora {
         std::vector<PreparedPointLight>                                               lights;
         std::vector<PreparedDrawPacket>                                               shadowCasters;
         std::shared_ptr<const std::vector<std::shared_ptr<const RenderSkinningData>>> skinning;
+        std::vector<PreparedDrawPacket>                                               sceneGeometry;
+        std::vector<PreparedPointLight>                                               sceneLights;
     };
 
-    enum class PreparedDrawList : uint8_t { VISIBLE, SHADOW_CASTERS };
+    enum class PreparedDrawList : uint8_t { VISIBLE, SHADOW_CASTERS, END };
 
     // Geometry and typed material values are owned until the frame retires.
     struct ResolvedRasterDraw {
@@ -78,6 +81,7 @@ namespace sky::aurora {
         DeviceFrameLease                       lease;
         std::vector<FrameOutputInfo>           outputs;
         std::vector<SceneRenderExtensionInput> sceneExtensions;
+        std::shared_ptr<const ISceneGeometryResolver> sceneGeometry;
     };
 
 } // namespace sky::aurora

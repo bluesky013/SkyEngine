@@ -10,6 +10,7 @@
 #include "SceneBatch.h"
 #include "SceneEnvironmentPass.h"
 #include "SceneEnvironmentRenderer.h"
+#include "SceneGiRenderer.h"
 #include "SceneHighlightRenderer.h"
 #include "SceneLightingPass.h"
 #include "SceneSurfaceBatch.h"
@@ -411,6 +412,10 @@ namespace sky::aurora {
                 const auto &settings = input.settings;
                 if (auto error = ValidateSceneExposure(settings))
                     return error;
+                if (auto error = ValidateSceneGi(settings.gi))
+                    return error;
+                if (payload.requireSceneGeometry != (settings.gi.enabled != 0))
+                    return RendererError{RendererErrorCode::INVALID_ARGUMENT, "GI requires matching scene geometry extraction"};
                 if (!std::isfinite(settings.environmentIntensity) || settings.environmentIntensity < 0 || settings.environmentIntensity > 64) {
                     return RendererError{.code    = RendererErrorCode::INVALID_ARGUMENT,
                                          .message = "Environment intensity must be finite and between 0 and 64"};
@@ -439,7 +444,9 @@ namespace sky::aurora {
                 PipelineLayout();
                 if (!pipelineReady)
                     return FrameError{FrameErrorCode::INVALID_ARGUMENT, pipelineError};
-                bool hdr = false, highlight = false, authoredSpecular = false;
+                bool                          hdr = false, highlight = false, authoredSpecular = false;
+                std::vector<ViewportId>       giOutputs;
+                SceneGiRenderer::Requirements giRequirements;
                 for (const auto &payload : context.GetInputs().prepared->extensions) {
                     if (payload.feature != name)
                         continue;
@@ -448,11 +455,20 @@ namespace sky::aurora {
                     } else if (payload.bytes.size() == sizeof(SceneInput)) {
                         SceneInput input;
                         std::memcpy(&input, payload.bytes.data(), sizeof(input));
-                        hdr              = hdr || input.settings.hdr != 0;
+                        hdr = hdr || input.settings.hdr != 0;
+                        if (input.settings.gi.enabled) {
+                            giOutputs.insert(giOutputs.end(), payload.outputs.begin(), payload.outputs.end());
+                            giRequirements.probes |= input.settings.gi.method == SceneGiMethod::PROBES;
+                            giRequirements.vct |= input.settings.gi.method == SceneGiMethod::VCT;
+                            giRequirements.cachedVct |= input.settings.gi.method == SceneGiMethod::VCT_PROBES;
+                        }
                         authoredSpecular = authoredSpecular || (input.settings.environmentEnabled && input.images[1] != 0);
                     }
                 }
                 auto toneMap = toneMapShader;
+                if (const auto result = giRenderer.Prepare(context, *sources, products.Get(), giOutputs, giRequirements);
+                    std::holds_alternative<FrameError>(result))
+                    return result;
                 if (hdr && !toneMap) {
                     auto created = CreateSceneShader(context, sources.get(), products.Get(), info.backend, "aurora/pipeline/ToneMap.slang");
                     if (const auto *error = std::get_if<FrameError>(&created))
@@ -587,7 +603,11 @@ namespace sky::aurora {
                 const auto          &mediumLighting = std::get<SceneMediumLightingResources>(lightingResources);
                 PassResourceBindings lighting(shared::GetSceneLightingPassReflection());
                 PassResourceBindings environment(shared::GetSceneEnvironmentPassReflection());
-                const auto           lit = std::ranges::find_if(draws, [](const auto &draw) {
+                PassResourceBindings gi(shared::GetSceneGiPassReflection());
+                if (const auto result = giRenderer.Build(context, view, settings.gi, mediumLighting.transmittance, gi, !draws.empty());
+                    std::holds_alternative<FrameError>(result))
+                    return result;
+                const auto lit = std::ranges::find_if(draws, [](const auto &draw) {
                     const auto &resources = draw.draw.shader->GetReflection().resources;
                     return std::any_of(resources.begin(), resources.end(), [](const auto &resource) {
                         constexpr auto slot = shared::SceneLightingPassBindings::gSceneLighting;
@@ -604,7 +624,7 @@ namespace sky::aurora {
                         return bound;
                     }
                 }
-                auto bound = BindDraws(context, params, draws, lighting, environment, pass.draws);
+                auto bound = BindDraws(context, params, draws, lighting, environment, gi, pass.draws);
                 if (std::holds_alternative<FrameError>(bound)) {
                     return bound;
                 }
@@ -644,6 +664,11 @@ namespace sky::aurora {
                 return context.Export(target->color);
             }
 
+            void OnFrameSubmitted(uint64_t sequence) override
+            {
+                giRenderer.OnFrameSubmitted(sequence);
+            }
+
             void OnRetired() override
             {
                 highlights.Reset();
@@ -651,6 +676,7 @@ namespace sky::aurora {
                 shadowSampler.Reset(nullptr);
                 toneMapShader.Reset(nullptr);
                 environmentRenderer.Reset();
+                giRenderer.Reset();
                 toneMapSampler.Reset(nullptr);
             }
 
@@ -694,6 +720,7 @@ namespace sky::aurora {
                                                   std::span<ResolvedRasterDraw>   draws,
                                                   const PassResourceBindings     &lighting,
                                                   const PassResourceBindings     &environment,
+                                                  const PassResourceBindings     &gi,
                                                   std::vector<RasterDraw>        &boundDraws)
             {
                 struct PassBindings {
@@ -755,8 +782,8 @@ namespace sky::aurora {
                     if (const auto result = BindSkinning(context, resolvedDraw, skinning); std::holds_alternative<FrameError>(result)) {
                         return result;
                     }
-                    const PassResourceBindings *groups[]{&global,   &passBindings, &batchBindings, &material,
-                                                         &lighting, &surface,      &environment,   &skinning};
+                    const PassResourceBindings *groups[]{&global,  &passBindings, &batchBindings, &material, &lighting,
+                                                         &surface, &environment,  &skinning,      &gi};
                     if (const auto  result = PassResourceBindings::Apply(context, draw, groups);
                         const auto *error  = std::get_if<FrameError>(&result)) {
                         return FrameError{.code = error->code, .message = "Shader does not match the scene pass declarations: " + error->message};
@@ -1002,6 +1029,7 @@ namespace sky::aurora {
             SamplerPtr                        toneMapSampler;
             SceneEnvironmentRenderer          environmentRenderer;
             SceneHighlightRenderer            highlights;
+            SceneGiRenderer                   giRenderer;
             GlobalVariantLayout               pipelineLayout;
             bool                              pipelineReady = false;
             std::string                       pipelineError;
@@ -1080,8 +1108,9 @@ namespace sky::aurora {
     SceneViewInput(Name feature, ViewportId output, const SceneViewSettings &settings, const SceneEnvironmentInputs &environment)
     {
         FrameExtensionPayload payload;
-        payload.feature = feature;
-        payload.outputs = {output};
+        payload.feature              = feature;
+        payload.outputs              = {output};
+        payload.requireSceneGeometry = settings.gi.enabled;
         SceneInput input{.settings = settings};
         for (size_t i = 0; i < environment.size(); ++i) {
             if (environment[i]) {
