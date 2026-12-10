@@ -132,8 +132,10 @@ namespace sky::aurora {
                 continue;
             auto &entry = found->second;
             if (const auto *enable = std::get_if<SetRenderFeatureEnabled>(&command)) {
-                if (entry.lease->enabled != enable->enabled)
+                if (entry.lease->enabled != enable->enabled) {
                     ++entry.lease->activation;
+                    entry.lease->registration.feature->OnEnabledChanged(enable->enabled);
+                }
                 entry.lease->enabled = enable->enabled;
             } else if (std::holds_alternative<RetireRenderFeature>(command)) {
                 entry.lease->enabled = false;
@@ -158,11 +160,11 @@ namespace sky::aurora {
         });
         packet.featureCommands.clear();
     }
-    std::vector<FrameFeatureUse> FrameFeatureRegistry::Snapshot() const
+    std::vector<FrameFeatureUse> FrameFeatureRegistry::Snapshot(bool includeDisabled) const
     {
         std::vector<FrameFeatureUse> result;
         for (const auto &[index, entry] : entries)
-            if (entry.lease && entry.lease->enabled)
+            if (entry.lease && (includeDisabled || entry.lease->enabled))
                 result.push_back({entry.lease, entry.lease->activation});
         return result;
     }

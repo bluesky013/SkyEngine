@@ -91,10 +91,10 @@ namespace sky::aurora {
         return true;
     }
 
-    Device *VulkanInstance::CreateDevice()
+    Device *VulkanInstance::CreateDevice(const DeviceInit &init)
     {
         auto *device = new VulkanDevice(*this);
-        if (!device->Init()) {
+        if (!device->Init(init)) {
             delete device;
             return nullptr;
         }

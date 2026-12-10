@@ -5,6 +5,7 @@
 
 #include "HostSceneFixture.h"
 #include "SceneSkyProbePass.h"
+#include "TsaaPass.h"
 #include <algorithm>
 #include <array>
 #include <aurora/adaptor/renderer/RendererHost.h>
@@ -50,6 +51,86 @@ using namespace sky::weather;
 using namespace std::chrono_literals;
 
 namespace {
+    class TsaaStableSkyProbe final : public ISceneRenderExtension {
+    public:
+        Name GetName() const override
+        {
+            return Name("test.tsaa.stable-sky");
+        }
+        bool RequiresDepth() const override
+        {
+            return false;
+        }
+        SceneTemporalResponse GetTemporalResponse() const override
+        {
+            return SceneTemporalResponse::STABLE;
+        }
+        std::optional<RendererError> Validate(const FrameExtensionPayload &payload) const override
+        {
+            return payload.bytes.empty() ? std::nullopt
+                                         : std::optional{RendererError{RendererErrorCode::INVALID_ARGUMENT, "Unexpected sky probe data"}};
+        }
+        FrameOperationResult Prepare(FrameFeaturePrepareContext &context) override
+        {
+            if (shader)
+                return FrameOperationComplete{};
+            backend            = context.GetRendererInfo().backend;
+            const auto program = CompileHostRaster(context.GetRendererInfo(), R"(
+#include <aurora/pipeline/TsaaPass.slangh>
+float4 VSMain(uint id : SV_VertexID) : SV_Position {
+    float2 p = float2((id << 1) & 2, id & 2);
+    return float4(p * 2 - 1, 0, 1);
+}
+float4 FSMain(float4 position : SV_Position) : SV_Target {
+    float2 clip = (position.xy * gTsaa.extentJitter.xy * 2 - 1) * float2(1, gTsaa.extentJitter.z);
+    float4 farPoint = mul(gTsaa.inverseViewProjection, float4(clip, 1, 1));
+    float3 direction = normalize(farPoint.xyz - gTsaa.cameraPosition.xyz * farPoint.w);
+    return float4(0.5 + 0.4 * direction, 1);
+})");
+            if (!program.vertex || !program.fragment)
+                return FrameError{FrameErrorCode::COMPILE_FAILED, "Stable sky probe compilation failed"};
+            auto created = context.CreateShader(program);
+            if (const auto *error = std::get_if<FrameError>(&created))
+                return *error;
+            shader = std::get<ShaderPtr>(created);
+            return FrameOperationComplete{};
+        }
+        FrameOperationResult Build(FrameGraphBuildContext &context, const SceneRenderStageContext &stage, const FrameExtensionPayload &) override
+        {
+            const auto target = context.GetOutput(stage.view.view.output);
+            if (!target || !shader)
+                return FrameError{FrameErrorCode::INVALID_STATE, "Stable sky probe output unavailable"};
+            auto flip = RenderIdentityMatrix();
+            flip.v[5] = -1;
+            aurora::shared::TsaaParams params{};
+            params.inverseViewProjection = (target->logicalToClip * flip * stage.view.view.projection * stage.view.view.view).Inverse();
+            params.cameraPosition        = {stage.view.view.cameraPosition.x, stage.view.view.cameraPosition.y, stage.view.view.cameraPosition.z, 1};
+            params.extentJitter          = {1.f / stage.extent.width, 1.f / stage.extent.height, backend == API::VULKAN ? 1.f : -1.f, 0};
+            PassResourceBindings bindings(aurora::shared::GetTsaaPassReflection());
+            auto                 result = bindings.UniformData(aurora::shared::TsaaPassBindings::gTsaa, params);
+            if (std::holds_alternative<FrameError>(result))
+                return result;
+            RasterDraw draw;
+            draw.shader         = shader;
+            draw.command        = {3, 1, 0, 0};
+            draw.scissor.extent = stage.extent;
+            const PassResourceBindings *groups[]{&bindings};
+            result = PassResourceBindings::Apply(context, draw, groups);
+            if (std::holds_alternative<FrameError>(result))
+                return result;
+            FrameRasterPass pass;
+            pass.color        = stage.color;
+            pass.load         = LoadOp::LOAD;
+            pass.profileLabel = "test.tsaa.stable-sky";
+            pass.draws.push_back(std::move(draw));
+            return context.Fullscreen(std::move(pass));
+        }
+
+    private:
+        API       backend = API::DEFAULT;
+        ShaderPtr shader;
+    };
+
     struct MediumLightingProbeInput {
         Vector4  positionScale{0, 0, 0, 1};
         uint32_t mode = 0;
@@ -239,6 +320,14 @@ float4 FSMain(float4 position : SV_Position) : SV_Target {
         return display / (1.0 - display);
     }
 
+    Vector3 SkyProbeColor(uint32_t x, uint32_t y, Extent2D extent, float focal = 1)
+    {
+        const double dx    = (2.0 * (x + .5) / extent.width - 1) / focal;
+        const double dy    = (1 - 2.0 * (y + .5) / extent.height) / focal;
+        const double scale = .4 / std::sqrt(dx * dx + dy * dy + 1);
+        return {float(.5 + dx * scale), float(.5 + dy * scale), float(.5 + scale)};
+    }
+
     float DecodeProbeFloat(const uint8_t *bytes)
     {
         const uint32_t bits = uint32_t(bytes[0]) | (uint32_t(bytes[1]) << 8) | (uint32_t(bytes[2]) << 16) | (uint32_t(bytes[3]) << 24);
@@ -424,7 +513,7 @@ TEST(WeatherPrograms, PackagedReferenceAndRealtimeEntriesCompileForEveryTarget)
     ShaderCompilerSlang compiler;
     for (const auto target : {ShaderTarget::SPIRV, ShaderTarget::MSL, ShaderTarget::DXIL}) {
         SCOPED_TRACE(static_cast<uint32_t>(target));
-        for (const std::string_view entry : {"VSMain", "FSMain", "FSIntegrate", "FSResolve"}) {
+        for (const std::string_view entry : {"VSMain", "FSMain", "FSIntegrate", "FSResolve", "FSReactive"}) {
             SCOPED_TRACE(std::string(entry));
             ShaderCompileDesc desc{};
             desc.sourcePath = "weather/Environment.slang";
@@ -446,7 +535,7 @@ TEST_P(WeatherShaderPrograms, PackagedEnvironmentCompiles)
     ShaderFileSystem files;
     ASSERT_TRUE(LoadTestShaderSources(files));
     ShaderCompilerSlang compiler;
-    for (const char *entry : {"VSMain", "FSMain", "FSIntegrate", "FSResolve"}) {
+    for (const char *entry : {"VSMain", "FSMain", "FSIntegrate", "FSResolve", "FSReactive"}) {
         SCOPED_TRACE(entry);
         ShaderCompileDesc desc;
         desc.sourcePath = "weather/Environment.slang";
@@ -788,16 +877,27 @@ FragmentOut FSMain(VertexOut input) {
         ViewportDesc viewport;
         viewport.extent = outputExtent;
         viewport.format = outputFormat;
+        renderedExtent  = outputExtent;
         if (profileWindow) {
             viewport.kind         = ViewportKind::NATIVE_WINDOW;
             viewport.nativeWindow = reinterpret_cast<uintptr_t>(profileWindow->GetNativeHandle());
         }
         packet->commands = {CreateScene{{0, 1}, {}}, CreateViewport{{0, 1}, viewport}, CreateView{{0, 1}, camera}};
         ASSERT_FALSE(RegisterScenePass(*packet, {63, 1}, TestShaderSources(), {}, quality));
-        packet->extensions.push_back(
-            SceneViewInput(Name("aurora.scene"), {0, 1},
-                           {hdr ? 1u : 0u, exposure, environmentIntensity, exposureMode, referenceMedium, lensTransmittance, toneMap,
-                            atmosphereMultipleScattering, cloudMultipleScattering, groundAlbedo, environmentEnabled}));
+        packet->extensions.push_back(SceneViewInput(Name("aurora.scene"), {0, 1},
+                                                    {hdr ? 1u : 0u,
+                                                     exposure,
+                                                     environmentIntensity,
+                                                     exposureMode,
+                                                     referenceMedium,
+                                                     lensTransmittance,
+                                                     toneMap,
+                                                     atmosphereMultipleScattering,
+                                                     cloudMultipleScattering,
+                                                     groundAlbedo,
+                                                     environmentEnabled,
+                                                     {},
+                                                     tsaa}));
         NativeFileSystem bundle{FilePath(WEATHER_TEST_BUNDLE)};
         const auto       loaded = LoadShaderResources(bundle, renderer->GetInfo().backend, ShaderResourceMode::DEVELOPMENT);
         if (const auto *error = std::get_if<std::string>(&loaded))
@@ -805,6 +905,13 @@ FragmentOut FSMain(VertexOut input) {
         const auto resources = std::get<ShaderResources>(loaded);
         auto       feature   = std::make_shared<EnvironmentRenderFeature>(resources);
         packet->featureCommands.push_back(RegisterSceneExtension{{10, 1}, {63, 1}, feature});
+        if (stableSkyProbe) {
+            packet->featureCommands.push_back(RegisterSceneExtension{{12, 1}, {63, 1}, std::make_shared<TsaaStableSkyProbe>()});
+            FrameExtensionPayload sky{Name("test.tsaa.stable-sky"), {}, {{0, 1}}, {}};
+            if (secondOutput && sharedOutputWeather)
+                sky.outputs.push_back({1, 1});
+            packet->extensions.push_back(std::move(sky));
+        }
         if (mediumLightingProbe) {
             packet->featureCommands.push_back(RegisterSceneExtension{{11, 1}, {63, 1}, std::make_shared<MediumLightingProbe>()});
             packet->extensions.push_back(MediumLightingProbePayload(*mediumLightingProbe));
@@ -826,15 +933,27 @@ FragmentOut FSMain(VertexOut input) {
             camera.output = {1, 1};
             packet->commands.push_back(CreateViewport{{1, 1}, viewport});
             packet->commands.push_back(CreateView{{1, 1}, camera});
-            packet->extensions.push_back(
-                SceneViewInput(Name("aurora.scene"), {1, 1},
-                               {hdr ? 1u : 0u, exposure, environmentIntensity, exposureMode, referenceMedium, lensTransmittance, toneMap,
-                                atmosphereMultipleScattering, cloudMultipleScattering, groundAlbedo, environmentEnabled}));
+            packet->extensions.push_back(SceneViewInput(Name("aurora.scene"), {1, 1},
+                                                        {hdr ? 1u : 0u,
+                                                         exposure,
+                                                         environmentIntensity,
+                                                         exposureMode,
+                                                         referenceMedium,
+                                                         lensTransmittance,
+                                                         toneMap,
+                                                         atmosphereMultipleScattering,
+                                                         cloudMultipleScattering,
+                                                         groundAlbedo,
+                                                         environmentEnabled,
+                                                         {},
+                                                         secondOutputTsaa.value_or(tsaa)}));
             EnvironmentSettings other = sharedOutputWeather ? settings : EnvironmentSettings{};
             if (!sharedOutputWeather)
                 other.values.sky.horizon = other.values.sky.zenith = other.values.sky.ground = {0, 0, 1};
-            auto otherPayload = EncodeEnvironment(other, {1, 1}, 0);
-            packet->extensions.push_back(std::move(std::get<FrameExtensionPayload>(otherPayload)));
+            if (weatherEnabled) {
+                auto otherPayload = EncodeEnvironment(other, {1, 1}, 0);
+                packet->extensions.push_back(std::move(std::get<FrameExtensionPayload>(otherPayload)));
+            }
             packet->readbacks.push_back({1, 1});
         }
         if (geometry) {
@@ -865,6 +984,18 @@ FragmentOut FSMain(VertexOut input) {
             white.format         = Name("material-image");
             white.metadata.image = {1, 1, 1, 1, RenderImageFormat::RGBA8_UNORM};
             white.bytes          = {255, 255, 255, 255};
+            if (precipitationAtlas) {
+                white.metadata.image = {16, 8, 1, 1, RenderImageFormat::RGBA8_UNORM};
+                white.bytes.resize(16 * 8 * 4);
+                for (uint32_t y = 0; y < 8; ++y)
+                    for (uint32_t x = 0; x < 16; ++x) {
+                        const int    dx = int(x % 8) * 2 - 7, dy = int(y) * 2 - 7;
+                        const bool   covered = x < 8 ? x == 3 || x == 4 : dx * dx + dy * dy <= 40;
+                        const size_t offset  = (y * 16 + x) * 4;
+                        white.bytes[offset] = white.bytes[offset + 1] = white.bytes[offset + 2] = 255;
+                        white.bytes[offset + 3]                                                 = covered ? 255 : 0;
+                    }
+            }
             particle::ParticleRenderTexture texture{{}, white.resource};
             particle::ParticleRenderFrame   frame;
             frame.world       = Uuid::Create();
@@ -885,13 +1016,18 @@ FragmentOut FSMain(VertexOut input) {
                     drop.size     = 0.15f;
                     drop.color    = {0.7f, 0.8f, 1.f, 0.4f};
                 }
-                profileParticleFrame   = frame;
-                profileParticleTexture = texture;
             }
-            auto payload = particle::EncodeParticleRenderFrame(frame, {0, 1}, std::span{&texture, 1});
+            profileParticleFrame   = frame;
+            profileParticleTexture = texture;
+            auto payload           = particle::EncodeParticleRenderFrame(frame, {0, 1}, std::span{&texture, 1});
             ASSERT_TRUE(std::holds_alternative<FrameExtensionPayload>(payload));
             particlePayload = std::get<FrameExtensionPayload>(payload);
             packet->extensions.push_back(std::move(std::get<FrameExtensionPayload>(payload)));
+            if (secondOutput && sharedOutputWeather) {
+                auto reference    = *particlePayload;
+                reference.outputs = {{1, 1}};
+                packet->extensions.push_back(std::move(reference));
+            }
             packet->commands.push_back(ResourceCpuReady{std::move(white)});
         }
 #endif
@@ -962,7 +1098,7 @@ FragmentOut FSMain(VertexOut input) {
                 camera.scene  = {0, 1};
                 camera.output = {output, 1};
                 packet->commands.push_back(UpdateView{{output, 1}, camera, sequence});
-                if (!profileMovingGround)
+                if (!profileMovingGround && (renderedExtent.width != outputExtent.width || renderedExtent.height != outputExtent.height))
                     packet->commands.push_back(ResizeViewport{{output, 1}, outputExtent, sequence});
             }
             if (weatherEnabled) {
@@ -970,21 +1106,33 @@ FragmentOut FSMain(VertexOut input) {
                 ASSERT_TRUE(std::holds_alternative<FrameExtensionPayload>(payload));
                 packet->extensions.push_back(std::move(std::get<FrameExtensionPayload>(payload)));
             }
-            packet->extensions.push_back(
-                SceneViewInput(Name("aurora.scene"), {output, 1},
-                               {hdr ? 1u : 0u, exposure, environmentIntensity, exposureMode, referenceMedium, lensTransmittance, toneMap,
-                                atmosphereMultipleScattering, cloudMultipleScattering, groundAlbedo, environmentEnabled}));
+            packet->extensions.push_back(SceneViewInput(Name("aurora.scene"), {output, 1},
+                                                        {hdr ? 1u : 0u,
+                                                         exposure,
+                                                         environmentIntensity,
+                                                         exposureMode,
+                                                         referenceMedium,
+                                                         lensTransmittance,
+                                                         toneMap,
+                                                         atmosphereMultipleScattering,
+                                                         cloudMultipleScattering,
+                                                         groundAlbedo,
+                                                         environmentEnabled,
+                                                         {},
+                                                         output == 1 ? secondOutputTsaa.value_or(tsaa) : tsaa}));
             if (readback)
                 packet->readbacks.push_back({output, 1});
         }
-        if (weatherEnabled && profileParticles && particlePayload) {
+        if (updateCamera && !profileMovingGround)
+            renderedExtent = outputExtent;
+        if ((manualParticleUpdates || (weatherEnabled && profileParticles)) && particlePayload) {
 #if WEATHER_TEST_PARTICLE
-            if (profileParticleMotion) {
+            if (profileParticleMotion || manualParticleUpdates) {
                 ASSERT_TRUE(profileParticleFrame);
                 auto frame      = *profileParticleFrame;
                 frame.revision  = sequence;
                 auto &instances = frame.emitters.front().instances;
-                for (size_t i = 0; i < instances.size(); ++i) {
+                for (size_t i = 0; profileParticleMotion && i < instances.size(); ++i) {
                     const float x         = static_cast<float>(std::fmod(double(i % 32) + sampleTime * 3.0, 32.0)) - 15.5f;
                     const float y         = static_cast<float>(std::fmod(double(i / 32) + 32.0 - std::fmod(sampleTime * 25.0, 32.0), 32.0)) - 15.5f;
                     instances[i].position = viewCamera.cameraPosition + Vector3{x, y, 40.f};
@@ -995,6 +1143,17 @@ FragmentOut FSMain(VertexOut input) {
             }
 #endif
             packet->extensions.push_back(*particlePayload);
+            if (sharedSecondOutput) {
+                auto reference    = *particlePayload;
+                reference.outputs = {{1, 1}};
+                packet->extensions.push_back(std::move(reference));
+            }
+        }
+        if (stableSkyProbe) {
+            FrameExtensionPayload sky{Name("test.tsaa.stable-sky"), {}, {{0, 1}}, {}};
+            if (sharedSecondOutput)
+                sky.outputs.push_back({1, 1});
+            packet->extensions.push_back(std::move(sky));
         }
         if (mediumLightingProbe)
             packet->extensions.push_back(MediumLightingProbePayload(*mediumLightingProbe));
@@ -1043,6 +1202,136 @@ FragmentOut FSMain(VertexOut input) {
         image.close();
         ASSERT_FALSE(image.fail());
     }
+    std::filesystem::path AcceptanceDirectory(const std::string &scenario)
+    {
+        const auto      *overrideRoot = std::getenv("SKY_TSAA_ACCEPTANCE_DIR");
+        const auto       root         = overrideRoot && *overrideRoot
+                                            ? std::filesystem::path(overrideRoot)
+                                            : std::filesystem::path(__FILE__).parent_path().parent_path().parent_path().parent_path().parent_path() /
+                                    "cmake-build-debug/tsaa-verification/acceptance";
+        const std::array names{"vk_dynamic", "vk_renderpass", "dx12"};
+        const auto       directory = root / names[GetParam()] / "weather" / scenario;
+        std::error_code  error;
+        std::filesystem::create_directories(directory, error);
+        if (error) {
+            ADD_FAILURE() << "Acceptance directory: " << error.message();
+            return {};
+        }
+        return directory;
+    }
+    void CaptureAcceptance(const std::string &scenario, const std::string &label)
+    {
+        const auto directory = AcceptanceDirectory(scenario);
+        ASSERT_FALSE(directory.empty());
+        const auto *completed = Find<FrameCompleted>();
+        ASSERT_TRUE(completed);
+        for (uint32_t output = 0; output < (secondOutput ? 2u : 1u); ++output) {
+            const auto *read = Pixels({output, 1});
+            ASSERT_TRUE(read);
+            const auto    path = directory / (std::to_string(completed->sequence) + "-" + label + (output ? "-none.ppm" : "-tsaa.ppm"));
+            std::ofstream image(path, std::ios::binary);
+            ASSERT_TRUE(image.is_open());
+            image << "P6\n" << read->extent.width << ' ' << read->extent.height << "\n255\n";
+            for (size_t i = 0; i < read->bytes.size(); i += 4)
+                image.write(reinterpret_cast<const char *>(read->bytes.data() + i), 3);
+            image.close();
+            ASSERT_FALSE(image.fail());
+        }
+    }
+    void RecordAcceptance(
+        const std::string &scenario, const char *metric, Rect2D roi, double value, double limit, const char *reference = "same_frame_none")
+    {
+        const auto directory = AcceptanceDirectory(scenario);
+        ASSERT_FALSE(directory.empty());
+        const auto      path = directory / "metrics.csv";
+        std::error_code error;
+        const bool      exists = std::filesystem::exists(path, error);
+        ASSERT_FALSE(error);
+        std::ofstream report(path, std::ios::app);
+        ASSERT_TRUE(report.is_open());
+        if (!exists)
+            report << "sequence,debug,phase,reset,roi_x,roi_y,roi_w,roi_h,metric,value_byte,limit_byte,reference\n";
+        const auto *completed = Find<FrameCompleted>();
+        ASSERT_TRUE(completed);
+        report << completed->sequence << ',' << static_cast<uint32_t>(tsaa.debug) << ",not_sampled,not_sampled," << roi.offset.x << ','
+               << roi.offset.y << ',' << roi.extent.width << ',' << roi.extent.height << ',' << metric << ',' << value << ',' << limit << ','
+               << reference << '\n';
+        report.close();
+        ASSERT_FALSE(report.fail());
+        std::cout << "TSAA_ACCEPTANCE weather " << scenario << " backend=" << GetParam() << " sequence=" << completed->sequence << ' ' << metric
+                  << '=' << value << " limit=" << limit << std::endl;
+    }
+    void ExpectNoneLinearColor(uint32_t x, uint32_t y, Vector3 linear)
+    {
+        ASSERT_TRUE(hdr);
+        ASSERT_EQ(exposureMode, RenderExposureMode::RELATIVE_STOPS);
+        ASSERT_EQ(exposure, 0);
+        ASSERT_EQ(toneMap, RenderToneMapMode::REINHARD);
+        const auto *read = Pixels({1, 1});
+        ASSERT_TRUE(read);
+        const std::array channels{linear.x, linear.y, linear.z};
+        for (uint32_t channel = 0; channel < channels.size(); ++channel) {
+            const double mapped  = channels[channel] / (1.0 + channels[channel]);
+            const double encoded = mapped <= .0031308 ? mapped * 12.92 : 1.055 * std::pow(mapped, 1.0 / 2.4) - .055;
+            EXPECT_NEAR(read->bytes[(y * read->extent.width + x) * 4 + channel], encoded * 255, 2)
+                << "None pixel=" << x << ',' << y << " channel=" << channel;
+        }
+    }
+    void ExpectNoneDifference(const std::string &scenario, const std::vector<uint8_t> &before, Rect2D roi, bool changed = true)
+    {
+        const auto *read = Pixels({1, 1});
+        ASSERT_TRUE(read);
+        ASSERT_EQ(before.size(), read->bytes.size());
+        uint32_t maximum = 0;
+        for (uint32_t y = 0; y < roi.extent.height; ++y)
+            for (uint32_t x = 0; x < roi.extent.width; ++x)
+                for (uint32_t channel = 0; channel < 3; ++channel) {
+                    const auto offset = ((roi.offset.y + y) * read->extent.width + roi.offset.x + x) * 4 + channel;
+                    maximum           = std::max(maximum, uint32_t(std::abs(int(read->bytes[offset]) - int(before[offset]))));
+                }
+        ASSERT_NO_FATAL_FAILURE(RecordAcceptance(scenario, changed ? "none_change_max_exclusive_min" : "none_invariance_max", roi, maximum,
+                                                 changed ? 0 : 1, "previous_none"));
+        if (changed)
+            EXPECT_GT(maximum, 0u);
+        else
+            EXPECT_LE(maximum, 1u);
+    }
+    void ExpectAcceptedHistoryZero(const std::string &scenario, Rect2D roi)
+    {
+        ASSERT_EQ(tsaa.debug, SceneTsaaDebug::HISTORY_WEIGHT);
+        const auto *read = Pixels({0, 1});
+        ASSERT_TRUE(read);
+        uint32_t maximum = 0;
+        for (uint32_t y = 0; y < roi.extent.height; ++y)
+            for (uint32_t x = 0; x < roi.extent.width; ++x)
+                for (size_t channel = 0; channel < 3; ++channel)
+                    maximum = std::max(maximum, uint32_t(read->bytes[((roi.offset.y + y) * read->extent.width + roi.offset.x + x) * 4 + channel]));
+        ASSERT_NO_FATAL_FAILURE(RecordAcceptance(scenario, "history_weight_max", roi, maximum, 1));
+        EXPECT_LE(maximum, 1u);
+    }
+    void ExpectAcceptanceReference(const std::string &scenario, Rect2D roi)
+    {
+        ASSERT_EQ(tsaa.debug, SceneTsaaDebug::COMPOSITE);
+        const auto *actual = Pixels({0, 1}), *reference = Pixels({1, 1});
+        ASSERT_TRUE(actual && reference);
+        ASSERT_EQ(actual->extent.width, reference->extent.width);
+        ASSERT_EQ(actual->extent.height, reference->extent.height);
+        uint32_t maximum = 0;
+        uint64_t total   = 0;
+        for (uint32_t y = 0; y < roi.extent.height; ++y)
+            for (uint32_t x = 0; x < roi.extent.width; ++x)
+                for (size_t channel = 0; channel < 3; ++channel) {
+                    const auto offset     = ((roi.offset.y + y) * actual->extent.width + roi.offset.x + x) * 4 + channel;
+                    const auto difference = uint32_t(std::abs(int(actual->bytes[offset]) - int(reference->bytes[offset])));
+                    maximum               = std::max(maximum, difference);
+                    total += difference;
+                }
+        const double mean = double(total) / (uint64_t(roi.extent.width) * roi.extent.height * 3);
+        ASSERT_NO_FATAL_FAILURE(RecordAcceptance(scenario, "reference_max", roi, maximum, 4));
+        ASSERT_NO_FATAL_FAILURE(RecordAcceptance(scenario, "reference_mae", roi, mean, 2));
+        EXPECT_LE(maximum, 4u);
+        EXPECT_LE(mean, 2.0);
+    }
     ShaderCompilerSlang                     compiler;
     IShaderCompiler                        *previous = nullptr;
     std::unique_ptr<IRendererProvider>      provider;
@@ -1055,8 +1344,13 @@ FragmentOut FSMain(VertexOut input) {
     std::vector<RendererEvent>              events;
     ViewDesc                                viewCamera;
     std::optional<EnvironmentFrame>         frozen;
-    bool                                    secondOutput                 = false;
-    bool                                    sharedOutputWeather          = false;
+    bool                                    secondOutput        = false;
+    bool                                    sharedOutputWeather = false;
+    SceneTsaaSettings                       tsaa;
+    std::optional<SceneTsaaSettings>        secondOutputTsaa;
+    bool                                    stableSkyProbe               = false;
+    bool                                    manualParticleUpdates        = false;
+    bool                                    precipitationAtlas           = false;
     bool                                    hdr                          = false;
     bool                                    infiniteGround               = false;
     bool                                    groundGrid                   = true;
@@ -1095,6 +1389,7 @@ FragmentOut FSMain(VertexOut input) {
     Vector4               groundTint{0.18f, 0.22f, 0.14f, 1.f};
     Vector4               geometryColor{1, 0, 0, 1};
     Extent2D              outputExtent{8, 8};
+    Extent2D              renderedExtent{};
     PixelFormat           outputFormat = PixelFormat::RGBA8_UNORM;
     uint64_t              nextSequence = 2;
 };
@@ -3954,4 +4249,438 @@ int main(int argc, char **argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
+}
+
+TEST_P(EnvironmentNativeTest, TsaaEmptySceneAndWeatherReactiveCoverage)
+{
+    hdr        = true;
+    tsaa.mode  = SceneTsaaMode::TSAA;
+    tsaa.debug = SceneTsaaDebug::REACTIVE;
+    EnvironmentSettings settings;
+    settings.values.sky.horizon = settings.values.sky.zenith = settings.values.sky.ground = {0, 0, 1};
+    ASSERT_NO_FATAL_FAILURE(Render(settings, false));
+    ASSERT_TRUE(Pixels({0, 1}));
+    EXPECT_GT(Pixels({0, 1})->bytes[(4 * 8 + 4) * 4], 150u);
+    tsaa.debug     = SceneTsaaDebug::HISTORY_WEIGHT;
+    double elapsed = 0;
+    ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
+    Pixel(4, 4, {0, 0, 0});
+    weatherEnabled = false;
+    tsaa.debug     = SceneTsaaDebug::COMPOSITE;
+    ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
+    Pixel(4, 4, {0, 0, 0});
+}
+
+#if WEATHER_TEST_PARTICLE
+TEST_P(EnvironmentNativeTest, TsaaParticleReactiveMaskMatchesSpriteCoverage)
+{
+    hdr            = true;
+    weatherEnabled = false;
+    tsaa.mode      = SceneTsaaMode::TSAA;
+    tsaa.debug     = SceneTsaaDebug::REACTIVE;
+    EnvironmentSettings settings;
+    ASSERT_NO_FATAL_FAILURE(Render(settings, false, 2));
+    ASSERT_TRUE(Pixels({0, 1}));
+    EXPECT_GT(Pixels({0, 1})->bytes[(4 * 8 + 4) * 4], 150u);
+    Pixel(0, 0, {0, 0, 0});
+    double elapsed = 0;
+    ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
+    Pixel(4, 4, {0, 0, 0});
+}
+#endif
+
+TEST_P(EnvironmentNativeTest, TsaaReverseDepthBackgroundAndParticleCoverage)
+{
+    hdr                         = true;
+    weatherEnabled              = false;
+    viewCamera.depthMode        = RenderDepthMode::REVERSE;
+    viewCamera.projection.v[10] = -1;
+    viewCamera.projection.v[14] = 1;
+    tsaa.mode                   = SceneTsaaMode::TSAA;
+    tsaa.debug                  = SceneTsaaDebug::REACTIVE;
+    EnvironmentSettings settings;
+    settings.values.sky.horizon = settings.values.sky.zenith = settings.values.sky.ground = {0, 0, 1};
+#if WEATHER_TEST_PARTICLE
+    ASSERT_NO_FATAL_FAILURE(Render(settings, false, 2));
+#else
+    ASSERT_NO_FATAL_FAILURE(Render(settings, false));
+#endif
+    ASSERT_TRUE(Pixels({0, 1}));
+    Pixel(0, 0, {0, 0, 0});
+#if WEATHER_TEST_PARTICLE
+    EXPECT_GT(Pixels({0, 1})->bytes[(4 * 8 + 4) * 4], 150u);
+#endif
+    weatherEnabled = true;
+    double elapsed = 0;
+    ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed, 0.0, 0.f, 60s));
+    EXPECT_GT(Pixels({0, 1})->bytes[0], 150u);
+    weatherEnabled = false;
+    ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
+    Pixel(0, 0, {0, 0, 0});
+    Pixel(4, 4, {0, 0, 0});
+}
+
+TEST_P(EnvironmentNativeTest, TsaaOrthographicEmptyHistoryIgnoresTranslationAndRejectsRotation)
+{
+    hdr            = true;
+    weatherEnabled = false;
+    tsaa.mode      = SceneTsaaMode::TSAA;
+    tsaa.debug     = SceneTsaaDebug::HISTORY_WEIGHT;
+    EnvironmentSettings settings;
+    ASSERT_NO_FATAL_FAILURE(Render(settings, false));
+    Pixel(4, 4, {0, 0, 0});
+    double elapsed = 0;
+    ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
+    ASSERT_TRUE(Pixels({0, 1}));
+    EXPECT_GT(Pixels({0, 1})->bytes[(4 * 8 + 4) * 4], 150u);
+    updateCamera                = true;
+    viewCamera.view.v[12]       = -100;
+    viewCamera.cameraPosition.x = 100;
+    ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
+    EXPECT_GT(Pixels({0, 1})->bytes[(4 * 8 + 4) * 4], 150u);
+    viewCamera.view.v[0]  = 0;
+    viewCamera.view.v[2]  = -1;
+    viewCamera.view.v[8]  = 1;
+    viewCamera.view.v[10] = 0;
+    ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
+    Pixel(4, 4, {0, 0, 0});
+    ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
+    EXPECT_GT(Pixels({0, 1})->bytes[(4 * 8 + 4) * 4], 150u);
+}
+
+#if WEATHER_TEST_PARTICLE
+TEST_P(EnvironmentNativeTest, TsaaMovingSpriteModesRejectCoverageAndRevealBackground)
+{
+    outputExtent   = {32, 32};
+    hdr            = true;
+    weatherEnabled = false;
+    stableSkyProbe = true;
+    secondOutput = sharedOutputWeather = manualParticleUpdates = true;
+    secondOutputTsaa                                           = SceneTsaaSettings{};
+    tsaa.mode                                                  = SceneTsaaMode::TSAA;
+    tsaa.debug                                                 = SceneTsaaDebug::HISTORY_WEIGHT;
+    EnvironmentSettings settings;
+    ASSERT_NO_FATAL_FAILURE(Render(settings, false, 0));
+    ASSERT_TRUE(profileParticleFrame);
+    double elapsed = 0;
+    for (const auto mode : {particle::ParticleBlendMode::ALPHA, particle::ParticleBlendMode::PREMULTIPLIED, particle::ParticleBlendMode::ADDITIVE}) {
+        const std::string scenario = "moving-sprite-" + std::to_string(static_cast<uint32_t>(mode));
+        SCOPED_TRACE(scenario);
+        auto &emitter      = profileParticleFrame->emitters.front();
+        emitter.blend      = mode;
+        auto &instance     = emitter.instances.front();
+        instance.position  = {-.5f, 0, .25f};
+        instance.size      = .18f;
+        instance.color     = {mode == particle::ParticleBlendMode::PREMULTIPLIED ? .4f : .8f, .1f, 0, .5f};
+        const auto blended = [&](uint32_t x, uint32_t y) {
+            const auto background = SkyProbeColor(x, y, outputExtent);
+            return mode == particle::ParticleBlendMode::PREMULTIPLIED ? background * .5f + Vector3{.4f, .1f, 0}
+                   : mode == particle::ParticleBlendMode::ADDITIVE    ? background + Vector3{.4f, .05f, 0}
+                                                                      : background * .5f + Vector3{.4f, .05f, 0};
+        };
+        manualParticleUpdates = true;
+        tsaa.debug            = SceneTsaaDebug::HISTORY_WEIGHT;
+        ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
+        ASSERT_NO_FATAL_FAILURE(ExpectAcceptedHistoryZero(scenario, {{7, 15}, {2, 2}}));
+        ASSERT_NO_FATAL_FAILURE(ExpectNoneLinearColor(8, 16, blended(8, 16)));
+        EXPECT_GT(Pixels({0, 1})->bytes[(2 * 32 + 2) * 4], 150u);
+        ASSERT_NO_FATAL_FAILURE(CaptureAcceptance(scenario, "left-weight"));
+        instance.position.x = .5f;
+        tsaa.debug          = SceneTsaaDebug::COMPOSITE;
+        ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
+        ASSERT_NO_FATAL_FAILURE(ExpectAcceptanceReference(scenario, {{5, 13}, {6, 6}}));
+        ASSERT_NO_FATAL_FAILURE(ExpectAcceptanceReference(scenario, {{23, 15}, {2, 2}}));
+        ASSERT_NO_FATAL_FAILURE(ExpectNoneLinearColor(8, 16, SkyProbeColor(8, 16, outputExtent)));
+        ASSERT_NO_FATAL_FAILURE(ExpectNoneLinearColor(24, 16, blended(24, 16)));
+        ASSERT_NO_FATAL_FAILURE(CaptureAcceptance(scenario, "moved-composite"));
+        tsaa.debug = SceneTsaaDebug::HISTORY_WEIGHT;
+        ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
+        ASSERT_NO_FATAL_FAILURE(ExpectAcceptedHistoryZero(scenario, {{23, 15}, {2, 2}}));
+        ASSERT_NO_FATAL_FAILURE(CaptureAcceptance(scenario, "moved-weight"));
+        const auto visibleParticle = Pixels({1, 1})->bytes;
+        manualParticleUpdates      = false;
+        tsaa.debug                 = SceneTsaaDebug::COMPOSITE;
+        ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
+        ASSERT_NO_FATAL_FAILURE(ExpectAcceptanceReference(scenario, {{0, 0}, outputExtent}));
+        ASSERT_NO_FATAL_FAILURE(ExpectNoneDifference(scenario, visibleParticle, {{21, 13}, {6, 6}}));
+        ASSERT_NO_FATAL_FAILURE(ExpectNoneLinearColor(24, 16, SkyProbeColor(24, 16, outputExtent)));
+        ASSERT_NO_FATAL_FAILURE(CaptureAcceptance(scenario, "removed-composite"));
+
+        manualParticleUpdates = true;
+        instance.color        = {.2f, 0, 0, 0};
+        tsaa.debug            = SceneTsaaDebug::REACTIVE;
+        ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
+        if (mode == particle::ParticleBlendMode::PREMULTIPLIED)
+            EXPECT_GT(Pixels({0, 1})->bytes[(16 * 32 + 24) * 4], 150u);
+        else
+            Pixel(24, 16, {0, 0, 0});
+        const auto zeroAlphaColor =
+            SkyProbeColor(24, 16, outputExtent) + (mode == particle::ParticleBlendMode::PREMULTIPLIED ? Vector3{.2f, 0, 0} : Vector3{});
+        ASSERT_NO_FATAL_FAILURE(ExpectNoneLinearColor(24, 16, zeroAlphaColor));
+        ASSERT_NO_FATAL_FAILURE(CaptureAcceptance(scenario, "zero-alpha-response"));
+    }
+}
+
+TEST_P(EnvironmentNativeTest, TsaaRainSnowAtlasMotionRejectsCoverageAndClearsRemovedParticles)
+{
+    outputExtent   = {64, 64};
+    hdr            = true;
+    weatherEnabled = false;
+    stableSkyProbe = true;
+    secondOutput = sharedOutputWeather = manualParticleUpdates = precipitationAtlas = true;
+    secondOutputTsaa                                                                = SceneTsaaSettings{};
+    tsaa.mode                                                                       = SceneTsaaMode::TSAA;
+    tsaa.debug                                                                      = SceneTsaaDebug::HISTORY_WEIGHT;
+    EnvironmentSettings settings;
+    ASSERT_NO_FATAL_FAILURE(Render(settings, false, 0));
+    ASSERT_TRUE(profileParticleFrame);
+    auto &instances = profileParticleFrame->emitters.front().instances;
+    instances.resize(2);
+    instances[0].position = {-.5f, .5f, .25f};
+    instances[1].position = {.5f, .5f, .25f};
+    for (uint32_t i = 0; i < instances.size(); ++i) {
+        instances[i].size     = .2f;
+        instances[i].color    = {.6f, .7f, 1.f, .6f};
+        instances[i].subU     = .5f * i;
+        instances[i].subWidth = .5f;
+    }
+    constexpr const char *scenario = "rain-snow-atlas";
+    double                elapsed  = 0;
+    for (uint32_t frame = 0; frame < 4; ++frame) {
+        const float y           = .5f - .25f * frame;
+        instances[0].position.y = instances[1].position.y = y;
+        instances[1].position.x                           = .5f + .025f * frame;
+        tsaa.debug                                        = SceneTsaaDebug::COMPOSITE;
+        ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed, frame / 30.0, 1.f / 30));
+        const int pixelY = int((1 - y) * 32);
+        const int snowX  = int((1 + instances[1].position.x) * 32);
+        ASSERT_NO_FATAL_FAILURE(ExpectNoneLinearColor(16, pixelY, SkyProbeColor(16, pixelY, outputExtent) * .4f + Vector3{.36f, .42f, .6f}));
+        ASSERT_NO_FATAL_FAILURE(ExpectNoneLinearColor(snowX, pixelY, SkyProbeColor(snowX, pixelY, outputExtent) * .4f + Vector3{.36f, .42f, .6f}));
+        if (frame) {
+            const int previousY = int((.5f + .25f * (frame - 1)) * 32);
+            ASSERT_NO_FATAL_FAILURE(ExpectAcceptanceReference(scenario, {{16, previousY}, {1, 1}}));
+            ASSERT_NO_FATAL_FAILURE(ExpectAcceptanceReference(scenario, {{int((1.5f + .025f * (frame - 1)) * 32), previousY}, {1, 1}}));
+            ASSERT_NO_FATAL_FAILURE(ExpectNoneLinearColor(16, previousY, SkyProbeColor(16, previousY, outputExtent)));
+        }
+        ASSERT_NO_FATAL_FAILURE(CaptureAcceptance(scenario, "moving-composite"));
+        tsaa.debug = SceneTsaaDebug::HISTORY_WEIGHT;
+        ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed, frame / 30.0, 1.f / 30));
+        ASSERT_NO_FATAL_FAILURE(ExpectAcceptedHistoryZero(scenario, {{16, pixelY}, {1, 1}}));
+        ASSERT_NO_FATAL_FAILURE(ExpectAcceptedHistoryZero(scenario, {{int((1 + instances[1].position.x) * 32), pixelY}, {1, 1}}));
+        EXPECT_GT(Pixels({0, 1})->bytes[(2 * 64 + 2) * 4], 150u);
+        ASSERT_NO_FATAL_FAILURE(CaptureAcceptance(scenario, "moving-weight"));
+    }
+    tsaa.debug = SceneTsaaDebug::COMPOSITE;
+    ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
+    ASSERT_NO_FATAL_FAILURE(ExpectAcceptanceReference(scenario, {{10, 10}, {12, 12}}));
+    ASSERT_NO_FATAL_FAILURE(ExpectAcceptanceReference(scenario, {{42, 10}, {14, 12}}));
+    ASSERT_NO_FATAL_FAILURE(CaptureAcceptance(scenario, "moved-composite"));
+    const auto visibleParticles = Pixels({1, 1})->bytes;
+    manualParticleUpdates       = false;
+    ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
+    ASSERT_NO_FATAL_FAILURE(ExpectAcceptanceReference(scenario, {{0, 0}, outputExtent}));
+    ASSERT_NO_FATAL_FAILURE(ExpectNoneDifference(scenario, visibleParticles, {{0, 0}, outputExtent}));
+    ASSERT_NO_FATAL_FAILURE(ExpectNoneLinearColor(16, 40, SkyProbeColor(16, 40, outputExtent)));
+    ASSERT_NO_FATAL_FAILURE(ExpectNoneLinearColor(50, 40, SkyProbeColor(50, 40, outputExtent)));
+    ASSERT_NO_FATAL_FAILURE(CaptureAcceptance(scenario, "removed-composite"));
+}
+#endif
+
+TEST_P(EnvironmentNativeTest, TsaaAnalyticSkyFogChangesRejectHistoryAndRecoverAfterRemoval)
+{
+    outputExtent = {32, 32};
+    hdr          = true;
+    secondOutput = sharedOutputWeather = true;
+    secondOutputTsaa                   = SceneTsaaSettings{};
+    tsaa.mode                          = SceneTsaaMode::TSAA;
+    EnvironmentSettings settings;
+    settings.values.sky.horizon = settings.values.sky.zenith = settings.values.sky.ground = {.1f, .2f, .4f};
+    constexpr const char *scenario                                                        = "analytic-sky-fog";
+    ASSERT_NO_FATAL_FAILURE(Render(settings, false));
+    ASSERT_NO_FATAL_FAILURE(ExpectAcceptanceReference(scenario, {{8, 8}, {16, 16}}));
+    ASSERT_NO_FATAL_FAILURE(ExpectNoneLinearColor(16, 16, settings.values.sky.horizon));
+    ASSERT_NO_FATAL_FAILURE(CaptureAcceptance(scenario, "sky-seed"));
+    auto   previousWeather = Pixels({1, 1})->bytes;
+    double elapsed         = 0;
+    for (uint32_t frame = 0; frame < 3; ++frame) {
+        settings.values.sky.horizon = settings.values.sky.zenith = settings.values.sky.ground = {.4f - .1f * frame, .1f + .2f * frame, .2f};
+        tsaa.debug                                                                            = SceneTsaaDebug::HISTORY_WEIGHT;
+        ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed, frame / 30.0, 1.f / 30));
+        ASSERT_NO_FATAL_FAILURE(ExpectAcceptedHistoryZero(scenario, {{0, 0}, outputExtent}));
+        ASSERT_NO_FATAL_FAILURE(ExpectNoneLinearColor(16, 16, settings.values.sky.horizon));
+        ASSERT_NO_FATAL_FAILURE(ExpectNoneDifference(scenario, previousWeather, {{8, 8}, {16, 16}}));
+        previousWeather = Pixels({1, 1})->bytes;
+        ASSERT_NO_FATAL_FAILURE(CaptureAcceptance(scenario, "sky-animation-weight"));
+        tsaa.debug = SceneTsaaDebug::COMPOSITE;
+        ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed, frame / 30.0, 1.f / 30));
+        ASSERT_NO_FATAL_FAILURE(ExpectAcceptanceReference(scenario, {{8, 8}, {16, 16}}));
+        ASSERT_NO_FATAL_FAILURE(CaptureAcceptance(scenario, "sky-animation"));
+    }
+    settings.skyEnabled             = false;
+    settings.values.fog.extinction  = .8f;
+    settings.values.fog.maxDistance = 10;
+    settings.values.fog.scaleHeight = 1.e6f;
+    settings.values.fog.color       = {.2f, .8f, .1f};
+    tsaa.debug                      = SceneTsaaDebug::HISTORY_WEIGHT;
+    ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
+    ASSERT_NO_FATAL_FAILURE(ExpectAcceptedHistoryZero(scenario, {{0, 0}, outputExtent}));
+    ASSERT_NO_FATAL_FAILURE(ExpectNoneLinearColor(16, 16, settings.values.fog.color * float(1 - std::exp(-8.0))));
+    ASSERT_NO_FATAL_FAILURE(ExpectNoneDifference(scenario, previousWeather, {{8, 8}, {16, 16}}));
+    previousWeather = Pixels({1, 1})->bytes;
+    ASSERT_NO_FATAL_FAILURE(CaptureAcceptance(scenario, "fog-abrupt-enable-weight"));
+    tsaa.debug = SceneTsaaDebug::COMPOSITE;
+    ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
+    ASSERT_NO_FATAL_FAILURE(ExpectAcceptanceReference(scenario, {{8, 8}, {16, 16}}));
+    ASSERT_NO_FATAL_FAILURE(CaptureAcceptance(scenario, "fog-abrupt-enable"));
+    settings.values.fog.extinction = 0;
+    ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
+    ASSERT_NO_FATAL_FAILURE(ExpectAcceptanceReference(scenario, {{0, 0}, outputExtent}));
+    ASSERT_NO_FATAL_FAILURE(ExpectNoneLinearColor(16, 16, {}));
+    ASSERT_NO_FATAL_FAILURE(ExpectNoneDifference(scenario, previousWeather, {{0, 0}, outputExtent}));
+    Pixel(16, 16, {0, 0, 0});
+    ASSERT_NO_FATAL_FAILURE(CaptureAcceptance(scenario, "fog-removed"));
+    tsaa.debug = SceneTsaaDebug::HISTORY_WEIGHT;
+    ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
+    EXPECT_GT(Pixels({0, 1})->bytes[(16 * 32 + 16) * 4], 150u);
+}
+
+TEST_P(EnvironmentLookupCacheNativeTest, TsaaWindAndLightingCacheChangesStayCurrentOnly)
+{
+    outputExtent    = {32, 32};
+    hdr             = true;
+    referenceMedium = 0;
+    exposureMode    = RenderExposureMode::EV100;
+    exposure        = 12;
+    secondOutput = sharedOutputWeather = true;
+    secondOutputTsaa                   = SceneTsaaSettings{};
+    tsaa.mode                          = SceneTsaaMode::TSAA;
+    tsaa.debug                         = SceneTsaaDebug::HISTORY_WEIGHT;
+    SetLandscapeCamera(100);
+    // Keep the wind probe inside the cloud layer's angular coverage, away from the planet silhouette.
+    viewCamera.view                            = Matrix4{{1, 0, 0, 0}, {0, 0, 1, 0}, {0, -1, 0, 0}, {0, 0, -100, 1}};
+    auto settings                              = CloudLightingProbeSettings();
+    settings.values.physical.steps             = 32;
+    settings.values.physical.lightSteps        = 4;
+    settings.values.physical.atmosphereDensity = 1;
+    settings.values.clouds.coverage            = .6f;
+    // Resolve noise within each integration cell; a sub-cell scale converges to the constant filtered mean.
+    settings.values.clouds.wind     = {2000, 0, 1000};
+    settings.values.clouds.scale    = 5000;
+    settings.celestial.sunIntensity = 120000;
+    settings.celestial.hour         = 9;
+    constexpr const char *scenario  = "physical-wind-cache";
+    ASSERT_NO_FATAL_FAILURE(Render(settings, false));
+    ASSERT_NO_FATAL_FAILURE(ExpectAcceptedHistoryZero(scenario, {{0, 0}, outputExtent}));
+    ASSERT_NO_FATAL_FAILURE(CaptureAcceptance(scenario, "wind-seed"));
+    const auto initialWeather  = Pixels({1, 1})->bytes;
+    auto       previousWeather = initialWeather;
+    double     elapsed         = 0;
+    for (uint32_t frame = 1; frame <= 3; ++frame) {
+        SCOPED_TRACE(testing::Message() << "wind frame=" << frame);
+        ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed, frame * .25, .25f));
+        ASSERT_NO_FATAL_FAILURE(ExpectAcceptedHistoryZero(scenario, {{0, 0}, outputExtent}));
+        ASSERT_NO_FATAL_FAILURE(ExpectProfilePasses("scene.atmosphere.transmittance", 0));
+        ASSERT_NO_FATAL_FAILURE(ExpectNoneDifference(scenario, previousWeather, {{0, 0}, outputExtent}));
+        previousWeather = Pixels({1, 1})->bytes;
+        ASSERT_NO_FATAL_FAILURE(CaptureAcceptance(scenario, "wind-weight"));
+    }
+    EXPECT_NE(Pixels({1, 1})->bytes, initialWeather);
+    // Hold transport motion fixed so each following image change requires the edited lighting inputs.
+    settings.values.physical.atmosphereDensity = 1.5f;
+    ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed, .75, 0));
+    ASSERT_NO_FATAL_FAILURE(ExpectAcceptedHistoryZero(scenario, {{0, 0}, outputExtent}));
+    ASSERT_NO_FATAL_FAILURE(ExpectProfilePasses("scene.atmosphere.transmittance", 1));
+    ASSERT_NO_FATAL_FAILURE(ExpectNoneDifference(scenario, previousWeather, {{0, 0}, outputExtent}));
+    previousWeather = Pixels({1, 1})->bytes;
+    ASSERT_NO_FATAL_FAILURE(CaptureAcceptance(scenario, "atmosphere-density-change-weight"));
+    settings.values.physical.cloudAlbedo = .8f;
+    settings.values.clouds.coverage      = .95f;
+    settings.celestial.sunIntensity      = 60000;
+    ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed, .75, 0));
+    ASSERT_NO_FATAL_FAILURE(ExpectAcceptedHistoryZero(scenario, {{0, 0}, outputExtent}));
+    ASSERT_NO_FATAL_FAILURE(ExpectProfilePasses("scene.cloud.scattering", 1));
+    ASSERT_NO_FATAL_FAILURE(ExpectNoneDifference(scenario, previousWeather, {{0, 0}, outputExtent}));
+    previousWeather = Pixels({1, 1})->bytes;
+    ASSERT_NO_FATAL_FAILURE(CaptureAcceptance(scenario, "lighting-change-weight"));
+    tsaa.debug = SceneTsaaDebug::COMPOSITE;
+    ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed, .75, 0));
+    {
+        SCOPED_TRACE("lighting-change-composite");
+        ASSERT_NO_FATAL_FAILURE(ExpectAcceptanceReference(scenario, {{8, 8}, {16, 16}}));
+    }
+    ASSERT_NO_FATAL_FAILURE(CaptureAcceptance(scenario, "lighting-change-composite"));
+    settings.skyEnabled                        = false;
+    settings.values.physical.atmosphereDensity = 0;
+    settings.values.clouds.coverage            = 0;
+    tsaa.debug                                 = SceneTsaaDebug::HISTORY_WEIGHT;
+    ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
+    ASSERT_NO_FATAL_FAILURE(ExpectAcceptedHistoryZero(scenario, {{0, 0}, outputExtent}));
+    ASSERT_NO_FATAL_FAILURE(ExpectNoneDifference(scenario, previousWeather, {{0, 0}, outputExtent}));
+    Pixel(16, 16, {0, 0, 0}, {1, 1});
+    ASSERT_NO_FATAL_FAILURE(CaptureAcceptance(scenario, "physical-media-removed-weight"));
+    settings.values.physical.steps = 0;
+    ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
+    ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
+    EXPECT_GT(Pixels({0, 1})->bytes[(16 * 32 + 16) * 4], 150u);
+}
+
+TEST_P(EnvironmentNativeTest, TsaaPerspectiveDirectionalSkyReprojectsTranslationAndRotation)
+{
+    outputExtent   = {64, 64};
+    hdr            = true;
+    weatherEnabled = false;
+    stableSkyProbe = true;
+    secondOutput = sharedOutputWeather = true;
+    secondOutputTsaa                   = SceneTsaaSettings{};
+    tsaa.mode                          = SceneTsaaMode::TSAA;
+    SetLandscapeCamera(0);
+    EnvironmentSettings   settings;
+    constexpr const char *scenario = "perspective-direction-sky";
+    ASSERT_NO_FATAL_FAILURE(Render(settings, false));
+    ASSERT_NO_FATAL_FAILURE(ExpectAcceptanceReference(scenario, {{16, 16}, {32, 32}}));
+    ASSERT_NO_FATAL_FAILURE(ExpectNoneLinearColor(8, 8, SkyProbeColor(8, 8, outputExtent, viewCamera.projection.v[0])));
+    ASSERT_NO_FATAL_FAILURE(ExpectNoneLinearColor(56, 56, SkyProbeColor(56, 56, outputExtent, viewCamera.projection.v[0])));
+    const auto originalSky = Pixels({1, 1})->bytes;
+    ASSERT_NO_FATAL_FAILURE(CaptureAcceptance(scenario, "direction-sky-seed"));
+    double elapsed = 0;
+    tsaa.debug     = SceneTsaaDebug::HISTORY_WEIGHT;
+    ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
+    EXPECT_GT(Pixels({0, 1})->bytes[(32 * 64 + 32) * 4], 150u);
+    updateCamera              = true;
+    viewCamera.cameraPosition = {100, 40, -25};
+    viewCamera.view.v[12]     = -100;
+    viewCamera.view.v[13]     = -40;
+    viewCamera.view.v[14]     = 25;
+    ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
+    EXPECT_GT(Pixels({0, 1})->bytes[(32 * 64 + 32) * 4], 150u);
+    ASSERT_NO_FATAL_FAILURE(ExpectNoneDifference(scenario, originalSky, {{16, 16}, {32, 32}}, false));
+    ASSERT_NO_FATAL_FAILURE(CaptureAcceptance(scenario, "translation-weight"));
+    tsaa.debug = SceneTsaaDebug::COMPOSITE;
+    ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
+    ASSERT_NO_FATAL_FAILURE(ExpectAcceptanceReference(scenario, {{16, 16}, {32, 32}}));
+    ASSERT_NO_FATAL_FAILURE(CaptureAcceptance(scenario, "translation-composite"));
+    const float angle = .08f, c = std::cos(angle), s = std::sin(angle);
+    viewCamera.view       = Matrix4{{c, 0, -s, 0}, {0, 1, 0, 0}, {s, 0, c, 0}, {0, 0, 0, 1}};
+    const auto position   = viewCamera.cameraPosition;
+    viewCamera.view.v[12] = -(c * position.x + s * position.z);
+    viewCamera.view.v[13] = -position.y;
+    viewCamera.view.v[14] = s * position.x - c * position.z;
+    tsaa.debug            = SceneTsaaDebug::HISTORY_WEIGHT;
+    ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
+    EXPECT_GT(Pixels({0, 1})->bytes[(32 * 64 + 32) * 4], 150u);
+    ASSERT_NO_FATAL_FAILURE(ExpectNoneDifference(scenario, originalSky, {{16, 16}, {32, 32}}));
+    ASSERT_NO_FATAL_FAILURE(CaptureAcceptance(scenario, "rotation-weight"));
+    tsaa.debug = SceneTsaaDebug::COMPOSITE;
+    ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
+    ASSERT_NO_FATAL_FAILURE(ExpectAcceptanceReference(scenario, {{16, 16}, {32, 32}}));
+    ASSERT_NO_FATAL_FAILURE(CaptureAcceptance(scenario, "rotation-composite"));
+    const auto rotatedSky = Pixels({1, 1})->bytes;
+    viewCamera.view       = Matrix4{{0, 0, -1, 0}, {0, 1, 0, 0}, {1, 0, 0, 0}, {-position.z, -position.y, position.x, 1}};
+    tsaa.debug            = SceneTsaaDebug::HISTORY_WEIGHT;
+    ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
+    ASSERT_NO_FATAL_FAILURE(ExpectAcceptedHistoryZero(scenario, {{30, 30}, {4, 4}}));
+    ASSERT_NO_FATAL_FAILURE(ExpectNoneDifference(scenario, rotatedSky, {{16, 16}, {32, 32}}));
+    ASSERT_NO_FATAL_FAILURE(CaptureAcceptance(scenario, "outside-previous-frustum"));
+    ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
+    EXPECT_GT(Pixels({0, 1})->bytes[(32 * 64 + 32) * 4], 150u);
 }

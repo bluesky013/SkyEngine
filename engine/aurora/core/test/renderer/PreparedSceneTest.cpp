@@ -78,16 +78,23 @@ namespace {
             Ready(Request(entity, ResourceBindingSlot::MESH));
             Ready(Request(entity, ResourceBindingSlot::MATERIAL), {}, {});
         }
-        std::shared_ptr<const PreparedFrame>
-        Run(uint32_t workers = 3, size_t chunk = 2, bool serial = false, bool shuffled = false, bool geometry = false)
+        std::shared_ptr<const PreparedFrame> Run(uint32_t   workers        = 3,
+                                                 size_t     chunk          = 2,
+                                                 bool       serial         = false,
+                                                 bool       shuffled       = false,
+                                                 bool       geometry       = false,
+                                                 bool       temporal       = false,
+                                                 ViewportId temporalOutput = output)
         {
             auto resources = catalog->Freeze(store);
             auto frame     = store.Freeze();
             EXPECT_TRUE(frame);
             const std::array outputs{output};
+            const std::array temporalOutputs{temporalOutput};
             auto             built = BuildPreparedSceneProgram(*frame, resources.cpu, chunk, {},
-                                                   geometry ? std::span<const ViewportId>{outputs} : std::span<const ViewportId>{});
-            if (auto *error = std::get_if<RendererError>(&built)) {
+                                                   geometry ? std::span<const ViewportId>{outputs} : std::span<const ViewportId>{},
+                                                   temporal ? std::span<const ViewportId>{temporalOutputs} : std::span<const ViewportId>{});
+                        if (auto *error = std::get_if<RendererError>(&built)) {
                 ADD_FAILURE() << error->message;
                 return {};
             }
@@ -607,4 +614,58 @@ TEST_F(PreparedSceneTest, SkinningSnapshotsDriveBoundsAndOutliveSceneMutation)
     EXPECT_TRUE(second->views[0].draws.empty());
     Apply({DestroyRenderEntity{{a, {0, 1}}}});
     EXPECT_FLOAT_EQ((*first->views[0].skinning)[draw.skinning]->matrices[0][3].x, -5.f);
+}
+
+TEST_F(PreparedSceneTest, TemporalCullingRetainsEdgeGuardWithoutDrawingDistantOrBehindObjects)
+{
+    Apply({ResizeViewport{output, {100, 50}, 1}, CreateRenderEntity{{a, {0, 1}}, Entity(1.12f)}, CreateRenderEntity{{a, {1, 1}}, Entity(20)},
+           CreateRenderEntity{{a, {2, 1}}, Entity(0, -1)}});
+    for (uint32_t index = 0; index < 3; ++index)
+        Bind({a, {index, 1}});
+    const auto ordinary = Run();
+    ASSERT_TRUE(ordinary);
+    EXPECT_TRUE(ordinary->views.front().draws.empty());
+    const auto temporal = Run(3, 2, false, false, false, true);
+    ASSERT_TRUE(temporal);
+    ASSERT_EQ(temporal->views.front().draws.size(), 1u);
+    EXPECT_EQ(temporal->views.front().draws.front().entity, (RenderEntityRef{a, {0, 1}}));
+    EXPECT_EQ(temporal->views.front().view.projection.v[0], 1.f);
+    EXPECT_EQ(temporal->views.front().view.projection.v[5], 1.f);
+}
+
+TEST_F(PreparedSceneTest, InvalidDepthModeDoesNotReplaceAcceptedView)
+{
+    auto camera      = View();
+    camera.depthMode = RenderDepthMode::REVERSE;
+    Apply({UpdateView{{0, 1}, camera, 1}});
+    for (auto invalid : {RenderDepthMode::END, static_cast<RenderDepthMode>(UINT32_MAX)}) {
+        auto bad      = camera;
+        bad.depthMode = invalid;
+        FramePacket packet;
+        packet.sequence = ++sequence;
+        packet.commands.emplace_back(UpdateView{{0, 1}, bad, sequence});
+        EXPECT_FALSE(store.Apply(packet).Succeeded());
+        const auto frame = store.Freeze();
+        ASSERT_TRUE(frame);
+        EXPECT_EQ(frame->Views().front().view.desc.depthMode, RenderDepthMode::REVERSE);
+    }
+}
+
+TEST_F(PreparedSceneTest, TemporalNativeOutputKeepsScreenCoverageUntilAcquire)
+{
+    const ViewportId native{1, 1};
+    auto             camera = View();
+    camera.output           = native;
+    Apply({CreateViewport{native, {ViewportKind::NATIVE_WINDOW, {100, 50}, PixelFormat::RGBA8_UNORM, 1}}, CreateView{{3, 1}, camera},
+           CreateRenderEntity{{a, {0, 1}}, Entity(20)}, CreateRenderEntity{{a, {1, 1}}, Entity(20, -1)}});
+    Bind({a, {0, 1}});
+    Bind({a, {1, 1}});
+    const auto ordinary = Run();
+    ASSERT_TRUE(ordinary);
+    EXPECT_TRUE(ordinary->views.back().draws.empty());
+    const auto temporal = Run(3, 2, false, false, false, true, native);
+    ASSERT_TRUE(temporal);
+    ASSERT_EQ(temporal->views.back().draws.size(), 1u);
+    EXPECT_EQ(temporal->views.back().draws.front().entity, (RenderEntityRef{a, {0, 1}}));
+    EXPECT_TRUE(temporal->views.front().draws.empty());
 }

@@ -452,7 +452,7 @@ namespace {
         RenderTechniqueData compute, fullscreen;
     };
 
-    void VerifyShippedProducts(bool explicitPasses)
+    void VerifyShippedProducts(bool explicitPasses, bool temporal = false, bool dynamicRendering = true)
     {
         const char *root = std::getenv("SKY_SHADER_PACKAGE_ROOT");
         if (!root || !*root)
@@ -462,6 +462,7 @@ namespace {
         auto          *provider = ProviderService::Get()->GetApi();
         ASSERT_TRUE(provider);
         RendererInitInfo info;
+        info.vulkan.dynamicRendering = dynamicRendering;
         if (const char *backend = std::getenv("SKY_SHADER_PACKAGE_BACKEND")) {
             const std::string name(backend);
             ASSERT_TRUE(name == "metal" || name == "vulkan" || name == "d3d12");
@@ -517,46 +518,80 @@ namespace {
             RenderEntityDesc entity;
             entity.mesh        = resources->parts.front().mesh;
             entity.material    = resources->parts.front().material;
-            entity.world.v[14] = .5f;
+            entity.world.v[14] = temporal ? .6f : .5f;
             packet->commands.push_back(CreateRenderEntity{{scene, {0, 1}}, entity});
-            for (const auto &payload : resources->payloads)
-                packet->commands.push_back(ResourceCpuReady{*payload});
-        }
-        packet->readbacks.push_back(output);
-        ASSERT_EQ(renderer->TrySubmit(packet).status, PacketSubmitStatus::ACCEPTED);
-        bool                            complete = false;
-        std::optional<ViewportReadback> pixels;
-        const auto                      deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-        while ((!complete || !pixels) && std::chrono::steady_clock::now() < deadline) {
-            std::array<RendererEvent, 32> events;
-            const auto                    count = renderer->PollEvents(events);
-            for (auto &event : std::span(events).first(count)) {
-                if (const auto *failure = std::get_if<RendererFailure>(&event))
-                    FAIL() << failure->error.message;
-                if (const auto *failure = std::get_if<ViewportFailed>(&event))
-                    FAIL() << failure->error.message;
-                if (const auto *failure = std::get_if<ResourceStateChanged>(&event); failure && failure->state == RenderResourceState::FAILED)
-                    FAIL() << "Shipping resource " << failure->resource.product.ToString() << " revision " << failure->resource.revision << " epoch "
-                           << failure->resource.deviceEpoch << " failed: " << failure->error.message;
-                if (const auto *failure = std::get_if<ScenePrepareFailed>(&event))
-                    FAIL() << "Shipping scene " << failure->scene.index << ':' << failure->scene.generation << " packet " << failure->sequence
-                           << " failed: " << failure->error.message;
-                if (const auto *finished = std::get_if<FrameCompleted>(&event))
-                    complete |= finished->sequence == 1 && finished->submissionSerial != 0;
-                if (auto *read = std::get_if<ViewportReadback>(&event); read && read->sequence == 1 && read->viewport == output)
-                    pixels = std::move(*read);
+            for (const auto &payload : resources->payloads) {
+                auto value = *payload;
+                if (temporal && value.material) {
+                    const ShaderTechnique request{{"aurora/materials/Motion.slang", "VSMain"}, {"aurora/materials/Motion.slang", "FSMain"}};
+                    auto                  compiled = CompileShaderTechnique(*sources, renderer->GetInfo().backend, request, products.Get());
+                    ASSERT_TRUE(std::holds_alternative<RenderTechniqueData>(compiled));
+                    auto motion = value.material->techniques.front();
+                    motion.tag  = Name("motion");
+                    motion.variants.clear();
+                    motion.program                  = std::get<RenderTechniqueData>(std::move(compiled));
+                    motion.program.parameterAliases = value.material->techniques.front().program.parameterAliases;
+                    motion.program.depth            = {true, false, CompareOp::EQUAL};
+                    value.material->techniques.push_back(std::move(motion));
+                }
+                packet->commands.push_back(ResourceCpuReady{std::move(value)});
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
-        ASSERT_TRUE(complete);
-        ASSERT_TRUE(pixels);
-        ASSERT_EQ(pixels->extent.width, 8u);
-        ASSERT_EQ(pixels->extent.height, 8u);
-        ASSERT_EQ(pixels->bytes.size(), 8u * 8u * 4u);
-        const auto expected = explicitPasses ? std::array{0, 0, 255} : std::array{166, 184, 209};
-        const auto offset   = (4 * 8 + 4) * 4;
-        for (size_t channel = 0; channel < expected.size(); ++channel)
-            EXPECT_NEAR(pixels->bytes[offset + channel], expected[channel], 2);
+        for (uint64_t sequence = 1; sequence <= (temporal ? 2u : 1u); ++sequence) {
+            if (sequence > 1) {
+                packet           = std::make_unique<FramePacket>();
+                packet->sequence = sequence;
+            }
+            if (temporal) {
+                SceneViewSettings settings;
+                settings.hdr        = 1;
+                settings.tsaa.mode  = SceneTsaaMode::TSAA;
+                settings.tsaa.debug = SceneTsaaDebug::HISTORY_WEIGHT;
+                packet->extensions.push_back(SceneViewInput(Name("aurora.scene"), output, settings));
+            }
+            packet->readbacks.push_back(output);
+            ASSERT_EQ(renderer->TrySubmit(packet).status, PacketSubmitStatus::ACCEPTED);
+            bool                            complete = false;
+            std::optional<ViewportReadback> pixels;
+            const auto                      deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while ((!complete || !pixels) && std::chrono::steady_clock::now() < deadline) {
+                std::array<RendererEvent, 32> events;
+                const auto                    count = renderer->PollEvents(events);
+                for (auto &event : std::span(events).first(count)) {
+                    if (const auto *failure = std::get_if<RendererFailure>(&event))
+                        FAIL() << failure->error.message;
+                    if (const auto *failure = std::get_if<ViewportFailed>(&event))
+                        FAIL() << failure->error.message;
+                    if (const auto *failure = std::get_if<ResourceStateChanged>(&event); failure && failure->state == RenderResourceState::FAILED)
+                        FAIL() << "Shipping resource " << failure->resource.product.ToString() << " revision " << failure->resource.revision
+                               << " epoch " << failure->resource.deviceEpoch << " failed: " << failure->error.message;
+                    if (const auto *failure = std::get_if<ScenePrepareFailed>(&event))
+                        FAIL() << "Shipping scene " << failure->scene.index << ':' << failure->scene.generation << " packet " << failure->sequence
+                               << " failed: " << failure->error.message;
+                    if (const auto *finished = std::get_if<FrameCompleted>(&event))
+                        complete |= finished->sequence == sequence && finished->submissionSerial != 0;
+                    if (auto *read = std::get_if<ViewportReadback>(&event); read && read->sequence == sequence && read->viewport == output)
+                        pixels = std::move(*read);
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            ASSERT_TRUE(complete);
+            ASSERT_TRUE(pixels);
+            ASSERT_EQ(pixels->extent.width, 8u);
+            ASSERT_EQ(pixels->extent.height, 8u);
+            ASSERT_EQ(pixels->bytes.size(), 8u * 8u * 4u);
+            const auto expected = explicitPasses ? std::array{0, 0, 255} : std::array{166, 184, 209};
+            const auto offset   = (4 * 8 + 4) * 4;
+            if (temporal) {
+                if (sequence == 1)
+                    EXPECT_EQ(pixels->bytes[offset], 0);
+                else
+                    EXPECT_GT(pixels->bytes[offset], 120);
+            } else {
+                for (size_t channel = 0; channel < expected.size(); ++channel)
+                    EXPECT_NEAR(pixels->bytes[offset + channel], expected[channel], 2);
+            }
+        }
         EXPECT_EQ(ShaderCompilerFactory::Get().GetCompiler(), nullptr);
         host.Shutdown();
     }
@@ -1317,4 +1352,14 @@ int main(int argc, char **argv)
     Instance::Get();
     testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
+}
+
+TEST(RendererModule, ShippedProductsTsaaHistoryWithoutCompiler)
+{
+    VerifyShippedProducts(false, true);
+}
+
+TEST(RendererModule, ShippedProductsTsaaRenderPassWithoutCompiler)
+{
+    VerifyShippedProducts(false, true, false);
 }

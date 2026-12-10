@@ -113,6 +113,7 @@ namespace sky::aurora {
                          const ViewDesc                                       &view,
                          const Matrix4                                        &clip,
                          bool                                                  sceneGeometry,
+                         const Matrix4                                        &rasterClip,
                          const std::map<const RenderSkinningData *, uint32_t> &skinning)
         {
             context.Read<RenderObjectData>(view.scene).ForEach([&](RenderEntityId id, const RenderObjectData &data) {
@@ -147,6 +148,7 @@ namespace sky::aurora {
                 draw.subMesh       = object.properties.subMesh;
                 draw.worldBounds   = object.worldBounds;
                 draw.receiveShadow = object.properties.receiveShadow;
+                draw.temporalReset = object.properties.temporalReset;
                 if (object.properties.skinning) {
                     const auto found = skinning.find(object.properties.skinning.get());
                     if (found == skinning.end()) {
@@ -162,7 +164,7 @@ namespace sky::aurora {
                     geometry.lod  = 0;
                     Emit(context, GEOMETRY, geometry);
                 }
-                if (!object.worldBounds || Visible(*object.worldBounds, clip))
+                if (!object.worldBounds || Visible(*object.worldBounds, rasterClip))
                     Emit(context, DRAW, draw);
             });
         }
@@ -185,7 +187,8 @@ namespace sky::aurora {
                                                                                 std::shared_ptr<const std::vector<ResolvedResourceBinding>> resources,
                                                                                 size_t                      rowsPerChunk,
                                                                                 std::span<const SceneId>    paused,
-                                                                                std::span<const ViewportId> geometryOutputs)
+                                                                                std::span<const ViewportId> geometryOutputs,
+                                                                                std::span<const ViewportId> conservativeOutputs)
     {
         if (!resources || !rowsPerChunk || rowsPerChunk > 65536)
             return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Invalid scene preparation inputs or chunk size"};
@@ -207,6 +210,7 @@ namespace sky::aurora {
             std::optional<ViewDesc> view;
             Matrix4                 clip;
             bool                    sceneGeometry = false;
+            Matrix4                 rasterClip;
         };
         std::vector<Work>                              work;
         std::map<const RenderSkinningData *, uint32_t> skinning;
@@ -248,13 +252,26 @@ namespace sky::aurora {
             const auto clip = view.desc.projection * view.desc.view;
             if (!std::all_of(std::begin(clip.v), std::end(clip.v), [](float v) { return std::isfinite(v); }))
                 return RendererError{RendererErrorCode::INVALID_ARGUMENT, "View projection overflows"};
-            work.push_back({view.desc.scene, view.desc, clip, geometry});
+            auto rasterClip = clip;
+            if (std::ranges::find(conservativeOutputs, view.desc.output) != conservativeOutputs.end()) {
+                const float side = float(std::min(input.outputExtent.width, input.outputExtent.height));
+                if (input.outputExtentFinal && side == 0)
+                    return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Temporal raster visibility requires a nonempty extent"};
+                // Native extent can change at acquire: keep its XY coverage until then.
+                // Fixed outputs need one pixel on both axes, including rotated surfaces.
+                const float scale = input.outputExtentFinal ? side / (side + 2.f) : 0.f;
+                for (size_t column = 0; column < 4; ++column) {
+                    rasterClip.v[column * 4] *= scale;
+                    rasterClip.v[column * 4 + 1] *= scale;
+                }
+            }
+            work.push_back({view.desc.scene, view.desc, clip, geometry, rasterClip});
         }
         program.work.kernel = [work = std::move(work), bindings = std::move(bindings),
                                skinning = std::move(skinning)](const FrozenPrepareContext &context) {
             const auto &item = work[context.Id() - 1];
             if (item.view)
-                ExtractView(context, *item.view, item.clip, item.sceneGeometry, skinning);
+                ExtractView(context, *item.view, item.clip, item.sceneGeometry, item.rasterClip, skinning);
             else
                 PrepareScene(context, item.scene, *bindings);
         };

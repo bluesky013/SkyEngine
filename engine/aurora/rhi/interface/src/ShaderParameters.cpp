@@ -109,7 +109,10 @@ namespace sky::aurora {
     {
         if (!cpu.size || cpu.size > 65536 || !target.size || target.size > 65536 || cpu.fields.size() != target.members.size() || !cpu.alignment ||
             (cpu.alignment & (cpu.alignment - 1)) || !target.alignment || (target.alignment & (target.alignment - 1)))
-            return Invalid(error, "Uniform plan requires complete bounded CPU and target schemas");
+            return Invalid(error, ("Uniform plan requires complete bounded CPU and target schemas: " + target.name +
+                                   " CPU=" + std::to_string(cpu.size) + "/" + std::to_string(cpu.fields.size()) +
+                                   " target=" + std::to_string(target.size) + "/" + std::to_string(target.members.size()))
+                                      .c_str());
         UniformUploadPlan plan;
         plan.sourceSize        = cpu.size;
         plan.targetSize        = target.size;

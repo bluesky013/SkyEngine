@@ -5,6 +5,7 @@
 #pragma once
 
 #include <aurora/pipeline/SceneGi.h>
+#include <aurora/pipeline/SceneTsaa.h>
 #include <aurora/renderer/RendererTypes.h>
 #include <core/math/Vector3.h>
 #include <core/util/Uuid.h>
@@ -78,6 +79,7 @@ namespace sky::aurora {
         bool               cloudMultipleScattering      = true;
         Vector3            groundAlbedo{};
         SceneGiSettings    gi;
+        SceneTsaaSettings  tsaa;
     };
 
 } // namespace sky::aurora

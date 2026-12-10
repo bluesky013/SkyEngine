@@ -1356,3 +1356,90 @@ TEST_F(SceneBridgeTest, InvalidNormalCountValuesAndInvertibilityRetainWholeCandi
     EXPECT_NE(updates[0].desc.properties.skinning, retained);
     EXPECT_EQ(retained->poseRevision, 1u);
 }
+
+TEST_F(SceneBridgeTest, TsaaSettingsRoundTripAndRejectInvalidEdits)
+{
+    auto             *component = world->CreateActor()->AddComponent<EnvironmentComponent>();
+    SceneTsaaSettings settings;
+    settings.mode          = SceneTsaaMode::TSAA;
+    settings.historyWeight = .8f;
+    settings.debug         = SceneTsaaDebug::REJECTION_REASON;
+    settings.statistics    = true;
+    ASSERT_TRUE(component->SetTsaaSettings(settings));
+    EXPECT_FALSE(component->SetHdr(false));
+    EXPECT_TRUE(component->GetHdr());
+    auto invalid          = settings;
+    invalid.historyWeight = std::numeric_limits<float>::quiet_NaN();
+    EXPECT_FALSE(component->SetTsaaSettings(invalid));
+    EXPECT_EQ(component->GetTsaaSettings(), settings);
+    std::stringstream stream;
+    StreamArchive     storage(stream);
+    {
+        JsonOutputArchive output(storage);
+        component->SaveJson(output);
+    }
+    EnvironmentComponent restored;
+    JsonInputArchive     input(storage);
+    restored.LoadJson(input);
+    EXPECT_TRUE(input.GetError().empty()) << input.GetError();
+    EXPECT_EQ(restored.GetTsaaSettings(), settings);
+    bridge.SetWorld(world.Get());
+    FramePacket packet;
+    packet.sequence = ++sequence;
+    EXPECT_FALSE(bridge.Append(packet, SCENE, {0, 1}));
+    ASSERT_EQ(packet.extensions.size(), 1u);
+    EXPECT_TRUE(packet.extensions.front().conservativeRasterVisibility);
+    SceneViewSettings expected;
+    expected.hdr  = 1;
+    expected.tsaa = settings;
+    EXPECT_EQ(packet.extensions.front().bytes, SceneViewInput(Name("aurora.scene"), {0, 1}, expected).bytes);
+}
+
+TEST(ScenePhysicalLightingJson, TsaaLegacyDefaultsAndRawEnumBoundariesAreTransactional)
+{
+    EnvironmentComponent source;
+    SceneTsaaSettings    settings;
+    settings.mode       = SceneTsaaMode::TSAA;
+    settings.debug      = SceneTsaaDebug::REJECTION_REASON;
+    settings.statistics = true;
+    ASSERT_TRUE(source.SetTsaaSettings(settings));
+    std::stringstream encoded;
+    OStreamArchive    output(encoded);
+    {
+        JsonOutputArchive writer(output);
+        source.SaveJson(writer);
+    }
+    for (const auto &[field, end] : {std::pair{"mode", uint64_t(SceneTsaaMode::END)}, std::pair{"debug", uint64_t(SceneTsaaDebug::END)}}) {
+        for (uint64_t raw : {end, uint64_t(256), UINT64_MAX}) {
+            rapidjson::Document json;
+            json.Parse(encoded.str().c_str());
+            ASSERT_TRUE(json["elements"].HasMember("tsaa"));
+            json["elements"]["tsaa"]["elements"][field].SetUint64(raw);
+            rapidjson::StringBuffer                    buffer;
+            rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+            json.Accept(writer);
+            std::stringstream    text(buffer.GetString());
+            IStreamArchive       input(text);
+            JsonInputArchive     reader(input);
+            EnvironmentComponent destination;
+            destination.SetExposure(3);
+            destination.LoadJson(reader);
+            EXPECT_FALSE(reader.GetError().empty());
+            EXPECT_EQ(destination.GetTsaaSettings().mode, SceneTsaaMode::NONE);
+            EXPECT_FLOAT_EQ(destination.GetExposure(), 3);
+        }
+    }
+    rapidjson::Document json;
+    json.Parse(encoded.str().c_str());
+    json["elements"].RemoveMember("tsaa");
+    rapidjson::StringBuffer                    buffer;
+    rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+    json.Accept(writer);
+    std::stringstream    text(buffer.GetString());
+    IStreamArchive       input(text);
+    JsonInputArchive     reader(input);
+    EnvironmentComponent legacy;
+    legacy.LoadJson(reader);
+    EXPECT_TRUE(reader.GetError().empty()) << reader.GetError();
+    EXPECT_EQ(legacy.GetTsaaSettings(), SceneTsaaSettings{});
+}

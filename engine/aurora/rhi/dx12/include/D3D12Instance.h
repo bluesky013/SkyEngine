@@ -23,12 +23,21 @@ namespace sky::aurora {
         D3D12Instance() = default;
         ~D3D12Instance() override;
 
-        bool Init(const Instance::Descriptor &desc) override;
-        Device *CreateDevice() override;
+        bool    Init(const Instance::Descriptor &desc) override;
+        Device *CreateDevice(const DeviceInit &) override;
 
-        IDXGIFactory4 *GetDXGIFactory() const { return dxgiFactory.Get(); }
-        IDXGIAdapter1 *GetAdapter(uint32_t index = 0) const { return index < adapters.size() ? adapters[index].Get() : nullptr; }
-        bool           IsDebugEnabled() const { return enableDebugLayer; }
+        IDXGIFactory4 *GetDXGIFactory() const
+        {
+            return dxgiFactory.Get();
+        }
+        IDXGIAdapter1 *GetAdapter(uint32_t index = 0) const
+        {
+            return index < adapters.size() ? adapters[index].Get() : nullptr;
+        }
+        bool IsDebugEnabled() const
+        {
+            return enableDebugLayer;
+        }
 
     private:
         bool CreateFactory(const Instance::Descriptor &desc);

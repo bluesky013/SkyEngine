@@ -13,7 +13,9 @@
 #include "SceneGiRenderer.h"
 #include "SceneHighlightRenderer.h"
 #include "SceneLightingPass.h"
+#include "SceneMaterialBindings.h"
 #include "SceneSurfaceBatch.h"
+#include "SceneTsaaRenderer.h"
 #include "ShadowPass.h"
 #include "SkinningBatch.h"
 #include "ToneMapPass.h"
@@ -31,11 +33,122 @@
 #include <tuple>
 
 namespace sky::aurora {
+    std::variant<FrameError, ShaderReflection> SceneMaterialSchema(const Shader &shader, const RenderMaterialParameters &parameters)
+    {
+        const auto &reflection = shader.GetReflection();
+        if (parameters.set != shared::MaterialBlockBindings::gMaterial.set &&
+            (!parameters.values.empty() || !parameters.images.empty() || !parameters.samplers.empty()))
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Material parameters must belong to the Material set"};
+        ShaderReflection material        = reflection;
+        const auto       outsideMaterial = [](const auto &value) { return value.set != shared::MaterialBlockBindings::gMaterial.set; };
+        std::erase_if(material.resources, outsideMaterial);
+        std::erase_if(material.declarations, outsideMaterial);
+        std::erase_if(material.blocks, outsideMaterial);
+        std::erase_if(material.declaredBlocks, outsideMaterial);
+        std::erase_if(material.nativeBindings, outsideMaterial);
+        for (const auto &declaration : material.declarations) {
+            const auto present = std::ranges::any_of(
+                material.resources, [&](const auto &resource) { return resource.set == declaration.set && resource.binding == declaration.binding; });
+            if (!present)
+                material.resources.push_back(declaration);
+        }
+        const auto add = [&](Name name) -> std::optional<FrameError> {
+            ShaderParameterHandle handle;
+            const auto            status = shader.GetParameterTable().Resolve(name, shared::MaterialBlockBindings::gMaterial.set, handle);
+            if (status != ShaderParameterLookup::READY && status != ShaderParameterLookup::INACTIVE)
+                return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Material parameter is unknown or ambiguous: " + std::string(name.GetStr())};
+            const ShaderParameterEntry *entry = nullptr;
+            shader.GetParameterTable().Resolve(handle, entry);
+            if (!entry)
+                return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Material parameter handle is stale"};
+            return {};
+        };
+        for (const auto &value : parameters.values)
+            if (const auto error = add(value.name))
+                return *error;
+        for (const auto &image : parameters.images)
+            if (const auto error = add(image.name))
+                return *error;
+        for (const auto &sampler : parameters.samplers)
+            if (const auto error = add(sampler.name))
+                return *error;
+        return material;
+    }
+    FrameOperationResult
+    BindSceneMaterial(FrameGraphBuildContext &context, const RenderMaterialParameters &parameters, PassResourceBindings &bindings)
+    {
+        for (const auto &value : parameters.values)
+            if (const auto result = bindings.Data(value.name, value.value); std::holds_alternative<FrameError>(result))
+                return result;
+        for (const auto &value : parameters.images) {
+            const auto image = context.ResolveImage(value.resource);
+            if (!image)
+                return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Material image version is not available in this graph"};
+            if (const auto result = bindings.Image(value.name, *image); std::holds_alternative<FrameError>(result))
+                return result;
+        }
+        for (const auto &value : parameters.samplers) {
+            auto sampler = context.CreateSampler(value.descriptor);
+            if (const auto *error = std::get_if<FrameError>(&sampler))
+                return *error;
+            if (const auto result = bindings.Sampler(value.name, std::get<SamplerPtr>(std::move(sampler)));
+                std::holds_alternative<FrameError>(result))
+                return result;
+        }
+        return FrameOperationComplete{};
+    }
+
     namespace {
+        bool MatchesViewExtension(const FrameExtensionPayload &payload, Name feature, ViewportId output)
+        {
+            return payload.feature == feature && std::ranges::find(payload.outputs, output) != payload.outputs.end();
+        }
+
         struct SceneInput {
-            SceneViewSettings       settings;
+            uint32_t                hdr;
+            float                   exposure, environmentIntensity;
+            RenderExposureMode      exposureMode;
+            uint32_t                referenceMedium;
+            float                   lensTransmittance;
+            RenderToneMapMode       toneMap;
+            uint32_t                atmosphereMultipleScattering, cloudMultipleScattering;
+            Vector3                 groundAlbedo;
+            uint32_t                environmentEnabled;
+            SceneGiSettings         gi;
+            uint32_t                tsaaMode;
+            float                   historyWeight, varianceGamma, sharpen;
+            uint32_t                tsaaDebug, statistics;
             std::array<uint32_t, 3> images{};
         };
+        // Every wire field occupies whole 32-bit words; public settings may contain bool padding.
+        static_assert(sizeof(Vector3) == 3 * sizeof(uint32_t) && sizeof(SceneGiSettings) == 19 * sizeof(uint32_t));
+        static_assert(sizeof(SceneInput) == 41 * sizeof(uint32_t));
+
+        std::optional<RendererError> ReadSceneSettings(const SceneInput &input, SceneViewSettings &settings)
+        {
+            if (input.tsaaMode >= static_cast<uint32_t>(SceneTsaaMode::END) || input.tsaaDebug >= static_cast<uint32_t>(SceneTsaaDebug::END) ||
+                input.statistics > 1)
+                return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Invalid TSAA mode, debug view or statistics flag"};
+            settings = {.hdr                          = input.hdr,
+                        .exposure                     = input.exposure,
+                        .environmentIntensity         = input.environmentIntensity,
+                        .exposureMode                 = input.exposureMode,
+                        .referenceMedium              = input.referenceMedium,
+                        .lensTransmittance            = input.lensTransmittance,
+                        .toneMap                      = input.toneMap,
+                        .atmosphereMultipleScattering = input.atmosphereMultipleScattering,
+                        .cloudMultipleScattering      = input.cloudMultipleScattering,
+                        .groundAlbedo                 = input.groundAlbedo,
+                        .environmentEnabled           = input.environmentEnabled,
+                        .gi                           = input.gi,
+                        .tsaa                         = {.mode          = static_cast<SceneTsaaMode>(input.tsaaMode),
+                                                         .historyWeight = input.historyWeight,
+                                                         .varianceGamma = input.varianceGamma,
+                                                         .sharpen       = input.sharpen,
+                                                         .debug         = static_cast<SceneTsaaDebug>(input.tsaaDebug),
+                                                         .statistics    = input.statistics != 0}};
+            return {};
+        }
         FrameOperationResult BindGlobal(FrameGraphBuildContext &context, PassResourceBindings &bindings)
         {
             const auto                &frame = *context.GetInputs().prepared;
@@ -63,64 +176,6 @@ namespace sky::aurora {
                 return *error;
             }
             return bindings.Storage(slot, std::get<RasterBufferRange>(uploaded));
-        }
-
-        std::variant<FrameError, ShaderReflection> MaterialSchema(const Shader &shader, const RenderMaterialParameters &parameters)
-        {
-            const auto &reflection = shader.GetReflection();
-            if (parameters.set != shared::MaterialBlockBindings::gMaterial.set &&
-                (!parameters.values.empty() || !parameters.images.empty() || !parameters.samplers.empty()))
-                return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Material parameters must belong to the Material set"};
-            ShaderReflection material        = reflection;
-            const auto       outsideMaterial = [](const auto &value) { return value.set != shared::MaterialBlockBindings::gMaterial.set; };
-            std::erase_if(material.resources, outsideMaterial);
-            std::erase_if(material.declarations, outsideMaterial);
-            std::erase_if(material.blocks, outsideMaterial);
-            std::erase_if(material.declaredBlocks, outsideMaterial);
-            std::erase_if(material.nativeBindings, outsideMaterial);
-            const auto add = [&](Name name) -> std::optional<FrameError> {
-                ShaderParameterHandle handle;
-                const auto            status = shader.GetParameterTable().Resolve(name, shared::MaterialBlockBindings::gMaterial.set, handle);
-                if (status != ShaderParameterLookup::READY && status != ShaderParameterLookup::INACTIVE)
-                    return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Material parameter is unknown or ambiguous: " + std::string(name.GetStr())};
-                const ShaderParameterEntry *entry = nullptr;
-                shader.GetParameterTable().Resolve(handle, entry);
-                if (!entry)
-                    return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Material parameter handle is stale"};
-                return {};
-            };
-            for (const auto &value : parameters.values)
-                if (const auto error = add(value.name))
-                    return *error;
-            for (const auto &image : parameters.images)
-                if (const auto error = add(image.name))
-                    return *error;
-            for (const auto &sampler : parameters.samplers)
-                if (const auto error = add(sampler.name))
-                    return *error;
-            return material;
-        }
-        FrameOperationResult BindMaterial(FrameGraphBuildContext &context, const RenderMaterialParameters &parameters, PassResourceBindings &bindings)
-        {
-            for (const auto &value : parameters.values)
-                if (const auto result = bindings.Data(value.name, value.value); std::holds_alternative<FrameError>(result))
-                    return result;
-            for (const auto &value : parameters.images) {
-                const auto image = context.ResolveImage(value.resource);
-                if (!image)
-                    return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Material image version is not available in this graph"};
-                if (const auto result = bindings.Image(value.name, *image); std::holds_alternative<FrameError>(result))
-                    return result;
-            }
-            for (const auto &value : parameters.samplers) {
-                auto sampler = context.CreateSampler(value.descriptor);
-                if (const auto *error = std::get_if<FrameError>(&sampler))
-                    return *error;
-                if (const auto result = bindings.Sampler(value.name, std::get<SamplerPtr>(std::move(sampler)));
-                    std::holds_alternative<FrameError>(result))
-                    return result;
-            }
-            return FrameOperationComplete{};
         }
 
         std::variant<FrameError, ShaderPtr> CreateSceneShader(FrameFeaturePrepareContext &context,
@@ -194,8 +249,12 @@ namespace sky::aurora {
 
         class SceneExtensionContext final : public FrameGraphBuildContext {
         public:
-            SceneExtensionContext(FrameGraphBuildContext &context, GraphImageHandle color, GraphImageHandle depth)
-                : context(context), color(color), depth(depth)
+            SceneExtensionContext(FrameGraphBuildContext &context,
+                                  GraphImageHandle        color,
+                                  GraphImageHandle        depth,
+                                  GraphImageHandle        temporalResponse = {},
+                                  bool                    readOnly         = false)
+                : context(context), color(color), depth(depth), temporalResponse(temporalResponse), readOnly(readOnly)
             {
             }
             const FrameBuildInputs &GetInputs() const override
@@ -257,6 +316,10 @@ namespace sky::aurora {
             {
                 return context.ImportPersistentImage(image);
             }
+            FrameOperationResult CollectImageStatistics(FrameImageStatisticsRequest request) override
+            {
+                return context.CollectImageStatistics(std::move(request));
+            }
             std::variant<FrameError, GraphBufferHandle>
             ImportBuffer(BufferPtr buffer, CopyBufferState initial, CopyBufferState final, bool initialized) override
             {
@@ -268,6 +331,8 @@ namespace sky::aurora {
             }
             FrameOperationResult Copy(BufferImageCopyPass pass) override
             {
+                if (pass.direction == ImageCopyDirection::BUFFER_TO_IMAGE && IsSceneAttachment(pass.image))
+                    return InvalidAttachmentWrite();
                 return context.Copy(std::move(pass));
             }
             FrameOperationResult Raster(FrameRasterPass pass) override
@@ -284,10 +349,18 @@ namespace sky::aurora {
             }
             FrameOperationResult Compute(FrameComputePass pass) override
             {
+                if (const auto error = ValidateBindingGroups(pass.shader.Get(), pass.groups))
+                    return *error;
+                for (const auto &image : ResolveComputeBindings(pass).images)
+                    if (IsSceneAttachment(image.image) && !PreservesAttachment(image.access))
+                        return InvalidAttachmentWrite();
                 return context.Compute(std::move(pass));
             }
             FrameOperationResult Custom(FrameCustomPass pass) override
             {
+                for (const auto &image : pass.images)
+                    if (IsSceneAttachment(image.image) && !PreservesAttachment(image.access))
+                        return InvalidAttachmentWrite();
                 return context.Custom(std::move(pass));
             }
             FrameOperationResult Export(GraphBufferExport value) override
@@ -300,15 +373,34 @@ namespace sky::aurora {
             }
 
         private:
+            FrameError InvalidAttachmentWrite() const
+            {
+                return {FrameErrorCode::INVALID_ARGUMENT,
+                        readOnly ? "Scene metering cannot write scene attachments" : "Scene extensions must load and preserve shared attachments"};
+            }
+            bool PreservesAttachment(FrameAccessMode access) const
+            {
+                return access == FrameAccessMode::READ || (!readOnly && access == FrameAccessMode::READ_WRITE);
+            }
+            bool IsSceneAttachment(GraphImageHandle image) const
+            {
+                return image == color || (depth.graph != 0 && image == depth) || (temporalResponse.graph != 0 && image == temporalResponse);
+            }
             std::optional<FrameError> ValidateAttachments(const FrameRasterPass &pass) const
             {
-                if ((pass.color == color && (pass.load != LoadOp::LOAD || pass.store != StoreOp::STORE)) ||
+                if ((pass.colorResolve && IsSceneAttachment(pass.colorResolve->image)) ||
+                    (pass.depth && pass.depth->resolve && IsSceneAttachment(pass.depth->resolve->image)) ||
+                    (readOnly && (IsSceneAttachment(pass.color) || (pass.depth && IsSceneAttachment(pass.depth->image)))))
+                    return InvalidAttachmentWrite();
+                if (((pass.color == color || (temporalResponse.graph != 0 && pass.color == temporalResponse)) &&
+                     (pass.load != LoadOp::LOAD || pass.store != StoreOp::STORE)) ||
                     (pass.depth && pass.depth->image == depth && (pass.depth->load != LoadOp::LOAD || pass.depth->store != StoreOp::STORE)))
-                    return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Scene extensions must load and preserve shared attachments"};
+                    return InvalidAttachmentWrite();
                 return {};
             }
             FrameGraphBuildContext &context;
-            GraphImageHandle        color, depth;
+            GraphImageHandle        color, depth, temporalResponse;
+            bool                    readOnly = false;
         };
 
         class SceneRenderFeature final : public IFrameGraphFeature {
@@ -335,8 +427,7 @@ namespace sky::aurora {
                         (requireSampling && !entry.extension->RequiresSampledDepth()))
                         continue;
                     for (const auto &payload : context.GetInputs().prepared->extensions)
-                        if (payload.feature == entry.extension->GetName() &&
-                            std::find(payload.outputs.begin(), payload.outputs.end(), output) != payload.outputs.end())
+                        if (MatchesViewExtension(payload, entry.extension->GetName(), output))
                             return true;
                 }
                 return false;
@@ -347,8 +438,7 @@ namespace sky::aurora {
                     if (entry.scene != name)
                         continue;
                     for (const auto &payload : context.GetInputs().prepared->extensions) {
-                        if (payload.feature != entry.extension->GetName() ||
-                            std::find(payload.outputs.begin(), payload.outputs.end(), view.view.output) == payload.outputs.end())
+                        if (!MatchesViewExtension(payload, entry.extension->GetName(), view.view.output))
                             continue;
                         auto described = entry.extension->DescribeMedium(payload);
                         if (const auto *error = std::get_if<RendererError>(&described))
@@ -379,23 +469,41 @@ namespace sky::aurora {
                                                       Extent2D                             extent,
                                                       const std::optional<SceneHeightFog> &medium,
                                                       const SceneMediumLightingResources  &mediumLighting,
-                                                      bool                                 referenceMedium)
+                                                      bool                                 referenceMedium,
+                                                      bool                                 hdr,
+                                                      GraphImageHandle                     temporalResponse = {})
             {
                 auto mediumQuality = environmentRenderer.GetQuality().medium;
                 if (referenceMedium)
                     mediumQuality.resolutionDivisor = 1;
-                const SceneRenderStageContext stage{view, color, depth, extent, medium, mediumLighting, mediumQuality};
-                SceneExtensionContext         declarations(context, color, depth);
+                const SceneRenderStageContext stage{view, color, depth, extent, medium, mediumLighting, mediumQuality, temporalResponse};
+                SceneExtensionContext         declarations(context, color, depth, temporalResponse);
                 for (const auto &entry : context.GetInputs().sceneExtensions) {
                     if (entry.scene != name)
                         continue;
                     for (const auto &payload : context.GetInputs().prepared->extensions) {
-                        if (payload.feature != entry.extension->GetName() ||
-                            std::find(payload.outputs.begin(), payload.outputs.end(), view.view.output) == payload.outputs.end())
+                        if (!MatchesViewExtension(payload, entry.extension->GetName(), view.view.output))
                             continue;
+                        if (view.view.depthMode == RenderDepthMode::REVERSE &&
+                            (entry.extension->RequiresDepth() || entry.extension->RequiresSampledDepth()) && !entry.extension->SupportsReverseDepth())
+                            return FrameError{FrameErrorCode::UNSUPPORTED, "Scene extension does not support reverse depth"};
                         auto result = entry.extension->Build(declarations, stage, payload);
                         if (std::holds_alternative<FrameError>(result))
                             return result;
+                    }
+                }
+                if (!hdr)
+                    return FrameOperationComplete{};
+                SceneExtensionContext metering(context, color, depth, temporalResponse, true);
+                for (const auto &entry : context.GetInputs().sceneExtensions) {
+                    if (entry.scene != name)
+                        continue;
+                    for (const auto &payload : context.GetInputs().prepared->extensions) {
+                        if (!MatchesViewExtension(payload, entry.extension->GetName(), view.view.output))
+                            continue;
+                        const auto measured = entry.extension->MeasureSceneColor(metering, stage, payload);
+                        if (std::holds_alternative<FrameError>(measured))
+                            return measured;
                     }
                 }
                 return FrameOperationComplete{};
@@ -409,11 +517,15 @@ namespace sky::aurora {
                 }
                 SceneInput input;
                 std::memcpy(&input, payload.bytes.data(), sizeof(input));
-                const auto &settings = input.settings;
+                SceneViewSettings settings;
+                if (const auto error = ReadSceneSettings(input, settings))
+                    return error;
                 if (auto error = ValidateSceneExposure(settings))
                     return error;
                 if (auto error = ValidateSceneGi(settings.gi))
                     return error;
+                if (payload.conservativeRasterVisibility != (settings.tsaa.mode == SceneTsaaMode::TSAA))
+                    return RendererError{RendererErrorCode::INVALID_ARGUMENT, "TSAA requires conservative raster visibility"};
                 if (payload.requireSceneGeometry != (settings.gi.enabled != 0))
                     return RendererError{RendererErrorCode::INVALID_ARGUMENT, "GI requires matching scene geometry extraction"};
                 if (!std::isfinite(settings.environmentIntensity) || settings.environmentIntensity < 0 || settings.environmentIntensity > 64) {
@@ -444,7 +556,7 @@ namespace sky::aurora {
                 PipelineLayout();
                 if (!pipelineReady)
                     return FrameError{FrameErrorCode::INVALID_ARGUMENT, pipelineError};
-                bool                          hdr = false, highlight = false, authoredSpecular = false;
+                bool                          hdr = false, highlight = false, authoredSpecular = false, temporal = false;
                 std::vector<ViewportId>       giOutputs;
                 SceneGiRenderer::Requirements giRequirements;
                 for (const auto &payload : context.GetInputs().prepared->extensions) {
@@ -455,15 +567,24 @@ namespace sky::aurora {
                     } else if (payload.bytes.size() == sizeof(SceneInput)) {
                         SceneInput input;
                         std::memcpy(&input, payload.bytes.data(), sizeof(input));
-                        hdr = hdr || input.settings.hdr != 0;
-                        if (input.settings.gi.enabled) {
+                        SceneViewSettings settings;
+                        if (const auto error = ReadSceneSettings(input, settings))
+                            return FrameError{FrameErrorCode::INVALID_ARGUMENT, error->message};
+                        hdr      = hdr || settings.hdr != 0;
+                        temporal = temporal || settings.tsaa.mode == SceneTsaaMode::TSAA;
+                        if (settings.gi.enabled) {
                             giOutputs.insert(giOutputs.end(), payload.outputs.begin(), payload.outputs.end());
-                            giRequirements.probes |= input.settings.gi.method == SceneGiMethod::PROBES;
-                            giRequirements.vct |= input.settings.gi.method == SceneGiMethod::VCT;
-                            giRequirements.cachedVct |= input.settings.gi.method == SceneGiMethod::VCT_PROBES;
+                            giRequirements.probes |= settings.gi.method == SceneGiMethod::PROBES;
+                            giRequirements.vct |= settings.gi.method == SceneGiMethod::VCT;
+                            giRequirements.cachedVct |= settings.gi.method == SceneGiMethod::VCT_PROBES;
                         }
-                        authoredSpecular = authoredSpecular || (input.settings.environmentEnabled && input.images[1] != 0);
+                        authoredSpecular = authoredSpecular || (settings.environmentEnabled && input.images[1] != 0);
                     }
+                }
+                if (temporal) {
+                    const auto result = tsaaRenderer.Prepare(context, *sources, products.Get());
+                    if (const auto *error = std::get_if<FrameError>(&result))
+                        return *error;
                 }
                 auto toneMap = toneMapShader;
                 if (const auto result = giRenderer.Prepare(context, *sources, products.Get(), giOutputs, giRequirements);
@@ -560,7 +681,7 @@ namespace sky::aurora {
                 // Scene projections are Y-up; output mapping consumes top-left logical coordinates.
                 auto sceneToLogical = RenderIdentityMatrix();
                 sceneToLogical.v[5] = -1;
-                const shared::OpaquePassParams params{
+                shared::OpaquePassParams params{
                     .viewProjection = target->logicalToClip * sceneToLogical * view.view.projection * view.view.view,
                     .cameraPosition = {view.view.cameraPosition.x, view.view.cameraPosition.y, view.view.cameraPosition.z, 1}};
                 auto      &draws          = std::get<std::vector<ResolvedRasterDraw>>(resolved);
@@ -580,14 +701,46 @@ namespace sky::aurora {
                         if (selectedIds.contains(key(draw.entity)))
                             selected.push_back(draw);
                 }
-                const bool hdr = (settings.hdr != 0u) && (!draws.empty() || HasSceneExtensions(context, view.view.output, false));
+                const bool reverseDepth = view.view.depthMode == RenderDepthMode::REVERSE;
+                const auto orientDepth  = [reverseDepth](std::vector<RasterDraw> &draws) {
+                    if (!reverseDepth)
+                        return;
+                    for (auto &draw : draws) {
+                        switch (draw.depth.compare) {
+                        case CompareOp::LESS: draw.depth.compare = CompareOp::GREATER; break;
+                        case CompareOp::LESS_OR_EQUAL: draw.depth.compare = CompareOp::GREATER_OR_EQUAL; break;
+                        case CompareOp::GREATER: draw.depth.compare = CompareOp::LESS; break;
+                        case CompareOp::GREATER_OR_EQUAL: draw.depth.compare = CompareOp::LESS_OR_EQUAL; break;
+                        default: break;
+                        }
+                    }
+                };
+                const bool temporal      = settings.tsaa.mode == SceneTsaaMode::TSAA;
+                const bool fullPrecision = settings.exposureMode == RenderExposureMode::EV100 || (medium && medium->volume.steps != 0);
+                std::optional<SceneTsaaRenderer::Session> temporalSession;
+                std::vector<ResolvedRasterDraw>           temporalDraws;
+                PreparedViewData                          jitteredView;
+                const auto                                stableProjection = params.viewProjection;
+                if (temporal) {
+                    auto begin = tsaaRenderer.Begin(context, view, *target, settings.tsaa,
+                                                    fullPrecision ? PixelFormat::RGBA32_SFLOAT : PixelFormat::RGBA16_SFLOAT, settings.exposureMode);
+                    if (const auto *error = std::get_if<FrameError>(&begin))
+                        return *error;
+                    temporalSession              = std::get<SceneTsaaRenderer::Session>(std::move(begin));
+                    params.viewProjection        = temporalSession->rasterViewProjection;
+                    temporalDraws                = draws;
+                    jitteredView                 = view;
+                    jitteredView.view.projection = temporalSession->projection;
+                } else {
+                    tsaaRenderer.Disable(context.GetInputs().prepared->packetSequence, view.id);
+                }
+                const bool hdr = (settings.hdr != 0u) && (temporal || !draws.empty() || HasSceneExtensions(context, view.view.output, false));
                 if (hdr) {
                     if (target->exportRequested) {
                         return FrameError{.code    = FrameErrorCode::UNSUPPORTED,
                                           .message = "HDR scene output requires exclusive scene ownership before compositing"};
                     }
                     Image::Descriptor color;
-                    const bool        fullPrecision = settings.exposureMode == RenderExposureMode::EV100 || (medium && medium->volume.steps != 0);
                     color.format                    = fullPrecision ? PixelFormat::RGBA32_SFLOAT : PixelFormat::RGBA16_SFLOAT;
                     color.extent                    = {.width = target->output.extent.width, .height = target->output.extent.height, .depth = 1};
                     color.usage                     = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::SAMPLED;
@@ -628,37 +781,127 @@ namespace sky::aurora {
                 if (std::holds_alternative<FrameError>(bound)) {
                     return bound;
                 }
-                if (!selected.empty() || HasSceneExtensions(context, view.view.output, true) ||
+                orientDepth(pass.draws);
+                if (temporal || !selected.empty() || HasSceneExtensions(context, view.view.output, true) ||
                     std::ranges::any_of(pass.draws, [](const auto &draw) { return draw.depth.test || draw.depth.write; })) {
                     Image::Descriptor depth;
                     depth.format = PixelFormat::D32;
                     depth.extent = {.width = target->output.extent.width, .height = target->output.extent.height, .depth = 1};
                     depth.usage  = ImageUsageFlagBit::DEPTH_STENCIL;
-                    if (!selected.empty() || HasSceneExtensions(context, view.view.output, true, true))
+                    if (temporal || !selected.empty() || HasSceneExtensions(context, view.view.output, true, true))
                         depth.usage |= ImageUsageFlagBit::SAMPLED;
                     const auto image = context.CreateImage(depth);
                     if (const auto *error = std::get_if<FrameError>(&image)) {
                         return *error;
                     }
-                    pass.depth = RasterDepthAttachment{.image = std::get<GraphImageHandle>(image)};
+                    pass.depth = RasterDepthAttachment{.image = std::get<GraphImageHandle>(image), .clear = reverseDepth ? 0.f : 1.f};
                 }
-                const auto color      = pass.color;
+                auto       color      = pass.color;
                 const auto sceneDepth = pass.depth ? pass.depth->image : GraphImageHandle{};
                 auto       rendered   = context.Raster(std::move(pass));
                 if (std::holds_alternative<FrameError>(rendered)) {
                     return rendered;
                 }
-                if (auto extensions = BuildSceneExtensions(context, view, color, sceneDepth, target->output.extent, medium, mediumLighting,
-                                                           settings.referenceMedium != 0);
+                GraphImageHandle temporalResponse;
+                bool             unknownResponse = false;
+                if (temporalSession) {
+                    auto motion = tsaaRenderer.Motion(context, view, *temporalSession, sceneDepth, temporalDraws);
+                    if (const auto *error = std::get_if<FrameError>(&motion))
+                        return *error;
+                    Image::Descriptor desc;
+                    desc.format = PixelFormat::RGBA8_UNORM;
+                    desc.extent = {target->output.extent.width, target->output.extent.height, 1};
+                    desc.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::SAMPLED;
+                    auto mask   = context.CreateImage(desc);
+                    if (const auto *error = std::get_if<FrameError>(&mask))
+                        return *error;
+                    temporalResponse = std::get<GraphImageHandle>(mask);
+                    FrameRasterPass clear;
+                    clear.color        = temporalResponse;
+                    clear.clear        = {0.f, 0.f, 0.f, 0.f};
+                    clear.profileLabel = "scene.tsaa.reactive.clear";
+                    auto cleared       = context.Raster(std::move(clear));
+                    if (const auto *error = std::get_if<FrameError>(&cleared))
+                        return *error;
+                    for (const auto &entry : context.GetInputs().sceneExtensions) {
+                        if (entry.scene != name)
+                            continue;
+                        for (const auto &payload : context.GetInputs().prepared->extensions)
+                            if (MatchesViewExtension(payload, entry.extension->GetName(), view.view.output))
+                                unknownResponse |= entry.extension->GetTemporalResponse() != SceneTemporalResponse::STABLE &&
+                                                   entry.extension->GetTemporalResponse() != SceneTemporalResponse::REACTIVE;
+                    }
+                }
+                if (auto extensions = BuildSceneExtensions(context, temporalSession ? jitteredView : view, color, sceneDepth, target->output.extent,
+                                                           medium, mediumLighting, settings.referenceMedium != 0, hdr, temporalResponse);
                     std::holds_alternative<FrameError>(extensions)) {
                     return extensions;
+                }
+                if (temporalSession) {
+                    auto resolvedColor = tsaaRenderer.Resolve(context, *temporalSession, color, sceneDepth, temporalResponse, unknownResponse);
+                    if (const auto *error = std::get_if<FrameError>(&resolvedColor))
+                        return *error;
+                    color = std::get<GraphImageHandle>(resolvedColor);
                 }
                 if (hdr) {
                     rendered = ToneMap(context, *target, color, settings);
                     if (std::holds_alternative<FrameError>(rendered))
                         return rendered;
                 }
-                const auto highlighted = highlights.Render(context, *target, params.viewProjection, sceneDepth, highlight.style, selected);
+                auto overlayDepth = sceneDepth;
+                if (temporalSession && !selected.empty()) {
+                    Image::Descriptor desc;
+                    desc.format  = PixelFormat::D32;
+                    desc.extent  = {target->output.extent.width, target->output.extent.height, 1};
+                    desc.usage   = ImageUsageFlagBit::DEPTH_STENCIL | ImageUsageFlagBit::SAMPLED;
+                    auto created = context.CreateImage(desc);
+                    if (const auto *error = std::get_if<FrameError>(&created))
+                        return *error;
+                    overlayDepth = std::get<GraphImageHandle>(created);
+                    FrameRasterPass stable;
+                    stable.depth        = RasterDepthAttachment{.image = overlayDepth, .clear = reverseDepth ? 0.f : 1.f};
+                    stable.profileLabel = "scene.tsaa.overlay.depth";
+                    // Prefer depth-only ("shadow") techniques to avoid full PBR fragment work and 0-color output mismatches.
+                    auto shadowResolved = context.ResolveDraws(Name("shadow"), {.offset = {.x = 0, .y = 0}, .extent = target->output.extent},
+                                                               PreparedDrawList::VISIBLE, &pipelineValues);
+                    if (const auto *error = std::get_if<FrameError>(&shadowResolved))
+                        return *error;
+                    auto      &shadowCandidates = std::get<std::vector<ResolvedRasterDraw>>(shadowResolved);
+                    const auto entityKey        = [](const RenderEntityRef &id) {
+                        return std::tuple{id.scene.index, id.scene.generation, id.entity.index, id.entity.generation};
+                    };
+                    std::map<decltype(entityKey(RenderEntityRef{})), ResolvedRasterDraw *> shadowByEntity;
+                    for (auto &candidate : shadowCandidates)
+                        shadowByEntity.emplace(entityKey(candidate.entity), &candidate);
+                    std::vector<ResolvedRasterDraw> depthOnlyDraws, fallbackDraws;
+                    depthOnlyDraws.reserve(temporalDraws.size());
+                    for (auto &source : temporalDraws) {
+                        if (const auto found = shadowByEntity.find(entityKey(source.entity)); found != shadowByEntity.end()) {
+                            auto draw       = *found->second;
+                            draw.draw.depth = source.draw.depth;
+                            depthOnlyDraws.push_back(std::move(draw));
+                        } else {
+                            fallbackDraws.push_back(source);
+                        }
+                    }
+                    if (!depthOnlyDraws.empty()) {
+                        auto bound = BindShadowDraws(context, depthOnlyDraws, stableProjection, stable.draws);
+                        if (const auto *error = std::get_if<FrameError>(&bound))
+                            return *error;
+                    }
+                    if (!fallbackDraws.empty()) {
+                        params.viewProjection = stableProjection;
+                        auto bound            = BindDraws(context, params, fallbackDraws, lighting, environment, gi, stable.draws);
+                        if (const auto *error = std::get_if<FrameError>(&bound))
+                            return *error;
+                    }
+                    orientDepth(stable.draws);
+                    auto built = context.Raster(std::move(stable));
+                    if (const auto *error = std::get_if<FrameError>(&built))
+                        return *error;
+                }
+                const auto highlighted =
+                    highlights.Render(context, *target, stableProjection, overlayDepth, view.view.depthMode, highlight.style, selected);
                 if (std::holds_alternative<FrameError>(highlighted))
                     return highlighted;
                 return context.Export(target->color);
@@ -667,8 +910,25 @@ namespace sky::aurora {
             void OnFrameSubmitted(uint64_t sequence) override
             {
                 giRenderer.OnFrameSubmitted(sequence);
+                tsaaRenderer.OnFrameSubmitted(sequence);
             }
 
+            void OnFrameDiscarded(uint64_t sequence) override
+            {
+                tsaaRenderer.OnFrameDiscarded(sequence);
+            }
+            void OnViewDestroyed(ViewId view) override
+            {
+                tsaaRenderer.OnViewDestroyed(view);
+            }
+            void OnSceneDestroyed(SceneId scene) override
+            {
+                tsaaRenderer.OnSceneDestroyed(scene);
+            }
+            void OnEnabledChanged(bool) override
+            {
+                tsaaRenderer.Reset();
+            }
             void OnRetired() override
             {
                 highlights.Reset();
@@ -677,6 +937,7 @@ namespace sky::aurora {
                 toneMapShader.Reset(nullptr);
                 environmentRenderer.Reset();
                 giRenderer.Reset();
+                tsaaRenderer.Reset();
                 toneMapSampler.Reset(nullptr);
             }
 
@@ -704,7 +965,8 @@ namespace sky::aurora {
                     }
                     SceneInput sceneInput;
                     std::memcpy(&sceneInput, input.bytes.data(), sizeof(sceneInput));
-                    settings = sceneInput.settings;
+                    if (const auto error = ReadSceneSettings(sceneInput, settings))
+                        return FrameError{FrameErrorCode::INVALID_ARGUMENT, error->message};
                     for (size_t i = 0; i < environmentImages.size(); ++i) {
                         if (sceneInput.images[i] != 0u) {
                             environmentImages[i] = input.resources[sceneInput.images[i] - 1];
@@ -749,11 +1011,11 @@ namespace sky::aurora {
                             return result;
                         }
                     }
-                    const auto materialSchema = MaterialSchema(*draw.shader, resolvedDraw.material);
+                    const auto materialSchema = SceneMaterialSchema(*draw.shader, resolvedDraw.material);
                     if (const auto *error = std::get_if<FrameError>(&materialSchema))
                         return *error;
                     PassResourceBindings material(std::get<ShaderReflection>(materialSchema));
-                    if (const auto result = BindMaterial(context, resolvedDraw.material, material); std::holds_alternative<FrameError>(result)) {
+                    if (const auto result = BindSceneMaterial(context, resolvedDraw.material, material); std::holds_alternative<FrameError>(result)) {
                         return result;
                     }
                     const auto passResource = find(shared::OpaquePassBindings::gOpaquePass);
@@ -863,11 +1125,11 @@ namespace sky::aurora {
                     if (std::holds_alternative<FrameError>(result)) {
                         return result;
                     }
-                    const auto materialSchema = MaterialSchema(*draw.shader, caster.material);
+                    const auto materialSchema = SceneMaterialSchema(*draw.shader, caster.material);
                     if (const auto *error = std::get_if<FrameError>(&materialSchema))
                         return *error;
                     PassResourceBindings material(std::get<ShaderReflection>(materialSchema));
-                    if (const auto result = BindMaterial(context, caster.material, material); std::holds_alternative<FrameError>(result)) {
+                    if (const auto result = BindSceneMaterial(context, caster.material, material); std::holds_alternative<FrameError>(result)) {
                         return result;
                     }
                     PassResourceBindings skinning(shared::GetSkinningBatchReflection());
@@ -1030,6 +1292,7 @@ namespace sky::aurora {
             SceneEnvironmentRenderer          environmentRenderer;
             SceneHighlightRenderer            highlights;
             SceneGiRenderer                   giRenderer;
+            SceneTsaaRenderer                 tsaaRenderer;
             GlobalVariantLayout               pipelineLayout;
             bool                              pipelineReady = false;
             std::string                       pipelineError;
@@ -1038,6 +1301,10 @@ namespace sky::aurora {
 
     std::optional<RendererError> ValidateSceneExposure(const SceneViewSettings &settings)
     {
+        if (const auto error = ValidateSceneTsaa(settings.tsaa))
+            return error;
+        if (settings.tsaa.mode != SceneTsaaMode::NONE && !settings.hdr)
+            return RendererError{RendererErrorCode::UNSUPPORTED, "TSAA requires HDR scene rendering"};
         if (settings.environmentEnabled > 1)
             return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Scene environment lighting flag must be zero or one"};
         if (settings.referenceMedium > 1)
@@ -1108,10 +1375,28 @@ namespace sky::aurora {
     SceneViewInput(Name feature, ViewportId output, const SceneViewSettings &settings, const SceneEnvironmentInputs &environment)
     {
         FrameExtensionPayload payload;
-        payload.feature              = feature;
-        payload.outputs              = {output};
-        payload.requireSceneGeometry = settings.gi.enabled;
-        SceneInput input{.settings = settings};
+        payload.feature                      = feature;
+        payload.outputs                      = {output};
+        payload.requireSceneGeometry         = settings.gi.enabled;
+        payload.conservativeRasterVisibility = settings.tsaa.mode == SceneTsaaMode::TSAA;
+        SceneInput input{.hdr                          = settings.hdr,
+                         .exposure                     = settings.exposure,
+                         .environmentIntensity         = settings.environmentIntensity,
+                         .exposureMode                 = settings.exposureMode,
+                         .referenceMedium              = settings.referenceMedium,
+                         .lensTransmittance            = settings.lensTransmittance,
+                         .toneMap                      = settings.toneMap,
+                         .atmosphereMultipleScattering = settings.atmosphereMultipleScattering,
+                         .cloudMultipleScattering      = settings.cloudMultipleScattering,
+                         .groundAlbedo                 = settings.groundAlbedo,
+                         .environmentEnabled           = settings.environmentEnabled,
+                         .gi                           = settings.gi,
+                         .tsaaMode                     = static_cast<uint32_t>(settings.tsaa.mode),
+                         .historyWeight                = settings.tsaa.historyWeight,
+                         .varianceGamma                = settings.tsaa.varianceGamma,
+                         .sharpen                      = settings.tsaa.sharpen,
+                         .tsaaDebug                    = static_cast<uint32_t>(settings.tsaa.debug),
+                         .statistics                   = settings.tsaa.statistics ? 1u : 0u};
         for (size_t i = 0; i < environment.size(); ++i) {
             if (environment[i]) {
                 payload.resources.push_back(*environment[i]);

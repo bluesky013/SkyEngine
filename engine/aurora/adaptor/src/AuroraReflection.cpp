@@ -61,6 +61,7 @@ namespace sky {
             .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MAX), Any(1.f))
             .Member<&aurora::EnvironmentComponent::SetEnabled, &aurora::EnvironmentComponent::GetEnabled>("enabled")
             .Member<&aurora::EnvironmentComponent::SetHdr, &aurora::EnvironmentComponent::GetHdr>("hdr")
+            .Member<&aurora::EnvironmentComponent::SetTsaaSettings, &aurora::EnvironmentComponent::GetTsaaSettings>("tsaa")
             .Member<&aurora::EnvironmentComponent::SetGiSettings, &aurora::EnvironmentComponent::GetGiSettings>("gi")
             .Property(static_cast<uint32_t>(CommonPropertyKey::LABEL), Any(std::string("Dynamic Diffuse GI")));
     }

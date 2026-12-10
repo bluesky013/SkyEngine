@@ -84,8 +84,9 @@ namespace sky::aurora {
             BufferPtr   buffer;
         };
         struct SubmittedFrame {
-            uint64_t                     sequence = 0;
-            std::vector<PendingReadback> readbacks;
+            uint64_t                            sequence = 0;
+            std::vector<PendingReadback>        readbacks;
+            std::vector<PendingImageStatistics> statistics;
         };
         struct EncodingFrame {
             uint64_t                                    sequence = 0;
@@ -95,6 +96,7 @@ namespace sky::aurora {
             std::vector<std::shared_ptr<RuntimeOutput>> offscreen;
             std::vector<PendingReadback>                readbacks;
             std::vector<FrameFeatureUse>                features;
+            std::vector<PendingImageStatistics>         statistics;
         };
         struct FrameFeatureOwners {
             std::vector<FrameFeatureUse>   features;
@@ -154,11 +156,14 @@ namespace sky::aurora {
                         }
                     }
                 }
-                std::vector<ViewportId> geometryOutputs;
-                for (const auto &payload : pendingExtensions)
+                std::vector<ViewportId> geometryOutputs, conservativeOutputs;
+                for (const auto &payload : pendingExtensions) {
                     if (payload.requireSceneGeometry)
                         geometryOutputs.insert(geometryOutputs.end(), payload.outputs.begin(), payload.outputs.end());
-                auto built = BuildPreparedSceneProgram(frame, prepareResources.cpu, 1024, pausedScenes, geometryOutputs);
+                    if (payload.conservativeRasterVisibility)
+                        conservativeOutputs.insert(conservativeOutputs.end(), payload.outputs.begin(), payload.outputs.end());
+                }
+                auto built = BuildPreparedSceneProgram(frame, prepareResources.cpu, 1024, pausedScenes, geometryOutputs, conservativeOutputs);
                 if (const auto *error = std::get_if<RendererError>(&built))
                     return *error;
                 scenePreparation                     = std::move(std::get<PreparedSceneProgram>(built));
@@ -200,7 +205,8 @@ namespace sky::aurora {
                     return {};
                 PollSubmissions();
                 PumpOutputs();
-                SubmitEncodedFrames();
+                if (!terminal)
+                    SubmitEncodedFrames();
                 RefreshResources(store);
                 if (terminal)
                     return terminal;
@@ -222,6 +228,8 @@ namespace sky::aurora {
             void                         Acknowledge(CpuSceneStore &store, const CpuRetirement &retired);
             void                         Retire(CpuSceneStore &store);
             void                         Discard(const EncodingFrame &frame, const FrameError &error);
+            void                         Abandon(const EncodingFrame &frame);
+            void                         RecordTerminal(const FrameError &error);
             void                         ApplyPacketEffects(CpuSceneStore &store, FramePacket &packet, const PacketApplyResult &applied);
             void                         SynchronizeSceneResources(CpuSceneStore &store, uint64_t sequence, std::span<const SceneId> changedScenes);
             void                         SupplyCpuResources(FramePacket &packet);
@@ -283,7 +291,8 @@ namespace sky::aurora {
 
         std::optional<RendererError> RendererRuntime::Initialize()
         {
-            auto acquired = instance.Acquire({"Aurora Renderer", "SkyEngine", init.enableValidation, init.backend, init.vulkan});
+            auto acquired = instance.Acquire(
+                {"Aurora Renderer", "SkyEngine", init.enableValidation, init.backend, init.vulkan, {.transientPoolBytes = init.transientPoolBytes}});
             if (const auto *error = std::get_if<GpuError>(&acquired))
                 return RendererError{error->code == GpuErrorCode::INVALID_ARGUMENT ? RendererErrorCode::NOT_READY : RendererErrorCode::UNSUPPORTED,
                                      "Renderer requires an available, exclusive backend device"};
@@ -315,7 +324,7 @@ namespace sky::aurora {
                 return Error(*error);
             uploader     = std::move(std::get<std::unique_ptr<ResourceUploader>>(uploaded));
             scheduler    = std::make_unique<FrameScheduler>(*device, *context);
-            events->info = {device->GetAPI(), info.deviceEpoch};
+            events->info = {device->GetAPI(), info.deviceEpoch, init.inflightFrames};
             return {};
         }
 
@@ -617,6 +626,7 @@ namespace sky::aurora {
             FrameGraphWork graph;
             graph.encoding.sequence = frame.inputs.prepared->packetSequence;
             graph.encoding.lease    = frame.inputs.lease;
+            graph.encoding.features = frame.features;
             // Drop graph borrowers before abandoning outputs or returning the slot.
             const auto fail = [&](const FrameError &error) {
                 graph.outputBatch.outputs.clear();
@@ -649,6 +659,7 @@ namespace sky::aurora {
                 return;
             }
             FinalizeFrameOutputs(frame, graph, composer);
+            graph.encoding.statistics = composer.TakeImageStatistics();
             if (auto error = AppendReadbacks(frame, graph)) {
                 fail(*error);
                 return;
@@ -924,6 +935,10 @@ namespace sky::aurora {
         std::optional<FrameError> RendererRuntime::AppendReadbacks(const PreparedRenderFrame &frame, FrameGraphWork &graph)
         {
             uint64_t readbackBytes = 0;
+            for (const auto &statistics : graph.encoding.statistics)
+                readbackBytes += statistics.buffer->GetSize();
+            if (readbackBytes > init.maxPendingResourceBytes)
+                return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Statistics exceed the frame readback budget"};
             for (const auto id : frame.readbacks) {
                 const auto found = frame.outputVersions.find(id.index);
                 if (found == frame.outputVersions.end() || found->second->cpu.id != id || found->second->cpu.desc.kind != ViewportKind::OFFSCREEN ||
@@ -978,6 +993,8 @@ namespace sky::aurora {
             }
             auto compiled = context->Compile(graph.encoding.lease, std::move(std::get<std::shared_ptr<const FrozenFrameGraph>>(frozen)));
             if (std::holds_alternative<FrameNoWork>(compiled)) {
+                for (const auto &feature : graph.encoding.features)
+                    feature.lease->registration.feature->OnFrameDiscarded(graph.encoding.sequence);
                 graph.builder.Reset();
                 scheduler->Abandon(graph.encoding.lease);
                 if (graph.encoding.upload) {
@@ -1023,7 +1040,23 @@ namespace sky::aurora {
                     if (found != submissions.end() && found->second.sequence)
                         events->Push(RendererFailure{found->second.sequence, *terminal});
                 } else if (found != submissions.end() && found->second.sequence) {
-                    bool readbackFailed = false;
+                    bool                              readbackFailed = false;
+                    std::vector<FrameImageStatistics> statistics;
+                    for (auto &entry : found->second.statistics) {
+                        const auto *mapped = entry.buffer->Map();
+                        if (!mapped) {
+                            readbackFailed = true;
+                            continue;
+                        }
+                        const auto *bytes = mapped;
+                        for (uint64_t offset = 0; offset < entry.buffer->GetSize(); offset += 4) {
+                            ++entry.statistics.bins[bytes[offset]];
+                            for (size_t channel = 0; channel < 4; ++channel)
+                                entry.statistics.channelSums[channel] += bytes[offset + channel];
+                        }
+                        entry.buffer->UnMap();
+                        statistics.push_back(std::move(entry.statistics));
+                    }
                     for (const auto &readback : found->second.readbacks) {
                         const auto *mapped = readback.buffer->Map();
                         if (!mapped) {
@@ -1038,7 +1071,7 @@ namespace sky::aurora {
                     if (readbackFailed)
                         events->Push(RendererFailure{found->second.sequence, {RendererErrorCode::INTERNAL_ERROR, "Readback mapping failed"}});
                     else {
-                        events->Push(FrameCompleted{found->second.sequence, completion.token.serial, completion.gpuProfile});
+                        events->Push(FrameCompleted{found->second.sequence, completion.token.serial, completion.gpuProfile, std::move(statistics)});
                     }
                 }
                 if (found != submissions.end())
@@ -1070,10 +1103,12 @@ namespace sky::aurora {
                     if (const auto *accepted = std::get_if<SubmissionAccepted>(&submitted)) {
                         for (const auto &feature : it->features)
                             feature.lease->registration.feature->OnFrameSubmitted(it->sequence);
-                        submissions[accepted->token.serial] = {it->sequence, std::move(it->readbacks)};
+                        submissions[accepted->token.serial] = {it->sequence, std::move(it->readbacks), std::move(it->statistics)};
                         for (const auto &output : it->offscreen)
                             output->initialized = true;
                     } else if (const auto *uncertain = std::get_if<SubmissionIndeterminate>(&submitted)) {
+                        for (const auto &feature : it->features)
+                            feature.lease->registration.feature->OnFrameDiscarded(it->sequence);
                         terminal = Error(uncertain->error);
                         events->Push(RendererFailure{it->sequence, *terminal});
                     } else {
@@ -1087,6 +1122,8 @@ namespace sky::aurora {
                     Discard(*it, failed ? failed->error : error ? *error : FrameError{FrameErrorCode::ENCODE_FAILED});
                 }
                 it = encoding.erase(it);
+                if (terminal)
+                    break;
             }
         }
 
@@ -1142,9 +1179,33 @@ namespace sky::aurora {
                     if (frame.inputs.prepared->packetSequence)
                         events->Push(RendererFailure{frame.inputs.prepared->packetSequence, *terminal});
                 for (const auto &frame : encoding) {
+                    const auto cancelled = context->Cancel(frame.ticket);
+                    if (const auto *error = std::get_if<FrameError>(&cancelled))
+                        RecordTerminal(*error);
+                }
+                while (!encoding.empty()) {
+                    auto &frame     = encoding.front();
+                    auto  collected = context->TryCollect(frame.ticket);
+                    if (std::holds_alternative<FramePending>(collected)) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        continue;
+                    }
+                    std::optional<RendererError> frameError;
+                    if (const auto *failed = std::get_if<EncodingFailed>(&collected)) {
+                        frameError = Error(failed->error);
+                        RecordTerminal(failed->error);
+                    } else if (const auto *error = std::get_if<FrameError>(&collected)) {
+                        frameError = Error(*error);
+                        RecordTerminal(*error);
+                    }
+                    if (auto *recording = std::get_if<std::unique_ptr<RecordedFrame>>(&collected))
+                        recording->reset();
+                    for (const auto &feature : frame.features)
+                        feature.lease->registration.feature->OnFrameDiscarded(frame.sequence);
                     if (frame.sequence)
-                        events->Push(RendererFailure{frame.sequence, *terminal});
-                    context->Cancel(frame.ticket);
+                        events->Push(RendererFailure{frame.sequence, frameError.value_or(*terminal)});
+                    Abandon(frame);
+                    encoding.erase(encoding.begin());
                 }
                 for (const auto &[serial, frame] : submissions)
                     if (frame.sequence)
@@ -1331,13 +1392,17 @@ namespace sky::aurora {
             std::visit(
                 [&](auto id) {
                     using T = decltype(id);
-                    if constexpr (std::is_same_v<T, SceneId>)
+                    if constexpr (std::is_same_v<T, SceneId>) {
+                        for (const auto &feature : features.Snapshot(true))
+                            feature.lease->registration.feature->OnSceneDestroyed(id);
                         events->Push(SceneDestroyed{id});
-                    else if constexpr (std::is_same_v<T, RenderEntityRef>)
+                    } else if constexpr (std::is_same_v<T, RenderEntityRef>)
                         events->Push(EntityDestroyed{id});
-                    else if constexpr (std::is_same_v<T, ViewId>)
+                    else if constexpr (std::is_same_v<T, ViewId>) {
+                        for (const auto &feature : features.Snapshot(true))
+                            feature.lease->registration.feature->OnViewDestroyed(id);
                         events->Push(ViewDestroyed{id});
-                    else
+                    } else
                         events->Push(ViewportDestroyed{id});
                 },
                 retired);
@@ -1369,19 +1434,33 @@ namespace sky::aurora {
 
         void RendererRuntime::Discard(const EncodingFrame &frame, const FrameError &error)
         {
+            for (const auto &feature : frame.features)
+                feature.lease->registration.feature->OnFrameDiscarded(frame.sequence);
             if (frame.sequence)
                 events->Push(RendererFailure{frame.sequence, Error(error)});
+            Abandon(frame);
+            if (error.code == FrameErrorCode::DEVICE_LOST || error.cause.code == GpuErrorCode::DEVICE_LOST)
+                terminal = Error(error);
+        }
+
+        void RendererRuntime::Abandon(const EncodingFrame &frame)
+        {
             scheduler->Abandon(frame.lease);
             if (frame.upload) {
                 const auto discarded = uploader->Discard(frame.upload);
                 if (const auto *failure = std::get_if<FrameError>(&discarded))
-                    terminal = Error(*failure);
+                    RecordTerminal(*failure);
             }
             const auto discarded = context->DiscardUnsubmitted(frame.lease);
             if (const auto *failure = std::get_if<FrameError>(&discarded))
-                terminal = Error(*failure);
-            if (error.code == FrameErrorCode::DEVICE_LOST || error.cause.code == GpuErrorCode::DEVICE_LOST)
-                terminal = Error(error);
+                RecordTerminal(*failure);
+        }
+
+        void RendererRuntime::RecordTerminal(const FrameError &error)
+        {
+            auto failure = Error(error);
+            if (!terminal || (terminal->code != RendererErrorCode::DEVICE_LOST && failure.code == RendererErrorCode::DEVICE_LOST))
+                terminal = std::move(failure);
         }
 
         class RuntimeRenderer final : public IRenderer {

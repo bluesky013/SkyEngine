@@ -241,7 +241,8 @@ namespace sky::aurora {
                 const auto &group  = groups[image.set].group->GetData();
                 const auto *bound  = FindBinding(group.images, image.binding);
                 const auto  format = data.images[bound->image.index].descriptor.format;
-                if (format != PixelFormat::RGBA32_SFLOAT || features(format).TestBit(PixelFormatFeatureFlagBit::SAMPLE_FILTER))
+                if ((format != PixelFormat::RGBA32_SFLOAT && format != PixelFormat::R32_SFLOAT) ||
+                    features(format).TestBit(PixelFormatFeatureFlagBit::SAMPLE_FILTER))
                     continue;
                 for (const auto &sampler : resources) {
                     if (sampler.type != ShaderResourceType::SAMPLER || (image.stages && sampler.stages && !(image.stages & sampler.stages)))
@@ -250,11 +251,11 @@ namespace sky::aurora {
                     const auto *binding      = FindBinding(samplerGroup.samplers, sampler.binding);
                     const auto *descriptor   = binding->sampler->GetDescriptor();
                     if (!descriptor)
-                        return InvalidBindingGroup("RGBA32F sampling requires a known sampler descriptor");
+                        return InvalidBindingGroup("32-bit float sampling requires a known sampler descriptor");
                     if (descriptor->minFilter == Filter::LINEAR || descriptor->magFilter == Filter::LINEAR ||
                         descriptor->mipmapMode == MipFilter::LINEAR || descriptor->anisotropyEnable)
                         return FrameError{FrameErrorCode::UNSUPPORTED,
-                                          "RGBA32F filtering is unavailable for an active image/sampler stage combination"};
+                                          "32-bit float filtering is unavailable for an active image/sampler stage combination"};
                 }
             }
             return {};

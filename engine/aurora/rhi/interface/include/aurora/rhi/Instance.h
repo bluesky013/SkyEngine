@@ -27,6 +27,7 @@ namespace sky::aurora {
             bool         enableDebugLayer;
             API          api;
             VulkanConfig vulkan;
+            DeviceInit   device;
         };
 
         class Impl {
@@ -34,8 +35,8 @@ namespace sky::aurora {
             Impl()          = default;
             virtual ~Impl() = default;
 
-            virtual bool    Init(const Descriptor &) = 0;
-            virtual Device *CreateDevice()           = 0;
+            virtual bool    Init(const Descriptor &)         = 0;
+            virtual Device *CreateDevice(const DeviceInit &) = 0;
         };
 
         void Init(const Descriptor &);

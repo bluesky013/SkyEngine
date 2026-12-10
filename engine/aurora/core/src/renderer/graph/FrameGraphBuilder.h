@@ -15,6 +15,13 @@ namespace sky::aurora {
         {
             return static_cast<uint32_t>(data.passes.size());
         }
+        std::optional<FrameError>        CheckPassCapacity() const noexcept;
+        std::optional<Image::Descriptor> GetImageDescriptor(GraphImageHandle image) const noexcept
+        {
+            if (image.graph != id || image.index >= data.images.size())
+                return {};
+            return data.images[image.index].descriptor;
+        }
         FrameGraphBuilder(const FrameGraphBuilder &)                                     = delete;
         FrameGraphBuilder                          &operator=(const FrameGraphBuilder &) = delete;
         std::variant<FrameError, GraphBufferHandle> Import(BufferPtr, CopyBufferState initial, CopyBufferState final, bool initialized) noexcept;

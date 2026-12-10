@@ -16,7 +16,23 @@ namespace sky::aurora {
                 if (const auto error = ValidateSceneGi(loaded.gi))
                     archive.SetError(error->message);
             if (archive.GetError().empty())
+                if (const auto error = ValidateSceneTsaa(loaded.tsaa))
+                    archive.SetError(error->message);
+            if (archive.GetError().empty() && loaded.tsaa.mode != SceneTsaaMode::NONE && !loaded.hdr)
+                archive.SetError("TSAA requires HDR scene rendering");
+            if (archive.GetError().empty())
                 data = loaded;
+        }
+        bool SetTsaaSettings(const SceneTsaaSettings &value)
+        {
+            if (ValidateSceneTsaa(value) || (value.mode != SceneTsaaMode::NONE && !data.hdr))
+                return false;
+            data.tsaa = value;
+            return true;
+        }
+        const SceneTsaaSettings &GetTsaaSettings() const
+        {
+            return data.tsaa;
         }
         void SetDiffuseIrradiance(const Uuid &value)
         {
@@ -122,9 +138,12 @@ namespace sky::aurora {
         {
             return data.enabled;
         }
-        void SetHdr(bool value)
+        bool SetHdr(bool value)
         {
+            if (!value && data.tsaa.mode != SceneTsaaMode::NONE)
+                return false;
             data.hdr = value;
+            return true;
         }
         bool GetHdr() const
         {

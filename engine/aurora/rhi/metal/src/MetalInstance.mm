@@ -37,10 +37,10 @@ namespace sky::aurora {
         return true;
     }
 
-    Device *MetalInstance::CreateDevice()
+    Device *MetalInstance::CreateDevice(const DeviceInit &init)
     {
         auto *device = new MetalDevice(*this);
-        if (!device->Init()) {
+        if (!device->Init(init)) {
             delete device;
             return nullptr;
         }

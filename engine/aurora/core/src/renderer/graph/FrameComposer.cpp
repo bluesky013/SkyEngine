@@ -11,6 +11,64 @@
 #include <set>
 
 namespace sky::aurora {
+    FrameOperationResult FrameComposer::CollectImageStatistics(FrameImageStatisticsRequest request)
+    {
+        constexpr uint64_t budget = 64ull * 1024 * 1024;
+        const uint64_t     pixels = uint64_t(request.extent.width) * request.extent.height;
+        if (request.feature.Empty() || !request.view.IsValid() || !pixels || request.values.size() > 16)
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Invalid image statistics request"};
+        if (pixels > budget / 4 || statisticsBytes > budget - pixels * 4 || imageStatistics.size() >= 64)
+            return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Image statistics readback budget exhausted"};
+        // Reject before importing the readback buffer so a failed copy leaves no unbudgeted allocation.
+        if (const auto error = builder.CheckPassCapacity())
+            return *error;
+        const auto source = builder.GetImageDescriptor(request.image);
+        if (!source || source->format != PixelFormat::RGBA8_UNORM || source->samples != SampleCount::X1 ||
+            source->extent.width != request.extent.width || source->extent.height != request.extent.height || source->extent.depth != 1 ||
+            !source->usage.TestBit(ImageUsageFlagBit::TRANSFER_SRC))
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Image statistics require a matching transferable RGBA8_UNORM image"};
+        if (std::ranges::any_of(imageStatistics, [&](const auto &entry) {
+                return entry.statistics.feature == request.feature && entry.statistics.view == request.view;
+            }))
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Duplicate image statistics request"};
+        Buffer::Descriptor descriptor;
+        descriptor.size   = pixels * 4;
+        descriptor.usage  = BufferUsageFlagBit::TRANSFER_DST;
+        descriptor.memory = device.GetAPI() == API::DX12 ? MemoryType::GPU_TO_CPU : MemoryType::CPU_ONLY;
+        BufferPtr buffer(device.CreateBuffer(descriptor));
+        if (!buffer)
+            return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Image statistics readback allocation failed"};
+        const auto imported = builder.Import(buffer, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false);
+        if (const auto *error = std::get_if<FrameError>(&imported))
+            return *error;
+        BufferImageCopyPass copy;
+        copy.buffer             = std::get<GraphBufferHandle>(imported);
+        copy.image              = request.image;
+        copy.direction          = ImageCopyDirection::IMAGE_TO_BUFFER;
+        copy.region.subRange    = {0, 0, 1, AspectFlagBit::COLOR_BIT};
+        copy.region.imageExtent = {request.extent.width, request.extent.height, 1};
+        copy.sideEffect         = true;
+        const auto copied       = builder.Copy(copy);
+        if (const auto *error = std::get_if<FrameError>(&copied))
+            return *error;
+        FrameImageStatistics statistics;
+        statistics.feature = request.feature;
+        statistics.view    = request.view;
+        statistics.extent  = request.extent;
+        statistics.values  = std::move(request.values);
+        imageStatistics.push_back({std::move(statistics), std::move(buffer)});
+        statisticsBytes += pixels * 4;
+        return FrameOperationComplete{};
+    }
+
+    std::vector<PendingImageStatistics> FrameComposer::TakeImageStatistics()
+    {
+        statisticsBytes = 0;
+        std::vector<PendingImageStatistics> result;
+        result.swap(imageStatistics);
+        return result;
+    }
+
     namespace {
         bool SupportedResource(ShaderResourceType type, bool compute)
         {

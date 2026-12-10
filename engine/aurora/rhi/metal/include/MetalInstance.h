@@ -16,7 +16,7 @@ namespace sky::aurora {
         ~MetalInstance() override;
 
         bool    Init(const Instance::Descriptor &desc) override;
-        Device *CreateDevice() override;
+        Device *CreateDevice(const DeviceInit &) override;
 
         void *GetNativeDevice() const
         {

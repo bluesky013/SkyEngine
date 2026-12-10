@@ -34,7 +34,10 @@ namespace sky::aurora {
     struct DeviceFrameContextInitInfo;
 
     struct DeviceInit {
-        uint32_t parallelContextNum = 1;
+        static constexpr uint64_t MAX_TRANSIENT_POOL_BYTES = 4ull * 1024 * 1024 * 1024;
+        uint32_t                  parallelContextNum       = 1;
+        // Device-wide logical buffer/texel bytes, including backing still borrowed by GPU work.
+        uint64_t transientPoolBytes = 256ull * 1024 * 1024;
     };
 
     struct DeviceCapability {
@@ -59,7 +62,7 @@ namespace sky::aurora {
         Device()          = default;
         virtual ~Device() = default;
 
-        bool Init();
+        bool Init(const DeviceInit &init = {});
         void Shutdown();
 
         virtual std::string GetDeviceInfo() const

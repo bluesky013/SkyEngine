@@ -187,13 +187,18 @@ namespace sky::aurora {
         sealed = false;
         return FrameOperationComplete{};
     }
-    FrameOperationResult FrameGraphBuilder::Add(FrameGraphPass pass) noexcept
+    std::optional<FrameError> FrameGraphBuilder::CheckPassCapacity() const noexcept
     {
         if (sealed)
             return FrameError{FrameErrorCode::INVALID_STATE};
         if (data.passes.size() >= 1024)
             return FrameError{FrameErrorCode::OUT_OF_MEMORY};
-
+        return {};
+    }
+    FrameOperationResult FrameGraphBuilder::Add(FrameGraphPass pass) noexcept
+    {
+        if (const auto error = CheckPassCapacity())
+            return *error;
         data.passes.push_back(std::move(pass));
         return FrameOperationComplete{};
     }

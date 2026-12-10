@@ -17,7 +17,8 @@
                         "path": "particle/ParticleSprite.slang",
                         "entries": [
                             {"stage": "vertex", "name": "VSMain"},
-                            {"stage": "fragment", "name": "FSMain"}
+                            {"stage": "fragment", "name": "FSMain"},
+                            {"stage": "fragment", "name": "FSReactive"}
                         ],
                         "variants": [{}]
                     }

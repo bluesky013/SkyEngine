@@ -98,6 +98,36 @@ namespace sky::aurora {
             .Enum(RenderToneMapMode::ACES_FITTED, "Filmic (ACES fit)")
             .Enum(RenderToneMapMode::FILMIC_CALIBRATED, "Filmic (calibrated gray)");
 
+        context->Register<SceneTsaaMode>("SceneTsaaMode")
+            .EnumRange(SceneTsaaMode::NONE, SceneTsaaMode::END)
+            .JsonLoad<&LoadLightingEnum<SceneTsaaMode>>()
+            .Enum(SceneTsaaMode::NONE, "None")
+            .Enum(SceneTsaaMode::TSAA, "TSAA");
+        context->Register<SceneTsaaDebug>("SceneTsaaDebug")
+            .EnumRange(SceneTsaaDebug::COMPOSITE, SceneTsaaDebug::END)
+            .JsonLoad<&LoadLightingEnum<SceneTsaaDebug>>()
+            .Enum(SceneTsaaDebug::COMPOSITE, "Composite")
+            .Enum(SceneTsaaDebug::MOTION, "Motion")
+            .Enum(SceneTsaaDebug::VALIDITY, "Motion Validity")
+            .Enum(SceneTsaaDebug::REACTIVE, "Reactive Response")
+            .Enum(SceneTsaaDebug::HISTORY_WEIGHT, "History Weight")
+            .Enum(SceneTsaaDebug::RESET, "History Reset")
+            .Enum(SceneTsaaDebug::JITTER_PHASE, "Jitter Phase")
+            .Enum(SceneTsaaDebug::REJECTION_REASON, "Rejection Reason");
+        context->Register<SceneTsaaSettings>("SceneTsaaSettings")
+            .Member<&SceneTsaaSettings::SetMode, &SceneTsaaSettings::GetMode>("mode")
+            .Member<&SceneTsaaSettings::SetHistoryWeight, &SceneTsaaSettings::GetHistoryWeight>("historyWeight")
+            .Property(CommonPropertyKey::RANGE_MIN, Any(0.f))
+            .Property(CommonPropertyKey::RANGE_MAX, Any(.97f))
+            .Member<&SceneTsaaSettings::SetVarianceGamma, &SceneTsaaSettings::GetVarianceGamma>("varianceGamma")
+            .Property(CommonPropertyKey::RANGE_MIN, Any(.5f))
+            .Property(CommonPropertyKey::RANGE_MAX, Any(2.f))
+            .Member<&SceneTsaaSettings::SetSharpen, &SceneTsaaSettings::GetSharpen>("sharpen")
+            .Property(CommonPropertyKey::RANGE_MIN, Any(0.f))
+            .Property(CommonPropertyKey::RANGE_MAX, Any(1.f))
+            .Member<&SceneTsaaSettings::SetDebug, &SceneTsaaSettings::GetDebug>("debug")
+            .Member<&SceneTsaaSettings::SetStatistics, &SceneTsaaSettings::GetStatistics>("statistics");
+
         context->Register<SceneGiDebug>("SceneGiDebug")
             .EnumRange(SceneGiDebug::COMPOSITE, SceneGiDebug::END)
             .JsonLoad<&LoadLightingEnum<SceneGiDebug>>()
@@ -167,6 +197,7 @@ namespace sky::aurora {
             .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(Vector3{}))
             .Member<&EnvironmentData::enabled>("enabled")
             .Member<&EnvironmentData::hdr>("hdr")
+            .Member<&EnvironmentData::tsaa>("tsaa")
             .Member<&EnvironmentData::gi>("gi")
             .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(SceneGiSettings{}));
         context->Register<SkeletalPoseMode>("SkeletalPoseMode")

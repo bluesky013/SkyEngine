@@ -1,0 +1,18 @@
+// Generated from aurora/pipeline/PreviousSkin.h; do not edit.
+// Inputs: 13fc1c037405691beeda8285d307629fcc2f5c31da44a498b777b9aa2fc377a9; exporter: ee42e0a2c193b06c9b0503fea4a45b1fe22818f0143090d748b907c5ae7d1a91
+#pragma once
+
+#ifndef AURORA_DECLARATION_ATTRIBUTES
+#define AURORA_DECLARATION_ATTRIBUTES
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraResourceAttribute { int logicalSet; int logicalBinding; string owner; };
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraFieldAttribute { string path; };
+#endif
+
+[AuroraResource(3, 5, "aurora/pipeline/PreviousSkin.h")]
+[[vk::binding(5, 3)]] StructuredBuffer<float4> gPreviousPalette
+#if !AURORA_TARGET_MSL
+    : register(t5, space3)
+#endif
+;

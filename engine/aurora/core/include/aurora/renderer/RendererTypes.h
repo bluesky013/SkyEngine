@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <aurora/rdg/FrameExecutionTypes.h>
 #include <aurora/rhi/Core.h>
 #include <aurora/rhi/VulkanConfig.h>
@@ -9,6 +10,7 @@
 #include <limits>
 #include <string>
 #include <variant>
+#include <vector>
 
 namespace sky::aurora {
 
@@ -88,13 +90,15 @@ namespace sky::aurora {
         uint32_t                  samplerDescriptors      = 128;
         uint32_t                  descriptorSets          = 256;
         VulkanConfig              vulkan;
-        bool                      enableValidation = false;
-        bool                      gpuProfiling     = false;
+        bool                      enableValidation   = false;
+        bool                      gpuProfiling       = false;
+        uint64_t                  transientPoolBytes = 256ull * 1024 * 1024;
     };
 
     struct RendererInfo {
-        API      backend     = API::DEFAULT; // resolved backend after successful Create
-        uint64_t deviceEpoch = 0;            // nonzero, stable for this renderer's lifetime
+        API      backend        = API::DEFAULT; // resolved backend after successful Create
+        uint64_t deviceEpoch    = 0;            // nonzero, stable for this renderer's lifetime
+        uint32_t inflightFrames = 2;
     };
 
     struct SceneDesc {
@@ -106,6 +110,8 @@ namespace sky::aurora {
         return Matrix4{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}};
     }
 
+    enum class RenderDepthMode : uint32_t { FORWARD, REVERSE, END };
+
     struct ViewDesc {
         SceneId    scene;
         ViewportId output;
@@ -114,6 +120,9 @@ namespace sky::aurora {
         Vector3    cameraPosition;
         uint64_t   visibilityMask = ~uint64_t{0};
         uint64_t   drawTags       = ~uint64_t{0};
+        uint64_t   temporalReset  = 0;
+        // Projection must map near/far to 0/1 (forward) or 1/0 (reverse).
+        RenderDepthMode depthMode = RenderDepthMode::FORWARD;
     };
 
     enum class ViewportKind : uint8_t { OFFSCREEN, NATIVE_WINDOW };
@@ -130,10 +139,24 @@ namespace sky::aurora {
     struct PacketApplied {
         uint64_t sequence = 0;
     };
+    struct FrameStatisticValue {
+        Name     name;
+        uint64_t value = 0;
+    };
+    struct FrameImageStatistics {
+        Name                             feature;
+        ViewId                           view;
+        Extent2D                         extent;
+        std::array<uint64_t, 256>        bins{};
+        std::array<uint64_t, 4>          channelSums{};
+        std::vector<FrameStatisticValue> values;
+    };
     struct FrameCompleted {
         uint64_t              sequence         = 0;
         uint64_t              submissionSerial = 0; // Zero for a frame with no GPU work.
         FrameGpuProfileResult gpuProfile;
+        // Diagnostic RGBA8 histogram/sums become visible only after successful GPU completion.
+        std::vector<FrameImageStatistics> imageStatistics;
     };
     // Retires all scene entities; referencing Views stop scene rendering but retain their lifetime/output.
     struct SceneDestroyed {

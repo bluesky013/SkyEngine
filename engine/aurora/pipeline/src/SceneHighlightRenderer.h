@@ -24,6 +24,7 @@ namespace sky::aurora {
                                     const FrameRenderTarget &,
                                     const Matrix4 &,
                                     GraphImageHandle sceneDepth,
+                                    RenderDepthMode  depthMode,
                                     const SceneHighlightStyle &,
                                     std::span<const ResolvedRasterDraw>);
         void                 Reset();

@@ -847,3 +847,113 @@ TEST_F(FrameGraphComposition, PersistentImageCreationAndImportRejectInvalidStora
     EXPECT_TRUE(std::holds_alternative<FrameImportedImage>(composer.ImportPersistentImage(moved)));
     EXPECT_TRUE(std::holds_alternative<FrameError>(composer.ImportPersistentImage({})));
 }
+
+TEST_F(FrameGraphComposition, ImageStatisticsValidateIdentityFormatExtentAndFreezeMetadata)
+{
+    FrameGraphBuilder builder;
+    FrameComposer     composer(*device, *context, builder, inputs);
+    Image::Descriptor descriptor;
+    descriptor.extent  = {8, 4, 1};
+    descriptor.format  = PixelFormat::RGBA8_UNORM;
+    descriptor.usage   = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
+    const auto created = composer.CreateImage(descriptor);
+    ASSERT_TRUE(std::holds_alternative<GraphImageHandle>(created));
+    FrameImageStatisticsRequest request{std::get<GraphImageHandle>(created), Name("test.statistics"), {0, 1}, {8, 4}, {{Name("phase"), 2}}};
+    auto                        wrong = request;
+    ++wrong.image.graph;
+    EXPECT_TRUE(std::holds_alternative<FrameError>(composer.CollectImageStatistics(wrong)));
+    wrong = request;
+    ++wrong.extent.width;
+    EXPECT_TRUE(std::holds_alternative<FrameError>(composer.CollectImageStatistics(wrong)));
+    wrong = request;
+    wrong.values.resize(17);
+    EXPECT_TRUE(std::holds_alternative<FrameError>(composer.CollectImageStatistics(wrong)));
+    descriptor.format = PixelFormat::RGBA8_SRGB;
+    const auto srgb   = composer.CreateImage(descriptor);
+    ASSERT_TRUE(std::holds_alternative<GraphImageHandle>(srgb));
+    wrong       = request;
+    wrong.image = std::get<GraphImageHandle>(srgb);
+    EXPECT_TRUE(std::holds_alternative<FrameError>(composer.CollectImageStatistics(wrong)));
+    FrameRasterPass clear;
+    clear.color = request.image;
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(composer.Raster(std::move(clear))));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(composer.CollectImageStatistics(request)));
+    EXPECT_TRUE(std::holds_alternative<FrameError>(composer.CollectImageStatistics(request)));
+    request.values.front().value = 7;
+    auto pending                 = composer.TakeImageStatistics();
+    ASSERT_EQ(pending.size(), 1u);
+    EXPECT_EQ(pending[0].statistics.values.front().value, 2u);
+    EXPECT_EQ(pending[0].buffer->GetSize(), 8u * 4u * 4u);
+    EXPECT_TRUE(composer.TakeImageStatistics().empty());
+    const auto frozen = builder.Freeze();
+    ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const FrozenFrameGraph>>(frozen));
+    const auto &graph = std::get<std::shared_ptr<const FrozenFrameGraph>>(frozen);
+    ASSERT_EQ(graph->GetData().passes.size(), 2u);
+    EXPECT_TRUE(std::get<BufferImageCopyPass>(graph->GetData().passes.back()).sideEffect);
+    EXPECT_TRUE(std::holds_alternative<FrameGraphAnalysis>(AnalyzeFrameGraph(*graph)));
+}
+
+TEST_F(FrameGraphComposition, ImageStatisticsBudgetRejectsOverflowBeforeAllocation)
+{
+    FrameGraphBuilder           builder;
+    FrameComposer               composer(*device, *context, builder, inputs);
+    FrameImageStatisticsRequest request{{}, Name("test.statistics"), {0, 1}, {UINT32_MAX, UINT32_MAX}};
+    const auto                  result = composer.CollectImageStatistics(request);
+    ASSERT_TRUE(std::holds_alternative<FrameError>(result));
+    EXPECT_EQ(std::get<FrameError>(result).code, FrameErrorCode::OUT_OF_MEMORY);
+    EXPECT_EQ(builder.GetPassCount(), 0u);
+    EXPECT_TRUE(composer.TakeImageStatistics().empty());
+}
+
+TEST_F(FrameGraphComposition, ImageStatisticsPassCapacityFailureLeavesNoImportedReadback)
+{
+    FrameGraphBuilder builder;
+    FrameComposer     composer(*device, *context, builder, inputs);
+    Image::Descriptor descriptor;
+    descriptor.extent = {8, 4, 1};
+    descriptor.format = PixelFormat::RGBA8_UNORM;
+    descriptor.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
+    auto created      = composer.CreateImage(descriptor);
+    ASSERT_TRUE(std::holds_alternative<GraphImageHandle>(created));
+    FrameImageStatisticsRequest request{std::get<GraphImageHandle>(created), Name("test.statistics"), {0, 1}, {8, 4}, {{Name("phase"), 3}}};
+    FrameRasterPass             clear;
+    clear.color = request.image;
+    while (!builder.CheckPassCapacity())
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(composer.Raster(clear)));
+    const auto passCount = builder.GetPassCount();
+    ASSERT_GT(passCount, 0u);
+    for (uint32_t retry = 0; retry < 4; ++retry) {
+        const auto result = composer.CollectImageStatistics(request);
+        ASSERT_TRUE(std::holds_alternative<FrameError>(result));
+        EXPECT_EQ(std::get<FrameError>(result).code, FrameErrorCode::OUT_OF_MEMORY);
+    }
+    EXPECT_EQ(builder.GetPassCount(), passCount);
+    EXPECT_TRUE(composer.TakeImageStatistics().empty());
+    {
+        const auto frozen = builder.Freeze();
+        ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const FrozenFrameGraph>>(frozen));
+        const auto &graph = std::get<std::shared_ptr<const FrozenFrameGraph>>(frozen);
+        EXPECT_TRUE(graph->GetData().buffers.empty());
+        EXPECT_EQ(graph->GetData().passes.size(), passCount);
+        const auto sealed = composer.CollectImageStatistics(request);
+        ASSERT_TRUE(std::holds_alternative<FrameError>(sealed));
+        EXPECT_EQ(std::get<FrameError>(sealed).code, FrameErrorCode::INVALID_STATE);
+        EXPECT_TRUE(graph->GetData().buffers.empty());
+    }
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Reset()));
+    created = composer.CreateImage(descriptor);
+    ASSERT_TRUE(std::holds_alternative<GraphImageHandle>(created));
+    request.image = std::get<GraphImageHandle>(created);
+    clear.color   = request.image;
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(composer.Raster(clear)));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(composer.CollectImageStatistics(request)));
+    const auto pending = composer.TakeImageStatistics();
+    ASSERT_EQ(pending.size(), 1u);
+    EXPECT_EQ(pending.front().statistics.values.front().value, 3u);
+    const auto frozen = builder.Freeze();
+    ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const FrozenFrameGraph>>(frozen));
+    const auto &graph = std::get<std::shared_ptr<const FrozenFrameGraph>>(frozen);
+    EXPECT_EQ(graph->GetData().buffers.size(), 1u);
+    EXPECT_EQ(graph->GetData().passes.size(), 2u);
+    EXPECT_TRUE(std::holds_alternative<FrameGraphAnalysis>(AnalyzeFrameGraph(*graph)));
+}

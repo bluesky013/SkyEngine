@@ -15,6 +15,10 @@ namespace sky::aurora {
     class DeviceFrameContext;
     std::optional<FrameError>           ValidateFrameShader(const RenderTechniqueData &);
     std::variant<FrameError, ShaderPtr> CreateFrameShader(Device &, const RenderTechniqueData &);
+    struct PendingImageStatistics {
+        FrameImageStatistics statistics;
+        BufferPtr            buffer;
+    };
 
     class FrameComposer final : public FrameGraphBuildContext {
     public:
@@ -49,6 +53,8 @@ namespace sky::aurora {
         FrameOperationResult                           Custom(FrameCustomPass) override;
         FrameOperationResult                           Export(GraphBufferExport) override;
         FrameOperationResult                           Export(GraphImageHandle) override;
+        FrameOperationResult                           CollectImageStatistics(FrameImageStatisticsRequest) override;
+        std::vector<PendingImageStatistics>            TakeImageStatistics();
 
     private:
         struct ParameterGroupKey {
@@ -102,5 +108,7 @@ namespace sky::aurora {
         const PreparedRasterIndex                                            *rasterIndex = nullptr;
         std::map<ParameterGroupKey, FrameBindingGroupUse, ParameterGroupLess> parameterGroups;
         std::map<UniformUploadKey, RasterUniformBinding, UniformUploadLess>   uniformUploads;
+        std::vector<PendingImageStatistics>                                   imageStatistics;
+        uint64_t                                                              statisticsBytes = 0;
     };
 } // namespace sky::aurora

@@ -82,8 +82,9 @@ namespace sky::aurora {
                 return IsValidRenderEntityDesc(command.desc);
             } else if constexpr (std::is_same_v<T, CreateView> || std::is_same_v<T, UpdateView>) {
                 const auto &desc = command.desc;
-                return Valid(desc.scene) && Valid(desc.output) && Finite(desc.view) && Finite(desc.projection) &&
-                       std::isfinite(desc.cameraPosition.x) && std::isfinite(desc.cameraPosition.y) && std::isfinite(desc.cameraPosition.z);
+                return desc.depthMode < RenderDepthMode::END && Valid(desc.scene) && Valid(desc.output) && Finite(desc.view) &&
+                       Finite(desc.projection) && std::isfinite(desc.cameraPosition.x) && std::isfinite(desc.cameraPosition.y) &&
+                       std::isfinite(desc.cameraPosition.z);
             } else if constexpr (std::is_same_v<T, CreateViewport>) {
                 const auto &desc = command.desc;
                 return desc.format > PixelFormat::UNDEFINED && desc.format < PixelFormat::MAX &&
@@ -507,7 +508,8 @@ namespace sky::aurora {
             const auto  extent   = output.surface ? output.surface->extent : output.desc.extent;
             const auto  format   = output.surface ? output.surface->format : output.desc.format;
             const auto  revision = output.surface ? output.surface->revision : output.revision;
-            frame->views.push_back({view, extent, format, revision, FindScene(view.desc.scene)->lastChangedSequence});
+            frame->views.push_back(
+                {view, extent, format, revision, FindScene(view.desc.scene)->lastChangedSequence, output.desc.kind == ViewportKind::OFFSCREEN});
         }
         struct Lease {
             explicit Lease(std::shared_ptr<Storage> owner) : owner(std::move(owner))

@@ -90,7 +90,7 @@ namespace sky::aurora {
         }
     }
 
-    MetalDevice::MetalDevice(MetalInstance &inst) : instance(inst), transientPool(std::make_unique<FrameTransientPool>(*this))
+    MetalDevice::MetalDevice(MetalInstance &inst) : instance(inst)
     {
     }
 
@@ -110,7 +110,7 @@ namespace sky::aurora {
 
     bool MetalDevice::OnInit(const DeviceInit &init)
     {
-        (void)init;
+        transientPool = std::make_unique<FrameTransientPool>(*this, FrameTransientPoolLimits{.bytes = init.transientPoolBytes});
 
         auto *device = (__bridge id<MTLDevice>)instance.GetNativeDevice();
         if (device == nil) {
@@ -292,7 +292,7 @@ namespace sky::aurora {
                                 format == PixelFormat::RGBA32_UINT);
 
         bool filterable = !isInteger;
-        if (format == PixelFormat::RGBA32_SFLOAT) {
+        if (format == PixelFormat::RGBA32_SFLOAT || format == PixelFormat::R32_SFLOAT) {
             filterable = false;
             if (@available(macOS 11.0, iOS 14.0, *))
                 filterable = ((__bridge id<MTLDevice>)metalDevice).supports32BitFloatFiltering;

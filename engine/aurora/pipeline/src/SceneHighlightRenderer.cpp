@@ -127,6 +127,7 @@ namespace sky::aurora {
                                                         const FrameRenderTarget            &target,
                                                         const Matrix4                      &projection,
                                                         GraphImageHandle                    sceneDepth,
+                                                        RenderDepthMode                     depthMode,
                                                         const SceneHighlightStyle          &style,
                                                         std::span<const ResolvedRasterDraw> selected)
     {
@@ -146,24 +147,28 @@ namespace sky::aurora {
         const auto depth = context.CreateImage(desc);
         if (const auto *error = std::get_if<FrameError>(&depth))
             return *error;
+        const bool           reverseDepth = depthMode == RenderDepthMode::REVERSE;
         PassResourceBindings passBindings(shared::GetSelectionMaskPassReflection());
-        auto result = passBindings.UniformData(shared::SelectionMaskPassBindings::gSelectionMask, shared::SelectionMaskParams{projection});
+        auto                 result = passBindings.UniformData(shared::SelectionMaskPassBindings::gSelectionMask,
+                                                               shared::SelectionMaskParams{projection, {reverseDepth ? 1.f : 0.f, 0, 0, 0}});
         if (const auto *error = std::get_if<FrameError>(&result))
             return *error;
         result = passBindings.Image(shared::SelectionMaskPassBindings::gSceneDepth, sceneDepth);
         if (const auto *error = std::get_if<FrameError>(&result))
             return *error;
         FrameRasterPass mask;
-        mask.color = std::get<GraphImageHandle>(image);
-        mask.clear = {0.f, 0.f, 0.f, 0.f};
-        mask.depth = RasterDepthAttachment{.image = std::get<GraphImageHandle>(depth)};
+        mask.color        = std::get<GraphImageHandle>(image);
+        mask.profileLabel = "scene.highlight.mask";
+        mask.clear        = {0.f, 0.f, 0.f, 0.f};
+        mask.depth        = RasterDepthAttachment{.image = std::get<GraphImageHandle>(depth), .clear = reverseDepth ? 0.f : 1.f};
         for (const auto &source : selected) {
-            RasterDraw draw = source.draw;
-            draw.shader     = maskShader;
-            draw.blend      = {};
-            draw.depth      = {.test = true, .write = true};
+            RasterDraw draw       = source.draw;
+            draw.shader           = maskShader;
+            draw.blend            = {};
+            draw.depth            = {.test = true, .write = true, .compare = reverseDepth ? CompareOp::GREATER_OR_EQUAL : CompareOp::LESS_OR_EQUAL};
             auto retainedBindings = ResolveRasterBindings(draw);
             retainedBindings.uniforms.clear();
+            retainedBindings.storage.clear();
             retainedBindings.images.clear();
             retainedBindings.samplers.clear();
             result = SetRasterBindings(draw, std::move(retainedBindings));
@@ -212,8 +217,9 @@ namespace sky::aurora {
         if (const auto *error = std::get_if<FrameError>(&result))
             return *error;
         FrameRasterPass composite;
-        composite.color = target.color;
-        composite.load  = LoadOp::LOAD;
+        composite.color        = target.color;
+        composite.profileLabel = "scene.highlight.outline";
+        composite.load         = LoadOp::LOAD;
         composite.draws.push_back(std::move(draw));
         return context.Fullscreen(std::move(composite));
     }

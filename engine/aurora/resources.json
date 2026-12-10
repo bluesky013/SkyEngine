@@ -11,6 +11,11 @@
                     "core/include/aurora/shader/SharedShaderTypes.h"
                 ],
                 "exports": [
+                    {"source": "pipeline/shaders/TsaaPass.h", "include": "aurora/pipeline/TsaaPass.h"},
+                    {"source": "pipeline/include/aurora/pipeline/SceneTsaaConstants.h", "include": "aurora/pipeline/SceneTsaaConstants.h"},
+                    {"source": "pipeline/shaders/MotionPass.h", "include": "aurora/pipeline/MotionPass.h"},
+                    {"source": "pipeline/shaders/MotionBatch.h", "include": "aurora/pipeline/MotionBatch.h"},
+                    {"source": "pipeline/shaders/PreviousSkin.h", "include": "aurora/pipeline/PreviousSkin.h"},
                     {
                         "source": "pipeline/shaders/SceneGiPass.h",
                         "include": "aurora/pipeline/SceneGiPass.h"
@@ -81,6 +86,54 @@
                     }
                 ],
                 "programs": [
+                    {"path": "aurora/pipeline/Tsaa.slang", "entries": [{"stage": "vertex", "name": "VSMain"}, {"stage": "fragment", "name": "FSResolve"}, {"stage": "fragment", "name": "FSDepth"}, {"stage": "fragment", "name": "FSSharpen"}, {"stage": "fragment", "name": "FSDebug"}, {"stage": "fragment", "name": "FSStatistics"}]},
+                    {
+                        "path": "aurora/materials/Motion.slang",
+                        "entries": [
+                            {
+                                "stage": "vertex",
+                                "name": "VSMain"
+                            },
+                            {
+                                "stage": "fragment",
+                                "name": "FSMain"
+                            }
+                        ],
+                        "variants": [
+                            {
+                                "SKINNED": 0
+                            },
+                            {
+                                "SHADOWS": 1,
+                                "SKINNED": 0
+                            },
+                            {
+                                "IBL": 1,
+                                "SKINNED": 0
+                            },
+                            {
+                                "SHADOWS": 1,
+                                "IBL": 1,
+                                "SKINNED": 0
+                            },
+                            {
+                                "SKINNED": 1
+                            },
+                            {
+                                "SHADOWS": 1,
+                                "SKINNED": 1
+                            },
+                            {
+                                "IBL": 1,
+                                "SKINNED": 1
+                            },
+                            {
+                                "SHADOWS": 1,
+                                "IBL": 1,
+                                "SKINNED": 1
+                            }
+                        ]
+                    },
                     {
                         "path": "aurora/pipeline/SceneVct.slang",
                         "entries": [

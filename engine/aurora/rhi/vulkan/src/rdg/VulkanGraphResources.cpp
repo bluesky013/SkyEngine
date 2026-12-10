@@ -117,7 +117,7 @@ namespace sky::aurora {
         for (auto index : analysis.usedImages) {
             const auto &desc = data.images[index].descriptor;
             if (desc.samples == SampleCount::X1 && desc.format != PixelFormat::RGBA16_SFLOAT && desc.format != PixelFormat::RGBA32_SFLOAT &&
-                !(desc.format == PixelFormat::D32 && desc.usage.TestBit(ImageUsageFlagBit::SAMPLED)))
+                desc.format != PixelFormat::R32_SFLOAT && !(desc.format == PixelFormat::D32 && desc.usage.TestBit(ImageUsageFlagBit::SAMPLED)))
                 continue;
             VkImageFormatProperties properties{};
             const auto              status = device.GetVulkanInstance().GetInstanceFn().vkGetPhysicalDeviceImageFormatProperties(

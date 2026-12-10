@@ -66,6 +66,7 @@ namespace sky::aurora {
         uint32_t                           rows        = 0;
         uint32_t                           subresource = 0;
         bool                               upload      = false;
+        bool                               direct      = false;
     };
     struct D3D12ColorResolveStep {
         ID3D12Resource *source = nullptr, *destination = nullptr;

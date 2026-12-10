@@ -8,6 +8,7 @@
 
 #define WEATHER_ENVIRONMENT_FIELDS(F, A, T)                                                                                                          \
     F(T, MAT4, inverseViewProjection)                                                                                                                \
+    F(T, FLOAT4, depthPolicy)                                                                                                                        \
     F(T, FLOAT4, camera)                                                                                                                             \
     F(T, FLOAT4, display)                                                                                                                            \
     F(T, FLOAT4, reconstruction)                                                                                                                     \
@@ -16,8 +17,8 @@
     F(T, FLOAT4, zenith)                                                                                                                             \
     F(T, FLOAT4, ground)                                                                                                                             \
     F(T, FLOAT4, medium)                                                                                                                             \
-    F(T, FLOAT4, mediumColor) F(T, FLOAT4, cloudColor) F(T, FLOAT4, cloud) F(T, FLOAT4, cloudOffset)                                                 \
-        A(T, FLOAT4, volume, ::sky::aurora::SCENE_MEDIUM_VECTOR_COUNT)
+    F(T, FLOAT4, mediumColor)                                                                                                                        \
+    F(T, FLOAT4, cloudColor) F(T, FLOAT4, cloud) F(T, FLOAT4, cloudOffset) A(T, FLOAT4, volume, ::sky::aurora::SCENE_MEDIUM_VECTOR_COUNT)
 #define WEATHER_ENVIRONMENT_RESOURCES(R)                                                                                                             \
     R(UNIFORM, EnvironmentParams, gEnvironment, 1, 0, WEATHER_ENVIRONMENT_FIELDS)                                                                    \
     R(TEXTURE, TEXTURE2D, FLOAT, gSceneDepth, 1, 1)                                                                                                  \

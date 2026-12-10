@@ -527,6 +527,13 @@ TEST(WorldEditorState, EnvironmentReflectedEditUndoAndReopenPreserveInputs)
     ASSERT_TRUE(EditorCore::GetCommandService().Undo());
     EXPECT_EQ(component->GetExposure(), 0.f);
     ASSERT_TRUE(EditorCore::GetCommandService().Redo());
+    aurora::SceneTsaaSettings tsaa;
+    tsaa.mode = aurora::SceneTsaaMode::TSAA;
+    edit("tsaa", Any(tsaa));
+    EXPECT_EQ(component->GetTsaaSettings(), tsaa);
+    ASSERT_TRUE(EditorCore::GetCommandService().Undo());
+    EXPECT_EQ(component->GetTsaaSettings().mode, aurora::SceneTsaaMode::NONE);
+    ASSERT_TRUE(EditorCore::GetCommandService().Redo());
     const auto diffuse = Uuid::CreateWithSeed(942);
     edit("diffuseIrradiance", Any(diffuse));
     edit("intensity", Any(3.f));
@@ -538,6 +545,7 @@ TEST(WorldEditorState, EnvironmentReflectedEditUndoAndReopenPreserveInputs)
     EXPECT_EQ(restored->GetDiffuseIrradiance(), diffuse);
     EXPECT_EQ(restored->GetExposure(), 2.f);
     EXPECT_EQ(restored->GetIntensity(), 3.f);
+    EXPECT_EQ(restored->GetTsaaSettings(), tsaa);
     EXPECT_TRUE(restored->GetHdr());
     editor.Bind(nullptr);
     extensions.UnregisterAll();
@@ -613,9 +621,10 @@ TEST_F(RepositoryCreationTest, RepositoryDefaultMaterialUsesTheAuthoredCodec)
     archive.LoadValueObject(material);
     std::string error;
     ASSERT_TRUE(aurora::ValidateMaterialAssetData(material, error)) << error;
-    ASSERT_EQ(material.techniques.size(), 2u);
+    ASSERT_EQ(material.techniques.size(), 3u);
     EXPECT_EQ(material.techniques[0].program.vertex.relativePath, "aurora/materials/Lit.slang");
     EXPECT_EQ(material.techniques[1].tag, "shadow");
+    EXPECT_EQ(material.techniques[2].tag, "motion");
     EXPECT_EQ(material.properties.size(), 2u);
 }
 

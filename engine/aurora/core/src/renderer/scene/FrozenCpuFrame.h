@@ -22,9 +22,10 @@ namespace sky::aurora {
     struct FrozenViewInput {
         CpuViewState view;
         Extent2D     outputExtent;
-        PixelFormat  outputFormat   = PixelFormat::UNDEFINED;
-        uint64_t     outputRevision = 0;
-        uint64_t     sceneRevision  = 0;
+        PixelFormat  outputFormat      = PixelFormat::UNDEFINED;
+        uint64_t     outputRevision    = 0;
+        uint64_t     sceneRevision     = 0;
+        bool         outputExtentFinal = true;
     };
 
     struct PrepareChunkRange {

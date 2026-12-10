@@ -6,6 +6,7 @@
 #include <aurora/adaptor/AuroraModule.h>
 #include <aurora/adaptor/AuroraReflection.h>
 #include <aurora/adaptor/assets/MaterialAsset.h>
+#include <aurora/adaptor/components/EnvironmentComponent.h>
 #include <aurora/adaptor/components/StaticMeshComponent.h>
 #include <aurora/adaptor/renderer/SceneAssetSource.h>
 #include <aurora/pipeline/SceneHighlight.h>
@@ -117,6 +118,7 @@ namespace {
             // Cold shader compilation can finish the condition during the final Tick.
             return done();
         }
+        void                                    CheckProductionPicking(bool tsaa);
         ShaderCompilerSlang                     compiler;
         IShaderCompiler                        *previousCompiler = nullptr;
         ModuleManager                           modules;
@@ -269,9 +271,24 @@ TEST_P(EditorHostNativeTest, SelectionOutlineUsesSceneDepthAndClearsWithoutChang
 
 TEST_P(EditorHostNativeTest, StaticPickingUsesProductionSceneAndSharedSelection)
 {
+    CheckProductionPicking(false);
+}
+
+TEST_P(EditorHostNativeTest, TsaaPickingTokensAndGizmoGeometryStayUnjittered)
+{
+    CheckProductionPicking(true);
+}
+
+void EditorHostNativeTest::CheckProductionPicking(bool tsaa)
+{
     using namespace sky::editor;
     SetWindowPos(static_cast<HWND>(window->GetNativeHandle()), nullptr, 0, 0, 1000, 800, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-    WorldDocument          document("");
+    WorldDocument document("");
+    if (tsaa) {
+        auto *environment = document.GetWorld()->CreateActor("TSAA environment")->AddComponent<EnvironmentComponent>();
+        ASSERT_TRUE(environment->SetHdr(true));
+        ASSERT_TRUE(environment->SetTsaaSettings({.mode = SceneTsaaMode::TSAA, .statistics = true}));
+    }
     SelectionService       selection;
     CommandService         commands;
     PropertyChangeNotifier changes;
@@ -369,11 +386,53 @@ TEST_P(EditorHostNativeTest, StaticPickingUsesProductionSceneAndSharedSelection)
     editor.SetGuiSource([&](uint32_t surface, ui::UIPaintContext &paint, uint32_t width, uint32_t height) {
         shell.PaintSurface(surface, paint, float(width), float(height));
     });
+    uint64_t completedTsaaFrames = 0;
+    uint32_t completedPhases     = 0;
+    Extent2D completedExtent;
+    struct ObserverScope {
+        EditorRenderer &editor;
+        ~ObserverScope()
+        {
+            editor.SetRendererEventObserver({});
+        }
+    } observerScope{editor};
+    editor.SetRendererEventObserver([&](const RendererEvent &event) {
+        const auto *completed = std::get_if<FrameCompleted>(&event);
+        if (!completed || !completed->submissionSerial)
+            return;
+        for (const auto &statistics : completed->imageStatistics) {
+            if (statistics.feature != Name("scene.tsaa") || statistics.view != (ViewId{0, 1}))
+                continue;
+            ++completedTsaaFrames;
+            completedExtent = statistics.extent;
+            for (const auto &value : statistics.values)
+                if (value.name == Name("phase") && value.value < 8)
+                    completedPhases |= 1u << value.value;
+        }
+    });
+    const auto coldStart = std::chrono::steady_clock::now();
     editor.Start();
     const auto picker = editor.GetViewportPicker();
-    // Cold scene creation compiles the material/vertex/pipeline combinations before the first frames.
-    ASSERT_TRUE(Until([&] { return picker->PreparationSerial() > 3 && shell.GetPanelView("viewport")->GetBounds().Width() > 600; }, 60s))
-        << "prepare=" << picker->PreparationSerial() << ", width=" << shell.GetPanelView("viewport")->GetBounds().Width() << ", failed=" << failed;
+    // Cold shader preparation is separate from the bounded picking and steady-frame checks below.
+    ASSERT_TRUE(Until(
+        [&] {
+            const auto bounds = shell.GetPanelView("viewport")->GetBounds();
+            const bool ready  = tsaa ? completedTsaaFrames != 0 && completedExtent.width == uint32_t(bounds.Width()) &&
+                                          completedExtent.height == uint32_t(bounds.Height())
+                                     : picker->PreparationSerial() > 3;
+            return failed || (ready && bounds.Width() > 600);
+        },
+        tsaa ? 180s : 60s))
+        << "prepare=" << picker->PreparationSerial() << ", completed TSAA=" << completedTsaaFrames
+        << ", width=" << shell.GetPanelView("viewport")->GetBounds().Width() << ", failed=" << failed;
+    ASSERT_FALSE(failed);
+    if (tsaa) {
+        RecordProperty("tsaa_first_gpu_seconds", std::to_string(std::chrono::duration<double>(std::chrono::steady_clock::now() - coldStart).count()));
+        RecordProperty("tsaa_completed_width", completedExtent.width);
+        RecordProperty("tsaa_completed_height", completedExtent.height);
+        EXPECT_GT(completedExtent.width, 600u);
+        EXPECT_GT(completedExtent.height, 120u);
+    }
     auto                clickStart = std::chrono::steady_clock::now();
     std::vector<double> clickTimes;
     const auto          click = [&](uint32_t surface, float horizontal, float vertical = .5f) {
@@ -412,8 +471,44 @@ TEST_P(EditorHostNativeTest, StaticPickingUsesProductionSceneAndSharedSelection)
                             [](const auto &vertex) { return vertex.color == GetDefaultUiTheme().colors.rowSelected; }));
     controller->SetTool(GizmoTool::TRANSLATE);
     GizmoGeometry geometry;
-    EXPECT_TRUE(controller->BuildGeometry({160, 120}, {}, geometry));
+    const auto    initialBounds = shell.GetPanelView("viewport")->GetBounds();
+    const Vector2 gizmoExtent{initialBounds.Width(), initialBounds.Height()};
+    EXPECT_TRUE(controller->BuildGeometry(gizmoExtent, {}, geometry));
     EXPECT_FALSE(geometry.empty());
+    if (tsaa) {
+        const auto stableContext = picker->Context();
+        completedPhases          = 0;
+        for (uint32_t phase = 0; phase < 8; ++phase) {
+            const auto preparation = picker->PreparationSerial();
+            const auto completed   = completedTsaaFrames;
+            ASSERT_TRUE(Until([&] { return completedTsaaFrames > completed && picker->PreparationSerial() > preparation + 1; }))
+                << "prepare=" << picker->PreparationSerial() << ", completed TSAA=" << completedTsaaFrames;
+            EXPECT_EQ(picker->Context().scene, stableContext.scene);
+            EXPECT_EQ(picker->Context().camera, stableContext.camera);
+            EXPECT_EQ(picker->Context().layout, stableContext.layout);
+            GizmoGeometry current;
+            const auto    bounds = shell.GetPanelView("viewport")->GetBounds();
+            ASSERT_EQ(bounds.Width(), gizmoExtent.x);
+            ASSERT_EQ(bounds.Height(), gizmoExtent.y);
+            ASSERT_TRUE(controller->BuildGeometry(gizmoExtent, {}, current));
+            ASSERT_EQ(current.size(), geometry.size());
+            for (size_t primitive = 0; primitive < current.size(); ++primitive) {
+                EXPECT_EQ(current[primitive].handle, geometry[primitive].handle);
+                ASSERT_EQ(current[primitive].points.size(), geometry[primitive].points.size());
+                for (size_t point = 0; point < current[primitive].points.size(); ++point) {
+                    EXPECT_EQ(current[primitive].points[point].x, geometry[primitive].points[point].x);
+                    EXPECT_EQ(current[primitive].points[point].y, geometry[primitive].points[point].y);
+                }
+            }
+            controller->SetTool(GizmoTool::SELECT);
+            click(0, .5f);
+            ASSERT_TRUE(resolve());
+            ASSERT_EQ(selection.GetSelection().size(), 1u);
+            EXPECT_EQ(selection.GetSelection()[0].id, front->GetUuid());
+            controller->SetTool(GizmoTool::TRANSLATE);
+        }
+        EXPECT_EQ(completedPhases, 0xffu);
+    }
     controller->SetTool(GizmoTool::SELECT);
     front->GetComponent<TransformComponent>()->SetLocalTranslation({4, 0, 2});
     const auto oldRevision = picker->Context().scene;

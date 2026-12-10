@@ -47,3 +47,11 @@ float4 FSMain(VSOut input) : SV_Target
         color.rgb += scattering * color.a;
     return color;
 }
+
+float4 FSReactive(VSOut input) : SV_Target
+{
+    float4 color = gSpriteTexture.Sample(gSpriteSampler, input.uv) * input.color;
+    bool premultiplied = gParticleSprite.mediumColor.w > .5 && gParticleSprite.mediumColor.w < 1.5;
+    if (color.a <= 0 && (!premultiplied || all(color.rgb == 0))) discard;
+    return 1;
+}

@@ -11,10 +11,11 @@ namespace sky::aurora {
         WaitIdle();
     }
 
-    bool Device::Init()
+    bool Device::Init(const DeviceInit &init)
     {
-        DeviceInit devInit = {};
-        if (!OnInit(devInit)) {
+        if (!init.transientPoolBytes || init.transientPoolBytes > DeviceInit::MAX_TRANSIENT_POOL_BYTES)
+            return false;
+        if (!OnInit(init)) {
             return false;
         }
 

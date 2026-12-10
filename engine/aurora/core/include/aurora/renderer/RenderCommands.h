@@ -39,6 +39,7 @@ namespace sky::aurora {
         uint32_t                                  subMesh    = 0;
         bool                                      castShadow = false, receiveShadow = false;
         std::shared_ptr<const RenderSkinningData> skinning;
+        uint64_t                                  temporalReset = 0;
     };
 
     struct RenderEntityDesc {
@@ -129,7 +130,8 @@ namespace sky::aurora {
         std::vector<uint8_t>           bytes;
         std::vector<ViewportId>        outputs;
         std::vector<RenderResourceKey> resources;
-        bool                           requireSceneGeometry = false;
+        bool                           requireSceneGeometry         = false;
+        bool                           conservativeRasterVisibility = false;
     };
 
     struct RegisterRenderFeature {

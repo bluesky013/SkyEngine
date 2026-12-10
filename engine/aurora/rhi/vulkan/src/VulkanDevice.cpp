@@ -25,8 +25,7 @@ static const char *PORTABILITY_SUBSET_EXTENSION = "VK_KHR_portability_subset";
 
 namespace sky::aurora {
 
-    VulkanDevice::VulkanDevice(VulkanInstance &inst)
-        : transientPool(std::make_unique<FrameTransientPool>(*this)), renderPassCache(std::make_unique<VulkanRenderPassCache>(*this)), instance(inst)
+    VulkanDevice::VulkanDevice(VulkanInstance &inst) : renderPassCache(std::make_unique<VulkanRenderPassCache>(*this)), instance(inst)
     {
     }
 
@@ -51,7 +50,7 @@ namespace sky::aurora {
 
     bool VulkanDevice::OnInit(const DeviceInit &init)
     {
-        (void)init;
+        transientPool             = std::make_unique<FrameTransientPool>(*this, FrameTransientPoolLimits{.bytes = init.transientPoolBytes});
         dynamicRenderingRequested = instance.GetConfig().dynamicRendering;
         gpu                       = instance.GetActiveGpu();
         if (gpu == VK_NULL_HANDLE) {

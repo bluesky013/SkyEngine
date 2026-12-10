@@ -35,7 +35,8 @@ namespace sky::aurora {
 
     bool Instance::Load(const Descriptor &desc)
     {
-        if (static_cast<uint32_t>(desc.api) > static_cast<uint32_t>(API::DX12))
+        const bool validApi = desc.api == API::DEFAULT || desc.api == API::VULKAN || desc.api == API::METAL || desc.api == API::DX12;
+        if (!validApi || !desc.device.transientPoolBytes || desc.device.transientPoolBytes > DeviceInit::MAX_TRANSIENT_POOL_BYTES)
             return false;
 
         std::string nameMap[] = {
@@ -66,7 +67,7 @@ namespace sky::aurora {
             return false;
         }
 
-        device = impl ? impl->CreateDevice() : nullptr;
+        device = impl ? impl->CreateDevice(desc.device) : nullptr;
         if (!device)
             Reset();
         return device != nullptr;
@@ -93,6 +94,8 @@ namespace sky::aurora {
     {
         std::lock_guard lock(mutex);
         if (claimed || device || impl)
+            return GpuError{GpuErrorCode::INVALID_ARGUMENT};
+        if (!desc.device.transientPoolBytes || desc.device.transientPoolBytes > DeviceInit::MAX_TRANSIENT_POOL_BYTES)
             return GpuError{GpuErrorCode::INVALID_ARGUMENT};
         if (!nextEpoch || !Load(desc))
             return GpuError{GpuErrorCode::UNSUPPORTED};

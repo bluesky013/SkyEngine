@@ -36,7 +36,7 @@ namespace sky::aurora {
         return true;
     }
 
-    Device *D3D12Instance::CreateDevice()
+    Device *D3D12Instance::CreateDevice(const DeviceInit &init)
     {
         if (adapters.empty()) {
             LOG_E(TAG, "no adapters available");
@@ -44,7 +44,7 @@ namespace sky::aurora {
         }
 
         auto *device = new D3D12Device(*this);
-        if (!device->Init()) {
+        if (!device->Init(init)) {
             delete device;
             return nullptr;
         }

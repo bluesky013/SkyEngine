@@ -50,6 +50,36 @@
           "compareOp": 3
         }
       }
+    },
+    {
+      "tag": "motion",
+      "program": {
+        "vertex": {
+          "relativePath": "aurora/materials/Motion.slang",
+          "entry": "VSMain"
+        },
+        "fragment": {
+          "relativePath": "aurora/materials/Motion.slang",
+          "entry": "FSMain"
+        }
+      },
+      "aliases": [
+        {
+          "alias": "tint",
+          "target": "gMaterial.tint"
+        },
+        {
+          "alias": "surface",
+          "target": "gMaterial.surface"
+        }
+      ],
+      "renderState": {
+        "depthStencil": {
+          "depthTest": true,
+          "depthWrite": false,
+          "compareOp": 2
+        }
+      }
     }
   ],
   "properties": [

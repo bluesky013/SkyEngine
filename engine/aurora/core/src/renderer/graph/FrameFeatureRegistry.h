@@ -38,7 +38,7 @@ namespace sky::aurora {
     public:
         std::optional<RendererError>   Validate(const FramePacket &) const;
         void                           Apply(FramePacket &);
-        std::vector<FrameFeatureUse>   Snapshot() const;
+        std::vector<FrameFeatureUse>   Snapshot(bool includeDisabled = false) const;
         std::vector<SceneExtensionUse> SnapshotExtensions() const;
         std::vector<RenderFeatureId>   CollectRetired();
         void                           Shutdown();

@@ -9,7 +9,9 @@
 #include <aurora/pipeline/SceneRenderFeature.h>
 #include <aurora/renderer/PassResourceBindings.h>
 #include <aurora/shader/ShaderCompilerSlang.h>
+#include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <gtest/gtest.h>
 #include <iterator>
@@ -18,6 +20,72 @@
 
 using namespace sky;
 using namespace sky::aurora;
+
+TEST(SceneViewSettingsTest, SceneInputIgnoresPublicTsaaPaddingBytes)
+{
+    SceneViewSettings first{.hdr = 1}, second{.hdr = 1};
+    first.tsaa               = {.mode          = SceneTsaaMode::TSAA,
+                                .historyWeight = .73f,
+                                .varianceGamma = 1.25f,
+                                .sharpen       = .4f,
+                                .debug         = SceneTsaaDebug::REJECTION_REASON,
+                                .statistics    = true};
+    second.tsaa              = first.tsaa;
+    const size_t padding     = offsetof(SceneTsaaSettings, statistics) + sizeof(bool);
+    auto         firstBytes  = std::as_writable_bytes(std::span{&first.tsaa, 1});
+    auto         secondBytes = std::as_writable_bytes(std::span{&second.tsaa, 1});
+    std::fill(firstBytes.begin() + padding, firstBytes.end(), std::byte{0xA5});
+    std::fill(secondBytes.begin() + padding, secondBytes.end(), std::byte{0x5A});
+    ASSERT_EQ(first.tsaa, second.tsaa);
+    const auto encoded = SceneViewInput(Name("scene"), {0, 1}, first);
+    EXPECT_EQ(encoded.bytes, SceneViewInput(Name("scene"), {0, 1}, second).bytes);
+    EXPECT_FALSE(CreateSceneRenderFeature(Name("scene"))->Validate(encoded));
+}
+
+TEST(SceneViewSettingsTest, SceneInputPreservesTsaaFieldsAndRejectsMalformedWireValues)
+{
+    const Name        name("scene");
+    const auto        feature = CreateSceneRenderFeature(name);
+    SceneViewSettings settings{.hdr = 1};
+    settings.tsaa      = {.mode          = SceneTsaaMode::TSAA,
+                          .historyWeight = .73f,
+                          .varianceGamma = 1.25f,
+                          .sharpen       = .4f,
+                          .debug         = SceneTsaaDebug::REJECTION_REASON,
+                          .statistics    = true};
+    const auto encoded = SceneViewInput(name, {0, 1}, settings);
+    ASSERT_FALSE(feature->Validate(encoded));
+    // The six TSAA words precede the three environment resource indices in the owned packet.
+    constexpr size_t wordCount = 6;
+    ASSERT_GE(encoded.bytes.size(), (wordCount + 3) * sizeof(uint32_t));
+    const size_t                    offset = encoded.bytes.size() - (wordCount + 3) * sizeof(uint32_t);
+    std::array<uint32_t, wordCount> words;
+    std::memcpy(words.data(), encoded.bytes.data() + offset, sizeof(words));
+    EXPECT_EQ(words[0], static_cast<uint32_t>(settings.tsaa.mode));
+    EXPECT_EQ(std::bit_cast<float>(words[1]), settings.tsaa.historyWeight);
+    EXPECT_EQ(std::bit_cast<float>(words[2]), settings.tsaa.varianceGamma);
+    EXPECT_EQ(std::bit_cast<float>(words[3]), settings.tsaa.sharpen);
+    EXPECT_EQ(words[4], static_cast<uint32_t>(settings.tsaa.debug));
+    EXPECT_EQ(words[5], 1u);
+    for (const uint32_t statistics : {0u, 1u, 2u, 256u, UINT32_MAX}) {
+        auto changed = encoded;
+        std::memcpy(changed.bytes.data() + offset + 5 * sizeof(uint32_t), &statistics, sizeof(statistics));
+        EXPECT_EQ(feature->Validate(changed).has_value(), statistics > 1);
+    }
+    for (const auto &[word, value] :
+         {std::pair{0u, static_cast<uint32_t>(SceneTsaaMode::END)}, std::pair{4u, static_cast<uint32_t>(SceneTsaaDebug::END)},
+          std::pair{0u, UINT32_MAX}, std::pair{4u, UINT32_MAX}, std::pair{1u, std::bit_cast<uint32_t>(1.f)},
+          std::pair{2u, std::bit_cast<uint32_t>(0.f)}, std::pair{3u, std::bit_cast<uint32_t>(2.f)}}) {
+        auto changed = encoded;
+        std::memcpy(changed.bytes.data() + offset + word * sizeof(uint32_t), &value, sizeof(value));
+        EXPECT_TRUE(feature->Validate(changed)) << "wire word=" << word << " value=" << value;
+    }
+    settings.tsaa.statistics = false;
+    auto disabled            = SceneViewInput(name, {0, 1}, settings);
+    std::memcpy(&words[5], disabled.bytes.data() + offset + 5 * sizeof(uint32_t), sizeof(uint32_t));
+    EXPECT_EQ(words[5], 0u);
+    EXPECT_FALSE(feature->Validate(disabled));
+}
 
 TEST(SceneViewSettingsTest, RejectsMalformedAndNonFiniteDisplayInputs)
 {

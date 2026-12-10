@@ -28,6 +28,14 @@ namespace sky::weather {
         {
             return 50;
         }
+        bool SupportsReverseDepth() const override
+        {
+            return true;
+        }
+        aurora::SceneTemporalResponse GetTemporalResponse() const override
+        {
+            return aurora::SceneTemporalResponse::REACTIVE;
+        }
         bool RequiresSampledDepth() const override
         {
             return true;
@@ -41,7 +49,7 @@ namespace sky::weather {
         void OnRetired() override;
 
     private:
-        enum class Program : uint32_t { COMPOSITE, INTEGRATE, RESOLVE, END };
+        enum class Program : uint32_t { COMPOSITE, INTEGRATE, RESOLVE, REACTIVE, END };
         aurora::ShaderResources                                            files;
         std::array<aurora::ShaderPtr, static_cast<uint32_t>(Program::END)> shaders;
         aurora::API                                                        backend = aurora::API::DEFAULT;

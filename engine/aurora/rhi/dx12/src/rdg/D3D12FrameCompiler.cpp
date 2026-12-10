@@ -12,6 +12,7 @@
 #include <D3D12Device.h>
 #include <D3D12Sampler.h>
 #include <algorithm>
+#include <limits>
 #include <map>
 #include <rdg/D3D12DeviceFrameContext.h>
 
@@ -391,7 +392,8 @@ namespace sky::aurora {
                 }
                 for (auto index : analysis.usedImages) {
                     const auto &desc = data.images[index].descriptor;
-                    if (desc.format == PixelFormat::RGBA16_SFLOAT || desc.format == PixelFormat::RGBA32_SFLOAT) {
+                    if (desc.format == PixelFormat::RGBA16_SFLOAT || desc.format == PixelFormat::RGBA32_SFLOAT ||
+                        desc.format == PixelFormat::R32_SFLOAT) {
                         const auto features = device.GetFormatFeatureFlags(desc.format);
                         if ((desc.usage.TestBit(ImageUsageFlagBit::RENDER_TARGET) && !features.TestBit(PixelFormatFeatureFlagBit::COLOR)) ||
                             (desc.usage.TestBit(ImageUsageFlagBit::SAMPLED) && !features.TestBit(PixelFormatFeatureFlagBit::SAMPLE)))
@@ -665,18 +667,30 @@ namespace sky::aurora {
                 desc.MipLevels = desc.DepthOrArraySize = 1;
                 uint64_t bytes                         = 0;
                 device.GetNativeHandle()->GetCopyableFootprints(&desc, 0, 1, 0, &step.footprint, &step.rows, &step.rowBytes, &bytes);
-                if (!bytes || bytes == UINT64_MAX)
-                    return FrameError{FrameErrorCode::INVALID_ARGUMENT};
-                auto allocation = context.AllocateCopyScratch(lease, bytes);
-                if (auto *error = std::get_if<FrameError>(&allocation))
-                    return std::move(*error);
-                auto &slice           = std::get<FrameBufferSlice>(allocation);
-                step.scratch          = std::move(slice.buffer);
-                step.footprint.Offset = slice.offset;
-                task.before.push_back(Transition(static_cast<D3D12Buffer *>(step.scratch.Get())->GetNativeHandle(),
-                                                 scratchUsed ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_COMMON,
-                                                 D3D12_RESOURCE_STATE_COPY_DEST));
-                scratchUsed    = true;
+                if (!bytes || bytes == UINT64_MAX || !step.rows || !step.rowBytes || !step.footprint.Footprint.RowPitch)
+                    return FrameError{FrameErrorCode::INVALID_ARGUMENT, "DX12 image copy has no valid native footprint"};
+                step.direct = step.bufferOffset % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT == 0 &&
+                              step.bufferRowPitch % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT == 0 &&
+                              step.bufferRowPitch <= std::numeric_limits<UINT>::max() && step.bufferRowPitch >= step.footprint.Footprint.RowPitch;
+                if (step.direct) {
+                    const auto capacity = buffers[bi]->GetSize();
+                    if (step.bufferOffset > capacity || step.rowBytes > capacity - step.bufferOffset ||
+                        uint64_t{step.rows - 1} > (capacity - step.bufferOffset - step.rowBytes) / step.bufferRowPitch)
+                        return FrameError{FrameErrorCode::INVALID_ARGUMENT, "DX12 direct image copy footprint exceeds its buffer"};
+                    step.footprint.Offset             = step.bufferOffset;
+                    step.footprint.Footprint.RowPitch = static_cast<UINT>(step.bufferRowPitch);
+                } else {
+                    auto allocation = context.AllocateCopyScratch(lease, bytes);
+                    if (auto *error = std::get_if<FrameError>(&allocation))
+                        return std::move(*error);
+                    auto &slice           = std::get<FrameBufferSlice>(allocation);
+                    step.scratch          = std::move(slice.buffer);
+                    step.footprint.Offset = slice.offset;
+                    task.before.push_back(Transition(static_cast<D3D12Buffer *>(step.scratch.Get())->GetNativeHandle(),
+                                                     scratchUsed ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_COMMON,
+                                                     D3D12_RESOURCE_STATE_COPY_DEST));
+                    scratchUsed = true;
+                }
                 task.operation = std::move(step);
                 encoder->tasks.push_back(std::move(task));
 
@@ -1102,25 +1116,27 @@ namespace sky::aurora {
         if (const auto *copy = std::get_if<D3D12BufferCopyStep>(&task.operation))
             command->CopyBufferRegion(copy->destination, copy->destinationOffset, copy->source, copy->sourceOffset, copy->size);
         else if (const auto *copy = std::get_if<D3D12ImageCopyStep>(&task.operation)) {
-            auto                       *scratch = static_cast<D3D12Buffer *>(copy->scratch.Get())->GetNativeHandle();
+            auto                       *scratch = copy->scratch ? static_cast<D3D12Buffer *>(copy->scratch.Get())->GetNativeHandle() : nullptr;
             D3D12_TEXTURE_COPY_LOCATION texture{}, buffer{};
             texture.pResource        = copy->image;
             texture.Type             = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
             texture.SubresourceIndex = copy->subresource;
-            buffer.pResource         = scratch;
+            buffer.pResource         = copy->direct ? copy->buffer : scratch;
             buffer.Type              = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
             buffer.PlacedFootprint   = copy->footprint;
-            if (copy->upload)
+            if (copy->upload && !copy->direct)
                 for (uint32_t row = 0; row < copy->rows; ++row)
                     command->CopyBufferRegion(scratch, copy->footprint.Offset + uint64_t{row} * copy->footprint.Footprint.RowPitch, copy->buffer,
                                               copy->bufferOffset + row * copy->bufferRowPitch, copy->rowBytes);
-            else
+            if (!copy->upload)
                 command->CopyTextureRegion(&buffer, 0, 0, 0, &texture, &copy->imageBox);
-            const auto barrier = Transition(scratch, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            command->ResourceBarrier(1, &barrier);
+            if (!copy->direct) {
+                const auto barrier = Transition(scratch, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                command->ResourceBarrier(1, &barrier);
+            }
             if (copy->upload)
                 command->CopyTextureRegion(&texture, copy->imageBox.left, copy->imageBox.top, 0, &buffer, nullptr);
-            else
+            else if (!copy->direct)
                 for (uint32_t row = 0; row < copy->rows; ++row)
                     command->CopyBufferRegion(copy->buffer, copy->bufferOffset + row * copy->bufferRowPitch, scratch,
                                               copy->footprint.Offset + uint64_t{row} * copy->footprint.Footprint.RowPitch, copy->rowBytes);

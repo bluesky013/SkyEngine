@@ -86,7 +86,7 @@ namespace {
             // The factory is owned by the explicitly loaded Vulkan backend.
             auto &instance = static_cast<VulkanInstance &>(*backend);
             probe          = std::make_unique<FeatureProbe>(const_cast<VulkanInstanceFunctions &>(instance.GetInstanceFn()), GetParam());
-            device.reset(backend->CreateDevice());
+            device.reset(backend->CreateDevice({}));
             ASSERT_TRUE(device);
             auto &native = static_cast<VulkanDevice &>(*device);
             EXPECT_EQ(native.IsDynamicRenderingRequested(), GetParam().requested);

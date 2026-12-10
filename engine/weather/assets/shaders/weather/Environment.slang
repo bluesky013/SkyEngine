@@ -41,8 +41,8 @@ EnvironmentRay EnvironmentViewRay(float2 position, MediumParameters medium)
     HeightFogParameters heightFog = DecodeHeightFogParameters(gEnvironment.medium);
     float               depth     = gSceneDepth.Load(int3(int2(position), 0));
     float2              clip      = (position * gEnvironment.display.xy * 2.0 - 1.0) * float2(1, gEnvironment.display.z);
-    float4              farPoint  = mul(gEnvironment.inverseViewProjection, float4(clip, 1, 1));
-    float4              nearPoint = mul(gEnvironment.inverseViewProjection, float4(clip, 0, 1));
+    float4              farPoint  = mul(gEnvironment.inverseViewProjection, float4(clip, gEnvironment.depthPolicy.x > .5 ? 0 : 1, 1));
+    float4              nearPoint = mul(gEnvironment.inverseViewProjection, float4(clip, gEnvironment.depthPolicy.x > .5 ? 1 : 0, 1));
     float3              origin    = gEnvironment.camera.xyz;
     float3              direction = normalize(farPoint.xyz - origin * farPoint.w);
     if (gEnvironment.camera.w > 0.5) {
@@ -50,7 +50,7 @@ EnvironmentRay EnvironmentViewRay(float2 position, MediumParameters medium)
         direction        = normalize(farPoint.xyz - nearWorld * farPoint.w);
         origin           = nearWorld + direction * dot(origin - nearWorld, direction);
     }
-    bool   background = depth >= 1.0;
+    bool   background = gEnvironment.depthPolicy.x > .5 ? depth <= 0.0 : depth >= 1.0;
     float3 endpoint   = origin + direction * heightFog.maxDistance;
     if (background && medium.viewSteps > 0.5)
         endpoint = origin + direction * MediumBackgroundDistance(medium, origin, direction);
@@ -223,4 +223,16 @@ float4 FSResolve(float4 position : SV_Position) : SV_Target
         transport.scattering /= weightSum;
     }
     return EnvironmentComposite(ray, medium, transport, scattering);
+}
+
+float4 FSReactive(float4 position : SV_Position) : SV_Target
+{
+    MediumParameters medium = DecodeMediumParameters(gEnvironment.volume);
+    EnvironmentRay ray = EnvironmentViewRay(position.xy, medium);
+    HeightFogParameters fog = DecodeHeightFogParameters(gEnvironment.medium);
+    float transmittance = HeightFogTransmittance(fog, ray.origin, ray.endpoint);
+    // Media without previous transport/lighting data conservatively reject their affected coverage.
+    bool affected = transmittance < .9999 || medium.viewSteps > .5 || (ray.background && gEnvironment.display.w > .5);
+    if (!affected) discard;
+    return 1;
 }

@@ -25,7 +25,7 @@ static const wchar_t *TAGW = L"AuroraDX12";
 
 namespace sky::aurora {
 
-    D3D12Device::D3D12Device(D3D12Instance &inst) : transientPool(std::make_unique<FrameTransientPool>(*this)), instance(inst)
+    D3D12Device::D3D12Device(D3D12Instance &inst) : instance(inst)
     {
     }
 
@@ -45,8 +45,8 @@ namespace sky::aurora {
 
     bool D3D12Device::OnInit(const DeviceInit &init)
     {
-        (void)init;
-        adapter = instance.GetAdapter(0);
+        transientPool = std::make_unique<FrameTransientPool>(*this, FrameTransientPoolLimits{.bytes = init.transientPoolBytes});
+        adapter       = instance.GetAdapter(0);
         if (!adapter) {
             LOG_E(TAG, "no adapter available");
             return false;

@@ -221,7 +221,11 @@ namespace sky::aurora {
     }
     FrameBufferAllocation D3D12DeviceFrameContext::AllocateCopyScratch(const DeviceFrameLease &lease, uint64_t size)
     {
-        return AllocateScratch(lease, size, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+        auto allocation = AllocateScratch(lease, size, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+        if (auto *error = std::get_if<FrameError>(&allocation); error && error->code == FrameErrorCode::OUT_OF_MEMORY && error->message.empty())
+            error->message = "DX12 image copy scratch allocation failed (requested=" + std::to_string(size) +
+                             ", used=" + std::to_string(GetScratchCursor(lease)) + ", budget=" + std::to_string(state->limits.scratchBytes) + ")";
+        return allocation;
     }
     D3D12DescriptorAllocation
     D3D12DeviceFrameContext::AllocateDescriptors(const DeviceFrameLease &lease, D3D12_DESCRIPTOR_HEAP_TYPE type, uint32_t count)

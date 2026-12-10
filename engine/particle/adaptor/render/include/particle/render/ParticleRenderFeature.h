@@ -25,6 +25,14 @@ namespace sky::particle {
         {
             return 100;
         }
+        bool SupportsReverseDepth() const override
+        {
+            return true;
+        }
+        aurora::SceneTemporalResponse GetTemporalResponse() const override
+        {
+            return aurora::SceneTemporalResponse::REACTIVE;
+        }
         bool RequiresDepth() const override
         {
             return true;
@@ -37,7 +45,7 @@ namespace sky::particle {
 
     private:
         aurora::ShaderResources                      files;
-        aurora::ShaderPtr                            spriteShader;
+        aurora::ShaderPtr                            spriteShader, reactiveShader;
         aurora::SamplerPtr                           spriteSampler;
         aurora::API                                  shaderBackend = aurora::API::DEFAULT;
         uint64_t                                     shaderEpoch   = 0;

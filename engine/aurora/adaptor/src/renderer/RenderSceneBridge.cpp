@@ -33,7 +33,8 @@ namespace sky::aurora {
             return std::equal(std::begin(a.world.v), std::end(a.world.v), std::begin(b.world.v)) && a.mesh.resource == b.mesh.resource &&
                    a.material.resource == b.material.resource && a.visibilityMask == b.visibilityMask && a.properties.tags == b.properties.tags &&
                    a.properties.subMesh == b.properties.subMesh && a.properties.castShadow == b.properties.castShadow &&
-                   a.properties.receiveShadow == b.properties.receiveShadow && a.properties.skinning == b.properties.skinning && x.color == y.color &&
+                   a.properties.receiveShadow == b.properties.receiveShadow && a.properties.temporalReset == b.properties.temporalReset &&
+                   a.properties.skinning == b.properties.skinning && x.color == y.color &&
                    x.intensity == y.intensity && x.range == y.range && x.kind == y.kind && x.direction == y.direction &&
                    x.innerConeAngle == y.innerConeAngle && x.outerConeAngle == y.outerConeAngle && x.castShadow == y.castShadow && x.unit == y.unit;
         }
@@ -611,7 +612,8 @@ namespace sky::aurora {
                                                          .cloudMultipleScattering      = data.cloudMultipleScattering ? 1u : 0u,
                                                          .groundAlbedo                 = data.groundAlbedo,
                                                          .environmentEnabled           = data.enabled ? 1u : 0u,
-                                                         .gi                           = data.gi};
+                                                         .gi                           = data.gi,
+                                                         .tsaa                         = data.tsaa};
                     if (ValidateSceneExposure(viewSettings) || ValidateSceneGi(data.gi) || !std::isfinite(data.intensity) || data.intensity < 0 ||
                         data.intensity > 64) {
                         issues.push_back({.code    = RendererErrorCode::INVALID_ARGUMENT,
@@ -633,7 +635,8 @@ namespace sky::aurora {
                                                          .cloudMultipleScattering      = data.cloudMultipleScattering ? 1u : 0u,
                                                          .groundAlbedo                 = data.groundAlbedo,
                                                          .environmentEnabled           = data.enabled ? 1u : 0u,
-                                                         .gi                           = data.gi};
+                                                         .gi                           = data.gi,
+                                                         .tsaa                         = data.tsaa};
                     const std::array        ids{data.diffuseIrradiance, data.specularEnvironment, data.brdfIntegration};
                     SceneEnvironmentInputs  images;
                     for (size_t i = 0; i < ids.size(); ++i) {

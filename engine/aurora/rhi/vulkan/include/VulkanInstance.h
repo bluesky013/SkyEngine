@@ -7,6 +7,7 @@
 #include <VulkanFunctions.h>
 #include <aurora/rhi/Instance.h>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace sky::aurora {
@@ -19,7 +20,7 @@ namespace sky::aurora {
         ~VulkanInstance() override;
 
         bool    Init(const Instance::Descriptor &desc) override;
-        Device *CreateDevice() override;
+        Device *CreateDevice(const DeviceInit &) override;
 
         VkInstance GetNativeHandle() const
         {
@@ -32,6 +33,17 @@ namespace sky::aurora {
         bool IsDebugEnabled() const
         {
             return enableDebugLayer;
+        }
+        bool HasValidationLayer() const
+        {
+            for (const auto *layer : enabledLayers)
+                if (std::string_view(layer) == "VK_LAYER_KHRONOS_validation")
+                    return true;
+            return false;
+        }
+        bool HasDebugMessenger() const
+        {
+            return debugMessenger != VK_NULL_HANDLE;
         }
         bool HasSurfaceMaintenance() const noexcept
         {

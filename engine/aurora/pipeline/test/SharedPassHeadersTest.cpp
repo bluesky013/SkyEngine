@@ -154,8 +154,9 @@ TEST_P(SharedPassHeaders, PackagedSourcesCompileWithoutFilesystemSearchPaths)
     ShaderFileSystem files;
     ASSERT_TRUE(LoadTestShaderSources(files));
     ShaderCompilerSlang compiler;
-    for (const char *file : {"aurora/materials/Unlit.slang", "aurora/materials/Lit.slang", "aurora/materials/Shadow.slang",
-                             "aurora/pipeline/ToneMap.slang", "aurora/pipeline/SelectionMask.slang", "aurora/pipeline/SelectionOutline.slang"}) {
+    for (const char *file :
+         {"aurora/materials/Unlit.slang", "aurora/materials/Lit.slang", "aurora/materials/Shadow.slang", "aurora/materials/Motion.slang",
+          "aurora/pipeline/ToneMap.slang", "aurora/pipeline/SelectionMask.slang", "aurora/pipeline/SelectionOutline.slang"}) {
         const bool material = std::string_view(file).starts_with("aurora/materials/");
         for (const bool vertex : {true, false}) {
             for (const bool skinned : {false, true}) {
@@ -415,3 +416,22 @@ INSTANTIATE_TEST_SUITE_P(ShaderTargets, SharedPassHeaders, testing::Values(Shade
 #else
 INSTANTIATE_TEST_SUITE_P(ShaderTargets, SharedPassHeaders, testing::Values(ShaderTarget::SPIRV, ShaderTarget::MSL));
 #endif
+
+TEST_P(SharedPassHeaders, TsaaProgramsCompileForEachTargetWithExplicitEntries)
+{
+    ShaderFileSystem files;
+    ASSERT_TRUE(LoadTestShaderSources(files));
+    ShaderCompilerSlang compiler;
+    for (const char *entry : {"VSMain", "FSResolve", "FSDepth", "FSSharpen", "FSDebug", "FSStatistics"}) {
+        SCOPED_TRACE(entry);
+        ShaderCompileDesc desc;
+        ASSERT_TRUE(files.ReadFile("aurora/pipeline/Tsaa.slang", desc.source));
+        desc.sourcePath = "aurora/pipeline/Tsaa.slang";
+        desc.entry      = entry;
+        desc.stage      = std::string_view(entry) == "VSMain" ? ShaderStageFlagBit::VS : ShaderStageFlagBit::FS;
+        desc.target     = GetParam();
+        desc.fileSystem = &files;
+        ShaderCompileResult result;
+        ASSERT_TRUE(compiler.Compile(desc, result)) << result.errorInfo;
+    }
+}

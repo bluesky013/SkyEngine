@@ -55,35 +55,54 @@ namespace sky::particle {
     aurora::FrameOperationResult ParticleRenderFeature::Prepare(aurora::FrameFeaturePrepareContext &context)
     {
         const auto info = context.GetRendererInfo();
-        if (spriteShader && shaderBackend == info.backend && shaderEpoch == info.deviceEpoch)
+        const bool temporal =
+            std::ranges::any_of(context.GetInputs().prepared->extensions, [](const auto &payload) { return payload.conservativeRasterVisibility; });
+        const bool sameDevice = shaderBackend == info.backend && shaderEpoch == info.deviceEpoch;
+        if (sameDevice && spriteShader && (!temporal || reactiveShader))
             return aurora::FrameOperationComplete{};
         if (!files.sources)
             return aurora::FrameError{aurora::FrameErrorCode::INVALID_STATE, "Particle shader sources are unavailable"};
         aurora::ShaderTechnique technique;
         technique.vertex   = {.relativePath = "particle/ParticleSprite.slang", .entry = "VSMain"};
         technique.fragment = {.relativePath = "particle/ParticleSprite.slang", .entry = "FSMain"};
-        auto compiled      = aurora::CompileShaderTechnique(*files.sources, info.backend, technique, files.products.Get());
-        if (const auto *error = std::get_if<aurora::RendererError>(&compiled))
-            return aurora::FrameError{aurora::FrameErrorCode::INVALID_ARGUMENT, error->message};
-        auto shader = context.CreateShader(std::get<aurora::RenderTechniqueData>(compiled));
-        if (const auto *error = std::get_if<aurora::FrameError>(&shader))
-            return *error;
-        const auto                                  &preparedShader = std::get<aurora::ShaderPtr>(shader);
-        std::array<aurora::RasterVertexAttribute, 4> preparedAttributes;
-        for (uint32_t index = 0; index < preparedAttributes.size(); ++index) {
-            const auto &inputs = preparedShader->GetReflection().vertexInputs;
-            const auto  found  = std::find_if(inputs.begin(), inputs.end(), [&](const auto &input) {
-                return (input.semantic == "INSTANCE" && input.semanticIndex == index) || input.semantic == "INSTANCE" + std::to_string(index);
-            });
-            if (found == inputs.end())
-                return aurora::FrameError{aurora::FrameErrorCode::INVALID_ARGUMENT, "Particle shader instance input is missing"};
-            preparedAttributes[index] = {found->location, 0, index * 16u, aurora::Format::F_RGBA32, "INSTANCE", index};
+        auto preparedShader = sameDevice ? spriteShader : aurora::ShaderPtr{};
+        auto preparedAttributes = attributes;
+        if (!preparedShader) {
+            auto compiled = aurora::CompileShaderTechnique(*files.sources, info.backend, technique, files.products.Get());
+            if (const auto *error = std::get_if<aurora::RendererError>(&compiled))
+                return aurora::FrameError{aurora::FrameErrorCode::INVALID_ARGUMENT, error->message};
+            auto shader = context.CreateShader(std::get<aurora::RenderTechniqueData>(compiled));
+            if (const auto *error = std::get_if<aurora::FrameError>(&shader))
+                return *error;
+            preparedShader = std::get<aurora::ShaderPtr>(shader);
+            for (uint32_t index = 0; index < preparedAttributes.size(); ++index) {
+                const auto &inputs = preparedShader->GetReflection().vertexInputs;
+                const auto  found  = std::find_if(inputs.begin(), inputs.end(), [&](const auto &input) {
+                    return (input.semantic == "INSTANCE" && input.semanticIndex == index) || input.semantic == "INSTANCE" + std::to_string(index);
+                });
+                if (found == inputs.end())
+                    return aurora::FrameError{aurora::FrameErrorCode::INVALID_ARGUMENT, "Particle shader instance input is missing"};
+                preparedAttributes[index] = {found->location, 0, index * 16u, aurora::Format::F_RGBA32, "INSTANCE", index};
+            }
         }
-        attributes    = std::move(preparedAttributes);
-        spriteSampler = nullptr;
-        spriteShader  = preparedShader;
-        shaderBackend = info.backend;
-        shaderEpoch   = info.deviceEpoch;
+        auto nextReactive = sameDevice ? reactiveShader : aurora::ShaderPtr{};
+        if (temporal && !nextReactive) {
+            technique.fragment.entry = "FSReactive";
+            auto reactiveProgram     = aurora::CompileShaderTechnique(*files.sources, info.backend, technique, files.products.Get());
+            if (const auto *error = std::get_if<aurora::RendererError>(&reactiveProgram))
+                return aurora::FrameError{aurora::FrameErrorCode::COMPILE_FAILED, error->message};
+            auto reactive = context.CreateShader(std::get<aurora::RenderTechniqueData>(reactiveProgram));
+            if (const auto *error = std::get_if<aurora::FrameError>(&reactive))
+                return *error;
+            nextReactive = std::get<aurora::ShaderPtr>(reactive);
+        }
+        if (!sameDevice)
+            spriteSampler = nullptr;
+        reactiveShader = std::move(nextReactive);
+        attributes     = std::move(preparedAttributes);
+        spriteShader   = std::move(preparedShader);
+        shaderBackend  = info.backend;
+        shaderEpoch    = info.deviceEpoch;
         return aurora::FrameOperationComplete{};
     }
 
@@ -91,7 +110,7 @@ namespace sky::particle {
                                                               const aurora::SceneRenderStageContext &stage,
                                                               const aurora::FrameExtensionPayload   &payload)
     {
-        if (!spriteShader)
+        if (!spriteShader || (stage.temporalResponse.graph && !reactiveShader))
             return aurora::FrameError{aurora::FrameErrorCode::INVALID_STATE, "Particle sprite shader is not prepared"};
         const auto target = context.GetOutput(stage.view.view.output);
         if (!target || !stage.depth.graph)
@@ -116,6 +135,11 @@ namespace sky::particle {
         pass.store        = aurora::StoreOp::STORE;
         pass.depth        = aurora::RasterDepthAttachment{stage.depth, aurora::LoadOp::LOAD, aurora::StoreOp::STORE, 1.f};
 
+        aurora::FrameRasterPass response;
+        response.color        = stage.temporalResponse;
+        response.load         = aurora::LoadOp::LOAD;
+        response.depth        = pass.depth;
+        response.profileLabel = "particle.tsaa.reactive";
         ParticleRenderPayloadReader  reader(std::as_bytes(std::span{payload.bytes}));
         ParticleRenderPayloadEmitter emitter;
         while (reader.Next(emitter)) {
@@ -143,7 +167,9 @@ namespace sky::particle {
             draw.vertices.push_back(
                 {std::get<aurora::RasterBufferRange>(uploaded), sizeof(ParticleSpriteInstance), aurora::VertexInputRate::PER_INSTANCE});
             draw.attributes.assign(attributes.begin(), attributes.end());
-            draw.depth = {true, false, aurora::CompareOp::LESS_OR_EQUAL};
+            draw.depth = {true, false,
+                          stage.view.view.depthMode == aurora::RenderDepthMode::REVERSE ? aurora::CompareOp::GREATER_OR_EQUAL
+                                                                                        : aurora::CompareOp::LESS_OR_EQUAL};
             aurora::PassResourceBindings bindings(shared::GetParticleSpritePassReflection());
             params.mediumColor.w = emitter.blend == ParticleBlendMode::ALPHA ? 0.f : emitter.blend == ParticleBlendMode::PREMULTIPLIED ? 1.f : 2.f;
             if (const auto bound = bindings.UniformData(shared::ParticleSpritePassBindings::gParticleSprite, params);
@@ -172,18 +198,34 @@ namespace sky::particle {
             const aurora::PassResourceBindings *groups[] = {&bindings};
             if (const auto applied = aurora::PassResourceBindings::Apply(context, draw, groups); std::holds_alternative<aurora::FrameError>(applied))
                 return applied;
+            if (stage.temporalResponse.graph) {
+                auto reactive   = draw;
+                reactive.shader = reactiveShader;
+                // Binary responses use saturating UNORM addition, equivalent to max.
+                reactive.blend.blendEn      = true;
+                reactive.blend.colorBlendOp = reactive.blend.alphaBlendOp = aurora::BlendOp::ADD;
+                reactive.blend.srcColor = reactive.blend.dstColor = reactive.blend.srcAlpha = reactive.blend.dstAlpha = aurora::BlendFactor::ONE;
+                if (const auto bound = aurora::PassResourceBindings::Apply(context, reactive, groups);
+                    std::holds_alternative<aurora::FrameError>(bound))
+                    return bound;
+                response.draws.push_back(std::move(reactive));
+            }
             pass.draws.push_back(std::move(draw));
         }
         if (pass.draws.empty())
             return aurora::FrameOperationComplete{};
-        return context.Raster(std::move(pass));
+        auto rendered = context.Raster(std::move(pass));
+        if (std::holds_alternative<aurora::FrameError>(rendered))
+            return rendered;
+        return stage.temporalResponse.graph ? context.Raster(std::move(response)) : aurora::FrameOperationResult{aurora::FrameOperationComplete{}};
     }
     void ParticleRenderFeature::OnRetired()
     {
-        spriteShader  = nullptr;
-        spriteSampler = nullptr;
-        shaderBackend = aurora::API::DEFAULT;
-        shaderEpoch   = 0;
-        attributes    = {};
+        spriteShader   = nullptr;
+        reactiveShader = nullptr;
+        spriteSampler  = nullptr;
+        shaderBackend  = aurora::API::DEFAULT;
+        shaderEpoch    = 0;
+        attributes     = {};
     }
 } // namespace sky::particle

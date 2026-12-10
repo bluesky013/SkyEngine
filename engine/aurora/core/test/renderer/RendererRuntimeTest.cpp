@@ -20,6 +20,7 @@
 #include <atomic>
 #include <aurora/adaptor/renderer/RendererHost.h>
 #include <aurora/adaptor/renderer/UiRenderFeature.h>
+#include <aurora/pipeline/SceneHighlight.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
 #include <aurora/pipeline/TextureToScreenFeature.h>
 #include <aurora/renderer/ISceneGeometryResolver.h>
@@ -28,6 +29,7 @@
 #include <aurora/shader/ShaderCompilerSlang.h>
 #include <aurora/shader/ShaderTechnique.h>
 #include <chrono>
+#include <cmath>
 #include <core/math/MathUtil.h>
 #include <core/shapes/TriangleMesh.h>
 #include <cstdlib>
@@ -39,6 +41,8 @@
 #include <functional>
 #include <gtest/gtest.h>
 #include <limits>
+#include <map>
+#include <mutex>
 #include <thread>
 #include <ui/UIPaintContext.h>
 #include <windows.h>
@@ -358,6 +362,855 @@ namespace {
         std::atomic_bool           triggered = false;
     };
 
+    enum class LifecycleFault : uint8_t { NONE, BUILD, COMPILE, ENCODE };
+    class LifecycleFaultFeature final : public IFrameGraphFeature {
+    public:
+        Name GetName() const override
+        {
+            return Name("test.lifecycle.fault");
+        }
+        FrameOperationResult BuildFrame(FrameGraphBuildContext &context, const FrameExtensionPayload &) override
+        {
+            switch (fault.load()) {
+            case LifecycleFault::BUILD: return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Injected post-TSAA build failure"};
+            case LifecycleFault::COMPILE: {
+                Image::Descriptor desc;
+                desc.extent      = {1, 1, 1};
+                desc.format      = PixelFormat::RGBA8_UNORM;
+                desc.usage       = ImageUsageFlagBit::RENDER_TARGET;
+                const auto image = context.CreateImage(desc);
+                if (const auto *error = std::get_if<FrameError>(&image))
+                    return *error;
+                // Exporting unwritten contents passes declaration but must fail backend Compile.
+                return context.Export(std::get<GraphImageHandle>(image));
+            }
+            case LifecycleFault::ENCODE: {
+                class FailedEncoder final : public FrameCustomPassEncoder {
+                    FrameOperationResult Encode(FrameCustomPassContext &) const noexcept override
+                    {
+                        return FrameError{FrameErrorCode::ENCODE_FAILED, "Injected post-TSAA encoding failure"};
+                    }
+                };
+                FrameCustomPass pass;
+                pass.name       = "test.lifecycle.encode.failure";
+                pass.encoder    = std::make_shared<FailedEncoder>();
+                pass.sideEffect = true;
+                return context.Custom(std::move(pass));
+            }
+            default: return FrameOperationComplete{};
+            }
+        }
+        void OnFrameSubmitted(uint64_t sequence) override
+        {
+            submitted = sequence;
+        }
+        void OnFrameDiscarded(uint64_t sequence) override
+        {
+            ++discardCount;
+            discarded = sequence;
+        }
+        void OnRetired() override
+        {
+            ++retired;
+        }
+        std::atomic<LifecycleFault> fault     = LifecycleFault::NONE;
+        std::atomic_uint64_t        submitted = 0, discarded = 0;
+        std::atomic_uint32_t        discardCount = 0, retired = 0;
+    };
+
+    struct IndeterminateFault {
+        explicit IndeterminateFault(Device &device) : owner(&device)
+        {
+            active = this;
+            if (device.GetAPI() == API::VULKAN) {
+                vk                 = &const_cast<VulkanDeviceFunctions &>(static_cast<VulkanDevice &>(device).GetDeviceFn());
+                savedVk            = vk->vkQueueSubmit2;
+                vk->vkQueueSubmit2 = [](VkQueue queue, uint32_t count, const VkSubmitInfo2 *submits, VkFence fence) -> VkResult {
+                    return !active->triggered.exchange(true) ? VK_ERROR_UNKNOWN : active->savedVk(queue, count, submits, fence);
+                };
+            } else {
+                dx         = &const_cast<D3D12Functions &>(static_cast<D3D12Device &>(device).GetFunctions());
+                savedDx    = dx->signal;
+                dx->signal = [](ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 value) -> HRESULT {
+                    return !active->triggered.exchange(true) ? E_FAIL : active->savedDx(queue, fence, value);
+                };
+            }
+        }
+        ~IndeterminateFault()
+        {
+            if (Instance::Get()->GetDevice() == owner) {
+                if (vk)
+                    vk->vkQueueSubmit2 = savedVk;
+                if (dx)
+                    dx->signal = savedDx;
+            }
+            active = nullptr;
+        }
+        static inline IndeterminateFault *active = nullptr;
+        Device                           *owner;
+        std::atomic_bool                  triggered                     = false;
+        VulkanDeviceFunctions            *vk                            = nullptr;
+        PFN_vkQueueSubmit2                savedVk                       = nullptr;
+        D3D12Functions                   *dx                            = nullptr;
+        HRESULT (*savedDx)(ID3D12CommandQueue *, ID3D12Fence *, UINT64) = nullptr;
+    };
+
+    struct ScopeExit {
+        std::function<void()> action;
+        ~ScopeExit()
+        {
+            action();
+        }
+    };
+
+    RenderResourcePayload TsaaMotionMaterial(RendererInfo info, const RenderMeshData &mesh, bool skinned, Vector4 tint = {1, 1, 1, 1})
+    {
+        auto              material      = HostMaterial(info);
+        const std::string prefix        = skinned ? "#define SKINNED 1\n" : "";
+        auto              opaque        = CompileHostRaster(info, prefix + "#include <aurora/materials/Unlit.slang>\n");
+        opaque.depth                    = {true, true, CompareOp::LESS_OR_EQUAL};
+        material.material               = TestSceneMaterial(std::move(opaque), tint);
+        auto motion                     = material.material->techniques.front();
+        motion.tag                      = Name("motion");
+        motion.program                  = CompileHostRaster(info, prefix + "#include <aurora/materials/Motion.slang>\n");
+        motion.program.parameterAliases = material.material->techniques.front().program.parameterAliases;
+        motion.program.depth            = {true, false, CompareOp::EQUAL};
+        material.material->techniques.push_back(std::move(motion));
+        if (skinned)
+            for (auto &technique : material.material->techniques)
+                technique.variants.push_back(
+                    {.program = technique.program, .skinned = true, .vertexMask = RenderVertexMask(mesh.streams, mesh.attributes).mask});
+        return material;
+    }
+
+    RenderResourcePayload TsaaSkinnedMesh(RendererInfo info)
+    {
+        auto mesh = HostMesh(info);
+        struct Vertex {
+            float   position[3];
+            uint8_t joints[4];
+            float   weights[4];
+        };
+        const Vertex   vertices[] = {{{-.5f, -.5f, 0}, {0, 0, 0, 0}, {1, 0, 0, 0}},
+                                     {{-.5f, .5f, 0}, {0, 0, 0, 0}, {1, 0, 0, 0}},
+                                     {{.5f, -.5f, 0}, {1, 0, 0, 0}, {1, 0, 0, 0}},
+                                     {{.5f, .5f, 0}, {1, 0, 0, 0}, {1, 0, 0, 0}}};
+        const uint16_t indices[]{0, 1, 2, 2, 1, 3};
+        mesh.bytes.resize(sizeof(vertices) + sizeof(indices));
+        std::memcpy(mesh.bytes.data(), vertices, sizeof(vertices));
+        std::memcpy(mesh.bytes.data() + sizeof(vertices), indices, sizeof(indices));
+        mesh.metadata.bounds = AABB{{-.5f, -.5f, 0}, {.5f, .5f, 0}};
+        mesh.mesh            = RenderMeshData{
+                       {{0, sizeof(vertices), sizeof(Vertex)}},
+                       {{0, 0, 0, Format::F_RGB32, "POSITION", 0}, {1, 0, 12, Format::U_RGBA8, "JOINTS", 0}, {2, 0, 16, Format::F_RGBA32, "WEIGHTS", 0}},
+                       {{sizeof(vertices), sizeof(indices), sky::aurora::IndexType::U16, {6}}}};
+        return mesh;
+    }
+
+    class MappedSceneFeature final : public IFrameGraphFeature {
+        class Context final : public FrameGraphBuildContext {
+        public:
+            Context(FrameGraphBuildContext &source, SurfaceTransform transform, API backend) : source(source), transform(transform), backend(backend)
+            {
+            }
+            const FrameBuildInputs &GetInputs() const override
+            {
+                return source.GetInputs();
+            }
+            std::optional<FrameRenderTarget> GetOutput(ViewportId id) const override
+            {
+                auto target = source.GetOutput(id);
+                if (target) {
+                    target->transform     = transform;
+                    target->logicalToClip = ViewportMapping{target->output.extent, transform}.ClipTransform();
+                    if (backend == API::DX12) {
+                        target->logicalToClip.v[1] *= -1;
+                        target->logicalToClip.v[5] *= -1;
+                    }
+                }
+                return target;
+            }
+            std::optional<GraphImageHandle> ResolveViewOutput(ViewOutputRef value) const override
+            {
+                return source.ResolveViewOutput(value);
+            }
+            std::optional<GraphImageHandle> ResolveImage(const RenderResourceKey &value) const override
+            {
+                return source.ResolveImage(value);
+            }
+            std::variant<FrameError, ShaderPtr> CreateShader(const RenderTechniqueData &value) override
+            {
+                return source.CreateShader(value);
+            }
+            std::variant<FrameError, SamplerPtr> CreateSampler(const Sampler::Descriptor &value) override
+            {
+                return source.CreateSampler(value);
+            }
+            std::variant<FrameError, RasterBufferRange> Upload(std::span<const std::byte> value, BufferUsageFlags usage) override
+            {
+                return source.Upload(value, usage);
+            }
+            std::variant<FrameError, RasterUniformBinding>
+            WriteUniform(uint32_t set, uint32_t binding, std::span<const std::byte> value, ShaderResourceType type) override
+            {
+                return source.WriteUniform(set, binding, value, type);
+            }
+            std::variant<FrameError, std::vector<ResolvedRasterDraw>>
+            ResolveDraws(Name tag, Rect2D scissor, PreparedDrawList list, const ShaderVariant *pipeline) override
+            {
+                return source.ResolveDraws(tag, scissor, list, pipeline);
+            }
+            std::variant<FrameError, GraphBufferHandle> CreateBuffer(const Buffer::Descriptor &value) override
+            {
+                return source.CreateBuffer(value);
+            }
+            std::variant<FrameError, GraphImageHandle> CreateImage(const Image::Descriptor &value) override
+            {
+                return source.CreateImage(value);
+            }
+            FrameOperationResult Copy(BufferCopyPass value) override
+            {
+                return source.Copy(std::move(value));
+            }
+            FrameOperationResult Copy(BufferImageCopyPass value) override
+            {
+                return source.Copy(std::move(value));
+            }
+            FrameOperationResult Raster(FrameRasterPass value) override
+            {
+                return source.Raster(std::move(value));
+            }
+            FrameOperationResult Fullscreen(FrameRasterPass value) override
+            {
+                return source.Fullscreen(std::move(value));
+            }
+            FrameOperationResult Compute(FrameComputePass value) override
+            {
+                return source.Compute(std::move(value));
+            }
+            FrameOperationResult Custom(FrameCustomPass value) override
+            {
+                return source.Custom(std::move(value));
+            }
+            FrameOperationResult Export(GraphBufferExport value) override
+            {
+                return source.Export(value);
+            }
+            FrameOperationResult Export(GraphImageHandle value) override
+            {
+                return source.Export(value);
+            }
+            std::variant<FrameError, GraphBufferHandle>
+            ImportBuffer(BufferPtr buffer, CopyBufferState initial, CopyBufferState final, bool initialized) override
+            {
+                return source.ImportBuffer(std::move(buffer), initial, final, initialized);
+            }
+            std::variant<FrameError, FramePersistentImage> CreatePersistentImage(const Image::Descriptor &value) override
+            {
+                return source.CreatePersistentImage(value);
+            }
+            std::variant<FrameError, FrameImportedImage> ImportPersistentImage(const FramePersistentImage &value) override
+            {
+                return source.ImportPersistentImage(value);
+            }
+            FrameOperationResult CollectImageStatistics(FrameImageStatisticsRequest request) override
+            {
+                return source.CollectImageStatistics(std::move(request));
+            }
+
+        private:
+            FrameGraphBuildContext &source;
+            SurfaceTransform        transform;
+            API                     backend;
+        };
+
+    public:
+        MappedSceneFeature(std::shared_ptr<IFrameGraphFeature> source, API backend) : source(std::move(source)), backend(backend)
+        {
+        }
+        Name GetName() const override
+        {
+            return source->GetName();
+        }
+        std::optional<RendererError> Validate(const FrameExtensionPayload &payload) const override
+        {
+            return source->Validate(payload);
+        }
+        FrameOperationResult Prepare(FrameFeaturePrepareContext &context) override
+        {
+            return source->Prepare(context);
+        }
+        FrameOperationResult BuildView(FrameGraphBuildContext &context, const PreparedViewData &view) override
+        {
+            Context mapped(context, transform, backend);
+            return source->BuildView(mapped, view);
+        }
+        FrameOperationResult BuildFrame(FrameGraphBuildContext &context, const FrameExtensionPayload &payload) override
+        {
+            Context mapped(context, transform, backend);
+            return source->BuildFrame(mapped, payload);
+        }
+        void OnFrameSubmitted(uint64_t sequence) override
+        {
+            source->OnFrameSubmitted(sequence);
+        }
+        void OnFrameDiscarded(uint64_t sequence) override
+        {
+            source->OnFrameDiscarded(sequence);
+        }
+        void OnViewDestroyed(ViewId view) override
+        {
+            source->OnViewDestroyed(view);
+        }
+        void OnSceneDestroyed(SceneId scene) override
+        {
+            source->OnSceneDestroyed(scene);
+        }
+        void OnEnabledChanged(bool enabled) override
+        {
+            source->OnEnabledChanged(enabled);
+        }
+        void OnRetired() override
+        {
+            source->OnRetired();
+        }
+        bool SupportsSceneExtensions() const override
+        {
+            return source->SupportsSceneExtensions();
+        }
+        SurfaceTransform transform = SurfaceTransform::IDENTITY;
+
+    private:
+        std::shared_ptr<IFrameGraphFeature> source;
+        API                                 backend;
+    };
+
+    class NativeTsaaMeasureFeature final : public IFrameGraphFeature {
+    public:
+        struct RasterCounts {
+            uint64_t commands = 0, instances = 0;
+        };
+        struct Observation {
+            uint64_t     sequence      = 0;
+            size_t       preparedDraws = 0;
+            Extent2D     extent;
+            BufferPtr    capture;
+            RasterCounts opaque, motion;
+        };
+
+    private:
+        static FrameBuildInputs ConsumerInputs(const FrameBuildInputs &source, Name feature)
+        {
+            // CPU preparation has consumed the original flag; only the scene consumer's immutable copy is normalized.
+            auto inputs = source;
+            auto frame  = std::make_shared<PreparedFrame>(*source.prepared);
+            for (auto &payload : frame->extensions)
+                if (payload.feature == feature)
+                    payload.conservativeRasterVisibility = true;
+            inputs.prepared = std::move(frame);
+            return inputs;
+        }
+        class PrepareContext final : public FrameFeaturePrepareContext {
+        public:
+            PrepareContext(FrameFeaturePrepareContext &source, Name feature) : source(source), inputs(ConsumerInputs(source.GetInputs(), feature))
+            {
+            }
+            RendererInfo GetRendererInfo() const override
+            {
+                return source.GetRendererInfo();
+            }
+            const FrameBuildInputs &GetInputs() const override
+            {
+                return inputs;
+            }
+            std::variant<FrameError, ShaderPtr> CreateShader(const RenderTechniqueData &value) override
+            {
+                return source.CreateShader(value);
+            }
+            std::variant<FrameError, BufferPtr> CreatePersistentBuffer(const Buffer::Descriptor &value) override
+            {
+                return source.CreatePersistentBuffer(value);
+            }
+
+        private:
+            FrameFeaturePrepareContext &source;
+            FrameBuildInputs            inputs;
+        };
+        class Context final : public FrameGraphBuildContext {
+        public:
+            Context(FrameGraphBuildContext &source, Device &device, Observation &observation, bool captureEnabled, Name feature)
+                : source(source)
+                , device(device)
+                , observation(observation)
+                , captureEnabled(captureEnabled)
+                , inputs(ConsumerInputs(source.GetInputs(), feature))
+            {
+            }
+            const FrameBuildInputs &GetInputs() const override
+            {
+                return inputs;
+            }
+            std::optional<FrameRenderTarget> GetOutput(ViewportId id) const override
+            {
+                return source.GetOutput(id);
+            }
+            std::optional<GraphImageHandle> ResolveViewOutput(ViewOutputRef value) const override
+            {
+                return source.ResolveViewOutput(value);
+            }
+            std::optional<GraphImageHandle> ResolveImage(const RenderResourceKey &value) const override
+            {
+                return source.ResolveImage(value);
+            }
+            std::variant<FrameError, ShaderPtr> CreateShader(const RenderTechniqueData &value) override
+            {
+                return source.CreateShader(value);
+            }
+            std::variant<FrameError, SamplerPtr> CreateSampler(const Sampler::Descriptor &value) override
+            {
+                return source.CreateSampler(value);
+            }
+            std::variant<FrameError, RasterBufferRange> Upload(std::span<const std::byte> value, BufferUsageFlags usage) override
+            {
+                return source.Upload(value, usage);
+            }
+            std::variant<FrameError, RasterUniformBinding>
+            WriteUniform(uint32_t set, uint32_t binding, std::span<const std::byte> value, ShaderResourceType type) override
+            {
+                return source.WriteUniform(set, binding, value, type);
+            }
+            std::variant<FrameError, std::vector<ResolvedRasterDraw>>
+            ResolveDraws(Name tag, Rect2D scissor, PreparedDrawList list, const ShaderVariant *pipeline) override
+            {
+                return source.ResolveDraws(tag, scissor, list, pipeline);
+            }
+            std::variant<FrameError, GraphBufferHandle> CreateBuffer(const Buffer::Descriptor &value) override
+            {
+                return source.CreateBuffer(value);
+            }
+            std::variant<FrameError, GraphImageHandle> CreateImage(const Image::Descriptor &value) override
+            {
+                return source.CreateImage(value);
+            }
+            FrameOperationResult Copy(BufferCopyPass value) override
+            {
+                return source.Copy(std::move(value));
+            }
+            FrameOperationResult Copy(BufferImageCopyPass value) override
+            {
+                return source.Copy(std::move(value));
+            }
+            FrameOperationResult Raster(FrameRasterPass value) override
+            {
+                RasterCounts *counts = value.profileLabel == "scene.opaque"        ? &observation.opaque
+                                       : value.profileLabel == "scene.tsaa.motion" ? &observation.motion
+                                                                                   : nullptr;
+                RasterCounts  next;
+                if (counts)
+                    for (const auto &draw : value.draws) {
+                        if (draw.indirect)
+                            return FrameError{FrameErrorCode::UNSUPPORTED, "Native XY benchmark requires direct raster commands"};
+                        const auto instances = draw.indexed ? draw.indexed->command.instanceCount : draw.command.instanceCount;
+                        const auto vertices  = draw.indexed ? draw.indexed->command.indexCount : draw.command.vertexCount;
+                        if (!instances || !vertices)
+                            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Native XY benchmark received an empty raster command"};
+                        ++next.commands;
+                        next.instances += instances;
+                    }
+                auto result = source.Raster(std::move(value));
+                if (counts && !std::holds_alternative<FrameError>(result)) {
+                    counts->commands += next.commands;
+                    counts->instances += next.instances;
+                }
+                return result;
+            }
+            FrameOperationResult Fullscreen(FrameRasterPass value) override
+            {
+                if (!captureEnabled || value.profileLabel != "scene.tonemap")
+                    return source.Fullscreen(std::move(value));
+                const auto extent   = observation.extent;
+                auto      &capture  = observation.capture;
+                auto       mirror   = value;
+                auto       rendered = source.Fullscreen(std::move(value));
+                if (std::holds_alternative<FrameError>(rendered))
+                    return rendered;
+                Image::Descriptor image;
+                image.format = PixelFormat::RGBA8_UNORM;
+                image.extent = {extent.width, extent.height, 1};
+                image.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
+                auto created = source.CreateImage(image);
+                if (const auto *error = std::get_if<FrameError>(&created))
+                    return *error;
+                mirror.color        = std::get<GraphImageHandle>(created);
+                mirror.profileLabel = "test.tsaa.native.output.capture";
+                rendered            = source.Fullscreen(std::move(mirror));
+                if (std::holds_alternative<FrameError>(rendered))
+                    return rendered;
+                Buffer::Descriptor buffer;
+                buffer.size   = uint64_t(extent.width) * extent.height * 4;
+                buffer.usage  = BufferUsageFlagBit::TRANSFER_DST;
+                buffer.memory = device.GetAPI() == API::DX12 ? MemoryType::GPU_TO_CPU : MemoryType::CPU_ONLY;
+                capture       = BufferPtr(device.CreateBuffer(buffer));
+                if (!capture)
+                    return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Native comparison capture allocation failed"};
+                auto imported = source.ImportBuffer(capture, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false);
+                if (const auto *error = std::get_if<FrameError>(&imported))
+                    return *error;
+                BufferImageCopyPass copy;
+                copy.buffer             = std::get<GraphBufferHandle>(imported);
+                copy.image              = std::get<GraphImageHandle>(created);
+                copy.direction          = ImageCopyDirection::IMAGE_TO_BUFFER;
+                copy.region.subRange    = {0, 0, 1, AspectFlagBit::COLOR_BIT};
+                copy.region.imageExtent = {extent.width, extent.height, 1};
+                copy.sideEffect         = true;
+                return source.Copy(copy);
+            }
+            FrameOperationResult Compute(FrameComputePass value) override
+            {
+                return source.Compute(std::move(value));
+            }
+            FrameOperationResult Custom(FrameCustomPass value) override
+            {
+                return source.Custom(std::move(value));
+            }
+            FrameOperationResult Export(GraphBufferExport value) override
+            {
+                return source.Export(value);
+            }
+            FrameOperationResult Export(GraphImageHandle value) override
+            {
+                return source.Export(value);
+            }
+            std::variant<FrameError, GraphBufferHandle>
+            ImportBuffer(BufferPtr buffer, CopyBufferState initial, CopyBufferState final, bool initialized) override
+            {
+                return source.ImportBuffer(std::move(buffer), initial, final, initialized);
+            }
+            std::variant<FrameError, FramePersistentImage> CreatePersistentImage(const Image::Descriptor &value) override
+            {
+                return source.CreatePersistentImage(value);
+            }
+            std::variant<FrameError, FrameImportedImage> ImportPersistentImage(const FramePersistentImage &value) override
+            {
+                return source.ImportPersistentImage(value);
+            }
+            FrameOperationResult CollectImageStatistics(FrameImageStatisticsRequest request) override
+            {
+                return source.CollectImageStatistics(std::move(request));
+            }
+
+            std::variant<FrameError, FrameBindingGroupUse>
+            MaterializeParameters(ShaderPtr shader, uint32_t set, const ShaderParameterTransactionState &state, RasterBindingDraft resources) override
+            {
+                return source.MaterializeParameters(std::move(shader), set, state, std::move(resources));
+            }
+
+        private:
+            FrameGraphBuildContext &source;
+            Device                 &device;
+            Observation            &observation;
+            bool                    captureEnabled;
+            FrameBuildInputs        inputs;
+        };
+
+    public:
+        NativeTsaaMeasureFeature(std::shared_ptr<IFrameGraphFeature> source, Device &device) : source(std::move(source)), device(device)
+        {
+        }
+        Name GetName() const override
+        {
+            return source->GetName();
+        }
+        std::optional<RendererError> Validate(const FrameExtensionPayload &payload) const override
+        {
+            // This fixture alone varies preparation coverage while retaining the production TSAA settings checks.
+            auto checked                         = payload;
+            checked.conservativeRasterVisibility = true;
+            return source->Validate(checked);
+        }
+        FrameOperationResult Prepare(FrameFeaturePrepareContext &context) override
+        {
+            PrepareContext consumer(context, source->GetName());
+            return source->Prepare(consumer);
+        }
+        FrameOperationResult BuildView(FrameGraphBuildContext &context, const PreparedViewData &view) override
+        {
+            const auto target = context.GetOutput(view.view.output);
+            if (!target)
+                return FrameError{FrameErrorCode::INVALID_STATE, "Native benchmark requires an acquired output"};
+            Observation next{context.GetInputs().prepared->packetSequence, view.draws.size(), target->output.extent};
+            Context     measured(context, device, next, capture.load(), source->GetName());
+            const auto  result = source->BuildView(measured, view);
+            if (std::holds_alternative<FrameError>(result))
+                return result;
+            std::lock_guard lock(mutex);
+            observation = std::move(next);
+            return result;
+        }
+        FrameOperationResult BuildFrame(FrameGraphBuildContext &context, const FrameExtensionPayload &payload) override
+        {
+            Observation frame;
+            Context     consumer(context, device, frame, false, source->GetName());
+            auto        checked                  = payload;
+            checked.conservativeRasterVisibility = true;
+            return source->BuildFrame(consumer, checked);
+        }
+        void OnFrameSubmitted(uint64_t sequence) override
+        {
+            source->OnFrameSubmitted(sequence);
+        }
+        void OnFrameDiscarded(uint64_t sequence) override
+        {
+            source->OnFrameDiscarded(sequence);
+        }
+        void OnViewDestroyed(ViewId view) override
+        {
+            source->OnViewDestroyed(view);
+        }
+        void OnSceneDestroyed(SceneId scene) override
+        {
+            source->OnSceneDestroyed(scene);
+        }
+        void OnEnabledChanged(bool enabled) override
+        {
+            source->OnEnabledChanged(enabled);
+        }
+        void OnRetired() override
+        {
+            source->OnRetired();
+            std::lock_guard lock(mutex);
+            observation = {};
+        }
+        bool SupportsSceneExtensions() const override
+        {
+            return source->SupportsSceneExtensions();
+        }
+        Observation Read() const
+        {
+            std::lock_guard lock(mutex);
+            return observation;
+        }
+        std::atomic_bool capture = false;
+
+    private:
+        std::shared_ptr<IFrameGraphFeature> source;
+        Device                             &device;
+        mutable std::mutex                  mutex;
+        Observation                         observation;
+    };
+
+    class PersistentLifetimeFeature final : public IFrameGraphFeature {
+    public:
+        explicit PersistentLifetimeFeature(Device &device) : queue(device.GetQueue(QueueType::GRAPHICS))
+        {
+            sky::aurora::Semaphore::Descriptor descriptor;
+            descriptor.type = SemaphoreType::TIMELINE;
+            gate            = device.CreateSema(descriptor);
+        }
+        Name GetName() const override
+        {
+            return Name("test.persistent.lifetime");
+        }
+        bool HoldGpu(uint64_t value)
+        {
+            std::lock_guard lock(gateMutex);
+            if (!gate)
+                return false;
+            gateValue = value;
+            SubmitInfo submit;
+            submit.waitSemaphores = {{gate.Get(), value, PipelineStageBit::TOP}};
+            return queue->TrySubmit(submit).status == QueueSubmitStatus::ACCEPTED;
+        }
+        void ReleaseGpu(uint64_t value = UINT64_MAX)
+        {
+            std::lock_guard lock(gateMutex);
+            const auto      signal = value == UINT64_MAX ? gateValue : value;
+            if (gate && gate->GetCurrentValue() < signal)
+                gate->Signal(signal);
+        }
+        FrameOperationResult BuildFrame(FrameGraphBuildContext &context, const FrameExtensionPayload &) override
+        {
+            coordinator = std::this_thread::get_id();
+            if (!image || (!readOnly && image->HasBorrowers())) {
+                Image::Descriptor descriptor;
+                descriptor.extent = {8, 8, 1};
+                descriptor.format = PixelFormat::RGBA16_SFLOAT;
+                descriptor.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::SAMPLED;
+                auto created      = context.CreatePersistentImage(descriptor);
+                if (const auto *error = std::get_if<FrameError>(&created))
+                    return *error;
+                image = std::get<FramePersistentImage>(std::move(created));
+                ++allocations;
+            }
+            const auto imported = context.ImportPersistentImage(*image);
+            if (const auto *error = std::get_if<FrameError>(&imported))
+                return *error;
+            const auto handle = std::get<FrameImportedImage>(imported).image;
+            if (!readOnly) {
+                FrameRasterPass clear;
+                clear.color        = handle;
+                const auto cleared = context.Raster(std::move(clear));
+                if (const auto *error = std::get_if<FrameError>(&cleared))
+                    return *error;
+            }
+            if (!retainPose)
+                return context.Export(handle);
+            auto pose = retainedPose.lock();
+            if (!readOnly) {
+                auto current = std::make_shared<RenderSkinningData>();
+                current->matrices.assign(128, RenderIdentityMatrix());
+                pose = std::move(current);
+            }
+            if (!pose)
+                return FrameError{FrameErrorCode::INVALID_STATE, "Reader requires the retained writer pose"};
+            retainedPose = pose;
+            class PoseEncoder final : public FrameCustomPassEncoder {
+            public:
+                explicit PoseEncoder(std::shared_ptr<const RenderSkinningData> pose) : pose(std::move(pose))
+                {
+                }
+                FrameOperationResult Encode(FrameCustomPassContext &) const noexcept override
+                {
+                    return FrameOperationComplete{};
+                }
+
+            private:
+                std::shared_ptr<const RenderSkinningData> pose;
+            };
+            FrameCustomPass retain;
+            retain.name       = "test.persistent.pose";
+            retain.encoder    = std::make_shared<PoseEncoder>(std::move(pose));
+            retain.sideEffect = true;
+            if (readOnly)
+                retain.images.push_back({0, 0, handle, {}, FrameAccessMode::READ, FrameImageBindingKind::SAMPLED});
+            const auto retained = context.Custom(std::move(retain));
+            if (const auto *error = std::get_if<FrameError>(&retained))
+                return *error;
+            return context.Export(handle);
+        }
+        void OnFrameSubmitted(uint64_t sequence) override
+        {
+            submitted = sequence;
+        }
+        void OnFrameDiscarded(uint64_t sequence) override
+        {
+            discardedAfterDrain = exited.load();
+            ++discardCount;
+            discarded = sequence;
+        }
+        void OnRetired() override
+        {
+            borrowedAtRetirement = image && image->HasBorrowers();
+            image.reset();
+            std::lock_guard lock(gateMutex);
+            gate = nullptr;
+            ++retired;
+        }
+        std::optional<FramePersistentImage>     image;
+        std::weak_ptr<const RenderSkinningData> retainedPose;
+        std::atomic_uint64_t                    submitted = 0, discarded = 0;
+        std::atomic_uint32_t                    allocations = 0, retired = 0, discardCount = 0;
+        std::atomic_bool                        readOnly = false, blockEncoding = false, entered = false, exited = false;
+        std::atomic_bool                        discardedAfterDrain = false, borrowedAtRetirement = false;
+        std::thread::id                         coordinator;
+        bool                                    retainPose = true;
+
+    private:
+        Queue       *queue;
+        SemaphorePtr gate;
+        uint64_t     gateValue = 0;
+        std::mutex   gateMutex;
+    };
+
+    struct WorkerEncodingGate {
+        WorkerEncodingGate(Device &device, PersistentLifetimeFeature &probe) : owner(&device), probe(probe)
+        {
+            active = this;
+            if (device.GetAPI() == API::VULKAN) {
+                vk                     = &const_cast<VulkanDeviceFunctions &>(static_cast<VulkanDevice &>(device).GetDeviceFn());
+                savedVk                = vk->vkEndCommandBuffer;
+                vk->vkEndCommandBuffer = [](VkCommandBuffer command) -> VkResult {
+                    const auto gated  = active->WaitForRelease();
+                    const auto result = active->savedVk(command);
+                    if (gated)
+                        active->probe.exited = true;
+                    return result;
+                };
+            } else {
+                dx            = &const_cast<D3D12Functions &>(static_cast<D3D12Device &>(device).GetFunctions());
+                savedDx       = dx->closeList;
+                dx->closeList = [](ID3D12GraphicsCommandList *command) -> HRESULT {
+                    const auto gated  = active->WaitForRelease();
+                    const auto result = active->savedDx(command);
+                    if (gated)
+                        active->probe.exited = true;
+                    return result;
+                };
+            }
+        }
+        bool WaitForRelease()
+        {
+            if (!probe.blockEncoding.load() || std::this_thread::get_id() == probe.coordinator)
+                return false;
+            probe.entered = true;
+            while (probe.blockEncoding.load())
+                std::this_thread::sleep_for(1ms);
+            return true;
+        }
+        ~WorkerEncodingGate()
+        {
+            if (Instance::Get()->GetDevice() == owner) {
+                if (vk)
+                    vk->vkEndCommandBuffer = savedVk;
+                if (dx)
+                    dx->closeList = savedDx;
+            }
+            active = nullptr;
+        }
+        static inline WorkerEncodingGate *active = nullptr;
+        Device                           *owner;
+        PersistentLifetimeFeature        &probe;
+        VulkanDeviceFunctions            *vk            = nullptr;
+        PFN_vkEndCommandBuffer            savedVk       = nullptr;
+        D3D12Functions                   *dx            = nullptr;
+        HRESULT (*savedDx)(ID3D12GraphicsCommandList *) = nullptr;
+    };
+
+    struct CompletionFault {
+        explicit CompletionFault(Device &device) : owner(&device)
+        {
+            active = this;
+            if (device.GetAPI() == API::VULKAN) {
+                vk                   = &const_cast<VulkanDeviceFunctions &>(static_cast<VulkanDevice &>(device).GetDeviceFn());
+                savedVk              = vk->vkGetFenceStatus;
+                vk->vkGetFenceStatus = [](VkDevice device, VkFence fence) -> VkResult {
+                    return active->armed.exchange(false) ? VK_ERROR_DEVICE_LOST : active->savedVk(device, fence);
+                };
+            } else {
+                dx            = &const_cast<D3D12Functions &>(static_cast<D3D12Device &>(device).GetFunctions());
+                savedDx       = dx->completed;
+                dx->completed = [](ID3D12Fence *fence) -> UINT64 { return active->armed.exchange(false) ? UINT64_MAX : active->savedDx(fence); };
+            }
+        }
+        ~CompletionFault()
+        {
+            if (Instance::Get()->GetDevice() == owner) {
+                if (vk)
+                    vk->vkGetFenceStatus = savedVk;
+                if (dx)
+                    dx->completed = savedDx;
+            }
+            active = nullptr;
+        }
+        static inline CompletionFault *active = nullptr;
+        Device                        *owner;
+        std::atomic_bool               armed   = false;
+        VulkanDeviceFunctions         *vk      = nullptr;
+        PFN_vkGetFenceStatus           savedVk = nullptr;
+        D3D12Functions                *dx      = nullptr;
+        UINT64 (*savedDx)(ID3D12Fence *)       = nullptr;
+    };
+
     struct RotatedSurfaceProbe {
         RotatedSurfaceProbe(VulkanDevice &device, std::function<void()> stop)
             : owner(&device)
@@ -372,8 +1225,9 @@ namespace {
                 const auto result = active->savedCaps(gpu, surface, caps);
                 if (result == VK_SUCCESS) {
                     active->nativeTransform = caps->currentTransform;
-                    caps->supportedTransforms |= VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR;
-                    caps->currentTransform = VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR;
+                    const auto transform    = active->forcedTransform.load();
+                    caps->supportedTransforms |= transform;
+                    caps->currentTransform = transform;
                 }
                 return result;
             };
@@ -401,6 +1255,7 @@ namespace {
         PFN_vkCreateSwapchainKHR                      savedCreate;
         std::function<void()>                         stop;
         VkSurfaceTransformFlagBitsKHR                 nativeTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+        std::atomic<VkSurfaceTransformFlagBitsKHR>    forcedTransform = VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR;
         static inline RotatedSurfaceProbe            *active          = nullptr;
     };
     constexpr SceneId    scene{0, 1};
@@ -414,8 +1269,9 @@ namespace {
             info.vulkan.dynamicRendering = GetParam() != 1;
             info.prepareWorkers          = 3;
             info.encodeWorkers           = 3;
-            info.enableValidation        = true;
-            provider                     = CreateRendererProvider();
+            info.enableValidation =
+                !std::string_view(testing::UnitTest::GetInstance()->current_test_info()->name()).starts_with("TsaaNativeConservativeXyPerformance/");
+            provider = CreateRendererProvider();
             Create();
         }
         void Create()
@@ -3807,6 +4663,127 @@ TEST_P(RendererRuntimeTest, DeviceLossDrainsAcceptedPacketsAndAllowsAReplacement
     Complete(sequence);
 }
 
+TEST_P(RendererRuntimeTest, PersistentImageAndPoseBorrowersOutliveWriterUntilReaderCompletes)
+{
+    auto      probe = std::make_shared<PersistentLifetimeFeature>(*Instance::Get()->GetDevice());
+    ScopeExit release{[&] { probe->ReleaseGpu(); }};
+    ASSERT_TRUE(probe->HoldGpu(1));
+    auto writer = Packet();
+    writer->featureCommands.push_back(RegisterRenderFeature{{0, 1}, probe->GetName(), probe});
+    writer->extensions.push_back({probe->GetName()});
+    const auto writerSequence = sequence;
+    Submit(std::move(writer));
+    ASSERT_TRUE(Until([&] { return probe->submitted == writerSequence; }));
+    ASSERT_TRUE(probe->image);
+    EXPECT_TRUE(probe->image->HasBorrowers());
+    EXPECT_FALSE(probe->retainedPose.expired());
+    EXPECT_FALSE(Find<FrameCompleted>());
+    EXPECT_EQ(probe->allocations, 1u);
+
+    ASSERT_TRUE(probe->HoldGpu(2));
+    probe->readOnly = true;
+    auto reader     = Packet();
+    reader->extensions.push_back({probe->GetName()});
+    const auto readerSequence = sequence;
+    Submit(std::move(reader));
+    ASSERT_TRUE(Until([&] { return probe->submitted == readerSequence; }));
+    probe->ReleaseGpu(1);
+    Complete(writerSequence);
+    EXPECT_TRUE(probe->image->HasBorrowers());
+    EXPECT_FALSE(probe->retainedPose.expired());
+    EXPECT_FALSE(std::any_of(events.begin(), events.end(), [&](const auto &event) {
+        const auto *completed = std::get_if<FrameCompleted>(&event);
+        return completed && completed->sequence == readerSequence;
+    }));
+    probe->ReleaseGpu(2);
+    Complete(readerSequence);
+    EXPECT_FALSE(probe->image->HasBorrowers());
+    EXPECT_TRUE(probe->retainedPose.expired());
+
+    ASSERT_TRUE(probe->HoldGpu(3));
+    probe->readOnly = false;
+    auto reuse      = Packet();
+    reuse->extensions.push_back({probe->GetName()});
+    Submit(std::move(reuse));
+    ASSERT_TRUE(Until([&] { return probe->submitted == sequence; }));
+    EXPECT_EQ(probe->allocations, 1u);
+    renderer->RequestShutdown();
+    EXPECT_FALSE(Until([&] { return Find<RendererStopped>() != nullptr; }, 50ms));
+    EXPECT_EQ(probe->retired, 0u);
+    EXPECT_TRUE(probe->image->HasBorrowers());
+    EXPECT_FALSE(probe->retainedPose.expired());
+    probe->ReleaseGpu(3);
+    Complete(sequence);
+    ASSERT_TRUE(Until([&] { return Find<RendererStopped>() != nullptr; }));
+    EXPECT_EQ(probe->retired, 1u);
+    EXPECT_FALSE(probe->borrowedAtRetirement);
+    EXPECT_TRUE(probe->retainedPose.expired());
+}
+
+TEST_P(RendererRuntimeTest, TerminalCompletionFailureCancelsEncodingBeforeDiscardAndRetirement)
+{
+    auto initial = Scene();
+    AddMesh(*initial);
+    Submit(std::move(initial));
+    Complete(sequence);
+    events.clear();
+    auto probe        = std::make_shared<PersistentLifetimeFeature>(*Instance::Get()->GetDevice());
+    probe->retainPose = false;
+    WorkerEncodingGate gate(*Instance::Get()->GetDevice(), *probe);
+    CompletionFault    fault(*Instance::Get()->GetDevice());
+    ScopeExit          release{[&] {
+        probe->blockEncoding = false;
+        probe->ReleaseGpu();
+        renderer->RequestShutdown();
+        EXPECT_TRUE(Until([&] { return Find<RendererStopped>() != nullptr; }));
+    }};
+    ASSERT_TRUE(probe->HoldGpu(1));
+    auto accepted = Packet();
+    accepted->featureCommands.push_back(RegisterRenderFeature{{0, 1}, probe->GetName(), probe});
+    accepted->extensions.push_back({probe->GetName()});
+    const auto acceptedSequence = sequence;
+    Submit(std::move(accepted));
+    ASSERT_TRUE(Until([&] { return probe->submitted == acceptedSequence; }));
+    probe->entered       = false;
+    probe->exited        = false;
+    probe->blockEncoding = true;
+    auto cancelled       = Packet();
+    cancelled->extensions.push_back({probe->GetName()});
+    const auto cancelledSequence = sequence;
+    Submit(std::move(cancelled));
+    ASSERT_TRUE(Until([&] { return probe->entered.load(); }));
+    ASSERT_TRUE(probe->image);
+    EXPECT_TRUE(probe->image->HasBorrowers());
+    fault.armed = true;
+    ASSERT_TRUE(Until([&] { return Find<RendererFailure>() != nullptr; }));
+    EXPECT_EQ(Find<RendererFailure>()->packetSequence, acceptedSequence);
+    EXPECT_EQ(Find<RendererFailure>()->error.code, RendererErrorCode::DEVICE_LOST);
+    EXPECT_EQ(probe->submitted, acceptedSequence);
+    EXPECT_EQ(probe->discardCount, 0u);
+    EXPECT_EQ(probe->retired, 0u);
+    EXPECT_TRUE(probe->image->HasBorrowers());
+    EXPECT_FALSE(Find<RendererStopped>());
+    probe->blockEncoding = false;
+    ASSERT_TRUE(Until([&] { return probe->discarded == cancelledSequence; }));
+    EXPECT_TRUE(probe->discardedAfterDrain);
+    EXPECT_EQ(probe->discardCount, 1u);
+    EXPECT_EQ(probe->submitted, acceptedSequence);
+    EXPECT_FALSE(probe->image->HasBorrowers());
+    EXPECT_EQ(probe->retired, 0u);
+    probe->ReleaseGpu();
+    ASSERT_TRUE(Until([&] { return Find<RendererStopped>() != nullptr; }));
+    EXPECT_EQ(probe->retired, 1u);
+    EXPECT_FALSE(probe->borrowedAtRetirement);
+    EXPECT_FALSE(Find<FrameCompleted>());
+    for (const auto target : {acceptedSequence, cancelledSequence})
+        EXPECT_EQ(std::count_if(events.begin(), events.end(),
+                                [&](const auto &event) {
+                                    const auto *failure = std::get_if<RendererFailure>(&event);
+                                    return failure && failure->packetSequence == target;
+                                }),
+                  1);
+}
+
 INSTANTIATE_TEST_SUITE_P(Windows, RendererRuntimeTest, testing::Values(0u, 1u, 2u));
 
 TEST_P(RendererRuntimeTest, B14OwnedAtlasRevisionsRoundedClippingAndRelease)
@@ -4874,4 +5851,1483 @@ TEST_P(RendererRuntimeTest, SharedTextureBindingsPinExactAssetVersionsAcrossUplo
     Pixel(initial, viewport, 4, 4, {255, 0, 0});
     Pixel(sequence, viewport, 4, 4, {255, 0, 0});
     Pixel(sequence, other, 4, 4, {0, 0, 255});
+}
+
+TEST_P(RendererRuntimeTest, TsaaAcceptedHistoryCutResizeAndMissingMotion)
+{
+    Stop();
+    events.clear();
+    info.inflightFrames    = 8;
+    info.gpuProfiling      = true;
+    info.maxPendingPackets = 16;
+    Create();
+    ASSERT_EQ(renderer->GetInfo().inflightFrames, 8u);
+    struct CompilerScope {
+        ShaderCompilerSlang compiler;
+        IShaderCompiler    *previous = ShaderCompilerFactory::Get().GetCompiler();
+        CompilerScope()
+        {
+            ShaderCompilerFactory::Get().Register(&compiler);
+        }
+        ~CompilerScope()
+        {
+            ShaderCompilerFactory::Get().Register(previous);
+        }
+    } compiler;
+    ShaderFileSystem files;
+    ASSERT_TRUE(LoadTestShaderSources(files));
+    auto opaque =
+        CompileShaderTechnique(files, info.backend, {{"aurora/materials/Unlit.slang", "VSMain"}, {"aurora/materials/Unlit.slang", "FSMain"}});
+    auto motion =
+        CompileShaderTechnique(files, info.backend, {{"aurora/materials/Motion.slang", "VSMain"}, {"aurora/materials/Motion.slang", "FSMain"}});
+    ASSERT_TRUE(std::holds_alternative<RenderTechniqueData>(opaque));
+    ASSERT_TRUE(std::holds_alternative<RenderTechniqueData>(motion));
+    auto opaqueProgram                       = std::get<RenderTechniqueData>(opaque);
+    opaqueProgram.depth                      = {true, true, CompareOp::LESS_OR_EQUAL};
+    auto material                            = Material();
+    material.material                        = TestSceneMaterial(opaqueProgram, {1, 1, 1, 1});
+    auto motionTechnique                     = material.material->techniques.front();
+    motionTechnique.tag                      = Name("motion");
+    motionTechnique.program                  = std::get<RenderTechniqueData>(motion);
+    motionTechnique.program.parameterAliases = material.material->techniques.front().program.parameterAliases;
+    motionTechnique.program.depth            = {true, false, CompareOp::EQUAL};
+    material.material->techniques.push_back(std::move(motionTechnique));
+    auto initial   = Scene();
+    auto lifecycle = std::make_shared<LifecycleFaultFeature>();
+    initial->featureCommands.push_back(RegisterRenderFeature{{62, 1}, lifecycle->GetName(), lifecycle});
+    RenderEntityDesc object;
+    object.mesh        = {Key(1201), 1};
+    object.material    = {material.resource, 1};
+    object.world.v[14] = .5f;
+    initial->commands.emplace_back(CreateRenderEntity{{scene, {0, 1}}, object});
+    initial->commands.emplace_back(ResourceCpuReady{Mesh()});
+    initial->commands.emplace_back(ResourceCpuReady{material});
+    Submit(std::move(initial));
+    Complete(sequence, 60s);
+    SceneViewSettings settings;
+    settings.hdr             = 1;
+    settings.tsaa.mode       = SceneTsaaMode::TSAA;
+    settings.tsaa.debug      = SceneTsaaDebug::HISTORY_WEIGHT;
+    settings.tsaa.statistics = true;
+    const auto sample        = [&](std::vector<RenderCommand> commands = {}) {
+        auto frame = Packet(std::move(commands));
+        frame->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+        frame->readbacks.push_back(viewport);
+        Submit(std::move(frame));
+        Complete(sequence, 60s);
+        if (Find<RendererFailure>() || !Until([&] { return Pixels(sequence, viewport) != nullptr; })) {
+            ADD_FAILURE() << "Missing TSAA readback";
+            return -1;
+        }
+        const auto *read = Pixels(sequence, viewport);
+        return int(read->bytes[(read->extent.height / 2 * read->extent.width + read->extent.width / 2) * 4]);
+    };
+    ASSERT_EQ(sample(), 0);
+    ASSERT_GT(sample(), 120);
+    ASSERT_GT(sample(), 120);
+    events.clear();
+    auto disabled      = settings;
+    disabled.tsaa.mode = SceneTsaaMode::NONE;
+    auto failed        = Packet();
+    failed->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, disabled));
+    const auto expectFailure = [&] {
+        ASSERT_TRUE(Until([&] { return Find<RendererFailure>() != nullptr; }, 60s));
+        EXPECT_FALSE(Pixels(sequence, viewport));
+        EXPECT_FALSE(std::ranges::any_of(events, [&](const auto &event) {
+            const auto *completed = std::get_if<FrameCompleted>(&event);
+            return completed && completed->sequence == sequence;
+        }));
+        EXPECT_EQ(renderer->GetState(), RendererState::RUNNING);
+        EXPECT_EQ(lifecycle->discarded, sequence);
+        EXPECT_NE(lifecycle->submitted, sequence);
+    };
+    if (info.backend == API::VULKAN) {
+        SubmitFault fault(*static_cast<VulkanDevice *>(Instance::Get()->GetDevice()));
+        Submit(std::move(failed));
+        expectFailure();
+        EXPECT_TRUE(fault.triggered);
+    } else {
+        EncodeFault fault(*Instance::Get()->GetDevice());
+        Submit(std::move(failed));
+        expectFailure();
+        EXPECT_TRUE(fault.triggered);
+    }
+    events.clear();
+    ASSERT_GT(sample(), 120);
+    for (const auto fault : {LifecycleFault::BUILD, LifecycleFault::COMPILE, LifecycleFault::ENCODE}) {
+        events.clear();
+        lifecycle->fault = fault;
+        auto rejected    = Packet();
+        rejected->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, disabled));
+        rejected->extensions.push_back({lifecycle->GetName()});
+        Submit(std::move(rejected));
+        expectFailure();
+        if (fault == LifecycleFault::COMPILE)
+            EXPECT_NE(Find<RendererFailure>()->error.message.find("frame=" + std::to_string(uint32_t(FrameErrorCode::COMPILE_FAILED))),
+                      std::string::npos);
+        lifecycle->fault = LifecycleFault::NONE;
+        events.clear();
+        ASSERT_GT(sample(), 120);
+    }
+    settings.exposure = 1;
+    ASSERT_GT(sample(), 120);
+    settings.exposure = 0;
+    for (uint32_t queued = 0; queued < 16; ++queued) {
+        auto frame = Packet();
+        frame->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+        frame->readbacks.push_back(viewport);
+        Submit(std::move(frame));
+    }
+    Complete(sequence, 60s);
+    ASSERT_FALSE(Find<RendererFailure>());
+    ASSERT_GT(sample(), 120);
+    ViewDesc camera;
+    camera.scene         = scene;
+    camera.output        = viewport;
+    camera.temporalReset = 1;
+    ASSERT_EQ(sample({UpdateView{view, camera, 1}}), 0);
+    ASSERT_GT(sample(), 120);
+    ASSERT_EQ(sample({ResizeViewport{viewport, {12, 10}, 1}}), 0);
+    ASSERT_GT(sample(), 120);
+    const ViewportId otherOutput{1, 1};
+    const ViewId     otherView{1, 1};
+    auto             otherCamera = camera;
+    otherCamera.output           = otherOutput;
+    auto twoViews                = Packet({CreateViewport{otherOutput, {ViewportKind::OFFSCREEN, {12, 10}}}, CreateView{otherView, otherCamera}});
+    twoViews->extensions = {SceneViewInput(Name("aurora.scene"), viewport, settings), SceneViewInput(Name("aurora.scene"), otherOutput, settings)};
+    twoViews->readbacks  = {viewport, otherOutput};
+    Submit(std::move(twoViews));
+    Complete(sequence, 60s);
+    ASSERT_TRUE(Pixels(sequence, otherOutput));
+    Pixel(sequence, otherOutput, 4, 4, {0, 0, 0});
+    const auto pair = [&](SceneTsaaDebug debugMode, SceneTsaaMode mode, bool readback) {
+        auto first          = settings;
+        first.tsaa.mode     = mode;
+        first.tsaa.debug    = debugMode;
+        auto second         = first;
+        second.tsaa.sharpen = 1;
+        auto frame          = Packet();
+        frame->extensions   = {SceneViewInput(Name("aurora.scene"), viewport, first), SceneViewInput(Name("aurora.scene"), otherOutput, second)};
+        if (readback)
+            frame->readbacks = {viewport, otherOutput};
+        Submit(std::move(frame));
+        Complete(sequence, 60s);
+    };
+    pair(SceneTsaaDebug::COMPOSITE, SceneTsaaMode::NONE, false);
+    for (uint32_t frame = 0; frame < 16; ++frame)
+        pair(SceneTsaaDebug::COMPOSITE, SceneTsaaMode::TSAA, frame == 15);
+    ASSERT_TRUE(Pixels(sequence, viewport));
+    ASSERT_TRUE(Pixels(sequence, otherOutput));
+    EXPECT_NE(Pixels(sequence, viewport)->bytes, Pixels(sequence, otherOutput)->bytes);
+    pair(SceneTsaaDebug::HISTORY_WEIGHT, SceneTsaaMode::TSAA, true);
+    ASSERT_TRUE(Pixels(sequence, viewport));
+    ASSERT_TRUE(Pixels(sequence, otherOutput));
+    EXPECT_EQ(Pixels(sequence, viewport)->bytes, Pixels(sequence, otherOutput)->bytes);
+
+    ASSERT_GT(sample(), 120);
+    auto remove = Packet({DestroyView{otherView}, DestroyViewport{otherOutput}});
+    remove->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+    Submit(std::move(remove));
+    Complete(sequence, 60s);
+    ASSERT_GT(sample(), 120);
+    settings.tsaa.debug  = SceneTsaaDebug::MOTION;
+    const int stationary = sample();
+    for (uint32_t phase = 0; phase < 8; ++phase)
+        EXPECT_NEAR(sample(), stationary, 1);
+    object.world.v[12] = .125f;
+    EXPECT_LT(sample({UpdateRenderEntity{{scene, {0, 1}}, object, 1}}), stationary - 20);
+    EXPECT_NEAR(sample(), stationary, 1);
+    object.world.v[12] = 0;
+    EXPECT_GT(sample({UpdateRenderEntity{{scene, {0, 1}}, object, 2}}), stationary + 10);
+    object.world.v[13] = .125f;
+    sample({UpdateRenderEntity{{scene, {0, 1}}, object, 3}});
+    ASSERT_TRUE(Pixels(sequence, viewport));
+    EXPECT_GT(Pixels(sequence, viewport)->bytes[(5 * 12 + 6) * 4 + 1], stationary + 10);
+    object.world.v[13] = 0;
+    sample({UpdateRenderEntity{{scene, {0, 1}}, object, 4}});
+    ASSERT_TRUE(Pixels(sequence, viewport));
+    EXPECT_LT(Pixels(sequence, viewport)->bytes[(5 * 12 + 6) * 4 + 1], stationary - 20);
+    settings.tsaa.debug = SceneTsaaDebug::HISTORY_WEIGHT;
+    ASSERT_GT(sample(), 120);
+    camera.view.v[12] = .125f;
+    ASSERT_GT(sample({UpdateView{view, camera, 2}}), 120);
+    camera.view.v[12]       = 0;
+    camera.depthMode        = RenderDepthMode::REVERSE;
+    camera.projection.v[10] = -1;
+    camera.projection.v[14] = 1;
+    ASSERT_EQ(sample({UpdateView{view, camera, 3}}), 0);
+    ASSERT_GT(sample(), 120);
+    settings.tsaa.debug = SceneTsaaDebug::MOTION;
+    for (uint32_t phase = 0; phase < 8; ++phase)
+        EXPECT_NEAR(sample(), stationary, 1);
+    settings.tsaa.debug     = SceneTsaaDebug::HISTORY_WEIGHT;
+    camera.depthMode        = RenderDepthMode::FORWARD;
+    camera.projection       = RenderIdentityMatrix();
+    camera.projection.v[10] = 1.f / .9f;
+    camera.projection.v[14] = -.1f / .9f;
+    camera.projection.v[11] = 1;
+    camera.projection.v[15] = 0;
+    ASSERT_EQ(sample({UpdateView{view, camera, 4}}), 0);
+    ASSERT_GT(sample(), 120);
+    settings.tsaa.debug = SceneTsaaDebug::COMPOSITE;
+    EXPECT_GT(sample(), 150) << "forward perspective color";
+    settings.tsaa.debug     = SceneTsaaDebug::HISTORY_WEIGHT;
+    camera.depthMode        = RenderDepthMode::REVERSE;
+    camera.projection.v[10] = -.1f / .9f;
+    camera.projection.v[14] = .1f / .9f;
+    ASSERT_EQ(sample({UpdateView{view, camera, 5}}), 0);
+    ASSERT_GT(sample(), 120);
+    settings.tsaa.debug = SceneTsaaDebug::RESET;
+    EXPECT_EQ(sample(), 0);
+    camera.temporalReset++;
+    sample({UpdateView{view, camera, 6}});
+    const auto &resetBytes = Pixels(sequence, viewport)->bytes;
+    EXPECT_EQ(resetBytes[(5 * 12 + 6) * 4], 0);
+    EXPECT_GT(resetBytes[(5 * 12 + 6) * 4 + 1], 150);
+    EXPECT_EQ(resetBytes[(5 * 12 + 6) * 4 + 2], 0);
+    EXPECT_EQ(sample(), 0);
+    settings.tsaa.debug = SceneTsaaDebug::JITTER_PHASE;
+    camera.temporalReset++;
+    EXPECT_EQ(sample({UpdateView{view, camera, 7}}), 0);
+    const int phaseOne = sample();
+    EXPECT_GT(phaseOne, 0);
+    auto minimized = Packet({ResizeViewport{viewport, {0, 0}, 2}});
+    minimized->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+    Submit(std::move(minimized));
+    Complete(sequence, 60s);
+    EXPECT_FALSE(Pixels(sequence, viewport));
+    events.clear();
+    auto duplicate = Packet({ResizeViewport{viewport, {12, 10}, 3}});
+    duplicate->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+    duplicate->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+    Submit(std::move(duplicate));
+    expectFailure();
+    EXPECT_NE(Find<RendererFailure>()->error.message.find("Duplicate scene view settings"), std::string::npos);
+    events.clear();
+    for (const auto fault : {LifecycleFault::BUILD, LifecycleFault::COMPILE, LifecycleFault::ENCODE}) {
+        lifecycle->fault = fault;
+        auto rejected    = Packet();
+        rejected->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+        rejected->extensions.push_back({lifecycle->GetName()});
+        Submit(std::move(rejected));
+        expectFailure();
+        lifecycle->fault = LifecycleFault::NONE;
+        events.clear();
+    }
+    events.clear();
+    auto failedPhase = Packet();
+    failedPhase->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+    if (info.backend == API::VULKAN) {
+        SubmitFault fault(*static_cast<VulkanDevice *>(Instance::Get()->GetDevice()));
+        Submit(std::move(failedPhase));
+        expectFailure();
+        EXPECT_TRUE(fault.triggered);
+    } else {
+        EncodeFault fault(*Instance::Get()->GetDevice());
+        Submit(std::move(failedPhase));
+        expectFailure();
+        EXPECT_TRUE(fault.triggered);
+    }
+    events.clear();
+    for (uint32_t phase = 2; phase < 8; ++phase)
+        EXPECT_GT(sample(), phaseOne);
+    EXPECT_EQ(sample(), 0);
+    settings.tsaa.debug = SceneTsaaDebug::HISTORY_WEIGHT;
+    settings.tsaa.debug = SceneTsaaDebug::COMPOSITE;
+    EXPECT_GT(sample(), 150);
+    settings.tsaa.debug = SceneTsaaDebug::HISTORY_WEIGHT;
+    for (uint64_t reset = 1; reset <= 8; ++reset) {
+        SCOPED_TRACE(reset);
+        object.properties.temporalReset = reset;
+        EXPECT_EQ(sample({UpdateRenderEntity{{scene, {0, 1}}, object, reset + 4}}), 0);
+        EXPECT_GT(sample(), 120);
+        EXPECT_GT(sample(), 120);
+    }
+    auto missing     = material;
+    missing.resource = Key(1202, 2);
+    missing.material->techniques.resize(1);
+    object.material = {missing.resource, 2};
+    ASSERT_EQ(sample({ResourceCpuReady{missing}, UpdateRenderEntity{{scene, {0, 1}}, object, 13}}), 0);
+    ASSERT_EQ(sample(), 0);
+    settings.tsaa.mode  = SceneTsaaMode::NONE;
+    settings.tsaa.debug = SceneTsaaDebug::COMPOSITE;
+    ASSERT_GT(sample(), 150);
+    const auto completed = std::ranges::find_if(events, [&](const auto &event) {
+        const auto *frame = std::get_if<FrameCompleted>(&event);
+        return frame && frame->sequence == sequence;
+    });
+    ASSERT_NE(completed, events.end());
+    const auto *profile = std::get_if<FrameGpuProfile>(&std::get<FrameCompleted>(*completed).gpuProfile);
+    ASSERT_TRUE(profile);
+    for (const auto &interval : profile->intervals)
+        EXPECT_FALSE(interval.label.starts_with("scene.tsaa."));
+    events.clear();
+    settings.tsaa.mode = SceneTsaaMode::TSAA;
+    auto uncertain     = Packet();
+    uncertain->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+    const auto discardedBefore = lifecycle->discardCount.load();
+    {
+        IndeterminateFault fault(*Instance::Get()->GetDevice());
+        Submit(std::move(uncertain));
+        ASSERT_TRUE(Until([&] { return Find<RendererStopped>() != nullptr; }, 60s));
+        EXPECT_TRUE(fault.triggered);
+        EXPECT_EQ(lifecycle->discarded, sequence);
+        EXPECT_EQ(lifecycle->discardCount, discardedBefore + 1);
+        EXPECT_NE(lifecycle->submitted, sequence);
+        EXPECT_EQ(lifecycle->retired, 1u);
+        EXPECT_FALSE(Find<FrameCompleted>());
+        EXPECT_FALSE(Find<ViewportReadback>());
+    }
+    Stop();
+}
+
+TEST_P(RendererRuntimeTest, TsaaViewReassignmentSurvivesOldSceneRetirementInTheSamePacket)
+{
+    ShaderCompilerSlang compiler;
+    auto               *previousCompiler = ShaderCompilerFactory::Get().GetCompiler();
+    ShaderCompilerFactory::Get().Register(&compiler);
+    ScopeExit         restoreCompiler{[&] { ShaderCompilerFactory::Get().Register(previousCompiler); }};
+    ScopeExit         stopRenderer{[&] { Stop(); }};
+    constexpr SceneId replacement{1, 1};
+    SceneViewSettings settings;
+    settings.hdr             = 1;
+    settings.tsaa.mode       = SceneTsaaMode::TSAA;
+    settings.tsaa.statistics = true;
+    const auto sample        = [&](std::unique_ptr<FramePacket> packet, uint64_t expectedPhase, bool hasHistory) {
+        packet->extensions = {SceneViewInput(Name("aurora.scene"), viewport, settings)};
+        packet->readbacks.clear();
+        Submit(std::move(packet));
+        Complete(sequence, 60s);
+        ASSERT_FALSE(Find<RendererFailure>());
+        const FrameImageStatistics *statistics = nullptr;
+        for (const auto &event : events)
+            if (const auto *completed = std::get_if<FrameCompleted>(&event); completed && completed->sequence == sequence)
+                for (const auto &entry : completed->imageStatistics)
+                    if (entry.feature == Name("scene.tsaa") && entry.view == view)
+                        statistics = &entry;
+        ASSERT_TRUE(statistics);
+        const auto phase = std::ranges::find_if(statistics->values, [](const auto &value) { return value.name == Name("phase"); });
+        ASSERT_NE(phase, statistics->values.end());
+        EXPECT_EQ(phase->value, expectedPhase);
+        if (hasHistory)
+            EXPECT_GT(statistics->channelSums[1], 0u);
+        else
+            EXPECT_EQ(statistics->channelSums[1], 0u);
+    };
+    auto initial = Scene();
+    initial->commands.emplace_back(CreateScene{replacement, {}});
+    ASSERT_NO_FATAL_FAILURE(sample(std::move(initial), 0, false));
+    ASSERT_NO_FATAL_FAILURE(sample(Packet(), 1, true));
+    ViewDesc camera;
+    camera.scene  = replacement;
+    camera.output = viewport;
+    // The new candidate is built before the old Scene's same-packet retirement callback.
+    ASSERT_NO_FATAL_FAILURE(sample(Packet({UpdateView{view, camera, 1}, DestroyScene{scene}}), 0, false));
+    ASSERT_TRUE(Until([&] {
+        const auto *retired = Find<SceneDestroyed>();
+        return retired && retired->scene == scene;
+    }));
+    ASSERT_NO_FATAL_FAILURE(sample(Packet(), 1, true));
+    ASSERT_NO_FATAL_FAILURE(sample(Packet(), 2, true));
+}
+
+TEST_P(RendererRuntimeTest, TsaaHdrConstantAndNonfiniteReferenceCases)
+{
+    struct CompilerScope {
+        ShaderCompilerSlang compiler;
+        IShaderCompiler    *previous = ShaderCompilerFactory::Get().GetCompiler();
+        CompilerScope()
+        {
+            ShaderCompilerFactory::Get().Register(&compiler);
+        }
+        ~CompilerScope()
+        {
+            ShaderCompilerFactory::Get().Register(previous);
+        }
+    } compiler;
+    ShaderFileSystem files;
+    ASSERT_TRUE(LoadTestShaderSources(files));
+    auto motion =
+        CompileShaderTechnique(files, info.backend, {{"aurora/materials/Motion.slang", "VSMain"}, {"aurora/materials/Motion.slang", "FSMain"}});
+    ASSERT_TRUE(std::holds_alternative<RenderTechniqueData>(motion));
+    const auto materialFor = [&](uint64_t revision, const std::string &value) {
+        const std::string source = R"(
+#include <aurora/pipeline/OpaquePass.slangh>
+#include <aurora/pipeline/SceneBatch.slangh>
+#include <aurora/pipeline/MaterialBlock.slangh>
+float4 VSMain(float3 p : POSITION) : SV_Position {
+    return mul(gOpaquePass.viewProjection, mul(gSceneBatch.world, float4(p, 1)));
+}
+float4 FSMain() : SV_Target { return float4(float3()" +
+                                   value + R"(), 1); }
+)";
+        auto program                       = CompileHostRaster(renderer->GetInfo(), source);
+        program.depth                      = {true, true, CompareOp::LESS_OR_EQUAL};
+        auto payload                       = Material();
+        payload.resource                   = Key(1202, revision);
+        payload.material                   = TestSceneMaterial(std::move(program), {1, 1, 1, 1});
+        auto technique                     = payload.material->techniques.front();
+        technique.tag                      = Name("motion");
+        technique.program                  = std::get<RenderTechniqueData>(motion);
+        technique.program.parameterAliases = payload.material->techniques.front().program.parameterAliases;
+        technique.program.depth            = {true, false, CompareOp::EQUAL};
+        payload.material->techniques.push_back(std::move(technique));
+        return payload;
+    };
+    RenderEntityDesc object;
+    object.mesh        = {Key(1201), 1};
+    object.material    = {Key(1202), 1};
+    object.world.v[14] = .5f;
+    auto initial       = Scene();
+    initial->commands.emplace_back(CreateRenderEntity{{scene, {0, 1}}, object});
+    initial->commands.emplace_back(ResourceCpuReady{Mesh()});
+    initial->commands.emplace_back(ResourceCpuReady{materialFor(1, "3e38")});
+    Submit(std::move(initial));
+    Complete(sequence, 60s);
+    SceneViewSettings settings;
+    settings.hdr          = 1;
+    settings.exposureMode = RenderExposureMode::EV100;
+    settings.tsaa.mode    = SceneTsaaMode::TSAA;
+    settings.tsaa.debug   = SceneTsaaDebug::HISTORY_WEIGHT;
+    const auto sample     = [&](std::vector<RenderCommand> commands = {}) {
+        auto packet = Packet(std::move(commands));
+        packet->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+        packet->readbacks.push_back(viewport);
+        Submit(std::move(packet));
+        Complete(sequence, 60s);
+        if (!Until([&] { return Pixels(sequence, viewport) != nullptr; })) {
+            ADD_FAILURE() << "Missing numeric TSAA readback";
+            return -1;
+        }
+        return int(Pixels(sequence, viewport)->bytes[(4 * 8 + 4) * 4]);
+    };
+    EXPECT_EQ(sample(), 0);
+    EXPECT_GT(sample(), 120);
+    EXPECT_GT(sample(), 120);
+    uint64_t revision = 1;
+    for (const char *invalid : {"asfloat(0x7fc00000u)", "asfloat(0x7f800000u)", "asfloat(0xff800000u)"}) {
+        SCOPED_TRACE(invalid);
+        ++revision;
+        auto material   = materialFor(revision, invalid);
+        object.material = {material.resource, revision};
+        EXPECT_EQ(sample({ResourceCpuReady{std::move(material)}, UpdateRenderEntity{{scene, {0, 1}}, object, revision}}), 0);
+        EXPECT_EQ(sample(), 0);
+        settings.tsaa.debug = SceneTsaaDebug::COMPOSITE;
+        EXPECT_EQ(sample(), 0);
+        settings.tsaa.debug = SceneTsaaDebug::HISTORY_WEIGHT;
+    }
+    for (const char *finite : {"0", ".25", "3e38"}) {
+        SCOPED_TRACE(finite);
+        ++revision;
+        auto material   = materialFor(revision, finite);
+        object.material = {material.resource, revision};
+        EXPECT_EQ(sample({ResourceCpuReady{std::move(material)}, UpdateRenderEntity{{scene, {0, 1}}, object, revision}}), 0);
+        EXPECT_GT(sample(), 120);
+        EXPECT_GT(sample(), 120);
+    }
+    Stop();
+}
+
+TEST_P(RendererRuntimeTest, TsaaSkinnedAcceptedPaletteAndIncompatibleSurfaceCoverage)
+{
+    ShaderCompilerSlang compiler;
+    auto               *previousCompiler = ShaderCompilerFactory::Get().GetCompiler();
+    ShaderCompilerFactory::Get().Register(&compiler);
+    ScopeExit restoreCompiler{[&] { ShaderCompilerFactory::Get().Register(previousCompiler); }};
+    auto      mesh             = TsaaSkinnedMesh(renderer->GetInfo());
+    mesh.metadata.lodDistances = {.75f};
+    mesh.mesh->lods.push_back(mesh.mesh->lods.front());
+    auto material            = TsaaMotionMaterial(renderer->GetInfo(), *mesh.mesh, true);
+    auto pose                = std::make_shared<RenderSkinningData>();
+    pose->binding            = {mesh.resource.product,      Uuid::CreateWithSeed(7101), Uuid::CreateWithSeed(7102), 1, 1, 1, 123,
+                                Uuid::CreateWithSeed(7103), Uuid::CreateWithSeed(7104), Uuid::CreateWithSeed(7105)};
+    pose->worldEpoch         = Uuid::CreateWithSeed(7106);
+    pose->instanceGeneration = Uuid::CreateWithSeed(7107);
+    pose->poseRevision       = 1;
+    pose->matrices.assign(4, RenderIdentityMatrix());
+    pose->bounds = {{-.8f, -.8f, 0}, {.8f, .8f, 0}};
+    RenderEntityDesc object;
+    object.mesh                = {mesh.resource, 1};
+    object.material            = {material.resource, 1};
+    object.world.v[14]         = .5f;
+    object.properties.skinning = pose;
+    uint64_t objectRevision = 0, outputRevision = 1;
+    auto     initial = Scene();
+    initial->commands.push_back(ResizeViewport{viewport, {64, 48}, outputRevision});
+    initial->commands.push_back(ResourceCpuReady{mesh});
+    initial->commands.push_back(ResourceCpuReady{material});
+    initial->commands.push_back(CreateRenderEntity{{scene, {0, 1}}, object});
+    Submit(std::move(initial));
+    Complete(sequence, 60s);
+    SceneViewSettings settings;
+    settings.hdr             = 1;
+    settings.tsaa.mode       = SceneTsaaMode::TSAA;
+    settings.tsaa.debug      = SceneTsaaDebug::HISTORY_WEIGHT;
+    settings.tsaa.statistics = true;
+    const auto statistics    = [&]() -> const FrameImageStatistics    *{
+        for (const auto &event : events)
+            if (const auto *completed = std::get_if<FrameCompleted>(&event); completed && completed->sequence == sequence)
+                for (const auto &entry : completed->imageStatistics)
+                    if (entry.feature == Name("scene.tsaa") && entry.view == view)
+                        return &entry;
+        return nullptr;
+    };
+    const auto makeResident = [&](const RenderResourcePayload &payload) {
+        const auto firstEvent = events.size();
+        auto       packet     = Packet({ResourceCpuReady{payload}});
+        packet->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+        Submit(std::move(packet));
+        Complete(sequence, 60s);
+        return Until([&] {
+            return std::ranges::any_of(std::span(events).subspan(firstEvent), [&](const auto &event) {
+                const auto *state = std::get_if<ResourceStateChanged>(&event);
+                return state && state->resource == payload.resource && state->state == RenderResourceState::RESIDENT;
+            });
+        });
+    };
+    const auto sample = [&](std::vector<RenderCommand> commands = {}) {
+        auto frame = Packet(std::move(commands));
+        frame->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+        frame->readbacks.push_back(viewport);
+        Submit(std::move(frame));
+        Complete(sequence, 60s);
+        if (!Until([&] { return Pixels(sequence, viewport) != nullptr; })) {
+            ADD_FAILURE() << "Missing skinned TSAA readback";
+            return std::array<int, 3>{-1, -1, -1};
+        }
+        const auto &bytes = Pixels(sequence, viewport)->bytes;
+        const auto  at    = (24 * 64 + 32) * 4;
+        return std::array<int, 3>{bytes[at], bytes[at + 1], bytes[at + 2]};
+    };
+    const auto update         = [&] { return UpdateRenderEntity{{scene, {0, 1}}, object, ++objectRevision}; };
+    const auto translatedPose = [&](float leftX, float rightX, float y = 0.f) {
+        pose = std::make_shared<RenderSkinningData>(*pose);
+        ++pose->poseRevision;
+        pose->matrices[0].v[12] = leftX;
+        pose->matrices[2].v[12] = rightX;
+        pose->matrices[0].v[13] = pose->matrices[2].v[13] = y;
+        object.properties.skinning                        = pose;
+    };
+    EXPECT_EQ(sample()[0], 0);
+    EXPECT_GT(sample()[0], 120);
+    settings.tsaa.debug   = SceneTsaaDebug::MOTION;
+    const auto stationary = sample();
+    EXPECT_NEAR(stationary[0], 156, 2);
+    EXPECT_NEAR(stationary[1], 156, 2);
+    for (uint32_t phase = 0; phase < 8; ++phase) {
+        const auto still = sample();
+        EXPECT_NEAR(still[0], stationary[0], 1);
+        EXPECT_NEAR(still[1], stationary[1], 1);
+    }
+    translatedPose(.125f, .125f);
+    const auto right = sample({update()});
+    EXPECT_LT(right[0], stationary[0] - 50);
+    EXPECT_NEAR(right[1], stationary[1], 1);
+    EXPECT_NEAR(sample()[0], stationary[0], 1);
+    translatedPose(.125f, .25f);
+    const auto  deformed           = sample({update()});
+    const auto *deformedStatistics = statistics();
+    ASSERT_TRUE(deformedStatistics);
+    const auto phaseValue = std::ranges::find_if(deformedStatistics->values, [](const auto &value) { return value.name == Name("phase"); });
+    ASSERT_NE(phaseValue, deformedStatistics->values.end());
+    constexpr std::array<float, 8> jitterX{0, -.25f, .25f, -.375f, .125f, -.125f, .375f, -.4375f};
+    ASSERT_LT(phaseValue->value, jitterX.size());
+    const float jitter = jitterX[phaseValue->value];
+    // Equal-depth ties select the upper-left tap; interpolate the right bone's .125 displacement there.
+    const float surfaceX      = std::floor(32.5f + jitter) - 1.f;
+    const float worldX        = 2.f * (surfaceX + .5f - jitter) / 64.f - 1.f;
+    const float rightWeight   = (worldX + .375f) / 1.125f;
+    const float debugLinear   = .5f - .125f * rightWeight * .5f * 8.f;
+    const float displayLinear = debugLinear / (1.f + debugLinear);
+    const float expected      = 255.f * (1.055f * std::pow(displayLinear, 1.f / 2.4f) - .055f);
+    EXPECT_NEAR(deformed[0], expected, 1.f);
+    EXPECT_NEAR(deformed[1], stationary[1], 1);
+    translatedPose(.125f, .25f, .125f);
+    EXPECT_GT(sample({update()})[1], stationary[1] + 20);
+    EXPECT_NEAR(sample()[1], stationary[1], 1);
+
+    auto omitted = Packet({ResizeViewport{viewport, {0, 0}, ++outputRevision}});
+    translatedPose(-.125f, 0, .125f);
+    omitted->commands.push_back(update());
+    Submit(std::move(omitted));
+    Complete(sequence);
+    translatedPose(0, .125f, .125f);
+    const auto restored = sample({ResizeViewport{viewport, {64, 48}, ++outputRevision}, update()});
+    // The accepted pose was at +.125/+ .25; the unrendered intermediate moved the opposite way.
+    EXPECT_GT(restored[0], stationary[0] + 20);
+
+    settings.tsaa.debug = SceneTsaaDebug::HISTORY_WEIGHT;
+    EXPECT_GT(sample()[0], 120);
+    ++object.properties.temporalReset;
+    EXPECT_EQ(sample({update()})[0], 0);
+    EXPECT_GT(sample()[0], 120);
+    pose                       = std::make_shared<RenderSkinningData>(*pose);
+    pose->instanceGeneration   = Uuid::CreateWithSeed(7108);
+    object.properties.skinning = pose;
+    EXPECT_EQ(sample({update()})[0], 0);
+    EXPECT_GT(sample()[0], 120);
+    pose = std::make_shared<RenderSkinningData>(*pose);
+    ++pose->binding.skinRevision;
+    object.properties.skinning = pose;
+    EXPECT_EQ(sample({update()})[0], 0);
+    EXPECT_GT(sample()[0], 120);
+
+    auto revisedMaterial              = material;
+    revisedMaterial.resource.revision = 2;
+    ASSERT_TRUE(makeResident(revisedMaterial));
+    object.material = {revisedMaterial.resource, 2};
+    EXPECT_EQ(sample({update()})[0], 0);
+    EXPECT_GT(sample()[0], 120);
+    auto revisedMesh              = mesh;
+    revisedMesh.resource.revision = 2;
+    ASSERT_TRUE(makeResident(revisedMesh));
+    object.mesh                = {revisedMesh.resource, 2};
+    pose                       = std::make_shared<RenderSkinningData>(*pose);
+    pose->binding.meshRevision = 2;
+    object.properties.skinning = pose;
+    EXPECT_EQ(sample({update()})[0], 0);
+    EXPECT_GT(sample()[0], 120);
+
+    ViewDesc camera;
+    camera.scene            = scene;
+    camera.output           = viewport;
+    camera.cameraPosition.z = -1;
+    EXPECT_EQ(sample({UpdateView{view, camera, 1}})[0], 0);
+    EXPECT_GT(sample()[0], 120);
+    camera.cameraPosition.z = 0;
+    EXPECT_EQ(sample({UpdateView{view, camera, 2}})[0], 0);
+    EXPECT_GT(sample()[0], 120);
+
+    settings.tsaa.debug = SceneTsaaDebug::VALIDITY;
+    sample({DestroyRenderEntity{{scene, {0, 1}}}});
+    ASSERT_TRUE(Until([&] {
+        return std::ranges::any_of(events, [&](const auto &event) {
+            const auto *destroyed = std::get_if<EntityDestroyed>(&event);
+            return destroyed && destroyed->entity == (RenderEntityRef{scene, {0, 1}});
+        });
+    }));
+    // Destroying the last subscriber permits resource pruning; recreate owns fresh exact resident versions.
+    ASSERT_TRUE(makeResident(revisedMesh));
+    ASSERT_TRUE(makeResident(revisedMaterial));
+    EXPECT_EQ(sample({CreateRenderEntity{{scene, {0, 2}}, object}})[0], 0);
+    ASSERT_TRUE(statistics());
+    EXPECT_GT(statistics()->bins[static_cast<uint32_t>(SceneTsaaRejectReason::INVALID_MOTION)], 0u);
+    EXPECT_GT(sample()[0], 180);
+    settings.tsaa.debug = SceneTsaaDebug::COMPOSITE;
+    EXPECT_GT(sample()[0], 180);
+    settings.tsaa.debug = SceneTsaaDebug::HISTORY_WEIGHT;
+
+    ASSERT_EQ(pose->matrices.size(), 4u);
+    auto unsupported              = revisedMaterial;
+    unsupported.resource.revision = 3;
+    unsupported.material->techniques.resize(1);
+    object.material = {unsupported.resource, 3};
+    EXPECT_EQ(sample({ResourceCpuReady{unsupported}, UpdateRenderEntity{{scene, {0, 2}}, object, 1}})[0], 0);
+    ASSERT_TRUE(statistics());
+    EXPECT_EQ(statistics()->bins[static_cast<uint32_t>(SceneTsaaRejectReason::UNKNOWN_RESPONSE)], 64u * 48u);
+    EXPECT_EQ(sample()[0], 0);
+    Stop();
+}
+
+TEST_P(RendererRuntimeTest, TsaaDisocclusionPreviousDepthNearPlaneAndHistoryFootprint)
+{
+    ShaderCompilerSlang compiler;
+    auto               *previousCompiler = ShaderCompilerFactory::Get().GetCompiler();
+    ShaderCompilerFactory::Get().Register(&compiler);
+    ScopeExit        restoreCompiler{[&] { ShaderCompilerFactory::Get().Register(previousCompiler); }};
+    auto             mesh     = Mesh();
+    auto             material = TsaaMotionMaterial(renderer->GetInfo(), *mesh.mesh, false);
+    RenderEntityDesc background;
+    background.mesh       = {mesh.resource, 1};
+    background.material   = {material.resource, 1};
+    background.world.v[0] = background.world.v[5] = 4;
+    background.world.v[14]                        = .75f;
+    auto foreground                               = background;
+    foreground.world.v[0] = foreground.world.v[5] = .5f;
+    foreground.world.v[14]                        = .25f;
+    auto initial                                  = Scene();
+    initial->commands.push_back(ResizeViewport{viewport, {64, 48}, 1});
+    initial->commands.push_back(ResourceCpuReady{mesh});
+    initial->commands.push_back(ResourceCpuReady{material});
+    initial->commands.push_back(CreateRenderEntity{{scene, {0, 1}}, background});
+    initial->commands.push_back(CreateRenderEntity{{scene, {1, 1}}, foreground});
+    Submit(std::move(initial));
+    Complete(sequence, 60s);
+    SceneViewSettings settings;
+    settings.hdr        = 1;
+    settings.tsaa.mode  = SceneTsaaMode::TSAA;
+    settings.tsaa.debug = SceneTsaaDebug::HISTORY_WEIGHT;
+    const auto pixel    = [&](uint32_t x, uint32_t y) {
+        const auto *readback = Pixels(sequence, viewport);
+        return readback ? int(readback->bytes[(y * 64 + x) * 4]) : -1;
+    };
+    const auto render = [&](std::vector<RenderCommand> commands = {}) {
+        auto packet = Packet(std::move(commands));
+        packet->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+        packet->readbacks.push_back(viewport);
+        Submit(std::move(packet));
+        Complete(sequence, 60s);
+        EXPECT_TRUE(Until([&] { return Pixels(sequence, viewport) != nullptr; }));
+        return pixel(32, 24);
+    };
+    uint64_t   objectRevision = 0, viewRevision = 0;
+    const auto move = [&] { return UpdateRenderEntity{{scene, {1, 1}}, foreground, ++objectRevision}; };
+    EXPECT_EQ(render(), 0);
+    EXPECT_GT(render(), 120);
+    foreground.world.v[12] = 1.5f;
+    EXPECT_EQ(render({move()}), 0);
+    EXPECT_GT(render(), 120);
+    foreground.world.v[12] = 0;
+    EXPECT_EQ(render({move()}), 0);
+    EXPECT_GT(render(), 120);
+    ViewDesc camera;
+    camera.scene            = scene;
+    camera.output           = viewport;
+    camera.view.v[14]       = .1f;
+    camera.cameraPosition.z = -.1f;
+    EXPECT_GT(render({UpdateView{view, camera, ++viewRevision}}), 120);
+
+    camera.view.v[14] = camera.cameraPosition.z = 0;
+    foreground.world.v[14]                      = -.02f;
+    EXPECT_EQ(render({UpdateView{view, camera, ++viewRevision}, move()}), 0);
+    EXPECT_GT(render(), 120);
+    foreground.world.v[14] = .02f;
+    settings.tsaa.debug    = SceneTsaaDebug::VALIDITY;
+    EXPECT_EQ(render({move()}), 0);
+    EXPECT_GT(render(), 180);
+    settings.tsaa.debug = SceneTsaaDebug::HISTORY_WEIGHT;
+    EXPECT_GT(render(), 120);
+
+    camera.view.v[12]       = 1.5f;
+    camera.cameraPosition.x = -1.5f;
+    EXPECT_EQ(render({UpdateView{view, camera, ++viewRevision}}), 0);
+    EXPECT_GT(render(), 120);
+    for (uint32_t phase = 0; phase < 8; ++phase) {
+        EXPECT_GT(render(), 120);
+        EXPECT_GT(pixel(63, 24), 120);
+        EXPECT_GT(pixel(61, 24), 120);
+    }
+    // Pan right slightly so the rightmost column genuinely reprojects past the previous image border.
+    camera.view.v[12]       = 1.4f;
+    camera.cameraPosition.x = -1.4f;
+    EXPECT_GT(render({UpdateView{view, camera, ++viewRevision}}), 120);
+    EXPECT_EQ(pixel(63, 24), 0);
+    Stop();
+}
+
+TEST_P(RendererRuntimeTest, TsaaMotionInterpolatesSignedPreviousDepthAcrossCameraPlane)
+{
+    ShaderCompilerSlang compiler;
+    auto               *previousCompiler = ShaderCompilerFactory::Get().GetCompiler();
+    ShaderCompilerFactory::Get().Register(&compiler);
+    ScopeExit          restoreCompiler{[&] { ShaderCompilerFactory::Get().Register(previousCompiler); }};
+    constexpr Extent2D extent{128, 128};
+    constexpr uint32_t sampleX = 64, sampleY = 89;
+    auto               mesh = Mesh();
+    const float        vertices[]{0, .8f, -.05f, -.8f, -.8f, .15f, .8f, -.8f, .15f};
+    const uint16_t     indices[]{0, 2, 1};
+    mesh.bytes.resize((sizeof(vertices) + sizeof(indices) + 3u) & ~size_t{3});
+    std::memcpy(mesh.bytes.data(), vertices, sizeof(vertices));
+    std::memcpy(mesh.bytes.data() + sizeof(vertices), indices, sizeof(indices));
+    mesh.metadata.bounds      = {{-.8f, -.8f, -.05f}, {.8f, .8f, .15f}};
+    mesh.mesh                 = RenderMeshData{{{0, sizeof(vertices), 3 * sizeof(float)}},
+                                               {{0, 0, 0, Format::F_RGB32, "POSITION", 0}},
+                                               {{sizeof(vertices), sizeof(indices), sky::aurora::IndexType::U16, {3}}}};
+    auto             material = TsaaMotionMaterial(renderer->GetInfo(), *mesh.mesh, false);
+    RenderEntityDesc object;
+    object.mesh     = {mesh.resource, 1};
+    object.material = {material.resource, 1};
+    const ViewportId diagnostic{1, 1};
+    ViewDesc         camera;
+    camera.scene  = scene;
+    camera.output = diagnostic;
+    auto initial  = Scene();
+    initial->commands.push_back(ResizeViewport{viewport, extent, 1});
+    initial->commands.push_back(CreateViewport{diagnostic, {ViewportKind::OFFSCREEN, extent}});
+    initial->commands.push_back(CreateView{{1, 1}, camera});
+    initial->commands.push_back(ResourceCpuReady{mesh});
+    initial->commands.push_back(ResourceCpuReady{material});
+    initial->commands.push_back(CreateRenderEntity{{scene, {0, 1}}, object});
+    Submit(std::move(initial));
+    Complete(sequence, 60s);
+    SceneViewSettings settings{.hdr = 1};
+    settings.tsaa.mode       = SceneTsaaMode::TSAA;
+    settings.tsaa.statistics = true;
+    const auto render        = [&](std::vector<RenderCommand> commands = {}) {
+        auto packet         = Packet(std::move(commands));
+        settings.tsaa.debug = SceneTsaaDebug::HISTORY_WEIGHT;
+        packet->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+        settings.tsaa.debug = SceneTsaaDebug::REJECTION_REASON;
+        packet->extensions.push_back(SceneViewInput(Name("aurora.scene"), diagnostic, settings));
+        packet->readbacks = {viewport, diagnostic};
+        Submit(std::move(packet));
+        Complete(sequence, 60s);
+        return Until([&] { return Pixels(sequence, viewport) && Pixels(sequence, diagnostic); });
+    };
+    const auto at = (sampleY * extent.width + sampleX) * 4;
+    ASSERT_TRUE(render());
+    EXPECT_EQ(Pixels(sequence, viewport)->bytes[at], 0);
+    ASSERT_TRUE(render());
+    EXPECT_GT(Pixels(sequence, viewport)->bytes[at], 120);
+
+    const float worldY                = 1.f - 2.f * (float(sampleY) + .5f) / float(extent.height);
+    const float topWeight             = (worldY + .8f) / 1.6f;
+    const float signedPreviousZ       = -.05f * topWeight + .15f * (1.f - topWeight);
+    const float interpolatedAbsoluteZ = .05f * topWeight + .15f * (1.f - topWeight);
+    ASSERT_GT(signedPreviousZ, 0.f);
+    ASSERT_GT(interpolatedAbsoluteZ - signedPreviousZ, .02f);
+    // The selected visible fragment was in front of the old camera although one old vertex was behind it.
+    object.world.v[14] = .2f;
+    ASSERT_TRUE(render({UpdateRenderEntity{{scene, {0, 1}}, object, 1}}));
+    EXPECT_GT(Pixels(sequence, viewport)->bytes[at], 120);
+    const auto &reason = Pixels(sequence, diagnostic)->bytes;
+    EXPECT_EQ(reason[at], 0);
+    EXPECT_NEAR(reason[at + 1], 156, 2);
+    EXPECT_EQ(reason[at + 2], 0);
+    const FrameImageStatistics *statistics = nullptr;
+    for (const auto &event : events)
+        if (const auto *completed = std::get_if<FrameCompleted>(&event); completed && completed->sequence == sequence)
+            for (const auto &entry : completed->imageStatistics)
+                if (entry.feature == Name("scene.tsaa") && entry.view == view)
+                    statistics = &entry;
+    ASSERT_TRUE(statistics);
+    EXPECT_GT(statistics->bins[static_cast<uint32_t>(SceneTsaaRejectReason::ACCEPTED)], 0u);
+    EXPECT_GT(statistics->bins[static_cast<uint32_t>(SceneTsaaRejectReason::INVALID_MOTION)], 0u);
+    Stop();
+}
+
+TEST_P(RendererRuntimeTest, TsaaMotionUsesAllSurfaceRotationsAndMirrorsAtAcquiredExtent)
+{
+    ShaderCompilerSlang compiler;
+    auto               *previousCompiler = ShaderCompilerFactory::Get().GetCompiler();
+    ShaderCompilerFactory::Get().Register(&compiler);
+    ScopeExit                           restoreCompiler{[&] { ShaderCompilerFactory::Get().Register(previousCompiler); }};
+    auto                                mesh     = Mesh();
+    auto                                material = TsaaMotionMaterial(renderer->GetInfo(), *mesh.mesh, false);
+    auto                                initial  = Scene();
+    std::shared_ptr<MappedSceneFeature> mapped;
+    for (auto &command : initial->featureCommands)
+        if (auto *registration = std::get_if<RegisterRenderFeature>(&command)) {
+            mapped                = std::make_shared<MappedSceneFeature>(registration->feature, info.backend);
+            registration->feature = mapped;
+        }
+    ASSERT_TRUE(mapped);
+    RenderEntityDesc object;
+    object.mesh        = {mesh.resource, 1};
+    object.material    = {material.resource, 1};
+    object.world.v[14] = .5f;
+    initial->commands.push_back(ResourceCpuReady{mesh});
+    initial->commands.push_back(ResourceCpuReady{material});
+    initial->commands.push_back(CreateRenderEntity{{scene, {0, 1}}, object});
+    initial->commands.push_back(ResizeViewport{viewport, {48, 32}, 1});
+    Submit(std::move(initial));
+    Complete(sequence, 60s);
+    SceneViewSettings settings;
+    settings.hdr        = 1;
+    settings.tsaa.mode  = SceneTsaaMode::TSAA;
+    settings.tsaa.debug = SceneTsaaDebug::MOTION;
+    Extent2D   extent{48, 32};
+    const auto render = [&](std::vector<RenderCommand> commands = {}) {
+        auto frame = Packet(std::move(commands));
+        frame->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+        frame->readbacks.push_back(viewport);
+        Submit(std::move(frame));
+        Complete(sequence, 60s);
+        if (!Until([&] { return Pixels(sequence, viewport) != nullptr; })) {
+            ADD_FAILURE() << "Missing mapped TSAA readback";
+            return std::array<int, 2>{-1, -1};
+        }
+        const auto *pixels = Pixels(sequence, viewport);
+        EXPECT_EQ(pixels->extent.width, extent.width);
+        EXPECT_EQ(pixels->extent.height, extent.height);
+        const auto at = (extent.height / 2 * extent.width + extent.width / 2) * 4;
+        return std::array<int, 2>{pixels->bytes[at], pixels->bytes[at + 1]};
+    };
+    struct MappingCase {
+        SurfaceTransform transform;
+        Vector2          previousForRight, previousForUp;
+    };
+    constexpr float   displacement = .0625f;
+    const MappingCase mappings[]{{SurfaceTransform::IDENTITY, {-displacement, 0}, {0, displacement}},
+                                 {SurfaceTransform::ROTATE_90, {0, -displacement}, {-displacement, 0}},
+                                 {SurfaceTransform::ROTATE_180, {displacement, 0}, {0, -displacement}},
+                                 {SurfaceTransform::ROTATE_270, {0, displacement}, {displacement, 0}},
+                                 {SurfaceTransform::MIRROR, {displacement, 0}, {0, displacement}},
+                                 {SurfaceTransform::MIRROR_ROTATE_90, {0, displacement}, {-displacement, 0}},
+                                 {SurfaceTransform::MIRROR_ROTATE_180, {-displacement, 0}, {0, -displacement}},
+                                 {SurfaceTransform::MIRROR_ROTATE_270, {0, -displacement}, {displacement, 0}}};
+    uint64_t          revision = 0;
+    for (const auto &mapping : mappings) {
+        SCOPED_TRACE(static_cast<uint32_t>(mapping.transform));
+        mapped->transform  = mapping.transform;
+        object.world.v[12] = object.world.v[13] = 0;
+        render({UpdateRenderEntity{{scene, {0, 1}}, object, ++revision}});
+        const auto baseline = render();
+        EXPECT_NEAR(baseline[0], 156, 2);
+        EXPECT_NEAR(baseline[1], 156, 2);
+        for (const bool vertical : {false, true}) {
+            object.world.v[vertical ? 13 : 12] += .125f;
+            const auto moved    = render({UpdateRenderEntity{{scene, {0, 1}}, object, ++revision}});
+            const auto expected = vertical ? mapping.previousForUp : mapping.previousForRight;
+            for (uint32_t axis = 0; axis < 2; ++axis) {
+                const float component = axis ? expected.y : expected.x;
+                const int   encoded   = component < 0 ? 0 : component > 0 ? 188 : 156;
+                EXPECT_NEAR(moved[axis], encoded, 2);
+            }
+            const auto stopped = render();
+            EXPECT_NEAR(stopped[0], baseline[0], 1);
+            EXPECT_NEAR(stopped[1], baseline[1], 1);
+        }
+    }
+    settings.tsaa.debug = SceneTsaaDebug::JITTER_PHASE;
+    extent              = {70, 38};
+    EXPECT_EQ(render({ResizeViewport{viewport, extent, 2}})[0], 0);
+    EXPECT_GT(render()[0], 0);
+    settings.tsaa.debug = SceneTsaaDebug::MOTION;
+    for (uint32_t phase = 0; phase < 8; ++phase) {
+        const auto still = render();
+        EXPECT_NEAR(still[0], 156, 2);
+        EXPECT_NEAR(still[1], 156, 2);
+    }
+    Stop();
+}
+
+TEST_P(RendererRuntimeTest, TsaaOccludedOutlineAndUiRemainOutsideAcceptedHistory)
+{
+    ShaderCompilerSlang compiler;
+    auto               *previousCompiler = ShaderCompilerFactory::Get().GetCompiler();
+    ShaderCompilerFactory::Get().Register(&compiler);
+    ScopeExit        restoreCompiler{[&] { ShaderCompilerFactory::Get().Register(previousCompiler); }};
+    auto             mesh     = Mesh();
+    auto             material = TsaaMotionMaterial(renderer->GetInfo(), *mesh.mesh, false, {.1f, .1f, .1f, 1});
+    RenderEntityDesc selected;
+    selected.mesh       = {mesh.resource, 1};
+    selected.material   = {material.resource, 1};
+    selected.world.v[0] = selected.world.v[5] = .625f;
+    selected.world.v[14]                      = .6f;
+    auto blocker                              = selected;
+    blocker.world.v[12]                       = -.5f;
+    blocker.world.v[14]                       = .3f;
+    const ViewportId reference{1, 1}, ui{2, 1};
+    ViewDesc         camera;
+    camera.scene  = scene;
+    camera.output = reference;
+    auto initial  = Scene();
+    initial->commands.push_back(ResizeViewport{viewport, {64, 48}, 1});
+    initial->commands.push_back(CreateViewport{reference, {ViewportKind::OFFSCREEN, {64, 48}}});
+    initial->commands.push_back(CreateViewport{ui, {ViewportKind::OFFSCREEN, {16, 8}}});
+    initial->commands.push_back(CreateView{{1, 1}, camera});
+    initial->commands.push_back(CreateRenderEntity{{scene, {0, 1}}, selected});
+    initial->commands.push_back(CreateRenderEntity{{scene, {1, 1}}, blocker});
+    initial->commands.push_back(ResourceCpuReady{mesh});
+    initial->commands.push_back(ResourceCpuReady{material});
+    initial->featureCommands.push_back(RegisterRenderFeature{{0, 1}, Name("ui"), Ui()});
+    Submit(std::move(initial));
+    Complete(sequence, 60s);
+    SceneViewSettings settings;
+    settings.hdr       = 1;
+    settings.tsaa.mode = SceneTsaaMode::TSAA;
+    const RenderEntityRef entity{scene, {0, 1}};
+    const auto            render = [&](bool highlight, float uiAlpha) {
+        auto packet = Packet();
+        packet->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+        packet->extensions.push_back(SceneViewInput(Name("aurora.scene"), reference, settings));
+        if (highlight)
+            packet->extensions.push_back(SceneHighlightInput(Name("aurora.scene"), viewport, std::span{&entity, 1}));
+        packet->extensions.push_back(UiSnapshot(ui, {viewport, 1}, uiAlpha));
+        packet->readbacks = {viewport, reference, ui};
+        Submit(std::move(packet));
+        Complete(sequence, 60s);
+        return Until([&] { return Pixels(sequence, viewport) && Pixels(sequence, reference) && Pixels(sequence, ui); });
+    };
+    for (uint32_t frame = 0; frame < 4; ++frame)
+        ASSERT_TRUE(render(false, 1));
+    ASSERT_EQ(Pixels(sequence, viewport)->bytes, Pixels(sequence, reference)->bytes);
+    std::vector<uint8_t> firstUi;
+    for (uint32_t phase = 0; phase < 8; ++phase) {
+        ASSERT_TRUE(render(true, phase % 2 ? .25f : .75f));
+        const auto &display = Pixels(sequence, viewport)->bytes;
+        const auto &clean   = Pixels(sequence, reference)->bytes;
+        uint32_t    visible = 0, occluded = 0, interiorChanges = 0;
+        for (uint32_t y = 0; y < 48; ++y)
+            for (uint32_t x = 0; x < 64; ++x) {
+                const auto at         = (y * 64 + x) * 4;
+                const int  difference = int(display[at]) - int(clean[at]);
+                visible += x > 34 && difference > 100;
+                occluded += x < 30 && difference > 20 && difference < 100;
+                interiorChanges += x > 36 && x < 44 && y > 18 && y < 30 && difference != 0;
+            }
+        EXPECT_GT(visible, 40u);
+        EXPECT_GT(occluded, 20u);
+        EXPECT_EQ(interiorChanges, 0u);
+        if (!phase)
+            firstUi = Pixels(sequence, ui)->bytes;
+        if (phase == 1)
+            EXPECT_NE(firstUi, Pixels(sequence, ui)->bytes);
+    }
+    ASSERT_TRUE(render(false, 1));
+    EXPECT_EQ(Pixels(sequence, viewport)->bytes, Pixels(sequence, reference)->bytes);
+    settings.tsaa.debug = SceneTsaaDebug::HISTORY_WEIGHT;
+    ASSERT_TRUE(render(false, .5f));
+    EXPECT_EQ(Pixels(sequence, viewport)->bytes, Pixels(sequence, reference)->bytes);
+    EXPECT_GT(Pixels(sequence, viewport)->bytes[(24 * 64 + 40) * 4], 120);
+    Stop();
+}
+
+TEST_P(RendererRuntimeTest, TsaaNativeAcquireExtentChangeSkipsFrozenFrameAndSeedsNewMapping)
+{
+    if (info.backend != API::VULKAN)
+        GTEST_SKIP() << "Native Vulkan surface transform/acquire probe";
+    ShaderCompilerSlang compiler;
+    auto               *previousCompiler = ShaderCompilerFactory::Get().GetCompiler();
+    ShaderCompilerFactory::Get().Register(&compiler);
+    ScopeExit restoreCompiler{[&] { ShaderCompilerFactory::Get().Register(previousCompiler); }};
+    struct WindowGuard {
+        HWND handle = nullptr;
+        ~WindowGuard()
+        {
+            if (handle)
+                DestroyWindow(handle);
+        }
+    } window;
+    WNDCLASSW cls{};
+    cls.lpfnWndProc   = DefWindowProcW;
+    cls.hInstance     = GetModuleHandleW(nullptr);
+    cls.lpszClassName = L"AuroraTsaaAcquireExtent";
+    RegisterClassW(&cls);
+    window.handle = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, cls.lpszClassName, L"TSAA acquire extent", WS_POPUP, 0, 0, 80, 40, nullptr,
+                                    nullptr, cls.hInstance, nullptr);
+    ASSERT_TRUE(window.handle);
+    ShowWindow(window.handle, SW_SHOWNOACTIVATE);
+    RotatedSurfaceProbe surface(*static_cast<VulkanDevice *>(Instance::Get()->GetDevice()), [&] { Stop(); });
+    struct PrepareGate  final : IFrameGraphFeature {
+        Name GetName() const override
+        {
+            return Name("tsaa.acquire.gate");
+        }
+        FrameOperationResult Prepare(FrameFeaturePrepareContext &) override
+        {
+            if (hold.load()) {
+                entered = true;
+                while (hold.load())
+                    std::this_thread::sleep_for(1ms);
+            }
+            return FrameOperationComplete{};
+        }
+        FrameOperationResult BuildFrame(FrameGraphBuildContext &, const FrameExtensionPayload &) override
+        {
+            return FrameOperationComplete{};
+        }
+        void OnFrameDiscarded(uint64_t sequence) override
+        {
+            discarded = sequence;
+        }
+        std::atomic_bool     hold = false, entered = false;
+        std::atomic_uint64_t discarded = 0;
+    };
+    auto         gate = std::make_shared<PrepareGate>();
+    ScopeExit    releaseGate{[&] { gate->hold = false; }};
+    ViewportDesc output;
+    output.kind         = ViewportKind::NATIVE_WINDOW;
+    output.extent       = {80, 40};
+    output.nativeWindow = reinterpret_cast<uintptr_t>(window.handle);
+    ViewDesc camera;
+    camera.scene  = scene;
+    camera.output = viewport;
+    auto initial  = Packet({CreateScene{scene, {}}, CreateViewport{viewport, output}, CreateView{view, camera}});
+    ASSERT_FALSE(RegisterScenePass(*initial, {63, 1}, TestShaderSources()));
+    initial->featureCommands.push_back(RegisterRenderFeature{{62, 1}, gate->GetName(), gate});
+    SceneViewSettings settings;
+    settings.hdr             = 1;
+    settings.tsaa.mode       = SceneTsaaMode::TSAA;
+    settings.tsaa.statistics = true;
+    initial->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+    Submit(std::move(initial));
+    Complete(sequence, 60s);
+    const auto statistics = [&]() -> const FrameImageStatistics * {
+        for (const auto &event : events)
+            if (const auto *completed = std::get_if<FrameCompleted>(&event); completed && completed->sequence == sequence)
+                for (const auto &value : completed->imageStatistics)
+                    if (value.feature == Name("scene.tsaa") && value.view == view)
+                        return &value;
+        return nullptr;
+    };
+    const auto render = [&] {
+        auto packet = Packet();
+        packet->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+        Submit(std::move(packet));
+        Complete(sequence, 60s);
+    };
+    for (uint32_t retry = 0; retry < 8 && !statistics(); ++retry)
+        render();
+    ASSERT_TRUE(statistics());
+    render();
+    ASSERT_TRUE(statistics());
+    gate->hold  = true;
+    auto frozen = Packet();
+    frozen->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+    Submit(std::move(frozen));
+    ASSERT_TRUE(Until([&] { return gate->entered.load(); }));
+    ASSERT_TRUE(SetWindowPos(window.handle, nullptr, 0, 0, 96, 56, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
+    gate->hold = false;
+    Complete(sequence, 60s);
+    EXPECT_EQ(gate->discarded, sequence);
+    EXPECT_FALSE(statistics());
+    for (uint32_t retry = 0; retry < 8 && !statistics(); ++retry)
+        render();
+    ASSERT_TRUE(statistics());
+    EXPECT_EQ(statistics()->extent.width, 96u);
+    EXPECT_EQ(statistics()->extent.height, 56u);
+    const auto phase = [&] {
+        for (const auto &value : statistics()->values)
+            if (value.name == Name("phase"))
+                return value.value;
+        return UINT64_MAX;
+    };
+    EXPECT_EQ(phase(), 0u);
+    render();
+    ASSERT_TRUE(statistics());
+    EXPECT_EQ(phase(), 1u);
+    surface.forcedTransform = VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_ROTATE_90_BIT_KHR;
+    render();
+    for (uint32_t retry = 0; retry < 8 && !statistics(); ++retry)
+        render();
+    ASSERT_TRUE(statistics());
+    EXPECT_EQ(phase(), 0u);
+    Stop();
+}
+
+TEST_P(RendererRuntimeTest, TsaaNativeConservativeXyPerformance)
+{
+    const char *enabled = std::getenv("SKY_TSAA_NATIVE_XY_PERFORMANCE");
+    if (!enabled || std::string_view(enabled) != "1")
+        GTEST_SKIP() << "Set SKY_TSAA_NATIVE_XY_PERFORMANCE=1 for native-window ABBA GPU measurements";
+    Stop();
+    events.clear();
+    info.gpuProfiling        = true;
+    info.enableValidation    = false;
+    info.resourceDescriptors = 32768;
+    info.descriptorSets      = 8192;
+    info.samplerDescriptors  = 1024;
+    info.transientPoolBytes  = 512ull * 1024 * 1024;
+    Create();
+    ASSERT_TRUE(renderer);
+    benchmarkPolling = true;
+    ShaderCompilerSlang compiler;
+    auto               *previousCompiler = ShaderCompilerFactory::Get().GetCompiler();
+    ShaderCompilerFactory::Get().Register(&compiler);
+    ScopeExit restoreCompiler{[&] { ShaderCompilerFactory::Get().Register(previousCompiler); }};
+    struct WindowGuard {
+        HWND handle = nullptr;
+        ~WindowGuard()
+        {
+            if (handle)
+                DestroyWindow(handle);
+        }
+    } window;
+    ScopeExit stopBeforeWindow{[&] { Stop(); }};
+    WNDCLASSW cls{};
+    cls.lpfnWndProc   = DefWindowProcW;
+    cls.hInstance     = GetModuleHandleW(nullptr);
+    cls.lpszClassName = L"AuroraTsaaNativeXyPerformance";
+    RegisterClassW(&cls);
+    constexpr Extent2D extent{1920, 1080};
+    constexpr uint32_t outsideCount = 1024, warmCount = 32, sampleCount = 120;
+    window.handle = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, cls.lpszClassName, L"TSAA native XY benchmark", WS_POPUP, 0, 0, extent.width,
+                                    extent.height, nullptr, nullptr, cls.hInstance, nullptr);
+    ASSERT_TRUE(window.handle);
+    ShowWindow(window.handle, SW_SHOWNOACTIVATE);
+    auto *device = Instance::Get()->GetDevice();
+    ASSERT_TRUE(device);
+    ASSERT_EQ(device->GetAPI(), renderer->GetInfo().backend);
+    HRESULT debugQueueStatus = E_NOINTERFACE;
+    if (info.backend == API::DX12) {
+        ComPtr<ID3D12InfoQueue> validationQueue;
+        auto                   *native = static_cast<D3D12Device *>(device)->GetNativeHandle();
+        ASSERT_TRUE(native);
+        debugQueueStatus = native->QueryInterface(IID_PPV_ARGS(&validationQueue));
+        ASSERT_EQ(debugQueueStatus, E_NOINTERFACE) << "Native XY requires a fresh process with the DX12 debug layer disabled";
+        ASSERT_FALSE(validationQueue);
+    }
+    auto source = CreateSceneRenderFeature(Name("aurora.scene"), TestShaderSources());
+    ASSERT_TRUE(source);
+    auto            feature             = std::make_shared<NativeTsaaMeasureFeature>(std::move(source), *device);
+    const char     *backend             = GetParam() == 2 ? "dx12" : GetParam() == 1 ? "vk_renderpass" : "vk_dynamic";
+    const char     *configuredDirectory = std::getenv("SKY_TSAA_ACCEPTANCE_DIR");
+    auto            root                = configuredDirectory
+                                              ? std::filesystem::path(configuredDirectory)
+                                              : std::filesystem::path(__FILE__).parent_path().parent_path().parent_path().parent_path().parent_path().parent_path() /
+                          "cmake-build-debug/tsaa-verification";
+    const auto      directory           = root / backend / "native-xy";
+    std::error_code fileError;
+    std::filesystem::create_directories(directory, fileError);
+    ASSERT_FALSE(fileError) << fileError.message();
+    std::ofstream samples(directory / "samples.csv"), summary(directory / "summary.csv"), metadata(directory / "configuration.txt");
+    ASSERT_TRUE(samples && summary && metadata);
+    samples
+        << "segment,conservative_xy,sample,sequence,width,height,prepared_draws,opaque_commands,opaque_instances,motion_commands,motion_instances,"
+           "opaque_ms,motion_ms,total_ms,transient_bytes,query_bytes\n";
+    summary << "group,metric,count,median_ms,p95_ms\n";
+    metadata
+        << "backend=" << backend << "\ndevice=" << device->GetDeviceInfo()
+        << "\nprotocol=native-fixed-extent-conservative-xy-abba-v1\nwidth=1920\nheight=1080\nwarm=32\nmeasured_per_segment=120\norder=off,on,on,off"
+        << "\nvisible_objects=1\nxy_outside_depth_valid_objects=" << outsideCount
+        << "\npolicy_override=test payload conservativeRasterVisibility; test wrapper normalizes scene consumer copies after CPU preparation"
+        << "\nvalidation=disabled\ntimed_statistics=disabled"
+        << "\ntimed_readback=disabled\nprobe=same native tonemap draw mirrored to RGBA8 outside timed samples"
+        << "\ncommand_counts=actual scene.opaque/scene.tsaa.motion direct RasterDraw commands and instance counts; not covered pixels"
+        << "\ntransient_budget_bytes=" << info.transientPoolBytes << "\ndescriptor_sets=" << info.descriptorSets
+        << "\nresource_descriptors=" << info.resourceDescriptors << "\ninflight_limit=" << info.inflightFrames
+        << "\nsubmission=one completed GPU frame before next packet; not throughput or present latency\n";
+    if (info.backend == API::VULKAN) {
+        auto                      &vk = *static_cast<VulkanDevice *>(device);
+        VkPhysicalDeviceProperties properties{};
+        vk.GetVulkanInstance().GetInstanceFn().vkGetPhysicalDeviceProperties(vk.GetGpuHandle(), &properties);
+        metadata << "driver_version_raw=" << properties.driverVersion << "\nvendor_id=" << properties.vendorID
+                 << "\ndevice_id=" << properties.deviceID << '\n';
+    } else {
+        auto         &dx = *static_cast<D3D12Device *>(device);
+        LARGE_INTEGER version{};
+        const auto    queried = dx.GetAdapter()->CheckInterfaceSupport(__uuidof(IDXGIDevice), &version);
+        metadata << "driver_query_hresult=" << static_cast<int64_t>(queried) << "\ndriver_version_raw=" << version.QuadPart << '\n';
+        metadata << "validation_probe=ID3D12InfoQueue\nvalidation_probe_hresult=" << static_cast<int64_t>(debugQueueStatus) << '\n';
+    }
+    auto         mesh     = Mesh();
+    auto         material = TsaaMotionMaterial(renderer->GetInfo(), *mesh.mesh, false, {.75f, .25f, .1f, 1});
+    ViewportDesc output{ViewportKind::NATIVE_WINDOW, extent, PixelFormat::BGRA8_UNORM, reinterpret_cast<uintptr_t>(window.handle)};
+    ViewDesc     camera;
+    camera.scene  = scene;
+    camera.output = viewport;
+    auto initial  = Packet(
+        {CreateScene{scene, {}}, CreateViewport{viewport, output}, CreateView{view, camera}, ResourceCpuReady{mesh}, ResourceCpuReady{material}});
+    initial->featureCommands.push_back(RegisterRenderFeature{{63, 1}, feature->GetName(), feature});
+    for (uint32_t i = 0; i <= outsideCount; ++i) {
+        RenderEntityDesc object;
+        object.mesh        = {mesh.resource, 1};
+        object.material    = {material.resource, 1};
+        object.world.v[14] = .5f;
+        if (i) {
+            object.world.v[0] = object.world.v[5] = .02f;
+            object.world.v[12]                    = 4.f + float(i % 32) * .05f;
+            object.world.v[13]                    = -.75f + float(i / 32) * .04f;
+        }
+        initial->commands.push_back(CreateRenderEntity{{scene, {i, 1}}, object});
+    }
+    const auto initialSequence = initial->sequence;
+    bool       initialAccepted = false;
+    ASSERT_TRUE(Until(
+        [&] {
+            const auto result = renderer->TrySubmit(initial);
+            if (result.status == PacketSubmitStatus::BUSY)
+                return false;
+            initialAccepted = result.status == PacketSubmitStatus::ACCEPTED;
+            if (!initialAccepted)
+                ADD_FAILURE() << result.error.message;
+            return true;
+        },
+        60s));
+    ASSERT_TRUE(initialAccepted);
+    ASSERT_TRUE(Until(
+        [&] {
+            return Find<RendererFailure>() || std::ranges::any_of(events, [&](const auto &event) {
+                       const auto *completed = std::get_if<FrameCompleted>(&event);
+                       return completed && completed->sequence == initialSequence;
+                   });
+        },
+        120s));
+    ASSERT_FALSE(Find<RendererFailure>());
+    ASSERT_TRUE(Until(
+        [&] {
+            return std::ranges::any_of(events, [&](const auto &event) {
+                const auto *state = std::get_if<ResourceStateChanged>(&event);
+                return state && state->resource == mesh.resource && state->state == RenderResourceState::RESIDENT;
+            });
+        },
+        60s));
+    struct Result {
+        FrameGpuProfile                       profile;
+        NativeTsaaMeasureFeature::Observation observation;
+        std::vector<FrameImageStatistics>     statistics;
+    };
+    SceneViewSettings settings{.hdr = 1};
+    settings.tsaa.mode = SceneTsaaMode::TSAA;
+    const auto run     = [&](bool conservative, uint64_t reset, bool capture, Result &result) {
+        events.clear();
+        feature->capture = capture;
+        auto packet      = Packet();
+        if (reset) {
+            camera.temporalReset = reset;
+            packet->commands.push_back(UpdateView{view, camera, packet->sequence});
+        }
+        settings.tsaa.statistics = capture;
+        auto payload             = SceneViewInput(Name("aurora.scene"), viewport, settings);
+        // Only this fixed-extent benchmark overrides the producer's conservative preparation request.
+        payload.conservativeRasterVisibility = conservative;
+        packet->extensions.push_back(std::move(payload));
+        const auto targetSequence = packet->sequence;
+        bool       accepted       = false;
+        if (!Until(
+                [&] {
+                    const auto submitted = renderer->TrySubmit(packet);
+                    if (submitted.status == PacketSubmitStatus::BUSY)
+                        return false;
+                    accepted = submitted.status == PacketSubmitStatus::ACCEPTED;
+                    if (!accepted)
+                        ADD_FAILURE() << submitted.error.message;
+                    return true;
+                },
+                60s) ||
+            !accepted)
+            return false;
+        if (!Until(
+                [&] {
+                    return Find<RendererFailure>() || std::ranges::any_of(events, [&](const auto &event) {
+                               const auto *completed = std::get_if<FrameCompleted>(&event);
+                               return completed && completed->sequence == targetSequence;
+                           });
+                },
+                120s))
+            return false;
+        if (const auto *failure = Find<RendererFailure>()) {
+            ADD_FAILURE() << failure->error.message;
+            return false;
+        }
+        for (const auto &event : events) {
+            const auto *completed = std::get_if<FrameCompleted>(&event);
+            if (!completed || completed->sequence != targetSequence)
+                continue;
+            const auto *profile = std::get_if<FrameGpuProfile>(&completed->gpuProfile);
+            if (!completed->submissionSerial || !profile || profile->intervals.empty() || !std::isfinite(profile->totalMilliseconds) ||
+                profile->totalMilliseconds <= 0) {
+                ADD_FAILURE() << "Native benchmark did not publish a finite, nonempty GPU profile for " << targetSequence;
+                return false;
+            }
+            result.profile           = *profile;
+            result.statistics        = completed->imageStatistics;
+            result.observation       = feature->Read();
+            const auto expectedDraws = conservative ? outsideCount + 1u : 1u;
+            const bool valid         = result.observation.sequence == targetSequence && result.observation.extent.width == extent.width &&
+                               result.observation.extent.height == extent.height && result.observation.preparedDraws == expectedDraws &&
+                               result.observation.opaque.commands == expectedDraws && result.observation.opaque.instances == expectedDraws &&
+                               result.observation.motion.commands == expectedDraws && result.observation.motion.instances == expectedDraws &&
+                               bool(result.observation.capture) == capture && !Find<ViewportReadback>();
+            if (!valid)
+                ADD_FAILURE() << "Native benchmark observation: sequence=" << result.observation.sequence
+                              << " extent=" << result.observation.extent.width << 'x' << result.observation.extent.height
+                              << " prepared draws=" << result.observation.preparedDraws
+                              << " opaque commands/instances=" << result.observation.opaque.commands << '/' << result.observation.opaque.instances
+                              << " motion commands/instances=" << result.observation.motion.commands << '/' << result.observation.motion.instances
+                              << " capture=" << bool(result.observation.capture);
+            return valid;
+        }
+        return false;
+    };
+    std::array<std::map<std::string, std::vector<double>>, 2> byMode;
+    std::vector<uint8_t>                                      reference;
+    uint64_t                                                  referencePhase = UINT64_MAX;
+    constexpr std::array<bool, 4>                             order{false, true, true, false};
+    const auto                                                percentile = [](std::vector<double> values, double fraction) {
+        std::sort(values.begin(), values.end());
+        return values[static_cast<size_t>(std::ceil(fraction * values.size())) - 1];
+    };
+    for (uint32_t segment = 0; segment < order.size(); ++segment) {
+        const bool conservative = order[segment];
+        SCOPED_TRACE("segment " + std::to_string(segment));
+        for (uint32_t frame = 0; frame < warmCount; ++frame) {
+            Result warm;
+            ASSERT_TRUE(run(conservative, frame == 0 ? segment + 1 : 0, false, warm));
+            ASSERT_TRUE(warm.statistics.empty());
+        }
+        std::map<std::string, std::vector<double>> segmentValues;
+        for (uint32_t frame = 0; frame < sampleCount; ++frame) {
+            Result measured;
+            ASSERT_TRUE(run(conservative, 0, false, measured));
+            ASSERT_TRUE(measured.statistics.empty());
+            std::map<std::string, double> passTimes;
+            for (const auto &interval : measured.profile.intervals) {
+                ASSERT_TRUE(std::isfinite(interval.milliseconds));
+                ASSERT_GE(interval.milliseconds, 0);
+                ASSERT_NE(interval.label, "test.tsaa.native.output.capture");
+                ASSERT_NE(interval.label, "scene.tsaa.statistics");
+                passTimes[interval.label] += interval.milliseconds;
+            }
+            ASSERT_TRUE(passTimes.contains("scene.opaque"));
+            ASSERT_TRUE(passTimes.contains("scene.tsaa.motion"));
+            ASSERT_GT(passTimes.at("scene.opaque"), 0);
+            ASSERT_GT(passTimes.at("scene.tsaa.motion"), 0);
+            for (const auto &[label, value] : std::array<std::pair<std::string, double>, 3>{{{"opaque", passTimes.at("scene.opaque")},
+                                                                                             {"motion", passTimes.at("scene.tsaa.motion")},
+                                                                                             {"total", measured.profile.totalMilliseconds}}}) {
+                segmentValues[label].push_back(value);
+                byMode[conservative ? 1 : 0][label].push_back(value);
+            }
+            samples << segment << ',' << conservative << ',' << frame << ',' << measured.observation.sequence << ','
+                    << measured.observation.extent.width << ',' << measured.observation.extent.height << ',' << measured.observation.preparedDraws
+                    << ',' << measured.observation.opaque.commands << ',' << measured.observation.opaque.instances << ','
+                    << measured.observation.motion.commands << ',' << measured.observation.motion.instances << ',' << passTimes.at("scene.opaque")
+                    << ',' << passTimes.at("scene.tsaa.motion") << ',' << measured.profile.totalMilliseconds << ','
+                    << measured.profile.transientPoolBytes << ',' << measured.profile.queryBytes << '\n';
+        }
+        for (const auto &[label, values] : segmentValues) {
+            ASSERT_EQ(values.size(), sampleCount);
+            summary << "segment" << segment << ',' << label << ',' << values.size() << ',' << percentile(values, .5) << ',' << percentile(values, .95)
+                    << '\n';
+        }
+        Result probe;
+        ASSERT_TRUE(run(conservative, 0, true, probe));
+        ASSERT_EQ(probe.statistics.size(), 1u);
+        const auto &statistics = probe.statistics.front();
+        ASSERT_EQ(statistics.feature, Name("scene.tsaa"));
+        ASSERT_EQ(statistics.view, view);
+        const auto phase = std::ranges::find_if(statistics.values, [](const auto &value) { return value.name == Name("phase"); });
+        ASSERT_NE(phase, statistics.values.end());
+        ASSERT_EQ(phase->value, 0u);
+        ASSERT_EQ(probe.observation.capture->GetSize(), uint64_t(extent.width) * extent.height * 4);
+        const auto *mapped = probe.observation.capture->Map();
+        ASSERT_TRUE(mapped);
+        std::vector<uint8_t> pixels(mapped, mapped + probe.observation.capture->GetSize());
+        probe.observation.capture->UnMap();
+        ASSERT_FALSE(pixels.empty());
+        const auto center = (extent.height / 2 * extent.width + extent.width / 2) * 4;
+        ASSERT_GT(pixels[center], 100u);
+        ASSERT_EQ(pixels[0], 0u);
+        if (reference.empty()) {
+            reference      = pixels;
+            referencePhase = phase->value;
+        } else {
+            ASSERT_EQ(phase->value, referencePhase);
+            ASSERT_EQ(pixels, reference);
+        }
+        std::ofstream captured(directory / ("segment" + std::to_string(segment) + "-phase0.rgba"), std::ios::binary);
+        ASSERT_TRUE(captured);
+        captured.write(reinterpret_cast<const char *>(pixels.data()), static_cast<std::streamsize>(pixels.size()));
+        ASSERT_TRUE(captured);
+        metadata << "probe_segment" << segment << "_phase=" << phase->value << "\nprobe_segment" << segment
+                 << "_prepared_draws=" << probe.observation.preparedDraws << "\nprobe_segment" << segment
+                 << "_acquired_extent=" << probe.observation.extent.width << 'x' << probe.observation.extent.height << "\nprobe_segment" << segment
+                 << "_opaque_commands=" << probe.observation.opaque.commands << "\nprobe_segment" << segment
+                 << "_opaque_instances=" << probe.observation.opaque.instances << "\nprobe_segment" << segment
+                 << "_motion_commands=" << probe.observation.motion.commands << "\nprobe_segment" << segment
+                 << "_motion_instances=" << probe.observation.motion.instances << '\n';
+    }
+    for (size_t mode = 0; mode < byMode.size(); ++mode)
+        for (const auto &[label, values] : byMode[mode]) {
+            ASSERT_EQ(values.size(), 2u * sampleCount);
+            summary << (mode ? "on" : "off") << ',' << label << ',' << values.size() << ',' << percentile(values, .5) << ','
+                    << percentile(values, .95) << '\n';
+        }
+    for (const char *label : {"opaque", "motion", "total"}) {
+        ASSERT_TRUE(byMode[0].contains(label) && byMode[1].contains(label));
+        summary << "on_minus_off," << label << ",240," << percentile(byMode[1].at(label), .5) - percentile(byMode[0].at(label), .5) << ','
+                << percentile(byMode[1].at(label), .95) - percentile(byMode[0].at(label), .95) << '\n';
+    }
+    samples.flush();
+    summary.flush();
+    metadata.flush();
+    ASSERT_TRUE(samples && summary && metadata);
+    RecordProperty("native_xy_samples_per_mode", 2u * sampleCount);
+    RecordProperty("native_xy_extra_prepared_draws", outsideCount);
+    RecordProperty("native_xy_capture_phase", referencePhase);
+    RecordProperty("native_xy_output", directory.string());
+    Stop();
 }

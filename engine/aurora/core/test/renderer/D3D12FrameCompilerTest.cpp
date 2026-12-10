@@ -16,6 +16,7 @@
 #include <future>
 #include <map>
 #include <set>
+#include <span>
 
 namespace {
     struct DxProbe {
@@ -288,6 +289,127 @@ namespace {
             desc.memory = upload ? MemoryType::CPU_TO_GPU : MemoryType::GPU_TO_CPU;
             desc.usage  = upload ? BufferUsageFlagBit::TRANSFER_SRC : BufferUsageFlagBit::TRANSFER_DST;
             return BufferPtr(device->CreateBuffer(desc));
+        }
+        struct CopyPatch {
+            BufferImageCopy region;
+            uint8_t         seed = 0;
+        };
+        struct CopyRoundTrip {
+            std::shared_ptr<const FrozenFrameGraph> graph;
+            BufferPtr                               readback;
+            std::vector<uint8_t>                    expected;
+        };
+        static BufferImageCopy CopyRegion(
+            uint32_t width, uint32_t height, uint64_t offset, uint32_t pitch, uint32_t level = 0, uint32_t layer = 0, int32_t x = 0, int32_t y = 0)
+        {
+            BufferImageCopy region{};
+            region.bufferOffset       = offset;
+            region.bufferRowLength    = pitch / 4;
+            region.subRange.level     = level;
+            region.subRange.baseLayer = layer;
+            region.subRange.layers    = 1;
+            region.imageOffset        = {x, y, 0};
+            region.imageExtent        = {width, height, 1};
+            return region;
+        }
+        void BuildCopyRoundTrip(CopyRoundTrip                   &result,
+                                Image::Descriptor                descriptor,
+                                std::span<const CopyPatch>       uploads,
+                                std::span<const BufferImageCopy> reads)
+        {
+            const auto end = [](const BufferImageCopy &region) {
+                return region.bufferOffset + uint64_t{region.imageExtent.height - 1} * region.bufferRowLength * 4 +
+                       uint64_t{region.imageExtent.width} * 4;
+            };
+            uint64_t sourceBytes = 0, targetBytes = 0;
+            for (const auto &patch : uploads)
+                sourceBytes = std::max(sourceBytes, end(patch.region));
+            for (const auto &region : reads)
+                targetBytes = std::max(targetBytes, end(region));
+            sourceBytes += 64;
+            targetBytes += 64;
+            const auto source = BufferOf(true, sourceBytes);
+            const auto guards = BufferOf(true, targetBytes);
+            result.readback   = BufferOf(false, targetBytes);
+            ASSERT_TRUE(source);
+            ASSERT_TRUE(guards);
+            ASSERT_TRUE(result.readback);
+            auto *sourceData = source->Map();
+            ASSERT_TRUE(sourceData);
+            std::fill_n(sourceData, sourceBytes, uint8_t{0xA5});
+            std::vector<std::vector<uint8_t>> imageBytes(descriptor.mipLevels * descriptor.arrayLayers);
+            for (uint32_t layer = 0; layer < descriptor.arrayLayers; ++layer)
+                for (uint32_t level = 0; level < descriptor.mipLevels; ++level)
+                    imageBytes[layer * descriptor.mipLevels + level].resize(uint64_t{std::max(1u, descriptor.extent.width >> level)} *
+                                                                            std::max(1u, descriptor.extent.height >> level) * 4);
+            for (const auto &patch : uploads) {
+                const auto    &region = patch.region;
+                const uint32_t width  = std::max(1u, descriptor.extent.width >> region.subRange.level);
+                auto          &pixels = imageBytes[region.subRange.baseLayer * descriptor.mipLevels + region.subRange.level];
+                for (uint32_t y = 0; y < region.imageExtent.height; ++y)
+                    for (uint32_t x = 0; x < region.imageExtent.width; ++x)
+                        for (uint32_t channel = 0; channel < 4; ++channel) {
+                            const auto value = static_cast<uint8_t>((patch.seed + x * 13 + y * 37 + channel * 61) % 251);
+                            sourceData[region.bufferOffset + uint64_t{y} * region.bufferRowLength * 4 + x * 4 + channel]  = value;
+                            pixels[(uint64_t{y + region.imageOffset.y} * width + x + region.imageOffset.x) * 4 + channel] = value;
+                        }
+            }
+            source->UnMap();
+            auto *guardData = guards->Map();
+            ASSERT_TRUE(guardData);
+            std::fill_n(guardData, targetBytes, uint8_t{0xCD});
+            guards->UnMap();
+            result.expected.assign(targetBytes, 0xCD);
+            for (const auto &region : reads) {
+                const uint32_t width  = std::max(1u, descriptor.extent.width >> region.subRange.level);
+                const auto    &pixels = imageBytes[region.subRange.baseLayer * descriptor.mipLevels + region.subRange.level];
+                for (uint32_t y = 0; y < region.imageExtent.height; ++y)
+                    std::copy_n(pixels.data() + (uint64_t{y + region.imageOffset.y} * width + region.imageOffset.x) * 4, region.imageExtent.width * 4,
+                                result.expected.data() + region.bufferOffset + uint64_t{y} * region.bufferRowLength * 4);
+            }
+            descriptor.format = PixelFormat::RGBA8_UNORM;
+            descriptor.usage  = ImageUsageFlagBit::TRANSFER_SRC | ImageUsageFlagBit::TRANSFER_DST;
+            FrameGraphImage image;
+            image.descriptor = descriptor;
+            image.image      = ImagePtr(device->CreateImage(descriptor));
+            ASSERT_TRUE(image.image);
+            FrameGraphBuilder builder;
+            const auto        imageHandle = std::get<GraphImageHandle>(builder.Import(image));
+            const auto from = std::get<GraphBufferHandle>(builder.Import(source, CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, true));
+            const auto guardHandle =
+                std::get<GraphBufferHandle>(builder.Import(guards, CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, true));
+            const auto target =
+                std::get<GraphBufferHandle>(builder.Import(result.readback, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
+            ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy(BufferCopyPass{guardHandle, target, 0, 0, targetBytes})));
+            for (const auto &patch : uploads)
+                ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(
+                    builder.Copy(BufferImageCopyPass{from, imageHandle, patch.region, ImageCopyDirection::BUFFER_TO_IMAGE})));
+            for (const auto &region : reads)
+                ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(
+                    builder.Copy(BufferImageCopyPass{target, imageHandle, region, ImageCopyDirection::IMAGE_TO_BUFFER})));
+            ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export(GraphBufferExport{target, 0, targetBytes})));
+            auto frozen = builder.Freeze();
+            if (const auto *error = std::get_if<FrameError>(&frozen))
+                FAIL() << error->message;
+            result.graph = std::get<std::shared_ptr<const FrozenFrameGraph>>(std::move(frozen));
+        }
+        static void ExpectCopyBytes(const CopyRoundTrip &result)
+        {
+            const auto *bytes = result.readback->Map();
+            ASSERT_TRUE(bytes);
+            const auto mismatch = std::mismatch(result.expected.begin(), result.expected.end(), bytes);
+            if (mismatch.first != result.expected.end())
+                ADD_FAILURE() << "Byte " << std::distance(result.expected.begin(), mismatch.first) << ": expected " << uint32_t{*mismatch.first}
+                              << ", got " << uint32_t{*mismatch.second};
+            result.readback->UnMap();
+        }
+        static std::vector<const D3D12ImageCopyStep *> ImageCopies(const D3D12CompiledFrame &frame)
+        {
+            std::vector<const D3D12ImageCopyStep *> copies;
+            for (const auto &task : frame.encoder->tasks)
+                if (const auto *copy = std::get_if<D3D12ImageCopyStep>(&task.operation))
+                    copies.push_back(copy);
+            return copies;
         }
         BufferPtr StorageBufferOf()
         {
@@ -1044,6 +1166,236 @@ TEST_F(D3D12FrameCompilerTest, TightRowsUploadReadbackAndIntermediateLoad)
     after->UnMap();
 }
 
+TEST_F(D3D12FrameCompilerTest, AlignedFourKUploadAndReadbackNeedNoScratch)
+{
+    DeviceFrameContextInitInfo info{1, 1, 101, 32};
+    info.allocations.scratchBytes = 0;
+    context.reset(device->CreateFrameContext(info));
+    ASSERT_TRUE(context);
+    Image::Descriptor descriptor;
+    descriptor.extent       = {3840, 2160, 1};
+    const auto       region = CopyRegion(3840, 2160, 0, 15360);
+    const std::array uploads{CopyPatch{region, 17}};
+    const std::array reads{region};
+    CopyRoundTrip    result;
+    BuildCopyRoundTrip(result, descriptor, uploads, reads);
+    ASSERT_TRUE(result.graph);
+    EXPECT_GT(result.expected.size(), 16u * 1024 * 1024);
+    Execute(result.graph, [](const D3D12CompiledFrame &frame) {
+        const auto copies = ImageCopies(frame);
+        ASSERT_EQ(copies.size(), 2u);
+        for (const auto *copy : copies) {
+            EXPECT_TRUE(copy->direct);
+            EXPECT_FALSE(copy->scratch);
+            EXPECT_EQ(copy->footprint.Offset, 0u);
+            EXPECT_EQ(copy->footprint.Footprint.RowPitch, 15360u);
+        }
+        EXPECT_TRUE(copies.front()->upload);
+        EXPECT_FALSE(copies.back()->upload);
+    });
+    ExpectCopyBytes(result);
+}
+
+TEST_F(D3D12FrameCompilerTest, AlignedPaddedPartialSubresourcePreservesImageAndBufferGuards)
+{
+    DeviceFrameContextInitInfo info{1, 1, 101, 32};
+    info.allocations.scratchBytes = 0;
+    context.reset(device->CreateFrameContext(info));
+    ASSERT_TRUE(context);
+    Image::Descriptor descriptor;
+    descriptor.extent      = {16, 12, 1};
+    descriptor.mipLevels   = 2;
+    descriptor.arrayLayers = 2;
+    std::vector<CopyPatch>       uploads;
+    std::vector<BufferImageCopy> reads;
+    for (uint32_t layer = 0; layer < 2; ++layer)
+        for (uint32_t level = 0; level < 2; ++level) {
+            const uint32_t index = layer * 2 + level;
+            uploads.push_back({CopyRegion(16 >> level, 12 >> level, 4096 + index * 4096, 256, level, layer), static_cast<uint8_t>(index * 29)});
+            reads.push_back(CopyRegion(16 >> level, 12 >> level, 512 + index * 8192, 512, level, layer));
+        }
+    uploads.push_back({CopyRegion(3, 2, 512, 512, 1, 1, 2, 1), 193});
+    reads.push_back(CopyRegion(3, 2, 32768, 768, 1, 1, 2, 1));
+    CopyRoundTrip result;
+    BuildCopyRoundTrip(result, descriptor, uploads, reads);
+    ASSERT_TRUE(result.graph);
+    Execute(result.graph, [](const D3D12CompiledFrame &frame) {
+        const auto copies = ImageCopies(frame);
+        ASSERT_EQ(copies.size(), 10u);
+        uint32_t partialCopies = 0, readbackCopies = 0;
+        for (const auto *copy : copies) {
+            EXPECT_TRUE(copy->direct);
+            EXPECT_FALSE(copy->scratch);
+            EXPECT_EQ(copy->footprint.Offset, copy->bufferOffset);
+            EXPECT_EQ(copy->footprint.Footprint.RowPitch, copy->bufferRowPitch);
+            EXPECT_NE(copy->bufferOffset, 0u);
+            if (!copy->upload) {
+                ++readbackCopies;
+                EXPECT_EQ(copy->bufferRowPitch, copy->imageBox.left ? 768u : 512u);
+                EXPECT_EQ(copy->bufferOffset, copy->imageBox.left ? 32768u : 512u + copy->subresource * 8192u);
+            }
+            if (copy->imageBox.left) {
+                ++partialCopies;
+                EXPECT_EQ(copy->subresource, 3u);
+                EXPECT_EQ(copy->imageBox.left, 2u);
+                EXPECT_EQ(copy->imageBox.top, 1u);
+                EXPECT_EQ(copy->imageBox.right, 5u);
+                EXPECT_EQ(copy->imageBox.bottom, 3u);
+            }
+        }
+        EXPECT_EQ(partialCopies, 2u);
+        EXPECT_EQ(readbackCopies, 5u);
+    });
+    ExpectCopyBytes(result);
+}
+
+TEST_F(D3D12FrameCompilerTest, UnalignedUploadAndReadbackPreservePaddingAndGuards)
+{
+    DeviceFrameContextInitInfo info{1, 1, 101, 32};
+    info.allocations.scratchBytes = 4096;
+    context.reset(device->CreateFrameContext(info));
+    ASSERT_TRUE(context);
+    Image::Descriptor descriptor;
+    descriptor.extent = {8, 8, 1};
+    const std::array uploads{CopyPatch{CopyRegion(8, 8, 4, 36), 97}};
+    const std::array reads{CopyRegion(8, 8, 12, 40)};
+    CopyRoundTrip    result;
+    BuildCopyRoundTrip(result, descriptor, uploads, reads);
+    ASSERT_TRUE(result.graph);
+    Execute(result.graph, [](const D3D12CompiledFrame &frame) {
+        const auto copies = ImageCopies(frame);
+        ASSERT_EQ(copies.size(), 2u);
+        for (const auto *copy : copies) {
+            EXPECT_FALSE(copy->direct);
+            EXPECT_TRUE(copy->scratch);
+            EXPECT_EQ(copy->footprint.Footprint.RowPitch, 256u);
+            EXPECT_EQ(copy->rowBytes, 32u);
+        }
+        EXPECT_EQ(copies[0]->footprint.Offset, 0u);
+        EXPECT_EQ(copies[1]->footprint.Offset, 2048u);
+        EXPECT_EQ(copies[0]->bufferOffset, 4u);
+        EXPECT_EQ(copies[1]->bufferOffset, 12u);
+    });
+    ExpectCopyBytes(result);
+}
+
+TEST_F(D3D12FrameCompilerTest, UnalignedScratchExhaustionRollsBackBeforeMixedCopyRecovery)
+{
+    DeviceFrameContextInitInfo info{1, 1, 101, 32};
+    info.allocations.scratchBytes = 2048;
+    context.reset(device->CreateFrameContext(info));
+    ASSERT_TRUE(context);
+    Image::Descriptor descriptor;
+    descriptor.extent = {8, 8, 1};
+    const std::array reads{CopyRegion(8, 8, 12, 40)};
+    const std::array failingUploads{CopyPatch{CopyRegion(8, 8, 4, 36), 41}};
+    CopyRoundTrip    failing;
+    BuildCopyRoundTrip(failing, descriptor, failingUploads, reads);
+    ASSERT_TRUE(failing.graph);
+    DxProbe    probe(*device);
+    const auto lease  = Begin();
+    const auto failed = context->Compile(lease, failing.graph);
+    ASSERT_TRUE(std::holds_alternative<FrameError>(failed));
+    const auto &error = std::get<FrameError>(failed);
+    EXPECT_EQ(error.code, FrameErrorCode::OUT_OF_MEMORY);
+    EXPECT_EQ(error.message, "DX12 image copy scratch allocation failed (requested=1824, used=1824, budget=2048)");
+    EXPECT_EQ(probe.createdLists, 0u);
+    EXPECT_EQ(probe.submits, 0u);
+    const std::array retryUploads{CopyPatch{CopyRegion(8, 8, 512, 256), 41}};
+    CopyRoundTrip    retry;
+    BuildCopyRoundTrip(retry, descriptor, retryUploads, reads);
+    ASSERT_TRUE(retry.graph);
+    auto compiled = context->Compile(lease, retry.graph);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
+    auto       plan   = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
+    const auto copies = ImageCopies(*static_cast<const D3D12CompiledFrame *>(plan.get()));
+    ASSERT_EQ(copies.size(), 2u);
+    EXPECT_TRUE(copies[0]->direct);
+    EXPECT_FALSE(copies[0]->scratch);
+    EXPECT_FALSE(copies[1]->direct);
+    ASSERT_TRUE(copies[1]->scratch);
+    EXPECT_EQ(copies[1]->footprint.Offset, 0u);
+    auto dispatched = context->Dispatch(plan);
+    ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
+    auto collected = Collect(std::get<EncodingTicket>(dispatched));
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
+    auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
+    Complete();
+    EXPECT_EQ(probe.submits, 1u);
+    ExpectCopyBytes(retry);
+}
+
+TEST_F(D3D12FrameCompilerTest, OversizedSingleRowPitchRejectsWithoutChangingReadbackAndLeaseRecovers)
+{
+    DeviceFrameContextInitInfo info{1, 1, 101, 32};
+    info.allocations.scratchBytes = 0;
+    context.reset(device->CreateFrameContext(info));
+    ASSERT_TRUE(context);
+    Image::Descriptor descriptor;
+    descriptor.extent       = {8, 1, 1};
+    const auto       region = CopyRegion(8, 1, 0, 256);
+    const std::array uploads{CopyPatch{region, 73}};
+    const std::array reads{region};
+    CopyRoundTrip    original;
+    BuildCopyRoundTrip(original, descriptor, uploads, reads);
+    ASSERT_TRUE(original.graph);
+    Execute(original.graph);
+    ExpectCopyBytes(original);
+    DxProbe    probe(*device);
+    const auto lease = Begin();
+    for (const auto direction : {ImageCopyDirection::BUFFER_TO_IMAGE, ImageCopyDirection::IMAGE_TO_BUFFER}) {
+        SCOPED_TRACE(static_cast<uint32_t>(direction));
+        FrameGraphBuilder builder;
+        auto              image = ImageOf();
+        image.initial           = ImageLayout::TRANSFER_SRC;
+        image.initialized       = true;
+        const auto imageHandle  = std::get<GraphImageHandle>(builder.Import(image));
+        const auto source       = BufferOf(true, 32);
+        ASSERT_TRUE(source);
+        const auto buffer             = direction == ImageCopyDirection::BUFFER_TO_IMAGE ? source : original.readback;
+        const auto state              = direction == ImageCopyDirection::BUFFER_TO_IMAGE ? CopyBufferState::HOST_WRITE : CopyBufferState::HOST_READ;
+        const auto bufferHandle       = std::get<GraphBufferHandle>(builder.Import(buffer, state, state, true));
+        auto       invalidRegion      = region;
+        invalidRegion.bufferRowLength = 1u << 30;
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(
+            builder.Copy(BufferImageCopyPass{bufferHandle, imageHandle, invalidRegion, direction, true})));
+        auto frozen = builder.Freeze();
+        ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const FrozenFrameGraph>>(frozen));
+        const auto rejected = context->Compile(lease, std::get<std::shared_ptr<const FrozenFrameGraph>>(std::move(frozen)));
+        ASSERT_TRUE(std::holds_alternative<FrameError>(rejected));
+        EXPECT_EQ(std::get<FrameError>(rejected).code, FrameErrorCode::COMPILE_FAILED);
+        EXPECT_TRUE(
+            std::get<FrameError>(rejected).message.starts_with("pass=0: Image copy row pitch exceeds the supported byte range image=0 graph="));
+        EXPECT_EQ(probe.createdLists, 0u);
+        EXPECT_EQ(probe.submits, 0u);
+        ExpectCopyBytes(original);
+    }
+    CopyRoundTrip retry;
+    BuildCopyRoundTrip(retry, descriptor, uploads, reads);
+    ASSERT_TRUE(retry.graph);
+    auto compiled = context->Compile(lease, retry.graph);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
+    auto       plan   = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
+    const auto copies = ImageCopies(*static_cast<const D3D12CompiledFrame *>(plan.get()));
+    ASSERT_EQ(copies.size(), 2u);
+    for (const auto *copy : copies) {
+        EXPECT_TRUE(copy->direct);
+        EXPECT_FALSE(copy->scratch);
+        EXPECT_EQ(copy->footprint.Footprint.RowPitch, 256u);
+    }
+    auto dispatched = context->Dispatch(plan);
+    ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
+    auto collected = Collect(std::get<EncodingTicket>(dispatched));
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
+    auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
+    Complete();
+    EXPECT_EQ(probe.submits, 1u);
+    ExpectCopyBytes(original);
+    ExpectCopyBytes(retry);
+}
+
 TEST_F(D3D12FrameCompilerTest, ActualWorkersOverlapAndListsSubmitInPlanOrder)
 {
     DxProbe probe(*device);
@@ -1479,7 +1831,7 @@ TEST_F(D3D12FrameCompilerTest, DirectComputeRejectsUnknownAndDifferentDeviceBefo
             delete value;
         }
     };
-    const std::unique_ptr<Device, decltype(releaseDevice)> otherDevice(backend->CreateDevice(), releaseDevice);
+    const std::unique_ptr<Device, decltype(releaseDevice)> otherDevice(backend->CreateDevice({}), releaseDevice);
     ASSERT_TRUE(otherDevice);
     const auto cs = CompileGpuFunction(*otherDevice, kGpuComputeSource, ShaderStageFlagBit::CS, "CSMain");
     ASSERT_TRUE(cs);

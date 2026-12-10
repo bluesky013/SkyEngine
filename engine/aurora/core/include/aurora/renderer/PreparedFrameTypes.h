@@ -20,6 +20,7 @@ namespace sky::aurora {
         std::optional<AABB>   worldBounds;
         bool                  receiveShadow = true;
         uint32_t              skinning      = UINT32_MAX;
+        uint64_t              temporalReset = 0;
     };
 
     struct PreparedPointLight {

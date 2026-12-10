@@ -24,6 +24,11 @@ namespace sky::aurora {
     class FramePersistentImage {
     public:
         FramePersistentImage() = default;
+        // Imported graphs retain tracking through CPU/GPU retirement.
+        bool HasBorrowers() const
+        {
+            return tracking && tracking.use_count() > 1;
+        }
 
     private:
         friend class FrameComposer;
@@ -38,6 +43,13 @@ namespace sky::aurora {
     struct FrameImportedImage {
         GraphImageHandle image;
         bool             initialized = false;
+    };
+    struct FrameImageStatisticsRequest {
+        GraphImageHandle                 image;
+        Name                             feature;
+        ViewId                           view;
+        Extent2D                         extent;
+        std::vector<FrameStatisticValue> values;
     };
 
     class FrameGraphDeclarations {
@@ -92,6 +104,11 @@ namespace sky::aurora {
     class FrameGraphBuildContext : public FrameGraphDeclarations, public FrameGraphServices {
     public:
         ~FrameGraphBuildContext() override = default;
+        // RGBA8_UNORM diagnostic image, red-channel histogram and all-channel sums; no synchronous wait.
+        virtual FrameOperationResult CollectImageStatistics(FrameImageStatisticsRequest)
+        {
+            return FrameError{FrameErrorCode::UNSUPPORTED, "Asynchronous image statistics are unavailable"};
+        }
         virtual std::variant<FrameError, FramePersistentImage> CreatePersistentImage(const Image::Descriptor &)
         {
             return FrameError{FrameErrorCode::UNSUPPORTED, "Persistent feature images are unavailable"};
@@ -134,6 +151,7 @@ namespace sky::aurora {
     };
 
     // Borrowed for the callback only; scene color/depth are owned by the scene feature.
+    enum class SceneTemporalResponse : uint8_t { UNKNOWN, STABLE, REACTIVE, END };
     struct SceneRenderStageContext {
         const PreparedViewData       &view;
         GraphImageHandle              color;
@@ -142,6 +160,7 @@ namespace sky::aurora {
         std::optional<SceneHeightFog> medium;
         SceneMediumLightingResources  mediumLighting;
         SceneMediumRenderQuality      mediumQuality;
+        GraphImageHandle              temporalResponse;
     };
 
     class ISceneRenderExtension {
@@ -160,6 +179,14 @@ namespace sky::aurora {
         {
             return false;
         }
+        virtual bool SupportsReverseDepth() const
+        {
+            return false;
+        }
+        virtual SceneTemporalResponse GetTemporalResponse() const
+        {
+            return SceneTemporalResponse::UNKNOWN;
+        }
         virtual std::variant<RendererError, std::optional<SceneHeightFog>> DescribeMedium(const FrameExtensionPayload &) const
         {
             return std::optional<SceneHeightFog>{};
@@ -171,7 +198,12 @@ namespace sky::aurora {
         virtual std::optional<RendererError> Validate(const FrameExtensionPayload &) const = 0;
         // Loaded scene attachments only; must not clear or retain borrowed state.
         virtual FrameOperationResult Build(FrameGraphBuildContext &, const SceneRenderStageContext &, const FrameExtensionPayload &) = 0;
-        virtual void                 OnRetired()
+        // Reads final current scene HDR after all color contributors, before temporal resolve/exposure/display.
+        virtual FrameOperationResult MeasureSceneColor(FrameGraphBuildContext &, const SceneRenderStageContext &, const FrameExtensionPayload &)
+        {
+            return FrameOperationComplete{};
+        }
+        virtual void OnRetired()
         {
         }
     };
@@ -207,6 +239,22 @@ namespace sky::aurora {
         virtual void OnFrameSubmitted(uint64_t sequence)
         {
             (void)sequence;
+        }
+        virtual void OnFrameDiscarded(uint64_t sequence)
+        {
+            (void)sequence;
+        }
+        virtual void OnViewDestroyed(ViewId view)
+        {
+            (void)view;
+        }
+        virtual void OnSceneDestroyed(SceneId scene)
+        {
+            (void)scene;
+        }
+        virtual void OnEnabledChanged(bool enabled)
+        {
+            (void)enabled;
         }
         virtual bool SupportsSceneExtensions() const
         {
