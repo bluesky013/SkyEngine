@@ -28,6 +28,7 @@ namespace sky {
         std::string   GetInternalPath() const override;
         std::string   GetBundlePath() const override;
         std::string   GetUserConfigPath() const override;
+        std::string   GetCachePath() const override;
         FileSystemPtr GetBundleFileSystem() override;
         void         *GetMainWinHandle() const override;
         void         *GetNativeApp() const override

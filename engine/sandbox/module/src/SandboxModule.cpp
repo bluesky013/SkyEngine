@@ -434,6 +434,9 @@ namespace sky::editor {
             LOG_E(TAG, "GPU profiling requires a project and must be configured before renderer initialization");
             return false;
         }
+        aurora::ShaderCacheHostConfig shaderCacheConfig;
+        aurora::ParseShaderCacheHostArgs(args, shaderCacheConfig);
+        renderer.ConfigureShaderCache(std::move(shaderCacheConfig));
         quitAfterGpuProfile = startup.quitAfterGpuProfile;
         if (!renderer.Init("SandboxEditor", 1280, 720, api, false, vulkanConfig, std::move(shaderBundle))) {
             return false;

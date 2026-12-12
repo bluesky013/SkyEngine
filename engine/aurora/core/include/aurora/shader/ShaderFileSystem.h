@@ -8,10 +8,15 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <variant>
 
 namespace sky::aurora {
+
+    class ShaderLocalCache;
+
+    uint64_t HashShaderContent(std::string_view content);
 
     class ShaderFileSystem : public sky::MultiFileSystem {
     public:
@@ -41,24 +46,37 @@ namespace sky::aurora {
 
         // Read an exact canonical path; bundle contents precede unowned loose sources.
         bool ReadFile(const std::string &path, std::string &content);
+        bool ReadFileWithHash(const std::string &path, std::string &content, uint64_t &outHash);
+        bool FileHash(const std::string &path, uint64_t &outHash);
 
     private:
-        bool Resolve(const std::string &path, std::string &content);
+        struct IndexedBundleFile {
+            std::shared_ptr<const ShaderSourceBundle> bundle;
+            size_t                                    fileIndex   = 0;
+            uint64_t                                  contentHash = 0;
+        };
+
+        void RebuildBundleIndex();
+        bool Resolve(const std::string &path, std::string *content, uint64_t *hash);
 
         std::unordered_map<std::string, std::string>                               mFiles;
         std::unordered_map<std::string, std::shared_ptr<const ShaderSourceBundle>> bundles;
+        std::unordered_map<std::string, IndexedBundleFile>                         mBundleFileIndex;
     };
 
-    enum class ShaderResourceMode : uint8_t { DEVELOPMENT, PRODUCTS };
+    enum class ShaderResourceMode : uint8_t { DEVELOPMENT, PRODUCTS, END };
 
     struct ShaderResources {
+        ShaderResourceMode                mode = ShaderResourceMode::DEVELOPMENT;
         std::shared_ptr<ShaderFileSystem> sources;
         FileSystemPtr                     products;
+        std::shared_ptr<ShaderLocalCache> localCache;
     };
 
     bool LoadShaderProductEnvironment(IFileSystem &products, ShaderTarget target, ShaderTargetEnvironment &out, std::string &error);
 
     // Select one provider explicitly; opening a child filesystem does not prove its contents exist.
-    std::variant<std::string, ShaderResources> LoadShaderResources(IFileSystem &bundle, API backend, ShaderResourceMode mode);
+    std::variant<std::string, ShaderResources>
+    LoadShaderResources(IFileSystem &bundle, API backend, ShaderResourceMode mode, std::shared_ptr<ShaderLocalCache> localCache = {});
 
 } // namespace sky::aurora

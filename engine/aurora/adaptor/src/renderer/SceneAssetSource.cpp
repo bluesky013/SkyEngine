@@ -253,13 +253,15 @@ namespace sky::aurora {
                 cachedBytes    = 0;
                 loadedRevision = current;
             }
-            SceneAssetSource(std::shared_ptr<ShaderFileSystem>                    source,
+            SceneAssetSource(ShaderResources                                      inShaders,
                              std::function<AssetPtr(const Uuid &)>                load,
-                             FileSystemPtr                                        products,
                              std::shared_ptr<const SceneMaterialCapabilitySource> capabilities,
                              SceneMaterialCompilation                             compilation)
-                : files(std::move(source)), loader(std::move(load)), products(std::move(products)), capabilities(std::move(capabilities))
+                : shaders(std::move(inShaders)), loader(std::move(load)), capabilities(std::move(capabilities))
             {
+                if (!shaders.sources) {
+                    shaders.sources = std::make_shared<ShaderFileSystem>();
+                }
                 if (compilation == SceneMaterialCompilation::Asynchronous)
                     compilerPool = std::make_unique<ThreadPool>(1);
             }
@@ -631,8 +633,9 @@ namespace sky::aurora {
             const GlobalVariantLayout &PipelineLayout()
             {
                 if (!pipelineLayoutReady) {
-                    pipelineLayoutReady = products ? pipelineLayout.LoadPublished(*products, &pipelineError)
-                                                   : pipelineLayout.Load(*files, "aurora/config/pipeline_variants.slang", &pipelineError);
+                    pipelineLayoutReady = (shaders.mode == ShaderResourceMode::PRODUCTS && shaders.products)
+                                              ? pipelineLayout.LoadPublished(*shaders.products, &pipelineError)
+                                              : pipelineLayout.Load(*shaders.sources, "aurora/config/pipeline_variants.slang", &pipelineError);
                 }
                 return pipelineLayout;
             }
@@ -646,8 +649,9 @@ namespace sky::aurora {
                 if (!target) {
                     return RendererError{.code = RendererErrorCode::UNSUPPORTED, .message = "Technique backend is unsupported"};
                 }
-                ShaderResolver      resolver(products.Get(), nullptr, *files, 0, 0,
-                                        products ? ShaderResolveMode::PRODUCTS : ShaderResolveMode::DEVELOPMENT);
+                const auto          resolveMode = shaders.mode == ShaderResourceMode::PRODUCTS ? ShaderResolveMode::PRODUCTS : ShaderResolveMode::DEVELOPMENT;
+                ShaderResolver      resolver(shaders.products.Get(), nullptr, *shaders.sources, 0, 0, resolveMode, {},
+                                        resolveMode == ShaderResolveMode::DEVELOPMENT ? shaders.localCache : nullptr);
                 ShaderVariantSchema schema;
                 uint64_t            schemaFp = 0;
                 std::string         error;
@@ -791,8 +795,7 @@ namespace sky::aurora {
                 std::atomic_bool ready{false};
             };
             struct ProgramInput {
-                std::shared_ptr<ShaderFileSystem>          sources;
-                FileSystemPtr                              products;
+                ShaderResources                            shaders;
                 std::shared_ptr<const ShaderCompilerLease> compiler;
                 API                                        backend;
                 ShaderTechnique                            technique;
@@ -802,7 +805,7 @@ namespace sky::aurora {
             std::optional<CompiledProgram> PollProgram(API backend, const ShaderTechnique &technique, const ShaderTechniqueVariant &variant)
             {
                 if (!compilerPool)
-                    return CompileShaderTechnique(*files, backend, technique, products.Get(), &variant);
+                    return CompileShaderTechnique(shaders, backend, technique, &variant);
 
                 const ProgramKey key{backend,
                                      technique.vertex.relativePath,
@@ -818,19 +821,21 @@ namespace sky::aurora {
                 }
                 if (programs.size() >= MAX_PROGRAM_ENTRIES)
                     return RendererError{RendererErrorCode::OUT_OF_MEMORY, "Scene material program cache capacity exceeded"};
-                const auto compiler = products ? nullptr : ShaderCompilerFactory::Get().Acquire();
-                if (!products && !compiler)
+                const bool productsOnly = shaders.mode == ShaderResourceMode::PRODUCTS;
+                const auto compiler     = productsOnly ? nullptr : ShaderCompilerFactory::Get().Acquire();
+                if (!productsOnly && !compiler)
                     return Invalid("Asynchronous scene materials require an owned shader compiler");
                 const std::array roots{technique.vertex.relativePath, technique.fragment.relativePath};
-                auto             job = std::make_shared<ProgramJob>();
-                auto             input =
-                    std::make_shared<ProgramInput>(ProgramInput{files->SnapshotProgram(roots), products, compiler, backend, technique, variant, job});
+                ShaderResources  workerShaders = shaders;
+                workerShaders.sources          = shaders.sources->SnapshotProgram(roots);
+                auto job                       = std::make_shared<ProgramJob>();
+                auto input = std::make_shared<ProgramInput>(ProgramInput{std::move(workerShaders), compiler, backend, technique, variant, job});
                 programs.emplace(key, job);
                 compilerPool->Schedule([input = std::move(input)](ThreadContext &) {
                     // Invalidation drops queued results; a running worker owns all its compile inputs.
                     if (const auto destination = input->destination.lock()) {
-                        destination->result = CompileShaderTechnique(*input->sources, input->backend, input->technique, input->products.Get(),
-                                                                     &input->variant, input->compiler);
+                        destination->result =
+                            CompileShaderTechnique(input->shaders, input->backend, input->technique, &input->variant, input->compiler);
                         destination->ready.store(true, std::memory_order_release);
                     }
                 });
@@ -975,7 +980,7 @@ namespace sky::aurora {
                     .product = id, .revision = loadedRevision, .usageVariant = layoutFp == 0 ? 1ull : layoutFp, .deviceEpoch = info.deviceEpoch};
                 return result;
             }
-            std::shared_ptr<ShaderFileSystem>                                                                          files;
+            ShaderResources                                                                                            shaders;
             std::function<AssetPtr(const Uuid &)>                                                                      loader;
             std::map<Uuid, AssetPtr>                                                                                   assets;
             std::map<std::tuple<Uuid, Uuid, API, uint64_t, bool>, std::shared_ptr<const SceneMeshResources>>           cache;
@@ -990,7 +995,6 @@ namespace sky::aurora {
             std::map<Uuid, std::optional<AABB>>                                                                        bounds;
             std::map<Uuid, std::unique_ptr<AssetWatch>>                                                                watches;
             uint64_t                                                                                                   cachedBytes = 0;
-            FileSystemPtr                                                                                              products;
             std::shared_ptr<const SceneMaterialCapabilitySource>                                                       capabilities;
             GlobalVariantLayout                                                                                        pipelineLayout;
             bool                                                                                                       pipelineLayoutReady = false;
@@ -999,18 +1003,29 @@ namespace sky::aurora {
             std::unique_ptr<ThreadPool>                                                                                compilerPool;
         };
     } // namespace
+    std::shared_ptr<ISceneResourceSource> CreateSceneAssetSource(ShaderResources                                      shaders,
+                                                                 std::function<AssetPtr(const Uuid &)>                loader,
+                                                                 std::shared_ptr<const SceneMaterialCapabilitySource> capabilities,
+                                                                 SceneMaterialCompilation                             compilation)
+    {
+        if (!shaders.sources) {
+            shaders.sources = std::make_shared<ShaderFileSystem>();
+        }
+        if (!loader) {
+            loader = [](const Uuid &id) { return AssetManager::Get()->LoadAsset(id); };
+        }
+        return std::make_shared<SceneAssetSource>(std::move(shaders), std::move(loader), std::move(capabilities), compilation);
+    }
     std::shared_ptr<ISceneResourceSource> CreateSceneAssetSource(std::shared_ptr<ShaderFileSystem>                    files,
                                                                  std::function<AssetPtr(const Uuid &)>                loader,
                                                                  FileSystemPtr                                        products,
                                                                  std::shared_ptr<const SceneMaterialCapabilitySource> capabilities,
                                                                  SceneMaterialCompilation                             compilation)
     {
-        if (!files) {
-            files = std::make_shared<ShaderFileSystem>();
-        }
-        if (!loader) {
-            loader = [](const Uuid &id) { return AssetManager::Get()->LoadAsset(id); };
-        }
-        return std::make_shared<SceneAssetSource>(std::move(files), std::move(loader), std::move(products), std::move(capabilities), compilation);
+        ShaderResources shaders;
+        shaders.mode     = products ? ShaderResourceMode::PRODUCTS : ShaderResourceMode::DEVELOPMENT;
+        shaders.sources  = std::move(files);
+        shaders.products = std::move(products);
+        return CreateSceneAssetSource(std::move(shaders), std::move(loader), std::move(capabilities), compilation);
     }
 } // namespace sky::aurora

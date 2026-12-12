@@ -1,10 +1,13 @@
 #include "plugins/first/shaders/ToonPass.h"
 #include "plugins/second/shaders/ToonPass.h"
 #include <algorithm>
+#include <aurora/shader/ShaderCacheService.h>
 #include <aurora/shader/ShaderCompilerSlang.h>
 #include <aurora/shader/ShaderFileSystem.h>
+#include <aurora/shader/ShaderLocalCache.h>
 #include <aurora/shader/ShaderResolver.h>
 #include <core/file/FileSystem.h>
+#include <filesystem>
 #include <gtest/gtest.h>
 
 using namespace sky;
@@ -163,6 +166,65 @@ TEST(ShaderBundleLoading, IndependentModuleInventoriesLoadWithoutPathRemapping)
     EXPECT_TRUE(files.ReadFile("second/pipeline/ToonPass.slangh", text));
     EXPECT_FALSE(files.LoadBundles(root, "plugins/missing", &error));
     EXPECT_TRUE(files.ReadFile("first/pipeline/ToonPass.slangh", text));
+}
+
+TEST_P(ShaderBundles, ObservedMacroIncludeInvalidatesLocalCacheInSlang)
+{
+    ShaderCacheService::Get().ResetForTesting();
+    const auto cacheDir =
+        std::filesystem::temp_directory_path() / ("sky-slang-ddc-macro-" + std::to_string(static_cast<uint32_t>(GetParam())));
+    std::error_code ec;
+    std::filesystem::remove_all(cacheDir, ec);
+    auto ddc = std::make_shared<ShaderLocalCache>(FileSystemPtr(new NativeFileSystem(FilePath(cacheDir.string()))));
+
+    auto makeFiles = [](const char *localValue) {
+        auto                     files = std::make_unique<ShaderFileSystem>();
+        const ShaderSourceBundle bundle{
+            "first",
+            {},
+            {{"first/pipeline/ToonPass.slang",
+              "#define LOCAL \"Local.slangh\"\n#include LOCAL\nfloat4 FSMain():SV_Target{return localColor;}"},
+             {"first/pipeline/Local.slangh", localValue},
+             {"first/pipeline/ToonPass.slang.json", "{}"}}};
+        EXPECT_TRUE(files->AddBundles(std::span{&bundle, 1}));
+        return files;
+    };
+
+    ShaderCacheService::Get().ResetStats();
+    {
+        auto                files = makeFiles("static const float4 localColor = float4(1,0,0,1);");
+        ShaderResolver      resolver(nullptr, nullptr, *files, 0, 0, ShaderResolveMode::DEVELOPMENT, {}, ddc);
+        ShaderCompileResult first;
+        std::string         error;
+        ASSERT_TRUE(resolver.ResolveShader(Request("first"), first, &error)) << error;
+        EXPECT_EQ(ShaderCacheService::Get().GetStats().compiles, 1u);
+    }
+
+    // Restart: unchanged Local.slangh -> 100% cache hit, 0 compiles!
+    ShaderCacheService::Get().ClearMemoryCache();
+    {
+        auto                files = makeFiles("static const float4 localColor = float4(1,0,0,1);");
+        ShaderResolver      resolver(nullptr, nullptr, *files, 0, 0, ShaderResolveMode::DEVELOPMENT, {}, ddc);
+        ShaderCompileResult warm;
+        std::string         error;
+        ASSERT_TRUE(resolver.ResolveShader(Request("first"), warm, &error)) << error;
+        EXPECT_EQ(ShaderCacheService::Get().GetStats().compiles, 1u);
+        EXPECT_EQ(ShaderCacheService::Get().GetStats().localHits, 1u);
+    }
+
+    // Edit macro-included Local.slangh without touching ToonPass.slang -> SlangFileSystemAdapter observed dep invalidates cache!
+    ShaderCacheService::Get().ClearMemoryCache();
+    {
+        auto                files = makeFiles("static const float4 localColor = float4(0,1,0,1);");
+        ShaderResolver      resolver(nullptr, nullptr, *files, 0, 0, ShaderResolveMode::DEVELOPMENT, {}, ddc);
+        ShaderCompileResult rebuilt;
+        std::string         error;
+        ASSERT_TRUE(resolver.ResolveShader(Request("first"), rebuilt, &error)) << error;
+        EXPECT_EQ(ShaderCacheService::Get().GetStats().compiles, 2u);
+    }
+
+    ShaderCacheService::Get().ResetForTesting();
+    std::filesystem::remove_all(cacheDir, ec);
 }
 
 #if defined(_WIN32)

@@ -4,7 +4,28 @@
 
 #include <framework/platform/PlatformBase.h>
 
+#include <filesystem>
+
 namespace sky {
+
+    std::string PlatformBase::GetCachePath() const
+    {
+        const std::string internal = GetInternalPath();
+        if (internal.empty()) {
+            return {};
+        }
+        const auto      cacheDir = std::filesystem::path(internal) / "cache";
+        std::error_code ec;
+        std::filesystem::create_directories(cacheDir, ec);
+        if (ec) {
+            return {};
+        }
+        std::string result = cacheDir.string();
+        if (!result.empty() && result.back() != '/' && result.back() != '\\') {
+            result += '/';
+        }
+        return result;
+    }
 
     FileSystemPtr PlatformBase::GetBundleFileSystem()
     {
@@ -78,6 +99,11 @@ namespace sky {
     std::string Platform::GetUserConfigPath() const
     {
         return platform != nullptr ? platform->GetUserConfigPath() : std::string{};
+    }
+
+    std::string Platform::GetCachePath() const
+    {
+        return platform != nullptr ? platform->GetCachePath() : std::string{};
     }
 
     void *Platform::GetMainWinHandle() const

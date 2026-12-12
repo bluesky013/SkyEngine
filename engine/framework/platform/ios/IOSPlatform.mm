@@ -102,6 +102,27 @@ namespace sky {
         return result;
     }
 
+    std::string IOSPlatform::GetCachePath() const
+    {
+        NSArray *paths = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+        if (paths.count == 0) {
+            return {};
+        }
+        const std::filesystem::path cacheDir = std::filesystem::path([[paths objectAtIndex:0] UTF8String]) / "SkyEngine";
+
+        std::error_code ec;
+        std::filesystem::create_directories(cacheDir, ec);
+        if (ec) {
+            return {};
+        }
+
+        std::string result = cacheDir.string();
+        if (!result.empty() && result.back() != '/') {
+            result += '/';
+        }
+        return result;
+    }
+
     std::string IOSPlatform::GetEnvVariable(const std::string &env) const
     {
         const char *value = std::getenv(env.c_str());

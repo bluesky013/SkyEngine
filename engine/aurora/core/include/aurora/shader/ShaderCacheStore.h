@@ -2,9 +2,12 @@
 
 #include <aurora/shader/ShaderCompile.h>
 #include <aurora/shader/ShaderHash.h>
+#include <core/file/FileSystem.h>
 
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace sky {
@@ -41,6 +44,13 @@ namespace sky::aurora {
         uint32_t                                                  formatVersion  = kFormatVersion;
         std::vector<std::pair<std::string, ShaderCachePathEntry>> paths;
     };
+    struct ShaderCacheIndexLookup {
+        std::shared_ptr<const ShaderCacheIndex> index;
+        std::unordered_map<std::string, size_t> pathToIndex;
+
+        static std::shared_ptr<const ShaderCacheIndexLookup> Build(std::shared_ptr<const ShaderCacheIndex> index);
+        const ShaderCachePathEntry                          *FindPath(const std::string &path) const;
+    };
     using ShaderCacheBlob = ShaderStageArtifact;
 
     const char                 *ShaderTargetDirName(uint32_t target);
@@ -61,6 +71,7 @@ namespace sky::aurora {
 
     // Rename is required: a failed publication leaves the previous file intact.
     bool WriteFileAtomic(sky::IFileSystem &root, const std::string &path, const std::vector<uint8_t> &bytes);
+    // Returns true if the index actually changed (false when the same artifact and selection were already present).
     bool UpsertArtifact(ShaderCacheIndex               &index,
                         const std::string              &path,
                         const ShaderVariantSchema      &schema,
@@ -68,7 +79,9 @@ namespace sky::aurora {
                         const ShaderCacheKey           &key,
                         const ShaderCompileResult      &result,
                         const std::vector<std::string> &deps,
-                        std::string                    *error = nullptr);
+                        std::string                    *error   = nullptr,
+                        bool                           *changed = nullptr);
+    bool AcquireCacheLock(sky::IFileSystem &fs, sky::FileLockPtr &outLock);
     bool UpsertLocalArtifact(sky::IFileSystem               &local,
                              const std::string              &subDir,
                              const std::string              &path,

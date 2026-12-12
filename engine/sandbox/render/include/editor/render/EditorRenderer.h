@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <aurora/adaptor/ShaderCacheHost.h>
 #include <aurora/adaptor/renderer/RenderSceneProxy.h>
 #include <aurora/adaptor/renderer/RendererHost.h>
 #include <aurora/renderer/RenderCommands.h>
@@ -57,6 +58,10 @@ namespace sky::editor {
 
         // Configure before Init; sampling counts only completed GPU frames that render the bound World.
         bool ConfigureGpuProfiling(uint32_t warmupFrames, uint32_t sampleFrames, bool enableValidation = false);
+        void ConfigureShaderCache(aurora::ShaderCacheHostConfig config)
+        {
+            shaderCacheConfig = std::move(config);
+        }
         bool IsGpuProfileComplete() const
         {
             return gpuProfile.complete;
@@ -238,6 +243,8 @@ namespace sky::editor {
         std::unique_ptr<aurora::RenderSceneBridge>    sceneBridge;
         std::shared_ptr<aurora::ISceneResourceSource> sceneResources;
         aurora::ShaderResources                       shaderResources;
+        aurora::ShaderCacheHostConfig                 shaderCacheConfig;
+        bool                                          ownsLocalShaderCache = false;
         aurora::Extent2D                              sceneExtent{640, 360}, submittedSceneExtent{640, 360};
         uint64_t                                      sceneRevision = 0, viewRevision = 0;
         uint64_t                                      extensionEpoch = 1;

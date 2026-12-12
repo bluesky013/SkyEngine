@@ -16,6 +16,8 @@
 #include <aurora/pipeline/SceneHighlight.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
 #include <aurora/shader/IShaderCompiler.h>
+#include <aurora/shader/ShaderCacheService.h>
+#include <aurora/shader/ShaderResolver.h>
 #include <cmath>
 #include <core/logger/Logger.h>
 #include <cstdio>
@@ -37,25 +39,29 @@ namespace sky::editor {
         constexpr ViewportId                                             CONTENT{0, 1};
         constexpr SceneId                                                SCENE{0, 1};
         constexpr RenderFeatureId                                        SCENE_FEATURE{BuiltinRenderFeatureIndex::EDITOR_SCENE, 1};
-        std::variant<RendererError, std::shared_ptr<IFrameGraphFeature>> CompileUi(API api)
+        std::variant<RendererError, std::shared_ptr<IFrameGraphFeature>>
+        CompileUi(API api, const std::shared_ptr<ShaderLocalCache> &localCache)
         {
-            RenderTechniqueData code;
-            code.backend              = api;
-            IShaderCompiler *compiler = ShaderCompilerFactory::Get().GetCompiler();
-            if (compiler == nullptr) {
-                return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Shader compiler module is not loaded"};
+            ShaderFileSystem uiFiles;
+            if (!uiFiles.AddVirtualFile("aurora/adaptor/Ui.slang", std::string(RenderUiShaderSource()))) {
+                return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Editor UI shader source registration failed"};
             }
+            const ShaderVariantSchema emptySchema;
+            const auto target = api == API::DX12 ? ShaderTarget::DXIL : api == API::METAL ? ShaderTarget::MSL : ShaderTarget::SPIRV;
+            ShaderResolver resolver(nullptr, nullptr, uiFiles, 0, 0, ShaderResolveMode::DEVELOPMENT, {}, localCache);
+            RenderTechniqueData code;
+            code.backend = api;
             for (const bool vertex : {true, false}) {
-                ShaderCompileDesc desc;
-                desc.source     = std::string(RenderUiShaderSource());
-                desc.sourcePath = "aurora/adaptor/Ui.slang";
-                desc.entry      = vertex ? "VSMain" : "FSMain";
-                desc.stage      = vertex ? ShaderStageFlagBit::VS : ShaderStageFlagBit::FS;
-                desc.target     = api == API::DX12 ? ShaderTarget::DXIL : api == API::METAL ? ShaderTarget::MSL : ShaderTarget::SPIRV;
+                ShaderResolver::Request request;
+                request.relativePath = "aurora/adaptor/Ui.slang";
+                request.entry        = vertex ? "VSMain" : "FSMain";
+                request.stage        = vertex ? ShaderStageFlagBit::VS : ShaderStageFlagBit::FS;
+                request.target       = static_cast<uint32_t>(target);
+                request.schema       = &emptySchema;
                 ShaderCompileResult compiled;
-                if (!compiler->Compile(desc, compiled))
-                    return RendererError{RendererErrorCode::INVALID_ARGUMENT, compiled.errorInfo};
-                std::string error;
+                std::string         error;
+                if (!resolver.ResolveShader(request, compiled, &error))
+                    return RendererError{RendererErrorCode::INVALID_ARGUMENT, std::move(error)};
                 if (!MergeShaderReflections(compiled.reflection, code.reflection, error))
                     return RendererError{RendererErrorCode::INVALID_ARGUMENT, std::move(error)};
                 auto &artifact = vertex ? code.vertex : code.fragment;
@@ -110,7 +116,11 @@ namespace sky::editor {
             Shutdown();
             return false;
         }
-        auto compiled = CompileUi(host.Get()->GetInfo().backend);
+        if (!ShaderCacheService::Get().GetDefaultLocalCache()) {
+            ownsLocalShaderCache = ConfigureHostDevelopmentShaderCache(shaderCacheConfig);
+        }
+        const auto localCache = ShaderCacheService::Get().GetDefaultLocalCache();
+        auto       compiled   = CompileUi(host.Get()->GetInfo().backend, localCache);
         if (const auto *error = std::get_if<RendererError>(&compiled)) {
             Fail(*error);
             Shutdown();
@@ -123,14 +133,14 @@ namespace sky::editor {
             Shutdown();
             return false;
         }
-        auto resources = LoadShaderResources(*bundle, host.Get()->GetInfo().backend, ShaderResourceMode::DEVELOPMENT);
+        auto resources = LoadShaderResources(*bundle, host.Get()->GetInfo().backend, ShaderResourceMode::DEVELOPMENT, localCache);
         if (const auto *error = std::get_if<std::string>(&resources)) {
             Fail({RendererErrorCode::INVALID_ARGUMENT, *error});
             Shutdown();
             return false;
         }
         shaderResources  = std::move(std::get<ShaderResources>(resources));
-        auto sceneSource = CreateSceneAssetSource(shaderResources.sources, {}, shaderResources.products, {}, SceneMaterialCompilation::Asynchronous);
+        auto sceneSource = CreateSceneAssetSource(shaderResources, {}, {}, SceneMaterialCompilation::Asynchronous);
         if (!sceneSource) {
             Fail({.code = RendererErrorCode::INVALID_ARGUMENT, .message = "Scene asset source creation failed"});
             Shutdown();
@@ -146,8 +156,8 @@ namespace sky::editor {
             return false;
         }
         auto previewSource = CreateSceneAssetSource(
-            shaderResources.sources, [](const Uuid &id) { return AssetManager::Get()->LoadAsset(id, AssetLoadPolicy::ProductsOnly); },
-            shaderResources.products, {}, SceneMaterialCompilation::Asynchronous);
+            shaderResources, [](const Uuid &id) { return AssetManager::Get()->LoadAsset(id, AssetLoadPolicy::ProductsOnly); },
+            {}, SceneMaterialCompilation::Asynchronous);
         previewSessions = std::make_unique<EditorPreviewSessions>(host.Get()->GetInfo(), std::move(previewSource), *textures, [this] {
             if (nextViewportId == UINT32_MAX || surfaces.size() + previewSessions->Count() >= 63)
                 return ViewportId{};
@@ -195,7 +205,7 @@ namespace sky::editor {
         pending           = std::make_unique<FramePacket>();
         pending->sequence = ++sequence;
         pending->featureCommands.push_back(RegisterRenderFeature{{BuiltinRenderFeatureIndex::EDITOR_UI, 1}, Name(UI_FEATURE), feature});
-        if (const auto error = RegisterScenePass(*pending, SCENE_FEATURE, shaderResources.sources, shaderResources.products)) {
+        if (const auto error = RegisterScenePass(*pending, SCENE_FEATURE, shaderResources)) {
             Fail(*error);
             return;
         }
@@ -579,6 +589,11 @@ namespace sky::editor {
         sceneResources.reset();
         sceneWorldBound = false;
         shaderResources = {};
+        if (ownsLocalShaderCache) {
+            LogShaderCacheSummary("EditorRender", "shutdown");
+            ShaderCacheService::Get().ShutdownLocalCache();
+            ownsLocalShaderCache = false;
+        }
         scene.OnRendererStopped();
         feature.reset();
         textSystem.reset();

@@ -1,5 +1,7 @@
 #include <aurora/shader/ShaderCacheStore.h>
 
+#include <aurora/shader/ShaderLocalCache.h>
+
 #include <algorithm>
 #include <cstring>
 #include <limits>
@@ -8,8 +10,10 @@
 
 namespace sky::aurora {
     namespace {
-        constexpr uint32_t kBlobMagic    = 0x53484136;
-        constexpr uint32_t kMaximumCount = 1u << 20;
+        constexpr uint32_t kBlobMagic          = 0x53484136;
+        constexpr uint32_t kLocalMetaMagic     = 0x534C4D31;
+        constexpr uint32_t kLocalArtifactMagic = 0x534C4131;
+        constexpr uint32_t kMaximumCount       = 1u << 20;
         struct Writer {
             std::vector<uint8_t> bytes;
             void                 U32(uint32_t value)
@@ -549,6 +553,81 @@ namespace sky::aurora {
             return false;
         }
         out = std::move(blob);
+        return true;
+    }
+
+    namespace {
+        void WriteDepHash(Writer &w, const ShaderSourceDepHash &dep)
+        {
+            w.Str(dep.path);
+            w.U64(dep.hash);
+        }
+        bool ReadDepHash(Reader &r, ShaderSourceDepHash &dep)
+        {
+            return r.Str(dep.path) && !dep.path.empty() && r.U64(dep.hash);
+        }
+    } // namespace
+
+    std::vector<uint8_t> EncodeLocalMeta(const ShaderLocalMetaRecord &record)
+    {
+        Writer w;
+        w.U32(kLocalMetaMagic);
+        w.U32(ShaderLocalMetaRecord::kFormatVersion);
+        w.Str(record.key.sourcePath);
+        w.Str(record.key.sourceEntry);
+        w.Enum(record.key.stage);
+        w.U64(record.key.sourceHash);
+        w.U64(record.key.schemaFp);
+        WriteEnvironment(w, record.key.environment);
+        WriteProducer(w, record.key.producer);
+        WriteList(w, record.depHashes, WriteDepHash);
+        WriteList(w, record.variantBindings, WriteVariantBinding);
+        return std::move(w.bytes);
+    }
+
+    bool DecodeLocalMeta(const std::vector<uint8_t> &bytes, ShaderLocalMetaRecord &out)
+    {
+        Reader                r{bytes};
+        ShaderLocalMetaRecord record;
+        uint32_t              magic = 0, version = 0;
+        if (!r.U32(magic) || magic != kLocalMetaMagic || !r.U32(version) || version != ShaderLocalMetaRecord::kFormatVersion ||
+            !r.Str(record.key.sourcePath) || record.key.sourcePath.empty() || !r.Str(record.key.sourceEntry) || record.key.sourceEntry.empty() ||
+            !ReadStage(r, record.key.stage) || !r.U64(record.key.sourceHash) || !r.U64(record.key.schemaFp) ||
+            !ReadEnvironment(r, record.key.environment) || !ReadProducer(r, record.key.producer) ||
+            !ReadList(r, record.depHashes, ReadDepHash) || !ReadList(r, record.variantBindings, ReadVariantBinding) || r.position != bytes.size()) {
+            return false;
+        }
+        out = std::move(record);
+        return true;
+    }
+
+    std::vector<uint8_t> EncodeLocalArtifact(const ShaderLocalArtifactRecord &record)
+    {
+        Writer w;
+        w.U32(kLocalArtifactMagic);
+        w.U32(ShaderLocalArtifactRecord::kFormatVersion);
+        w.U64(record.artifactId);
+        WriteKey(w, record.key);
+        WriteList(w, record.depHashes, WriteDepHash);
+        return std::move(w.bytes);
+    }
+
+    bool DecodeLocalArtifact(const std::vector<uint8_t> &bytes, ShaderLocalArtifactRecord &out)
+    {
+        Reader                    r{bytes};
+        ShaderLocalArtifactRecord record;
+        uint32_t                  magic = 0, version = 0;
+        if (!r.U32(magic) || magic != kLocalArtifactMagic || !r.U32(version) || version != ShaderLocalArtifactRecord::kFormatVersion ||
+            !r.U64(record.artifactId) || record.artifactId == 0 || !ReadKey(r, record.key) || !ReadList(r, record.depHashes, ReadDepHash) ||
+            r.position != bytes.size()) {
+            return false;
+        }
+        auto        env = record.key.environment;
+        std::string error;
+        if (!NormalizeShaderEnvironment(env, error) || env != record.key.environment) {
+            return false;
+        }
+        out = std::move(record);
         return true;
     }
 } // namespace sky::aurora

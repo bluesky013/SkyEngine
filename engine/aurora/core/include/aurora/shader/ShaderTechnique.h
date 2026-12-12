@@ -2,6 +2,7 @@
 
 #include <aurora/renderer/RenderRasterData.h>
 #include <aurora/renderer/RendererTypes.h>
+#include <aurora/shader/ShaderFileSystem.h>
 #include <aurora/shader/ShaderRef.h>
 #include <aurora/shader/ShaderVariant.h>
 
@@ -27,6 +28,11 @@ namespace sky::aurora {
     };
     // Exactly vertex + fragment or compute; entry names and source paths are explicit.
     // When `resolved` is null, `technique.variant` supplies S values; V is empty and P uses defaults.
+    std::variant<RendererError, RenderTechniqueData> CompileShaderTechnique(const ShaderResources                     &resources,
+                                                                            API                                        backend,
+                                                                            const ShaderTechnique                     &technique,
+                                                                            const ShaderTechniqueVariant              *resolved = nullptr,
+                                                                            std::shared_ptr<const ShaderCompilerLease> compiler = {});
     std::variant<RendererError, RenderTechniqueData> CompileShaderTechnique(ShaderFileSystem &,
                                                                             API,
                                                                             const ShaderTechnique &,

@@ -14,7 +14,7 @@ namespace sky {
     class IFileSystem;
 }
 namespace sky::aurora {
-    class ShaderFileSystem;
+    struct ShaderResources;
     class SceneTsaaRenderer {
         struct Storage;
         struct Version;
@@ -30,7 +30,7 @@ namespace sky::aurora {
             GraphImageHandle               motion;
             bool                           unknownMotion = false;
         };
-        FrameOperationResult              Prepare(FrameFeaturePrepareContext &, ShaderFileSystem &, IFileSystem *);
+        FrameOperationResult              Prepare(FrameFeaturePrepareContext &, const ShaderResources &);
         std::variant<FrameError, Session> Begin(FrameGraphBuildContext &,
                                                 const PreparedViewData &,
                                                 const FrameRenderTarget &,

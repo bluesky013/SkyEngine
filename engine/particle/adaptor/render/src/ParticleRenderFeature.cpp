@@ -60,7 +60,7 @@ namespace sky::particle {
         const bool sameDevice = shaderBackend == info.backend && shaderEpoch == info.deviceEpoch;
         if (sameDevice && spriteShader && (!temporal || reactiveShader))
             return aurora::FrameOperationComplete{};
-        if (!files.sources)
+        if (files.mode == aurora::ShaderResourceMode::DEVELOPMENT && !files.sources)
             return aurora::FrameError{aurora::FrameErrorCode::INVALID_STATE, "Particle shader sources are unavailable"};
         aurora::ShaderTechnique technique;
         technique.vertex   = {.relativePath = "particle/ParticleSprite.slang", .entry = "VSMain"};
@@ -68,7 +68,7 @@ namespace sky::particle {
         auto preparedShader = sameDevice ? spriteShader : aurora::ShaderPtr{};
         auto preparedAttributes = attributes;
         if (!preparedShader) {
-            auto compiled = aurora::CompileShaderTechnique(*files.sources, info.backend, technique, files.products.Get());
+            auto compiled = aurora::CompileShaderTechnique(files, info.backend, technique);
             if (const auto *error = std::get_if<aurora::RendererError>(&compiled))
                 return aurora::FrameError{aurora::FrameErrorCode::INVALID_ARGUMENT, error->message};
             auto shader = context.CreateShader(std::get<aurora::RenderTechniqueData>(compiled));
@@ -88,7 +88,7 @@ namespace sky::particle {
         auto nextReactive = sameDevice ? reactiveShader : aurora::ShaderPtr{};
         if (temporal && !nextReactive) {
             technique.fragment.entry = "FSReactive";
-            auto reactiveProgram     = aurora::CompileShaderTechnique(*files.sources, info.backend, technique, files.products.Get());
+            auto reactiveProgram     = aurora::CompileShaderTechnique(files, info.backend, technique);
             if (const auto *error = std::get_if<aurora::RendererError>(&reactiveProgram))
                 return aurora::FrameError{aurora::FrameErrorCode::COMPILE_FAILED, error->message};
             auto reactive = context.CreateShader(std::get<aurora::RenderTechniqueData>(reactiveProgram));

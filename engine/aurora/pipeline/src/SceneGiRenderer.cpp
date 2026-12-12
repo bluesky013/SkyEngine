@@ -88,8 +88,7 @@ namespace sky::aurora {
     }
 
     FrameOperationResult SceneGiRenderer::Prepare(FrameFeaturePrepareContext &context,
-                                                  ShaderFileSystem           &sources,
-                                                  IFileSystem                *products,
+                                                  const ShaderResources      &shaders,
                                                   std::span<const ViewportId> outputs,
                                                   const Requirements         &requirements)
     {
@@ -98,14 +97,13 @@ namespace sky::aurora {
         const auto backend = context.GetRendererInfo().backend;
         if (backend != API::VULKAN && backend != API::DX12)
             return FrameError{FrameErrorCode::UNSUPPORTED, "Dynamic GI currently supports PC Vulkan and DX12"};
-        if (const auto result = PreparePrograms(context, sources, products, requirements); std::holds_alternative<FrameError>(result))
+        if (const auto result = PreparePrograms(context, shaders, requirements); std::holds_alternative<FrameError>(result))
             return result;
         return PrepareGeometry(context, outputs);
     }
 
     FrameOperationResult SceneGiRenderer::PreparePrograms(FrameFeaturePrepareContext &context,
-                                                          ShaderFileSystem           &sources,
-                                                          IFileSystem                *products,
+                                                          const ShaderResources      &shaders,
                                                           const Requirements         &requirements)
     {
         struct Request {
@@ -118,7 +116,7 @@ namespace sky::aurora {
                     continue;
                 const ShaderTechnique technique{.vertex   = {.relativePath = source, .entry = "VSMain"},
                                                 .fragment = {.relativePath = source, .entry = request.entry}};
-                const auto            compiled = CompileShaderTechnique(sources, context.GetRendererInfo().backend, technique, products);
+                const auto            compiled = CompileShaderTechnique(shaders, context.GetRendererInfo().backend, technique);
                 if (const auto *error = std::get_if<RendererError>(&compiled))
                     return FrameError{FrameErrorCode::COMPILE_FAILED, error->message};
                 auto created = context.CreateShader(std::get<RenderTechniqueData>(compiled));

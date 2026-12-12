@@ -179,18 +179,17 @@ namespace sky::aurora {
         }
 
         std::variant<FrameError, ShaderPtr> CreateSceneShader(FrameFeaturePrepareContext &context,
-                                                              ShaderFileSystem           *files,
-                                                              IFileSystem                *products,
+                                                              const ShaderResources      &shaders,
                                                               API                         backend,
                                                               const char                 *path,
                                                               const char                 *fragment = "FSMain")
         {
-            if (files == nullptr) {
+            if (shaders.mode == ShaderResourceMode::DEVELOPMENT && !shaders.sources) {
                 return FrameError{.code = FrameErrorCode::INVALID_ARGUMENT, .message = "Scene feature has no shader source provider"};
             }
             const ShaderTechnique technique{.vertex   = {.relativePath = path, .entry = "VSMain"},
                                             .fragment = {.relativePath = path, .entry = fragment}};
-            const auto            compiled = CompileShaderTechnique(*files, backend, technique, products);
+            const auto            compiled = CompileShaderTechnique(shaders, backend, technique);
             if (const auto *error = std::get_if<RendererError>(&compiled)) {
                 return FrameError{.code = FrameErrorCode::COMPILE_FAILED, .message = error->message};
             }
@@ -319,12 +318,12 @@ namespace sky::aurora {
 
         class SceneRenderFeature final : public IFrameGraphFeature {
         public:
-            SceneRenderFeature(Name name, std::shared_ptr<ShaderFileSystem> sources, FileSystemPtr products, const SceneEnvironmentQuality &quality)
-                : name(name)
-                , sources(sources ? std::move(sources) : std::make_shared<ShaderFileSystem>())
-                , products(std::move(products))
-                , environmentRenderer(quality)
+            SceneRenderFeature(Name name, ShaderResources inShaders, const SceneEnvironmentQuality &quality)
+                : name(name), shaders(std::move(inShaders)), environmentRenderer(quality)
             {
+                if (!shaders.sources) {
+                    shaders.sources = std::make_shared<ShaderFileSystem>();
+                }
             }
             Name GetName() const override
             {
@@ -496,22 +495,22 @@ namespace sky::aurora {
                     }
                 }
                 if (temporal) {
-                    const auto result = tsaaRenderer.Prepare(context, *sources, products.Get());
+                    const auto result = tsaaRenderer.Prepare(context, shaders);
                     if (const auto *error = std::get_if<FrameError>(&result))
                         return *error;
                 }
                 auto toneMap = toneMapShader;
-                if (const auto result = giRenderer.Prepare(context, *sources, products.Get(), giOutputs, giRequirements);
+                if (const auto result = giRenderer.Prepare(context, shaders, giOutputs, giRequirements);
                     std::holds_alternative<FrameError>(result))
                     return result;
                 if (hdr && !toneMap) {
-                    auto created = CreateSceneShader(context, sources.get(), products.Get(), info.backend, "aurora/pipeline/ToneMap.slang");
+                    auto created = CreateSceneShader(context, shaders, info.backend, "aurora/pipeline/ToneMap.slang");
                     if (const auto *error = std::get_if<FrameError>(&created))
                         return *error;
                     toneMap = std::get<ShaderPtr>(created);
                 }
                 if (highlight) {
-                    const auto prepared = highlights.Prepare(context, *sources, products.Get());
+                    const auto prepared = highlights.Prepare(context, shaders);
                     if (const auto *error = std::get_if<FrameError>(&prepared))
                         return *error;
                 }
@@ -543,7 +542,7 @@ namespace sky::aurora {
                     }
                 }
                 const auto preparedEnvironment =
-                    environmentRenderer.Prepare(context, sources.get(), products.Get(), physicalSky, authoredSpecular, physicalMedium, physicalCloud);
+                    environmentRenderer.Prepare(context, shaders, physicalSky, authoredSpecular, physicalMedium, physicalCloud);
                 if (const auto *error = std::get_if<FrameError>(&preparedEnvironment))
                     return *error;
                 toneMapShader = std::move(toneMap);
@@ -1063,8 +1062,9 @@ namespace sky::aurora {
             const GlobalVariantLayout &PipelineLayout()
             {
                 if (!pipelineReady) {
-                    pipelineReady = products ? pipelineLayout.LoadPublished(*products, &pipelineError)
-                                             : pipelineLayout.Load(*sources, "aurora/config/pipeline_variants.slang", &pipelineError);
+                    pipelineReady = (shaders.mode == ShaderResourceMode::PRODUCTS && shaders.products)
+                                        ? pipelineLayout.LoadPublished(*shaders.products, &pipelineError)
+                                        : pipelineLayout.Load(*shaders.sources, "aurora/config/pipeline_variants.slang", &pipelineError);
                 }
                 return pipelineLayout;
             }
@@ -1197,10 +1197,9 @@ namespace sky::aurora {
                 }
                 return bindings.Sampler(shared::SceneLightingPassBindings::gShadowSampler, shadowSampler);
             }
-            Name                              name;
-            std::shared_ptr<ShaderFileSystem> sources;
-            FileSystemPtr                     products;
-            SamplerPtr                        shadowSampler;
+            Name                      name;
+            ShaderResources           shaders;
+            SamplerPtr                shadowSampler;
             ShaderPtr                         toneMapShader;
             std::optional<RendererInfo>       preparedInfo;
             SamplerPtr                        toneMapSampler;
@@ -1262,9 +1261,29 @@ namespace sky::aurora {
         return result;
     }
     std::shared_ptr<IFrameGraphFeature>
+    CreateSceneRenderFeature(Name name, ShaderResources shaders, const SceneEnvironmentQuality &quality)
+    {
+        return std::make_shared<SceneRenderFeature>(name, std::move(shaders), quality);
+    }
+    std::shared_ptr<IFrameGraphFeature>
     CreateSceneRenderFeature(Name name, std::shared_ptr<ShaderFileSystem> sources, FileSystemPtr products, const SceneEnvironmentQuality &quality)
     {
-        return std::make_shared<SceneRenderFeature>(name, std::move(sources), std::move(products), quality);
+        ShaderResources resources;
+        resources.mode     = products ? ShaderResourceMode::PRODUCTS : ShaderResourceMode::DEVELOPMENT;
+        resources.sources  = std::move(sources);
+        resources.products = std::move(products);
+        return CreateSceneRenderFeature(name, std::move(resources), quality);
+    }
+    std::optional<RendererError>
+    RegisterScenePass(FramePacket &packet, RenderFeatureId id, ShaderResources shaders, const SceneEnvironmentQuality &quality)
+    {
+        if (!id.IsValid())
+            return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Scene pass registration requires a feature ID"};
+        if (const auto error = ValidateSceneEnvironmentQuality(quality))
+            return error;
+        const Name name("aurora.scene");
+        packet.featureCommands.push_back(RegisterRenderFeature{id, name, CreateSceneRenderFeature(name, std::move(shaders), quality)});
+        return {};
     }
     std::optional<RendererError>
     RegisterScenePass(FramePacket &packet, RenderFeatureId id, std::shared_ptr<ShaderFileSystem> sources, FileSystemPtr products)
@@ -1277,14 +1296,11 @@ namespace sky::aurora {
                                                    FileSystemPtr                     products,
                                                    const SceneEnvironmentQuality    &quality)
     {
-        if (!id.IsValid())
-            return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Scene pass registration requires a feature ID"};
-        if (const auto error = ValidateSceneEnvironmentQuality(quality))
-            return error;
-        const Name name("aurora.scene");
-        packet.featureCommands.push_back(
-            RegisterRenderFeature{id, name, CreateSceneRenderFeature(name, std::move(sources), std::move(products), quality)});
-        return {};
+        ShaderResources resources;
+        resources.mode     = products ? ShaderResourceMode::PRODUCTS : ShaderResourceMode::DEVELOPMENT;
+        resources.sources  = std::move(sources);
+        resources.products = std::move(products);
+        return RegisterScenePass(packet, id, std::move(resources), quality);
     }
     FrameExtensionPayload
     SceneViewInput(Name feature, ViewportId output, const SceneViewSettings &settings, const SceneEnvironmentInputs &environment)

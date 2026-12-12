@@ -85,7 +85,7 @@ namespace sky::weather {
         const bool   sameDevice = backend == info.backend && epoch == info.deviceEpoch;
         if (sameDevice && std::all_of(shaders.begin(), shaders.begin() + required, [](const auto &shader) { return bool(shader); }))
             return aurora::FrameOperationComplete{};
-        if (!files.sources)
+        if (files.mode == aurora::ShaderResourceMode::DEVELOPMENT && !files.sources)
             return aurora::FrameError{aurora::FrameErrorCode::INVALID_STATE, "Environment shader sources are unavailable"};
         constexpr std::array entries{"FSMain", "FSIntegrate", "FSResolve", "FSReactive"};
         static_assert(entries.size() == static_cast<uint32_t>(Program::END));
@@ -96,7 +96,7 @@ namespace sky::weather {
             aurora::ShaderTechnique technique;
             technique.vertex   = {.relativePath = "weather/Environment.slang", .entry = "VSMain"};
             technique.fragment = {.relativePath = "weather/Environment.slang", .entry = entries[i]};
-            auto compiled      = aurora::CompileShaderTechnique(*files.sources, info.backend, technique, files.products.Get());
+            auto compiled      = aurora::CompileShaderTechnique(files, info.backend, technique);
             if (const auto *error = std::get_if<aurora::RendererError>(&compiled))
                 return aurora::FrameError{aurora::FrameErrorCode::INVALID_ARGUMENT, error->message};
             auto created = context.CreateShader(std::get<aurora::RenderTechniqueData>(compiled));

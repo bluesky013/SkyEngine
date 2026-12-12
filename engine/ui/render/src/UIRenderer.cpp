@@ -17,6 +17,9 @@
 #include <aurora/rhi/Sampler.h>
 #include <aurora/rhi/Shader.h>
 #include <aurora/shader/IShaderCompiler.h>
+#include <aurora/shader/ShaderCacheService.h>
+#include <aurora/shader/ShaderFileSystem.h>
+#include <aurora/shader/ShaderResolver.h>
 #include <core/logger/Logger.h>
 #include <core/math/Matrix4.h>
 #include <core/math/Vector4.h>
@@ -69,22 +72,26 @@ namespace sky::ui {
             return false;
         }
 
-        IShaderCompiler *compiler = ShaderCompilerFactory::Get().GetCompiler();
-        if (compiler == nullptr) {
-            LOG_E(TAG, "UI shader compiler module is not loaded");
+        ShaderFileSystem uiFiles;
+        if (!uiFiles.AddVirtualFile("ui/UIShader.slang", detail::UI_SHADER_SOURCE)) {
+            LOG_E(TAG, "UI shader source registration failed");
             return false;
         }
-        auto makeFunction = [&](const char *entry, ShaderStageFlagBit stage) -> ShaderFunction *{
-            ShaderCompileDesc compileDesc = {};
-            compileDesc.source            = detail::UI_SHADER_SOURCE;
-            compileDesc.sourcePath        = "ui/UIShader.slang";
-            compileDesc.entry             = entry;
-            compileDesc.stage             = stage;
-            compileDesc.target            = ToShaderTarget(device->GetAPI());
+        const ShaderVariantSchema emptySchema;
+        ShaderResolver            resolver(nullptr, nullptr, uiFiles, 0, 0, ShaderResolveMode::DEVELOPMENT, {},
+                                           ShaderCacheService::Get().GetDefaultLocalCache());
+        auto makeFunction = [&](const char *entry, ShaderStageFlagBit stage) -> ShaderFunction * {
+            ShaderResolver::Request request;
+            request.relativePath = "ui/UIShader.slang";
+            request.entry        = entry;
+            request.stage        = stage;
+            request.target       = static_cast<uint32_t>(ToShaderTarget(device->GetAPI()));
+            request.schema       = &emptySchema;
 
             ShaderCompileResult result;
-            if (!compiler->Compile(compileDesc, result)) {
-                LOG_E(TAG, "UI shader compile failed: %s", result.errorInfo.c_str());
+            std::string         error;
+            if (!resolver.ResolveShader(request, result, &error)) {
+                LOG_E(TAG, "UI shader compile failed: %s", error.c_str());
                 return nullptr;
             }
             ShaderFunction::Descriptor fnDesc = {};

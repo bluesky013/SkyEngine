@@ -4,6 +4,7 @@
 
 #include <aurora/shader/ShaderResolver.h>
 
+#include <aurora/shader/ShaderCacheService.h>
 #include <aurora/shader/ShaderCacheWriter.h>
 #include <aurora/shader/ShaderFileSystem.h>
 #include <aurora/shader/ShaderUsage.h>
@@ -11,6 +12,9 @@
 #include <core/file/FileSystem.h>
 
 #include <algorithm>
+#include <cctype>
+#include <map>
+#include <set>
 #include <unordered_set>
 
 namespace sky::aurora {
@@ -23,48 +27,151 @@ namespace sky::aurora {
             return pos == std::string::npos ? std::string() : path.substr(0, pos + 1);
         }
 
-        bool ParseInclude(const std::string &line, std::string &out, bool &rootRelative)
+        std::string TrimLeft(std::string_view line)
         {
-            const auto pos = line.find("#include");
-            if (pos == std::string::npos) {
+            size_t pos = 0;
+            while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t' || line[pos] == '\r')) {
+                ++pos;
+            }
+            return std::string(line.substr(pos));
+        }
+
+        bool ParseInclude(const std::string &line, std::string &out, bool &rootRelative, bool &macroInclude)
+        {
+            macroInclude       = false;
+            const auto trimmed = TrimLeft(line);
+            if (!trimmed.starts_with("#")) {
                 return false;
             }
-            const auto q1 = line.find_first_not_of(" \t", pos + 8);
-            if (q1 == std::string::npos || (line[q1] != '"' && line[q1] != '<')) {
+            size_t pos = 1;
+            while (pos < trimmed.size() && (trimmed[pos] == ' ' || trimmed[pos] == '\t')) {
+                ++pos;
+            }
+            if (trimmed.compare(pos, 7, "include") != 0) {
                 return false;
             }
-            rootRelative  = line[q1] == '<';
-            const auto q2 = line.find(rootRelative ? '>' : '"', q1 + 1);
-            if (q2 == std::string::npos) {
+            pos += 7;
+            if (pos >= trimmed.size() || (trimmed[pos] != ' ' && trimmed[pos] != '\t' && trimmed[pos] != '"' && trimmed[pos] != '<')) {
                 return false;
             }
-            out = line.substr(q1 + 1, q2 - q1 - 1);
+            const auto q1 = trimmed.find_first_not_of(" \t", pos);
+            if (q1 == std::string::npos) {
+                return false;
+            }
+            if (trimmed[q1] != '"' && trimmed[q1] != '<') {
+                macroInclude = true;
+                return false;
+            }
+            rootRelative  = trimmed[q1] == '<';
+            const auto q2 = trimmed.find(rootRelative ? '>' : '"', q1 + 1);
+            if (q2 == std::string::npos || q2 <= q1 + 1) {
+                return false;
+            }
+            out = trimmed.substr(q1 + 1, q2 - q1 - 1);
             return true;
         }
 
-        bool HashRec(ShaderFileSystem                &fs,
-                     const std::string               &path,
-                     std::unordered_set<std::string> &visited,
-                     uint64_t                        &hash,
-                     std::string                     *rootContent,
-                     ShaderFileSystem                &snapshot)
+        bool ParseSlangImport(const std::string &line, std::string &outModulePath)
         {
-            if (visited.count(path) != 0) {
+            std::string trimmed = TrimLeft(line);
+            if (trimmed.starts_with("__exported")) {
+                size_t p = 10;
+                if (p >= trimmed.size() || (trimmed[p] != ' ' && trimmed[p] != '\t')) {
+                    return false;
+                }
+                trimmed = TrimLeft(std::string_view(trimmed).substr(p));
+            }
+            if (!trimmed.starts_with("import")) {
+                return false;
+            }
+            size_t pos = 6;
+            if (pos >= trimmed.size() || (trimmed[pos] != ' ' && trimmed[pos] != '\t')) {
+                return false;
+            }
+            while (pos < trimmed.size() && (trimmed[pos] == ' ' || trimmed[pos] == '\t')) {
+                ++pos;
+            }
+            const size_t start = pos;
+            while (pos < trimmed.size()) {
+                const unsigned char ch = static_cast<unsigned char>(trimmed[pos]);
+                if (std::isalnum(ch) || ch == '_' || ch == '-' || ch == '.') {
+                    ++pos;
+                } else {
+                    break;
+                }
+            }
+            if (pos == start) {
+                return false;
+            }
+            const size_t after = trimmed.find_first_not_of(" \t", pos);
+            if (after == std::string::npos || trimmed[after] != ';') {
+                return false;
+            }
+            std::string mod = trimmed.substr(start, pos - start);
+            for (char &ch : mod) {
+                if (ch == '.') {
+                    ch = '/';
+                }
+            }
+            outModulePath = mod + ".slang";
+            return true;
+        }
+
+        bool ResolveDepPath(ShaderFileSystem               &fs,
+                            const std::string              &fromPath,
+                            const std::string              &spec,
+                            bool                            rootRelative,
+                            const std::vector<std::string> &includeRoots,
+                            std::string                    &resolvedPath,
+                            std::string                    &content,
+                            uint64_t                       &contentHash)
+        {
+            const auto tryCandidate = [&](const std::string &candidate) {
+                if (fs.ReadFileWithHash(candidate, content, contentHash)) {
+                    resolvedPath = candidate;
+                    return true;
+                }
+                return false;
+            };
+            if (!rootRelative && tryCandidate(DirOf(fromPath) + spec)) {
+                return true;
+            }
+            for (const auto &root : includeRoots) {
+                const std::string candidate = root.empty() ? spec : (root + "/" + spec);
+                if (tryCandidate(candidate)) {
+                    return true;
+                }
+            }
+            if (rootRelative && tryCandidate(DirOf(fromPath) + spec)) {
+                return true;
+            }
+            return false;
+        }
+
+        bool CollectStaticClosureRec(ShaderFileSystem               &fs,
+                                     const std::string              &path,
+                                     const std::vector<std::string> &includeRoots,
+                                     std::map<std::string, uint64_t> &collected,
+                                     std::set<std::string>          &unresolved,
+                                     bool                           &hasMacroInclude,
+                                     std::string                    *rootContent,
+                                     ShaderFileSystem               &snapshot)
+        {
+            if (collected.contains(path)) {
                 return true;
             }
             std::string content;
-            if (!fs.ReadFile(path, content)) {
+            uint64_t    contentHash = 0;
+            if (!fs.ReadFileWithHash(path, content, contentHash)) {
                 return false;
             }
-            visited.insert(path);
+            collected.emplace(path, contentHash);
             if (!snapshot.IsBundlePath(path)) {
                 snapshot.AddVirtualFile(path, content);
             }
             if (rootContent != nullptr) {
                 *rootContent = content;
             }
-            hash = HashMixBytes(hash, path);
-            hash = HashMixBytes(hash, content);
 
             size_t start = 0;
             while (start < content.size()) {
@@ -72,11 +179,27 @@ namespace sky::aurora {
                 const std::string line = content.substr(start, end == std::string::npos ? std::string::npos : end - start);
                 std::string       inc;
                 bool              rootRelative = false;
-                // This conservative scan includes inactive branches; packaged shaders may omit C++-only headers.
-                if (ParseInclude(line, inc, rootRelative)) {
-                    if ((rootRelative || !HashRec(fs, DirOf(path) + inc, visited, hash, nullptr, snapshot)) &&
-                        !HashRec(fs, inc, visited, hash, nullptr, snapshot)) {
-                        hash = HashMixBytes(hash, "unresolved:" + inc);
+                bool              macroInc     = false;
+                // Conservative scan covers static #include and Slang import directives; dynamic macro includes are captured via SlangFileSystemAdapter.
+                if (ParseInclude(line, inc, rootRelative, macroInc)) {
+                    std::string resolvedPath, depContent;
+                    uint64_t    depHash = 0;
+                    if (ResolveDepPath(fs, path, inc, rootRelative, includeRoots, resolvedPath, depContent, depHash)) {
+                        if (!collected.contains(resolvedPath)) {
+                            CollectStaticClosureRec(fs, resolvedPath, includeRoots, collected, unresolved, hasMacroInclude, nullptr, snapshot);
+                        }
+                    } else {
+                        unresolved.insert("unresolved:" + inc);
+                    }
+                } else if (macroInc) {
+                    hasMacroInclude = true;
+                } else if (ParseSlangImport(line, inc)) {
+                    std::string resolvedPath, depContent;
+                    uint64_t    depHash = 0;
+                    if (ResolveDepPath(fs, path, inc, true, includeRoots, resolvedPath, depContent, depHash)) {
+                        if (!collected.contains(resolvedPath)) {
+                            CollectStaticClosureRec(fs, resolvedPath, includeRoots, collected, unresolved, hasMacroInclude, nullptr, snapshot);
+                        }
                     }
                 }
                 if (end == std::string::npos) {
@@ -92,53 +215,96 @@ namespace sky::aurora {
                             const std::vector<std::string>    &extraDeps,
                             uint64_t                          &outHash,
                             std::string                       &outSource,
-                            std::shared_ptr<ShaderFileSystem> &snapshot)
+                            std::shared_ptr<ShaderFileSystem> &snapshot,
+                            std::vector<ShaderSourceDepHash>  *outDeps = nullptr)
         {
-            snapshot = sourceFs.Snapshot(relativePath);
-            if (sourceFs.IsBundlePath(relativePath)) {
-                if (!snapshot->ReadFile(relativePath, outSource)) {
-                    return false;
-                }
-                // Whole-bundle hashing also covers macro includes and Slang imports without a second preprocessor.
-                outHash = HashMixBytes(snapshot->BundleFingerprint(), relativePath);
-                return true;
-            }
-            auto                           &fs = sourceFs;
-            std::unordered_set<std::string> visited;
+            snapshot                = sourceFs.Snapshot(relativePath);
+            ShaderFileSystem &scope = sourceFs.IsBundlePath(relativePath) ? *snapshot : sourceFs;
+            const auto        roots = scope.IncludeRoots();
+
+            std::map<std::string, uint64_t> collected;
+            std::set<std::string>           unresolved;
             std::string                     root;
-            uint64_t                        hash = kFnv1aBasis;
-            if (!HashRec(fs, relativePath, visited, hash, &root, *snapshot)) {
+            bool                            hasMacroInclude = false;
+            if (!CollectStaticClosureRec(scope, relativePath, roots, collected, unresolved, hasMacroInclude, &root, *snapshot)) {
                 return false;
             }
             outSource = std::move(root);
-            // companion schema participates in the source hash
-            std::string companion;
-            if (fs.ReadFile(relativePath + ".json", companion)) {
-                hash = HashMixBytes(hash, companion);
+
+            uint64_t companionHash = 0;
+            const std::string companionPath = relativePath + ".json";
+            if (scope.FileHash(companionPath, companionHash)) {
+                collected[companionPath] = companionHash;
             }
             for (const auto &dep : extraDeps) {
-                std::string content;
-                if (fs.ReadFile(dep, content)) {
-                    hash = HashMixBytes(hash, dep);
-                    hash = HashMixBytes(hash, content);
+                uint64_t depHash = 0;
+                if (scope.FileHash(dep, depHash)) {
+                    collected[dep] = depHash;
                 }
             }
+
+            uint64_t hash = kFnv1aBasis;
+            hash          = HashMixBytes(HashMixU64(hash, relativePath.size()), relativePath);
+            for (const auto &[depPath, depHash] : collected) {
+                hash = HashMixBytes(HashMixU64(hash, depPath.size()), depPath);
+                hash = HashMixU64(hash, depHash);
+            }
+            for (const auto &missing : unresolved) {
+                hash = HashMixBytes(HashMixU64(hash, missing.size()), missing);
+            }
+            if (hasMacroInclude && sourceFs.IsBundlePath(relativePath)) {
+                // Conservative fallback only for shaders using preprocessor-macro #include in a bundle.
+                hash = HashMixU64(hash, snapshot->BundleFingerprint());
+            }
             outHash = hash;
+            if (outDeps != nullptr) {
+                outDeps->clear();
+                outDeps->reserve(collected.size());
+                for (const auto &[depPath, depHash] : collected) {
+                    outDeps->push_back({depPath, depHash});
+                }
+            }
             return true;
+        }
+
+        std::vector<ShaderSourceDepHash> MergeDepHashes(const std::vector<ShaderSourceDepHash> &left,
+                                                        const std::vector<ShaderSourceDepHash> &right)
+        {
+            std::map<std::string, uint64_t> merged;
+            for (const auto &dep : left) {
+                merged[dep.path] = dep.hash;
+            }
+            for (const auto &dep : right) {
+                merged[dep.path] = dep.hash;
+            }
+            std::vector<ShaderSourceDepHash> result;
+            result.reserve(merged.size());
+            for (const auto &[path, hash] : merged) {
+                result.push_back({path, hash});
+            }
+            return result;
+        }
+
+        bool IndexSelectionContains(const ShaderCacheArtifact &record, const std::vector<ShaderVariantValue> &selection)
+        {
+            return std::ranges::find(record.selections, selection) != record.selections.end();
         }
     } // namespace
 
     std::shared_ptr<ShaderFileSystem> ShaderFileSystem::SnapshotProgram(std::span<const std::string> stagePaths)
     {
-        auto snapshot     = std::make_shared<ShaderFileSystem>();
-        snapshot->bundles = bundles;
-        snapshot->mFiles  = mFiles;
-        std::unordered_set<std::string> visited;
-        uint64_t                        hash = kFnv1aBasis;
+        auto snapshot              = std::make_shared<ShaderFileSystem>();
+        snapshot->bundles          = bundles;
+        snapshot->mFiles           = mFiles;
+        snapshot->mBundleFileIndex = mBundleFileIndex;
+        const auto                      roots = IncludeRoots();
+        std::map<std::string, uint64_t> collected;
+        std::set<std::string>           unresolved;
+        bool                            hasMacroInclude = false;
         for (const auto &path : stagePaths) {
             if (IsBundlePath(path))
                 continue;
-            HashRec(*this, path, visited, hash, nullptr, *snapshot);
+            CollectStaticClosureRec(*this, path, roots, collected, unresolved, hasMacroInclude, nullptr, *snapshot);
             std::string companion;
             if (ReadFile(path + ".json", companion))
                 snapshot->AddVirtualFile(path + ".json", std::move(companion));
@@ -146,14 +312,21 @@ namespace sky::aurora {
         return snapshot;
     }
 
-    ShaderResolver::ShaderResolver(sky::IFileSystem *offlineRoot,
-                                   sky::IFileSystem *localRoot,
-                                   ShaderFileSystem &sourceFs,
-                                   uint64_t          layoutFp,
+    ShaderResolver::ShaderResolver(sky::IFileSystem                          *offlineRoot,
+                                   sky::IFileSystem                          *localRoot,
+                                   ShaderFileSystem                          &sourceFs,
+                                   uint64_t                                   layoutFp,
                                    uint64_t,
                                    ShaderResolveMode                          mode,
-                                   std::shared_ptr<const ShaderCompilerLease> compiler)
-        : mCompiler(std::move(compiler)), mOffline(offlineRoot), mLocal(localRoot), mSourceFs(sourceFs), mLayoutFp(layoutFp), mMode(mode)
+                                   std::shared_ptr<const ShaderCompilerLease> compiler,
+                                   std::shared_ptr<ShaderLocalCache>          localCache)
+        : mCompiler(std::move(compiler))
+        , mLocalCache(std::move(localCache))
+        , mOffline(offlineRoot)
+        , mLocal(localRoot)
+        , mSourceFs(sourceFs)
+        , mLayoutFp(layoutFp)
+        , mMode(mode)
     {
     }
     bool ShaderResolver::HashSourceClosure(
@@ -168,7 +341,7 @@ namespace sky::aurora {
             return false;
         mLocal      = local.Get();
         mWriter     = writer.get();
-        mAsyncCache = std::make_shared<AsyncCacheOwners>(AsyncCacheOwners{std::move(local), std::move(writer)});
+        mAsyncCache = std::make_shared<AsyncCacheOwners>(AsyncCacheOwners{std::move(local), std::move(writer), mLocalCache});
         return true;
     }
     bool ShaderResolver::ResolveSchema(
@@ -192,11 +365,8 @@ namespace sky::aurora {
                 }
                 continue;
             }
-            ShaderCacheIndex index;
-            if (!LoadIndex(*root, ShaderTargetDirName(target), index)) {
-                continue;
-            }
-            const auto *entry = FindPathEntry(index, relativePath);
+            const auto lookup = ShaderCacheService::Get().GetOrLoadProductIndex(*root, target);
+            const auto *entry = lookup != nullptr ? lookup->FindPath(relativePath) : nullptr;
             if (entry != nullptr) {
                 outSchema   = entry->schema;
                 outSchemaFp = entry->schemaFp;
@@ -217,7 +387,8 @@ namespace sky::aurora {
             }
             return ShaderResolveStatus::Failed;
         };
-        if (request.target >= static_cast<uint32_t>(ShaderTarget::END) || request.relativePath.empty() || request.entry.empty()) {
+        if (mMode >= ShaderResolveMode::END || request.target >= static_cast<uint32_t>(ShaderTarget::END) || request.relativePath.empty() ||
+            request.entry.empty()) {
             return fail("invalid shader request");
         }
         ShaderVariantSchema localSchema;
@@ -273,11 +444,11 @@ namespace sky::aurora {
         key.variantHash = HashShaderVariants(key.variants);
         if (ShaderUsageStore::Enabled()) {
             ShaderUsageEntry usage;
-            usage.relativePath = request.relativePath;
-            usage.entry        = request.entry;
-            usage.stage        = static_cast<uint32_t>(request.stage);
-            usage.target       = request.target;
-            usage.variantHash  = request.variantHash != 0 ? request.variantHash : key.variantHash;
+            usage.relativePath  = request.relativePath;
+            usage.entry         = request.entry;
+            usage.stage         = static_cast<uint32_t>(request.stage);
+            usage.target        = request.target;
+            usage.variantHash   = request.variantHash != 0 ? request.variantHash : key.variantHash;
             usage.variantKey[0] = request.variantKey[0];
             usage.variantKey[1] = request.variantKey[1];
             usage.variantDump   = request.variantDump;
@@ -287,22 +458,29 @@ namespace sky::aurora {
             }
             ShaderUsageStore::Record(usage);
         }
+        auto &cacheService = ShaderCacheService::Get();
         if (mMode == ShaderResolveMode::PRODUCTS) {
             if (mOffline == nullptr) {
                 return fail("PRODUCTS shader resolver has no published root");
             }
-            ShaderCacheIndex index;
-            if (!LoadIndex(*mOffline, ShaderTargetDirName(request.target), index)) {
+            const auto selection = key.variants;
+            const auto pubReq    = PublishedRequest(key);
+            if (cacheService.LookupProductMemory(*mOffline, request.relativePath, pubReq, selection, outResult)) {
+                cacheService.RecordMemoryHit();
+                return ShaderResolveStatus::Ready;
+            }
+            const auto lookup = cacheService.GetOrLoadProductIndex(*mOffline, request.target);
+            if (!lookup || !lookup->index) {
                 return fail("published shader index absent, corrupt or requires recook");
             }
-            const auto *entry = FindPathEntry(index, request.relativePath);
+            const auto                *entry  = lookup->FindPath(request.relativePath);
             const ShaderCacheArtifact *record = nullptr;
             if (entry)
                 for (const auto &published : entry->artifacts) {
                     const auto &candidate = published.second;
                     if (candidate.key.sourceEntry == key.sourceEntry && candidate.key.stage == key.stage &&
-                        candidate.key.schemaFp == key.schemaFp && candidate.key.layoutFp == key.layoutFp && candidate.key.environment == key.environment &&
-                        std::ranges::find(candidate.selections, key.variants) != candidate.selections.end()) {
+                        candidate.key.schemaFp == key.schemaFp && candidate.key.layoutFp == key.layoutFp &&
+                        candidate.key.environment == key.environment && IndexSelectionContains(candidate, selection)) {
                         if (record && record->artifactId != candidate.artifactId)
                             return fail("Published selection maps to multiple stage artifacts");
                         record = &candidate;
@@ -315,14 +493,18 @@ namespace sky::aurora {
             if (!store.LoadArtifact(*record, outResult)) {
                 return fail(store.LastError());
             }
-            outResult.selection = key.variants;
+            outResult.selection = selection;
+            cacheService.StoreProductMemory(*mOffline, request.relativePath, pubReq, selection, outResult);
+            cacheService.RecordOfflineHit();
             return ShaderResolveStatus::Ready;
         }
-        const auto selection = key.variants;
+
+        const auto                        selection = key.variants;
         uint64_t                          sourceHash = 0;
         std::string                       source;
         std::shared_ptr<ShaderFileSystem> snapshot;
-        if (!CaptureSources(mSourceFs, request.relativePath, request.depends, sourceHash, source, snapshot)) {
+        std::vector<ShaderSourceDepHash>  staticDeps;
+        if (!CaptureSources(mSourceFs, request.relativePath, request.depends, sourceHash, source, snapshot, &staticDeps)) {
             return fail("DEVELOPMENT shader source not found: " + request.relativePath);
         }
         const auto owner    = mCompiler ? mCompiler : ShaderCompilerFactory::Get().Acquire(true);
@@ -337,8 +519,202 @@ namespace sky::aurora {
             return fail("DEVELOPMENT shader target has no valid compiler producer identity");
         }
         key.toolchainFp = ShaderProducerFingerprint(key.producer);
+
+        const ShaderLocalMetaKey metaKey{request.relativePath, request.entry, request.stage, sourceHash, schemaFp, environment, key.producer};
+
+        // Publish into Cook/product output root (mLocal/mWriter) only when mLocal is explicitly attached
+        // and either this artifact is not yet in mLocal or selection is newly authorized.
+        const auto publishCookSelection = [&](const ShaderCacheKey &artifactKey, bool alreadyInLocalWithSelection) {
+            outResult.selection = selection;
+            if (alreadyInLocalWithSelection) {
+                return true;
+            }
+            if (mWriter != nullptr) {
+                ShaderCacheWriter::Pending pending;
+                pending.key          = artifactKey;
+                pending.result       = outResult;
+                pending.schema       = *schema;
+                pending.schemaFp     = schemaFp;
+                pending.sourceHash   = sourceHash;
+                pending.relativePath = request.relativePath;
+                pending.deps         = request.depends;
+                return mWriter->Submit(std::move(pending), error);
+            }
+            if (mLocal == nullptr) {
+                return true;
+            }
+            ShaderBlobStore store(mLocal, mLocal);
+            // Skip rewriting immutable content-addressed blobs already present in Cook output.
+            const auto dir = std::string(ShaderTargetDirName(artifactKey.target));
+            constexpr char hex[] = "0123456789abcdef";
+            std::string    blobName(16, '0');
+            uint64_t       id = outResult.artifactId;
+            for (int i = 15; i >= 0; --i) {
+                blobName[static_cast<size_t>(i)] = hex[id & 15u];
+                id >>= 4;
+            }
+            const std::string blobPath = dir + "/blobs/" + blobName + ".bin";
+            if (!mLocal->FileExist(sky::FilePath(blobPath)) && !store.Store(artifactKey, outResult)) {
+                if (error != nullptr) {
+                    *error = store.LastError();
+                }
+                return false;
+            }
+            return UpsertLocalArtifact(*mLocal, dir, request.relativePath, *schema, schemaFp, artifactKey, outResult, request.depends, error);
+        };
+
+        auto probeWithBindings = [&](const std::vector<ShaderVariantBinding> &bindings, ShaderCacheKey &projectedKey) -> ShaderResolveStatus {
+            projectedKey = key;
+            if (!CanonicalShaderVariants(request.variant, *schema, environment.target, projectedKey.variants, &validation, &bindings)) {
+                return fail(validation);
+            }
+            projectedKey.variantHash = HashShaderVariants(projectedKey.variants);
+
+            // L0: process-wide RAM artifact cache (scoped to active DDC or read-only offline root).
+            sky::IFileSystem *l0Root = mLocalCache && mLocalCache->GetRoot() ? mLocalCache->GetRoot() : mOffline;
+            if (l0Root != nullptr && cacheService.LookupMemory(*l0Root, projectedKey, *snapshot, outResult)) {
+                cacheService.RecordMemoryHit();
+                bool alreadyInCook = false;
+                if (mLocal != nullptr) {
+                    if (mWriter != nullptr) {
+                        ShaderCacheArtifact existing;
+                        alreadyInCook = mWriter->LookupArtifact(projectedKey, existing) && IndexSelectionContains(existing, selection);
+                    } else {
+                        const auto  lookup = cacheService.GetOrLoadProductIndex(*mLocal, projectedKey.target);
+                        const auto *entry  = lookup != nullptr ? lookup->FindPath(projectedKey.sourcePath) : nullptr;
+                        const auto *rec    = entry != nullptr ? FindArtifact(*entry, projectedKey) : nullptr;
+                        alreadyInCook      = rec != nullptr && IndexSelectionContains(*rec, selection);
+                    }
+                }
+                return publishCookSelection(projectedKey, alreadyInCook) ? ShaderResolveStatus::Ready : ShaderResolveStatus::Failed;
+            }
+
+            // L2: optional read-only offline / pre-cooked products seed.
+            if (mOffline != nullptr) {
+                const auto  lookup = cacheService.GetOrLoadProductIndex(*mOffline, projectedKey.target);
+                const auto *entry  = lookup != nullptr ? lookup->FindPath(projectedKey.sourcePath) : nullptr;
+                const auto *record = entry != nullptr ? FindArtifact(*entry, projectedKey) : nullptr;
+                if (record != nullptr) {
+                    ShaderBlobStore store(mOffline, nullptr);
+                    if (store.LoadArtifact(*record, outResult)) {
+                        cacheService.StoreMemory(*mOffline, projectedKey, outResult, staticDeps);
+                        if (!outResult.variantBindings.empty()) {
+                            cacheService.StoreMetaMemory(*mOffline, metaKey, outResult.variantBindings, staticDeps);
+                        }
+                        cacheService.RecordOfflineHit();
+                        return publishCookSelection(projectedKey, false) ? ShaderResolveStatus::Ready : ShaderResolveStatus::Failed;
+                    }
+                }
+            }
+
+            // L1: decoupled content-addressed development / incremental-cook DDC.
+            if (mLocalCache != nullptr) {
+                std::vector<ShaderSourceDepHash> hitDeps;
+                if (mLocalCache->LoadArtifact(projectedKey, *snapshot, outResult, &hitDeps)) {
+                    if (auto *ddcRoot = mLocalCache->GetRoot()) {
+                        cacheService.StoreMemory(*ddcRoot, projectedKey, outResult, hitDeps);
+                        if (!outResult.variantBindings.empty()) {
+                            cacheService.StoreMetaMemory(*ddcRoot, metaKey, outResult.variantBindings, hitDeps);
+                        }
+                    }
+                    cacheService.RecordLocalHit();
+                    return publishCookSelection(projectedKey, false) ? ShaderResolveStatus::Ready : ShaderResolveStatus::Failed;
+                }
+            }
+
+            // Legacy / Cook output index lookup when mLocal is attached.
+            if (mLocal != nullptr) {
+                ShaderBlobStore     store(mLocal, nullptr);
+                ShaderCacheArtifact record;
+                bool                found = false;
+                if (mWriter != nullptr) {
+                    found = mWriter->LookupArtifact(projectedKey, record);
+                } else {
+                    const auto  lookup = cacheService.GetOrLoadProductIndex(*mLocal, projectedKey.target);
+                    const auto *entry  = lookup != nullptr ? lookup->FindPath(projectedKey.sourcePath) : nullptr;
+                    const auto *rec    = entry != nullptr ? FindArtifact(*entry, projectedKey) : nullptr;
+                    if (rec != nullptr) {
+                        record = *rec;
+                        found  = true;
+                    }
+                }
+                if (found && store.LoadArtifact(record, outResult)) {
+                    cacheService.RecordLocalHit();
+                    const bool alreadyRecorded = IndexSelectionContains(record, selection);
+                    return publishCookSelection(projectedKey, alreadyRecorded) ? ShaderResolveStatus::Ready : ShaderResolveStatus::Failed;
+                }
+            }
+            return ShaderResolveStatus::Compile;
+        };
+
+        // Zero-Slang fast path: obtain cached variantBindings before touching InspectVariants.
+        sky::IFileSystem                 *metaCacheRoot = mLocalCache && mLocalCache->GetRoot() ? mLocalCache->GetRoot() : mOffline;
         std::vector<ShaderVariantBinding> bindings;
-        if (!schema->entries.empty()) {
+        bool                              haveBindings = schema->entries.empty();
+        if (!haveBindings) {
+            std::vector<ShaderSourceDepHash> metaDeps;
+            if (metaCacheRoot != nullptr && cacheService.LookupMetaMemory(*metaCacheRoot, metaKey, *snapshot, bindings, metaDeps)) {
+                haveBindings = true;
+            } else if (mLocalCache && mLocalCache->LoadMeta(metaKey, *snapshot, bindings, metaDeps)) {
+                if (auto *ddcRoot = mLocalCache->GetRoot()) {
+                    cacheService.StoreMetaMemory(*ddcRoot, metaKey, bindings, metaDeps);
+                }
+                haveBindings = true;
+            } else {
+                // Recover bindings from an existing offline or cook index entry without invoking Slang.
+                auto recoverBindingsFromRoot = [&](sky::IFileSystem *root) -> bool {
+                    if (root == nullptr) {
+                        return false;
+                    }
+                    std::shared_ptr<const ShaderCacheIndexLookup> lookup;
+                    if (root == mLocal && mWriter != nullptr) {
+                        lookup = mWriter->Snapshot(key.target);
+                    } else {
+                        lookup = cacheService.GetOrLoadProductIndex(*root, key.target);
+                    }
+                    const auto *entry = lookup != nullptr ? lookup->FindPath(key.sourcePath) : nullptr;
+                    if (entry == nullptr) {
+                        return false;
+                    }
+                    const ShaderCacheArtifact *candidate = nullptr;
+                    for (const auto &item : entry->artifacts) {
+                        const auto &rec = item.second;
+                        if (rec.key.sourceEntry == key.sourceEntry && rec.key.stage == key.stage && rec.key.sourceHash == key.sourceHash &&
+                            rec.key.schemaFp == key.schemaFp && rec.key.layoutFp == key.layoutFp && rec.key.environment == key.environment &&
+                            rec.key.producer == key.producer) {
+                            candidate = &rec;
+                            if (IndexSelectionContains(rec, selection)) {
+                                break;
+                            }
+                        }
+                    }
+                    if (candidate == nullptr) {
+                        return false;
+                    }
+                    ShaderBlobStore     store(root, nullptr);
+                    ShaderCompileResult loaded;
+                    if (!store.LoadArtifact(*candidate, loaded)) {
+                        return false;
+                    }
+                    bindings = std::move(loaded.variantBindings);
+                    if (root == mOffline) {
+                        cacheService.StoreMetaMemory(*root, metaKey, bindings, staticDeps);
+                    }
+                    return true;
+                };
+                if (recoverBindingsFromRoot(mOffline) || recoverBindingsFromRoot(mLocal)) {
+                    haveBindings = true;
+                }
+            }
+        }
+
+        ShaderCacheKey projectedKey = key;
+        if (haveBindings) {
+            const auto status = probeWithBindings(bindings, projectedKey);
+            if (status != ShaderResolveStatus::Compile) {
+                return status;
+            }
+        } else {
             ShaderCompileDesc inspection;
             inspection.source      = source;
             inspection.sourcePath  = request.relativePath;
@@ -349,57 +725,33 @@ namespace sky::aurora {
             inspection.schema      = schema;
             inspection.variant     = request.variant;
             inspection.fileSystem  = snapshot.get();
-            if (!compiler->InspectVariants(inspection, bindings, validation))
+            cacheService.RecordInspectCall();
+            if (!compiler->InspectVariants(inspection, bindings, validation)) {
                 return fail(validation);
-        }
-        if (!CanonicalShaderVariants(request.variant, *schema, environment.target, key.variants, &validation, &bindings))
-            return fail(validation);
-        key.variantHash = HashShaderVariants(key.variants);
-        const auto publishSelection = [&]() {
-            outResult.selection = selection;
-            if (mWriter) {
-                ShaderCacheWriter::Pending pending;
-                pending.key = key;
-                pending.result = outResult;
-                pending.schema = *schema;
-                pending.schemaFp = schemaFp;
-                pending.sourceHash = sourceHash;
-                pending.relativePath = request.relativePath;
-                pending.deps = request.depends;
-                return mWriter->Submit(std::move(pending), error);
             }
-            if (!mLocal)
-                return true;
-            ShaderBlobStore store(mLocal, mLocal);
-            return store.Store(key, outResult) && UpsertLocalArtifact(*mLocal, ShaderTargetDirName(key.target), request.relativePath, *schema, schemaFp,
-                                                                    key, outResult, request.depends, error);
-        };
-        for (auto *root : {mOffline, mLocal}) {
-            if (root == nullptr) {
-                continue;
+            if (metaCacheRoot != nullptr) {
+                cacheService.StoreMetaMemory(*metaCacheRoot, metaKey, bindings, staticDeps);
             }
-            ShaderBlobStore store(root, nullptr);
-            if (root == mLocal && mWriter != nullptr) {
-                ShaderCacheArtifact record;
-                if (mWriter->LookupArtifact(key, record) && store.LoadArtifact(record, outResult)) {
-                    return publishSelection() ? ShaderResolveStatus::Ready : ShaderResolveStatus::Failed;
-                }
-            } else if (store.Load(key, outResult)) {
-                return publishSelection() ? ShaderResolveStatus::Ready : ShaderResolveStatus::Failed;
+            const auto status = probeWithBindings(bindings, projectedKey);
+            if (status != ShaderResolveStatus::Compile) {
+                return status;
             }
         }
+
         ShaderCompileTask task;
-        task.key          = std::move(key);
-        task.source       = std::move(source);
-        task.entry        = request.entry;
-        task.stage        = request.stage;
-        task.target       = static_cast<ShaderTarget>(request.target);
-        task.schema       = *schema;
-        task.fileSystem   = std::move(snapshot);
-        task.relativePath = request.relativePath;
-        task.deps         = request.depends;
-        task.schemaFp     = schemaFp;
-        task.sourceHash   = sourceHash;
+        task.key             = std::move(projectedKey);
+        task.source          = std::move(source);
+        task.entry           = request.entry;
+        task.stage           = request.stage;
+        task.target          = static_cast<ShaderTarget>(request.target);
+        task.schema          = *schema;
+        task.variantBindings = std::move(bindings);
+        task.fileSystem      = std::move(snapshot);
+        task.relativePath    = request.relativePath;
+        task.deps            = request.depends;
+        task.staticDepHashes = std::move(staticDeps);
+        task.schemaFp        = schemaFp;
+        task.sourceHash      = sourceHash;
         // The compiler receives effective macro values; runtime specialization is applied by the pipeline.
         ShaderVariant compileVariant;
         for (const auto &entry : selection) {
@@ -409,9 +761,32 @@ namespace sky::aurora {
         outTask      = std::move(task);
         return ShaderResolveStatus::Compile;
     }
-    static bool CommitArtifact(
-        sky::IFileSystem *local, ShaderCacheWriter *writer, const ShaderCompileTask &task, const ShaderCompileResult &result, std::string *error)
+    static bool CommitArtifact(sky::IFileSystem                 *local,
+                               ShaderCacheWriter                *writer,
+                               const ShaderLocalCache           *localCache,
+                               const ShaderCompileTask          &task,
+                               const ShaderCompileResult        &result,
+                               std::string                      *error)
     {
+        const auto mergedDeps = MergeDepHashes(task.staticDepHashes, result.depHashes);
+        auto      &service    = ShaderCacheService::Get();
+        service.RecordCompile();
+
+        if (localCache != nullptr) {
+            if (!localCache->StoreArtifact(task.key, result, mergedDeps, error)) {
+                return false;
+            }
+            if (auto *ddcRoot = localCache->GetRoot()) {
+                service.StoreMemory(*ddcRoot, task.key, result, mergedDeps);
+                if (!result.variantBindings.empty()) {
+                    const ShaderLocalMetaKey metaKey{task.key.sourcePath, task.key.sourceEntry, static_cast<ShaderStageFlagBit>(task.key.stage),
+                                                     task.key.sourceHash, task.key.schemaFp,    task.key.environment,
+                                                     task.key.producer};
+                    service.StoreMetaMemory(*ddcRoot, metaKey, result.variantBindings, mergedDeps);
+                }
+            }
+        }
+
         if (writer != nullptr) {
             ShaderCacheWriter::Pending pending;
             pending.key          = task.key;
@@ -444,7 +819,7 @@ namespace sky::aurora {
             }
             return false;
         }
-        return CommitArtifact(mLocal, mWriter, task, result, error);
+        return CommitArtifact(mLocal, mWriter, mLocalCache.get(), task, result, error);
     }
     bool ShaderResolver::ResolveShader(const Request &request, ShaderCompileResult &out, std::string *error)
     {
@@ -482,11 +857,16 @@ namespace sky::aurora {
                 *error = "Shader compiler registration changed while preparing an async task";
             return ShaderResolveStatus::Failed;
         }
+        auto owners = mAsyncCache;
+        if (!owners && mLocalCache) {
+            owners = std::make_shared<AsyncCacheOwners>(AsyncCacheOwners{{}, {}, mLocalCache});
+        }
         auto state      = std::make_shared<ShaderCompileFuture::State>();
         state->task     = std::move(task);
         state->compiler = compiler;
-        state->commit   = [owners = mAsyncCache](const ShaderCompileTask &task, const ShaderCompileResult &result, std::string *error) {
-            return CommitArtifact(owners ? owners->root.Get() : nullptr, owners ? owners->writer.get() : nullptr, task, result, error);
+        state->commit   = [owners](const ShaderCompileTask &task, const ShaderCompileResult &result, std::string *error) {
+            return CommitArtifact(owners ? owners->root.Get() : nullptr, owners ? owners->writer.get() : nullptr,
+                                  owners ? owners->localCache.get() : nullptr, task, result, error);
         };
         outFuture.mState = std::move(state);
         return ShaderResolveStatus::Compile;

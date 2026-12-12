@@ -163,6 +163,32 @@ namespace sky {
         return base + "SkyEngine/";
     }
 
+    std::string LinuxPlatform::GetCachePath() const
+    {
+        const char *xdg = std::getenv("XDG_CACHE_HOME");
+        std::string base;
+        if (xdg != nullptr && xdg[0] != '\0') {
+            base = xdg;
+        } else {
+            const char *home = std::getenv("HOME");
+            if (home == nullptr || home[0] == '\0') {
+                return PlatformBase::GetCachePath();
+            }
+            base = std::string(home) + "/.cache";
+        }
+        const std::filesystem::path cacheDir = std::filesystem::path(base) / "SkyEngine";
+        std::error_code             ec;
+        std::filesystem::create_directories(cacheDir, ec);
+        if (ec) {
+            return {};
+        }
+        std::string result = cacheDir.string();
+        if (!result.empty() && result.back() != '/') {
+            result += '/';
+        }
+        return result;
+    }
+
     std::string LinuxPlatform::GetEnvVariable(const std::string &env) const
     {
         const char *value = std::getenv(env.c_str());

@@ -6,6 +6,7 @@
 #include <aurora/shader/ShaderFileSystem.h>
 
 #include "ShaderEnvironmentJson.h"
+#include <aurora/shader/ShaderCacheService.h>
 #include <aurora/shader/ShaderCacheStore.h>
 #include <aurora/shader/ShaderHash.h>
 
@@ -15,6 +16,11 @@
 #include <utility>
 
 namespace sky::aurora {
+
+    uint64_t HashShaderContent(std::string_view content)
+    {
+        return HashMixBytes(HashMixU64(kFnv1aBasis, content.size()), content);
+    }
 
     bool LoadShaderProductEnvironment(IFileSystem &products, ShaderTarget target, ShaderTargetEnvironment &out, std::string &error)
     {
@@ -64,23 +70,51 @@ namespace sky::aurora {
         return true;
     }
 
-    std::variant<std::string, ShaderResources> LoadShaderResources(IFileSystem &bundle, API backend, ShaderResourceMode mode)
+    std::variant<std::string, ShaderResources>
+    LoadShaderResources(IFileSystem &bundle, API backend, ShaderResourceMode mode, std::shared_ptr<ShaderLocalCache> localCache)
     {
-        ShaderResources result{.sources = std::make_shared<ShaderFileSystem>()};
+        if (mode >= ShaderResourceMode::END) {
+            return std::string("Invalid shader resource mode");
+        }
+        ShaderResources result{.mode = mode, .sources = std::make_shared<ShaderFileSystem>()};
+        uint32_t        target = static_cast<uint32_t>(ShaderTarget::END);
+        switch (backend) {
+        case API::VULKAN: target = static_cast<uint32_t>(ShaderTarget::SPIRV); break;
+        case API::METAL: target = static_cast<uint32_t>(ShaderTarget::MSL); break;
+        case API::DX12: target = static_cast<uint32_t>(ShaderTarget::DXIL); break;
+        default: break;
+        }
         if (mode == ShaderResourceMode::DEVELOPMENT) {
             auto        root = bundle.CreateSubSystem("assets/shaders", false);
             std::string error;
             if (!root || !result.sources->LoadBundles(*root, "", &error)) {
                 return "Shader source registration failed: " + error;
             }
+            // Optional read-only pre-cooked seed when present and compatible for this backend.
+            if (target < static_cast<uint32_t>(ShaderTarget::END)) {
+                auto                    products = bundle.CreateSubSystem("products/shaders", false);
+                ShaderTargetEnvironment environment;
+                std::string             seedError;
+                if (products && LoadShaderProductEnvironment(*products, static_cast<ShaderTarget>(target), environment, seedError) &&
+                    environment == DefaultShaderEnvironment(static_cast<ShaderTarget>(target))) {
+                    ShaderCacheIndex  index;
+                    const std::string targetName = ShaderTargetDirName(target);
+                    if (LoadIndex(*products, targetName, index) && index.formatVersion == ShaderCacheIndex::kFormatVersion && !index.paths.empty()) {
+                        const bool usable = std::ranges::any_of(index.paths, [&](const auto &path) {
+                            return std::ranges::any_of(path.second.artifacts,
+                                                       [&](const auto &record) { return record.second.identity.environment == environment; });
+                        });
+                        if (usable) {
+                            result.products = std::move(products);
+                        }
+                    }
+                }
+            }
+            result.localCache = localCache ? std::move(localCache) : ShaderCacheService::Get().GetDefaultLocalCache();
             return result;
         }
-        uint32_t target = 0;
-        switch (backend) {
-        case API::VULKAN: target = static_cast<uint32_t>(ShaderTarget::SPIRV); break;
-        case API::METAL: target = static_cast<uint32_t>(ShaderTarget::MSL); break;
-        case API::DX12: target = static_cast<uint32_t>(ShaderTarget::DXIL); break;
-        default: return std::string("Shader products require a resolved backend");
+        if (target >= static_cast<uint32_t>(ShaderTarget::END)) {
+            return std::string("Shader products require a resolved backend");
         }
         auto                    products = bundle.CreateSubSystem("products/shaders", false);
         ShaderTargetEnvironment environment;
@@ -254,6 +288,7 @@ namespace sky::aurora {
             }
         }
         bundles = std::move(staged);
+        RebuildBundleIndex();
         return true;
     }
 
@@ -264,7 +299,11 @@ namespace sky::aurora {
                 return Fail(error, "Shader bundle is still required by: " + name);
             }
         }
-        return bundles.erase(owner) != 0 || Fail(error, "Shader owner not registered: " + owner);
+        if (bundles.erase(owner) == 0) {
+            return Fail(error, "Shader owner not registered: " + owner);
+        }
+        RebuildBundleIndex();
+        return true;
     }
 
     bool ShaderFileSystem::LoadBundles(sky::IFileSystem &root, const std::string &owner, std::string *error)
@@ -307,12 +346,34 @@ namespace sky::aurora {
                 pending.insert(pending.end(), found->second->dependencies.begin(), found->second->dependencies.end());
             }
         }
+        result->RebuildBundleIndex();
         return result;
+    }
+
+    void ShaderFileSystem::RebuildBundleIndex()
+    {
+        mBundleFileIndex.clear();
+        for (const auto &[owner, bundle] : bundles) {
+            for (size_t i = 0; i < bundle->files.size(); ++i) {
+                const auto &file = bundle->files[i];
+                mBundleFileIndex.emplace(file.path, IndexedBundleFile{bundle, i, HashShaderContent(file.content)});
+            }
+        }
     }
 
     bool ShaderFileSystem::ReadFile(const std::string &path, std::string &content)
     {
-        return Resolve(path, content);
+        return Resolve(path, &content, nullptr);
+    }
+
+    bool ShaderFileSystem::ReadFileWithHash(const std::string &path, std::string &content, uint64_t &outHash)
+    {
+        return Resolve(path, &content, &outHash);
+    }
+
+    bool ShaderFileSystem::FileHash(const std::string &path, uint64_t &outHash)
+    {
+        return Resolve(path, nullptr, &outHash);
     }
 
     uint64_t ShaderFileSystem::BundleFingerprint() const
@@ -363,32 +424,46 @@ namespace sky::aurora {
         return result;
     }
 
-    bool ShaderFileSystem::Resolve(const std::string &path, std::string &content)
+    bool ShaderFileSystem::Resolve(const std::string &path, std::string *content, uint64_t *hash)
     {
         if (!IsShaderLogicalPath(path)) {
             return false;
         }
-        for (const auto &[owner, bundle] : bundles) {
-            if (Within(path, owner)) {
-                const auto found = std::ranges::find(bundle->files, path, &ShaderSourceFile::path);
-                if (found == bundle->files.end()) {
-                    return false;
-                }
-                content = found->content;
-                return true;
+        if (const auto found = mBundleFileIndex.find(path); found != mBundleFileIndex.end()) {
+            if (content != nullptr) {
+                *content = found->second.bundle->files[found->second.fileIndex].content;
             }
+            if (hash != nullptr) {
+                *hash = found->second.contentHash;
+            }
+            return true;
         }
         if (IsBundlePath(path)) {
             return false;
         }
         const auto it = mFiles.find(path);
         if (it != mFiles.end()) {
-            content = it->second;
+            if (content != nullptr) {
+                *content = it->second;
+            }
+            if (hash != nullptr) {
+                *hash = HashShaderContent(it->second);
+            }
             return true;
         }
         auto file = MultiFileSystem::OpenFile(sky::FilePath(path));
         if (file != nullptr) {
-            return file->ReadString(content);
+            std::string loaded;
+            if (!file->ReadString(loaded)) {
+                return false;
+            }
+            if (hash != nullptr) {
+                *hash = HashShaderContent(loaded);
+            }
+            if (content != nullptr) {
+                *content = std::move(loaded);
+            }
+            return true;
         }
         return false;
     }

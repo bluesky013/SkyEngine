@@ -2,6 +2,9 @@
 
 #include <core/file/FileSystem.h>
 
+#include <array>
+#include <unordered_set>
+
 namespace sky::aurora {
     ShaderCacheWriter::ShaderCacheWriter(sky::IFileSystem *localRoot) : mLocal(localRoot)
     {
@@ -36,7 +39,8 @@ namespace sky::aurora {
                 mError = "shader writer index is corrupt or requires recook: " + directory;
                 return Status(error);
             }
-            mSnapshot[target] = std::make_shared<const ShaderCacheIndex>(std::move(index));
+            mMutableIndex[target] = index;
+            mSnapshot[target]     = ShaderCacheIndexLookup::Build(std::make_shared<const ShaderCacheIndex>(std::move(index)));
         }
         mRunning = true;
         mThread  = std::thread([this] { ThreadMain(); });
@@ -85,66 +89,121 @@ namespace sky::aurora {
     void ShaderCacheWriter::ThreadMain()
     {
         for (;;) {
-            Pending pending;
+            std::vector<Pending> drained;
             {
                 std::unique_lock<std::mutex> lock(mMutex);
                 mCv.wait(lock, [this] { return !mRunning || !mQueue.empty(); });
                 if (mQueue.empty()) {
                     break;
                 }
-                pending = std::move(mQueue.front());
-                mQueue.pop_front();
+                drained.reserve(mQueue.size());
+                while (!mQueue.empty()) {
+                    drained.push_back(std::move(mQueue.front()));
+                    mQueue.pop_front();
+                }
             }
+
+            std::array<std::vector<Pending>, kTargetCount> byTarget;
+            const size_t                                   drainedCount = drained.size();
+            for (auto &item : drained) {
+                if (item.key.target < kTargetCount) {
+                    byTarget[item.key.target].push_back(std::move(item));
+                }
+            }
+
             std::string error;
-            const bool  succeeded = Apply(pending, error);
+            bool        succeeded = true;
+            for (uint32_t target = 0; target < kTargetCount; ++target) {
+                if (byTarget[target].empty()) {
+                    continue;
+                }
+                if (!ApplyBatch(target, byTarget[target], error)) {
+                    succeeded = false;
+                    break;
+                }
+            }
             {
                 std::lock_guard<std::mutex> lock(mMutex);
                 if (!succeeded && mError.empty()) {
                     mError = error;
                 }
-                ++mCompleted;
+                mCompleted += drainedCount;
             }
             mCv.notify_all();
         }
     }
-    bool ShaderCacheWriter::Apply(const Pending &pending, std::string &error)
+    bool ShaderCacheWriter::ApplyBatch(uint32_t target, const std::vector<Pending> &batch, std::string &error)
     {
-        ShaderBlobStore store(mLocal, mLocal);
-        if (!store.Store(pending.key, pending.result)) {
-            error = store.LastError();
+        ShaderBlobStore              store(mLocal, mLocal);
+        ShaderCacheIndex             staged    = mMutableIndex[target];
+        const auto                   directory = std::string(ShaderTargetDirName(target));
+        const bool                   indexExists = mLocal->FileExist(sky::FilePath(directory + "/index.bin"));
+        bool                         anyChanged  = false;
+        std::unordered_set<uint64_t> writtenBlobs;
+
+        for (const auto &pending : batch) {
+            bool itemChanged = false;
+            if (!UpsertArtifact(staged, pending.relativePath, pending.schema, pending.schemaFp, pending.key, pending.result, pending.deps, &error,
+                                &itemChanged)) {
+                return false;
+            }
+            anyChanged = anyChanged || itemChanged;
+            if (writtenBlobs.insert(pending.result.artifactId).second) {
+                // Skip rewriting immutable content-addressed blobs already present on disk.
+                constexpr char hex[] = "0123456789abcdef";
+                std::string    blobName(16, '0');
+                uint64_t       id = pending.result.artifactId;
+                for (int i = 15; i >= 0; --i) {
+                    blobName[static_cast<size_t>(i)] = hex[id & 15u];
+                    id >>= 4;
+                }
+                const std::string blobPath = directory + "/blobs/" + blobName + ".bin";
+                if (!mLocal->FileExist(sky::FilePath(blobPath))) {
+                    if (!store.Store(pending.key, pending.result)) {
+                        error = store.LastError();
+                        return false;
+                    }
+                }
+            }
+        }
+
+        if (!anyChanged && indexExists) {
+            return true;
+        }
+
+        sky::FileLockPtr fileLock;
+        if (!AcquireCacheLock(*mLocal, fileLock)) {
+            error = "shader index lock unavailable";
             return false;
         }
-        const auto directory = std::string(ShaderTargetDirName(pending.key.target));
-        if (!UpsertLocalArtifact(*mLocal, directory, pending.relativePath, pending.schema, pending.schemaFp, pending.key, pending.result,
-                                 pending.deps, &error)) {
+        mLocal->MakeDir(sky::FilePath(directory));
+        if (!WriteFileAtomic(*mLocal, directory + "/index.bin", EncodeIndex(staged))) {
+            error = "shader index publication failed";
             return false;
         }
-        ShaderCacheIndex index;
-        if (!LoadIndex(*mLocal, directory, index)) {
-            error = "published shader index cannot be read";
-            return false;
-        }
-        Publish(pending.key.target, std::move(index));
+        mMutableIndex[target] = staged;
+        Publish(target, std::move(staged));
         return true;
     }
     void ShaderCacheWriter::Publish(uint32_t target, ShaderCacheIndex index)
     {
-        const auto                  snapshot = std::make_shared<const ShaderCacheIndex>(std::move(index));
+        const auto                  snapshot = ShaderCacheIndexLookup::Build(std::make_shared<const ShaderCacheIndex>(std::move(index)));
         std::lock_guard<std::mutex> lock(mMutex);
         mSnapshot[target] = snapshot;
     }
+    std::shared_ptr<const ShaderCacheIndexLookup> ShaderCacheWriter::Snapshot(uint32_t target) const
+    {
+        if (target >= kTargetCount) {
+            return {};
+        }
+        std::lock_guard<std::mutex> lock(mMutex);
+        return mSnapshot[target];
+    }
     bool ShaderCacheWriter::LookupArtifact(const ShaderCacheKey &key, ShaderCacheArtifact &out) const
     {
-        if (key.target >= kTargetCount) {
-            return false;
-        }
-        std::shared_ptr<const ShaderCacheIndex> snapshot;
-        {
-            std::lock_guard<std::mutex> lock(mMutex);
-            snapshot = mSnapshot[key.target];
-        }
-        const auto *entry  = snapshot != nullptr ? FindPathEntry(*snapshot, key.sourcePath) : nullptr;
-        const auto *record = entry != nullptr ? FindArtifact(*entry, key) : nullptr;
+        const auto snapshot = Snapshot(key.target);
+        const auto *entry   = snapshot != nullptr ? snapshot->FindPath(key.sourcePath) : nullptr;
+        const auto *record  = entry != nullptr ? FindArtifact(*entry, key) : nullptr;
         if (record == nullptr) {
             return false;
         }
@@ -153,15 +212,8 @@ namespace sky::aurora {
     }
     bool ShaderCacheWriter::LookupSchema(uint32_t target, const std::string &path, ShaderVariantSchema &outSchema, uint64_t &outSchemaFp) const
     {
-        if (target >= kTargetCount) {
-            return false;
-        }
-        std::shared_ptr<const ShaderCacheIndex> snapshot;
-        {
-            std::lock_guard<std::mutex> lock(mMutex);
-            snapshot = mSnapshot[target];
-        }
-        const auto *entry = snapshot != nullptr ? FindPathEntry(*snapshot, path) : nullptr;
+        const auto  snapshot = Snapshot(target);
+        const auto *entry    = snapshot != nullptr ? snapshot->FindPath(path) : nullptr;
         if (entry == nullptr) {
             return false;
         }

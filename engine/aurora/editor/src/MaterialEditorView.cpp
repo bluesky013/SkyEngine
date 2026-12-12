@@ -405,7 +405,7 @@ namespace sky::aurora::editor {
                 schemaError = *failure;
             } else {
                 auto &shaders = std::get<ShaderResources>(resources);
-                ResolveMaterialDefinition(authored, *shaders.sources, schemaBackend, shaders.products.Get(), definition, schemaError);
+                ResolveMaterialDefinition(authored, shaders, schemaBackend, definition, schemaError);
             }
         } else if (schemaError.empty()) {
             schemaError = "Shader resources are unavailable; material keys cannot be generated";

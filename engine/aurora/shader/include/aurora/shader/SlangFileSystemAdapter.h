@@ -6,6 +6,9 @@
 
 #pragma once
 
+#include <string>
+#include <vector>
+
 struct ISlangFileSystem;
 
 namespace sky::aurora {
@@ -14,6 +17,7 @@ namespace sky::aurora {
 
     // Create a Slang ISlangFileSystem over the given ShaderFileSystem.
     // Caller owns the returned interface and must release() it.
-    ISlangFileSystem *CreateSlangFileSystem(ShaderFileSystem *fs);
+    // When recordedPaths is non-null, every successfully loaded logical path is appended.
+    ISlangFileSystem *CreateSlangFileSystem(ShaderFileSystem *fs, std::vector<std::string> *recordedPaths = nullptr);
 
 } // namespace sky::aurora

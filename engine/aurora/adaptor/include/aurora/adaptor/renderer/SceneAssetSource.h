@@ -18,6 +18,10 @@ namespace sky::aurora {
 
     // The loader returns owned assets; resolution polls status without waiting on asset workers.
     // Sources are supplied by the host; an empty provider supports cooked-only or non-shader asset requests.
+    std::shared_ptr<ISceneResourceSource> CreateSceneAssetSource(ShaderResources                                      shaders,
+                                                                 std::function<AssetPtr(const Uuid &)>                loader       = {},
+                                                                 std::shared_ptr<const SceneMaterialCapabilitySource> capabilities = {},
+                                                                 SceneMaterialCompilation compilation = SceneMaterialCompilation::Synchronous);
     std::shared_ptr<ISceneResourceSource> CreateSceneAssetSource(std::shared_ptr<ShaderFileSystem>                    files,
                                                                  std::function<AssetPtr(const Uuid &)>                loader       = {},
                                                                  FileSystemPtr                                        products     = {},

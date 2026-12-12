@@ -4,12 +4,32 @@
 #include <core/file/FileSystem.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <mutex>
 #include <thread>
+#include <unordered_map>
+
+#if defined(_WIN32)
+    #include <process.h>
+#else
+    #include <unistd.h>
+#endif
 
 namespace sky::aurora {
     namespace {
+        std::atomic<uint64_t> gAtomicWriteSeq{1};
+
+        uint64_t CurrentProcessId()
+        {
+#if defined(_WIN32)
+            return static_cast<uint64_t>(::_getpid());
+#else
+            return static_cast<uint64_t>(::getpid());
+#endif
+        }
+
         std::string Hex64(uint64_t value)
         {
             constexpr char digits[] = "0123456789abcdef";
@@ -21,38 +41,50 @@ namespace sky::aurora {
             return result;
         }
 
-        class ScopedDirLock {
+        // Fallback in-process lock for custom/mock IFileSystem implementations that do not implement OS AcquireFileLock.
+        class InProcessFileLock final : public sky::IFileLock {
         public:
-            explicit ScopedDirLock(sky::IFileSystem &fs)
+            explicit InProcessFileLock(std::shared_ptr<std::mutex> mutex) : mMutex(std::move(mutex)), mGuard(*mMutex)
             {
-                const auto root = fs.GetPath().GetStr();
-                if (root.empty()) {
-                    return;
-                }
-                std::error_code ec;
-                std::filesystem::create_directories(root, ec);
-                if (ec) {
-                    return;
-                }
-                lockPath = std::filesystem::path(root) / ".shadercache.lock";
-                for (uint32_t i = 0; i < 200; ++i) {
-                    ec.clear();
-                    if (std::filesystem::create_directory(lockPath, ec)) {
-                        held = true;
-                        return;
-                    }
-                    if (ec && ec != std::errc::file_exists) {
-                        return;
-                    }
-                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-                }
             }
-            ~ScopedDirLock()
+
+        private:
+            std::shared_ptr<std::mutex>   mMutex;
+            std::unique_lock<std::mutex>  mGuard;
+        };
+
+        std::shared_ptr<std::mutex> FallbackMutexFor(const sky::IFileSystem *fs)
+        {
+            static std::mutex                                                      tableMutex;
+            static std::unordered_map<const sky::IFileSystem *, std::weak_ptr<std::mutex>> table;
+            std::lock_guard<std::mutex>                                            lock(tableMutex);
+            auto                                                                  &slot = table[fs];
+            auto                                                                   mtx  = slot.lock();
+            if (!mtx) {
+                mtx  = std::make_shared<std::mutex>();
+                slot = mtx;
+            }
+            return mtx;
+        }
+
+        void CleanupLegacyDirLock(const sky::IFileSystem &fs)
+        {
+            const auto root = fs.GetPath().GetStr();
+            if (root.empty()) {
+                return;
+            }
+            std::error_code ec;
+            const auto      legacy = std::filesystem::path(root) / ".shadercache.lock";
+            if (std::filesystem::is_directory(legacy, ec) && !ec) {
+                std::filesystem::remove(legacy, ec);
+            }
+        }
+
+        class ScopedCacheLock {
+        public:
+            explicit ScopedCacheLock(sky::IFileSystem &fs)
             {
-                if (held) {
-                    std::error_code ec;
-                    std::filesystem::remove(lockPath, ec);
-                }
+                held = AcquireCacheLock(fs, lock);
             }
             bool Held() const
             {
@@ -60,8 +92,8 @@ namespace sky::aurora {
             }
 
         private:
-            std::filesystem::path lockPath;
-            bool                  held = false;
+            sky::FileLockPtr lock;
+            bool             held = false;
         };
 
         uint64_t MixString(uint64_t hash, const std::string &value)
@@ -86,6 +118,52 @@ namespace sky::aurora {
             return false;
         }
     } // namespace
+
+    bool AcquireCacheLock(sky::IFileSystem &fs, sky::FileLockPtr &outLock)
+    {
+        outLock.reset();
+        CleanupLegacyDirLock(fs);
+        const sky::FilePath lockFile(".shadercache.lock.file");
+        for (uint32_t attempt = 0; attempt < 400; ++attempt) {
+            const auto status = fs.AcquireFileLock(lockFile, outLock);
+            if (status) {
+                return outLock != nullptr;
+            }
+            if (status.error == sky::FileOperationError::Unsupported) {
+                outLock = std::make_unique<InProcessFileLock>(FallbackMutexFor(&fs));
+                return true;
+            }
+            if (status.error != sky::FileOperationError::Busy && status.error != sky::FileOperationError::AlreadyExists &&
+                status.error != sky::FileOperationError::IOError) {
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return false;
+    }
+
+    std::shared_ptr<const ShaderCacheIndexLookup> ShaderCacheIndexLookup::Build(std::shared_ptr<const ShaderCacheIndex> index)
+    {
+        auto lookup = std::make_shared<ShaderCacheIndexLookup>();
+        if (!index) {
+            return lookup;
+        }
+        lookup->pathToIndex.reserve(index->paths.size());
+        for (size_t i = 0; i < index->paths.size(); ++i) {
+            lookup->pathToIndex.emplace(index->paths[i].first, i);
+        }
+        lookup->index = std::move(index);
+        return lookup;
+    }
+
+    const ShaderCachePathEntry *ShaderCacheIndexLookup::FindPath(const std::string &path) const
+    {
+        if (!index) {
+            return nullptr;
+        }
+        const auto found = pathToIndex.find(path);
+        return found != pathToIndex.end() ? &index->paths[found->second].second : nullptr;
+    }
 
     const char *ShaderTargetDirName(uint32_t target)
     {
@@ -202,18 +280,29 @@ namespace sky::aurora {
     }
     bool WriteFileAtomic(sky::IFileSystem &root, const std::string &path, const std::vector<uint8_t> &bytes)
     {
-        const std::string temporary = path + ".tmp";
-        {
+        const uint64_t    seq       = gAtomicWriteSeq.fetch_add(1, std::memory_order_relaxed);
+        const std::string temporary = path + "." + std::to_string(CurrentProcessId()) + "." + std::to_string(seq) + ".tmp";
+        const auto        status    = root.WriteFileExclusive(sky::FilePath(temporary), bytes);
+        if (!status) {
+            if (status.error != sky::FileOperationError::Unsupported) {
+                (void)root.RemoveFile(sky::FilePath(temporary));
+                return false;
+            }
             const auto file = root.CreateOrOpenFile(sky::FilePath(temporary));
             if (file == nullptr) {
                 return false;
             }
             const auto archive = file->WriteAsArchive();
             if (archive == nullptr || !archive->SaveRaw(reinterpret_cast<const char *>(bytes.data()), bytes.size())) {
+                (void)root.RemoveFile(sky::FilePath(temporary));
                 return false;
             }
         }
-        return root.Rename(sky::FilePath(temporary), sky::FilePath(path));
+        if (!root.Rename(sky::FilePath(temporary), sky::FilePath(path))) {
+            (void)root.RemoveFile(sky::FilePath(temporary));
+            return false;
+        }
+        return true;
     }
     bool LoadIndex(sky::IFileSystem &root, const std::string &subDir, ShaderCacheIndex &out)
     {
@@ -228,7 +317,7 @@ namespace sky::aurora {
         if (!DecodeIndex(bytes, validated)) {
             return false;
         }
-        const ScopedDirLock lock(root);
+        const ScopedCacheLock lock(root);
         if (!lock.Held()) {
             return false;
         }
@@ -242,8 +331,12 @@ namespace sky::aurora {
                         const ShaderCacheKey           &key,
                         const ShaderCompileResult      &result,
                         const std::vector<std::string> &deps,
-                        std::string                    *error)
+                        std::string                    *error,
+                        bool                           *changed)
     {
+        if (changed != nullptr) {
+            *changed = false;
+        }
         std::string validation;
         if (!ValidateShaderArtifact(result, validation) || !ArtifactMatchesKey(result, key) || path != key.sourcePath || schemaFp != key.schemaFp ||
             schemaFp != HashSchema(schema) || !schema.Validate(&validation)) {
@@ -253,9 +346,15 @@ namespace sky::aurora {
         if (entry == nullptr) {
             index.paths.emplace_back(path, ShaderCachePathEntry{});
             entry = &index.paths.back().second;
+            if (changed != nullptr) {
+                *changed = true;
+            }
         }
         if (entry->schemaFp != schemaFp) {
             entry->artifacts.clear();
+            if (changed != nullptr) {
+                *changed = true;
+            }
         }
         entry->schema   = schema;
         entry->schemaFp = schemaFp;
@@ -272,16 +371,31 @@ namespace sky::aurora {
         const auto          request = PublishedRequest(key);
         for (auto &artifact : entry->artifacts) {
             if (PublishedRequest(artifact.second.key) == request) {
-                if (artifact.second.artifactId == record.artifactId) {
+                if (artifact.second.artifactId == record.artifactId && artifact.second.key == record.key &&
+                    artifact.second.identity == record.identity) {
+                    const bool hasSelection = std::ranges::find(artifact.second.selections, selection) != artifact.second.selections.end();
+                    if (hasSelection && artifact.second.sourceDeps == record.sourceDeps) {
+                        return true;
+                    }
+                    record.selections = artifact.second.selections;
+                    if (!hasSelection)
+                        record.selections.push_back(selection);
+                } else if (artifact.second.artifactId == record.artifactId) {
                     record.selections = artifact.second.selections;
                     if (std::ranges::find(record.selections, selection) == record.selections.end())
                         record.selections.push_back(selection);
                 }
                 artifact = {ArtifactKey(request), std::move(record)};
+                if (changed != nullptr) {
+                    *changed = true;
+                }
                 return true;
             }
         }
         entry->artifacts.emplace_back(ArtifactKey(request), std::move(record));
+        if (changed != nullptr) {
+            *changed = true;
+        }
         return true;
     }
     bool UpsertLocalArtifact(sky::IFileSystem               &local,
@@ -294,7 +408,7 @@ namespace sky::aurora {
                              const std::vector<std::string> &deps,
                              std::string                    *error)
     {
-        const ScopedDirLock lock(local);
+        const ScopedCacheLock lock(local);
         if (!lock.Held()) {
             return Fail(error, "shader index lock unavailable");
         }
@@ -302,8 +416,12 @@ namespace sky::aurora {
         if (local.FileExist(sky::FilePath(subDir + "/index.bin")) && !LoadIndex(local, subDir, index)) {
             return Fail(error, "shader index is corrupt or requires recook");
         }
-        if (!UpsertArtifact(index, path, schema, schemaFp, key, result, deps, error)) {
+        bool changed = false;
+        if (!UpsertArtifact(index, path, schema, schemaFp, key, result, deps, error, &changed)) {
             return false;
+        }
+        if (!changed && local.FileExist(sky::FilePath(subDir + "/index.bin"))) {
+            return true;
         }
         local.MakeDir(sky::FilePath(subDir));
         if (!WriteFileAtomic(local, subDir + "/index.bin", EncodeIndex(index))) {
@@ -369,14 +487,10 @@ namespace sky::aurora {
             }
             return false;
         }
-        const ScopedDirLock lock(*mWriteRoot);
-        if (!lock.Held()) {
-            mLastError = "shader blob lock unavailable";
-            return false;
-        }
         const auto directory = std::string(ShaderTargetDirName(key.target));
+        const auto blobPath  = BlobPath(result.artifactId, key.target);
         mWriteRoot->MakeDir(sky::FilePath(directory + "/blobs"));
-        if (!WriteFileAtomic(*mWriteRoot, BlobPath(result.artifactId, key.target), EncodeBlob(result))) {
+        if (!WriteFileAtomic(*mWriteRoot, blobPath, EncodeBlob(result))) {
             mLastError = "shader blob publication failed";
             return false;
         }

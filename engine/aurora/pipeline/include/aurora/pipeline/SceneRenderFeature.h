@@ -8,6 +8,7 @@
 #include <aurora/pipeline/SceneGi.h>
 #include <aurora/pipeline/SceneTsaa.h>
 #include <aurora/renderer/IRenderFeature.h>
+#include <aurora/shader/ShaderFileSystem.h>
 #include <core/file/FileSystem.h>
 #include <core/math/Vector3.h>
 
@@ -60,10 +61,14 @@ namespace sky::aurora {
     std::vector<ShaderVariant> ScenePipelineRequests(const ShaderVariantSchema &schema);
     FrameExtensionPayload
     SceneViewInput(Name feature, ViewportId output, const SceneViewSettings &settings, const SceneEnvironmentInputs &environment = {});
+    std::shared_ptr<IFrameGraphFeature> CreateSceneRenderFeature(Name                           name,
+                                                                 ShaderResources                shaders,
+                                                                 const SceneEnvironmentQuality &quality = {});
     std::shared_ptr<IFrameGraphFeature> CreateSceneRenderFeature(Name                              name,
                                                                  std::shared_ptr<ShaderFileSystem> sources  = {},
                                                                  FileSystemPtr                     products = {},
                                                                  const SceneEnvironmentQuality    &quality  = {});
+    std::optional<RendererError> RegisterScenePass(FramePacket &, RenderFeatureId, ShaderResources shaders, const SceneEnvironmentQuality &quality = {});
     std::optional<RendererError>
     RegisterScenePass(FramePacket &, RenderFeatureId, std::shared_ptr<ShaderFileSystem> sources = {}, FileSystemPtr products = {});
     std::optional<RendererError> RegisterScenePass(

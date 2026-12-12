@@ -36,21 +36,23 @@ namespace sky::aurora {
         bool Flush(std::string *error = nullptr);
         bool LookupArtifact(const ShaderCacheKey &key, ShaderCacheArtifact &out) const;
         bool LookupSchema(uint32_t target, const std::string &path, ShaderVariantSchema &outSchema, uint64_t &outSchemaFp) const;
+        std::shared_ptr<const ShaderCacheIndexLookup> Snapshot(uint32_t target) const;
 
     private:
-        void                                    ThreadMain();
-        bool                                    Apply(const Pending &pending, std::string &error);
-        void                                    Publish(uint32_t target, ShaderCacheIndex index);
-        bool                                    Status(std::string *error) const;
-        sky::IFileSystem                       *mLocal = nullptr;
-        std::thread                             mThread;
-        mutable std::mutex                      mMutex;
-        std::condition_variable                 mCv;
-        std::deque<Pending>                     mQueue;
-        bool                                    mRunning   = false;
-        uint64_t                                mSubmitted = 0;
-        uint64_t                                mCompleted = 0;
-        std::string                             mError;
-        std::shared_ptr<const ShaderCacheIndex> mSnapshot[kTargetCount];
+        void                                          ThreadMain();
+        bool                                          ApplyBatch(uint32_t target, const std::vector<Pending> &batch, std::string &error);
+        void                                          Publish(uint32_t target, ShaderCacheIndex index);
+        bool                                          Status(std::string *error) const;
+        sky::IFileSystem                             *mLocal = nullptr;
+        std::thread                                   mThread;
+        mutable std::mutex                            mMutex;
+        std::condition_variable                       mCv;
+        std::deque<Pending>                           mQueue;
+        bool                                          mRunning   = false;
+        uint64_t                                      mSubmitted = 0;
+        uint64_t                                      mCompleted = 0;
+        std::string                                   mError;
+        ShaderCacheIndex                              mMutableIndex[kTargetCount];
+        std::shared_ptr<const ShaderCacheIndexLookup> mSnapshot[kTargetCount];
     };
 } // namespace sky::aurora

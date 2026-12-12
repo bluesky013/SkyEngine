@@ -626,7 +626,7 @@ TEST(SceneMaterialSource, MeshWithoutCookedMaterialFailsWithoutAnyImplicitGlobal
     mesh->Data() = ScenePrimitiveMesh(ScenePrimitive::CUBE);
     mesh->Data().materials.clear();
     uint32_t   loads  = 0;
-    auto       source = CreateSceneAssetSource({}, [mesh, &loads](const Uuid &id) -> AssetPtr {
+    auto       source = CreateSceneAssetSource(ShaderResources{}, [mesh, &loads](const Uuid &id) -> AssetPtr {
         ++loads;
         EXPECT_EQ(id, mesh->GetUuid());
         return id == mesh->GetUuid() ? mesh : AssetPtr{};
@@ -645,12 +645,12 @@ TEST(SceneMaterialSource, IndependentMaterialReportsPendingMissingAndMismatchedI
     auto pending = std::make_shared<Asset<Material>>();
     pending->SetUuid(requested);
     pending->SetType(Name(AssetTraits<Material>::ASSET_TYPE.data()));
-    auto source = CreateSceneAssetSource({}, [pending](const Uuid &) -> AssetPtr { return pending; });
+    auto source = CreateSceneAssetSource(ShaderResources{}, [pending](const Uuid &) -> AssetPtr { return pending; });
     EXPECT_TRUE(std::holds_alternative<std::monostate>(source->ResolveMaterial(requested, {API::VULKAN, 9}, mask)));
-    source = CreateSceneAssetSource({}, [](const Uuid &) -> AssetPtr { return {}; });
+    source = CreateSceneAssetSource(ShaderResources{}, [](const Uuid &) -> AssetPtr { return {}; });
     EXPECT_TRUE(std::holds_alternative<RendererError>(source->ResolveMaterial(requested, {API::VULKAN, 9}, mask)));
     auto wrong        = std::make_shared<LoadedMaterialAsset>();
-    source            = CreateSceneAssetSource({}, [wrong](const Uuid &) -> AssetPtr { return wrong; });
+    source            = CreateSceneAssetSource(ShaderResources{}, [wrong](const Uuid &) -> AssetPtr { return wrong; });
     const auto result = source->ResolveMaterial(requested, {API::VULKAN, 9}, mask);
     ASSERT_TRUE(std::holds_alternative<RendererError>(result));
     EXPECT_NE(std::get<RendererError>(result).message.find("identity"), std::string::npos);

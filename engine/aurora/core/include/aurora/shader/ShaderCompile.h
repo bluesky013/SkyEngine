@@ -16,26 +16,34 @@ namespace sky::aurora {
 
     class ShaderFileSystem;
 
+    struct ShaderSourceDepHash {
+        std::string path;
+        uint64_t    hash = 0;
+        bool        operator==(const ShaderSourceDepHash &) const = default;
+    };
+
     struct ShaderCompileDesc {
-        std::string                source;
-        std::string                entry;
-        ShaderStageFlagBit         stage;
-        ShaderTarget               target     = ShaderTarget::SPIRV;
-        ShaderFileSystem          *fileSystem = nullptr;
-        const ShaderVariant       *variant    = nullptr;
-        const ShaderVariantSchema *schema     = nullptr;
-        ShaderCache               *cache      = nullptr;
-        std::string                sourcePath;
-        ShaderTargetEnvironment    environment;
-        uint64_t                   sourceHash  = 0;
-        uint64_t                   variantHash = 0;
-        uint64_t                   layoutFp    = 0;
-        uint64_t                   schemaFp    = 0;
+        std::string                              source;
+        std::string                              entry;
+        ShaderStageFlagBit                       stage;
+        ShaderTarget                             target     = ShaderTarget::SPIRV;
+        ShaderFileSystem                        *fileSystem = nullptr;
+        const ShaderVariant                     *variant    = nullptr;
+        const ShaderVariantSchema               *schema     = nullptr;
+        const std::vector<ShaderVariantBinding> *preinspectedBindings = nullptr;
+        ShaderCache                             *cache                = nullptr;
+        std::string                              sourcePath;
+        ShaderTargetEnvironment                  environment;
+        uint64_t                                 sourceHash  = 0;
+        uint64_t                                 variantHash = 0;
+        uint64_t                                 layoutFp    = 0;
+        uint64_t                                 schemaFp    = 0;
     };
 
     struct ShaderCompileResult : ShaderStageArtifact {
-        std::string errorInfo;
-        std::vector<ShaderVariantValue> selection;
+        std::string                      errorInfo;
+        std::vector<ShaderVariantValue>  selection;
+        std::vector<ShaderSourceDepHash> depHashes;
     };
 
 } // namespace sky::aurora

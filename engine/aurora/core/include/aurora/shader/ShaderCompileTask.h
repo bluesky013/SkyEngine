@@ -39,28 +39,31 @@ namespace sky::aurora {
         ShaderTarget                      target = ShaderTarget::SPIRV;
         std::optional<ShaderVariant>      variant;
         ShaderVariantSchema               schema; // owned
+        std::vector<ShaderVariantBinding> variantBindings;
         std::shared_ptr<ShaderFileSystem> fileSystem;
         std::string                       relativePath;
         std::vector<std::string>          deps;
+        std::vector<ShaderSourceDepHash>  staticDepHashes;
         uint64_t                          schemaFp   = 0;
         uint64_t                          sourceHash = 0;
 
         ShaderCompileDesc MakeDesc() const
         {
             ShaderCompileDesc desc;
-            desc.source      = source;
-            desc.entry       = entry;
-            desc.stage       = stage;
-            desc.target      = target;
-            desc.fileSystem  = fileSystem.get();
-            desc.variant     = variant ? &*variant : nullptr;
-            desc.sourcePath  = relativePath;
-            desc.schema      = &schema;
-            desc.environment = key.environment;
-            desc.sourceHash  = key.sourceHash;
-            desc.variantHash = key.variantHash;
-            desc.layoutFp    = key.layoutFp;
-            desc.schemaFp    = key.schemaFp;
+            desc.source               = source;
+            desc.entry                = entry;
+            desc.stage                = stage;
+            desc.target               = target;
+            desc.fileSystem           = fileSystem.get();
+            desc.variant              = variant ? &*variant : nullptr;
+            desc.sourcePath           = relativePath;
+            desc.schema               = &schema;
+            desc.preinspectedBindings = variantBindings.empty() ? nullptr : &variantBindings;
+            desc.environment          = key.environment;
+            desc.sourceHash           = key.sourceHash;
+            desc.variantHash          = key.variantHash;
+            desc.layoutFp             = key.layoutFp;
+            desc.schemaFp             = key.schemaFp;
             return desc;
         }
 

@@ -227,7 +227,10 @@ namespace {
         std::variant<FrameError, SceneTsaaRenderer::Session> Start(uint64_t sequence)
         {
             context.frame->packetSequence = sequence;
-            const auto prepared           = renderer.Prepare(context, files, nullptr);
+            ShaderResources resources;
+            resources.mode       = ShaderResourceMode::DEVELOPMENT;
+            resources.sources    = std::shared_ptr<ShaderFileSystem>(&files, [](ShaderFileSystem *) {});
+            const auto prepared  = renderer.Prepare(context, resources);
             if (const auto *error = std::get_if<FrameError>(&prepared))
                 return *error;
             return renderer.Begin(context, view, context.target, settings, format, units);

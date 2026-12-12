@@ -17,8 +17,7 @@ namespace sky::aurora {
             return quality;
         }
         FrameOperationResult                                   Prepare(FrameFeaturePrepareContext &context,
-                                                                       ShaderFileSystem           *sources,
-                                                                       IFileSystem                *products,
+                                                                       const ShaderResources      &shaders,
                                                                        bool                        physicalSky,
                                                                        bool                        authoredSpecular,
                                                                        bool                        physicalMedium,

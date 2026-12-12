@@ -39,7 +39,7 @@ namespace sky::aurora {
             return desc;
         }
     } // namespace
-    FrameOperationResult SceneTsaaRenderer::Prepare(FrameFeaturePrepareContext &context, ShaderFileSystem &files, IFileSystem *products)
+    FrameOperationResult SceneTsaaRenderer::Prepare(FrameFeaturePrepareContext &context, const ShaderResources &shaders)
     {
         const auto next     = context.GetRendererInfo();
         const auto identity = context.GetInputs().lease.context;
@@ -53,7 +53,7 @@ namespace sky::aurora {
             if (*destination)
                 continue;
             const ShaderTechnique technique{{"aurora/pipeline/Tsaa.slang", "VSMain"}, {"aurora/pipeline/Tsaa.slang", entry}};
-            auto                  compiled = CompileShaderTechnique(files, info.backend, technique, products);
+            auto                  compiled = CompileShaderTechnique(shaders, info.backend, technique);
             if (const auto *error = std::get_if<RendererError>(&compiled))
                 return FrameError{FrameErrorCode::COMPILE_FAILED, error->message};
             auto created = context.CreateShader(std::get<RenderTechniqueData>(compiled));

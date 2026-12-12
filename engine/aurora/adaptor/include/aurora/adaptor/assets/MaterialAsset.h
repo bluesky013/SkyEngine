@@ -480,10 +480,12 @@ namespace sky::aurora {
         MaterialAssetData canonical;
     };
     class ShaderFileSystem;
+    struct ShaderResources;
     bool AppendMaterialShaderOptions(const ShaderVariantSchema            &schema,
                                      std::span<const MaterialPropertyData> properties,
                                      ShaderVariant                        &values,
                                      std::string                          &error);
+    bool ResolveMaterialDefinition(const MaterialAssetData &, const ShaderResources &, API, MaterialDefinitionData &, std::string &);
     bool ResolveMaterialDefinition(const MaterialAssetData &, ShaderFileSystem &, API, IFileSystem *, MaterialDefinitionData &, std::string &);
     std::optional<MaterialPropertyData> MaterialDefaultValue(const MaterialKey &);
 

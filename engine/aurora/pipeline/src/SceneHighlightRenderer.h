@@ -9,7 +9,7 @@
 #include <core/file/FileSystem.h>
 
 namespace sky::aurora {
-    class ShaderFileSystem;
+    struct ShaderResources;
     bool                         IsSceneHighlightInput(const FrameExtensionPayload &input);
     std::optional<RendererError> ValidateSceneHighlightInput(const FrameExtensionPayload &input);
     struct SceneHighlightData {
@@ -19,7 +19,7 @@ namespace sky::aurora {
     std::variant<FrameError, SceneHighlightData> ReadSceneHighlightInput(const FrameGraphBuildContext &, Name, ViewportId);
     class SceneHighlightRenderer {
     public:
-        FrameOperationResult Prepare(FrameFeaturePrepareContext &, ShaderFileSystem &, IFileSystem *);
+        FrameOperationResult Prepare(FrameFeaturePrepareContext &, const ShaderResources &);
         FrameOperationResult Render(FrameGraphBuildContext &,
                                     const FrameRenderTarget &,
                                     const Matrix4 &,

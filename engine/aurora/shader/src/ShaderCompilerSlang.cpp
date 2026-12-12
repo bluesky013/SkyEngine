@@ -658,8 +658,11 @@ namespace sky::aurora {
     {
         result = {};
         std::vector<ShaderVariantBinding> bindings;
-        if (desc.schema && !desc.schema->entries.empty() && !InspectVariants(desc, bindings, result.errorInfo))
+        if (desc.preinspectedBindings != nullptr) {
+            bindings = *desc.preinspectedBindings;
+        } else if (desc.schema && !desc.schema->entries.empty() && !InspectVariants(desc, bindings, result.errorInfo)) {
             return false;
+        }
         ShaderCompileResult candidate;
         if (!CompileImpl(desc, candidate, &bindings, false)) {
             result.errorInfo = std::move(candidate.errorInfo);
@@ -810,14 +813,16 @@ namespace sky::aurora {
                 desc.fileSystem != nullptr && desc.fileSystem->IsBundlePath(desc.sourcePath) ? desc.fileSystem->Snapshot(desc.sourcePath) : nullptr;
             std::vector<std::string>        includePaths;
             std::vector<const char *>       includeRoots;
+            std::vector<std::string>        observedDeps;
             Slang::ComPtr<ISlangFileSystem> slangFileSystem;
+            ShaderFileSystem               *activeFiles = nullptr;
             if (desc.fileSystem != nullptr) {
-                auto *files  = sourceSnapshot ? sourceSnapshot.get() : desc.fileSystem;
-                includePaths = files->IncludeRoots();
+                activeFiles  = sourceSnapshot ? sourceSnapshot.get() : desc.fileSystem;
+                includePaths = activeFiles->IncludeRoots();
                 for (const auto &path : includePaths) {
                     includeRoots.push_back(path.c_str());
                 }
-                slangFileSystem.attach(CreateSlangFileSystem(files));
+                slangFileSystem.attach(CreateSlangFileSystem(activeFiles, inspect ? nullptr : &observedDeps));
                 sessionDesc.searchPaths     = includeRoots.data();
                 sessionDesc.searchPathCount = static_cast<SlangInt>(includeRoots.size());
             }
@@ -1028,6 +1033,18 @@ namespace sky::aurora {
             candidate.identity.variants    = std::move(variants);
             if (!SealShaderArtifact(candidate, candidate.errorInfo))
                 return false;
+
+            if (activeFiles != nullptr && !observedDeps.empty()) {
+                std::ranges::sort(observedDeps);
+                observedDeps.erase(std::unique(observedDeps.begin(), observedDeps.end()), observedDeps.end());
+                candidate.depHashes.reserve(observedDeps.size());
+                for (const auto &dep : observedDeps) {
+                    uint64_t depHash = 0;
+                    if (activeFiles->FileHash(dep, depHash)) {
+                        candidate.depHashes.push_back({dep, depHash});
+                    }
+                }
+            }
 
             return true;
         }();

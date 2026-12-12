@@ -164,8 +164,7 @@ namespace sky::aurora {
     }
 
     FrameOperationResult SceneEnvironmentRenderer::Prepare(FrameFeaturePrepareContext &context,
-                                                           ShaderFileSystem           *sources,
-                                                           IFileSystem                *products,
+                                                           const ShaderResources      &shaders,
                                                            bool                        physicalSky,
                                                            bool                        authoredSpecular,
                                                            bool                        physicalMedium,
@@ -187,11 +186,11 @@ namespace sky::aurora {
                     continue;
                 if (probes[i])
                     continue;
-                if (!sources)
+                if (shaders.mode == ShaderResourceMode::DEVELOPMENT && !shaders.sources)
                     return FrameError{.code = FrameErrorCode::INVALID_ARGUMENT, .message = "Scene feature has no shader source provider"};
                 const ShaderTechnique technique{.vertex   = {.relativePath = "aurora/pipeline/SceneSkyEnvironment.slang", .entry = "VSMain"},
                                                 .fragment = {.relativePath = "aurora/pipeline/SceneSkyEnvironment.slang", .entry = entries[i]}};
-                const auto            compiled = CompileShaderTechnique(*sources, context.GetRendererInfo().backend, technique, products);
+                const auto            compiled = CompileShaderTechnique(shaders, context.GetRendererInfo().backend, technique);
                 if (const auto *error = std::get_if<RendererError>(&compiled))
                     return FrameError{.code = FrameErrorCode::COMPILE_FAILED, .message = error->message};
                 const auto created = context.CreateShader(std::get<RenderTechniqueData>(compiled));

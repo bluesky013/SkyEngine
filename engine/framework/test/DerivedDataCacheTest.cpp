@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <framework/asset/DerivedDataCache.h>
+#include <framework/platform/PlatformBase.h>
 
 #include <filesystem>
 #include <fstream>
@@ -138,4 +139,27 @@ TEST(DerivedDataCacheTest, UnwritableCacheKeepsSuccessfulDerivedOutput)
     std::error_code error;
     std::filesystem::remove(root, error);
     EXPECT_FALSE(error);
+}
+
+TEST(PlatformCachePathTest, ReturnsWritableNonRoamingCacheDirectory)
+{
+    auto      *platform   = Platform::Get();
+    const bool ownedInit  = platform->GetImpl() == nullptr;
+    if (ownedInit) {
+        ASSERT_TRUE(platform->Init({}));
+    }
+    const std::string cachePath  = platform->GetCachePath();
+    const std::string configPath = platform->GetUserConfigPath();
+    const std::string binPath    = platform->GetInternalPath();
+    EXPECT_FALSE(cachePath.empty());
+    EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(cachePath)));
+    EXPECT_NE(cachePath, configPath);
+#if defined(SKY_PLATFORM_WINDOWS)
+    EXPECT_NE(cachePath, binPath);
+    EXPECT_NE(cachePath, binPath + "/cache/");
+    EXPECT_NE(cachePath, binPath + "\\cache\\");
+#endif
+    if (ownedInit) {
+        platform->Shutdown();
+    }
 }

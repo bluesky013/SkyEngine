@@ -40,6 +40,8 @@ namespace sky {
         {
             return {};
         }
+        // Machine-local writable non-roaming cache directory (trailing separator); empty if unavailable.
+        virtual std::string GetCachePath() const;
         virtual void *GetMainWinHandle() const
         {
             return nullptr;
@@ -157,6 +159,7 @@ namespace sky {
         std::string GetInternalPath() const;
         std::string GetBundlePath() const;
         std::string GetUserConfigPath() const;
+        std::string GetCachePath() const;
 
         void                *GetMainWinHandle() const;
         void                *GetNativeApp() const;

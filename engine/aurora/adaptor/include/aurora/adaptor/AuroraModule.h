@@ -5,6 +5,7 @@
 #pragma once
 
 #include <aurora/adaptor/ILauncherSceneSource.h>
+#include <aurora/adaptor/ShaderCacheHost.h>
 #include <aurora/adaptor/renderer/RenderSceneProxy.h>
 #include <aurora/adaptor/renderer/RendererHost.h>
 #include <aurora/rhi/Core.h>
@@ -88,9 +89,11 @@ namespace sky::aurora {
         VulkanConfig     vulkanConfig;
         RendererInitInfo rendererConfig;
 
-        API         mApi         = API::DEFAULT;
-        bool        providerOnly = false;
-        std::string shaderUsagePath;
+        API                   mApi         = API::DEFAULT;
+        bool                  providerOnly = false;
+        bool                  ownsLocalShaderCache = false;
+        std::string           shaderUsagePath;
+        ShaderCacheHostConfig shaderCacheConfig;
 
         std::unique_ptr<IRendererProvider> provider;
     };

@@ -14,6 +14,7 @@
 #include <aurora/adaptor/renderer/SceneAssetSource.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
 #include <aurora/renderer/RendererProvider.h>
+#include <aurora/shader/ShaderCacheService.h>
 #include <aurora/shader/ShaderFileSystem.h>
 #include <aurora/shader/ShaderUsage.h>
 #include <charconv>
@@ -138,11 +139,13 @@ namespace sky::aurora {
 
     std::optional<RendererError> AuroraModule::ProcessArgs(const StartArguments &args)
     {
-        mApi            = API::DEFAULT;
-        providerOnly    = false;
-        vulkanConfig    = {};
-        rendererConfig  = {};
-        shaderUsagePath = {};
+        mApi              = API::DEFAULT;
+        providerOnly      = false;
+        vulkanConfig      = {};
+        rendererConfig    = {};
+        shaderUsagePath   = {};
+        shaderCacheConfig = {};
+        ParseShaderCacheHostArgs(args, shaderCacheConfig);
         constexpr std::array<std::pair<std::string_view, uint32_t RendererInitInfo::*>, 3> budgets{
             {{"--aurora-resource-descriptors", &RendererInitInfo::resourceDescriptors},
              {"--aurora-sampler-descriptors", &RendererInitInfo::samplerDescriptors},
@@ -226,8 +229,7 @@ namespace sky::aurora {
             return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Default World shader resources are unavailable: " + *error};
         auto &shaders = std::get<ShaderResources>(resources);
         auto  source  = CreateSceneAssetSource(
-            std::move(shaders.sources), [](const Uuid &id) { return AssetManager::Get()->LoadAsset(id, AssetLoadPolicy::ProductsOnly); },
-            std::move(shaders.products));
+            std::move(shaders), [](const Uuid &id) { return AssetManager::Get()->LoadAsset(id, AssetLoadPolicy::ProductsOnly); });
         if (!source)
             return RendererError{RendererErrorCode::NOT_READY, "Default World asset source is unavailable"};
         const auto registered = RegisterSceneSession(std::make_shared<DefaultWorldSession>(world, host.Get()->GetInfo(), source));
@@ -264,6 +266,11 @@ namespace sky::aurora {
             service->Register(*provider);
             return true;
         }
+#if SKY_DEVELOP
+        if (!ShaderCacheService::Get().GetDefaultLocalCache()) {
+            ownsLocalShaderCache = ConfigureHostDevelopmentShaderCache(shaderCacheConfig);
+        }
+#endif
         RendererInitInfo info = rendererConfig;
         info.backend          = mApi;
         info.vulkan           = vulkanConfig;
@@ -327,7 +334,7 @@ namespace sky::aurora {
             return;
         }
         shaderResources = std::move(std::get<ShaderResources>(resources));
-        if (const auto error = RegisterScenePass(*pending, RUNTIME_SCENE_FEATURE_ID, shaderResources.sources, shaderResources.products)) {
+        if (const auto error = RegisterScenePass(*pending, RUNTIME_SCENE_FEATURE_ID, shaderResources)) {
             Fail(*error);
             return;
         }
@@ -642,6 +649,11 @@ namespace sky::aurora {
             ShaderUsageStore::SetEnabled(false);
             ShaderUsageStore::Clear();
             shaderUsagePath.clear();
+        }
+        if (ownsLocalShaderCache) {
+            LogShaderCacheSummary(TAG, "shutdown");
+            ShaderCacheService::Get().ShutdownLocalCache();
+            ownsLocalShaderCache = false;
         }
         if (active)
             LOG_I(TAG, "Renderer host stopped");

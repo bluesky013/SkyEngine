@@ -16,9 +16,7 @@ builder modules build on Linux.
 
 Child-process spawn with piped stdio and lifecycle control (wait/timeout/kill) on desktop
 platforms, used by the out-of-process asset cook worker. Unsupported on mobile.
-
 ## Requirements
-
 ### Requirement: Linux build configuration
 
 The build SHALL configure a Linux target: a Linux branch in the platform configuration and in the `Core` and `Framework` CMake projects, with `Core` reusing the existing Unix async backend and `Framework` compiling the shared POSIX process backend plus a Linux platform backend.
@@ -562,3 +560,20 @@ Renderer teardown SHALL continue event polling through a real empty result after
 
 - **WHEN** renderer state is STOPPED while public teardown events remain queued
 - **THEN** the host SHALL continue polling until the queue is actually empty
+
+### Requirement: Machine-local platform cache path
+
+`PlatformBase` and `Platform` SHALL provide `GetCachePath()` returning a writable, machine-local, non-roaming cache root directory (distinct from `GetUserConfigPath()`, from iCloud-backed user documents, and from ephemeral build output directories), creating the directory when writable. Windows SHALL resolve under `FOLDERID_LocalAppData\SkyEngine\Cache`, macOS and iOS SHALL resolve under `NSCachesDirectory/SkyEngine`, Linux SHALL resolve under `$XDG_CACHE_HOME/SkyEngine` (falling back to `$HOME/.cache/SkyEngine`), and Android/HarmonyOS/fallback platforms SHALL resolve under `<GetInternalPath()>/cache`.
+
+#### Scenario: Windows uses LocalAppData instead of RoamingAppData
+- **WHEN** `Platform::Get()->GetCachePath()` is queried on Windows
+- **THEN** it returns a writable path under `FOLDERID_LocalAppData` (not `FOLDERID_RoamingAppData` and not the executable binary directory)
+
+#### Scenario: iOS uses NSCachesDirectory instead of NSDocumentDirectory
+- **WHEN** `Platform::Get()->GetCachePath()` is queried on iOS
+- **THEN** it returns a writable path under `NSCachesDirectory` (not `NSDocumentDirectory`), suitable for rebuildable shader caches that the OS may purge
+
+#### Scenario: Fallback when platform override is absent
+- **WHEN** a platform backend does not override `GetCachePath()`
+- **THEN** `PlatformBase::GetCachePath()` derives `<GetInternalPath()>/cache` when `GetInternalPath()` is non-empty, or returns empty string when unavailable
+

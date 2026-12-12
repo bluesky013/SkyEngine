@@ -21,7 +21,7 @@ namespace sky::aurora {
 
         class SlangAdapter : public ISlangFileSystem {
         public:
-            explicit SlangAdapter(ShaderFileSystem *owner) : mOwner(owner)
+            SlangAdapter(ShaderFileSystem *owner, std::vector<std::string> *recordedPaths) : mOwner(owner), mRecordedPaths(recordedPaths)
             {
             }
 
@@ -64,8 +64,12 @@ namespace sky::aurora {
                     return SLANG_E_INVALID_ARG;
                 }
                 std::string content;
-                if (!mOwner->ReadFile(path != nullptr ? path : "", content)) {
+                const char *logicalPath = path != nullptr ? path : "";
+                if (!mOwner->ReadFile(logicalPath, content)) {
                     return SLANG_E_NOT_FOUND;
+                }
+                if (mRecordedPaths != nullptr && logicalPath[0] != '\0') {
+                    mRecordedPaths->emplace_back(logicalPath);
                 }
                 *outBlob = slang_createBlob(content.data(), content.size());
                 return *outBlob != nullptr ? SLANG_OK : SLANG_FAIL;
@@ -81,14 +85,15 @@ namespace sky::aurora {
                 return nullptr;
             }
 
-            ShaderFileSystem *mOwner;
-            uint32_t          mRefCount = 1;
+            ShaderFileSystem         *mOwner;
+            std::vector<std::string> *mRecordedPaths = nullptr;
+            uint32_t                  mRefCount      = 1;
         };
     } // namespace
 
-    ISlangFileSystem *CreateSlangFileSystem(ShaderFileSystem *fs)
+    ISlangFileSystem *CreateSlangFileSystem(ShaderFileSystem *fs, std::vector<std::string> *recordedPaths)
     {
-        return new SlangAdapter(fs);
+        return new SlangAdapter(fs, recordedPaths);
     }
 
 } // namespace sky::aurora

@@ -131,6 +131,28 @@ namespace sky {
         return result;
     }
 
+    std::string Win32Platform::GetCachePath() const
+    {
+        PWSTR path = nullptr;
+        if (::SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &path) != S_OK || path == nullptr) {
+            return PlatformBase::GetCachePath();
+        }
+        const std::filesystem::path cacheDir = std::filesystem::path(path) / L"SkyEngine" / L"Cache";
+        ::CoTaskMemFree(path);
+
+        std::error_code ec;
+        std::filesystem::create_directories(cacheDir, ec);
+        if (ec) {
+            return {};
+        }
+
+        std::string result = WideToUTF8(cacheDir.wstring());
+        if (!result.empty() && result.back() != '\\' && result.back() != '/') {
+            result += '\\';
+        }
+        return result;
+    }
+
     std::string Win32Platform::GetEnvVariable(const std::string &name) const
     {
         const std::wstring envKey = UTF8ToWide(name);

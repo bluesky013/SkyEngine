@@ -25,14 +25,14 @@ namespace sky::aurora {
             uint32_t            magic = MAGIC, count = 0;
             SceneHighlightStyle style;
         };
-        FrameOperationResult Compile(
-            FrameFeaturePrepareContext &context, ShaderFileSystem &sources, IFileSystem *products, API backend, const char *path, ShaderPtr &shader)
+        FrameOperationResult
+        Compile(FrameFeaturePrepareContext &context, const ShaderResources &shaders, API backend, const char *path, ShaderPtr &shader)
         {
             if (shader)
                 return FrameOperationComplete{};
             const ShaderTechnique technique{.vertex   = {.relativePath = path, .entry = "VSMain"},
                                             .fragment = {.relativePath = path, .entry = "FSMain"}};
-            const auto            compiled = CompileShaderTechnique(sources, backend, technique, products);
+            const auto            compiled = CompileShaderTechnique(shaders, backend, technique);
             if (const auto *error = std::get_if<RendererError>(&compiled))
                 return FrameError{FrameErrorCode::COMPILE_FAILED, error->message};
             const auto created = context.CreateShader(std::get<RenderTechniqueData>(compiled));
@@ -110,12 +110,12 @@ namespace sky::aurora {
         }
         return result;
     }
-    FrameOperationResult SceneHighlightRenderer::Prepare(FrameFeaturePrepareContext &context, ShaderFileSystem &sources, IFileSystem *products)
+    FrameOperationResult SceneHighlightRenderer::Prepare(FrameFeaturePrepareContext &context, const ShaderResources &shaders)
     {
         auto mask = maskShader, outline = outlineShader;
         for (const auto &[path, shader] :
              {std::pair{"aurora/pipeline/SelectionMask.slang", &mask}, std::pair{"aurora/pipeline/SelectionOutline.slang", &outline}}) {
-            const auto result = Compile(context, sources, products, context.GetRendererInfo().backend, path, *shader);
+            const auto result = Compile(context, shaders, context.GetRendererInfo().backend, path, *shader);
             if (const auto *error = std::get_if<FrameError>(&result))
                 return *error;
         }

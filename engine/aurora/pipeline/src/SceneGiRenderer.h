@@ -22,14 +22,13 @@ namespace sky {
 
 namespace sky::aurora {
     class PassResourceBindings;
-    class ShaderFileSystem;
+    struct ShaderResources;
     class SceneGiRenderer {
     public:
         struct Requirements {
             bool probes = false, vct = false, cachedVct = false;
         };
-        FrameOperationResult
-        Prepare(FrameFeaturePrepareContext &, ShaderFileSystem &, IFileSystem *, std::span<const ViewportId> outputs, const Requirements &);
+        FrameOperationResult Prepare(FrameFeaturePrepareContext &, const ShaderResources &, std::span<const ViewportId> outputs, const Requirements &);
         FrameOperationResult Build(FrameGraphBuildContext &,
                                    const PreparedViewData &,
                                    const SceneGiSettings &,
@@ -91,7 +90,7 @@ namespace sky::aurora {
             GraphImageHandle irradiance, distance;
         };
         void                        BeginFrame(uint64_t sequence);
-        FrameOperationResult        PreparePrograms(FrameFeaturePrepareContext &, ShaderFileSystem &, IFileSystem *, const Requirements &);
+        FrameOperationResult        PreparePrograms(FrameFeaturePrepareContext &, const ShaderResources &, const Requirements &);
         FrameOperationResult        PrepareGeometry(FrameFeaturePrepareContext &, std::span<const ViewportId> outputs);
         static FrameOperationResult PrepareGpuGeometry(FrameFeaturePrepareContext &, PreparedGeometry &, const PreparedGeometry *previous);
         FrameOperationResult        BuildProbes(FrameGraphBuildContext &,
