@@ -6,7 +6,7 @@
 
 #include <weather/IWeatherSession.h>
 
-#include <atomic>
+#include <mutex>
 
 namespace sky::weather {
     class WeatherSession final : public IWeatherSession {
@@ -25,13 +25,14 @@ namespace sky::weather {
         WeatherDiagnostics                     GetDiagnostics() const override;
 
     private:
-        void                                                Publish();
-        WeatherCheckpoint                                   state;
-        WeatherStamp                                        stamp;
-        std::vector<std::pair<uint64_t, WeatherCommand>>    pending;
-        std::vector<WeatherCommandCompletion>               completions;
-        std::atomic<std::shared_ptr<const WeatherSnapshot>> published;
-        bool                                                ready   = false;
-        bool                                                stopped = false;
+        void                                             Publish();
+        WeatherCheckpoint                                state;
+        WeatherStamp                                     stamp;
+        std::vector<std::pair<uint64_t, WeatherCommand>> pending;
+        std::vector<WeatherCommandCompletion>            completions;
+        mutable std::mutex                               publishedMutex;
+        std::shared_ptr<const WeatherSnapshot>           published;
+        bool                                             ready   = false;
+        bool                                             stopped = false;
     };
 } // namespace sky::weather

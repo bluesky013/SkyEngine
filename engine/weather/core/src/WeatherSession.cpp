@@ -127,7 +127,11 @@ namespace sky::weather {
         next->secondsWithinDay  = std::fmod(state.simulationSeconds, state.config.daySeconds);
         next->paused            = state.paused;
         next->stopped           = stopped;
-        published.store(std::move(next));
+        std::shared_ptr<const WeatherSnapshot> nextSnapshot = std::move(next);
+        {
+            std::lock_guard<std::mutex> lock(publishedMutex);
+            published.swap(nextSnapshot);
+        }
     }
 
     void WeatherSession::Stop()
@@ -143,7 +147,8 @@ namespace sky::weather {
 
     std::shared_ptr<const WeatherSnapshot> WeatherSession::AcquireSnapshot() const
     {
-        return published.load();
+        std::lock_guard<std::mutex> lock(publishedMutex);
+        return published;
     }
 
     std::vector<WeatherCommandCompletion> WeatherSession::DrainCompletions()
