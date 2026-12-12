@@ -9,9 +9,7 @@ Define framegraph declaration, compilation, resource validation and execution co
 ### aurora-rdg
 
 Specify Aurora frame graph declarations, immutable ownership, resource content and lifetime analysis, backend-specific compilation and encoding, and checked submission boundaries for supported renderer backends.
-
 ## Requirements
-
 ### Requirement: FrozenFrameGraph 编译与执行生命周期
 
 RDG SHALL 保留 Setup -> Compile -> Execute 的语义阶段，具体入口为公共声明图 Freeze、对应后端完整 Compile、对应 DeviceFrameContext Dispatch/收齐编码结果；Queue Submit SHALL 为显式后续步骤。公共层 SHALL 提供 IR、诊断和可复用纯分析，不固定所有后端的 native pass、编码任务或 command buffer 数量。Compile SHALL 不执行 acquire、present、队列提交或编码 jobs。
@@ -34,155 +32,51 @@ RDG SHALL 保留 Setup -> Compile -> Execute 的语义阶段，具体入口为�
 
 ### Requirement: Resource declaration: Import vs Create
 
-FrameGraph SHALL 区分引用计数外部资源、borrowed swapchain output 与 transient 资源。普通 ImagePtr/BufferPtr 导入 SHALL 保留引用；swapchain image SHALL 由 swapchain 唯一持有，通过 borrowed lease 导入，不得构造会删除该 image 的 CounterPtr。CreateTransient SHALL 声明由 device transient pool 分配的资源。资源名称 SHALL 使用 core::Name。提交使用的资源引用/leases SHALL 转交 FrameSlot 保活至完成，不能仅依赖 CPU graph 的生命周期。
+FrameGraph SHALL validate both imported and transient resource declarations consistently before pass lowering. Imported buffers SHALL match `buffer->GetSize()`, and imported images SHALL match `image->GetDescriptor()` in extent, format, mip levels, array layers, sample count, and usage flags. Format-vs-usage legality, cube-map invariants, and array-layer limits SHALL apply equally to imported and transient images. `BGRA8_UNORM` and `BGRA8_SRGB` SHALL be accepted wherever 8-bit 4-channel color copy or view operations are supported. Enum bounds on graph buffer states, copy directions, resolve modes, resource use kinds, and frame buffer kinds SHALL use exclusive `END` sentinels without holes.
 
-#### Scenario: Import 外部引用计数资源
-- **WHEN** 调用方导入普通 ImagePtr 后释放自身引用并结束 CPU graph 生命周期
-- **THEN** 若 GPU 提交仍使用该资源，FrameSlot 的引用保持其存活至提交完成
+#### Scenario: Imported image descriptor mismatch or illegal usage
+- **WHEN** a graph imports an image whose declared descriptor differs from `image->GetDescriptor()` or binds an imported `D32` image as a storage or color target
+- **THEN** `AnalyzeFrameGraph` rejects the graph explicitly before native compilation without invoking backend calls
 
-#### Scenario: 借用原生输出
-- **WHEN** scheduler 将已获取的 swapchain 图像导入当前图
-- **THEN** 图像引用带 exact DeviceFrameLease 与独立 owner pin，当前输出子集为单 sample/mip/layer 的 RGBA8/BGRA8 UNORM/SRGB、UNDEFINED→PRESENT，不承诺旧内容。重复导入必须具有相同借用寿命，普通资源格式能力不因输出支持而扩大
+#### Scenario: Imported buffer size mismatch
+- **WHEN** a graph imports a buffer with a declared size different from `buffer->GetSize()`
+- **THEN** `AnalyzeFrameGraph` rejects the graph explicitly regardless of whether the graph was constructed through `FrameGraphBuilder`
 
-#### Scenario: 非输出资源伪造 PRESENT 边界
-- **WHEN** 普通拥有型 image 的统一或任一 mip/layer 初末状态声明 PRESENT
-- **THEN** Compile 显式拒绝，即使该 cell 没有被 pass 访问；不分配 native 资源，不遗留阻止合法同 lease 重试的借用
-
-#### Scenario: 同一物理 image 重复导入
-- **WHEN** 两个 feature 将同一 ImagePtr 以相同存储描述、初末状态和初始化声明导入同一 builder
-- **THEN** 返回同一逻辑 handle，不重复占用资源预算；调试名不参与身份，冲突声明显式失败且不修改先前声明，冻结 IR 不允许绕过 builder 构造重复物理身份
-
-#### Scenario: 部分初始化导入与等价范围
-- **WHEN** 持久 image 声明部分完整 mip/layer 或受支持的 RGBA8 矩形已初始化，重复导入使用重叠、重排或拆分的等价范围
-- **THEN** 内容依赖从该集合开始；等价集合与相同初末状态返回原 handle，冲突不扩大已有声明，未声明内容仍未定义。完整子资源范围与矩形取并集，全量 initialized 与这两类部分声明互斥，transient/UNDEFINED 初态禁止已有内容，非法范围与超预算在 native 分配前拒绝
-
-#### Scenario: 部分内容与全图导出
-- **WHEN** 只初始化部分子资源的 image 被 view/copy 读取或整图 export
-- **THEN** 范围内读取可成功，全图 export 仍要求所有子资源有效；最终 layout 转换不自动定义未写内容，部分导入不使 uploader 发布部分 Resident
-
-#### Scenario: 已完成矩形跨图补齐
-- **WHEN** 前图成功完成的矩形以相同 backing 和实际统一边界导入下一图，下一图追加局部 copy
-- **THEN** 内容验证从已声明 texel 集合开始，补齐后的读取/完整 view/LOAD/export 才能成功；缺口及其它 mip/layer 不被定义，导入内容不能因后端 metadata 初始化而被 discard
-
-#### Scenario: 矩形导入预算与声明校验
-- **WHEN** 完整范围与矩形初始化声明总数、行区间展开或 texel 地址超出预算/范围，包括没有存活 pass 的资源
-- **THEN** 在 native 分配前显式拒绝；每 image 最多 256 条初始化声明，全图合并前初始内容区间最多 65,536，完整宽度按连续区间计费；手工 FrozenFrameGraph 不能绕过校验
-
-#### Scenario: 内容导入不冒充上传完成
-- **WHEN** 某图已 Compile、录制或提交 Accepted，但 owner 尚不能证明待续接内容可安全使用
-- **THEN** 不自动扩大后续图的初始化声明，不发布部分 Resident；调用方负责内容与实际边界的真实性，部分导入本身不构成跨图提交账本
-
-#### Scenario: Import swapchain output
-- **WHEN** 调度器导入已获取的 swapchain output lease
-- **THEN** graph 能引用其 Image，且 graph 销毁不释放 swapchain 所拥有的 image
-
-#### Scenario: CreateTexture 命中可用池资源
-- **WHEN** 相同描述的池资源没有未完成提交占用
-- **THEN** 新 transient 分配可复用它，调试统计显示 hit
-
-#### Scenario: 显式完整 image 边界表
-- **WHEN** image 使用统一 layout 或逐 layer/mip 的完整 initial/final 表
-- **THEN** 显式表长度严格匹配 mipLevels*arrayLayers，空表/缺项/多项/非法枚举拒绝，全部 final 均非 UNDEFINED；等值数组与统一 layout 等价，重复导入不能合并冲突。Import 与手工 FrozenFrameGraph 的 Analyze 都校验，死声明仍计入图子资源预算
-
-#### Scenario: UNDEFINED 只禁止对应子资源已有内容
-- **WHEN** 部分 cells 的 initial 为 UNDEFINED，另一些 cells 携带 initializedRanges 或 initializedRegions
-- **THEN** 只有有效 texel 落在 UNDEFINED cell 时拒绝；其它 cell 的内容不受牵连，布局有定义也不补齐内容缺口，全 image export 仍要求全部内容
+#### Scenario: Swapchain BGRA8 image copy
+- **WHEN** a graph executes a `BufferImageCopyPass` targeting a valid `BGRA8_UNORM` or `BGRA8_SRGB` image with matching `TRANSFER_DST` usage
+- **THEN** analysis and all native backends accept and execute the copy consistently
 
 ### Requirement: Compile 推导 barrier 并自动 emit
 
-各后端 Compile SHALL 按物理资源的 GPU 使用顺序和 native pass scope 推导合法同步，由 FrameContext Dispatch 的编码计划自动 emit；同步可为 barrier 或满足该后端要求的 encoder 边界/其它原语。pass 回调 SHALL NOT 自行插入未声明的资源 barrier。导入资源 SHALL 声明实际初始状态及所需最终状态；新建且允许丢弃内容的资源可从 UNDEFINED 开始，跨帧持久图像不得无条件假定 UNDEFINED。重复导入同一物理资源 SHALL 统一身份与状态；同帧物理复用 SHALL 包含跨逻辑 handle 的同步。export 的最终状态 SHALL 按声明处理，窗口输出为 PRESENT。CPU 任务依赖 SHALL 不被当作 GPU 内存同步。
+Compile SHALL derive exact native barriers and layouts without emitting illegal duplicate subresource transitions in a single D3D12 `ResourceBarrier()` call. On DX12, `ImageLayout::GENERAL` SHALL remain mapped to `D3D12_RESOURCE_STATE_COMMON` as the universal neutral inter-frame layout (supporting non-UAV offscreen targets while intra-pass `STORAGE` uses transition to `D3D12_RESOURCE_STATE_UNORDERED_ACCESS`), and `LoadOp::DONT_CARE` on an uninitialized target SHALL initialize native metadata before rendering so subsequent partial writes do not discard rendered pixels. Multi-subresource `ImageWriteBarrier` SHALL track initialization and state across every subresource in the declared range. End-of-frame `Finish()` transitions SHALL NOT force discarded transient resources into `GENERAL` or `COMMON`; instead, `FrameTransientPool` SHALL retain each pooled backing's last GPU layout/state for subsequent frame transitions.
 
-#### Scenario: 持久离屏图像跨帧使用
-- **WHEN** 上一帧最终为 shader-read 的持久图像在下一帧重新作为 color attachment
-- **THEN** 产生从已记录状态到 color attachment 的转换，并在本帧结束后保存新的最终状态
+#### Scenario: Aliased transient same-state reuse on DX12
+- **WHEN** two non-overlapping transient render targets share a physical backing and both execute in `D3D12_RESOURCE_STATE_RENDER_TARGET`
+- **THEN** DX12 emits valid barrier batches with no duplicate subresource transitions in a single `ResourceBarrier()` call and zero debug-layer errors
 
-#### Scenario: 连续只读与重复写读
-- **WHEN** 图内同一资源依次写、读、读、再写、再读
-- **THEN** 保持所有必要依赖，连续相同只读不重复转换，后一次写读不会错误连接到更早的 writer
+#### Scenario: DONT_CARE raster followed by partial copy on DX12
+- **WHEN** a raster pass writes an uninitialized target with `LoadOp::DONT_CARE` and a subsequent pass uploads a partial rectangle via `BufferImageCopyPass`
+- **THEN** the partial copy preserves the pixels rendered by the first pass instead of issuing `DiscardResource` over them
 
-#### Scenario: 深度 resolve 后续深度读取
-- **WHEN** 固定功能 depth resolve 写入单 sample 图像，后续将其 LOAD 或跨图继续使用
-- **THEN** 同步覆盖真实 resolve 写阶段/访问及后续 depth 读取；Vulkan 不因 attachment layout 为深度格式而漏掉 COLOR_ATTACHMENT_OUTPUT/COLOR_ATTACHMENT_WRITE，使用实际子资源范围
-
-#### Scenario: 不同子资源交错访问
-- **WHEN** 图内交错 copy/read 多个 mip/layer，或多个 sampled views 范围重叠
-- **THEN** 各后端按物理 backing 的实际子资源旧状态推导同步，copy/view 只转换访问范围，重叠只读不重复转换；alias 保留物理状态且不继承逻辑内容
-
-#### Scenario: 混合图内状态汇合到统一边界
-- **WHEN** 图内多个子资源处于不同状态，另一些未被访问，但 image 声明统一 final layout
-- **THEN** 后端从各实际旧状态完成所需最终转换，不假定全 image 仍处于最后一次访问的状态；下一图以该统一边界和实际有效内容导入，失败/取消不提交状态更新
-
-#### Scenario: 混合图边界与无 pass 导出
-- **WHEN** 各 mip/layer 有不同 initial/final，或只有 image export 而没有存活 pass
-- **THEN** 各 backend 从每个实际旧状态生成对应最终转换，包括未触及 cell；Vulkan 按同层连续相同旧/新状态合并，DX12 不用 ALL_SUBRESOURCES 覆盖混合状态。图声明与原生同步分离，两个 Vulkan compiler 仍输出独立 encoder
+#### Scenario: Transient resource end-of-frame elision and cross-frame reuse
+- **WHEN** a transient render target or depth buffer completes its last pass and is later reused from `FrameTransientPool`
+- **THEN** the producing frame omits unnecessary end-of-frame `GENERAL`/`COMMON` transitions, and the reusing frame transitions accurately from the backing's retained native state with zero validation errors
 
 ### Requirement: Pass culling 自动剔除未消费 pass
 
-Compile SHALL 从有效导出输出、显式 sideEffect、获准持久上传和其它明确副作用根反向保留必要内容依赖；普通 Import 本身 SHALL 不自动成为活跃根，失效 viewport 输出不得成为活跃根。未消费的 transient 写入 SHALL 被剔除且不分配 backing。依赖不可用资源的 pass SHALL 不执行并报告原因；仍有有效 consumer 的共享生产者 SHALL 保留。调试信息 SHALL 列出 live/culled pass 与原因。
+Backward dead-pass culling SHALL preserve any pass whose outputs may still be visible after a sparse or conditionally zero-sized write. In particular, `ComputeIndirectDispatch` SHALL NOT unconditionally mark its declared write range as fully overwritten for culling purposes, so upstream clear or initialization passes remain live when an indirect dispatch may execute zero workgroups.
 
-#### Scenario: 写未读的 transient pass 被剔除
-- **WHEN** Pass A 写 transient T，T 无后续消费者且未标记为输出
-- **THEN** A 不执行，T 不分配实际 image
-
-#### Scenario: 一个窗口输出失效
-- **WHEN** 某窗口输出不可用，但同一 scene 的另一输出仍可用
-- **THEN** 仅保留有效输出所需的依赖，失效分支不产生 Present 或访问空 backing
-
-#### Scenario: 没有活跃根的图
-- **WHEN** 图只有普通 imports，其所有 pass 都没有导出消费者或明确副作用
-- **THEN** 编译返回无工作结果，不创建一次伪提交，调用方能直接释放未提交 lease
+#### Scenario: Indirect compute dispatch after clear
+- **WHEN** a pass clears or initializes a buffer or image and a downstream `FrameComputePass` uses `ComputeIndirectDispatch` writing to that resource
+- **THEN** culling retains the upstream initialization pass even if the compute pass declares `WRITE` over the full range
 
 ### Requirement: Transient pool 复用底层 RHI 资源
 
-RDG SHALL 使用 device 级 transient pool，按完整兼容描述（含尺寸、格式、samples、usage）与使用区间选择 backing。不同未完成提交 SHALL 通过 frame leases 或 slot 分区隔离。单图内不重叠逻辑资源可复用同一 backing，但 SHALL 保留其物理访问同步。淘汰 SHALL 只释放无在途引用的资源，不得仅按 CPU 帧数判断安全。
+`FrameTransientPool` SHALL evict expired entries in least-recently-used order, purge stale-epoch entries without starving active allocations, guard zero divisors and account for 3D depth and block-compressed footprints when estimating logical image bytes, retain each pooled backing's last native layout/state, and deduplicate per-compile retained shader/sampler references.
 
-#### Scenario: 同帧内不重叠 transient 复用
-- **WHEN** 多个兼容 texture 的使用区间不重叠且允许丢弃旧内容
-- **THEN** 可以复用同一 Image，并包含前后物理使用间必要 barrier
-
-#### Scenario: alias 依据存活使用顺序而非声明顺序
-- **WHEN** 图内 transient 的声明顺序与存活 pass 使用顺序不同，或存在被剔除的写入
-- **THEN** 按实际 GPU 顺序的首末存活访问计算闭区间，读取、写入与 DONT_CARE 副作用均计入；完整描述相同且严格不重叠者可共用一个原生对象，死资源不分配
-
-#### Scenario: 导出和同 pass 使用阻止过早 alias
-- **WHEN** 资源被导出到图末、在同一 pass 被共同使用，或两个资源的存活区间重叠
-- **THEN** 不把它们绑定到同一 backing；导入资源与不兼容描述也不参与 transient alias，GPU 顺序改变时重新验证可复用区间
-
-#### Scenario: alias 不继承旧逻辑资源内容
-- **WHEN** 新逻辑资源复用已有 backing，但只定义部分 buffer 范围或部分 image mip/layer
-- **THEN** 读取其它未定义内容仍失败，即使旧逻辑资源曾写入那些 bytes/texels；状态转换不扩大内容定义范围
-
-#### Scenario: alias 保留物理状态与同状态写依赖
-- **WHEN** 一个 backing 从前一逻辑资源交给后一逻辑资源，包括丢弃内容后以相同访问状态写入
-- **THEN** 后端沿实际物理状态生成必要同步，不因逻辑内容独立或状态相同而省略写依赖；每个 backing 只执行一组最终边界转换，RenderPass 不因 backing 相同而合并不同逻辑 attachment
-
-#### Scenario: alias 组共享借用和物理容量
-- **WHEN** 多个逻辑资源在本图内映射到同一个 transient backing
-- **THEN** 池容量按实际 backing 计数，整个组共享本计划的退休约束；其它未完成计划不得借用该对象，编译失败、取消与不确定提交沿用相同释放或隔离协议
-
-#### Scenario: 跨帧稳定复用
-- **WHEN** inflight ring 预热后持续使用相同描述且对应提交已完成
-- **THEN** 后续帧复用空闲 backing；GPU 未完成的 backing 不被提前分配给另一提交
-
-#### Scenario: 裁剪后才分配 transient backing
-- **WHEN** 冻结图含未被根或存活 consumer 读取的 transient 声明/写入
-- **THEN** Compile 不为其分配 backing；存活图的物理映射只存在于后端计划中，不改写冻结图及录制回执身份
-
-#### Scenario: transient 借用跨编译编码提交保留
-- **WHEN** 存活 transient 已被编译计划借用，随后进入编码、RecordedFrame 或提交
-- **THEN** 其它计划不得重用其 backing；编译失败/未提交丢弃释放本次借用，Rejected 保留 recording 的借用，成功完成才归还已提交借用
-
-#### Scenario: 不确定提交与查询错误不提前归还
-- **WHEN** transient 所在提交返回 Indeterminate 或其完成查询失败
-- **THEN** 错误通知不归还借用，资源继续隔离直到能够确认安全完成或安全 teardown
-
-#### Scenario: 有界池的淘汰与 epoch 隔离
-- **WHEN** 新图需要不同描述或不同 device epoch 的 backing，或命中池容量限制
-- **THEN** 只复用同 device/epoch 的兼容空闲对象；淘汰只涉及无借用对象，不足时显式失败并清理本次借用，不驱逐在途对象
-
-#### Scenario: MSAA transient 容量与复用
-- **WHEN** 图分配多采样 transient image
-- **THEN** 逻辑字节预算包含 samples 倍数且防溢出，sample count 不同不得作为同描述复用；未退休借用保持占用，容量拒绝不创建 backing，只有安全退休后才能复用
+#### Scenario: LRU eviction and stale-epoch cleanup
+- **WHEN** the transient pool reaches its object or byte limit after an epoch change or mixed hot/cold resource usage
+- **THEN** stale-epoch entries are purged first and eviction removes the least-recently-used expired entry rather than hot per-frame targets
 
 ### Requirement: Resource 与 pass 名称使用 core::Name
 
@@ -491,75 +385,23 @@ Compile SHALL 返回可检查的成功或诊断结果，不执行 acquire/presen
 
 ### Requirement: 后端完整编译与 native pass 构建
 
-每个后端 SHALL 自行组织完整 Compile，涵盖内容分析/剔除、GPU 顺序、native pass scope 构建、lifetime/backing、bindings、同步、EncodeTaskGraph 和 SubmissionPlan。公共纯算法 MAY 复用，但后端接口 SHALL 不限于 CompileBarriers/公共 ExecutePasses 转调。合并/拆分 SHALL 保持 attachment LOAD/STORE/resolve、内容定义范围、顺序敏感 draws 和 Custom 的受限行为；Unsupported SHALL 明确报告。GPU 顺序变化后 SHALL 重新验证 lifetime/alias/同步。
+All backends SHALL honor the actual color attachment format during MSAA color resolve (including `RGBA16_SFLOAT`, `RGBA8_SRGB`, `BGRA8_UNORM`, and `R32_SFLOAT` on DX12), normalize zero-extent draw scissors identically to `{{0, 0}, extent}` (resetting non-zero offsets on Vulkan), and enforce uniform raster `STORAGE_BUFFER_DYNAMIC` support/rejection without silent omission on Metal. Backend object caches (`FrameObjectCache`) SHALL use hash-indexed LRU storage (capacity at least 2048) and compile PSOs/render passes outside the global map lock; `VulkanRenderPassCache` SHALL derive pipeline-key identity from canonical render-pass content rather than a monotonic counter so eviction never orphans PSOs. Immutable device capabilities and per-slot GPU profiling query pools/heaps SHALL be cached rather than recreated every frame, and Vulkan query readback SHALL wait (`VK_QUERY_RESULT_WAIT_BIT`) after fence completion.
 
-#### Scenario: 合并 scope 影响同步
-- **WHEN** 合并两个 raster passes 导致所需 barrier 不能放在合法位置
-- **THEN** 后端拆开 scope 或选择经验证的合法同步方案，并重新验证资源计划，不静默删除 barrier
+#### Scenario: DX12 HDR MSAA color resolve
+- **WHEN** a DX12 raster pass resolves an `RGBA16_SFLOAT` or `RGBA8_SRGB` MSAA color attachment
+- **THEN** `ResolveSubresource` uses the actual attachment `DXGI_FORMAT` and produces bit-accurate output with zero debug-layer errors
 
-#### Scenario: 跨后端一致的内容剔除
-- **WHEN** 图包含中间读、后续无用覆盖以及 UI LOAD
-- **THEN** 各后端保留相同必要内容语义，可产生不同 native plans，不能因优化读取未定义内容
-
-#### Scenario: 原生资源归属与真实描述校验
-- **WHEN** 存活 pass 引用未知或其它 device 的 buffer/image/shader，或 image 声明与实际存储描述不一致
-- **THEN** 后端在原生调用和具体类型转换前拒绝错误归属，在使用 image 前核验描述；编译失败不消费 lease，同一 lease 仍可编译合法图，不能只凭 backend 枚举认定同一 device
-
-#### Scenario: DX12 DIRECT list 分片与稳定提交
-- **WHEN** 一个受支持的 raster pass 被拆为多个 DIRECT list 任务，且任务完成顺序不同于声明顺序
-- **THEN** 仅首片执行 load/clear，每片恢复所需图形状态，全部收齐后按编译顺序一次提交；copy、LOAD 与顺序敏感绘制的读回等同串行参考
-
-#### Scenario: 没有 pass 的 image export 仍需转换
-- **WHEN** 导出已初始化的 image，图内没有 live pass，但初始状态与所需最终状态不同
-- **THEN** 后端生成必要的状态转换任务，不能以没有 pass 为由返回 NoWork
+#### Scenario: RenderPass cache eviction does not orphan PSOs
+- **WHEN** `VulkanRenderPassCache` evicts an entry and later recreates an identical render pass
+- **THEN** the canonical identity matches the prior entry and `FrameObjectCache` reuses the existing PSO without recompilation
 
 ### Requirement: Vulkan 独立 compiler 与对应 encoder
 
-Vulkan SHALL 提供 RenderPass 与 Dynamic Rendering 两套完整 compiler，各自构建 native scope、同步和匹配 PSO，并输出自身 encoder 程序。模式 SHALL 在 DeviceFrameContext 创建时确定并在该 context 生命周期内固定；Dispatch SHALL 仅接受匹配 context、lease 和模式的计划。公共纯分析、资源核验及底层命令辅助 MAY 复用；不能只在共享 encoder 的 Begin/End 中分支来代替两套 compiler。未支持的 attachment、binding、copy region 或并行模式 SHALL 明确报告，不得静默降为无操作。
+Vulkan SHALL continue to provide separate RenderPass and Dynamic Rendering compilers and encoders whose mode is fixed at `DeviceFrameContext` creation, while sharing internal non-raster pass lowering (`Copy`, `ImageCopy`, `Compute`, `Custom`), draw chunking, and `Finish()` helpers to eliminate duplication and behavioral drift.
 
-#### Scenario: 同一图的两套 native 编译
-- **WHEN** 同一受支持的 upload、CLEAR/LOAD/STORE raster 和 readback 图分别交给两种模式
-- **THEN** RenderPass 计划使用 native render pass/subpass/framebuffer 和匹配的 PSO；Dynamic Rendering 计划使用 rendering scopes、显式 image barriers 和格式匹配的 PSO；两者读回同样内容
-
-#### Scenario: 多 logical pass 的 scope 组织
-- **WHEN** 相邻 raster passes 具备兼容 attachments 且存在经验证的合法合并与同步方案
-- **THEN** RenderPass compiler 可将其映射为一个 native render pass 的多个 subpasses，Dynamic Rendering compiler 独立选择 scopes；两者保留 logical 映射和 LOAD/STORE 内容语义，不兼容或不能合法同步时拆分或返回明确错误
-
-#### Scenario: 单 attachment 合并与中间 copy 对照
-- **WHEN** 连续 raster 使用同一完整 color attachment，前项 STORE、后项 LOAD，且仅含受支持的普通绘制/混合
-- **THEN** RenderPass 可使用首项 load/clear、末项 store 和有序 subpass 依赖合并；实际读回应与中间插入 copy 而拆分的参考路径一致，Dynamic Rendering 保持自己的 scope/barrier 方案
-
-#### Scenario: CLEAR 和丢弃内容不被合并掩盖
-- **WHEN** 存活序列中出现重新 CLEAR、attachment 切换、copy，或 STORE_DONT_CARE 后又 LOAD
-- **THEN** 前三者形成合法的 scope 边界；丢弃内容后的读取在编译时被拒绝，不能靠省掉 store/load 使未定义内容伪装有效
-
-#### Scenario: RenderPass 合并比较附件 view
-- **WHEN** 连续 raster 使用同一 color/depth image，但任一附件选择不同 mip 或 layer
-- **THEN** 不合并为同一 framebuffer scope；只有逻辑附件、各自 view 和 STORE/LOAD 连续性均匹配才可合并，各 scope 从所选 cell 的实际状态进入并更新该 cell
-
-#### Scenario: 各后端保留每次 color resolve 的结果
-- **WHEN** 连续 MSAA raster passes 分别声明 resolve，且后续消费者读取任一结果
-- **THEN** Vulkan 两个 compiler 各自构建原生附件 resolve，RenderPass 当前不合并带 resolve 的 pass；DX12 在该 pass 全部 raster fragments 之后按顺序执行 resolve，源/目标使用正确子资源和状态，不能被后一次 resolve 替代；PSO 与 inheritance 的 samples 匹配 color storage
-
-#### Scenario: 模式对应的 secondary inheritance
-- **WHEN** 计划声明 secondary 编码任务
-- **THEN** RenderPass 计划提供匹配 render pass、subpass 和 framebuffer 约束的 inheritance；Dynamic Rendering 计划提供匹配 formats、samples 和 view mask 的 rendering inheritance；不匹配在任务入队前被拒绝
-
-#### Scenario: local read 能力不足
-- **WHEN** 图的 attachment 局部读取语义依赖当前模式未启用或设备不支持的能力
-- **THEN** compiler 仅可选择满足同等声明语义的合法拆分方案，否则返回 Unsupported，不能静默忽略读取或套用另一模式的能力
-
-#### Scenario: shader local read 与普通 LOAD 区分
-- **WHEN** 单 color raster 声明 colorLocalRead
-- **THEN** 声明要求 LOAD 并保留输入内容依赖；缺少该模式的 local-read 编译/绑定能力时返回 Unsupported，普通 LOAD 或 blend 不自动要求 shader local read
-
-#### Scenario: 后续 subpass 的 PSO 创建失败
-- **WHEN** 同一个 scope 已创建 native 对象和前一个 subpass 的 PSO，而后续 PSO 创建失败
-- **THEN** 返回带原生错误码的编译失败，释放已创建的 pipeline/framebuffer/render pass，不保留阻止 slot 被丢弃的计划借用
-
-#### Scenario: 编译对象生命周期
-- **WHEN** 外部 graph/shader/image 引用在 Compile 后释放，计划随后 Dispatch/Submit
-- **THEN** pipeline、render pass、framebuffer 及其依赖保持有效至 GPU 完成；取消或编译失败及时销毁未提交对象，不遗留 slot 借用；device lost 使 context 停止接受新工作
+#### Scenario: Identical non-raster behavior across Vulkan modes
+- **WHEN** the same copy, compute, custom, and chunked raster graph compiles under Vulkan RenderPass and Vulkan Dynamic Rendering
+- **THEN** both modes execute shared non-raster lowering and chunking while generating their distinct native render-pass and dynamic-rendering scopes
 
 ### Requirement: CPU EncodeTaskGraph 与 GPU 执行计划分离
 
@@ -579,27 +421,23 @@ Vulkan SHALL 提供 RenderPass 与 Dynamic Rendering 两套完整 compiler，各
 
 ### Requirement: 后端编译计划身份与单次消费
 
-BackendCompiledFrame SHALL 绑定 backend、device epoch、context identity、slot generation、GraphId 与 PlanId，由其后端管理 native payload。Dispatch SHALL 校验匹配并单次消费计划，保活计划/模块及资源到任务 drain。RecordedFrame SHALL 仅在全部任务退出且组装成功后产出，携带实际编码 receipts；仅匹配的 context 可将其单次提交。编译失败、取消和重复调用 SHALL 不推进全局资源状态。
+Vulkan and DX12 SHALL share an atomic work-pulling async encoding dispatcher in `rhi/common` (`FrameEncodingDispatcher`) dispatching at most `min(itemCount, workerCount)` worker jobs via bounded-wakeup `ThreadPool::ScheduleBatch`, with consistent `slot.issued`, retry, `Cancel`, `DEVICE_LOST`, and event-driven completion wakeup (`DeviceFrameContext::SetEncodingWakeup` -> `CpuRenderCoordinator`) semantics. Both backends SHALL take an inline serial fast path when planned parallel work is `<= 1` batch/task and SHALL scale draw chunking and DX12 contiguous command-list batching adaptively within `maxRecordingsPerSlot` so enabling `parallelNum > 1` never fails large scenes that succeed serially. DX12 worker partitions SHALL share one `ID3D12CommandAllocator` per `(slot, worker)` (with dedicated per-slot coordinator serial partitions) and run `const noexcept` parallel encoding without shared mutable error state; Vulkan worker secondary pools SHALL use `VK_COMMAND_POOL_CREATE_TRANSIENT_BIT` without `RESET_COMMAND_BUFFER_BIT` and SHALL execute small (`< 32`-draw) passes inline alongside secondary-CB heavy passes. Re-dispatching or re-compiling on the same `(slot, generation)` after cancellation or discard SHALL reset worker command pools via a monotonic encoding session ID and roll back uncommitted descriptor and scratch allocations. `Cancel()` SHALL validate lease ownership and terminal state. `Submit()` SHALL report `FrameErrorCode::DEVICE_LOST` (not `SUBMIT_REJECTED`) when the queue rejects with `GpuErrorCode::DEVICE_LOST`. DX12 frames containing `FrameComputePass` SHALL continue to allow parallel worker encoding while keeping `FrameCustomPass` on the coordinator path.
 
-#### Scenario: 错 context 或过期计划
-- **WHEN** plan 被交给其它 context、旧 slot generation 或第二次 Dispatch
-- **THEN** 返回可诊断错误，不执行 native 任务或修改当前槽位
+#### Scenario: Same-lease cancel and retry bounds worker command pools
+- **WHEN** a frame plan is compiled, dispatched, cancelled, collected, and re-compiled on the same `(slot, generation)` repeatedly
+- **THEN** worker command pools reset per encoding session, uncommitted descriptors and scratch bytes are reclaimed, and command-list and allocator counts stay bounded
 
-#### Scenario: 部分任务失败
-- **WHEN** 一部分 native 任务已录制，另一个任务失败
-- **THEN** 收齐所有已启动任务、收尾编码对象，不产出可提交 RecordedFrame；GPU 与输出租约按各自未提交协议处理
+#### Scenario: Large draw scene adapts within recording budget under parallel workers
+- **WHEN** a scene whose draw count exceeds `maxRecordingsPerSlot * 32` is compiled and dispatched with `parallelNum > 1` on Vulkan or DX12
+- **THEN** Vulkan scales secondary chunks (keeping small passes inline) and DX12 coalesces tasks into `<= min(maxRecordingsPerSlot, parallelNum * 2)` coarse batches using at most one `ID3D12CommandAllocator` per `(slot, worker)`, succeeding with bit-exact output
 
-#### Scenario: 计划尚未释放
-- **WHEN** 当前 lease 的编译计划仍存活，调用方尝试重复 Compile 或 Discard
-- **THEN** 请求失败且保留原计划；销毁未 dispatch 的计划后才允许无提交回收
+#### Scenario: Async encoding completion wakes coordinator without poll delay
+- **WHEN** `RendererRuntime` runs with `encodeWorkers > 1` and a parallel encoding batch finishes on worker threads
+- **THEN** the completion wakeup immediately unblocks `CpuRenderCoordinator` to collect and submit the finished frame ahead of preparing subsequent queued packets
 
-#### Scenario: 串行编码结果取消与一次收齐
-- **WHEN** 串行 Dispatch 已完成录制但调用方在 TryCollect 前 Cancel
-- **THEN** 释放未提交录制并通过正确 ticket 一次返回 Cancelled；已经发生的编码失败仍返回 Failed，错误 ticket 不消费结果，收齐前不能 Discard
-
-#### Scenario: 晚到取消和过期 ticket
-- **WHEN** 全部 worker 已完成但尚未收齐时收到 Cancel，或上一 generation 的 ticket 被用于新 session
-- **THEN** 前者在 drain 后一次返回 Cancelled 且不组装可提交帧；后者返回错误且不改变新 session。RecordedFrame 已交付后，旧 ticket 不再有取消该录制的权限
+#### Scenario: Device lost propagates exact error code on Submit
+- **WHEN** `Queue::TrySubmit` fails with `GpuErrorCode::DEVICE_LOST`
+- **THEN** `DeviceFrameContext::Submit` transitions to terminal state and returns `FrameErrorCode::DEVICE_LOST`
 
 ### Requirement: FrameGraph internal stages preserve declaration and lifetime semantics
 
@@ -623,27 +461,15 @@ FrameGraph analysis SHALL separate declaration validation, pass access collectio
 
 ### Requirement: Compute/Custom pass 的声明访问
 
-`FrameComputePass` 和 `FrameCustomPass` SHALL 通过显式 buffer/image/sampler 声明表达其资源使用。每个 buffer/image 声明 SHALL 携带真实 set/binding、资源 handle、range 或 mip/layer view，以及独立的资源类型和 READ、WRITE、READ_WRITE 之一；sampler 声明 SHALL 携带 set/binding 和 sampler。声明顺序 SHALL 在 Compile 与 Custom 回调资源数组之间保持一致；原生 descriptor SHALL 通过 set/binding 对应，dynamic offsets SHALL 按同一 set 的 binding 升序传递。
+`ValidatePassKinds` SHALL allow a single buffer to serve disjoint `INDIRECT` and read-only `STORAGE`/`UNIFORM` (or disjoint `UNIFORM` and read-only `STORAGE`) bindings within a pass, reject writable `STORAGE` combined with another buffer state on the same buffer, and reject conflicting overlapping writable `STORAGE` accesses (`READ`+`WRITE`, `WRITE`+`WRITE`, or conflicting `READ_ONLY`/`READ_WRITE`) within the same Compute or Raster pass before backend compilation (while `FrameCustomPass` allows repeated declarations for callback-managed synchronization). `ValidateFrameFormatFeatures` SHALL guard null/out-of-bounds references, cover `FrameCustomPass` and `D32` (keeping `RGBA16_SFLOAT` exempt per mandatory 16-bit float filtering), and SHALL NOT falsely reject a shader stage that samples a filterable format with a `LINEAR` sampler alongside an unfilterable format with a `NEAREST` sampler.
 
-Compute SHALL 按 shader reflection 校验声明：sampler 只匹配 SAMPLER，uniform buffer 只能 READ，storage buffer 可为 READ/WRITE/READ_WRITE，sampled image 只能 READ，storage image 可为 READ/WRITE/READ_WRITE；缺失 shader、重复 set/binding、声明了 shader 未使用的资源或 access 与资源类型冲突 SHALL 失败。Compute 可默认 REFLECTED，显式 kind SHALL 匹配 reflection。Custom SHALL 显式选择 buffer 的 UNIFORM/STORAGE 或 image 的 SAMPLED/STORAGE，UNIFORM/SAMPLED SHALL 只允许 READ。Custom SHALL 以声明为唯一契约，encoder 为空、声明为空且 `sideEffect=false`、或 range/view/access 非法 SHALL 失败。
+#### Scenario: Indirect compute reading the same buffer as indirect and read-only storage
+- **WHEN** a `FrameComputePass` uses `ComputeIndirectDispatch` and also binds disjoint ranges of the same buffer as read-only `STORAGE` or `UNIFORM`
+- **THEN** graph analysis accepts the pass instead of emitting a uniform-vs-storage conflict error
 
-buffer 的有效访问范围 SHALL 包含 dynamicOffset 并在加法前验证溢出与上界；compute storage image view SHALL 归一化为恰好一个 mip、单 sample。声明的读取 SHALL 进入内容依赖和存活区间；WRITE SHALL 承诺完整覆盖声明范围；READ_WRITE 还 SHALL 要求已有内容，两者的 range/view SHALL 定义对应内容。STORAGE + READ SHALL 仅产生读依赖，不定义内容，也不因此改用 sampled/SRV 绑定。读取未定义内容 SHALL 在 Compile 被拒绝。Custom 回调 SHALL NOT 调用 `PipelineBarrier`，也不得访问声明之外的 graph 资源；回调返回前 SHALL 结束其创建的 encoders，不得保留 command/context 引用。
-
-#### Scenario: Compute 声明驱动内容与依赖
-- **WHEN** Compute pass 声明写 storage buffer 范围并读 sampled image view
-- **THEN** 图保留 buffer producer、将写范围记为已定义、为 image 暴露的 mip/layer 建立读取依赖，并在 Compile 校验 handle/range/view 与 shader reflection
-
-#### Scenario: Storage image 的写后采样
-- **WHEN** Compute 以 READ_WRITE 声明 storage image，后续 raster 以 SRV 采样同一 image
-- **THEN** image 在 compute 后进入可写状态、在 raster 前转为 shader read，写内容视为已定义；未初始化或被丢弃的子资源读取失败
-
-#### Scenario: Custom 回调使用声明资源
-- **WHEN** Custom pass 声明一个 storage buffer 和一个 sampled image，并提供非空 encoder
-- **THEN** backend 在调用 encoder 前完成声明的 barrier，回调按声明顺序取得已解析的 `Buffer*`/`Image*` 和同一 command buffer；回调不插入 barrier，写入范围按声明定义内容
-
-#### Scenario: 非法 Compute/Custom 声明
-- **WHEN** Compute 对 sampled image 声明 WRITE，或 Custom 没有 encoder、声明为空且 `sideEffect=false`，或 range/view/access 越界
-- **THEN** Compile 返回明确错误，不分配 transient、不执行回调，也不把图当作空图成功
+#### Scenario: Intra-pass storage read/write hazard
+- **WHEN** a Compute or Raster pass binds overlapping ranges of the same writable storage buffer or storage image subresource as both `READ` and `WRITE` (or conflicting `WRITE`+`WRITE`)
+- **THEN** graph analysis rejects the pass explicitly across all backends instead of allowing a silent race on Vulkan or a late compile failure on DX12
 
 ### Requirement: Compute/Custom 的后端编码
 
@@ -718,3 +544,11 @@ Vulkan RenderPass 和 Dynamic Rendering 两套 compiler SHALL 各自生成对应
 #### Scenario: 超出支持范围
 - **WHEN** 图请求 async compute、跨队列同步、后端专属 custom 契约，或某后端缺少所需能力
 - **THEN** 对应后端在 Compile 明确返回 Unsupported，不静默降级为空 pass 或忽略声明访问
+
+### Requirement: Standalone DirectFrameContext isolation
+
+`DirectFrameContext` compatibility hosting SHALL be implemented as a standalone lightweight class independent of `BackendFrameContext`, owning only its direct fence ring and draining its queue (`WaitIdle()`) on destruction across Vulkan, DX12, and Metal, without allocating explicit-RDG descriptor pools, frame compilers, or worker thread pools.
+
+#### Scenario: Metal DirectFrameContext safe destruction
+- **WHEN** a Metal `DirectFrameContext` with submitted direct work is destroyed
+- **THEN** its destructor drains the queue before releasing fences or pools and never allocates unused RDG compiler or worker pools

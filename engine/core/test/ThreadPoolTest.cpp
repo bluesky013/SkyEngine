@@ -427,3 +427,24 @@ TEST(ThreadPoolTest, TaskNodeNoFutureCompletes)
 
     ASSERT_EQ(counter.load(), 100);
 }
+
+TEST(ThreadPoolTest, ScheduleBatchExecutesEmptyAndMultiWorkerBatches)
+{
+    ThreadPool pool(4);
+
+    // Empty batch is a safe no-op.
+    std::vector<ThreadTask> empty;
+    pool.ScheduleBatch(empty);
+    pool.WaitIdle();
+
+    constexpr uint32_t       kTasks = 128;
+    std::atomic_uint32_t     completed{0};
+    std::vector<ThreadTask>  batch;
+    batch.reserve(kTasks);
+    for (uint32_t i = 0; i < kTasks; ++i) {
+        batch.emplace_back([&completed](ThreadContext &) { completed.fetch_add(1, std::memory_order_relaxed); });
+    }
+    pool.ScheduleBatch(batch);
+    pool.WaitIdle();
+    ASSERT_EQ(completed.load(), kTasks);
+}

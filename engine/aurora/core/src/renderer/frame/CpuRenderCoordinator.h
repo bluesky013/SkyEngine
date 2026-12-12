@@ -37,6 +37,9 @@ namespace sky::aurora {
     class CpuCoordinatorRuntime {
     public:
         virtual ~CpuCoordinatorRuntime()                                                                        = default;
+        virtual void SetWakeup(std::function<void()>)
+        {
+        }
         virtual std::optional<RendererError> Initialize()                                                       = 0;
         virtual std::optional<RendererError> Validate(const FramePacket &) const                                = 0;
         virtual std::optional<RendererError> Applied(CpuSceneStore &, FramePacket &, const PacketApplyResult &) = 0;

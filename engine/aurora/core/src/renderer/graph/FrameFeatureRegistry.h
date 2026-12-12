@@ -56,6 +56,8 @@ namespace sky::aurora {
         };
         std::map<uint32_t, Entry>          entries;
         std::map<uint32_t, ExtensionEntry> extensions;
+        // Shared monotonic generation floor across retired features and scene extensions.
+        std::map<uint32_t, uint32_t>       retiredGenerations;
         std::vector<uint32_t>              extensionOrder;
     };
 } // namespace sky::aurora

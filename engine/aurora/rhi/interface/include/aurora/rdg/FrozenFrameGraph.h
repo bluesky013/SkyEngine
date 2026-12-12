@@ -17,10 +17,10 @@ namespace sky::aurora {
     class CommandBuffer;
 
     // Values are append-only: existing copy/raster validation ranges stay stable.
-    enum class CopyBufferState : uint8_t { COMMON, HOST_WRITE, COPY_SOURCE, COPY_DESTINATION, HOST_READ, RASTER_READ, SHADER_READ, UNORDERED_ACCESS };
+    enum class CopyBufferState : uint8_t { COMMON, HOST_WRITE, COPY_SOURCE, COPY_DESTINATION, HOST_READ, RASTER_READ, SHADER_READ, UNORDERED_ACCESS, END };
     constexpr bool IsValidFrameBufferState(CopyBufferState state) noexcept
     {
-        return state <= CopyBufferState::UNORDERED_ACCESS;
+        return state < CopyBufferState::END;
     }
 
     struct GraphBufferHandle {
@@ -159,7 +159,7 @@ namespace sky::aurora {
         std::vector<ImageContentRegion> initializedRegions;
         ImageContentSnapshot            initializedContents;
     };
-    enum class ImageCopyDirection : uint8_t { BUFFER_TO_IMAGE, IMAGE_TO_BUFFER };
+    enum class ImageCopyDirection : uint8_t { BUFFER_TO_IMAGE, IMAGE_TO_BUFFER, END };
     struct BufferImageCopyPass {
         GraphBufferHandle  buffer;
         GraphImageHandle   image;
@@ -309,7 +309,7 @@ namespace sky::aurora {
         Extent2D      extent;
         uint32_t      subresource = 0;
     };
-    enum class DepthResolveMode : uint8_t { UNDEFINED, MINIMUM, MAXIMUM };
+    enum class DepthResolveMode : uint8_t { UNDEFINED, MINIMUM, MAXIMUM, END };
     struct RasterDepthResolve {
         GraphImageHandle     image;
         RasterAttachmentView view;
@@ -427,7 +427,7 @@ namespace sky::aurora {
         // Inclusive logical pass indices; exports extend through the graph-end sentinel.
         uint32_t first = UINT32_MAX, last = 0;
     };
-    enum class FrameBufferUseKind : uint8_t { COPY_SOURCE, COPY_DESTINATION, VERTEX, INDEX, UNIFORM, STORAGE, INDIRECT };
+    enum class FrameBufferUseKind : uint8_t { COPY_SOURCE, COPY_DESTINATION, VERTEX, INDEX, UNIFORM, STORAGE, INDIRECT, END };
     enum class FrameImageUseKind : uint8_t {
         COPY_SOURCE,
         COPY_DESTINATION,
@@ -436,7 +436,8 @@ namespace sky::aurora {
         COLOR_ATTACHMENT,
         DEPTH_ATTACHMENT,
         COLOR_RESOLVE,
-        DEPTH_RESOLVE
+        DEPTH_RESOLVE,
+        END
     };
     struct FrameBufferUse {
         RasterBufferRange    range;
@@ -469,6 +470,7 @@ namespace sky::aurora {
         case FrameBufferUseKind::UNIFORM: return BufferUsageFlagBit::UNIFORM;
         case FrameBufferUseKind::STORAGE: return BufferUsageFlagBit::STORAGE;
         case FrameBufferUseKind::INDIRECT: return BufferUsageFlagBit::INDIRECT;
+        case FrameBufferUseKind::END: break;
         }
         return BufferUsageFlagBit::NONE;
     }

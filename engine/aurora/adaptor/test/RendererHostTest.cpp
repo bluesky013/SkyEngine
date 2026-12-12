@@ -1221,11 +1221,6 @@ namespace {
             rasters.push_back(std::move(pass));
             return FrameOperationComplete{};
         }
-        FrameOperationResult Fullscreen(FrameRasterPass) override
-        {
-            ADD_FAILURE() << "UI pass uses indexed raster";
-            return FrameError{FrameErrorCode::UNSUPPORTED};
-        }
         FrameOperationResult Compute(FrameComputePass) override
         {
             ADD_FAILURE() << "UI pass has no compute work";

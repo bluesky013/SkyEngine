@@ -13,7 +13,6 @@
 
 #include "graph/FrameGraphBuilder.h"
 #include "graph/PreparedRaster.h"
-#include "graph/RasterShaderResolver.h"
 #include "prepare/PreparedScene.h"
 #include "resource/ResourceUploader.h"
 #include <D3D12Device.h>
@@ -761,7 +760,7 @@ TEST_P(IndexedRaster, PipelinesAreSharedAndWorkersDoNotResolveBindings)
     afterCompile        = [&] {
         EXPECT_EQ(native.pipelines.load(), 2u);
         if (GetParam() != 2)
-            EXPECT_EQ(native.descriptors.load(), 15u); // Five distinct binding combinations, each with three sets.
+            EXPECT_EQ(native.descriptors.load(), 8u); // Two shader layouts x (set 0 + set 2) + four distinct set 1 groups.
         native.frozen = true;
     };
     auto recording = Record(lease, probe);

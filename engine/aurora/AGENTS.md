@@ -88,7 +88,7 @@ B10 已实现 image 重复导入统一、完整 mip/layer copy、descriptor-only
 ## Frame context 的两种公开协议（2026-10-27）
 
 - `Device::CreateFrameContext(info)` 返回只公开 lease 协议的 `DeviceFrameContext`：取 slot、分配、Compile、Dispatch/收齐、Submit、丢弃与完成查询。生产 renderer 的全部 viewport 共用此 context。
-- `Device::CreateDirectFrameContext(info)` 显式创建独立 `DirectFrameContext` compatibility 接口，只有 `TryBeginFrame/EndFrame/GetFrameFence`。后端可复用内部 slot storage，但创建时固定模式；getter 不选择协议、不推进 slot。
+- `Device::CreateDirectFrameContext(info)` 显式创建独立 `DirectFrameContext` compatibility 接口（独立 `RingDirectFrameContext`，不继承 `BackendFrameContext`，不分配显式 RDG 池，析构时自动 `WaitIdle`），只有 `TryBeginFrame/EndFrame/GetFrameFence`；getter 不选择协议、不推进 slot。
 - direct begin 非阻塞检查 `Fence::Query`，PENDING 返回 Busy 且不 reset；SIGNALED 后检查 `TryReset`，native 错误显式返回。begin/end 必须配对，调用方负责直接提交及销毁前的 GPU 退休。不能通过 direct 接口访问图分配/状态账本，也不能把其 fence reset 规则带回 lease 取槽路径。
 
 ## Dynamic UBO pack（batch tier / set 3）
@@ -157,9 +157,7 @@ format 的 hasDepth/hasStencil 通过 `GetImageFormatInfo(pixelFormat)` 查询�
 
 ### Viewport / present 编排
 
-- `RenderViewport`（`aurora/rdg/RenderViewport.h`）是表面基类：`Begin`/`Acquire`/`Release` + backbuffer/format/extent + acquire/render-done sema 访问器（不含 frame index/fence）。
-- `ClientViewport` 持 `SwapChain` + per-viewport 帧 ring sema（本地 `mFrameSlot` 计数，非 image index、非全局 frame index）。
-- inflight frame 全局化：`DeviceFrameContext` 是 slot ring 的唯一所有者；新路径经 lease、Submit/PollCompleted 驱动。direct 宿主通过独立工厂取得 DirectFrameContext；lease 接口不再暴露 Begin/End/GetFrameFence，多 viewport 共用同一 lease。
+- inflight frame 全局化：`DeviceFrameContext` 是 slot ring 的唯一所有者；新路径经 lease、Submit/PollCompleted 驱动。direct 宿主通过独立工厂取得独立轻量 `DirectFrameContext`（析构保证 `WaitIdle`）；`RenderViewport`/`ClientViewport` 已退役，多 viewport 共用同一 lease。
 - 输出导入：FrameScheduler 取得有效输出 lease 后由 FrameComposer 导入图；Compile 不 acquire/present，borrowed swapchain image 不构造拥有删除权的 CounterPtr。
 
 ## Barrier 用法
@@ -219,7 +217,7 @@ Vulkan validation 严格检查 stage ↔ access。stage 由调用方显式填 `B
 
 Vulkan 的两套 compiler、DX12 frame compiler 与 Metal frame context 保留各自 native 编译策略；共享 `FrameTransientPool` 只管理 device backing/lease，不统一 encoder。Custom 仅访问声明资源，不自行插入 barrier。
 
-旧 RenderGraph/CompiledGraph、RDGBackend/CreateRDGBackend 和 PipelinePass 模板已退役，不新增兼容注册入口。直接 RHI encoder、RenderViewport/ClientViewport 仍可用于显式创建的 DirectFrameContext compatibility 宿主；生产 lease context 不暴露 direct 方法。共享 Pass shader 声明与 SceneRenderFeature/TextureToScreenFeature 保留。
+旧 RenderGraph/CompiledGraph、RDGBackend/CreateRDGBackend、RenderViewport/ClientViewport 和 PipelinePass 模板已退役，不新增兼容注册入口。直接 RHI encoder 仍可用于显式创建的 `DirectFrameContext` compatibility 宿主；生产 lease context 不暴露 direct 方法。共享 Pass shader 声明与 SceneRenderFeature/TextureToScreenFeature 保留。
 
 ## 冻结绑定组与编译访问事实（2026-10-27）
 
@@ -255,7 +253,7 @@ Vulkan 的两套 compiler、DX12 frame compiler 与 Metal frame context 保留�
 | `aurora-quick-fixes` | ✅ 已实施 | 本文档所述默认值/命名 |
 | `aurora-queue-submit-present` | ✅ 已实施 | Queue / Submit / SwapChain Present（3 后端） |
 | `aurora-renderpass` | ✅ 已实施 | `FullScreenPass` 基类 + `ScenePass`(HDR) + `TextureToScreenPass`（renderpass begin/end 契约） |
-| `aurora-client-viewport` | ✅ 已实施 | `RenderViewport` / `ClientViewport`；生产输出现由 scheduler lease 导入图 |
+| `aurora-client-viewport` | ✅ 已退役（由 scheduler lease 替代） | `RenderViewport` / `ClientViewport` 已在 `harden-and-simplify-framegraph` 清理；生产输出统一由 `RendererRuntime` + `FrameScheduler` + `FrameComposer` 驱动 |
 | `aurora-encoder-barriers` | ✅ 已实施 | `CommandBuffer::PipelineBarrier`（最终落在 cmdbuf 而非 encoder） |
 | `aurora-resource-group` | ✅ 已实施 | ResourceGroup / 描述符绑定（Vulkan + DX12 + Metal 直接绑定，dynamic offset 三后端齐） |
 | `aurora-remove-resource-group-layout` | ✅ 已实施 | 移除 ResourceGroupLayout，ResourceGroup 从 shader reflection 派生 |

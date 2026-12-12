@@ -7,7 +7,6 @@
 #include <aurora/rdg/FrameBindings.h>
 
 #include "graph/FrameGraphBuilder.h"
-#include "graph/RasterShaderResolver.h"
 #include "resource/ResourceUploader.h"
 #include <D3D12Device.h>
 #include <aurora/shader/ShaderCompilerSlang.h>

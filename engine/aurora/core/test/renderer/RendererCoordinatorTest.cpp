@@ -703,6 +703,42 @@ TEST(PrepareCompletion, CancelledChunkJoinDiscardsOwnedOutputAndDeferredCommands
     }
 }
 
+TEST(FramePacketQueueWake, WakeUnblocksWaitPrioritizesPumpAndDrainsOnClose)
+{
+    FramePacketQueue queue;
+    ASSERT_TRUE(queue.Init(2));
+
+    // Wake immediately unblocks WaitPopFor without waiting for the long timeout.
+    const auto start = std::chrono::steady_clock::now();
+    std::thread waker([&] {
+        std::this_thread::sleep_for(5ms);
+        queue.Wake();
+    });
+    auto wokenEmpty = queue.WaitPopFor(5000ms);
+    waker.join();
+    EXPECT_FALSE(wokenEmpty);
+    EXPECT_LT(std::chrono::steady_clock::now() - start, 1000ms);
+
+    // When both woken and a packet is queued while open, Wake yields to the pump before popping the packet.
+    auto first = Packet(1);
+    ASSERT_EQ(queue.TrySubmit(first).status, PacketSubmitStatus::ACCEPTED);
+    queue.Wake();
+    EXPECT_FALSE(queue.WaitPopFor(100ms));
+    auto popped = queue.WaitPopFor(100ms);
+    ASSERT_TRUE(popped);
+    EXPECT_EQ(popped->sequence, 1u);
+
+    // After Close, remaining accepted packets still drain even if Wake was also signaled.
+    auto second = Packet(2);
+    ASSERT_EQ(queue.TrySubmit(second).status, PacketSubmitStatus::ACCEPTED);
+    queue.Wake();
+    queue.Close();
+    auto drained = queue.WaitPopFor(100ms);
+    ASSERT_TRUE(drained);
+    EXPECT_EQ(drained->sequence, 2u);
+    EXPECT_FALSE(queue.WaitPopFor(100ms));
+}
+
 int main(int argc, char **argv)
 {
     testing::InitGoogleTest(&argc, argv);

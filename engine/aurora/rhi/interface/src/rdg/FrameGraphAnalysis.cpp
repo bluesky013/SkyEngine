@@ -211,12 +211,9 @@ namespace sky::aurora {
             }
         }
         if (!image.initializedRegions.empty() &&
-            (desc.imageType != ImageType::IMAGE_2D ||
-             (desc.format != PixelFormat::RGBA8_UNORM && desc.format != PixelFormat::RGBA8_SRGB && desc.format != PixelFormat::RGBA16_SFLOAT &&
-              desc.format != PixelFormat::RGBA32_SFLOAT && desc.format != PixelFormat::R32_SFLOAT) ||
-             desc.extent.depth != 1 || desc.samples != SampleCount::X1))
+            (desc.imageType != ImageType::IMAGE_2D || !ColorFormat(desc.format) || desc.extent.depth != 1 || desc.samples != SampleCount::X1))
             return FrameError{FrameErrorCode::UNSUPPORTED,
-                              "Partial image contents require single-sample RGBA8/RGBA16_FLOAT/RGBA32_FLOAT/R32_FLOAT 2D images"};
+                              "Partial image contents require single-sample RGBA8/BGRA8/RGBA16_FLOAT/RGBA32_FLOAT/R32_FLOAT 2D images"};
         for (const auto &region : image.initializedRegions) {
             if (region.mip >= desc.mipLevels || region.layer >= desc.arrayLayers)
                 return Invalid("Invalid initialized image region subresource");
@@ -314,36 +311,53 @@ namespace sky::aurora {
     }
 
     namespace {
-        std::optional<FrameError> ValidatePassKinds(const FrameGraphData &data, const FramePassResourceUses &uses)
+        std::optional<FrameError> ValidatePassKinds(const FrameGraphData &data, const FramePassResourceUses &uses, bool allowOverlappingWrites = false)
         {
-            std::vector<std::optional<FrameBufferUseKind>> bufferKinds(data.buffers.size());
-            for (const auto &use : uses.buffers) {
-                const auto index    = use.range.buffer.index;
-                auto      &previous = bufferKinds[index];
-                if (previous == use.kind)
-                    continue;
-                if (previous)
-                    return Invalid("A pass cannot use one buffer as both uniform and storage");
-                const auto *physical = data.buffers[index].buffer.Get();
-                if (physical)
-                    for (size_t j = 0; j < data.buffers.size(); ++j)
-                        if (data.buffers[j].buffer.Get() == physical && bufferKinds[j] && bufferKinds[j] != use.kind)
-                            return Invalid("A pass cannot use one physical buffer as both uniform and storage");
-                previous = use.kind;
+            const auto isWritable = [](const FrameBufferUse &use) {
+                return use.access != FrameAccessMode::READ ||
+                       (use.kind == FrameBufferUseKind::STORAGE && use.resourceAccess != ShaderResourceAccess::READ_ONLY);
+            };
+            for (size_t i = 0; i < uses.buffers.size(); ++i) {
+                const auto &a      = uses.buffers[i];
+                const bool  aWrite = isWritable(a);
+                for (size_t j = 0; j < i; ++j) {
+                    const auto &b = uses.buffers[j];
+                    if (a.range.buffer.index != b.range.buffer.index)
+                        continue;
+                    const bool bWrite = isWritable(b);
+                    if (!aWrite && !bWrite)
+                        continue;
+                    if (a.kind != b.kind)
+                        return Invalid("A pass cannot combine writable storage with another buffer state");
+                    if (a.resourceAccess != b.resourceAccess)
+                        return Invalid("A pass cannot combine read-only and writable storage on one buffer");
+                    if (!allowOverlappingWrites && a.range.offset < b.range.offset + b.range.size && b.range.offset < a.range.offset + a.range.size)
+                        return Invalid("A pass has conflicting overlapping writable storage buffer accesses");
+                }
             }
-            std::vector<std::vector<std::optional<FrameImageUseKind>>> imageKinds(data.images.size());
+            struct ImageCellUse {
+                FrameImageUseKind kind     = FrameImageUseKind::END;
+                bool              hasWrite = false;
+            };
+            std::vector<std::vector<ImageCellUse>> imageKinds(data.images.size());
             for (const auto &use : uses.images) {
                 const auto &desc  = data.images[use.image.index].descriptor;
                 const auto &range = use.range;
                 auto       &cells = imageKinds[use.image.index];
                 if (cells.empty())
                     cells.resize(uint64_t(desc.mipLevels) * desc.arrayLayers);
+                const bool writes = use.access != FrameAccessMode::READ;
                 for (uint32_t layer = range.baseLayer; layer < range.baseLayer + range.layers; ++layer)
                     for (uint32_t mip = range.baseLevel; mip < range.baseLevel + range.levels; ++mip) {
                         auto &previous = cells[uint64_t(layer) * desc.mipLevels + mip];
-                        if (previous && previous != use.kind)
-                            return Invalid("A pass cannot use overlapping image views as both sampled and storage");
-                        previous = use.kind;
+                        if (previous.kind != FrameImageUseKind::END) {
+                            if (previous.kind != use.kind)
+                                return Invalid("A pass cannot use overlapping image views as both sampled and storage");
+                            if (!allowOverlappingWrites && (previous.hasWrite || writes))
+                                return Invalid("A pass has conflicting overlapping writable storage image accesses");
+                        }
+                        previous.kind     = use.kind;
+                        previous.hasWrite = previous.hasWrite || writes;
                     }
             }
             return {};
@@ -395,7 +409,9 @@ namespace sky::aurora {
                 }
                 case ShaderResourceType::STORAGE_IMAGE: {
                     const auto *found = images.Find(resource.set, resource.binding);
-                    if (!found || (resource.access == ShaderResourceAccess::READ_ONLY && found->access != FrameAccessMode::READ) ||
+                    if (!found ||
+                        (resource.access != ShaderResourceAccess::READ_ONLY && resource.access != ShaderResourceAccess::READ_WRITE) ||
+                        (resource.access == ShaderResourceAccess::READ_ONLY && found->access != FrameAccessMode::READ) ||
                         resource.texture.dimension != ShaderTextureDimension::D2 || resource.texture.multisampled ||
                         (found->kind != FrameImageBindingKind::REFLECTED && found->kind != FrameImageBindingKind::STORAGE) ||
                         resource.texture.arrayed != (found->view.type == ImageViewType::VIEW_2D_ARRAY))
@@ -445,7 +461,8 @@ namespace sky::aurora {
         };
         struct Accesses {
             std::vector<Use>      reads, writes, defines;
-            bool                  sideEffect = false;
+            bool                  sideEffect              = false;
+            bool                  preservesPreviousWrites = false;
             FramePassResourceUses resources;
         };
         void NormalizeUses(std::vector<Use> &uses)
@@ -636,24 +653,24 @@ namespace sky::aurora {
                     if (image.transient) {
                         if (image.initialized || image.initial != ImageLayout::UNDEFINED || image.final != ImageLayout::GENERAL || !desc.usage)
                             return WithImage(Invalid("Invalid transient image declaration"), {graph.GetId(), static_cast<uint32_t>(i)});
-                        if (desc.memory != MemoryType::GPU_ONLY || desc.usage.TestBit(ImageUsageFlagBit::TRANSIENT) || desc.arrayLayers > UINT16_MAX)
+                        if (desc.memory != MemoryType::GPU_ONLY || desc.usage.TestBit(ImageUsageFlagBit::TRANSIENT))
                             return WithImage(FrameError{FrameErrorCode::UNSUPPORTED}, {graph.GetId(), static_cast<uint32_t>(i)});
-                        if (desc.viewUsage.TestBit(ImageViewUsageFlagBit::CUBE_MAP_COMPATIBLE) &&
-                            (desc.extent.width != desc.extent.height || desc.arrayLayers < 6 || desc.arrayLayers % 6))
-                            return WithImage(Invalid("Invalid transient cube image"), {graph.GetId(), static_cast<uint32_t>(i)});
-                        if ((desc.format == PixelFormat::D32 &&
-                             (desc.usage.TestBit(ImageUsageFlagBit::RENDER_TARGET) || desc.usage.TestBit(ImageUsageFlagBit::STORAGE))) ||
-                            (ColorFormat(desc.format) && desc.usage.TestBit(ImageUsageFlagBit::DEPTH_STENCIL)))
-                            return WithImage(Invalid("Transient image format/usage mismatch"), {graph.GetId(), static_cast<uint32_t>(i)});
                     }
+                    if (desc.arrayLayers > UINT16_MAX)
+                        return WithImage(FrameError{FrameErrorCode::UNSUPPORTED}, {graph.GetId(), static_cast<uint32_t>(i)});
+                    if (desc.viewUsage.TestBit(ImageViewUsageFlagBit::CUBE_MAP_COMPATIBLE) &&
+                        (desc.extent.width != desc.extent.height || desc.arrayLayers < 6 || desc.arrayLayers % 6))
+                        return WithImage(Invalid("Invalid cube image declaration"), {graph.GetId(), static_cast<uint32_t>(i)});
+                    if ((desc.format == PixelFormat::D32 &&
+                         (desc.usage.TestBit(ImageUsageFlagBit::RENDER_TARGET) || desc.usage.TestBit(ImageUsageFlagBit::STORAGE))) ||
+                        (ColorFormat(desc.format) && desc.usage.TestBit(ImageUsageFlagBit::DEPTH_STENCIL)))
+                        return WithImage(Invalid("Image format/usage mismatch"), {graph.GetId(), static_cast<uint32_t>(i)});
                     if (desc.imageType != ImageType::IMAGE_2D ||
                         (image.image.IsBorrowed() ? !ColorFormat(desc.format)
-                                                  : (desc.format != PixelFormat::RGBA8_UNORM && desc.format != PixelFormat::RGBA8_SRGB &&
-                                                     desc.format != PixelFormat::RGBA16_SFLOAT && desc.format != PixelFormat::RGBA32_SFLOAT &&
-                                                     desc.format != PixelFormat::R32_SFLOAT && desc.format != PixelFormat::D32)) ||
+                                                  : (!ColorFormat(desc.format) && desc.format != PixelFormat::D32)) ||
                         desc.extent.depth != 1)
                         return WithImage(
-                            FrameError{FrameErrorCode::UNSUPPORTED, "Only RGBA8/RGBA16_FLOAT/RGBA32_FLOAT/R32_FLOAT/D32 2D images are supported"},
+                            FrameError{FrameErrorCode::UNSUPPORTED, "Only RGBA8/BGRA8/RGBA16_FLOAT/RGBA32_FLOAT/R32_FLOAT/D32 2D images are supported"},
                             {graph.GetId(), static_cast<uint32_t>(i)});
                     if (desc.samples != SampleCount::X1 &&
                         ((desc.samples != SampleCount::X2 && desc.samples != SampleCount::X4 && desc.samples != SampleCount::X8) ||
@@ -688,12 +705,10 @@ namespace sky::aurora {
                 const auto &range = std::get<RasterBufferRange>(resolved);
                 const bool  read  = binding.access != FrameAccessMode::WRITE;
                 const bool  write = binding.access != FrameAccessMode::READ;
-                if (input.transient) {
-                    const auto usage = input.transient->usage;
-                    if (!usage.TestBit(kind == FrameBufferBindingKind::UNIFORM ? BufferUsageFlagBit::UNIFORM : BufferUsageFlagBit::STORAGE))
-                        return WithBuffer(Invalid("Declared buffer kind does not match usage"), binding.range.buffer, binding.range.offset,
-                                          binding.range.size);
-                }
+                const auto usage = input.transient ? input.transient->usage : input.buffer->GetDescriptor().usage;
+                if (usage && !usage.TestBit(kind == FrameBufferBindingKind::UNIFORM ? BufferUsageFlagBit::UNIFORM : BufferUsageFlagBit::STORAGE))
+                    return WithBuffer(FrameError{FrameErrorCode::INVALID_ARGUMENT, "Declared buffer kind does not match usage"},
+                                      binding.range.buffer, binding.range.offset, binding.range.size);
                 if (const auto error = ChargeAccessWork(1))
                     return WithBuffer(*error, range.buffer, range.offset, range.size);
                 out.resources.buffers.push_back(
@@ -725,9 +740,11 @@ namespace sky::aurora {
                 const bool  read  = binding.access != FrameAccessMode::WRITE;
                 const bool  write = binding.access != FrameAccessMode::READ;
                 if (read && !storage && !desc.usage.TestBit(ImageUsageFlagBit::SAMPLED))
-                    return WithImage(Invalid("Declared image read lacks sampled usage"), binding.image, binding.view);
+                    return WithImage(FrameError{FrameErrorCode::INVALID_ARGUMENT, "Declared image read lacks sampled usage"}, binding.image,
+                                     binding.view);
                 if ((write || storage) && !desc.usage.TestBit(ImageUsageFlagBit::STORAGE))
-                    return WithImage(Invalid("Declared image write lacks storage usage"), binding.image, binding.view);
+                    return WithImage(FrameError{FrameErrorCode::INVALID_ARGUMENT, "Declared image write lacks storage usage"}, binding.image,
+                                     binding.view);
                 if (const auto error = ChargeAccessWork(uint64_t(view.layerCount) * view.mipCount))
                     return WithImage(*error, binding.image, view);
                 out.resources.images.push_back({binding.image,
@@ -760,6 +777,10 @@ namespace sky::aurora {
                 auto readBuffer = [&](const RasterBufferRange &range, FrameBufferUseKind kind, uint64_t extra = 0,
                                       ShaderStageFlags stages = ShaderStageFlagBit::VS, const ShaderResource *resource = nullptr) {
                     if (extra > UINT64_MAX - range.offset || !ValidBuffer(range.buffer, range.offset + extra, range.size))
+                        return false;
+                    const auto &input = data.buffers[range.buffer.index];
+                    const auto  usage = input.transient ? input.transient->usage : input.buffer->GetDescriptor().usage;
+                    if (usage && !usage.TestBit(FrameBufferUseUsage(kind)))
                         return false;
                     access.reads.push_back({range.buffer.index, {range.offset + extra, range.offset + extra + range.size}});
                     access.resources.buffers.push_back({{range.buffer, range.offset + extra, range.size},
@@ -921,6 +942,15 @@ namespace sky::aurora {
                 if (!ValidBuffer(copy.destination, copy.destinationOffset, copy.size) || copy.source == copy.destination)
                     return WithBuffer(Invalid("Invalid buffer copy destination range or same-buffer copy"), copy.destination, copy.destinationOffset,
                                       copy.size);
+                const auto srcUsage = data.buffers[copy.source.index].transient ? data.buffers[copy.source.index].transient->usage
+                                                                                : data.buffers[copy.source.index].buffer->GetDescriptor().usage;
+                const auto dstUsage = data.buffers[copy.destination.index].transient
+                                          ? data.buffers[copy.destination.index].transient->usage
+                                          : data.buffers[copy.destination.index].buffer->GetDescriptor().usage;
+                if ((srcUsage && !srcUsage.TestBit(BufferUsageFlagBit::TRANSFER_SRC)) ||
+                    (dstUsage && !dstUsage.TestBit(BufferUsageFlagBit::TRANSFER_DST)))
+                    return WithBuffer(FrameError{FrameErrorCode::INVALID_ARGUMENT, "Buffer copy requires matching transfer usage"}, copy.destination,
+                                      copy.destinationOffset, copy.size);
                 if (const auto error = ChargeAccessWork(2))
                     return *error;
                 access.reads.push_back({copy.source.index, {copy.sourceOffset, copy.sourceOffset + copy.size}});
@@ -937,9 +967,10 @@ namespace sky::aurora {
                 const auto           &region      = copy.region;
                 const auto           &subresource = region.subRange;
                 const RasterImageView view{ImageViewType::VIEW_2D, subresource.level, 1, subresource.baseLayer, subresource.layers};
-                if (!ValidImage(copy.image) || copy.direction > ImageCopyDirection::IMAGE_TO_BUFFER)
+                if (!ValidImage(copy.image) || copy.direction >= ImageCopyDirection::END)
                     return WithImage(Invalid("Invalid image copy handle/direction"), copy.image, view);
-                const auto &desc = data.images[copy.image.index].descriptor;
+                const auto &desc       = data.images[copy.image.index].descriptor;
+                const bool  uploadCopy = copy.direction == ImageCopyDirection::BUFFER_TO_IMAGE;
                 if (subresource.level >= desc.mipLevels || subresource.baseLayer >= desc.arrayLayers || !subresource.layers ||
                     subresource.layers > desc.arrayLayers - subresource.baseLayer)
                     return WithImage(Invalid("Invalid image copy mip/layer"), copy.image, view);
@@ -950,12 +981,10 @@ namespace sky::aurora {
                     uint32_t(region.imageOffset.y) >= height || region.imageExtent.width > width - region.imageOffset.x ||
                     region.imageExtent.height > height - region.imageOffset.y)
                     return WithImage(Invalid("Invalid image copy extent/offset"), copy.image, view);
-                if (desc.samples != SampleCount::X1 ||
-                    (desc.format != PixelFormat::RGBA8_UNORM && desc.format != PixelFormat::RGBA8_SRGB && desc.format != PixelFormat::RGBA16_SFLOAT &&
-                     desc.format != PixelFormat::RGBA32_SFLOAT && desc.format != PixelFormat::R32_SFLOAT) ||
+                if (desc.samples != SampleCount::X1 || !ColorFormat(desc.format) ||
                     subresource.layers != 1 || (subresource.aspectMask && subresource.aspectMask != AspectFlagBit::COLOR_BIT))
                     return FrameError{FrameErrorCode::UNSUPPORTED,
-                                      "Image copies require one RGBA8/RGBA16_FLOAT/RGBA32_FLOAT/R32_FLOAT color mip/layer"};
+                                      "Image copies require one RGBA8/BGRA8/RGBA16_FLOAT/RGBA32_FLOAT/R32_FLOAT color mip/layer"};
                 if ((region.bufferRowLength && region.bufferRowLength < region.imageExtent.width) ||
                     (region.bufferImageHeight && region.bufferImageHeight < region.imageExtent.height))
                     return WithImage(Invalid("Image copy buffer pitch is smaller than the rectangle"), copy.image, view);
@@ -973,6 +1002,14 @@ namespace sky::aurora {
                 const auto imageRows   = region.imageExtent.width == width ? 1u : region.imageExtent.height;
                 if (const auto error = ChargeAccessWork(uint64_t(bufferRows) + imageRows))
                     return WithImage(*error, copy.image, view);
+                if (!desc.usage.TestBit(uploadCopy ? ImageUsageFlagBit::TRANSFER_DST : ImageUsageFlagBit::TRANSFER_SRC))
+                    return WithImage(FrameError{FrameErrorCode::INVALID_ARGUMENT, "Image copy requires matching transfer image usage"}, copy.image,
+                                     view);
+                const auto bufUsage = data.buffers[copy.buffer.index].transient ? data.buffers[copy.buffer.index].transient->usage
+                                                                                : data.buffers[copy.buffer.index].buffer->GetDescriptor().usage;
+                if (bufUsage && !bufUsage.TestBit(uploadCopy ? BufferUsageFlagBit::TRANSFER_SRC : BufferUsageFlagBit::TRANSFER_DST))
+                    return WithBuffer(FrameError{FrameErrorCode::INVALID_ARGUMENT, "Image copy requires matching transfer buffer usage"}, copy.buffer,
+                                      region.bufferOffset, bytes);
                 auto &bufferUses = copy.direction == ImageCopyDirection::BUFFER_TO_IMAGE ? access.reads : access.writes;
                 auto &imageUses  = copy.direction == ImageCopyDirection::BUFFER_TO_IMAGE ? access.writes : access.reads;
                 for (uint32_t row = 0; row < bufferRows; ++row) {
@@ -1035,8 +1072,15 @@ namespace sky::aurora {
                     const auto &arguments = indirect->arguments;
                     if (!ValidBuffer(arguments.buffer, arguments.offset, arguments.size))
                         return Invalid("Invalid indirect dispatch argument range");
+                    const auto &argBuf = data.buffers[arguments.buffer.index];
+                    const auto  argUsage = argBuf.transient ? argBuf.transient->usage : argBuf.buffer->GetDescriptor().usage;
+                    if (argUsage && !argUsage.TestBit(BufferUsageFlagBit::INDIRECT))
+                        return WithBuffer(FrameError{FrameErrorCode::INVALID_ARGUMENT, "Indirect dispatch buffer lacks indirect usage"},
+                                          arguments.buffer, arguments.offset, arguments.size);
                     if (const auto error = ChargeAccessWork(1))
                         return WithBuffer(*error, arguments.buffer, arguments.offset, arguments.size);
+                    // Indirect dispatch may run zero workgroups at runtime; do not cull upstream writes.
+                    access.preservesPreviousWrites = true;
                     access.reads.push_back({arguments.buffer.index, {arguments.offset, arguments.offset + arguments.size}});
                     access.resources.buffers.push_back({arguments, FrameBufferUseKind::INDIRECT, FrameAccessMode::READ});
                 }
@@ -1063,7 +1107,7 @@ namespace sky::aurora {
                     if (auto error = AddDeclaredImage(access, binding, false, binding.kind == FrameImageBindingKind::STORAGE))
                         return *error;
                 }
-                if (auto error = ValidatePassKinds(data, access.resources))
+                if (auto error = ValidatePassKinds(data, access.resources, true))
                     return *error;
 
                 return {};
@@ -1227,8 +1271,9 @@ namespace sky::aurora {
                         live[i] = live[i] || Overlaps(needed[write.resource], write.range);
                     if (!live[i])
                         continue;
-                    for (auto write : access.writes)
-                        Remove(needed[write.resource], write.range);
+                    if (!access.preservesPreviousWrites)
+                        for (auto write : access.writes)
+                            Remove(needed[write.resource], write.range);
                     for (auto read : access.reads)
                         Include(needed[read.resource], read.range);
                 }
@@ -1307,6 +1352,24 @@ namespace sky::aurora {
                     remainingRanges -= static_cast<uint32_t>(ranges.size());
                     result.finalImageContents[i] = std::make_shared<const std::vector<ImageContentSpan>>(std::move(ranges));
                 }
+                for (size_t i = 0; i < data.buffers.size(); ++i) {
+                    const auto &buffer = data.buffers[i];
+                    if (buffer.buffer) {
+                        const auto actualSize = buffer.buffer->GetSize();
+                        if ((buffer.buffer->GetDevice() || actualSize != 0) && buffer.size != actualSize)
+                            return WithBuffer(FrameError{FrameErrorCode::INVALID_ARGUMENT, "Imported buffer size does not match backing"},
+                                              {graph.GetId(), static_cast<uint32_t>(i)}, 0, buffer.size);
+                    }
+                }
+                for (size_t i = 0; i < data.images.size(); ++i) {
+                    const auto &image = data.images[i];
+                    if (image.image) {
+                        const auto &actual = image.image->GetDescriptor();
+                        if ((image.image->GetDevice() || actual.format != PixelFormat::UNDEFINED) && !IsSameImageStorage(image.descriptor, actual))
+                            return WithImage(FrameError{FrameErrorCode::INVALID_ARGUMENT, "Imported image descriptor does not match backing"},
+                                             {graph.GetId(), static_cast<uint32_t>(i)});
+                    }
+                }
                 return result;
             }
 
@@ -1346,11 +1409,10 @@ namespace sky::aurora {
     std::variant<FrameError, RasterImageView> ResolveRasterImageView(const RasterImageView &input, const Image::Descriptor &image) noexcept
     {
         if ((input.type != ImageViewType::VIEW_2D && input.type != ImageViewType::VIEW_2D_ARRAY) || image.imageType != ImageType::IMAGE_2D ||
-            (image.format != PixelFormat::RGBA8_UNORM && image.format != PixelFormat::RGBA8_SRGB && image.format != PixelFormat::RGBA16_SFLOAT &&
-             image.format != PixelFormat::RGBA32_SFLOAT && image.format != PixelFormat::R32_SFLOAT && image.format != PixelFormat::D32) ||
-            image.samples != SampleCount::X1 || !image.usage.TestBit(ImageUsageFlagBit::SAMPLED))
+            (!ColorFormat(image.format) && image.format != PixelFormat::D32) || image.samples != SampleCount::X1 ||
+            !image.usage.TestBit(ImageUsageFlagBit::SAMPLED))
             return FrameError{FrameErrorCode::UNSUPPORTED,
-                              "Raster sampling requires RGBA8/RGBA16_FLOAT/RGBA32_FLOAT/R32_FLOAT/D32 2D/2D-array views"};
+                              "Raster sampling requires RGBA8/BGRA8/RGBA16_FLOAT/RGBA32_FLOAT/R32_FLOAT/D32 2D/2D-array views"};
         return NormalizeImageView(input, image, "Invalid sampled image view range");
     }
     bool IsRasterResourceSupported(const ShaderResource &resource) noexcept

@@ -5,52 +5,58 @@
 #include <D3D12Device.h>
 #include <algorithm>
 #include <array>
-#include <core/async/TaskDispatcher.h>
+#include <common/FrameEncodingDispatcher.h>
 
 namespace sky::aurora {
     namespace {
-        struct D3D12EncodeWorker final : ThreadContext {
-            explicit D3D12EncodeWorker(uint32_t index) : index(index)
-            {
-            }
-            uint32_t index;
-        };
-        struct WorkerPartition {
-            std::unique_ptr<D3D12CommandPool> pool;
-            std::vector<D3D12CommandBuffer *> commands;
-            uint64_t                          generation = 0;
-            uint32_t                          issued     = 0;
+        struct D3D12QuerySlot {
+            ComPtr<ID3D12QueryHeap> heap;
+            ComPtr<ID3D12Resource>  readback;
+            uint32_t                capacity = 0;
         };
         class D3D12Profile final : public FrameGpuProfileReader {
         public:
-            std::optional<FrameError> Init(D3D12Device &device, D3D12CompiledFrame &plan)
+            std::optional<FrameError> Init(D3D12Device &device, D3D12QuerySlot &slot, uint64_t &cachedFrequency, D3D12CompiledFrame &plan)
             {
-                auto *queue = device.GetQueue(QueueType::GRAPHICS);
-                if (!queue)
-                    return FrameError{FrameErrorCode::INVALID_STATE, "Profiling requires a graphics queue"};
-                auto status = queue->GetNativeHandle()->GetTimestampFrequency(&frequency);
-                if (FAILED(status) || !frequency)
-                    return FrameError{FrameErrorCode::UNSUPPORTED, "Graphics timestamp frequency unavailable", D3D12Error(status)};
+                if (!cachedFrequency) {
+                    auto *queue = device.GetQueue(QueueType::GRAPHICS);
+                    if (!queue)
+                        return FrameError{FrameErrorCode::INVALID_STATE, "Profiling requires a graphics queue"};
+                    const auto status = queue->GetNativeHandle()->GetTimestampFrequency(&cachedFrequency);
+                    if (FAILED(status) || !cachedFrequency)
+                        return FrameError{FrameErrorCode::UNSUPPORTED, "Graphics timestamp frequency unavailable", D3D12Error(status)};
+                }
+                frequency          = cachedFrequency;
                 const auto &passes = plan.graph->GetData().passes;
                 if (passes.size() > 4096)
                     return FrameError{FrameErrorCode::UNSUPPORTED, "Profiling supports at most 4096 graph passes"};
-                const UINT                  count = 2 + 2 * static_cast<UINT>(passes.size());
-                const D3D12_QUERY_HEAP_DESC query{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, count, 0};
-                status = device.GetNativeHandle()->CreateQueryHeap(&query, IID_PPV_ARGS(&heap));
-                if (FAILED(status))
-                    return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Timestamp heap creation failed", D3D12Error(status)};
-                D3D12_HEAP_PROPERTIES memory{};
-                memory.Type = D3D12_HEAP_TYPE_READBACK;
-                D3D12_RESOURCE_DESC buffer{};
-                buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-                buffer.Width     = uint64_t(count) * sizeof(uint64_t);
-                buffer.Height = buffer.DepthOrArraySize = buffer.MipLevels = 1;
-                buffer.SampleDesc.Count                                    = 1;
-                buffer.Layout                                              = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-                status = device.GetNativeHandle()->CreateCommittedResource(&memory, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST,
-                                                                           nullptr, IID_PPV_ARGS(&readback));
-                if (FAILED(status))
-                    return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Timestamp readback creation failed", D3D12Error(status)};
+                const UINT count = 2 + 2 * static_cast<UINT>(passes.size());
+                if (!slot.heap || !slot.readback || slot.capacity < count) {
+                    const UINT                  allocated = std::max<UINT>(count, 64u);
+                    const D3D12_QUERY_HEAP_DESC query{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, allocated, 0};
+                    ComPtr<ID3D12QueryHeap>     newHeap;
+                    auto                        status = device.GetNativeHandle()->CreateQueryHeap(&query, IID_PPV_ARGS(&newHeap));
+                    if (FAILED(status))
+                        return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Timestamp heap creation failed", D3D12Error(status)};
+                    D3D12_HEAP_PROPERTIES memory{};
+                    memory.Type = D3D12_HEAP_TYPE_READBACK;
+                    D3D12_RESOURCE_DESC buffer{};
+                    buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                    buffer.Width     = uint64_t(allocated) * sizeof(uint64_t);
+                    buffer.Height = buffer.DepthOrArraySize = buffer.MipLevels = 1;
+                    buffer.SampleDesc.Count                                    = 1;
+                    buffer.Layout                                              = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                    ComPtr<ID3D12Resource> newReadback;
+                    status = device.GetNativeHandle()->CreateCommittedResource(&memory, D3D12_HEAP_FLAG_NONE, &buffer,
+                                                                               D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&newReadback));
+                    if (FAILED(status))
+                        return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Timestamp readback creation failed", D3D12Error(status)};
+                    slot.heap     = std::move(newHeap);
+                    slot.readback = std::move(newReadback);
+                    slot.capacity = allocated;
+                }
+                heap     = slot.heap;
+                readback = slot.readback;
                 for (const auto pass : plan.livePasses) {
                     if (const auto *raster = std::get_if<FrameRasterPass>(&passes[pass])) {
                         profile.intervals.push_back({pass, raster->profileLabel.empty() ? "raster" : raster->profileLabel, 0});
@@ -60,9 +66,10 @@ namespace sky::aurora {
                         plan.encoder->profilePasses.push_back(pass);
                     }
                 }
+                const uint64_t bufferWidth    = uint64_t(slot.capacity) * sizeof(uint64_t);
                 profile.transientPoolBytes    = device.GetTransientPool().GetStats().bytes;
-                profile.queryBytes            = 2 * buffer.Width;
-                readbackBytes                 = buffer.Width;
+                profile.queryBytes            = 2 * bufferWidth;
+                readbackBytes                 = uint64_t(count) * sizeof(uint64_t);
                 plan.encoder->profileHeap     = heap.Get();
                 plan.encoder->profileReadback = readback.Get();
                 return {};
@@ -92,50 +99,47 @@ namespace sky::aurora {
             FrameGpuProfile         profile;
         };
     } // namespace
-    struct D3D12DeviceFrameContext::EncodingSession {
-        EncodingTicket                         ticket;
-        std::shared_ptr<D3D12CompiledFrame>    plan;
-        TaskDispatcher                         dispatcher;
-        std::future<DispatchState>             completion;
-        std::vector<CommandBuffer *>           fragments;
-        std::vector<std::optional<FrameError>> errors;
-        std::atomic_bool                       cancelled{false};
-        std::shared_ptr<D3D12Profile>          profile;
-    };
+    struct D3D12DeviceFrameContext::EncodingSession : FrameEncodingBatch<D3D12CompiledFrame, CommandBuffer *, D3D12Profile> {};
     struct D3D12DeviceFrameContext::State {
         struct Descriptors {
             ComPtr<ID3D12DescriptorHeap> heap;
             uint32_t                     cursor = 0;
         };
-        FrameAllocationLimits                     limits;
-        std::vector<std::array<Descriptors, 4>>   descriptors;
-        std::vector<std::vector<WorkerPartition>> partitions;
-        std::unique_ptr<ThreadPool>               pool;
-        std::unique_ptr<EncodingSession>          session;
-        uint32_t                                  maxRecordings = 0;
-        bool                                      gpuProfiling  = false;
-        const BackendCompiledFrame               *issuedPlan    = nullptr;
-        CompiledFrameIdentity                     issuedIdentity;
-        bool Encode(D3D12Device &device, EncodingSession &batch, uint32_t task, uint32_t worker, bool serial = false)
+        struct CompileCheckpoint {
+            uint64_t                scratch = 0;
+            std::array<uint32_t, 4> descriptors{};
+        };
+        FrameAllocationLimits                                                      limits;
+        std::vector<std::array<Descriptors, 4>>                                    descriptors;
+        std::vector<D3D12QuerySlot>                                                querySlots;
+        uint64_t                                                                   timestampFrequency = 0;
+        CompileCheckpoint                                                          checkpoint;
+        std::vector<std::vector<WorkerPartition<D3D12CommandPool, D3D12CommandBuffer *>>> partitions;
+        std::vector<WorkerPartition<D3D12CommandPool, D3D12CommandBuffer *>>              coordinatorPartitions;
+        std::unique_ptr<ThreadPool>                                                       pool;
+        std::unique_ptr<EncodingSession>                                                  session;
+        uint32_t                                                                          maxRecordings = 0;
+        bool                                                                              gpuProfiling  = false;
+        bool Encode(D3D12Device &device, EncodingSession &batch, uint32_t batchIndex, uint32_t worker, bool serial = false)
         {
             if (batch.cancelled.load(std::memory_order_acquire))
                 return true;
             const auto &lease     = batch.ticket.frame.lease;
-            auto       &partition = partitions[lease.slot][worker];
+            auto       &partition = serial ? coordinatorPartitions[lease.slot] : partitions[lease.slot][worker];
             auto        fail      = [&](GpuError error) {
-                batch.errors[task] = FrameError{FrameErrorCode::ENCODE_FAILED, {}, error};
+                batch.errors[batchIndex] = FrameError{FrameErrorCode::ENCODE_FAILED, {}, error};
                 return false;
             };
-            // Only the actual worker resets its partition, after the previous lease retired.
-            if (partition.generation != lease.generation) {
+            // Each encoding session gets a monotonic sessionId so same-lease retries reset worker pools cleanly.
+            if (partition.sessionId != batch.ticket.sessionId) {
                 const auto reset = partition.pool->TryReset();
                 if (!reset.Succeeded())
                     return fail(reset.error);
-                partition.generation = lease.generation;
-                partition.issued     = 0;
+                partition.sessionId = batch.ticket.sessionId;
+                partition.issued    = 0;
             }
-            auto      &encoder = *batch.plan->encoder;
-            const auto ordinal = partition.issued;
+            const auto &encoder = *batch.plan->encoder;
+            const auto  ordinal = partition.issued;
             if (ordinal == partition.commands.size()) {
                 auto allocation = partition.pool->AllocateChecked(encoder.requiresDepthResolve);
                 if (const auto *error = std::get_if<GpuError>(&allocation))
@@ -147,20 +151,21 @@ namespace sky::aurora {
             const auto begun   = command->BeginAfterPoolReset(encoder.requiresDepthResolve);
             if (FAILED(begun))
                 return fail(D3D12Error(begun));
+            std::optional<FrameError> customError;
             if (serial)
-                for (uint32_t i = 0; i < encoder.tasks.size(); ++i)
-                    encoder.Encode(device.GetFunctions(), *command, command->GetNativeHandle(), i, command->GetNativeHandle1());
+                customError = encoder.EncodeSerial(device.GetFunctions(), *command, command->GetNativeHandle(), command->GetNativeHandle1());
             else
-                encoder.Encode(device.GetFunctions(), *command, command->GetNativeHandle(), task, command->GetNativeHandle1());
+                encoder.EncodeParallelBatch(device.GetFunctions(), command->GetNativeHandle(), command->GetNativeHandle1(),
+                                            encoder.batches[batchIndex]);
             const auto ended = command->EndChecked();
-            if (encoder.encodeError && (SUCCEEDED(ended) || encoder.encodeError->code == FrameErrorCode::DEVICE_LOST ||
-                                        encoder.encodeError->cause.code == GpuErrorCode::DEVICE_LOST)) {
-                batch.errors[task] = *encoder.encodeError;
+            if (customError && (SUCCEEDED(ended) || customError->code == FrameErrorCode::DEVICE_LOST ||
+                                customError->cause.code == GpuErrorCode::DEVICE_LOST)) {
+                batch.errors[batchIndex] = std::move(*customError);
                 return false;
             }
             if (FAILED(ended))
                 return fail(D3D12Error(ended));
-            batch.fragments[task] = command;
+            batch.fragments[batchIndex] = command;
             return true;
         }
     };
@@ -175,7 +180,7 @@ namespace sky::aurora {
             state->pool->WaitIdle();
         state->session.reset();
         // Worker command storage outlives every CPU borrower and submitted GPU use.
-        if (!state->partitions.empty())
+        if (!state->partitions.empty() || !state->coordinatorPartitions.empty())
             device->GetQueue(QueueType::GRAPHICS)->WaitIdle();
     }
     bool D3D12DeviceFrameContext::InitBackend(const DeviceFrameContextInitInfo &info)
@@ -186,19 +191,36 @@ namespace sky::aurora {
             info.allocations.resourceDescriptors > D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_1)
             return false;
         state->descriptors.resize(info.inflightNum);
+        if (info.gpuProfiling)
+            state->querySlots.resize(info.inflightNum);
         state->maxRecordings = info.maxRecordingsPerSlot;
-        state->partitions.resize(info.inflightNum);
-        for (auto &slot : state->partitions) {
-            slot.resize(info.parallelNum);
-            for (auto &partition : slot) {
-                partition.pool = std::make_unique<D3D12CommandPool>(*device, D3D12_COMMAND_LIST_TYPE_DIRECT);
-                if (!partition.pool->Init())
-                    return false;
-            }
+        state->coordinatorPartitions.resize(info.inflightNum);
+        for (auto &partition : state->coordinatorPartitions) {
+            partition.pool = std::make_unique<D3D12CommandPool>(*device, D3D12_COMMAND_LIST_TYPE_DIRECT, true);
+            if (!partition.pool->Init())
+                return false;
         }
-        if (info.parallelNum > 1)
-            state->pool = std::make_unique<ThreadPool>(info.parallelNum, [](uint32_t index) { return new D3D12EncodeWorker(index); });
+        if (info.parallelNum > 1) {
+            state->partitions.resize(info.inflightNum);
+            for (auto &slot : state->partitions) {
+                slot.resize(info.parallelNum);
+                for (auto &partition : slot) {
+                    partition.pool = std::make_unique<D3D12CommandPool>(*device, D3D12_COMMAND_LIST_TYPE_DIRECT, true);
+                    if (!partition.pool->Init())
+                        return false;
+                }
+            }
+            state->pool = std::make_unique<ThreadPool>(info.parallelNum, [](uint32_t index) { return new FrameEncodeWorker(index); });
+        }
         return true;
+    }
+    uint32_t D3D12DeviceFrameContext::GetParallelWorkerCount() const noexcept
+    {
+        return state->pool ? state->pool->GetThreadCount() : 1u;
+    }
+    uint32_t D3D12DeviceFrameContext::GetMaxRecordings() const noexcept
+    {
+        return state->maxRecordings;
     }
     FrameBufferStorageResult D3D12DeviceFrameContext::CreateFrameBuffer(const Buffer::Descriptor &desc)
     {
@@ -264,56 +286,46 @@ namespace sky::aurora {
         return result;
     }
 
-    FrameCompileResult D3D12DeviceFrameContext::Compile(const DeviceFrameLease &lease, std::shared_ptr<const FrozenFrameGraph> graph)
+    void D3D12DeviceFrameContext::BeginCompileTransaction(const DeviceFrameLease &lease) noexcept
     {
-        auto valid = ValidateCompileLease(lease);
-        if (auto *error = std::get_if<FrameError>(&valid))
-            return std::move(*error);
-        if (!graph)
-            return FrameError{FrameErrorCode::INVALID_ARGUMENT};
-        const auto              scratchCursor = GetScratchCursor(lease);
-        std::array<uint32_t, 4> cursors;
-        for (uint32_t i = 0; i < cursors.size(); ++i)
-            cursors[i] = state->descriptors[lease.slot][i].cursor;
-        auto rollback = [&] {
-            RestoreScratchCursor(lease, scratchCursor);
-            for (uint32_t i = 0; i < cursors.size(); ++i)
-                state->descriptors[lease.slot][i].cursor = cursors[i];
-        };
+        state->checkpoint.scratch = GetScratchCursor(lease);
+        for (uint32_t i = 0; i < state->checkpoint.descriptors.size(); ++i)
+            state->checkpoint.descriptors[i] = state->descriptors[lease.slot][i].cursor;
+    }
+    std::optional<FrameError> D3D12DeviceFrameContext::RollbackCompileTransaction(const DeviceFrameLease &lease) noexcept
+    {
+        RestoreScratchCursor(lease, state->checkpoint.scratch);
+        for (uint32_t i = 0; i < state->checkpoint.descriptors.size(); ++i)
+            state->descriptors[lease.slot][i].cursor = state->checkpoint.descriptors[i];
+        return {};
+    }
+    BackendCompileResult D3D12DeviceFrameContext::CompileGraph(const DeviceFrameLease &lease, std::shared_ptr<const FrozenFrameGraph> graph)
+    {
         D3D12FrameCompiler compiler(*device, *this, lease);
         auto               result = compiler.Compile(std::move(graph));
-        if (auto *error = std::get_if<FrameError>(&result)) {
-            rollback();
-            ObserveFailure(*error);
+        if (auto *error = std::get_if<FrameError>(&result))
             return std::move(*error);
-        }
-        if (std::holds_alternative<FrameNoWork>(result)) {
-            rollback();
+        if (std::holds_alternative<FrameNoWork>(result))
             return FrameNoWork{};
-        }
-        auto plan     = std::move(std::get<std::unique_ptr<D3D12CompiledFrame>>(result));
-        auto reserved = ReservePlan(lease, *plan->graph, plan->resources, plan->finalImageContents);
-        if (auto *error = std::get_if<FrameError>(&reserved)) {
-            rollback();
-            return std::move(*error);
-        }
-        plan->reservation     = std::move(std::get<FramePlanLease>(reserved));
-        state->issuedPlan     = plan.get();
-        state->issuedIdentity = plan->GetIdentity();
-        return std::unique_ptr<BackendCompiledFrame>(std::move(plan));
+        auto  plan = std::move(std::get<std::unique_ptr<D3D12CompiledFrame>>(result));
+        auto *raw  = plan.get();
+        return BackendCompilePlan{std::move(plan), raw->graph.get(), &raw->resources, raw->finalImageContents, &raw->reservation};
     }
     FrameRecordResult D3D12DeviceFrameContext::Finish(EncodingSession &batch)
     {
         FrameRecordingInputs inputs;
+        auto payload    = std::make_shared<FrameGpuPayload<D3D12FrameEncoder>>(std::move(batch.plan->resources), std::move(batch.plan->encoder));
         inputs.profile  = std::move(batch.profile);
         inputs.commands = std::move(batch.fragments);
-        inputs.payload  = std::make_shared<FrameGpuPayload<D3D12FrameEncoder>>(std::move(batch.plan->resources), std::move(batch.plan->encoder));
+        inputs.onAccepted      = [payload]() { payload->resources.CommitNativeStates(); };
+        inputs.onIndeterminate = [payload]() { payload->resources.InvalidateNativeStates(); };
+        inputs.payload    = std::move(payload);
         inputs.receipt  = {std::move(batch.plan->graph), std::move(batch.plan->livePasses)};
         return FinishPlanRecording(batch.plan->reservation, std::move(inputs));
     }
     FrameDispatchResult D3D12DeviceFrameContext::Dispatch(std::unique_ptr<BackendCompiledFrame> &compiled)
     {
-        if (!compiled || compiled.get() != state->issuedPlan || compiled->GetIdentity() != state->issuedIdentity)
+        if (!MatchesIssuedPlan(compiled))
             return FrameError{FrameErrorCode::WRONG_CONTEXT};
         auto *plan    = static_cast<D3D12CompiledFrame *>(compiled.get());
         auto  started = BeginEncoding(plan->reservation);
@@ -322,74 +334,57 @@ namespace sky::aurora {
         auto batch    = std::make_unique<EncodingSession>();
         batch->ticket = std::get<EncodingTicket>(started);
         batch->plan.reset(static_cast<D3D12CompiledFrame *>(compiled.release()));
-        state->issuedPlan = nullptr;
+        ClearIssuedPlan();
         const auto ticket = batch->ticket;
         if (state->gpuProfiling) {
             batch->profile = std::make_shared<D3D12Profile>();
-            if (auto error = batch->profile->Init(*device, *batch->plan)) {
+            if (auto error = batch->profile->Init(*device, state->querySlots[ticket.frame.lease.slot], state->timestampFrequency, *batch->plan)) {
                 PublishEncoding(ticket, *error);
                 return ticket;
             }
         }
-        const bool   serial = !state->pool || plan->coordinatorOnly;
-        const size_t count  = serial ? 1 : plan->encoder->tasks.size();
-        const auto   budget =
-            state->pool ? std::min<uint64_t>(state->maxRecordings, uint64_t{state->pool->GetThreadCount()} * ThreadPool::GetLocalQueueCapacity())
-                          : state->maxRecordings;
-        if (count > budget) {
-            PublishEncoding(ticket, FrameError{FrameErrorCode::OUT_OF_MEMORY, "DX12 encode task/recording budget exceeded"});
-            return ticket;
-        }
-        batch->fragments.resize(count);
-        batch->errors.resize(count);
+        const bool serial = !state->pool || plan->coordinatorOnly || plan->encoder->batches.size() <= 1;
         if (serial) {
+            if (1 > state->maxRecordings) {
+                PublishEncoding(ticket, FrameError{FrameErrorCode::OUT_OF_MEMORY, "DX12 encode task/recording budget exceeded"});
+                return ticket;
+            }
+            batch->fragments.resize(1);
+            batch->errors.resize(1);
             if (!state->Encode(*device, *batch, 0, 0, true))
                 PublishEncoding(ticket, std::move(*batch->errors[0]));
             else
                 PublishEncoding(ticket, Finish(*batch));
             return ticket;
         }
-        for (uint32_t i = 0; i < count; ++i)
-            batch->dispatcher.CreateCheckedTask([this, ptr = batch.get(), i](ThreadContext &thread) {
-                return state->Encode(*device, *ptr, i, static_cast<D3D12EncodeWorker &>(thread).index);
-            });
-        auto dispatched = batch->dispatcher.Submit(*state->pool);
-        if (!dispatched.Accepted()) {
-            PublishEncoding(ticket, FrameError{FrameErrorCode::ENCODE_FAILED, "DX12 dispatcher rejected the batch"});
+        if (auto error = DispatchParallelBatch(*state->pool, state->maxRecordings, batch, plan->encoder->batches.size(), GetEncodingWakeup(),
+                                               "DX12 encode task/recording budget exceeded", "DX12 dispatcher rejected the batch",
+                                               [this](EncodingSession &session, uint32_t batchIndex, uint32_t worker) {
+                                                   return state->Encode(*device, session, batchIndex, worker);
+                                               })) {
+            PublishEncoding(ticket, std::move(*error));
             return ticket;
         }
-        batch->completion = std::move(dispatched.completion);
-        state->session    = std::move(batch);
+        state->session = std::move(batch);
         return ticket;
     }
     FrameCollectResult D3D12DeviceFrameContext::TryCollect(const EncodingTicket &ticket)
     {
-        if (state->session && state->session->ticket == ticket) {
-            if (state->session->completion.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
-                return FramePending{};
-            auto       session   = std::move(state->session);
-            const auto completed = session->completion.get();
-            if (auto *error = FindEncodingFailure(session->errors))
-                PublishEncoding(ticket, std::move(*error));
-            else if (completed != DispatchState::SUCCEEDED)
-                PublishEncoding(ticket, FrameError{FrameErrorCode::ENCODE_FAILED});
-            else if (session->cancelled.load(std::memory_order_acquire))
-                PublishCancelledEncoding(ticket);
-            else
-                PublishEncoding(ticket, Finish(*session));
-        }
+        if (PollParallelBatch(
+                state->session, ticket, [this](EncodingSession &session) { return Finish(session); },
+                [this](const EncodingTicket &t, FrameRecordResult r) { PublishEncoding(t, std::move(r)); },
+                [this](const EncodingTicket &t) { PublishCancelledEncoding(t); }))
+            return FramePending{};
         return BackendFrameContext::TryCollect(ticket);
     }
     FrameOperationResult D3D12DeviceFrameContext::Cancel(const EncodingTicket &ticket)
     {
+        if (auto valid = ValidateCancelTicket(ticket); std::holds_alternative<FrameError>(valid))
+            return valid;
         if (state->session && state->session->ticket == ticket) {
             state->session->cancelled.store(true, std::memory_order_release);
             return FrameOperationComplete{};
         }
         return BackendFrameContext::Cancel(ticket);
-    }
-    void D3D12DeviceFrameContext::SelectDirectSlot(uint32_t slot) noexcept
-    {
-        device->GetDescriptorAllocator()->BeginFrame(slot);
     }
 } // namespace sky::aurora

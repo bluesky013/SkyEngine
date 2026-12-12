@@ -178,15 +178,7 @@ namespace {
         }
         FrameOperationResult Raster(FrameRasterPass pass) override
         {
-            if (observeMotion) {
-                passes.push_back(std::move(pass));
-                return FrameOperationComplete{};
-            }
-            return Unexpected();
-        }
-        FrameOperationResult Fullscreen(FrameRasterPass pass) override
-        {
-            if (observeStatistics) {
+            if (observeMotion || observeStatistics) {
                 passes.push_back(std::move(pass));
                 return FrameOperationComplete{};
             }

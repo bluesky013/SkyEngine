@@ -1204,7 +1204,7 @@ TEST_P(VulkanFrameCompilerFixture, ParallelFragmentsOverlapAndMatchSerialAcrossT
     probe.gateBegin    = true;
     probe.reverseFirst = true;
     std::array<BufferPtr, 2>    outputs;
-    const std::vector<uint32_t> order{0, 32, 64, 65, 66, 67, 68, 69};
+    const std::vector<uint32_t> order{0, 32, 64};
     for (uint32_t frame = 0; frame < 2; ++frame) {
         auto [graph, buffer] = FragmentGraph();
         outputs[frame]       = std::move(buffer);
@@ -1524,7 +1524,7 @@ TEST_P(VulkanFrameCompilerFixture, WrongTicketsAndLateCancellationCannotConsumeA
     probe.Release();
     {
         std::unique_lock lock(probe.mutex);
-        ASSERT_TRUE(probe.changed.wait_for(lock, 5s, [&] { return probe.finished == 8; }));
+        ASSERT_TRUE(probe.changed.wait_for(lock, 5s, [&] { return probe.finished == 3; }));
     }
     EXPECT_FALSE(weak.expired());
     EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->Cancel(ticket)));
@@ -1609,7 +1609,7 @@ TEST_P(VulkanFrameCompilerFixture, ParallelRecordingSurvivesRejectedSubmitAndRet
     EXPECT_TRUE(std::holds_alternative<FrameBusy>(context->TryBeginSlot()));
     EXPECT_FALSE(weak.expired());
     EXPECT_EQ(probe.primaryBegins, 1u);
-    EXPECT_EQ(probe.arrivals, 8u);
+    EXPECT_EQ(probe.arrivals, 3u);
     EXPECT_EQ(probe.submitCalls, 2u);
     probe.queryResult = VK_SUCCESS;
     AwaitCompletions(1);
@@ -1728,32 +1728,139 @@ TEST_P(VulkanFrameCompilerFixture, TeardownDrainsWorkersBeforeDestroyingPools)
     destruction.get();
     EXPECT_TRUE(weak.expired());
     EXPECT_TRUE(probe.idleComplete);
-    EXPECT_EQ(probe.poolsDestroyed, 3u);
+    EXPECT_EQ(probe.poolsDestroyed, 2u);
     EXPECT_EQ(native.pipelinesDestroyed, !device->IsDynamicRenderingEnabled() ? 7u : 2u);
     EXPECT_EQ(probe.primaryBegins, 0u);
     EXPECT_EQ(probe.submitCalls, 0u);
 }
 
-TEST_P(VulkanFrameCompilerFixture, ParallelBudgetFailureDoesNotStartWorkersOrProducePartialFrame)
+TEST_P(VulkanFrameCompilerFixture, AdaptiveChunkingScalesWithinTightBudgetAndLargeDrawScenes)
 {
-    context.reset(device->CreateFrameContext({2, 2, 95, 2}));
+    // Tight budget=2 scales Pass 0 into 2 secondary chunks and executes small passes inline instead of failing with OOM.
+    {
+        context.reset(device->CreateFrameContext({2, 2, 95, 2}));
+        ASSERT_TRUE(context);
+        RecordingProbe probe(*device);
+        Finally        cleanup{[&] { context.reset(); }};
+        auto [graph, buffer] = FragmentGraph();
+        Execute(graph, [](const VulkanCompiledFrame &plan) {
+            EXPECT_EQ(plan.encodeTasks.size(), 2u);
+        });
+        EXPECT_EQ(probe.primaryBegins, 1u);
+        EXPECT_EQ(probe.arrivals, 2u);
+        const auto *pixels = buffer->Map();
+        ASSERT_TRUE(pixels);
+        EXPECT_EQ(pixels[0], 0u);
+        EXPECT_EQ(pixels[1], 255u);
+        EXPECT_EQ(pixels[4 * 4], 255u);
+        EXPECT_EQ(pixels[4 * 4 + 1], 0u);
+        buffer->UnMap();
+    }
+    // Budget=1 executes completely inline in the primary command buffer with zero worker secondary arrivals.
+    {
+        context.reset(device->CreateFrameContext({1, 2, 96, 1}));
+        ASSERT_TRUE(context);
+        RecordingProbe probe(*device);
+        Finally        cleanup{[&] { context.reset(); }};
+        auto [graph, buffer] = FragmentGraph();
+        Execute(graph, [](const VulkanCompiledFrame &plan) {
+            EXPECT_TRUE(plan.encodeTasks.empty());
+        });
+        EXPECT_EQ(probe.primaryBegins, 1u);
+        EXPECT_EQ(probe.arrivals, 0u);
+    }
+    // Large draw scene exceeding fixed 32-draw chunk cap scales cleanly within budget=4.
+    {
+        context.reset(device->CreateFrameContext({1, 2, 97, 4}));
+        ASSERT_TRUE(context);
+        RecordingProbe probe(*device);
+        Finally        cleanup{[&] { context.reset(); }};
+        FrameGraphBuilder builder;
+        const auto        image = std::get<GraphImageHandle>(builder.Import(ImageOf()));
+        const auto        red = ShaderOf(), green = ShaderOf(true);
+        FrameRasterPass   heavy;
+        heavy.color = image;
+        for (uint32_t i = 0; i < 320; ++i)
+            heavy.draws.push_back({i == 319 ? green : red, {}, {3, 1, 0, i}, {}});
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(heavy))));
+        for (uint32_t i = 0; i < 5; ++i) {
+            FrameRasterPass tiny;
+            tiny.color = image;
+            tiny.load  = LoadOp::LOAD;
+            tiny.draws.push_back({i == 4 ? red : green, {}, {3, 1, 0, 320 + i}, {{4, 0}, {4, 8}}});
+            ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(tiny))));
+        }
+        auto readback = Readback(builder, image);
+        Execute(std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze()), [](const VulkanCompiledFrame &plan) {
+            EXPECT_LE(plan.encodeTasks.size(), 4u);
+            EXPECT_GE(plan.encodeTasks.size(), 2u);
+        });
+        EXPECT_LE(probe.arrivals, 4u);
+        EXPECT_GE(probe.arrivals, 2u);
+        const auto *pixels = readback->Map();
+        ASSERT_TRUE(pixels);
+        EXPECT_EQ(pixels[0], 0u);
+        EXPECT_EQ(pixels[1], 255u);
+        EXPECT_EQ(pixels[4 * 4], 255u);
+        EXPECT_EQ(pixels[4 * 4 + 1], 0u);
+        readback->UnMap();
+    }
+}
+
+TEST_P(VulkanFrameCompilerFixture, SmallFrameUsesInlineFastPathAndWorkerPoolsAreTransientWithWakeup)
+{
+    std::vector<VkCommandPoolCreateFlags> createdPoolFlags;
+    auto                                 &fn          = const_cast<VulkanDeviceFunctions &>(device->GetDeviceFn());
+    const auto                            savedCreate = fn.vkCreateCommandPool;
+    static std::vector<VkCommandPoolCreateFlags> *capturedFlags = nullptr;
+    static PFN_vkCreateCommandPool                savedFn       = nullptr;
+    capturedFlags                                               = &createdPoolFlags;
+    savedFn                                                     = savedCreate;
+    fn.vkCreateCommandPool = [](VkDevice dev, const VkCommandPoolCreateInfo *info, const VkAllocationCallbacks *alloc, VkCommandPool *pool) {
+        capturedFlags->push_back(info->flags);
+        return savedFn(dev, info, alloc, pool);
+    };
+    context.reset(device->CreateFrameContext({1, 2, 108, 16}));
+    fn.vkCreateCommandPool = savedCreate;
+    capturedFlags          = nullptr;
+    savedFn                = nullptr;
     ASSERT_TRUE(context);
+    ASSERT_EQ(createdPoolFlags.size(), 2u);
+    for (const auto flags : createdPoolFlags) {
+        EXPECT_TRUE(flags & VK_COMMAND_POOL_CREATE_TRANSIENT_BIT);
+        EXPECT_FALSE(flags & VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT);
+    }
+
     RecordingProbe probe(*device);
     Finally        cleanup{[&] { context.reset(); }};
+    // Small pass executes inline on primary without spawning secondary worker tasks.
+    Execute(ClearGraph(), [](const VulkanCompiledFrame &plan) {
+        EXPECT_TRUE(plan.encodeTasks.empty());
+    });
+    EXPECT_EQ(probe.arrivals, 0u);
+
+    // Parallel pass invokes the completion wakeup immediately once workers drain.
+    std::promise<void>   woken;
+    auto                 wokenFuture = woken.get_future();
+    std::atomic_uint32_t wakeupCount{0};
+    context->SetEncodingWakeup([&]() {
+        if (wakeupCount.fetch_add(1, std::memory_order_relaxed) == 0)
+            woken.set_value();
+    });
     auto [graph, buffer] = FragmentGraph();
-    const auto lease     = Begin();
-    auto       compiled  = context->Compile(lease, graph);
+    auto compiled        = context->Compile(Begin(), graph);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
     auto plan       = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
     auto dispatched = context->Dispatch(plan);
     ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
-    auto collected = AwaitEncoding(*context, std::get<EncodingTicket>(dispatched));
-    ASSERT_TRUE(std::holds_alternative<EncodingFailed>(collected));
-    EXPECT_EQ(std::get<EncodingFailed>(collected).error.code, FrameErrorCode::OUT_OF_MEMORY);
-    EXPECT_EQ(probe.primaryBegins, 0u);
-    EXPECT_EQ(probe.arrivals, 0u);
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
-    Execute(ClearGraph());
+    const auto ticket = std::get<EncodingTicket>(dispatched);
+    ASSERT_EQ(wokenFuture.wait_for(5s), std::future_status::ready);
+    EXPECT_EQ(wakeupCount.load(), 1u);
+    auto collected = context->TryCollect(ticket);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
+    auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
+    AwaitCompletions(1);
 }
 
 TEST_P(VulkanFrameCompilerFixture, CompatiblePassesFuseAndMatchSplitReference)
@@ -2091,6 +2198,48 @@ TEST_P(VulkanFrameCompilerFixture, DeviceLostDuringCompilationClosesContext)
     EXPECT_TRUE(std::holds_alternative<FrameError>(context->Compile(lease, graph)));
     EXPECT_TRUE(std::holds_alternative<FrameError>(context->TryBeginSlot()));
     EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
+}
+
+TEST_P(VulkanFrameCompilerFixture, SameLeaseCancelAndRetryAndRenderPassEvictionReusePso)
+{
+    NativeProbe probe(*device);
+    context.reset(device->CreateFrameContext({2, 2, 107, 16}));
+    ASSERT_TRUE(context);
+    auto [graph, readback] = FragmentGraph();
+    const auto lease       = Begin();
+    for (uint32_t retry = 0; retry < 6; ++retry) {
+        auto compiled = context->Compile(lease, graph);
+        ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled)) << retry;
+        auto plan       = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
+        auto dispatched = context->Dispatch(plan);
+        ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched)) << retry;
+        const auto ticket = std::get<EncodingTicket>(dispatched);
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(context->Cancel(ticket))) << retry;
+        auto collected = AwaitEncoding(*context, ticket);
+        ASSERT_TRUE(std::holds_alternative<EncodingCancelled>(collected)) << retry;
+    }
+    auto compiled = context->Compile(lease, graph);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
+    auto plan       = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
+    auto dispatched = context->Dispatch(plan);
+    ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
+    auto collected = AwaitEncoding(*context, std::get<EncodingTicket>(dispatched));
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
+    auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
+    AwaitCompletions(1);
+
+    if (!device->IsDynamicRenderingEnabled()) {
+        // Evicting only the RenderPass cache and recompiling must reuse the cached PSO via canonical content identity.
+        probe.renderPassPipelines = 0;
+        device->GetRenderPassCache().Clear();
+        const auto nextLease  = Begin();
+        auto       recompiled = context->Compile(nextLease, graph);
+        ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(recompiled));
+        EXPECT_EQ(probe.renderPassPipelines, 0u);
+        std::get<std::unique_ptr<BackendCompiledFrame>>(recompiled).reset();
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(nextLease)));
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(VulkanModes, VulkanFrameCompilerFixture, testing::Values(TestVulkanMode::DYNAMIC_RENDERING, TestVulkanMode::RENDER_PASS));

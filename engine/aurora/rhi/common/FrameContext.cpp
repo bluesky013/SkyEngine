@@ -68,10 +68,90 @@ namespace sky::aurora {
             std::shared_ptr<const void>                  synchronizationOwner;
             std::shared_ptr<const uint8_t>               borrower;
             std::shared_ptr<const FrameStateChanges>     states;
+            std::function<void()>                        onAccepted;
+            std::function<void()>                        onIndeterminate;
         };
         enum class SlotPhase { IDLE, RECORDING, SUBMITTED, QUARANTINED };
-        enum class Protocol { EXPLICIT, DIRECT };
+
+        class RingDirectFrameContext final : public DirectFrameContext {
+        public:
+            RingDirectFrameContext(Queue *queue, std::vector<FencePtr> fences, std::function<void(uint32_t)> onBeginSlot)
+                : queue(queue), fences(std::move(fences)), onBeginSlot(std::move(onBeginSlot))
+            {
+            }
+            ~RingDirectFrameContext() override
+            {
+                if (queue)
+                    queue->WaitIdle();
+            }
+            DirectFrameBeginResult TryBeginFrame() noexcept override
+            {
+                auto *fence = GetFrameFence();
+                if (!fence || recording)
+                    return Error(FrameErrorCode::INVALID_STATE);
+                const auto queried = fence->Query();
+                if (queried.status == FenceStatus::PENDING)
+                    return FrameBusy{};
+                if (queried.status != FenceStatus::SIGNALED) {
+                    terminal = true;
+                    return Error(queried.error.code == GpuErrorCode::DEVICE_LOST ? FrameErrorCode::DEVICE_LOST : FrameErrorCode::INVALID_STATE,
+                                 queried.error);
+                }
+                const auto reset = fence->TryReset();
+                if (!reset.Succeeded()) {
+                    terminal = true;
+                    return Error(reset.error.code == GpuErrorCode::DEVICE_LOST ? FrameErrorCode::DEVICE_LOST : FrameErrorCode::INVALID_STATE,
+                                 reset.error);
+                }
+                if (onBeginSlot)
+                    onBeginSlot(slot);
+                recording = true;
+                return FrameOperationComplete{};
+            }
+            FrameOperationResult EndFrame() noexcept override
+            {
+                if (terminal || !recording || fences.empty())
+                    return Error(FrameErrorCode::INVALID_STATE);
+                recording = false;
+                slot      = (slot + 1) % static_cast<uint32_t>(fences.size());
+                return FrameOperationComplete{};
+            }
+            Fence *GetFrameFence() const noexcept override
+            {
+                if (terminal || fences.empty())
+                    return nullptr;
+                return fences[slot].Get();
+            }
+
+        private:
+            Queue                        *queue = nullptr;
+            std::vector<FencePtr>         fences;
+            std::function<void(uint32_t)> onBeginSlot;
+            uint32_t                      slot      = 0;
+            bool                          recording = false;
+            bool                          terminal  = false;
+        };
     } // namespace
+
+    DirectFrameContext *CreateRingDirectFrameContext(Device                           *device,
+                                                     const DeviceFrameContextInitInfo &info,
+                                                     std::function<void(uint32_t)>     onBeginSlot) noexcept
+    {
+        if (!device || !info.inflightNum)
+            return nullptr;
+        Queue *queue = device->GetQueue(QueueType::GRAPHICS);
+        if (!queue)
+            return nullptr;
+        std::vector<FencePtr> fences;
+        fences.reserve(info.inflightNum);
+        for (uint32_t i = 0; i < info.inflightNum; ++i) {
+            auto fence = device->CreateFence({true});
+            if (!fence)
+                return nullptr;
+            fences.push_back(std::move(fence));
+        }
+        return new RingDirectFrameContext(queue, std::move(fences), std::move(onBeginSlot));
+    }
 
     FrameError *FindEncodingFailure(std::span<std::optional<FrameError>> errors) noexcept
     {
@@ -116,8 +196,10 @@ namespace sky::aurora {
             std::unique_ptr<RecordedFrame> retained;
             const RecordedFrame           *issuedRecording = nullptr;
             std::optional<EncodingTicket>  ticket;
-            FrameCollectResult             encoded  = FramePending{};
-            bool                           reported = false;
+            FrameCollectResult             encoded        = FramePending{};
+            bool                           reported       = false;
+            bool                           usedForPlan    = false;
+            bool                           needsPoolReset = false;
         };
         std::optional<FrameError> Validate(const DeviceFrameLease &lease) const noexcept
         {
@@ -125,7 +207,7 @@ namespace sky::aurora {
                 return Error(FrameErrorCode::WRONG_CONTEXT);
             if (lease.slot >= slots.size() || lease.generation == 0 || slots[lease.slot].generation != lease.generation)
                 return Error(FrameErrorCode::STALE_LEASE);
-            if (protocol != Protocol::EXPLICIT || active != lease.slot || slots[lease.slot].phase != SlotPhase::RECORDING)
+            if (active != lease.slot || slots[lease.slot].phase != SlotPhase::RECORDING)
                 return Error(FrameErrorCode::INVALID_STATE);
             return {};
         }
@@ -139,12 +221,12 @@ namespace sky::aurora {
         };
         bool CanChangeTracking() const noexcept
         {
-            if (terminal || protocol == Protocol::DIRECT)
+            if (terminal)
                 return false;
             if (active == UINT32_MAX)
                 return true;
             const auto &slot = slots[active];
-            return !slot.issued && !slot.ticket && slot.borrower.expired();
+            return (!slot.issued || slot.usedForPlan) && !slot.ticket && slot.borrower.expired();
         }
         void RetireOwnedResources()
         {
@@ -168,16 +250,16 @@ namespace sky::aurora {
         Queue                                       *queue            = nullptr;
         FrameContextIdentity                         identity;
         std::vector<Slot>                            slots;
-        Protocol                                     protocol        = Protocol::EXPLICIT;
         uint32_t                                     active          = UINT32_MAX;
         uint32_t                                     cursor          = 0;
-        uint32_t                                     directSlot      = 0;
-        bool                                         directRecording = false;
         uint64_t                                     serial          = 0;
         uint64_t                                     recording       = 0;
         uint64_t                                     session         = 0;
         uint32_t                                     maxRecordings   = 0;
         bool                                         terminal        = false;
+        const BackendCompiledFrame                  *issuedPlan      = nullptr;
+        CompiledFrameIdentity                        issuedIdentity;
+        std::function<void()>                        encodingWakeup;
     };
 
     BackendFrameContext::BackendFrameContext() : state(std::make_unique<State>())
@@ -189,14 +271,13 @@ namespace sky::aurora {
         if (state->queue && std::any_of(state->slots.begin(), state->slots.end(), [](const auto &slot) { return bool(slot.retained); }))
             state->queue->WaitIdle();
     }
-    bool BackendFrameContext::Init(Device *device, const DeviceFrameContextInitInfo &info, bool direct)
+    bool BackendFrameContext::Init(Device *device, const DeviceFrameContextInitInfo &info)
     {
         if (!device || !info.inflightNum || !info.parallelNum || !info.deviceEpoch || !info.maxRecordingsPerSlot)
             return false;
         if (info.gpuProfiling && device->GetAPI() != API::VULKAN && device->GetAPI() != API::DX12)
             return false;
         state->device               = device;
-        state->protocol             = direct ? Protocol::DIRECT : Protocol::EXPLICIT;
         state->maxTracked           = info.trackedResources;
         state->maxImageSubresources = info.trackedImageSubresources;
         state->limits               = info.allocations;
@@ -216,13 +297,6 @@ namespace sky::aurora {
             slot.fence = device->CreateFence({true});
             if (!slot.fence)
                 return false;
-            slot.pool.reset(device->CreateCommandPool(QueueType::GRAPHICS));
-            if (!slot.pool)
-                return false;
-            auto *command = slot.pool->Allocate();
-            if (!command)
-                return false;
-            slot.commands.push_back(command);
         }
         return InitBackend(info);
     }
@@ -268,8 +342,11 @@ namespace sky::aurora {
         auto        result = TrackResource(std::move(resource), initial);
         if (const auto *error = std::get_if<FrameError>(&result))
             return *error;
-        auto  owner   = std::make_shared<const FrameResourceTracking>();
-        auto &tracked = state->tracked.at(key);
+        auto       owner = std::make_shared<const FrameResourceTracking>();
+        const auto found = state->tracked.find(key);
+        if (found == state->tracked.end())
+            return Error(FrameErrorCode::INVALID_STATE);
+        auto &tracked = found->second;
         tracked.owned = true;
         tracked.owner = owner;
         return owner;
@@ -300,7 +377,7 @@ namespace sky::aurora {
 
     BeginSlotResult BackendFrameContext::TryBeginSlot() noexcept
     {
-        if (state->protocol == Protocol::DIRECT || state->terminal)
+        if (state->terminal)
             return Error(FrameErrorCode::INVALID_STATE);
         state->RetireOwnedResources();
         if (state->active != UINT32_MAX)
@@ -310,11 +387,13 @@ namespace sky::aurora {
             auto      &slot  = state->slots[index];
             if (slot.phase != SlotPhase::IDLE || slot.generation == UINT64_MAX)
                 continue;
-            const auto reset = slot.pool->TryReset();
-            if (!reset.Succeeded()) {
-                state->terminal = true;
-                return Error(reset.error.code == GpuErrorCode::DEVICE_LOST ? FrameErrorCode::DEVICE_LOST : FrameErrorCode::INVALID_STATE,
-                             reset.error);
+            if (slot.pool) {
+                const auto reset = slot.pool->TryReset();
+                if (!reset.Succeeded()) {
+                    state->terminal = true;
+                    return Error(reset.error.code == GpuErrorCode::DEVICE_LOST ? FrameErrorCode::DEVICE_LOST : FrameErrorCode::INVALID_STATE,
+                                 reset.error);
+                }
             }
             auto resources = ResetLeaseResources(static_cast<uint32_t>(index));
             if (auto *error = std::get_if<FrameError>(&resources)) {
@@ -325,9 +404,12 @@ namespace sky::aurora {
                 arena.cursor = 0;
             ++slot.generation;
             slot.issuedRecording = nullptr;
+            ClearIssuedPlan();
             slot.phase           = SlotPhase::RECORDING;
             slot.issued          = 0;
             slot.reported        = false;
+            slot.usedForPlan     = false;
+            slot.needsPoolReset  = false;
             state->active        = static_cast<uint32_t>(index);
             state->cursor        = (state->active + 1) % static_cast<uint32_t>(state->slots.size());
             return DeviceFrameLease{state->identity, state->active, slot.generation};
@@ -343,8 +425,7 @@ namespace sky::aurora {
         const auto valid = ValidateCompileLease(lease);
         if (const auto *error = std::get_if<FrameError>(&valid))
             return *error;
-        if ((kind != FrameBufferKind::STAGING && kind != FrameBufferKind::UNIFORM && kind != FrameBufferKind::STORAGE) || !alignment ||
-            (alignment & (alignment - 1)))
+        if (kind >= FrameBufferKind::END || !alignment || (alignment & (alignment - 1)))
             return Error(FrameErrorCode::INVALID_ARGUMENT);
         const bool uniform  = kind == FrameBufferKind::UNIFORM;
         const auto capacity = uniform                            ? state->limits.uniformBytes
@@ -355,7 +436,8 @@ namespace sky::aurora {
         if (kind == FrameBufferKind::STORAGE) {
             alignment = std::max(alignment, state->storageAlignment);
         }
-        const auto offset    = FrameRangeOffset(state->slots[lease.slot].arenas[static_cast<uint32_t>(kind)].cursor, capacity, 1, alignment);
+        const auto arenaIdx  = static_cast<uint32_t>(kind);
+        const auto offset    = FrameRangeOffset(state->slots[lease.slot].arenas[arenaIdx].cursor, capacity, 1, alignment);
         const auto remaining = offset ? capacity - *offset : 0;
         return uniform ? remaining - remaining % state->uniformAlignment : remaining;
     }
@@ -366,13 +448,14 @@ namespace sky::aurora {
             return std::move(*error);
         if (!size || !alignment || (alignment & (alignment - 1)))
             return Error(FrameErrorCode::INVALID_ARGUMENT);
-        const uint64_t capacities[] = {state->limits.stagingBytes, state->limits.uniformBytes, state->limits.scratchBytes,
-                                       state->limits.storageBytes};
+        // Arena slots: 0=STAGING, 1=UNIFORM, 2=STORAGE, 3=internal scratch.
+        const uint64_t capacities[] = {state->limits.stagingBytes, state->limits.uniformBytes, state->limits.storageBytes,
+                                       state->limits.scratchBytes};
         auto          &arena        = state->slots[lease.slot].arenas[kind];
-        if (kind == 3) {
+        if (kind == static_cast<uint32_t>(FrameBufferKind::STORAGE)) {
             alignment = std::max(alignment, state->storageAlignment);
         }
-        if (kind == 1) {
+        if (kind == static_cast<uint32_t>(FrameBufferKind::UNIFORM)) {
             alignment         = std::max(alignment, state->uniformAlignment);
             const auto padded = FrameRangeOffset(size, UINT64_MAX, 1, state->uniformAlignment);
             if (!padded)
@@ -385,10 +468,10 @@ namespace sky::aurora {
         if (!arena.storage.buffer) {
             Buffer::Descriptor desc;
             desc.size    = capacities[kind];
-            desc.memory  = kind == 2 ? MemoryType::GPU_ONLY : MemoryType::CPU_TO_GPU;
-            desc.usage   = kind == 1   ? BufferUsageFlagBit::UNIFORM
-                           : kind == 3 ? BufferUsageFlagBit::STORAGE
-                                       : BufferUsageFlagBit::TRANSFER_SRC | BufferUsageFlagBit::TRANSFER_DST;
+            desc.memory  = kind == 3 ? MemoryType::GPU_ONLY : MemoryType::CPU_TO_GPU;
+            desc.usage   = kind == static_cast<uint32_t>(FrameBufferKind::UNIFORM)   ? BufferUsageFlagBit::UNIFORM
+                           : kind == static_cast<uint32_t>(FrameBufferKind::STORAGE) ? BufferUsageFlagBit::STORAGE
+                                                                                     : BufferUsageFlagBit::TRANSFER_SRC | BufferUsageFlagBit::TRANSFER_DST;
             auto created = CreateFrameBuffer(desc);
             if (auto *error = std::get_if<FrameError>(&created)) {
                 ObserveFailure(*error);
@@ -402,11 +485,12 @@ namespace sky::aurora {
     FrameBufferAllocation
     BackendFrameContext::WriteFrameBuffer(const DeviceFrameLease &lease, FrameBufferKind kind, std::span<const std::byte> bytes, uint64_t alignment)
     {
-        if ((kind != FrameBufferKind::STAGING && kind != FrameBufferKind::UNIFORM && kind != FrameBufferKind::STORAGE) || bytes.empty())
+        if (kind >= FrameBufferKind::END || bytes.empty())
             return Error(FrameErrorCode::INVALID_ARGUMENT);
-        auto result = AllocateBuffer(lease, static_cast<uint32_t>(kind), bytes.size(), alignment);
+        const auto arenaIdx = static_cast<uint32_t>(kind);
+        auto       result   = AllocateBuffer(lease, arenaIdx, bytes.size(), alignment);
         if (auto *slice = std::get_if<FrameBufferSlice>(&result)) {
-            auto *destination = state->slots[lease.slot].arenas[static_cast<uint32_t>(kind)].storage.mapped + slice->offset;
+            auto *destination = state->slots[lease.slot].arenas[arenaIdx].storage.mapped + slice->offset;
             std::memcpy(destination, bytes.data(), bytes.size());
             std::memset(destination + bytes.size(), 0, static_cast<size_t>(slice->size - bytes.size()));
         }
@@ -414,31 +498,37 @@ namespace sky::aurora {
     }
     FrameBufferAllocation BackendFrameContext::AllocateScratch(const DeviceFrameLease &lease, uint64_t size, uint64_t alignment)
     {
-        return AllocateBuffer(lease, 2, size, alignment);
+        return AllocateBuffer(lease, 3, size, alignment);
     }
     uint64_t BackendFrameContext::GetScratchCursor(const DeviceFrameLease &lease) const noexcept
     {
-        return state->slots[lease.slot].arenas[2].cursor;
+        return state->slots[lease.slot].arenas[3].cursor;
     }
     void BackendFrameContext::RestoreScratchCursor(const DeviceFrameLease &lease, uint64_t cursor) noexcept
     {
-        state->slots[lease.slot].arenas[2].cursor = cursor;
+        state->slots[lease.slot].arenas[3].cursor = cursor;
     }
 
     CommandAllocationResult BackendFrameContext::AllocateCommand(const DeviceFrameLease &lease, uint32_t ordinal) noexcept
     {
         if (auto error = state->Validate(lease))
             return std::move(*error);
-        if (!state->tracked.empty() || !state->slots[lease.slot].borrower.expired() || state->slots[lease.slot].ticket)
+        const auto &slot = state->slots[lease.slot];
+        if (!state->tracked.empty() || slot.usedForPlan || !slot.borrower.expired() || slot.ticket)
             return Error(FrameErrorCode::INVALID_STATE);
         return Allocate(lease, ordinal);
     }
     CommandAllocationResult BackendFrameContext::Allocate(const DeviceFrameLease &lease, uint32_t ordinal) noexcept
     {
         auto &slot = state->slots[lease.slot];
-        if (ordinal != slot.issued || ordinal >= state->maxRecordings)
+        if (ordinal != slot.issued || ordinal >= state->maxRecordings || ordinal > slot.commands.size())
             return Error(FrameErrorCode::INVALID_STATE);
 
+        if (!slot.pool) {
+            slot.pool.reset(state->device->CreateCommandPool(QueueType::GRAPHICS));
+            if (!slot.pool)
+                return Error(FrameErrorCode::OUT_OF_MEMORY);
+        }
         if (ordinal == slot.commands.size()) {
             slot.commands.reserve(slot.commands.size() + 1);
             auto *command = slot.pool->Allocate();
@@ -460,10 +550,11 @@ namespace sky::aurora {
             return std::move(*error);
         auto &slot = state->slots[lease.slot];
         if ((!slot.issued && inputs.commands.empty()) ||
+            (inputs.commands.empty() && slot.issued > slot.commands.size()) ||
             (!inputs.commands.empty() &&
              (!plan || slot.issued || inputs.commands.size() > state->maxRecordings ||
               std::any_of(inputs.commands.begin(), inputs.commands.end(), [](const auto *command) { return !command; }))) ||
-            (!plan && (!slot.borrower.expired() || slot.ticket || state->recording == UINT64_MAX)))
+            (!plan && (slot.usedForPlan || !slot.borrower.expired() || slot.ticket || state->recording == UINT64_MAX)))
             return Error(FrameErrorCode::INVALID_STATE);
 
         auto frame      = std::make_unique<SlotRecording>();
@@ -472,14 +563,18 @@ namespace sky::aurora {
         frame->states   = plan ? plan->states : nullptr;
         if (inputs.commands.empty())
             frame->submission.commandBuffers.assign(slot.commands.begin(), slot.commands.begin() + slot.issued);
-        else
+        else {
             frame->submission.commandBuffers = std::move(inputs.commands);
+            slot.issued                      = static_cast<uint32_t>(frame->submission.commandBuffers.size());
+        }
         frame->submission.waitSemaphores   = std::move(inputs.waits);
         frame->submission.signalSemaphores = std::move(inputs.signals);
         frame->resources                   = std::move(inputs.resources);
         frame->payload                     = std::move(inputs.payload);
         frame->profile                     = std::move(inputs.profile);
         frame->receipt                     = std::move(inputs.receipt);
+        frame->onAccepted                  = std::move(inputs.onAccepted);
+        frame->onIndeterminate             = std::move(inputs.onIndeterminate);
         for (const auto &wait : frame->submission.waitSemaphores)
             if (wait.semaphore)
                 frame->resources.emplace_back(wait.semaphore);
@@ -534,7 +629,7 @@ namespace sky::aurora {
         const auto result = state->queue->TrySubmit(submission);
         if (result.status == QueueSubmitStatus::REJECTED) {
             state->terminal = result.error.code == GpuErrorCode::DEVICE_LOST;
-            return SubmissionRejected{Error(FrameErrorCode::SUBMIT_REJECTED, result.error)};
+            return SubmissionRejected{Error(state->terminal ? FrameErrorCode::DEVICE_LOST : FrameErrorCode::SUBMIT_REJECTED, result.error)};
         }
         frame->synchronizationOwner = sync.owner;
         slot.token                  = {identity.lease, ++state->serial};
@@ -542,17 +637,29 @@ namespace sky::aurora {
         frame->receipt              = {};
         state->active               = UINT32_MAX;
         if (result.status == QueueSubmitStatus::INDETERMINATE) {
-            slot.phase      = SlotPhase::QUARANTINED;
-            state->terminal = true;
+            if (frame->onIndeterminate) {
+                frame->onIndeterminate();
+                frame->onIndeterminate = {};
+            }
+            frame->onAccepted = {};
+            slot.phase        = SlotPhase::QUARANTINED;
+            state->terminal   = true;
             return SubmissionIndeterminate{slot.token, Error(FrameErrorCode::SUBMIT_UNCERTAIN, result.error)};
         }
         if (frame->states)
             for (const auto &change : frame->states->entries) {
-                auto &tracked          = state->tracked.at(change.resource);
-                tracked.state.accepted = {change.final, slot.token, change.imageContents};
-                ++tracked.pending;
+                const auto found = state->tracked.find(change.resource);
+                if (found != state->tracked.end()) {
+                    found->second.state.accepted = {change.final, slot.token, change.imageContents};
+                    ++found->second.pending;
+                }
             }
-        slot.phase = SlotPhase::SUBMITTED;
+        if (frame->onAccepted) {
+            frame->onAccepted();
+            frame->onAccepted = {};
+        }
+        frame->onIndeterminate = {};
+        slot.phase             = SlotPhase::SUBMITTED;
         return SubmissionAccepted{slot.token};
     }
 
@@ -563,6 +670,8 @@ namespace sky::aurora {
         auto &slot = state->slots[lease.slot];
         if (!slot.borrower.expired() || slot.ticket)
             return Error(FrameErrorCode::INVALID_STATE);
+        slot.issuedRecording = nullptr;
+        ClearIssuedPlan();
         slot.phase    = SlotPhase::IDLE;
         state->active = UINT32_MAX;
         state->RetireOwnedResources();
@@ -592,7 +701,10 @@ namespace sky::aurora {
                     completion.gpuProfile = frame.profile->Read();
                 if (!state->terminal && frame.states)
                     for (const auto &change : frame.states->entries) {
-                        auto &tracked   = state->tracked.at(change.resource);
+                        const auto found = state->tracked.find(change.resource);
+                        if (found == state->tracked.end())
+                            continue;
+                        auto &tracked   = found->second;
                         auto &completed = tracked.state.completed;
                         --tracked.pending;
                         if (slot.token.serial > completed.submission.serial)
@@ -613,9 +725,65 @@ namespace sky::aurora {
         return written;
     }
 
-    FrameCompileResult BackendFrameContext::Compile(const DeviceFrameLease &, std::shared_ptr<const FrozenFrameGraph>)
+    FrameCompileResult BackendFrameContext::Compile(const DeviceFrameLease &lease, std::shared_ptr<const FrozenFrameGraph> graph)
     {
-        return Error(FrameErrorCode::UNSUPPORTED);
+        auto valid = ValidateCompileLease(lease);
+        if (auto *error = std::get_if<FrameError>(&valid))
+            return std::move(*error);
+        if (!graph)
+            return Error(FrameErrorCode::INVALID_ARGUMENT);
+        auto &slot = state->slots[lease.slot];
+        if (slot.usedForPlan) {
+            // Re-compiling on the same lease after cancel/failure/drop resets uncommitted compile/recording state.
+            if ((slot.issued || slot.needsPoolReset) && slot.pool) {
+                const auto reset = slot.pool->TryReset();
+                if (!reset.Succeeded()) {
+                    state->terminal = true;
+                    return Error(reset.error.code == GpuErrorCode::DEVICE_LOST ? FrameErrorCode::DEVICE_LOST : FrameErrorCode::INVALID_STATE,
+                                 reset.error);
+                }
+            }
+            slot.issued           = 0;
+            slot.needsPoolReset   = false;
+            slot.arenas[3].cursor = 0;
+            if (auto reset = ResetLeaseResources(lease.slot); auto *error = std::get_if<FrameError>(&reset)) {
+                ObserveFailure(*error);
+                return std::move(*error);
+            }
+            slot.usedForPlan = false;
+        }
+        BeginCompileTransaction(lease);
+        auto result = CompileGraph(lease, std::move(graph));
+        if (auto *error = std::get_if<FrameError>(&result)) {
+            ObserveFailure(*error);
+            if (auto failure = RollbackCompileTransaction(lease); failure && !IsDeviceLost(*error))
+                return std::move(*failure);
+            return std::move(*error);
+        }
+        if (std::holds_alternative<FrameNoWork>(result)) {
+            if (auto failure = RollbackCompileTransaction(lease))
+                return std::move(*failure);
+            return FrameNoWork{};
+        }
+        auto compiled = std::move(std::get<BackendCompilePlan>(result));
+        auto reserved = ReservePlan(lease, *compiled.graph, *compiled.resources, compiled.imageContents);
+        if (auto *error = std::get_if<FrameError>(&reserved)) {
+            if (auto failure = RollbackCompileTransaction(lease))
+                return std::move(*failure);
+            return std::move(*error);
+        }
+        *compiled.reservation = std::move(std::get<FramePlanLease>(reserved));
+        state->issuedPlan     = compiled.plan.get();
+        state->issuedIdentity = compiled.plan->GetIdentity();
+        return std::move(compiled.plan);
+    }
+    bool BackendFrameContext::MatchesIssuedPlan(const std::unique_ptr<BackendCompiledFrame> &compiled) const noexcept
+    {
+        return compiled && compiled.get() == state->issuedPlan && compiled->GetIdentity() == state->issuedIdentity;
+    }
+    void BackendFrameContext::ClearIssuedPlan() noexcept
+    {
+        state->issuedPlan = nullptr;
     }
     FrameDispatchResult BackendFrameContext::Dispatch(std::unique_ptr<BackendCompiledFrame> &)
     {
@@ -626,7 +794,7 @@ namespace sky::aurora {
         if (auto error = state->Validate(lease))
             return std::move(*error);
         const auto &slot = state->slots[lease.slot];
-        if (state->terminal || slot.issued || slot.ticket || !slot.borrower.expired())
+        if (state->terminal || (slot.issued && !slot.usedForPlan) || slot.ticket || !slot.borrower.expired())
             return Error(FrameErrorCode::INVALID_STATE);
         return FrameOperationComplete{};
     }
@@ -688,6 +856,7 @@ namespace sky::aurora {
         FramePlanLease plan{{lease, graph.GetId(), state->recording + 1}, std::make_shared<const uint8_t>(0), std::move(changes)};
         slot.issuedRecording = nullptr;
         slot.borrower        = plan.borrower;
+        slot.usedForPlan     = true;
         ++state->recording;
         return plan;
     }
@@ -731,6 +900,14 @@ namespace sky::aurora {
         if (IsDeviceLost(error))
             state->terminal = true;
     }
+    void BackendFrameContext::SetEncodingWakeup(std::function<void()> wakeup)
+    {
+        state->encodingWakeup = std::move(wakeup);
+    }
+    std::function<void()> BackendFrameContext::GetEncodingWakeup() const
+    {
+        return state->encodingWakeup;
+    }
     void BackendFrameContext::PublishEncoding(const EncodingTicket &ticket, FrameRecordResult result) noexcept
     {
         auto &slot = state->slots[ticket.frame.lease.slot];
@@ -756,54 +933,35 @@ namespace sky::aurora {
         auto result  = std::move(slot.encoded);
         slot.encoded = FramePending{};
         slot.ticket.reset();
+        if (!std::holds_alternative<std::unique_ptr<RecordedFrame>>(result) && slot.issued) {
+            slot.needsPoolReset = true;
+            slot.issued         = 0;
+        }
         return result;
+    }
+    FrameOperationResult BackendFrameContext::ValidateCancelTicket(const EncodingTicket &ticket) const noexcept
+    {
+        if (state->terminal)
+            return Error(FrameErrorCode::INVALID_STATE);
+        if (auto error = state->Validate(ticket.frame.lease))
+            return std::move(*error);
+        const auto &slot = state->slots[ticket.frame.lease.slot];
+        if (!slot.ticket || *slot.ticket != ticket)
+            return Error(FrameErrorCode::INVALID_STATE);
+        return FrameOperationComplete{};
     }
     FrameOperationResult BackendFrameContext::Cancel(const EncodingTicket &ticket)
     {
-        if (auto error = state->Validate(ticket.frame.lease))
+        auto valid = ValidateCancelTicket(ticket);
+        if (auto *error = std::get_if<FrameError>(&valid))
             return std::move(*error);
         auto &slot = state->slots[ticket.frame.lease.slot];
-        if (!slot.ticket || *slot.ticket != ticket || std::holds_alternative<FramePending>(slot.encoded))
+        if (std::holds_alternative<FramePending>(slot.encoded))
             return Error(FrameErrorCode::INVALID_STATE);
-        if (!std::holds_alternative<EncodingFailed>(slot.encoded))
-            slot.encoded = EncodingCancelled{};
-        return FrameOperationComplete{};
-    }
-
-    Fence *BackendFrameContext::GetFrameFence() const noexcept
-    {
-        if (state->protocol != Protocol::DIRECT || state->terminal || state->slots.empty())
-            return nullptr;
-        return state->slots[state->directSlot].fence.Get();
-    }
-    DirectFrameBeginResult BackendFrameContext::TryBeginFrame() noexcept
-    {
-        auto *fence = GetFrameFence();
-        if (!fence || state->directRecording)
-            return Error(FrameErrorCode::INVALID_STATE);
-        const auto queried = fence->Query();
-        if (queried.status == FenceStatus::PENDING)
-            return FrameBusy{};
-        if (queried.status != FenceStatus::SIGNALED) {
-            state->terminal = true;
-            return Error(queried.error.code == GpuErrorCode::DEVICE_LOST ? FrameErrorCode::DEVICE_LOST : FrameErrorCode::INVALID_STATE,
-                         queried.error);
+        if (!std::holds_alternative<EncodingFailed>(slot.encoded)) {
+            slot.issuedRecording = nullptr;
+            slot.encoded         = EncodingCancelled{};
         }
-        const auto reset = fence->TryReset();
-        if (!reset.Succeeded()) {
-            state->terminal = true;
-            return Error(reset.error.code == GpuErrorCode::DEVICE_LOST ? FrameErrorCode::DEVICE_LOST : FrameErrorCode::INVALID_STATE, reset.error);
-        }
-        SelectDirectSlot(state->directSlot);
-        state->directRecording = true;
-        return FrameOperationComplete{};
-    }
-    FrameOperationResult BackendFrameContext::EndFrame() noexcept
-    {
-        if (state->protocol != Protocol::DIRECT || state->terminal || !state->directRecording)
-            return Error(FrameErrorCode::INVALID_STATE);
-        state->directRecording = false;
-        state->directSlot      = (state->directSlot + 1) % static_cast<uint32_t>(state->slots.size());
         return FrameOperationComplete{};
     }
 

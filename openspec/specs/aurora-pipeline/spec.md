@@ -9,9 +9,7 @@ Define render pipeline composition, lighting and pass behavior.
 ### aurora-pipeline
 
 Specify the production frame feature pipeline, scene/view inputs and shared output lifecycle.
-
 ## Requirements
-
 ### Requirement: Light 子模块布局与类型归属
 
 light 类型与服务 SHALL 位于 `aurora/core` 的 light 子模块（非独立 target，编入 `Aurora.Core.Static`）：
@@ -145,52 +143,6 @@ Pipeline feature SHALL 通过 FrameGraphBuildContext 声明 raster attachments�
 - **WHEN** feature 为当前 View 声明 color/depth attachments 和 draws
 - **THEN** 后端编码的 attachment、load/store、render area 与声明一致，并维持编译后的绘制顺序
 
-### Requirement: RenderViewport 三阶段生命周期契约
-
-`RenderViewport` SHALL 定义三阶段生命周期：`Begin()`（check swapchain 状态 + 重建，false = 取消当帧 present）、`Acquire()`（拿下一帧 backbuffer，false = 本帧不可渲染）、`Release()`（present，取消帧为 no-op）。
-
-`RenderViewport` SHALL 暴露：`GetBackbuffer()`（Acquire 成功后有效）、`GetFormat()`、`GetExtent()`、`GetName()`，以及供 Submit 用的 `GetAcquireSemaphore()` / `GetRenderDoneSemaphore()`（当前帧 ring 的 BINARY sema）。基类 SHALL NOT 暴露 frame index 或 fence（全局化，见「全局 inflight frame」需求）。
-
-#### Scenario: Begin 失败取消 present
-
-- **WHEN** `viewport->Begin()` 返回 false（swapchain 状态异常且重建失败）
-- **THEN** 帧驱动方跳过本帧（不建 RDG、不 Submit、不 Present）
-
-#### Scenario: Acquire 后 backbuffer 有效
-
-- **WHEN** `viewport->Begin()` 成功且 `viewport->Acquire()` 返回 true
-- **THEN** `GetBackbuffer()` 返回非空 `Image*`（持有 RENDER_TARGET），`GetFormat()`/`GetExtent()` 与表面一致
-
-### Requirement: ClientViewport 持有 SwapChain 与 per-image sema
-
-`ClientViewport` SHALL 继承 `RenderViewport`，`Init(Device*, const SwapChain::Descriptor&)` 创建 SwapChain 并分配 `imageCount` 组 acquire/render-done BINARY semaphore（按 per-viewport 帧 ring 索引，本地 acquire 计数器）。
-
-`Begin()` SHALL 依据 `GetStatus()` 重建；`Acquire()` SHALL 调 `AcquireNextImage(acquireSema[slot], nullptr, UINT64_MAX)` 并记 image index；`Release()` SHALL 在帧有效时调 `Present(imageIndex, 1, &renderDoneSema[slot])`。`ClientViewport` SHALL NOT 持有 frame index / fence（全局化）。
-
-#### Scenario: Acquire 返回有效索引
-
-- **WHEN** `ClientViewport::Init` 成功后 `Begin()` + `Acquire()`
-- **THEN** `Acquire()` 返回 true；backbuffer 非空；acquire sema / render-done sema 均非空
-
-#### Scenario: 取消帧的 Release 为 no-op
-
-- **WHEN** `Begin()` 或 `Acquire()` 失败后调用 `Release()`
-- **THEN** 不调用 `SwapChain::Present`，不崩溃
-
-### Requirement: SwapChainStatus 自查与重建
-
-`ClientViewport::Begin()` SHALL 查询 `SwapChain::GetStatus()`：`OK` → 直接继续；`OUT_OF_DATE` → 调 `Resize` 重建；`LOST` 或 `Resize` 失败 → 取消当帧 present。surface 尺寸由原生窗口决定，RHI 层不决定目标尺寸；`SUBOPTIMAL` SHALL 当作 `OK` 处理。
-
-#### Scenario: OUT_OF_DATE 触发重建
-
-- **WHEN** 窗口尺寸变化导致 `GetStatus()` 返回 `OUT_OF_DATE`
-- **THEN** `Begin()` 触发 `Resize`；重建成功后本帧正常渲染；`GetExtent()` 反映新尺寸
-
-#### Scenario: 重建失败取消 present
-
-- **WHEN** `GetStatus()` 返回 `LOST` 或 `Resize` 返回失败
-- **THEN** `Begin()` 返回 false；本帧 present 被取消，不崩溃
-
 ### Requirement: 全局 inflight frame 共享
 
 FrameScheduler SHALL 复用 DeviceFrameContext 唯一 slot ring，通过 DeviceFrameLease 编排生产图的分配、编译和提交。同一帧的多个 View/viewport 使用同一 lease，各自可变 uniform 与 descriptor 范围 SHALL 不重叠；slot 只有在既有退休协议允许后才复用。直接 RHI 宿主的 BeginFrame/EndFrame 接口 SHALL 不与同一 context 的 lease 协议混用。
@@ -198,19 +150,6 @@ FrameScheduler SHALL 复用 DeviceFrameContext 唯一 slot ring，通过 DeviceF
 #### Scenario: 多 View 常量隔离
 - **WHEN** 两个 View 在同一 lease 写入不同相机和 Batch 值
 - **THEN** 各自读到独立范围，后建图或下一帧不能覆写仍在途数据
-
-### Requirement: 各后端 present 映射
-
-`ClientViewport` SHALL 只依赖 `SwapChain`/`Queue`/`Semaphore`/`Fence` 抽象，后端无关。present 差异封闭在各后端 `SwapChain` 实现：
-
-- Vulkan：acquire `vkAcquireNextImageKHR` signal binary；render-done submit signal binary；present `vkQueuePresentKHR` wait。
-- DX12：acquire `GetCurrentBackBufferIndex`（acquire sema 立即 signal）；render-done `ID3D12Fence::Signal`；present `IDXGISwapChain3::Present`。
-- Metal：acquire `nextDrawable` + 立即 signal；render-done `MTLEvent` signal；present `presentDrawable:` 前 `encodeWaitForEvent`。
-
-#### Scenario: 三后端接口一致
-
-- **WHEN** 同一 `ClientViewport` 调用序列跑在 Vulkan / DX12 / Metal 任一后端
-- **THEN** `Begin`/`Acquire`/`Release` 接口与顺序一致，后端差异不泄漏到调用方
 
 ### Requirement: SceneView（aurora）
 
@@ -304,3 +243,11 @@ Aurora SHALL 通过 FrameComposer/FrameGraphBuildContext、FrozenFrameGraph 和 
 #### Scenario: 保留资源生命周期
 - **WHEN** Pass 使用同图首次上传资源或旧版本回退资源
 - **THEN** 精确版本 pins、InGraph 依赖、frame lease 与 GPU 退休行为保持有效，共享布局接入不得绕过这些协议
+
+### Requirement: Multi-submesh TSAA overlay depth matching
+
+`SceneRenderFeature`'s `scene.tsaa.overlay.depth` pass SHALL match depth-only `"shadow"` draws to visible temporal opaque draws by full entity and submesh/draw identity so entities with multiple submeshes render every submesh into stable overlay depth instead of dropping submeshes after the first.
+
+#### Scenario: Multi-submesh entity in TSAA overlay depth
+- **WHEN** a visible entity has multiple submeshes with distinct geometry and materials during TSAA + highlight rendering
+- **THEN** `scene.tsaa.overlay.depth` renders every submesh's corresponding depth-only draw rather than duplicating submesh 0

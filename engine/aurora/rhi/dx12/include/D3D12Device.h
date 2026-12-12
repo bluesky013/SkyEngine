@@ -20,7 +20,9 @@
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include <wrl/client.h>
 
@@ -110,6 +112,8 @@ namespace sky::aurora {
         {
             return computePipelineCache;
         }
+        std::optional<FrameError>        CheckDepthResolveSupport() const;
+        std::variant<FrameError, UINT>   CheckMultisampleQuality(DXGI_FORMAT format, UINT sampleCount) const;
 
     private:
         std::unique_ptr<FrameTransientPool> transientPool;
@@ -144,6 +148,15 @@ namespace sky::aurora {
         FrameObjectCache<uint64_t, ComPtr<ID3D12CommandSignature>> indirectSignatures;
 
         DXGI_ADAPTER_DESC1 adapterDesc = {};
+
+        // Cached immutable device capabilities; bypassed automatically if a test hooks D3D12Functions.
+        std::array<PixelFormatFeatureFlags, static_cast<size_t>(PixelFormat::MAX)> cachedFormatFeatures{};
+        D3D12Functions                                                             cachedFunctions{};
+        bool                                                                       hasCachedFormatFeatures = false;
+        mutable std::mutex                                                         capabilityCacheMutex;
+        mutable bool                                                               depthResolveProbed = false;
+        mutable std::optional<FrameError>                                          cachedDepthResolveResult;
+        mutable std::unordered_map<uint64_t, UINT>                                 multisampleQualityCache;
     };
 
 } // namespace sky::aurora

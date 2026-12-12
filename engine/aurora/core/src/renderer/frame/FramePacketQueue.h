@@ -18,6 +18,7 @@ namespace sky::aurora {
         std::unique_ptr<FramePacket> TryPop();
         std::unique_ptr<FramePacket> WaitPop();
         std::unique_ptr<FramePacket> WaitPopFor(std::chrono::milliseconds);
+        void                         Wake();
         bool                         IsClosed();
         void                         Close();
 
@@ -30,6 +31,7 @@ namespace sky::aurora {
         size_t                                    head         = 0;
         size_t                                    count        = 0;
         uint64_t                                  lastSequence = 0;
+        bool                                      woken        = false;
         bool                                      closed       = false;
     };
 

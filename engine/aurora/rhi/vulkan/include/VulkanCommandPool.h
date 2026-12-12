@@ -40,7 +40,10 @@ namespace sky::aurora {
 
     class VulkanCommandPool : public CommandPool {
     public:
-        VulkanCommandPool(VulkanDevice &device, uint32_t queueFamilyIndex, VkCommandBufferLevel level = VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+        VulkanCommandPool(VulkanDevice            &device,
+                          uint32_t                 queueFamilyIndex,
+                          VkCommandBufferLevel     level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                          VkCommandPoolCreateFlags flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT);
         ~VulkanCommandPool() override;
 
         bool               Init() override;
@@ -54,10 +57,11 @@ namespace sky::aurora {
         }
 
     private:
-        VulkanDevice        &device;
-        uint32_t             queueFamilyIndex;
-        VkCommandBufferLevel level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        VkCommandPool        pool  = VK_NULL_HANDLE;
+        VulkanDevice            &device;
+        uint32_t                 queueFamilyIndex;
+        VkCommandBufferLevel     level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        VkCommandPoolCreateFlags flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        VkCommandPool            pool  = VK_NULL_HANDLE;
 
         std::vector<VulkanCommandBuffer *> allocatedBuffers;
     };

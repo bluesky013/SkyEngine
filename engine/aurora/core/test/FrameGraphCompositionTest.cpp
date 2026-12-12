@@ -5,6 +5,7 @@
 #include "AuroraTestHelper.h"
 #include "RendererRuntime.h"
 #include "graph/FrameComposer.h"
+#include "graph/FrameFeatureRegistry.h"
 #include "resource/ResourceCatalog.h"
 
 #include <array>
@@ -640,8 +641,10 @@ namespace {
             layout.shader     = ShaderPtr(shader);
             layout.vertexMask = RenderVertexMask(meshes.front().streams, meshes.front().attributes).mask;
             EXPECT_TRUE(shader->InitializeNames()) << shader->error;
-            if (declaresImage)
+            if (declaresImage) {
+                layout.parameters.set = 2;
                 layout.parameters.images.push_back({Name("opacity"), imageKey});
+            }
             return layout;
         }
         std::variant<FrameError, PreparedRasterView>
@@ -668,14 +671,11 @@ TEST_F(PreparedRasterResolution, UnselectedTechniqueResourcesDoNotSuppressTheSel
     auto opaque = Resolve(index);
     ASSERT_TRUE(std::holds_alternative<PreparedRasterView>(opaque));
     EXPECT_EQ(std::get<PreparedRasterView>(opaque).draws.size(), 1u);
-    EXPECT_EQ(std::get<PreparedRasterView>(opaque).pins.size(), 2u);
     for (const auto tag : {Name("shadow"), Name("other")}) {
         const auto omitted = Resolve(index, tag);
         ASSERT_TRUE(std::holds_alternative<PreparedRasterView>(omitted));
         EXPECT_TRUE(std::get<PreparedRasterView>(omitted).draws.empty());
     }
-    catalog.pins.clear();
-    EXPECT_EQ(std::get<PreparedRasterView>(opaque).pins.front()->cpu->resource, meshKey);
 }
 
 TEST_F(PreparedRasterResolution, InactiveImageParametersDoNotRequireBacking)
@@ -956,4 +956,142 @@ TEST_F(FrameGraphComposition, ImageStatisticsPassCapacityFailureLeavesNoImported
     EXPECT_EQ(graph->GetData().buffers.size(), 1u);
     EXPECT_EQ(graph->GetData().passes.size(), 2u);
     EXPECT_TRUE(std::holds_alternative<FrameGraphAnalysis>(AnalyzeFrameGraph(*graph)));
+}
+
+TEST_F(FrameGraphComposition, SamplerCacheDeduplicatesAndInvalidatesAcrossDeviceEpochs)
+{
+    FrameSamplerCache cache;
+    FrameGraphBuilder builder;
+    FrameComposer     composer(*device, *context, builder, inputs, &cache);
+    Sampler::Descriptor linear;
+    linear.minFilter = Filter::LINEAR;
+    linear.magFilter = Filter::LINEAR;
+    Sampler::Descriptor nearest;
+    nearest.minFilter = Filter::NEAREST;
+    nearest.magFilter = Filter::NEAREST;
+
+    auto s1 = composer.CreateSampler(linear);
+    auto s2 = composer.CreateSampler(linear);
+    auto s3 = composer.CreateSampler(nearest);
+    ASSERT_TRUE(std::holds_alternative<SamplerPtr>(s1));
+    ASSERT_TRUE(std::holds_alternative<SamplerPtr>(s2));
+    ASSERT_TRUE(std::holds_alternative<SamplerPtr>(s3));
+    EXPECT_EQ(std::get<SamplerPtr>(s1).Get(), std::get<SamplerPtr>(s2).Get());
+    EXPECT_NE(std::get<SamplerPtr>(s1).Get(), std::get<SamplerPtr>(s3).Get());
+
+    auto nextInputs = inputs;
+    ++nextInputs.lease.context.deviceEpoch;
+    FrameComposer nextComposer(*device, *context, builder, nextInputs, &cache);
+    auto          s4 = nextComposer.CreateSampler(linear);
+    ASSERT_TRUE(std::holds_alternative<SamplerPtr>(s4));
+    EXPECT_NE(std::get<SamplerPtr>(s4).Get(), std::get<SamplerPtr>(s1).Get());
+
+    // Fill past the 1024-entry LRU cap and verify newly inserted descriptors still cache instead of freezing.
+    for (uint32_t i = 0; i < 1030; ++i) {
+        Sampler::Descriptor varied = linear;
+        varied.minLod              = static_cast<float>(i);
+        ASSERT_TRUE(std::holds_alternative<SamplerPtr>(nextComposer.CreateSampler(varied)));
+    }
+    Sampler::Descriptor fresh = linear;
+    fresh.minLod              = 5000.f;
+    auto fresh1               = nextComposer.CreateSampler(fresh);
+    auto fresh2               = nextComposer.CreateSampler(fresh);
+    ASSERT_TRUE(std::holds_alternative<SamplerPtr>(fresh1));
+    ASSERT_TRUE(std::holds_alternative<SamplerPtr>(fresh2));
+    EXPECT_EQ(std::get<SamplerPtr>(fresh1).Get(), std::get<SamplerPtr>(fresh2).Get());
+}
+
+TEST(FrameFeatureRegistryHardening, ReclaimsRetiredEntriesPastCapacityAndGuardsCrossTableGenerations)
+{
+    class DummyFeature final : public IFrameGraphFeature {
+    public:
+        explicit DummyFeature(Name n, bool scene = false) : name(n), scene(scene)
+        {
+        }
+        Name GetName() const override
+        {
+            return name;
+        }
+        bool SupportsSceneExtensions() const override
+        {
+            return scene;
+        }
+        FrameOperationResult Prepare(FrameFeaturePrepareContext &) override
+        {
+            return FrameOperationComplete{};
+        }
+        FrameOperationResult BuildFrame(FrameGraphBuildContext &, const FrameExtensionPayload &) override
+        {
+            return FrameOperationComplete{};
+        }
+
+    private:
+        Name name;
+        bool scene = false;
+    };
+    class DummyExtension final : public ISceneRenderExtension {
+    public:
+        explicit DummyExtension(Name n) : name(n)
+        {
+        }
+        Name GetName() const override
+        {
+            return name;
+        }
+        uint32_t GetOrder() const override
+        {
+            return 1;
+        }
+        std::optional<RendererError> Validate(const FrameExtensionPayload &) const override
+        {
+            return {};
+        }
+        FrameOperationResult Build(FrameGraphBuildContext &, const SceneRenderStageContext &, const FrameExtensionPayload &) override
+        {
+            return FrameOperationComplete{};
+        }
+
+    private:
+        Name name;
+    };
+
+    FrameFeatureRegistry registry;
+    // Register, retire, and collect more than 1024 distinct indices without exhausting capacity.
+    for (uint32_t i = 1; i <= 1040; ++i) {
+        auto        feat = std::make_shared<DummyFeature>(Name(("feat." + std::to_string(i)).c_str()));
+        FramePacket reg;
+        reg.featureCommands.push_back(RegisterRenderFeature{{i, 1}, feat->GetName(), feat});
+        ASSERT_FALSE(registry.Validate(reg)) << i;
+        registry.Apply(reg);
+        FramePacket ret;
+        ret.featureCommands.push_back(RetireRenderFeature{{i, 1}});
+        ASSERT_FALSE(registry.Validate(ret)) << i;
+        registry.Apply(ret);
+        const auto retired = registry.CollectRetired();
+        ASSERT_EQ(retired.size(), 1u);
+    }
+
+    // Retiring a feature at (index=5000, gen=10) must reject a scene extension reusing (5000, <=10) and accept (5000, 11).
+    auto        scene = std::make_shared<DummyFeature>(Name("scene.host"), true);
+    auto        temp  = std::make_shared<DummyFeature>(Name("temp.feat"));
+    FramePacket setup;
+    setup.featureCommands.push_back(RegisterRenderFeature{{4999, 1}, scene->GetName(), scene});
+    setup.featureCommands.push_back(RegisterRenderFeature{{5000, 10}, temp->GetName(), temp});
+    ASSERT_FALSE(registry.Validate(setup));
+    registry.Apply(setup);
+
+    FramePacket retireTemp;
+    retireTemp.featureCommands.push_back(RetireRenderFeature{{5000, 10}});
+    ASSERT_FALSE(registry.Validate(retireTemp));
+    registry.Apply(retireTemp);
+    ASSERT_EQ(registry.CollectRetired().size(), 1u);
+
+    auto        ext = std::make_shared<DummyExtension>(Name("ext.cross"));
+    FramePacket staleExt;
+    staleExt.featureCommands.push_back(RegisterSceneExtension{{5000, 10}, {4999, 1}, ext});
+    EXPECT_TRUE(registry.Validate(staleExt).has_value());
+
+    FramePacket freshExt;
+    freshExt.featureCommands.push_back(RegisterSceneExtension{{5000, 11}, {4999, 1}, ext});
+    EXPECT_FALSE(registry.Validate(freshExt).has_value());
 }

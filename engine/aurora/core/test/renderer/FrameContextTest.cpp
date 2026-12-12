@@ -1,6 +1,8 @@
 #include "GpuTestSupport.h"
+#include "graph/FrameGraphBuilder.h"
 #include <algorithm>
 #include <common/FrameContext.h>
+#include <thread>
 
 namespace {
     class FrameSlots : public testing::TestWithParam<API> {
@@ -120,10 +122,10 @@ TEST_P(FrameSlots, EmptyLeasesValidateIdentityAndDoNotCreateSubmissionWaits)
 
 TEST_P(FrameSlots, DirectContextsSelectTheirProtocolAtCreationAndCheckFramePairing)
 {
+    static_assert(!std::is_base_of_v<DirectFrameContext, BackendFrameContext>);
+    static_assert(!std::is_base_of_v<DeviceFrameContext, DirectFrameContext>);
     std::unique_ptr<DirectFrameContext> direct(device->CreateDirectFrameContext({}));
     ASSERT_TRUE(direct);
-    auto *directBackend = static_cast<BackendFrameContext *>(direct.get());
-    EXPECT_TRUE(std::holds_alternative<FrameError>(directBackend->TryBeginSlot()));
     EXPECT_TRUE(std::holds_alternative<FrameError>(direct->EndFrame()));
     auto *fence = direct->GetFrameFence();
     ASSERT_NE(fence, nullptr);
@@ -139,10 +141,53 @@ TEST_P(FrameSlots, DirectContextsSelectTheirProtocolAtCreationAndCheckFramePairi
     EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(direct->EndFrame()));
     EXPECT_TRUE(std::holds_alternative<FrameError>(direct->EndFrame()));
 
-    EXPECT_EQ(backend->GetFrameFence(), nullptr);
     auto begun = context->TryBeginSlot();
     ASSERT_TRUE(std::holds_alternative<DeviceFrameLease>(begun));
     EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(std::get<DeviceFrameLease>(begun))));
+}
+
+TEST_P(FrameSlots, DroppedPlanRecordingRejectsDirectAllocateAndFinishWithoutCrash)
+{
+    auto begun = context->TryBeginSlot();
+    ASSERT_TRUE(std::holds_alternative<DeviceFrameLease>(begun));
+    const auto lease = std::get<DeviceFrameLease>(begun);
+
+    FrameGraphBuilder builder;
+    Image::Descriptor desc;
+    desc.format = PixelFormat::RGBA8_UNORM;
+    desc.extent = {4, 4, 1};
+    desc.usage  = ImageUsageFlagBit::RENDER_TARGET;
+    const auto image = std::get<GraphImageHandle>(builder.CreateTransient(desc));
+    FrameRasterPass clear;
+    clear.color      = image;
+    clear.sideEffect = true;
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(clear)));
+    auto graph = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
+
+    auto compiled = context->Compile(lease, graph);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
+    auto plan       = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
+    auto dispatched = context->Dispatch(plan);
+    ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
+    const auto ticket    = std::get<EncodingTicket>(dispatched);
+    auto       collected = context->TryCollect(ticket);
+    while (std::holds_alternative<FramePending>(collected)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        collected = context->TryCollect(ticket);
+    }
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
+    // Drop the collected plan RecordedFrame without submitting; subsequent direct commands must fail cleanly.
+    std::get<std::unique_ptr<RecordedFrame>>(collected).reset();
+
+    const auto allocResult = backend->AllocateCommand(lease, 1);
+    ASSERT_TRUE(std::holds_alternative<FrameError>(allocResult));
+    EXPECT_EQ(std::get<FrameError>(allocResult).code, FrameErrorCode::INVALID_STATE);
+
+    const auto finishResult = backend->FinishRecording(lease, {});
+    ASSERT_TRUE(std::holds_alternative<FrameError>(finishResult));
+    EXPECT_EQ(std::get<FrameError>(finishResult).code, FrameErrorCode::INVALID_STATE);
+
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
 }
 
 TEST_P(VulkanFrameSlots, DirectBeginReportsBusyQueryAndResetFailures)

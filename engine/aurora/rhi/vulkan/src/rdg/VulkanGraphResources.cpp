@@ -86,10 +86,10 @@ namespace sky::aurora {
     }
     void VulkanTransferStep::Encode(const VulkanDeviceFunctions &fn, VkCommandBuffer command, VkQueryPool pool) const noexcept
     {
+        before.Encode(fn, command);
         const bool profiled = pool && profilePass != UINT32_MAX;
         if (profiled)
             fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, 2 + 2 * profilePass);
-        before.Encode(fn, command);
         if (!image)
             fn.vkCmdCopyBuffer(command, source, destination, 1, &bufferRegion);
         else if (source)
@@ -107,11 +107,9 @@ namespace sky::aurora {
             const auto *raster = std::get_if<FrameRasterPass>(&data.passes[index]);
             if (!raster || !raster->depth || !raster->depth->resolve)
                 continue;
-            VkPhysicalDeviceDepthStencilResolveProperties resolve{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES};
-            VkPhysicalDeviceProperties2                   properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &resolve};
-            device.GetVulkanInstance().GetInstanceFn().vkGetPhysicalDeviceProperties2(device.GetGpuHandle(), &properties);
-            const auto mode = raster->depth->resolve->mode == DepthResolveMode::MINIMUM ? VK_RESOLVE_MODE_MIN_BIT : VK_RESOLVE_MODE_MAX_BIT;
-            if (!(resolve.supportedDepthResolveModes & mode))
+            const auto supportedModes = device.GetSupportedDepthResolveModes();
+            const auto mode           = raster->depth->resolve->mode == DepthResolveMode::MINIMUM ? VK_RESOLVE_MODE_MIN_BIT : VK_RESOLVE_MODE_MAX_BIT;
+            if (!(supportedModes & mode))
                 return FrameError{FrameErrorCode::UNSUPPORTED, "Depth resolve mode is unavailable"};
         }
         for (auto index : analysis.usedImages) {
@@ -120,9 +118,7 @@ namespace sky::aurora {
                 desc.format != PixelFormat::R32_SFLOAT && !(desc.format == PixelFormat::D32 && desc.usage.TestBit(ImageUsageFlagBit::SAMPLED)))
                 continue;
             VkImageFormatProperties properties{};
-            const auto              status = device.GetVulkanInstance().GetInstanceFn().vkGetPhysicalDeviceImageFormatProperties(
-                device.GetGpuHandle(), FromPixelFormat(desc.format), VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, FromImageUsageFlags(desc.usage), 0,
-                &properties);
+            const auto              status = device.GetImageFormatProperties2D(FromPixelFormat(desc.format), FromImageUsageFlags(desc.usage), properties);
             if (status == VK_ERROR_FORMAT_NOT_SUPPORTED)
                 return FrameError{FrameErrorCode::UNSUPPORTED, "Image format/usage combination is unavailable"};
             if (status != VK_SUCCESS)
@@ -288,10 +284,10 @@ namespace sky::aurora {
     void VulkanGraphResources::Finish(const FrameGraphAnalysis &analysis, VulkanBarriers &out)
     {
         for (auto index : analysis.usedBuffers)
-            if (bindings.bufferBacking[index] == index)
+            if (bindings.bufferBacking[index] == index && !data.buffers[index].transient)
                 BufferBarrier(index, data.buffers[index].final, out);
         for (auto index : analysis.usedImages)
-            if (bindings.imageBacking[index] == index) {
+            if (bindings.imageBacking[index] == index && !data.images[index].transient) {
                 const auto &desc = data.images[index].descriptor;
                 for (uint32_t layer = 0; layer < desc.arrayLayers; ++layer)
                     for (uint32_t mip = 0; mip < desc.mipLevels;) {
@@ -413,7 +409,13 @@ namespace sky::aurora {
                     auto allocation = context.AllocateDescriptorSet(lease, shader, physicalSet);
                     if (const auto *error = std::get_if<FrameError>(&allocation))
                         return *error;
-                    VulkanDescriptorSet native{physicalSet, std::get<VkDescriptorSet>(allocation)};
+                    VulkanDescriptorSet              native{physicalSet, std::get<VkDescriptorSet>(allocation)};
+                    std::vector<VkWriteDescriptorSet> writes;
+                    std::vector<VkDescriptorBufferInfo> bufferInfos;
+                    std::vector<VkDescriptorImageInfo>  imageInfos;
+                    writes.reserve(setPlan.bindings.size());
+                    bufferInfos.reserve(setPlan.bindings.size());
+                    imageInfos.reserve(setPlan.bindings.size());
                     for (const auto &planned : setPlan.bindings) {
                         if (planned.count != 1)
                             return FrameError{FrameErrorCode::UNSUPPORTED, "Graph descriptor arrays are not supported"};
@@ -422,9 +424,7 @@ namespace sky::aurora {
                         write.dstBinding      = planned.physicalBinding;
                         write.descriptorCount = 1;
                         write.descriptorType  = FromShaderResourceType(planned.type);
-                        VkDescriptorBufferInfo buffer{};
-                        VkDescriptorImageInfo  image{};
-                        const bool             uniform =
+                        const bool uniform =
                             planned.type == ShaderResourceType::UNIFORM_BUFFER || planned.type == ShaderResourceType::UNIFORM_BUFFER_DYNAMIC;
                         const bool storage =
                             planned.type == ShaderResourceType::STORAGE_BUFFER || planned.type == ShaderResourceType::STORAGE_BUFFER_DYNAMIC;
@@ -439,8 +439,8 @@ namespace sky::aurora {
                             if (!resource->GetDescriptor().usage.TestBit(uniform ? BufferUsageFlagBit::UNIFORM : BufferUsageFlagBit::STORAGE) ||
                                 binding->range.offset % alignment || binding->range.size > maximum)
                                 return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Invalid Vulkan buffer usage/alignment/range"};
-                            buffer            = {resource->GetNativeHandle(), binding->range.offset, binding->range.size};
-                            write.pBufferInfo = &buffer;
+                            bufferInfos.push_back({resource->GetNativeHandle(), binding->range.offset, binding->range.size});
+                            write.pBufferInfo = &bufferInfos.back();
                         } else if (planned.type == ShaderResourceType::SAMPLED_IMAGE || planned.type == ShaderResourceType::STORAGE_IMAGE) {
                             const auto binding =
                                 std::ranges::find_if(group.images, [&](const auto &value) { return value.binding == planned.logicalBinding; });
@@ -453,10 +453,10 @@ namespace sky::aurora {
                             auto view = ImageView(binding->image.index, std::get<RasterImageView>(normalized));
                             if (const auto *error = std::get_if<FrameError>(&view))
                                 return *error;
-                            auto retained    = std::get<std::shared_ptr<VulkanGraphImageView>>(std::move(view));
-                            image            = {VK_NULL_HANDLE, retained->view,
-                                     storageImage ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-                            write.pImageInfo = &image;
+                            auto retained = std::get<std::shared_ptr<VulkanGraphImageView>>(std::move(view));
+                            imageInfos.push_back({VK_NULL_HANDLE, retained->view,
+                                                  storageImage ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
+                            write.pImageInfo = &imageInfos.back();
                             snapshot.views.push_back(std::move(retained));
                         } else if (planned.type == ShaderResourceType::SAMPLER) {
                             const auto binding =
@@ -466,18 +466,24 @@ namespace sky::aurora {
                             const auto handle = static_cast<const VulkanSampler *>(binding->sampler.Get())->GetNativeHandle();
                             if (!handle)
                                 return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Invalid Vulkan sampler"};
-                            image            = {handle, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
-                            write.pImageInfo = &image;
+                            imageInfos.push_back({handle, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED});
+                            write.pImageInfo = &imageInfos.back();
                         } else
                             return FrameError{FrameErrorCode::UNSUPPORTED, "Unsupported Vulkan descriptor kind"};
-                        device.GetDeviceFn().vkUpdateDescriptorSets(device.GetNativeHandle(), 1, &write, 0, nullptr);
+                        writes.push_back(write);
                     }
+                    if (!writes.empty())
+                        device.GetDeviceFn().vkUpdateDescriptorSets(device.GetNativeHandle(), static_cast<uint32_t>(writes.size()), writes.data(), 0,
+                                                                    nullptr);
                     snapshot.sets.push_back(std::move(native));
                 }
             }
             for (const auto &materialized : snapshot.sets) {
-                auto native = materialized;
-                for (const auto &planned : shader.GetBindingPlan().sets.at(native.set).bindings) {
+                auto       native = materialized;
+                const auto setIt  = shader.GetBindingPlan().sets.find(native.set);
+                if (setIt == shader.GetBindingPlan().sets.end())
+                    return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Missing Vulkan descriptor set binding plan"};
+                for (const auto &planned : setIt->second.bindings) {
                     const bool uniform = planned.type == ShaderResourceType::UNIFORM_BUFFER_DYNAMIC;
                     if (!uniform && planned.type != ShaderResourceType::STORAGE_BUFFER_DYNAMIC)
                         continue;
@@ -585,8 +591,8 @@ namespace sky::aurora {
                 pipeline.Reset(static_cast<VulkanGraphicsPipeline *>(std::get<CounterPtr<GraphicsPipeline>>(cached).Get()));
             }
             VkRect2D scissor{{draw.scissor.offset.x, draw.scissor.offset.y}, {draw.scissor.extent.width, draw.scissor.extent.height}};
-            if (!scissor.extent.width)
-                scissor.extent = extent;
+            if (!scissor.extent.width || !scissor.extent.height)
+                scissor = {{0, 0}, extent};
             result.push_back({pipeline, draw.command, scissor});
             auto &native  = result.back();
             native.layout = shader->GetPipelineLayout();
@@ -711,8 +717,13 @@ namespace sky::aurora {
     {
         VkViewport viewport{0.f, 0.f, static_cast<float>(extent.width), static_cast<float>(extent.height), 0.f, 1.f};
         fn.vkCmdSetViewport(command, 0, 1, &viewport);
+        VkPipeline boundPipeline = VK_NULL_HANDLE;
         for (const auto &draw : draws) {
-            fn.vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, draw.pipeline->GetNativeHandle());
+            const auto pipeline = draw.pipeline->GetNativeHandle();
+            if (pipeline != boundPipeline) {
+                fn.vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+                boundPipeline = pipeline;
+            }
             fn.vkCmdSetScissor(command, 0, 1, &draw.scissor);
             for (const auto &set : draw.sets)
                 fn.vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, draw.layout, set.set, 1, &set.descriptor,

@@ -71,6 +71,11 @@ namespace sky::aurora {
             return false;
         }
 
+        cachedFunctions = functions;
+        for (uint32_t i = 0; i < static_cast<uint32_t>(PixelFormat::MAX); ++i)
+            cachedFormatFeatures[i] = GetFormatFeatureFlags(static_cast<PixelFormat>(i));
+        hasCachedFormatFeatures = true;
+
         LOG_I(TAG, "D3D12 device created successfully");
         return true;
     }
@@ -227,7 +232,7 @@ namespace sky::aurora {
 
     DirectFrameContext *D3D12Device::CreateDirectFrameContext(const DeviceFrameContextInitInfo &info)
     {
-        return BackendFrameContext::CreateDirect<D3D12DeviceFrameContext>(this, info);
+        return CreateRingDirectFrameContext(this, info, [this](uint32_t slot) { descriptorAllocator->BeginFrame(slot); });
     }
 
     Fence *D3D12Device::CreateFence(const Fence::Descriptor &desc)
@@ -398,8 +403,75 @@ namespace sky::aurora {
         return pipeline;
     }
 
+    std::optional<FrameError> D3D12Device::CheckDepthResolveSupport() const
+    {
+        const bool unhooked = hasCachedFormatFeatures && functions.options2 == cachedFunctions.options2 &&
+                              functions.createAllocator == cachedFunctions.createAllocator &&
+                              functions.createList1 == cachedFunctions.createList1 && functions.closeList == cachedFunctions.closeList;
+        if (unhooked) {
+            std::lock_guard lock(capabilityCacheMutex);
+            if (depthResolveProbed)
+                return cachedDepthResolveResult;
+        }
+        auto probe = [&]() -> std::optional<FrameError> {
+            D3D12_FEATURE_DATA_D3D12_OPTIONS2 options{};
+            auto                              status = functions.options2(device.Get(), &options);
+            if (status == E_INVALIDARG)
+                return FrameError{FrameErrorCode::UNSUPPORTED, "Depth resolve capability query is unavailable"};
+            if (FAILED(status))
+                return FrameError{FrameErrorCode::COMPILE_FAILED, {}, D3D12Error(status)};
+            if (options.ProgrammableSamplePositionsTier < D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_1)
+                return FrameError{FrameErrorCode::UNSUPPORTED, "Native depth resolve is unavailable"};
+            ComPtr<ID3D12CommandAllocator> allocator;
+            status = functions.createAllocator(device.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.GetAddressOf());
+            if (FAILED(status))
+                return FrameError{FrameErrorCode::COMPILE_FAILED, {}, D3D12Error(status)};
+            ComPtr<ID3D12GraphicsCommandList1> command;
+            status = functions.createList1(device.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), command.GetAddressOf());
+            if (status == E_NOINTERFACE)
+                return FrameError{FrameErrorCode::UNSUPPORTED, "Command list depth resolve is unavailable"};
+            if (FAILED(status))
+                return FrameError{FrameErrorCode::COMPILE_FAILED, {}, D3D12Error(status)};
+            status = functions.closeList(command.Get());
+            if (FAILED(status))
+                return FrameError{FrameErrorCode::COMPILE_FAILED, {}, D3D12Error(status)};
+            return {};
+        };
+        auto result = probe();
+        if (unhooked && (!result || result->code == FrameErrorCode::UNSUPPORTED)) {
+            std::lock_guard lock(capabilityCacheMutex);
+            depthResolveProbed       = true;
+            cachedDepthResolveResult = result;
+        }
+        return result;
+    }
+
+    std::variant<FrameError, UINT> D3D12Device::CheckMultisampleQuality(DXGI_FORMAT format, UINT sampleCount) const
+    {
+        const bool     unhooked = hasCachedFormatFeatures && functions.multisampleQuality == cachedFunctions.multisampleQuality;
+        const uint64_t key      = (static_cast<uint64_t>(format) << 32) | sampleCount;
+        if (unhooked) {
+            std::lock_guard lock(capabilityCacheMutex);
+            if (const auto found = multisampleQualityCache.find(key); found != multisampleQualityCache.end())
+                return found->second;
+        }
+        D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS quality{format, sampleCount, D3D12_MULTISAMPLE_QUALITY_LEVELS_FLAG_NONE, 0};
+        const auto                                    status = functions.multisampleQuality(device.Get(), &quality);
+        if (FAILED(status))
+            return FrameError{FrameErrorCode::COMPILE_FAILED, {}, D3D12Error(status)};
+        if (unhooked) {
+            std::lock_guard lock(capabilityCacheMutex);
+            multisampleQualityCache.emplace(key, quality.NumQualityLevels);
+        }
+        return quality.NumQualityLevels;
+    }
+
     PixelFormatFeatureFlags D3D12Device::GetFormatFeatureFlags(PixelFormat format) const
     {
+        const auto index = static_cast<uint32_t>(format);
+        if (hasCachedFormatFeatures && index < static_cast<uint32_t>(PixelFormat::MAX)) {
+            return cachedFormatFeatures[index];
+        }
         const DXGI_FORMAT dxgiFormat = FromPixelFormat(format);
         if (dxgiFormat == DXGI_FORMAT_UNKNOWN) {
             return {};

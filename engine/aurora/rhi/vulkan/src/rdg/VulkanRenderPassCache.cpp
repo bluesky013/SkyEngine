@@ -59,15 +59,19 @@ namespace sky::aurora {
         }
         for (uint32_t i = 0; i < info.correlatedViewMaskCount; ++i)
             key.push_back(info.pCorrelatedViewMasks[i]);
-        return cache.Acquire(std::move(key), [&]() -> std::variant<FrameError, std::shared_ptr<VulkanCachedRenderPass>> {
-            if (nextIdentity == UINT64_MAX)
-                return FrameError{FrameErrorCode::COMPILE_FAILED, "RenderPass cache identity exhausted"};
-            auto       pass   = std::make_shared<VulkanCachedRenderPass>(device);
-            const auto status = device.GetDeviceFn().vkCreateRenderPass2(device.GetNativeHandle(), &info, nullptr, &pass->handle);
-            if (status != VK_SUCCESS)
-                return VulkanFrameError(status, FrameErrorCode::COMPILE_FAILED);
-            pass->identity = nextIdentity++;
-            return pass;
-        });
+        uint64_t contentHash = 0xcbf29ce484222325ull;
+        for (const uint64_t word : key)
+            contentHash = detail::MixHash64(contentHash, word);
+        // Canonical content identity ensures render-pass eviction and recreation reuse existing PSOs.
+        const uint64_t identity = contentHash ? contentHash : 1u;
+        return cache.Acquire(VulkanRenderPassKey{std::move(key), contentHash},
+                             [&]() -> std::variant<FrameError, std::shared_ptr<VulkanCachedRenderPass>> {
+                                 auto       pass   = std::make_shared<VulkanCachedRenderPass>(device);
+                                 const auto status = device.GetDeviceFn().vkCreateRenderPass2(device.GetNativeHandle(), &info, nullptr, &pass->handle);
+                                 if (status != VK_SUCCESS)
+                                     return VulkanFrameError(status, FrameErrorCode::COMPILE_FAILED);
+                                 pass->identity = identity;
+                                 return pass;
+                             });
     }
 } // namespace sky::aurora

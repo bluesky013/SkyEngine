@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <aurora/rdg/DeviceFrameContext.h>
 #include <aurora/rhi/Device.h>
+#include <bit>
+#include <cmath>
 #include <cstring>
 #include <set>
 
@@ -173,8 +175,62 @@ namespace sky::aurora {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Shader layout creation failed"};
         return shader;
     }
-    FrameComposer::FrameComposer(Device &device, DeviceFrameContext &context, FrameGraphBuilder &builder, const FrameBuildInputs &inputs)
-        : device(device), context(context), builder(builder), inputs(inputs)
+    bool FrameSamplerCache::Key::operator<(const Key &other) const noexcept
+    {
+        return std::tie(magFilter, minFilter, mipmapMode, addressModeU, addressModeV, addressModeW, minLodBits, maxLodBits, maxAnisotropyBits,
+                        anisotropyEnable) <
+               std::tie(other.magFilter, other.minFilter, other.mipmapMode, other.addressModeU, other.addressModeV, other.addressModeW,
+                        other.minLodBits, other.maxLodBits, other.maxAnisotropyBits, other.anisotropyEnable);
+    }
+
+    std::variant<FrameError, SamplerPtr> FrameSamplerCache::Acquire(Device &device, uint64_t deviceEpoch, const Sampler::Descriptor &desc)
+    {
+        if (owner != &device || epoch != deviceEpoch) {
+            entries.clear();
+            lru.clear();
+            owner = &device;
+            epoch = deviceEpoch;
+        }
+        const auto  floatBits     = [](float v) { return std::bit_cast<uint32_t>(v == 0.f ? 0.f : v); };
+        const float effectiveAniso = desc.anisotropyEnable ? desc.maxAnisotropy : 0.f;
+        const bool  cacheable     = std::isfinite(desc.minLod) && std::isfinite(desc.maxLod) && std::isfinite(effectiveAniso);
+        const Key   key{desc.magFilter,       desc.minFilter,           desc.mipmapMode,           desc.addressModeU,   desc.addressModeV,
+                      desc.addressModeW,    floatBits(desc.minLod),   floatBits(desc.maxLod),    floatBits(effectiveAniso), desc.anisotropyEnable};
+        if (cacheable) {
+            if (const auto found = entries.find(key); found != entries.end()) {
+                lru.splice(lru.begin(), lru, found->second);
+                return found->second->second;
+            }
+        }
+        SamplerPtr sampler(device.CreateSampler(desc));
+        if (!sampler)
+            return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Feature sampler creation failed"};
+        if (cacheable) {
+            constexpr size_t kMaxEntries = 1024;
+            if (entries.size() >= kMaxEntries && !lru.empty()) {
+                entries.erase(lru.back().first);
+                lru.pop_back();
+            }
+            lru.emplace_front(key, sampler);
+            entries.emplace(key, lru.begin());
+        }
+        return sampler;
+    }
+
+    void FrameSamplerCache::Clear() noexcept
+    {
+        entries.clear();
+        lru.clear();
+        owner = nullptr;
+        epoch = 0;
+    }
+
+    FrameComposer::FrameComposer(Device                 &device,
+                                 DeviceFrameContext     &context,
+                                 FrameGraphBuilder      &builder,
+                                 const FrameBuildInputs &inputs,
+                                 FrameSamplerCache      *samplers)
+        : device(device), context(context), builder(builder), inputs(inputs), externalSamplers(samplers)
     {
     }
     void FrameComposer::AddImage(RenderResourceKey key, GraphImageHandle image)
@@ -218,10 +274,8 @@ namespace sky::aurora {
     }
     std::variant<FrameError, SamplerPtr> FrameComposer::CreateSampler(const Sampler::Descriptor &desc)
     {
-        SamplerPtr sampler(device.CreateSampler(desc));
-        if (!sampler)
-            return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Feature sampler creation failed"};
-        return sampler;
+        auto &cache = externalSamplers ? *externalSamplers : localSamplers;
+        return cache.Acquire(device, inputs.lease.context.deviceEpoch, desc);
     }
     std::variant<FrameError, RasterBufferRange> FrameComposer::Upload(std::span<const std::byte> bytes, BufferUsageFlags usage)
     {
@@ -298,14 +352,9 @@ namespace sky::aurora {
         const auto available = context.AvailableFrameBufferBytes(inputs.lease, FrameBufferKind::UNIFORM);
         if (const auto *error = std::get_if<FrameError>(&available))
             return *error;
-        if (auto error = ValidateParameterResources(shader, set, state, resources))
+        FrameBindingGroupUse resourceKey;
+        if (auto error = ValidateParameterResources(shader, set, state, resources, &resourceKey))
             return *error;
-        RasterDraw key;
-        key.shader       = shader;
-        const auto bound = SetRasterBindings(key, resources);
-        if (const auto *error = std::get_if<FrameError>(&bound))
-            return *error;
-        const auto       &resourceKey = key.groups[set];
         ParameterGroupKey cacheKey{shader, set, state.fields, resourceKey.group};
         if (const auto entry = parameterGroups.find(cacheKey); entry != parameterGroups.end()) {
             auto result = entry->second;
@@ -319,10 +368,26 @@ namespace sky::aurora {
             result.imageUses = resourceKey.imageUses;
             return result;
         }
-        auto materialized = FrameGraphServices::MaterializeParameters(shader, set, state, std::move(resources));
-        if (auto *group = std::get_if<FrameBindingGroupUse>(&materialized); group && parameterGroups.size() < 1024)
-            parameterGroups.emplace(std::move(cacheKey), *group);
-        return materialized;
+        // Parameters were already validated above; materialize directly without re-validating.
+        ShaderParameterTransaction                   update(*shader, set, state);
+        std::shared_ptr<const ShaderParameterPacket> packet;
+        if (!update.Finalize(packet))
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, update.GetError()};
+        for (const auto &uniform : packet->uniforms) {
+            const auto allocated = WriteUniform(set, uniform.binding, uniform.bytes, uniform.type);
+            if (const auto *error = std::get_if<FrameError>(&allocated))
+                return *error;
+            resources.uniforms.push_back(std::get<RasterUniformBinding>(allocated));
+        }
+        RasterDraw staged;
+        staged.shader          = std::move(shader);
+        const auto stagedBound = SetRasterBindings(staged, std::move(resources));
+        if (const auto *error = std::get_if<FrameError>(&stagedBound))
+            return *error;
+        auto result = std::move(staged.groups[set]);
+        if (parameterGroups.size() < 1024)
+            parameterGroups.emplace(std::move(cacheKey), result);
+        return result;
     }
     void FrameComposer::SetPreparedView(const PreparedViewData *prepared, const PreparedRasterIndex *index)
     {
@@ -423,10 +488,6 @@ namespace sky::aurora {
     FrameOperationResult FrameComposer::Raster(FrameRasterPass pass)
     {
         return builder.Raster(std::move(pass));
-    }
-    FrameOperationResult FrameComposer::Fullscreen(FrameRasterPass pass)
-    {
-        return builder.Fullscreen(std::move(pass));
     }
     FrameOperationResult FrameComposer::Compute(FrameComputePass pass)
     {

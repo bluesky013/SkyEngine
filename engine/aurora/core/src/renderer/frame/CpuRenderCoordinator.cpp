@@ -19,7 +19,7 @@ namespace sky::aurora {
         {
             auto expected = CpuCoordinatorState::RUNNING;
             phase.compare_exchange_strong(expected, CpuCoordinatorState::STOPPING);
-            input.Close();
+            input->Close();
         }
 
         void Publish(CpuPacketCompleted result)
@@ -99,8 +99,13 @@ namespace sky::aurora {
                 Close();
             } else {
                 store = std::make_unique<CpuSceneStore>();
-                if (runtime)
+                if (runtime) {
+                    runtime->SetWakeup([weak = std::weak_ptr<FramePacketQueue>(input)] {
+                        if (auto queue = weak.lock())
+                            queue->Wake();
+                    });
                     failure = runtime->Initialize();
+                }
             }
             {
                 std::lock_guard lock(startMutex);
@@ -116,9 +121,9 @@ namespace sky::aurora {
                     if (failure)
                         Close();
                 }
-                auto packet = runtime ? input.WaitPopFor(std::chrono::milliseconds(1)) : input.WaitPop();
+                auto packet = runtime ? input->WaitPopFor(std::chrono::milliseconds(1)) : input->WaitPop();
                 if (!packet) {
-                    if (input.IsClosed())
+                    if (input->IsClosed())
                         break;
                     continue;
                 }
@@ -182,7 +187,7 @@ namespace sky::aurora {
             }
         }
 
-        FramePacketQueue                               input;
+        std::shared_ptr<FramePacketQueue>              input = std::make_shared<FramePacketQueue>();
         std::mutex                                     resultMutex;
         std::vector<std::optional<CpuPacketCompleted>> results;
         size_t                                         resultHead           = 0;
@@ -217,7 +222,7 @@ namespace sky::aurora {
         if (builder && runtime)
             return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Runtime owns its prepare builder"};
         auto created = std::make_unique<State>(info, std::move(builder), std::move(runtime));
-        if (!created->input.Init(info.maxPendingPackets))
+        if (!created->input->Init(info.maxPendingPackets))
             return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Invalid packet queue"};
         created->worker = std::thread([raw = created.get()] { raw->Run(); });
         {
@@ -253,7 +258,7 @@ namespace sky::aurora {
             return {PacketSubmitStatus::BUSY};
         }
         const auto sequence = packet->sequence;
-        auto       result   = state->input.TrySubmit(packet);
+        auto       result   = state->input->TrySubmit(packet);
         if (result.status == PacketSubmitStatus::ACCEPTED) {
             ++state->outstanding;
             state->lastAcceptedSequence = sequence;

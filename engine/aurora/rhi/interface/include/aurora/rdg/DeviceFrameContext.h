@@ -4,6 +4,7 @@
 #include <aurora/rhi/Buffer.h>
 #include <aurora/rhi/SubmitInfo.h>
 #include <cstddef>
+#include <functional>
 #include <span>
 
 namespace sky::aurora {
@@ -40,7 +41,7 @@ namespace sky::aurora {
         uint32_t renderTargets       = 128;
         uint64_t storageBytes        = 4 * 1024 * 1024;
     };
-    enum class FrameBufferKind : uint8_t { STAGING, UNIFORM, STORAGE = 3 };
+    enum class FrameBufferKind : uint8_t { STAGING, UNIFORM, STORAGE, END };
     // Uniform size includes zero-filled binding padding; ownership does not extend lease validity.
     struct FrameBufferSlice {
         DeviceFrameLease lease;
@@ -106,6 +107,10 @@ namespace sky::aurora {
         virtual FrameOperationResult UntrackResource(const FrameResource &)
         {
             return FrameError{FrameErrorCode::UNSUPPORTED};
+        }
+        // Non-blocking thread-safe callback invoked when async worker encoding completes.
+        virtual void SetEncodingWakeup(std::function<void()>)
+        {
         }
     };
 

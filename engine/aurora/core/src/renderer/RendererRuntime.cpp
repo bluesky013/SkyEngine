@@ -128,6 +128,10 @@ namespace sky::aurora {
                 : init(value), instance(instance), events(std::move(events))
             {
             }
+            void SetWakeup(std::function<void()> wakeup) override
+            {
+                wakeCoordinator = std::move(wakeup);
+            }
             std::optional<RendererError> Initialize() override;
             std::optional<RendererError> Validate(const FramePacket &packet) const override;
             std::optional<RendererError> Applied(CpuSceneStore &store, FramePacket &packet, const PacketApplyResult &applied) override
@@ -256,12 +260,14 @@ namespace sky::aurora {
             RendererInitInfo                                   init;
             Instance                                          &instance;
             std::shared_ptr<RuntimeEvents>                     events;
+            std::function<void()>                              wakeCoordinator;
             std::unique_ptr<Instance::DeviceSession>           session;
             Device                                            *device = nullptr;
             std::unique_ptr<DeviceFrameContext>                context;
             std::unique_ptr<ResourceCatalog>                   catalog;
             std::unique_ptr<ResourceUploader>                  uploader;
             std::unique_ptr<FrameScheduler>                    scheduler;
+            FrameSamplerCache                                  samplerCache;
             std::map<uint32_t, std::shared_ptr<RuntimeOutput>> outputs;
             std::map<uint32_t, OutputFailureDisposition>       failedOutputs;
             std::map<ResourceKey, ResourceTicket>              tickets;
@@ -310,6 +316,8 @@ namespace sky::aurora {
             context.reset(device->CreateFrameContext(info));
             if (!context || context->GetIdentity().deviceEpoch != info.deviceEpoch)
                 return RendererError{RendererErrorCode::UNSUPPORTED, "Backend could not initialize its frame context"};
+            if (wakeCoordinator)
+                context->SetEncodingWakeup(wakeCoordinator);
             auto created = ResourceCatalog::Create({info.deviceEpoch, init.maxPendingResourceBytes});
             if (const auto *error = std::get_if<RendererError>(&created))
                 return *error;
@@ -645,7 +653,7 @@ namespace sky::aurora {
                 fail(*error);
                 return;
             }
-            FrameComposer composer(*device, *context, graph.builder, frame.inputs);
+            FrameComposer composer(*device, *context, graph.builder, frame.inputs, &samplerCache);
             if (auto error = ImportResourceImages(frame, graph, composer)) {
                 fail(*error);
                 return;
@@ -964,9 +972,13 @@ namespace sky::aurora {
                 if (const auto *error = std::get_if<FrameError>(&imported)) {
                     return *error;
                 }
+                const auto renderedImage = graph.renderedImages.find(id.index);
+                if (renderedImage == graph.renderedImages.end()) {
+                    return FrameError{FrameErrorCode::INVALID_STATE, "Missing rendered output image for readback"};
+                }
                 BufferImageCopyPass copy;
                 copy.buffer             = std::get<GraphBufferHandle>(imported);
-                copy.image              = graph.renderedImages.at(id.index);
+                copy.image              = renderedImage->second;
                 copy.direction          = ImageCopyDirection::IMAGE_TO_BUFFER;
                 copy.region.subRange    = {0, 0, 1, AspectFlagBit::COLOR_BIT};
                 copy.region.imageExtent = {extent.width, extent.height, 1};
@@ -1236,6 +1248,9 @@ namespace sky::aurora {
             }
             catalog.reset();
             scheduler.reset();
+            samplerCache.Clear();
+            if (context)
+                context->SetEncodingWakeup({});
             context.reset();
             features.Shutdown();
             for (const auto id : features.CollectRetired())

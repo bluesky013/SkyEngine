@@ -143,8 +143,11 @@ namespace sky::aurora {
 
     // ---- VulkanCommandPool ----
 
-    VulkanCommandPool::VulkanCommandPool(VulkanDevice &device, uint32_t queueFamilyIndex, VkCommandBufferLevel level)
-        : device(device), queueFamilyIndex(queueFamilyIndex), level(level)
+    VulkanCommandPool::VulkanCommandPool(VulkanDevice            &device,
+                                         uint32_t                 queueFamilyIndex,
+                                         VkCommandBufferLevel     level,
+                                         VkCommandPoolCreateFlags flags)
+        : device(device), queueFamilyIndex(queueFamilyIndex), level(level), flags(flags)
     {
     }
 
@@ -165,7 +168,7 @@ namespace sky::aurora {
         VkCommandPoolCreateInfo poolInfo = {};
         poolInfo.sType                   = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
         poolInfo.queueFamilyIndex        = queueFamilyIndex;
-        poolInfo.flags                   = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        poolInfo.flags                   = flags;
 
         VkResult result = device.GetDeviceFn().vkCreateCommandPool(device.GetNativeHandle(), &poolInfo, nullptr, &pool);
         if (result != VK_SUCCESS) {

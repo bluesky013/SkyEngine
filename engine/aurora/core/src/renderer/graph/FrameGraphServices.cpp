@@ -10,7 +10,8 @@ namespace sky::aurora {
     std::optional<FrameError> FrameGraphServices::ValidateParameterResources(ShaderPtr                              owner,
                                                                              uint32_t                               set,
                                                                              const ShaderParameterTransactionState &state,
-                                                                             const RasterBindingDraft              &resources)
+                                                                             const RasterBindingDraft              &resources,
+                                                                             FrameBindingGroupUse                  *outGroup)
     {
         const auto invalid = [](const char *message) { return FrameError{FrameErrorCode::INVALID_ARGUMENT, message}; };
         if (!owner || set >= MAX_SHADER_SETS)
@@ -60,6 +61,8 @@ namespace sky::aurora {
                 error->code = FrameErrorCode::INVALID_ARGUMENT;
             return error;
         }
+        if (outGroup)
+            *outGroup = std::move(candidate.groups[set]);
         return {};
     }
 

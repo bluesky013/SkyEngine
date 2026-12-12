@@ -553,13 +553,15 @@ TEST(FrameComputeAnalysis, ConflictingKindsAreRejectedAtNativeStateGranularity)
         ShaderResource storage;
         storage.type                 = ShaderResourceType::STORAGE_BUFFER;
         storage.binding              = 1;
+        storage.access               = ShaderResourceAccess::READ_ONLY;
         storage.bufferKind           = ShaderBufferKind::STRUCTURED;
         storage.elementStride        = 16;
         shader->reflection.resources = {uniform, storage};
         pass.shader                  = ShaderPtr(shader);
         pass.sideEffect              = true;
         passBindings.buffers         = {{0, 0, {{1, 0}, 0, 16}, 0, FrameAccessMode::READ, FrameBufferBindingKind::UNIFORM},
-                                        {0, 1, {{1, 0}, 32, 16}, 0, FrameAccessMode::READ, FrameBufferBindingKind::STORAGE}};
+                                        {0, 1, {{1, 0}, 32, 16}, 0, FrameAccessMode::READ, FrameBufferBindingKind::STORAGE,
+                                         ShaderResourceAccess::READ_ONLY, ShaderBufferKind::STRUCTURED, 16}};
         auto assign                  = [&] {
             if (custom) {
                 FrameCustomPass callback;
@@ -574,12 +576,20 @@ TEST(FrameComputeAnalysis, ConflictingKindsAreRejectedAtNativeStateGranularity)
             }
         };
         assign();
+        EXPECT_TRUE(std::holds_alternative<FrameGraphAnalysis>(AnalyzeFrameGraph(FrozenFrameGraph(1, data))));
+        shader->reflection.resources[1].access = ShaderResourceAccess::READ_WRITE;
+        passBindings.buffers[1].resourceAccess = ShaderResourceAccess::READ_WRITE;
+        assign();
         EXPECT_TRUE(std::holds_alternative<FrameError>(AnalyzeFrameGraph(FrozenFrameGraph(1, data))));
         std::reverse(passBindings.buffers.begin(), passBindings.buffers.end());
         assign();
         EXPECT_TRUE(std::holds_alternative<FrameError>(AnalyzeFrameGraph(FrozenFrameGraph(1, data))));
         passBindings.buffers[1].kind                  = FrameBufferBindingKind::STORAGE;
+        passBindings.buffers[1].resourceAccess        = ShaderResourceAccess::READ_WRITE;
+        passBindings.buffers[1].bufferKind            = ShaderBufferKind::STRUCTURED;
+        passBindings.buffers[1].elementStride         = 16;
         shader->reflection.resources[0].type          = ShaderResourceType::STORAGE_BUFFER;
+        shader->reflection.resources[0].access        = ShaderResourceAccess::READ_WRITE;
         shader->reflection.resources[0].bufferKind    = ShaderBufferKind::STRUCTURED;
         shader->reflection.resources[0].elementStride = 16;
         assign();

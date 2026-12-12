@@ -17,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <span>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -199,6 +200,9 @@ namespace sky {
 
         // Submit a task to a worker queue (round-robin + work-stealing).
         void Schedule(ThreadTask &&task);
+
+        // Submit multiple tasks across worker queues with one bounded wakeup.
+        void ScheduleBatch(std::span<ThreadTask> tasks);
 
         // Submit a single task. Returns a future that signals completion.
         std::future<void> Dispatch(ThreadTask &&task);

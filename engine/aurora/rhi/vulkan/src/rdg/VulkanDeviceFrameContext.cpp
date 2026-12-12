@@ -9,60 +9,51 @@
 #include <VulkanInstance.h>
 #include <VulkanShader.h>
 #include <algorithm>
-#include <core/async/TaskDispatcher.h>
+#include <common/FrameEncodingDispatcher.h>
 #include <core/logger/Logger.h>
 
 namespace sky::aurora {
     namespace {
-        struct VulkanEncodeWorker final : ThreadContext {
-            explicit VulkanEncodeWorker(uint32_t index) : index(index)
-            {
-            }
-            uint32_t index;
-        };
-        struct WorkerPartition {
-            std::unique_ptr<VulkanCommandPool> pool;
-            std::vector<VkCommandBuffer>       commands;
-            uint64_t                           generation = 0;
-            uint32_t                           issued     = 0;
+        struct VulkanQuerySlot {
+            VkQueryPool pool     = VK_NULL_HANDLE;
+            uint32_t    capacity = 0;
         };
         class VulkanProfile final : public FrameGpuProfileReader {
         public:
             explicit VulkanProfile(VulkanDevice &device) : device(device)
             {
             }
-            ~VulkanProfile() override
-            {
-                if (pool)
-                    device.GetDeviceFn().vkDestroyQueryPool(device.GetNativeHandle(), pool, nullptr);
-            }
-            std::optional<FrameError> Init(const VulkanCompiledFrame &plan)
+            // Pool is owned by the per-slot VulkanQuerySlot and outlives submission retirement.
+            std::optional<FrameError> Init(VulkanQuerySlot &slot, uint64_t cachedMask, double cachedPeriod, const VulkanCompiledFrame &plan)
             {
                 const auto &fn = device.GetDeviceFn();
                 if (!fn.vkCreateQueryPool || !fn.vkDestroyQueryPool || !fn.vkCmdResetQueryPool || !fn.vkCmdWriteTimestamp ||
                     !fn.vkGetQueryPoolResults)
                     return FrameError{FrameErrorCode::UNSUPPORTED, "Vulkan timestamp entry points unavailable"};
-                const auto &instance = device.GetVulkanInstance().GetInstanceFn();
-                uint32_t    count    = 0;
-                instance.vkGetPhysicalDeviceQueueFamilyProperties(device.GetGpuHandle(), &count, nullptr);
-                std::vector<VkQueueFamilyProperties> families(count);
-                instance.vkGetPhysicalDeviceQueueFamilyProperties(device.GetGpuHandle(), &count, families.data());
-                const auto family = device.GetQueueFamilyIndex(QueueType::GRAPHICS);
-                if (family >= count || !families[family].timestampValidBits || families[family].timestampValidBits > 64)
+                if (!cachedMask)
                     return FrameError{FrameErrorCode::UNSUPPORTED, "Graphics queue has no timestamp support"};
-                const auto bits    = families[family].timestampValidBits;
-                mask               = bits == 64 ? UINT64_MAX : (uint64_t{1} << bits) - 1;
-                period             = device.GetLimits().timestampPeriod;
+                mask               = cachedMask;
+                period             = cachedPeriod;
                 const auto &passes = plan.graph->GetData().passes;
                 if (passes.size() > 4096)
                     return FrameError{FrameErrorCode::UNSUPPORTED, "Profiling supports at most 4096 graph passes"};
                 queryCount = 2 + 2 * static_cast<uint32_t>(passes.size());
-                VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
-                info.queryType     = VK_QUERY_TYPE_TIMESTAMP;
-                info.queryCount    = queryCount;
-                const auto created = fn.vkCreateQueryPool(device.GetNativeHandle(), &info, nullptr, &pool);
-                if (created != VK_SUCCESS)
-                    return VulkanFrameError(created, FrameErrorCode::OUT_OF_MEMORY);
+                if (!slot.pool || slot.capacity < queryCount) {
+                    if (slot.pool) {
+                        fn.vkDestroyQueryPool(device.GetNativeHandle(), slot.pool, nullptr);
+                        slot.pool     = VK_NULL_HANDLE;
+                        slot.capacity = 0;
+                    }
+                    const uint32_t        allocated = std::max<uint32_t>(queryCount, 64u);
+                    VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+                    info.queryType     = VK_QUERY_TYPE_TIMESTAMP;
+                    info.queryCount    = allocated;
+                    const auto created = fn.vkCreateQueryPool(device.GetNativeHandle(), &info, nullptr, &slot.pool);
+                    if (created != VK_SUCCESS)
+                        return VulkanFrameError(created, FrameErrorCode::OUT_OF_MEMORY);
+                    slot.capacity = allocated;
+                }
+                pool = slot.pool;
                 for (const auto pass : plan.livePasses) {
                     if (const auto *raster = std::get_if<FrameRasterPass>(&passes[pass]))
                         profile.intervals.push_back({pass, raster->profileLabel.empty() ? "raster" : raster->profileLabel, 0});
@@ -70,7 +61,7 @@ namespace sky::aurora {
                         profile.intervals.push_back({pass, copy->profileLabel, 0});
                 }
                 profile.transientPoolBytes = device.GetTransientPool().GetStats().bytes;
-                profile.queryBytes         = uint64_t(queryCount) * sizeof(uint64_t);
+                profile.queryBytes         = uint64_t(slot.capacity) * sizeof(uint64_t);
                 return {};
             }
             FrameGpuProfileResult Read() const override
@@ -78,8 +69,9 @@ namespace sky::aurora {
                 auto       result = profile;
                 const auto read   = [&](uint32_t first, double &milliseconds) -> std::optional<FrameError> {
                     uint64_t   timestamps[2]{};
-                    const auto status = device.GetDeviceFn().vkGetQueryPoolResults(device.GetNativeHandle(), pool, first, 2, sizeof(timestamps),
-                                                                                     timestamps, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+                    const auto status = device.GetDeviceFn().vkGetQueryPoolResults(
+                        device.GetNativeHandle(), pool, first, 2, sizeof(timestamps), timestamps, sizeof(uint64_t),
+                        VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
                     if (status != VK_SUCCESS)
                         return VulkanFrameError(status, FrameErrorCode::INVALID_STATE);
                     milliseconds = double((timestamps[1] - timestamps[0]) & mask) * period * 1.e-6;
@@ -102,31 +94,28 @@ namespace sky::aurora {
             FrameGpuProfile profile;
         };
     } // namespace
-    struct VulkanDeviceFrameContext::EncodingSession {
-        std::shared_ptr<VulkanProfile>         profile;
-        EncodingTicket                         ticket;
-        std::shared_ptr<VulkanCompiledFrame>   plan;
-        TaskDispatcher                         dispatcher;
-        std::future<DispatchState>             completion;
-        std::vector<VkCommandBuffer>           fragments;
-        std::vector<std::optional<FrameError>> errors;
-        std::atomic_bool                       cancelled{false};
-    };
+    struct VulkanDeviceFrameContext::EncodingSession : FrameEncodingBatch<VulkanCompiledFrame, VkCommandBuffer, VulkanProfile> {};
     struct VulkanDeviceFrameContext::State {
         struct Descriptors {
             VkDescriptorPool             pool      = VK_NULL_HANDLE;
             uint32_t                     resources = 0, samplers = 0, sets = 0;
             std::vector<VkDescriptorSet> allocated;
         };
-        FrameAllocationLimits                     limits;
-        std::vector<Descriptors>                  descriptors;
-        std::vector<std::vector<WorkerPartition>> partitions;
-        std::unique_ptr<ThreadPool>               pool;
-        std::unique_ptr<EncodingSession>          session;
-        uint32_t                                  maxRecordings = 0;
-        bool                                      gpuProfiling  = false;
-        const BackendCompiledFrame               *issuedPlan    = nullptr;
-        CompiledFrameIdentity                     issuedIdentity;
+        struct CompileCheckpoint {
+            uint32_t resources = 0, samplers = 0, sets = 0;
+            size_t   allocated = 0;
+        };
+        FrameAllocationLimits                                                      limits;
+        std::vector<Descriptors>                                                   descriptors;
+        std::vector<VulkanQuerySlot>                                               querySlots;
+        uint64_t                                                                   timestampMask   = 0;
+        double                                                                     timestampPeriod = 0;
+        CompileCheckpoint                                                          checkpoint;
+        std::vector<std::vector<WorkerPartition<VulkanCommandPool, VkCommandBuffer>>> partitions;
+        std::unique_ptr<ThreadPool>                                                pool;
+        std::unique_ptr<EncodingSession>                                           session;
+        uint32_t                                                                   maxRecordings = 0;
+        bool                                                                       gpuProfiling  = false;
 
         bool Encode(VulkanDevice &device, EncodingSession &batch, uint32_t taskIndex, uint32_t worker)
         {
@@ -139,13 +128,13 @@ namespace sky::aurora {
                 batch.errors[taskIndex] = VulkanFrameError(status, FrameErrorCode::ENCODE_FAILED);
                 return false;
             };
-            // Only this actual worker touches its partition; a new lease means the old GPU use retired.
-            if (partition.generation != lease.generation) {
+            // Each encoding session gets a monotonic sessionId so same-lease retries reset worker pools cleanly.
+            if (partition.sessionId != batch.ticket.sessionId) {
                 const auto reset = fn.vkResetCommandPool(device.GetNativeHandle(), partition.pool->GetNativeHandle(), 0);
                 if (reset != VK_SUCCESS)
                     return fail(reset);
-                partition.generation = lease.generation;
-                partition.issued     = 0;
+                partition.sessionId = batch.ticket.sessionId;
+                partition.issued    = 0;
             }
             const auto ordinal = partition.issued++;
             if (ordinal == partition.commands.size()) {
@@ -201,6 +190,9 @@ namespace sky::aurora {
         // Native slot resources must outlive submitted work, including serial recording.
         if (!state->descriptors.empty())
             device->GetQueue(QueueType::GRAPHICS)->WaitIdle();
+        for (auto &query : state->querySlots)
+            if (query.pool)
+                device->GetDeviceFn().vkDestroyQueryPool(device->GetNativeHandle(), query.pool, nullptr);
         for (auto &partition : state->descriptors)
             if (partition.pool)
                 device->GetDeviceFn().vkDestroyDescriptorPool(device->GetNativeHandle(), partition.pool, nullptr);
@@ -210,6 +202,20 @@ namespace sky::aurora {
         state->gpuProfiling = info.gpuProfiling;
         state->limits       = info.allocations;
         state->descriptors.resize(info.inflightNum);
+        if (info.gpuProfiling) {
+            state->querySlots.resize(info.inflightNum);
+            const auto &instFn = device->GetVulkanInstance().GetInstanceFn();
+            uint32_t    count  = 0;
+            instFn.vkGetPhysicalDeviceQueueFamilyProperties(device->GetGpuHandle(), &count, nullptr);
+            std::vector<VkQueueFamilyProperties> families(count);
+            instFn.vkGetPhysicalDeviceQueueFamilyProperties(device->GetGpuHandle(), &count, families.data());
+            const auto family = device->GetQueueFamilyIndex(QueueType::GRAPHICS);
+            if (family < count && families[family].timestampValidBits && families[family].timestampValidBits <= 64) {
+                const auto bits        = families[family].timestampValidBits;
+                state->timestampMask   = bits == 64 ? UINT64_MAX : (uint64_t{1} << bits) - 1;
+                state->timestampPeriod = device->GetLimits().timestampPeriod;
+            }
+        }
         const auto &fn = device->GetDeviceFn();
         if (!device->IsDynamicRenderingEnabled()) {
             if (!fn.vkCreateRenderPass2 || !fn.vkDestroyRenderPass || !fn.vkCreateFramebuffer || !fn.vkDestroyFramebuffer ||
@@ -230,14 +236,22 @@ namespace sky::aurora {
                 slot.resize(info.parallelNum);
                 for (auto &partition : slot) {
                     partition.pool = std::make_unique<VulkanCommandPool>(*device, device->GetQueueFamilyIndex(QueueType::GRAPHICS),
-                                                                         VK_COMMAND_BUFFER_LEVEL_SECONDARY);
+                                                                         VK_COMMAND_BUFFER_LEVEL_SECONDARY, VK_COMMAND_POOL_CREATE_TRANSIENT_BIT);
                     if (!partition.pool->Init())
                         return false;
                 }
             }
-            state->pool = std::make_unique<ThreadPool>(info.parallelNum, [](uint32_t index) { return new VulkanEncodeWorker(index); });
+            state->pool = std::make_unique<ThreadPool>(info.parallelNum, [](uint32_t index) { return new FrameEncodeWorker(index); });
         }
         return true;
+    }
+    uint32_t VulkanDeviceFrameContext::GetParallelWorkerCount() const noexcept
+    {
+        return state->pool ? state->pool->GetThreadCount() : 1u;
+    }
+    uint32_t VulkanDeviceFrameContext::GetMaxRecordings() const noexcept
+    {
+        return state->maxRecordings;
     }
     FrameBufferStorageResult VulkanDeviceFrameContext::CreateFrameBuffer(const Buffer::Descriptor &desc)
     {
@@ -330,56 +344,40 @@ namespace sky::aurora {
         return result;
     }
 
-    FrameCompileResult VulkanDeviceFrameContext::Compile(const DeviceFrameLease &lease, std::shared_ptr<const FrozenFrameGraph> graph)
+    void VulkanDeviceFrameContext::BeginCompileTransaction(const DeviceFrameLease &lease) noexcept
     {
-        auto valid = ValidateCompileLease(lease);
-        if (auto *error = std::get_if<FrameError>(&valid))
-            return std::move(*error);
-        if (!graph)
-            return FrameError{FrameErrorCode::INVALID_ARGUMENT};
-        auto      &partition = state->descriptors[lease.slot];
-        const auto resources = partition.resources, samplers = partition.samplers, sets = partition.sets;
-        const auto cursor   = partition.allocated.size();
-        auto       rollback = [&]() -> std::optional<FrameError> {
-            if (partition.allocated.size() > cursor) {
-                const auto status = device->GetDeviceFn().vkFreeDescriptorSets(device->GetNativeHandle(), partition.pool,
-                                                                                     static_cast<uint32_t>(partition.allocated.size() - cursor),
-                                                                                     partition.allocated.data() + cursor);
-                if (status != VK_SUCCESS) {
-                    auto error = VulkanFrameError(status, FrameErrorCode::COMPILE_FAILED);
-                    ObserveFailure(error);
-                    return error;
-                }
+        const auto &partition = state->descriptors[lease.slot];
+        state->checkpoint     = {partition.resources, partition.samplers, partition.sets, partition.allocated.size()};
+    }
+    std::optional<FrameError> VulkanDeviceFrameContext::RollbackCompileTransaction(const DeviceFrameLease &lease) noexcept
+    {
+        auto &partition = state->descriptors[lease.slot];
+        if (partition.allocated.size() > state->checkpoint.allocated) {
+            const auto status = device->GetDeviceFn().vkFreeDescriptorSets(
+                device->GetNativeHandle(), partition.pool, static_cast<uint32_t>(partition.allocated.size() - state->checkpoint.allocated),
+                partition.allocated.data() + state->checkpoint.allocated);
+            if (status != VK_SUCCESS) {
+                auto error = VulkanFrameError(status, FrameErrorCode::COMPILE_FAILED);
+                ObserveFailure(error);
+                return error;
             }
-            partition.allocated.resize(cursor);
-            partition.resources = resources;
-            partition.samplers  = samplers;
-            partition.sets      = sets;
-            return {};
-        };
+        }
+        partition.allocated.resize(state->checkpoint.allocated);
+        partition.resources = state->checkpoint.resources;
+        partition.samplers  = state->checkpoint.samplers;
+        partition.sets      = state->checkpoint.sets;
+        return {};
+    }
+    BackendCompileResult VulkanDeviceFrameContext::CompileGraph(const DeviceFrameLease &lease, std::shared_ptr<const FrozenFrameGraph> graph)
+    {
         auto result = compiler->Compile(std::move(graph), *this, lease);
-        if (auto *error = std::get_if<FrameError>(&result)) {
-            ObserveFailure(*error);
-            if (auto failure = rollback(); failure && error->cause.code != GpuErrorCode::DEVICE_LOST)
-                return std::move(*failure);
+        if (auto *error = std::get_if<FrameError>(&result))
             return std::move(*error);
-        }
-        if (std::holds_alternative<FrameNoWork>(result)) {
-            if (auto failure = rollback())
-                return std::move(*failure);
+        if (std::holds_alternative<FrameNoWork>(result))
             return FrameNoWork{};
-        }
-        auto plan     = std::move(std::get<std::unique_ptr<VulkanCompiledFrame>>(result));
-        auto reserved = ReservePlan(lease, *plan->graph, plan->resources, plan->finalImageContents);
-        if (auto *error = std::get_if<FrameError>(&reserved)) {
-            if (auto failure = rollback())
-                return std::move(*failure);
-            return std::move(*error);
-        }
-        plan->reservation     = std::move(std::get<FramePlanLease>(reserved));
-        state->issuedPlan     = plan.get();
-        state->issuedIdentity = plan->GetIdentity();
-        return std::unique_ptr<BackendCompiledFrame>(std::move(plan));
+        auto plan      = std::move(std::get<std::unique_ptr<VulkanCompiledFrame>>(result));
+        auto *raw      = plan.get();
+        return BackendCompilePlan{std::move(plan), raw->graph.get(), &raw->resources, raw->finalImageContents, &raw->reservation};
     }
     FrameRecordResult VulkanDeviceFrameContext::RecordPrimary(EncodingSession &session)
     {
@@ -419,7 +417,7 @@ namespace sky::aurora {
     }
     FrameDispatchResult VulkanDeviceFrameContext::Dispatch(std::unique_ptr<BackendCompiledFrame> &compiled)
     {
-        if (!compiled || compiled.get() != state->issuedPlan || compiled->GetIdentity() != state->issuedIdentity)
+        if (!MatchesIssuedPlan(compiled))
             return FrameError{FrameErrorCode::WRONG_CONTEXT};
         auto *plan    = static_cast<VulkanCompiledFrame *>(compiled.get());
         auto  started = BeginEncoding(plan->reservation);
@@ -428,62 +426,44 @@ namespace sky::aurora {
         auto batch    = std::make_unique<EncodingSession>();
         batch->ticket = std::get<EncodingTicket>(started);
         batch->plan.reset(static_cast<VulkanCompiledFrame *>(compiled.release()));
-        state->issuedPlan = nullptr;
+        ClearIssuedPlan();
         const auto ticket = batch->ticket;
         if (state->gpuProfiling) {
             batch->profile = std::make_shared<VulkanProfile>(*device);
-            if (auto error = batch->profile->Init(*plan)) {
+            if (auto error = batch->profile->Init(state->querySlots[ticket.frame.lease.slot], state->timestampMask, state->timestampPeriod, *plan)) {
                 PublishEncoding(ticket, *error);
                 return ticket;
             }
             plan->encoder->profilePool = batch->profile->pool;
         }
-        if (!state->pool || plan->encodeTasks.empty()) {
+        if (!state->pool || plan->encodeTasks.size() <= 1) {
             PublishEncoding(ticket, RecordPrimary(*batch));
             return ticket;
         }
-        // Bound total fragments so a worker stealing the entire batch cannot exhaust its ordinal budget.
-        const auto budget = std::min<uint64_t>(state->maxRecordings, uint64_t{state->pool->GetThreadCount()} * ThreadPool::GetLocalQueueCapacity());
-        if (plan->encodeTasks.size() > budget) {
-            PublishEncoding(ticket, FrameError{FrameErrorCode::OUT_OF_MEMORY, "Vulkan encode task/recording budget exceeded"});
+        if (auto error = DispatchParallelBatch(*state->pool, state->maxRecordings, batch, plan->encodeTasks.size(), GetEncodingWakeup(),
+                                               "Vulkan encode task/recording budget exceeded", "Vulkan dispatcher rejected the batch",
+                                               [this](EncodingSession &session, uint32_t task, uint32_t worker) {
+                                                   return state->Encode(*device, session, task, worker);
+                                               })) {
+            PublishEncoding(ticket, std::move(*error));
             return ticket;
         }
-        batch->fragments.resize(plan->encodeTasks.size(), VK_NULL_HANDLE);
-        batch->errors.resize(plan->encodeTasks.size());
-        for (uint32_t i = 0; i < plan->encodeTasks.size(); ++i) {
-            batch->dispatcher.CreateCheckedTask([this, ptr = batch.get(), i](ThreadContext &thread) {
-                return state->Encode(*device, *ptr, i, static_cast<VulkanEncodeWorker &>(thread).index);
-            });
-        }
-        auto dispatch = batch->dispatcher.Submit(*state->pool);
-        if (!dispatch.Accepted()) {
-            PublishEncoding(ticket, FrameError{FrameErrorCode::ENCODE_FAILED, "Vulkan dispatcher rejected the batch"});
-            return ticket;
-        }
-        batch->completion = std::move(dispatch.completion);
-        state->session    = std::move(batch);
+        state->session = std::move(batch);
         return ticket;
     }
     FrameCollectResult VulkanDeviceFrameContext::TryCollect(const EncodingTicket &ticket)
     {
-        if (state->session && state->session->ticket == ticket) {
-            if (state->session->completion.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
-                return FramePending{};
-            auto       session   = std::move(state->session);
-            const auto completed = session->completion.get();
-            if (auto *error = FindEncodingFailure(session->errors))
-                PublishEncoding(ticket, std::move(*error));
-            else if (completed != DispatchState::SUCCEEDED)
-                PublishEncoding(ticket, FrameError{FrameErrorCode::ENCODE_FAILED});
-            else if (session->cancelled.load(std::memory_order_acquire))
-                PublishCancelledEncoding(ticket);
-            else
-                PublishEncoding(ticket, RecordPrimary(*session));
-        }
+        if (PollParallelBatch(
+                state->session, ticket, [this](EncodingSession &session) { return RecordPrimary(session); },
+                [this](const EncodingTicket &t, FrameRecordResult r) { PublishEncoding(t, std::move(r)); },
+                [this](const EncodingTicket &t) { PublishCancelledEncoding(t); }))
+            return FramePending{};
         return BackendFrameContext::TryCollect(ticket);
     }
     FrameOperationResult VulkanDeviceFrameContext::Cancel(const EncodingTicket &ticket)
     {
+        if (auto valid = ValidateCancelTicket(ticket); std::holds_alternative<FrameError>(valid))
+            return valid;
         if (state->session && state->session->ticket == ticket) {
             state->session->cancelled.store(true, std::memory_order_release);
             return FrameOperationComplete{};

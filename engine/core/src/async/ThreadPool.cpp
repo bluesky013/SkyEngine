@@ -5,6 +5,7 @@
 #include <core/async/ThreadPool.h>
 #include <core/platform/Platform.h>
 
+#include <algorithm>
 #include <new>
 
 namespace sky {
@@ -214,6 +215,25 @@ namespace sky {
             std::this_thread::yield();
         }
         wakeup.Signal();
+    }
+
+    void ThreadPool::ScheduleBatch(std::span<ThreadTask> tasks)
+    {
+        if (tasks.empty() || threadCount == 0) {
+            return;
+        }
+        const auto count = static_cast<uint32_t>(tasks.size());
+        pendingTasks.fetch_add(count, std::memory_order_relaxed);
+        auto start = enqueueCursor.load(std::memory_order_relaxed);
+        while (!enqueueCursor.compare_exchange_weak(start, (start + count) % threadCount, std::memory_order_relaxed)) {
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t target = (start + i) % threadCount;
+            while (!localQueues[target]->TryPush(std::move(tasks[i]))) {
+                std::this_thread::yield();
+            }
+        }
+        wakeup.Signal(static_cast<int32_t>(std::min(count, threadCount)));
     }
 
     TaskNode *ThreadPool::AllocNode(ThreadTask &&task)

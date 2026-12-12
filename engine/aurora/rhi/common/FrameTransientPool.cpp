@@ -2,10 +2,11 @@
 // Created on 2026/10/16.
 //
 
-#include "FrameTransientPool.h"
+#include <common/FrameTransientPool.h>
 
 #include <algorithm>
 #include <aurora/rhi/Device.h>
+#include <unordered_set>
 
 namespace sky::aurora {
     namespace {
@@ -32,16 +33,44 @@ namespace sky::aurora {
             return mapping;
         }
     } // namespace
-    bool FrameTransientPool::MakeRoom(uint64_t bytes)
+    void FrameResourceBindings::CommitNativeStates() noexcept
+    {
+        const size_t count = std::min(imageNativeStates.size(), pendingImageNativeStates.size());
+        for (size_t i = 0; i < count; ++i)
+            if (imageNativeStates[i] && !pendingImageNativeStates[i].empty())
+                *imageNativeStates[i] = pendingImageNativeStates[i];
+    }
+    void FrameResourceBindings::InvalidateNativeStates() noexcept
+    {
+        for (const auto &state : imageNativeStates)
+            if (state)
+                state->clear();
+    }
+
+    bool FrameTransientPool::MakeRoom(uint64_t bytes, uint64_t epoch)
     {
         if (!limits.objects || bytes > limits.bytes)
             return false;
+        // Reclaim expired stale-epoch or indeterminate-state entries first so they never starve or poison active frames.
+        for (auto it = entries.begin(); it != entries.end();) {
+            const bool poisoned = it->image && it->nativeStates && it->nativeStates->empty();
+            if ((it->epoch != epoch || poisoned) && it->borrower.expired()) {
+                stats.bytes -= it->bytes;
+                it = entries.erase(it);
+                ++stats.evictions;
+            } else {
+                ++it;
+            }
+        }
         while (entries.size() >= limits.objects || bytes > limits.bytes - stats.bytes) {
-            const auto idle = std::find_if(entries.begin(), entries.end(), [](const Entry &entry) { return entry.borrower.expired(); });
-            if (idle == entries.end())
+            auto victim = entries.end();
+            for (auto it = entries.begin(); it != entries.end(); ++it)
+                if (it->borrower.expired() && (victim == entries.end() || it->lastUsedTick < victim->lastUsedTick))
+                    victim = it;
+            if (victim == entries.end())
                 return false;
-            stats.bytes -= idle->bytes;
-            entries.erase(idle);
+            stats.bytes -= victim->bytes;
+            entries.erase(victim);
             ++stats.evictions;
         }
         return true;
@@ -52,13 +81,18 @@ namespace sky::aurora {
         if (!epoch)
             return FrameError{FrameErrorCode::INVALID_ARGUMENT};
         FrameResourceBindings bindings;
-        bindings.payload  = data.payload;
+        bindings.payload = data.payload;
+        std::unordered_set<const RefObject *> retainedObjects;
+        auto                                  retainObject = [&](RefObject *object) {
+            if (object && retainedObjects.insert(object).second)
+                bindings.objects.emplace_back(object);
+        };
         auto retainShader = [&](const ShaderPtr &shader, const FrameBindingGroups &groups) {
-            bindings.objects.emplace_back(shader.Get());
+            retainObject(shader.Get());
             for (const auto &use : groups)
                 if (use.group)
                     for (const auto &sampler : use.group->GetData().samplers)
-                        bindings.objects.emplace_back(sampler.sampler.Get());
+                        retainObject(sampler.sampler.Get());
         };
         for (auto index : analysis.livePasses) {
             if (const auto *raster = std::get_if<FrameRasterPass>(&data.passes[index]))
@@ -69,6 +103,8 @@ namespace sky::aurora {
         }
         bindings.buffers.resize(data.buffers.size());
         bindings.images.resize(data.images.size());
+        bindings.imageNativeStates.resize(data.images.size());
+        bindings.pendingImageNativeStates.resize(data.images.size());
         bindings.bufferBacking = AssignBacking(analysis.usedBuffers, analysis.bufferLifetimes, data.buffers, [&](uint32_t a, uint32_t b) {
             const auto &x = data.buffers[a].transient;
             const auto &y = data.buffers[b].transient;
@@ -78,10 +114,12 @@ namespace sky::aurora {
             return data.images[a].transient && data.images[b].transient && IsSameImageStorage(data.images[a].descriptor, data.images[b].descriptor);
         });
         std::lock_guard lock(mutex);
+        const uint64_t  tick   = ++useTick;
         auto            borrow = [&](Entry &entry) {
             if (!bindings.transientLease)
                 bindings.transientLease = std::make_shared<const uint8_t>(0);
-            entry.borrower = bindings.transientLease;
+            entry.borrower     = bindings.transientLease;
+            entry.lastUsedTick = tick;
         };
         for (auto index : analysis.usedBuffers) {
             if (bindings.bufferBacking[index] != index)
@@ -92,9 +130,6 @@ namespace sky::aurora {
                 continue;
             }
             auto desc = *input.transient;
-#if SKY_ENABLE_RESOURCE_NAME
-            desc.name = nullptr;
-#endif
             const auto found = std::find_if(entries.begin(), entries.end(), [&](const Entry &entry) {
                 return entry.buffer && entry.epoch == epoch && entry.borrower.expired() && entry.bufferDescriptor.size == desc.size &&
                        entry.bufferDescriptor.usage == desc.usage && entry.bufferDescriptor.memory == desc.memory;
@@ -105,13 +140,16 @@ namespace sky::aurora {
                 ++stats.reuses;
                 continue;
             }
-            if (!MakeRoom(desc.size))
+            if (!MakeRoom(desc.size, epoch))
                 return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Transient pool budget exhausted"};
             Entry entry;
             entry.buffer = BufferPtr(device.CreateBuffer(desc));
             if (!entry.buffer)
                 return FrameError{FrameErrorCode::COMPILE_FAILED, "Transient buffer allocation failed"};
             entry.bufferDescriptor = desc;
+#if SKY_ENABLE_RESOURCE_NAME
+            entry.bufferDescriptor.name = nullptr;
+#endif
             entry.bytes            = desc.size;
             entry.epoch            = epoch;
             borrow(entry);
@@ -129,39 +167,53 @@ namespace sky::aurora {
                 continue;
             }
             auto desc = input.descriptor;
-#if SKY_ENABLE_RESOURCE_NAME
-            desc.name = nullptr;
-#endif
             const auto found = std::find_if(entries.begin(), entries.end(), [&](const Entry &entry) {
-                return entry.image && entry.epoch == epoch && entry.borrower.expired() && IsSameImageStorage(entry.imageDescriptor, desc);
+                return entry.image && entry.epoch == epoch && entry.borrower.expired() && entry.nativeStates && !entry.nativeStates->empty() &&
+                       IsSameImageStorage(entry.imageDescriptor, desc);
             });
             if (found != entries.end()) {
                 borrow(*found);
-                bindings.images[index] = found->image;
+                bindings.images[index]            = found->image;
+                bindings.imageNativeStates[index] = found->nativeStates;
                 ++stats.reuses;
                 continue;
             }
             // Logical texel bytes bound this cache; native allocation padding is backend-dependent.
-            uint64_t       bytes      = 0;
-            const uint64_t copies     = uint64_t(desc.arrayLayers) * static_cast<uint32_t>(desc.samples);
-            const uint32_t texelBytes = GetImageFormatInfo(desc.format).blockSize;
+            uint64_t       bytes   = 0;
+            const uint64_t copies  = uint64_t(desc.arrayLayers) * static_cast<uint32_t>(desc.samples);
+            const auto    &fmtInfo = GetImageFormatInfo(desc.format);
+            const uint32_t bw      = std::max(1u, fmtInfo.blockWidth);
+            const uint32_t bh      = std::max(1u, fmtInfo.blockHeight);
+            const uint32_t bSize   = fmtInfo.blockSize;
+            if (!copies || !bSize)
+                return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Transient image has zero logical footprint"};
             for (uint32_t mip = 0; mip < desc.mipLevels; ++mip) {
-                const uint64_t texels = uint64_t(std::max(1u, desc.extent.width >> mip)) * std::max(1u, desc.extent.height >> mip);
-                if (texels > (limits.bytes - bytes) / copies / texelBytes)
+                const uint64_t w         = std::max(1u, desc.extent.width >> mip);
+                const uint64_t h         = std::max(1u, desc.extent.height >> mip);
+                const uint64_t d         = std::max(1u, desc.extent.depth >> mip);
+                const uint64_t maxBlocks = (limits.bytes - bytes) / copies / bSize;
+                const uint64_t bx        = (w + bw - 1) / bw;
+                const uint64_t by        = (h + bh - 1) / bh;
+                if (!bx || !by || bx > maxBlocks || by > maxBlocks / bx || d > maxBlocks / (bx * by))
                     return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Transient image exceeds pool budget"};
-                bytes += texels * texelBytes * copies;
+                bytes += (bx * by * d) * bSize * copies;
             }
-            if (!MakeRoom(bytes))
+            if (!MakeRoom(bytes, epoch))
                 return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Transient pool budget exhausted"};
             Entry entry;
             entry.image = ImagePtr(device.CreateImage(desc));
             if (!entry.image)
                 return FrameError{FrameErrorCode::COMPILE_FAILED, "Transient image allocation failed"};
             entry.imageDescriptor = desc;
+#if SKY_ENABLE_RESOURCE_NAME
+            entry.imageDescriptor.name = nullptr;
+#endif
             entry.bytes           = bytes;
             entry.epoch           = epoch;
+            entry.nativeStates    = std::make_shared<std::vector<uint32_t>>(uint64_t(desc.mipLevels) * desc.arrayLayers, 0u);
             borrow(entry);
-            bindings.images[index] = entry.image;
+            bindings.images[index]            = entry.image;
+            bindings.imageNativeStates[index] = entry.nativeStates;
             stats.bytes += bytes;
             ++stats.allocations;
             entries.push_back(std::move(entry));

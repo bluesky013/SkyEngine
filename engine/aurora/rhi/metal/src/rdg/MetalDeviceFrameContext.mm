@@ -28,37 +28,25 @@ namespace sky::aurora {
         return FrameBufferStorage{BufferPtr(buffer.release()), mapped};
     }
 
-    FrameCompileResult MetalDeviceFrameContext::Compile(const DeviceFrameLease &lease, std::shared_ptr<const FrozenFrameGraph> graph)
+    BackendCompileResult MetalDeviceFrameContext::CompileGraph(const DeviceFrameLease &lease, std::shared_ptr<const FrozenFrameGraph> graph)
     {
         @autoreleasepool {
-            auto valid = ValidateCompileLease(lease);
-            if (auto *error = std::get_if<FrameError>(&valid))
-                return *error;
-            if (!graph)
-                return MakeError(FrameErrorCode::INVALID_ARGUMENT);
             MetalFrameCompiler compiler(*device);
             auto               result = compiler.Compile(std::move(graph), lease.context.deviceEpoch);
-            if (auto *error = std::get_if<FrameError>(&result)) {
-                ObserveFailure(*error);
+            if (auto *error = std::get_if<FrameError>(&result))
                 return *error;
-            }
             if (std::holds_alternative<FrameNoWork>(result))
                 return FrameNoWork{};
-            auto plan     = std::move(std::get<std::unique_ptr<MetalCompiledFrame>>(result));
-            auto reserved = ReservePlan(lease, *plan->graph, plan->resources, plan->finalImageContents);
-            if (auto *error = std::get_if<FrameError>(&reserved))
-                return *error;
-            plan->reservation = std::move(std::get<FramePlanLease>(reserved));
-            issuedPlan        = plan.get();
-            issuedIdentity    = plan->GetIdentity();
-            return std::unique_ptr<BackendCompiledFrame>(std::move(plan));
+            auto  plan = std::move(std::get<std::unique_ptr<MetalCompiledFrame>>(result));
+            auto *raw  = plan.get();
+            return BackendCompilePlan{std::move(plan), raw->graph.get(), &raw->resources, raw->finalImageContents, &raw->reservation};
         }
     }
 
     FrameDispatchResult MetalDeviceFrameContext::Dispatch(std::unique_ptr<BackendCompiledFrame> &compiled)
     {
         @autoreleasepool {
-            if (!compiled || compiled.get() != issuedPlan || compiled->GetIdentity() != issuedIdentity)
+            if (!MatchesIssuedPlan(compiled))
                 return MakeError(FrameErrorCode::WRONG_CONTEXT);
             auto *plan = static_cast<MetalCompiledFrame *>(compiled.get());
 
@@ -67,7 +55,7 @@ namespace sky::aurora {
                 return *error;
             const auto                          ticket = std::get<EncodingTicket>(started);
             std::unique_ptr<MetalCompiledFrame> encoding(static_cast<MetalCompiledFrame *>(compiled.release()));
-            issuedPlan = nullptr;
+            ClearIssuedPlan();
 
             auto allocation = AllocatePlanCommand(plan->reservation, 0);
             if (auto *error = std::get_if<FrameError>(&allocation)) {
@@ -88,7 +76,8 @@ namespace sky::aurora {
 
             FrameRecordingInputs inputs;
             inputs.receipt = {plan->graph, plan->livePasses};
-            inputs.payload = std::make_shared<FrameGpuPayload<MetalFrameEncoder>>(std::move(plan->resources), std::move(plan->encoder));
+            inputs.payload =
+                std::make_shared<FrameGpuPayload<MetalFrameEncoder>>(FrameGpuPayload<MetalFrameEncoder>{std::move(plan->resources), std::move(plan->encoder)});
             PublishEncoding(ticket, FinishPlanRecording(plan->reservation, std::move(inputs)));
             return ticket;
         }

@@ -3,6 +3,7 @@
 #include <aurora/rdg/DeviceFrameContext.h>
 #include <aurora/rdg/DirectFrameContext.h>
 #include <aurora/rhi/Device.h>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -28,6 +29,8 @@ namespace sky::aurora {
         std::vector<CounterPtr<RefObject>>           resources;
         std::shared_ptr<const void>                  payload;
         std::shared_ptr<const FrameGpuProfileReader> profile;
+        std::function<void()>                        onAccepted;
+        std::function<void()>                        onIndeterminate;
     };
     using CommandAllocationResult = std::variant<FrameError, CommandBuffer *>;
     using FrameRecordResult       = std::variant<FrameError, std::unique_ptr<RecordedFrame>>;
@@ -47,9 +50,22 @@ namespace sky::aurora {
         std::shared_ptr<const uint8_t>           borrower;
         std::shared_ptr<const FrameStateChanges> states;
     };
+    struct BackendCompilePlan {
+        std::unique_ptr<BackendCompiledFrame> plan;
+        const FrozenFrameGraph               *graph     = nullptr;
+        const FrameResourceBindings          *resources = nullptr;
+        std::span<const ImageContentSnapshot> imageContents;
+        FramePlanLease                       *reservation = nullptr;
+    };
+    using BackendCompileResult = std::variant<FrameError, FrameNoWork, BackendCompilePlan>;
+
+    // Standalone fence-ring context for direct (non-RDG) submission; waits for GPU idle on teardown.
+    DirectFrameContext *CreateRingDirectFrameContext(Device                           *device,
+                                                     const DeviceFrameContextInitInfo &info,
+                                                     std::function<void(uint32_t)>     onBeginSlot = {}) noexcept;
 
     // Backend-internal slot storage; compilation and native encoding policy remain in each backend.
-    class BackendFrameContext : public DeviceFrameContext, public DirectFrameContext {
+    class BackendFrameContext : public DeviceFrameContext {
     public:
         BackendFrameContext();
         ~BackendFrameContext() override;
@@ -59,16 +75,8 @@ namespace sky::aurora {
         template <typename T, typename D>
         static DeviceFrameContext *Create(D *device, const DeviceFrameContextInitInfo &info) noexcept
         {
-
             auto context = std::make_unique<T>(device);
             return context->Init(device, info) ? context.release() : nullptr;
-        }
-
-        template <typename T, typename D>
-        static DirectFrameContext *CreateDirect(D *device, const DeviceFrameContextInitInfo &info) noexcept
-        {
-            auto context = std::make_unique<T>(device);
-            return context->Init(device, info, true) ? context.release() : nullptr;
         }
 
         FrameContextIdentity GetIdentity() const noexcept override;
@@ -90,14 +98,11 @@ namespace sky::aurora {
         FrameResourceTrackingResult TrackOwnedResource(FrameResource, FrameResourceBoundaryState) override;
         FrameResourceStateResult    GetResourceState(const FrameResource &) const override;
         FrameOperationResult        UntrackResource(const FrameResource &) override;
+        void                        SetEncodingWakeup(std::function<void()>) override;
 
         // Internal hand-off from the backend encoder; ordinals are unique within the active lease.
         virtual CommandAllocationResult AllocateCommand(const DeviceFrameLease &, uint32_t ordinal) noexcept;
         virtual FrameRecordResult       FinishRecording(const DeviceFrameLease &, FrameRecordingInputs inputs) noexcept;
-
-        DirectFrameBeginResult TryBeginFrame() noexcept override;
-        FrameOperationResult   EndFrame() noexcept override;
-        Fence                 *GetFrameFence() const noexcept override;
 
     protected:
         virtual bool InitBackend(const DeviceFrameContextInitInfo &)
@@ -112,13 +117,24 @@ namespace sky::aurora {
         {
             return FrameError{FrameErrorCode::UNSUPPORTED};
         }
+        virtual void BeginCompileTransaction(const DeviceFrameLease &) noexcept
+        {
+        }
+        virtual std::optional<FrameError> RollbackCompileTransaction(const DeviceFrameLease &) noexcept
+        {
+            return {};
+        }
+        virtual BackendCompileResult CompileGraph(const DeviceFrameLease &, std::shared_ptr<const FrozenFrameGraph>)
+        {
+            return FrameError{FrameErrorCode::UNSUPPORTED};
+        }
         FrameBufferAllocation AllocateScratch(const DeviceFrameLease &, uint64_t size, uint64_t alignment);
         uint64_t              GetScratchCursor(const DeviceFrameLease &) const noexcept;
         void                  RestoreScratchCursor(const DeviceFrameLease &, uint64_t) noexcept;
-        virtual void          SelectDirectSlot(uint32_t) noexcept
-        {
-        }
-        FrameOperationResult                     ValidateCompileLease(const DeviceFrameLease &) const noexcept;
+        FrameOperationResult  ValidateCompileLease(const DeviceFrameLease &) const noexcept;
+        bool                                     MatchesIssuedPlan(const std::unique_ptr<BackendCompiledFrame> &) const noexcept;
+        void                                     ClearIssuedPlan() noexcept;
+        FrameOperationResult                     ValidateCancelTicket(const EncodingTicket &) const noexcept;
         std::variant<FrameError, FramePlanLease> ReservePlan(const DeviceFrameLease &,
                                                              const FrozenFrameGraph &,
                                                              const FrameResourceBindings &,
@@ -130,10 +146,11 @@ namespace sky::aurora {
         void                                     PublishEncoding(const EncodingTicket &, FrameRecordResult) noexcept;
         void                                     PublishCancelledEncoding(const EncodingTicket &) noexcept;
         void                                     ObserveFailure(const FrameError &) noexcept;
+        std::function<void()>                    GetEncodingWakeup() const;
 
     private:
         FrameBufferAllocation   AllocateBuffer(const DeviceFrameLease &, uint32_t kind, uint64_t size, uint64_t alignment);
-        bool                    Init(Device *, const DeviceFrameContextInitInfo &, bool direct = false);
+        bool                    Init(Device *, const DeviceFrameContextInitInfo &);
         CommandAllocationResult Allocate(const DeviceFrameLease &, uint32_t ordinal) noexcept;
         FrameRecordResult       Record(const DeviceFrameLease &, FrameRecordingInputs, const FramePlanLease *) noexcept;
         struct State;

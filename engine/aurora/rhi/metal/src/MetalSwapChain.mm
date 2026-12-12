@@ -208,7 +208,12 @@ namespace sky::aurora {
         }
         auto &slot    = *found;
         slot.drawable = (__bridge_retained void *)drawable;
-        slot.image->RebindBorrowed((__bridge void *)texture);
+        Image::Descriptor borrowedDesc{};
+        borrowedDesc.format = format;
+        borrowedDesc.extent = {extent.width, extent.height, 1};
+        borrowedDesc.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_DST;
+        borrowedDesc.memory = MemoryType::GPU_ONLY;
+        slot.image->RebindBorrowed((__bridge void *)texture, borrowedDesc);
         slot.serial = ++presentationSerial;
         return {{PresentationStatus::READY}, {slot.serial, static_cast<uint32_t>(found - slots.begin())}};
     }
@@ -293,7 +298,12 @@ namespace sky::aurora {
         if (!drawable)
             return INVALID_INDEX;
         slot.drawable = (__bridge_retained void *)drawable;
-        slot.image->RebindBorrowed((__bridge void *)drawable.texture);
+        Image::Descriptor borrowedDesc{};
+        borrowedDesc.format = format;
+        borrowedDesc.extent = {static_cast<uint32_t>(drawable.texture.width), static_cast<uint32_t>(drawable.texture.height), 1};
+        borrowedDesc.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_DST;
+        borrowedDesc.memory = MemoryType::GPU_ONLY;
+        slot.image->RebindBorrowed((__bridge void *)drawable.texture, borrowedDesc);
         if (signalSema) {
             auto *sema          = static_cast<MetalSemaphore *>(signalSema);
             auto  event         = (__bridge id<MTLSharedEvent>)sema->GetSharedEvent();

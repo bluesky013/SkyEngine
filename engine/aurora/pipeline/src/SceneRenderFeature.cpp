@@ -247,105 +247,28 @@ namespace sky::aurora {
             return result;
         }
 
-        class SceneExtensionContext final : public FrameGraphBuildContext {
+        class SceneExtensionContext final : public ForwardingFrameGraphBuildContext {
         public:
             SceneExtensionContext(FrameGraphBuildContext &context,
                                   GraphImageHandle        color,
                                   GraphImageHandle        depth,
                                   GraphImageHandle        temporalResponse = {},
                                   bool                    readOnly         = false)
-                : context(context), color(color), depth(depth), temporalResponse(temporalResponse), readOnly(readOnly)
+                : ForwardingFrameGraphBuildContext(context), color(color), depth(depth), temporalResponse(temporalResponse), readOnly(readOnly)
             {
             }
-            const FrameBuildInputs &GetInputs() const override
-            {
-                return context.GetInputs();
-            }
-            std::optional<FrameRenderTarget> GetOutput(ViewportId id) const override
-            {
-                return context.GetOutput(id);
-            }
-            std::optional<GraphImageHandle> ResolveViewOutput(ViewOutputRef view) const override
-            {
-                return context.ResolveViewOutput(view);
-            }
-            std::optional<GraphImageHandle> ResolveImage(const RenderResourceKey &key) const override
-            {
-                return context.ResolveImage(key);
-            }
-            std::variant<FrameError, ShaderPtr> CreateShader(const RenderTechniqueData &data) override
-            {
-                return context.CreateShader(data);
-            }
-            std::variant<FrameError, SamplerPtr> CreateSampler(const Sampler::Descriptor &desc) override
-            {
-                return context.CreateSampler(desc);
-            }
-            std::variant<FrameError, RasterBufferRange> Upload(std::span<const std::byte> bytes, BufferUsageFlags usage) override
-            {
-                return context.Upload(bytes, usage);
-            }
-            std::variant<FrameError, RasterUniformBinding>
-            WriteUniform(uint32_t set, uint32_t binding, std::span<const std::byte> bytes, ShaderResourceType type) override
-            {
-                return context.WriteUniform(set, binding, bytes, type);
-            }
-            std::variant<FrameError, FrameBindingGroupUse>
-            MaterializeParameters(ShaderPtr shader, uint32_t set, const ShaderParameterTransactionState &state, RasterBindingDraft resources) override
-            {
-                return context.MaterializeParameters(std::move(shader), set, state, std::move(resources));
-            }
-            std::variant<FrameError, std::vector<ResolvedRasterDraw>>
-            ResolveDraws(Name name, Rect2D scissor, PreparedDrawList list, const ShaderVariant *values) override
-            {
-                return context.ResolveDraws(name, scissor, list, values);
-            }
-            std::variant<FrameError, GraphBufferHandle> CreateBuffer(const Buffer::Descriptor &desc) override
-            {
-                return context.CreateBuffer(desc);
-            }
-            std::variant<FrameError, GraphImageHandle> CreateImage(const Image::Descriptor &desc) override
-            {
-                return context.CreateImage(desc);
-            }
-            std::variant<FrameError, FramePersistentImage> CreatePersistentImage(const Image::Descriptor &desc) override
-            {
-                return context.CreatePersistentImage(desc);
-            }
-            std::variant<FrameError, FrameImportedImage> ImportPersistentImage(const FramePersistentImage &image) override
-            {
-                return context.ImportPersistentImage(image);
-            }
-            FrameOperationResult CollectImageStatistics(FrameImageStatisticsRequest request) override
-            {
-                return context.CollectImageStatistics(std::move(request));
-            }
-            std::variant<FrameError, GraphBufferHandle>
-            ImportBuffer(BufferPtr buffer, CopyBufferState initial, CopyBufferState final, bool initialized) override
-            {
-                return context.ImportBuffer(std::move(buffer), initial, final, initialized);
-            }
-            FrameOperationResult Copy(BufferCopyPass pass) override
-            {
-                return context.Copy(std::move(pass));
-            }
+            using ForwardingFrameGraphBuildContext::Copy;
             FrameOperationResult Copy(BufferImageCopyPass pass) override
             {
                 if (pass.direction == ImageCopyDirection::BUFFER_TO_IMAGE && IsSceneAttachment(pass.image))
                     return InvalidAttachmentWrite();
-                return context.Copy(std::move(pass));
+                return target.Copy(std::move(pass));
             }
             FrameOperationResult Raster(FrameRasterPass pass) override
             {
                 if (const auto error = ValidateAttachments(pass))
                     return *error;
-                return context.Raster(std::move(pass));
-            }
-            FrameOperationResult Fullscreen(FrameRasterPass pass) override
-            {
-                if (const auto error = ValidateAttachments(pass))
-                    return *error;
-                return context.Fullscreen(std::move(pass));
+                return target.Raster(std::move(pass));
             }
             FrameOperationResult Compute(FrameComputePass pass) override
             {
@@ -354,22 +277,14 @@ namespace sky::aurora {
                 for (const auto &image : ResolveComputeBindings(pass).images)
                     if (IsSceneAttachment(image.image) && !PreservesAttachment(image.access))
                         return InvalidAttachmentWrite();
-                return context.Compute(std::move(pass));
+                return target.Compute(std::move(pass));
             }
             FrameOperationResult Custom(FrameCustomPass pass) override
             {
                 for (const auto &image : pass.images)
                     if (IsSceneAttachment(image.image) && !PreservesAttachment(image.access))
                         return InvalidAttachmentWrite();
-                return context.Custom(std::move(pass));
-            }
-            FrameOperationResult Export(GraphBufferExport value) override
-            {
-                return context.Export(value);
-            }
-            FrameOperationResult Export(GraphImageHandle value) override
-            {
-                return context.Export(value);
+                return target.Custom(std::move(pass));
             }
 
         private:
@@ -398,9 +313,8 @@ namespace sky::aurora {
                     return InvalidAttachmentWrite();
                 return {};
             }
-            FrameGraphBuildContext &context;
-            GraphImageHandle        color, depth, temporalResponse;
-            bool                    readOnly = false;
+            GraphImageHandle color, depth, temporalResponse;
+            bool             readOnly = false;
         };
 
         class SceneRenderFeature final : public IFrameGraphFeature {
@@ -867,16 +781,17 @@ namespace sky::aurora {
                     if (const auto *error = std::get_if<FrameError>(&shadowResolved))
                         return *error;
                     auto      &shadowCandidates = std::get<std::vector<ResolvedRasterDraw>>(shadowResolved);
-                    const auto entityKey        = [](const RenderEntityRef &id) {
-                        return std::tuple{id.scene.index, id.scene.generation, id.entity.index, id.entity.generation};
+                    const auto drawKey = [](const ResolvedRasterDraw &draw) {
+                        return std::tuple{draw.entity.scene.index, draw.entity.scene.generation, draw.entity.entity.index,
+                                          draw.entity.entity.generation, draw.subMesh};
                     };
-                    std::map<decltype(entityKey(RenderEntityRef{})), ResolvedRasterDraw *> shadowByEntity;
+                    std::map<decltype(drawKey(ResolvedRasterDraw{})), ResolvedRasterDraw *> shadowByDraw;
                     for (auto &candidate : shadowCandidates)
-                        shadowByEntity.emplace(entityKey(candidate.entity), &candidate);
+                        shadowByDraw.emplace(drawKey(candidate), &candidate);
                     std::vector<ResolvedRasterDraw> depthOnlyDraws, fallbackDraws;
                     depthOnlyDraws.reserve(temporalDraws.size());
                     for (auto &source : temporalDraws) {
-                        if (const auto found = shadowByEntity.find(entityKey(source.entity)); found != shadowByEntity.end()) {
+                        if (const auto found = shadowByDraw.find(drawKey(source)); found != shadowByDraw.end()) {
                             auto draw       = *found->second;
                             draw.draw.depth = source.draw.depth;
                             depthOnlyDraws.push_back(std::move(draw));

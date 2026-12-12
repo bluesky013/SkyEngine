@@ -24,19 +24,20 @@ namespace sky::aurora {
     public:
         explicit D3D12DeviceFrameContext(D3D12Device *device);
         ~D3D12DeviceFrameContext() override;
-        FrameCompileResult   Compile(const DeviceFrameLease &, std::shared_ptr<const FrozenFrameGraph>) override;
         FrameDispatchResult  Dispatch(std::unique_ptr<BackendCompiledFrame> &) override;
         FrameCollectResult   TryCollect(const EncodingTicket &) override;
         FrameOperationResult Cancel(const EncodingTicket &) override;
 
         AURORA_DX12_FRAME_API D3D12DescriptorAllocation AllocateDescriptors(const DeviceFrameLease &, D3D12_DESCRIPTOR_HEAP_TYPE, uint32_t count);
         FrameBufferAllocation                           AllocateCopyScratch(const DeviceFrameLease &lease, uint64_t size);
-
-    protected:
-        void SelectDirectSlot(uint32_t slot) noexcept override;
+        uint32_t                                        GetParallelWorkerCount() const noexcept;
+        uint32_t                                        GetMaxRecordings() const noexcept;
 
     private:
-        FrameOperationResult     ResetLeaseResources(uint32_t) noexcept override;
+        void                      BeginCompileTransaction(const DeviceFrameLease &) noexcept override;
+        std::optional<FrameError> RollbackCompileTransaction(const DeviceFrameLease &) noexcept override;
+        BackendCompileResult      CompileGraph(const DeviceFrameLease &, std::shared_ptr<const FrozenFrameGraph>) override;
+        FrameOperationResult      ResetLeaseResources(uint32_t) noexcept override;
         FrameBufferStorageResult CreateFrameBuffer(const Buffer::Descriptor &) override;
         bool                     InitBackend(const DeviceFrameContextInitInfo &) override;
         struct State;

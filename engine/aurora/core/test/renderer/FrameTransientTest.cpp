@@ -700,12 +700,13 @@ TEST_P(FrameTransient, SameStateAliasWritesHaveNativeMemoryDependency)
     ASSERT_TRUE(plan);
     EXPECT_EQ(Bindings(*plan).buffers[a.index].Get(), Bindings(*plan).buffers[b.index].Get());
     if (GetParam() == 2) {
-        const auto &before = static_cast<const D3D12CompiledFrame &>(*plan).encoder->tasks[1].before;
-        ASSERT_EQ(before.size(), 2u);
-        EXPECT_EQ(before[0].Transition.StateBefore, D3D12_RESOURCE_STATE_COPY_DEST);
-        EXPECT_EQ(before[0].Transition.StateAfter, D3D12_RESOURCE_STATE_COMMON);
-        EXPECT_EQ(before[1].Transition.StateBefore, D3D12_RESOURCE_STATE_COMMON);
-        EXPECT_EQ(before[1].Transition.StateAfter, D3D12_RESOURCE_STATE_COPY_DEST);
+        const auto &task = static_cast<const D3D12CompiledFrame &>(*plan).encoder->tasks[1];
+        ASSERT_EQ(task.beforeAliasing.size(), 1u);
+        EXPECT_EQ(task.beforeAliasing[0].Transition.StateBefore, D3D12_RESOURCE_STATE_COPY_DEST);
+        EXPECT_EQ(task.beforeAliasing[0].Transition.StateAfter, D3D12_RESOURCE_STATE_COMMON);
+        ASSERT_EQ(task.before.size(), 1u);
+        EXPECT_EQ(task.before[0].Transition.StateBefore, D3D12_RESOURCE_STATE_COMMON);
+        EXPECT_EQ(task.before[0].Transition.StateAfter, D3D12_RESOURCE_STATE_COPY_DEST);
     }
     auto recording = Record(std::move(plan));
     ASSERT_TRUE(recording);

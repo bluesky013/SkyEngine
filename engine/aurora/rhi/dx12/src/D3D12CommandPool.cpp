@@ -189,7 +189,8 @@ namespace sky::aurora {
 
     // ---- D3D12CommandPool ----
 
-    D3D12CommandPool::D3D12CommandPool(D3D12Device &device, D3D12_COMMAND_LIST_TYPE type) : device(device), listType(type)
+    D3D12CommandPool::D3D12CommandPool(D3D12Device &device, D3D12_COMMAND_LIST_TYPE type, bool sharedAllocator)
+        : device(device), listType(type), sharedAllocator(sharedAllocator)
     {
     }
 
@@ -199,11 +200,11 @@ namespace sky::aurora {
             delete buffer;
         }
         allocatedBuffers.clear();
+        sharedAllocatorHandle.Reset();
     }
 
     bool D3D12CommandPool::Init()
     {
-        // Each command buffer owns its allocator (created in Allocate).
         return true;
     }
 
@@ -214,6 +215,12 @@ namespace sky::aurora {
 
     GpuOperationResult D3D12CommandPool::TryReset() noexcept
     {
+        if (sharedAllocator) {
+            if (!sharedAllocatorHandle)
+                return {};
+            const auto result = device.GetFunctions().resetAllocator(sharedAllocatorHandle.Get());
+            return SUCCEEDED(result) ? GpuOperationResult{} : GpuOperationResult{D3D12Error(result)};
+        }
         for (auto *buffer : allocatedBuffers) {
             const auto result = buffer->TryResetAllocator();
             if (!result.Succeeded())
@@ -231,13 +238,22 @@ namespace sky::aurora {
     {
         const auto                    &fn = device.GetFunctions();
         ComPtr<ID3D12CommandAllocator> allocator;
-        auto                           result = fn.createAllocator(device.GetNativeHandle(), listType, allocator.GetAddressOf());
-        if (FAILED(result))
-            return D3D12Error(result);
+        if (sharedAllocator) {
+            if (!sharedAllocatorHandle) {
+                const auto result = fn.createAllocator(device.GetNativeHandle(), listType, sharedAllocatorHandle.GetAddressOf());
+                if (FAILED(result))
+                    return D3D12Error(result);
+            }
+            allocator = sharedAllocatorHandle;
+        } else {
+            const auto result = fn.createAllocator(device.GetNativeHandle(), listType, allocator.GetAddressOf());
+            if (FAILED(result))
+                return D3D12Error(result);
+        }
         ComPtr<ID3D12GraphicsCommandList>  list;
         ComPtr<ID3D12GraphicsCommandList1> extended;
-        result = requireExtended ? fn.createList1(device.GetNativeHandle(), listType, allocator.Get(), extended.GetAddressOf())
-                                 : fn.createList(device.GetNativeHandle(), listType, allocator.Get(), list.GetAddressOf());
+        auto result = requireExtended ? fn.createList1(device.GetNativeHandle(), listType, allocator.Get(), extended.GetAddressOf())
+                                      : fn.createList(device.GetNativeHandle(), listType, allocator.Get(), list.GetAddressOf());
         if (FAILED(result))
             return D3D12Error(result);
         if (requireExtended)

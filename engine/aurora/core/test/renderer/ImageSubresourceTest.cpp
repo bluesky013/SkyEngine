@@ -980,7 +980,7 @@ TEST_P(ImageRectangle, PartialPatchPreservesInitializedMipAcrossGraphs)
         if (GetParam() == 2)
             for (const auto &task : static_cast<const D3D12CompiledFrame &>(plan).encoder->tasks)
                 if (std::holds_alternative<D3D12ImageCopyStep>(task.operation))
-                    EXPECT_FALSE(task.initializeImage);
+                    EXPECT_TRUE(task.initializeImages.empty());
     }));
     mapped = outputBuffer->Map();
     ASSERT_TRUE(mapped);
@@ -1026,7 +1026,7 @@ TEST_P(ImageRectangle, AliasedRectangleWritesDoNotInheritLogicalContents)
             uint32_t discards = 0;
             for (const auto &task : static_cast<const D3D12CompiledFrame &>(plan).encoder->tasks)
                 if (std::holds_alternative<D3D12ImageCopyStep>(task.operation))
-                    discards += task.initializeImage.has_value();
+                    discards += static_cast<uint32_t>(task.initializeImages.size());
             EXPECT_EQ(discards, 1u);
         }
     }));
@@ -1202,7 +1202,7 @@ TEST_P(ImageRectangle, CompletedRectanglesContinueAcrossGraphsWithoutDefiningGap
             if (GetParam() == 2)
                 for (const auto &task : static_cast<const D3D12CompiledFrame &>(plan).encoder->tasks)
                     if (std::holds_alternative<D3D12ImageCopyStep>(task.operation))
-                        EXPECT_FALSE(task.initializeImage);
+                        EXPECT_TRUE(task.initializeImages.empty());
         }));
         bytes = outputBuffer->Map();
         ASSERT_TRUE(bytes);

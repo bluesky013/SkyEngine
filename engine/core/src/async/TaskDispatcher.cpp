@@ -121,9 +121,13 @@ namespace sky {
                 callback(DispatchState::SUCCEEDED);
             completion->set_value(DispatchState::SUCCEEDED);
         }
-        for (size_t i = 0; i < rootCount; ++i) {
-            const auto root = order[i];
-            target.Schedule([this, root](ThreadContext &context) { ExecuteNode(root, context); });
+        if (rootCount != 0) {
+            SmallVector<ThreadTask, 16> rootTasks;
+            for (size_t i = 0; i < rootCount; ++i) {
+                const auto root = order[i];
+                rootTasks.push_back(ThreadTask([this, root](ThreadContext &context) { ExecuteNode(root, context); }));
+            }
+            target.ScheduleBatch({rootTasks.begin(), rootTasks.size()});
         }
         return {DispatchError::NONE, std::move(future)};
     }

@@ -52,6 +52,17 @@ namespace sky::aurora {
         std::vector<FrameStatisticValue> values;
     };
 
+    inline std::optional<FrameError> ValidateFullscreenPass(const FrameRasterPass &pass)
+    {
+        if (pass.draws.size() != 1)
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Fullscreen requires one draw"};
+        for (const auto &draw : pass.draws)
+            if (!draw.vertices.empty() || draw.indexed || draw.indirect || draw.command.vertexCount != 3 || draw.command.instanceCount != 1 ||
+                draw.command.firstVertex || draw.command.firstInstance)
+                return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Fullscreen requires a generated triangle"};
+        return {};
+    }
+
     class FrameGraphDeclarations {
     public:
         virtual ~FrameGraphDeclarations()                                                            = default;
@@ -60,11 +71,16 @@ namespace sky::aurora {
         virtual FrameOperationResult                        Copy(BufferCopyPass)                     = 0;
         virtual FrameOperationResult                        Copy(BufferImageCopyPass)                = 0;
         virtual FrameOperationResult                        Raster(FrameRasterPass)                  = 0;
-        virtual FrameOperationResult                        Fullscreen(FrameRasterPass)              = 0;
-        virtual FrameOperationResult                        Compute(FrameComputePass)                = 0;
-        virtual FrameOperationResult                        Custom(FrameCustomPass)                  = 0;
-        virtual FrameOperationResult                        Export(GraphBufferExport)                = 0;
-        virtual FrameOperationResult                        Export(GraphImageHandle)                 = 0;
+        FrameOperationResult                                Fullscreen(FrameRasterPass pass)
+        {
+            if (auto error = ValidateFullscreenPass(pass))
+                return std::move(*error);
+            return Raster(std::move(pass));
+        }
+        virtual FrameOperationResult Compute(FrameComputePass) = 0;
+        virtual FrameOperationResult Custom(FrameCustomPass)   = 0;
+        virtual FrameOperationResult Export(GraphBufferExport) = 0;
+        virtual FrameOperationResult Export(GraphImageHandle)  = 0;
         // Imports a caller-owned persistent buffer; the graph retains it until submission completes.
         virtual std::variant<FrameError, GraphBufferHandle> ImportBuffer(BufferPtr, CopyBufferState initial, CopyBufferState final, bool initialized)
         {
@@ -74,6 +90,11 @@ namespace sky::aurora {
             return FrameError{FrameErrorCode::UNSUPPORTED, "External buffer import is unavailable"};
         }
     };
+
+    inline FrameOperationResult SubmitFullscreen(FrameGraphDeclarations &graph, FrameRasterPass pass)
+    {
+        return graph.Fullscreen(std::move(pass));
+    }
 
     // Resource resolution borrows the current prepared snapshot; it never exposes submission.
     class FrameGraphServices {
@@ -96,8 +117,11 @@ namespace sky::aurora {
         ResolveDraws(Name tag, Rect2D scissor, PreparedDrawList list = PreparedDrawList::VISIBLE, const ShaderVariant *pipelineValues = nullptr) = 0;
 
     protected:
-        static std::optional<FrameError>
-        ValidateParameterResources(ShaderPtr, uint32_t, const ShaderParameterTransactionState &, const RasterBindingDraft &);
+        static std::optional<FrameError> ValidateParameterResources(ShaderPtr,
+                                                                    uint32_t,
+                                                                    const ShaderParameterTransactionState &,
+                                                                    const RasterBindingDraft &,
+                                                                    FrameBindingGroupUse *outGroup = nullptr);
     };
 
     // Coordinator-only facets; all borrows expire when the feature callback returns.
@@ -119,6 +143,113 @@ namespace sky::aurora {
         {
             return FrameError{FrameErrorCode::UNSUPPORTED, "Persistent feature image import is unavailable"};
         }
+    };
+
+    // Base wrapper that forwards all FrameGraphBuildContext calls so restricted views only override intercepted ops.
+    class ForwardingFrameGraphBuildContext : public FrameGraphBuildContext {
+    public:
+        explicit ForwardingFrameGraphBuildContext(FrameGraphBuildContext &target) : target(target)
+        {
+        }
+        const FrameBuildInputs &GetInputs() const override
+        {
+            return target.GetInputs();
+        }
+        std::optional<FrameRenderTarget> GetOutput(ViewportId id) const override
+        {
+            return target.GetOutput(id);
+        }
+        std::optional<GraphImageHandle> ResolveViewOutput(ViewOutputRef view) const override
+        {
+            return target.ResolveViewOutput(view);
+        }
+        std::optional<GraphImageHandle> ResolveImage(const RenderResourceKey &key) const override
+        {
+            return target.ResolveImage(key);
+        }
+        std::variant<FrameError, ShaderPtr> CreateShader(const RenderTechniqueData &data) override
+        {
+            return target.CreateShader(data);
+        }
+        std::variant<FrameError, SamplerPtr> CreateSampler(const Sampler::Descriptor &desc) override
+        {
+            return target.CreateSampler(desc);
+        }
+        std::variant<FrameError, RasterBufferRange> Upload(std::span<const std::byte> bytes, BufferUsageFlags usage) override
+        {
+            return target.Upload(bytes, usage);
+        }
+        std::variant<FrameError, RasterUniformBinding>
+        WriteUniform(uint32_t set, uint32_t binding, std::span<const std::byte> bytes, ShaderResourceType type = ShaderResourceType::UNIFORM_BUFFER) override
+        {
+            return target.WriteUniform(set, binding, bytes, type);
+        }
+        std::variant<FrameError, FrameBindingGroupUse>
+        MaterializeParameters(ShaderPtr shader, uint32_t set, const ShaderParameterTransactionState &state, RasterBindingDraft resources) override
+        {
+            return target.MaterializeParameters(std::move(shader), set, state, std::move(resources));
+        }
+        std::variant<FrameError, std::vector<ResolvedRasterDraw>>
+        ResolveDraws(Name name, Rect2D scissor, PreparedDrawList list = PreparedDrawList::VISIBLE, const ShaderVariant *values = nullptr) override
+        {
+            return target.ResolveDraws(name, scissor, list, values);
+        }
+        std::variant<FrameError, GraphBufferHandle> CreateBuffer(const Buffer::Descriptor &desc) override
+        {
+            return target.CreateBuffer(desc);
+        }
+        std::variant<FrameError, GraphImageHandle> CreateImage(const Image::Descriptor &desc) override
+        {
+            return target.CreateImage(desc);
+        }
+        std::variant<FrameError, FramePersistentImage> CreatePersistentImage(const Image::Descriptor &desc) override
+        {
+            return target.CreatePersistentImage(desc);
+        }
+        std::variant<FrameError, FrameImportedImage> ImportPersistentImage(const FramePersistentImage &image) override
+        {
+            return target.ImportPersistentImage(image);
+        }
+        FrameOperationResult CollectImageStatistics(FrameImageStatisticsRequest request) override
+        {
+            return target.CollectImageStatistics(std::move(request));
+        }
+        std::variant<FrameError, GraphBufferHandle>
+        ImportBuffer(BufferPtr buffer, CopyBufferState initial, CopyBufferState final, bool initialized) override
+        {
+            return target.ImportBuffer(std::move(buffer), initial, final, initialized);
+        }
+        FrameOperationResult Copy(BufferCopyPass pass) override
+        {
+            return target.Copy(std::move(pass));
+        }
+        FrameOperationResult Copy(BufferImageCopyPass pass) override
+        {
+            return target.Copy(std::move(pass));
+        }
+        FrameOperationResult Raster(FrameRasterPass pass) override
+        {
+            return target.Raster(std::move(pass));
+        }
+        FrameOperationResult Compute(FrameComputePass pass) override
+        {
+            return target.Compute(std::move(pass));
+        }
+        FrameOperationResult Custom(FrameCustomPass pass) override
+        {
+            return target.Custom(std::move(pass));
+        }
+        FrameOperationResult Export(GraphBufferExport value) override
+        {
+            return target.Export(value);
+        }
+        FrameOperationResult Export(GraphImageHandle value) override
+        {
+            return target.Export(value);
+        }
+
+    protected:
+        FrameGraphBuildContext &target;
     };
 
     // Coordinator preparation precedes graph declarations and output acquisition.

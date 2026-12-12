@@ -30,7 +30,6 @@ namespace sky::aurora {
         FrameOperationResult Sampler(ShaderResourceSlot<ShaderResourceType::SAMPLER> slot, SamplerPtr sampler);
         FrameOperationResult Storage(ShaderResourceSlot<ShaderResourceType::STORAGE_BUFFER> slot, RasterBufferRange range);
         // Validate all groups before replacing the draw's bindings; unused declarations need no value.
-        static FrameOperationResult Apply(RasterDraw &draw, std::span<const PassResourceBindings *const> groups);
         static FrameOperationResult Apply(FrameGraphServices &context, RasterDraw &draw, std::span<const PassResourceBindings *const> groups);
 
     private:
@@ -54,7 +53,6 @@ namespace sky::aurora {
             SamplerPtr sampler;
         };
         static FrameOperationResult       ApplyTransaction(FrameGraphServices &, RasterDraw &, std::span<const PassResourceBindings *const>);
-        static FrameOperationResult       ApplyImpl(FrameGraphServices *, RasterDraw &, std::span<const PassResourceBindings *const>);
         FrameOperationResult              Fail(FrameError error) const;
         std::optional<FrameError>         Check(uint32_t set, uint32_t binding, ShaderResourceType type) const;
         const ShaderReflection           &schema;

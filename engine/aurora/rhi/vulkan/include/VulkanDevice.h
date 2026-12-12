@@ -17,7 +17,9 @@
 #include <array>
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include <vk_mem_alloc.h>
 
@@ -137,6 +139,8 @@ namespace sky::aurora {
         {
             return dynamicRenderingEnabled;
         }
+        VkResolveModeFlags GetSupportedDepthResolveModes() const;
+        VkResult           GetImageFormatProperties2D(VkFormat format, VkImageUsageFlags usage, VkImageFormatProperties &out) const;
 
     private:
         bool                                   dynamicRenderingRequested = false;
@@ -176,6 +180,16 @@ namespace sky::aurora {
         VkPhysicalDeviceProperties2 gpuProperties = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
 
         VkPhysicalDeviceFeatures gpuFeatures = {};
+
+        // Cached immutable device capabilities; bypassed automatically if a test hooks instance functions.
+        std::array<PixelFormatFeatureFlags, static_cast<size_t>(PixelFormat::MAX)>         cachedFormatFeatures{};
+        PFN_vkGetPhysicalDeviceFormatProperties                                            cachedFormatPropsFn      = nullptr;
+        PFN_vkGetPhysicalDeviceProperties2                                                 cachedProps2Fn           = nullptr;
+        PFN_vkGetPhysicalDeviceImageFormatProperties                                       cachedImageFormatPropsFn = nullptr;
+        VkResolveModeFlags                                                                 cachedDepthResolveModes  = 0;
+        bool                                                                               hasCachedCapabilities    = false;
+        mutable std::mutex                                                                 imageFormatCacheMutex;
+        mutable std::unordered_map<uint64_t, std::pair<VkResult, VkImageFormatProperties>> imageFormatCache;
 
         // memory properties
         VkPhysicalDeviceMemoryProperties memoryProperties = {};

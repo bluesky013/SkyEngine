@@ -14,6 +14,21 @@ namespace sky::aurora {
         VkRenderPass  handle   = VK_NULL_HANDLE;
         uint64_t      identity = 0;
     };
+    struct VulkanRenderPassKey {
+        std::vector<uint64_t> words;
+        uint64_t              hash = 0;
+
+        bool operator==(const VulkanRenderPassKey &other) const noexcept
+        {
+            return hash == other.hash && words == other.words;
+        }
+    };
+    struct VulkanRenderPassKeyHash {
+        size_t operator()(const VulkanRenderPassKey &key) const noexcept
+        {
+            return static_cast<size_t>(key.hash);
+        }
+    };
     class VulkanRenderPassCache final {
     public:
         explicit VulkanRenderPassCache(VulkanDevice &device) : device(device)
@@ -26,8 +41,7 @@ namespace sky::aurora {
         }
 
     private:
-        VulkanDevice                                                                    &device;
-        uint64_t                                                                         nextIdentity = 1;
-        FrameObjectCache<std::vector<uint64_t>, std::shared_ptr<VulkanCachedRenderPass>> cache;
+        VulkanDevice                                                                                           &device;
+        FrameObjectCache<VulkanRenderPassKey, std::shared_ptr<VulkanCachedRenderPass>, VulkanRenderPassKeyHash> cache;
     };
 } // namespace sky::aurora

@@ -452,7 +452,13 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
                     pass.color        = std::get<GraphImageHandle>(image);
                     pass.colorResolve = RasterColorResolve{.image = target};
                 }
-                return payload.bytes[1] ? context.Fullscreen(std::move(pass)) : context.Raster(std::move(pass));
+                if (payload.bytes[1]) {
+                    RasterDraw draw;
+                    draw.command = {3, 1, 0, 0};
+                    pass.draws.push_back(std::move(draw));
+                    return context.Fullscreen(std::move(pass));
+                }
+                return context.Raster(std::move(pass));
             }
             if (write == ResponseWrite::COPY) {
                 const uint32_t               stride = targetKind == ResponseTarget::COLOR ? 8 : 4;

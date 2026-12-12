@@ -9,15 +9,13 @@ namespace sky::aurora {
     public:
         explicit MetalDeviceFrameContext(MetalDevice *device) : device(device) {}
 
-        FrameCompileResult  Compile(const DeviceFrameLease &, std::shared_ptr<const FrozenFrameGraph>) override;
         FrameDispatchResult Dispatch(std::unique_ptr<BackendCompiledFrame> &) override;
 
     private:
+        BackendCompileResult     CompileGraph(const DeviceFrameLease &, std::shared_ptr<const FrozenFrameGraph>) override;
         FrameBufferStorageResult CreateFrameBuffer(const Buffer::Descriptor &) override;
 
         MetalDevice *device = nullptr;
-        const BackendCompiledFrame *issuedPlan = nullptr;
-        CompiledFrameIdentity       issuedIdentity;
     };
 
 } // namespace sky::aurora

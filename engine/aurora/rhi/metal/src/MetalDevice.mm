@@ -341,7 +341,7 @@ namespace sky::aurora {
 
     DirectFrameContext *MetalDevice::CreateDirectFrameContext(const DeviceFrameContextInitInfo &info)
     {
-        return BackendFrameContext::CreateDirect<MetalDeviceFrameContext>(this, info);
+        return CreateRingDirectFrameContext(this, info);
     }
 
 } // namespace sky::aurora

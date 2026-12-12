@@ -8,6 +8,7 @@
 #include "graph/PreparedRaster.h"
 #include <algorithm>
 #include <aurora/renderer/IRenderFeature.h>
+#include <list>
 #include <tuple>
 
 namespace sky::aurora {
@@ -20,9 +21,35 @@ namespace sky::aurora {
         BufferPtr            buffer;
     };
 
+    class FrameSamplerCache {
+    public:
+        std::variant<FrameError, SamplerPtr> Acquire(Device &device, uint64_t deviceEpoch, const Sampler::Descriptor &desc);
+        void                                 Clear() noexcept;
+
+    private:
+        struct Key {
+            Filter    magFilter        = Filter::LINEAR;
+            Filter    minFilter        = Filter::LINEAR;
+            MipFilter mipmapMode       = MipFilter::LINEAR;
+            WrapMode  addressModeU     = WrapMode::REPEAT;
+            WrapMode  addressModeV     = WrapMode::REPEAT;
+            WrapMode  addressModeW     = WrapMode::REPEAT;
+            uint32_t  minLodBits       = 0;
+            uint32_t  maxLodBits       = 0;
+            uint32_t  maxAnisotropyBits = 0;
+            bool      anisotropyEnable = false;
+            bool      operator<(const Key &other) const noexcept;
+        };
+        using LruList = std::list<std::pair<Key, SamplerPtr>>;
+        const Device                       *owner = nullptr;
+        uint64_t                            epoch = 0;
+        LruList                             lru;
+        std::map<Key, LruList::iterator>    entries;
+    };
+
     class FrameComposer final : public FrameGraphBuildContext {
     public:
-        FrameComposer(Device &, DeviceFrameContext &, FrameGraphBuilder &, const FrameBuildInputs &);
+        FrameComposer(Device &, DeviceFrameContext &, FrameGraphBuilder &, const FrameBuildInputs &, FrameSamplerCache * = nullptr);
         void                                        AddImage(RenderResourceKey, GraphImageHandle);
         std::optional<GraphImageHandle>             ResolveImage(const RenderResourceKey &) const override;
         void                                        AddOutput(FrameRenderTarget, bool sampleable);
@@ -48,7 +75,6 @@ namespace sky::aurora {
         FrameOperationResult                           Copy(BufferCopyPass) override;
         FrameOperationResult                           Copy(BufferImageCopyPass) override;
         FrameOperationResult                           Raster(FrameRasterPass) override;
-        FrameOperationResult                           Fullscreen(FrameRasterPass) override;
         FrameOperationResult                           Compute(FrameComputePass) override;
         FrameOperationResult                           Custom(FrameCustomPass) override;
         FrameOperationResult                           Export(GraphBufferExport) override;
@@ -102,6 +128,8 @@ namespace sky::aurora {
         DeviceFrameContext                                                   &context;
         FrameGraphBuilder                                                    &builder;
         const FrameBuildInputs                                               &inputs;
+        FrameSamplerCache                                                    *externalSamplers = nullptr;
+        FrameSamplerCache                                                     localSamplers;
         std::vector<Output>                                                   outputs;
         std::vector<std::pair<RenderResourceKey, GraphImageHandle>>           images;
         const PreparedViewData                                               *view      = nullptr;

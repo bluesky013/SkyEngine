@@ -1,6 +1,7 @@
 #include "graph/FrameGraphBuilder.h"
 
 #include <algorithm>
+#include <aurora/renderer/IRenderFeature.h>
 #include <core/environment/Singleton.h>
 #include <mutex>
 
@@ -18,6 +19,18 @@ namespace sky::aurora {
         uint64_t   last = 0;
     };
 
+#if SKY_ENABLE_RESOURCE_NAME
+    const char *FrameGraphBuilder::InternName(const char *name)
+    {
+        if (!name || !*name)
+            return nullptr;
+        if (!debugNames)
+            debugNames = std::make_shared<std::deque<std::string>>();
+        debugNames->emplace_back(name);
+        return debugNames->back().c_str();
+    }
+#endif
+
     std::variant<FrameError, GraphBufferHandle> FrameGraphBuilder::CreateTransient(Buffer::Descriptor descriptor) noexcept
     {
         if (sealed)
@@ -33,7 +46,7 @@ namespace sky::aurora {
         if (!id)
             return FrameError{FrameErrorCode::INVALID_STATE};
 #if SKY_ENABLE_RESOURCE_NAME
-        descriptor.name = nullptr;
+        descriptor.name = InternName(descriptor.name);
 #endif
         FrameGraphBuffer buffer;
         buffer.size      = descriptor.size;
@@ -57,7 +70,7 @@ namespace sky::aurora {
         if (!id)
             return FrameError{FrameErrorCode::INVALID_STATE};
 #if SKY_ENABLE_RESOURCE_NAME
-        descriptor.name = nullptr;
+        descriptor.name = InternName(descriptor.name);
 #endif
         FrameGraphImage image;
         image.descriptor = descriptor;
@@ -141,7 +154,7 @@ namespace sky::aurora {
         if (data.images.size() >= 256)
             return FrameError{FrameErrorCode::OUT_OF_MEMORY};
 #if SKY_ENABLE_RESOURCE_NAME
-        image.descriptor.name = nullptr;
+        image.descriptor.name = InternName(image.descriptor.name);
 #endif
         data.images.push_back(std::move(image));
         return GraphImageHandle{id, static_cast<uint32_t>(data.images.size() - 1)};
@@ -160,12 +173,8 @@ namespace sky::aurora {
     }
     FrameOperationResult FrameGraphBuilder::Fullscreen(FrameRasterPass pass) noexcept
     {
-        if (pass.draws.size() != 1)
-            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Fullscreen requires one draw"};
-        for (const auto &draw : pass.draws)
-            if (!draw.vertices.empty() || draw.indexed || draw.indirect || draw.command.vertexCount != 3 || draw.command.instanceCount != 1 ||
-                draw.command.firstVertex || draw.command.firstInstance)
-                return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Fullscreen requires a generated triangle"};
+        if (auto error = ValidateFullscreenPass(pass))
+            return std::move(*error);
         return Raster(std::move(pass));
     }
     FrameOperationResult FrameGraphBuilder::Compute(FrameComputePass pass) noexcept
@@ -182,6 +191,9 @@ namespace sky::aurora {
             return FrameError{FrameErrorCode::INVALID_STATE, "Frozen graph has active borrowers"};
         retired.reset();
         retained.clear();
+#if SKY_ENABLE_RESOURCE_NAME
+        debugNames.reset();
+#endif
         data   = {};
         id     = 0;
         sealed = false;
@@ -241,6 +253,10 @@ namespace sky::aurora {
             id = FrameGraphIds::Get()->Next();
         if (!id)
             return FrameError{FrameErrorCode::INVALID_STATE};
+#if SKY_ENABLE_RESOURCE_NAME
+        if (debugNames)
+            retained.push_back(debugNames);
+#endif
         if (!retained.empty())
             data.payload = std::make_shared<const std::vector<std::shared_ptr<const void>>>(std::move(retained));
         auto graph = std::make_shared<const FrozenFrameGraph>(id, std::move(data));

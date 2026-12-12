@@ -19,15 +19,19 @@ namespace sky::aurora {
     public:
         explicit VulkanDeviceFrameContext(VulkanDevice *device);
         ~VulkanDeviceFrameContext() override;
-        FrameCompileResult   Compile(const DeviceFrameLease &, std::shared_ptr<const FrozenFrameGraph>) override;
         FrameDispatchResult  Dispatch(std::unique_ptr<BackendCompiledFrame> &) override;
         FrameCollectResult   TryCollect(const EncodingTicket &) override;
         FrameOperationResult Cancel(const EncodingTicket &) override;
 
         AURORA_VULKAN_FRAME_API std::variant<FrameError, VkDescriptorSet>
                                 AllocateDescriptorSet(const DeviceFrameLease &, const Shader &, uint32_t set);
+        uint32_t                GetParallelWorkerCount() const noexcept;
+        uint32_t                GetMaxRecordings() const noexcept;
 
     private:
+        void                                 BeginCompileTransaction(const DeviceFrameLease &) noexcept override;
+        std::optional<FrameError>            RollbackCompileTransaction(const DeviceFrameLease &) noexcept override;
+        BackendCompileResult                 CompileGraph(const DeviceFrameLease &, std::shared_ptr<const FrozenFrameGraph>) override;
         FrameOperationResult                 ResetLeaseResources(uint32_t) noexcept override;
         FrameBufferStorageResult             CreateFrameBuffer(const Buffer::Descriptor &) override;
         bool                                 InitBackend(const DeviceFrameContextInitInfo &) override;

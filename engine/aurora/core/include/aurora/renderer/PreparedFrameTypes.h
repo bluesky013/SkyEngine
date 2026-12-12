@@ -51,6 +51,7 @@ namespace sky::aurora {
         bool                                      receiveShadow = true;
         RenderEntityRef                           entity;
         std::shared_ptr<const RenderSkinningData> skinning;
+        uint32_t                                  subMesh = 0;
     };
 
     struct PreparedFrame {

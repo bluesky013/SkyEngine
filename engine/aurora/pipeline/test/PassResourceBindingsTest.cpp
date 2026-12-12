@@ -105,10 +105,17 @@ namespace {
         ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(bindings.Image(Slots::gSourceTexture, {1, 1})));
         ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(bindings.Sampler(Slots::gSourceSampler, SamplerPtr(new Sampler))));
     }
+    FrameOperationResult Apply(RasterDraw &draw, std::span<const PassResourceBindings *const> groups)
+    {
+        if (draw.shader && !draw.shader->GetParameterTable().generation)
+            static_cast<ReflectedShader *>(draw.shader.Get())->EnableNames();
+        ParameterFrameContext context;
+        return PassResourceBindings::Apply(context, draw, groups);
+    }
     FrameOperationResult Apply(RasterDraw &draw, const PassResourceBindings &bindings)
     {
         const PassResourceBindings *groups[]{&bindings};
-        return PassResourceBindings::Apply(draw, groups);
+        return Apply(draw, groups);
     }
 } // namespace
 
@@ -147,7 +154,7 @@ TEST(PassResourceBindings, GlobalPassAndBatchComposeWithoutAViewTier)
         batch.Uniform(shared::SceneBatchBindings::gSceneBatch, {{1, 3}, 0, sizeof(shared::SceneBatchParams)})));
     BindAll(pass);
     const PassResourceBindings *groups[]{&global, &pass, &batch};
-    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(PassResourceBindings::Apply(draw, groups)));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(Apply(draw, groups)));
     ASSERT_EQ(ResolveRasterBindings(draw).uniforms.size(), 3u);
     const auto bound = ResolveRasterBindings(draw);
     for (const uint32_t set : {0u, 1u, shared::SceneBatchBindings::gSceneBatch.set})
@@ -259,7 +266,7 @@ TEST(PassResourceBindings, DynamicPolicyIsExplicitAndOverlappingGroupsAreRejecte
     BindAll(bindings, ShaderResourceType::UNIFORM_BUFFER_DYNAMIC);
     EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(Apply(draw, bindings)));
     const PassResourceBindings *groups[]{&bindings, &bindings};
-    EXPECT_TRUE(std::holds_alternative<FrameError>(PassResourceBindings::Apply(draw, groups)));
+    EXPECT_TRUE(std::holds_alternative<FrameError>(Apply(draw, groups)));
 }
 
 TEST(PassResourceBindings, DescribedButUnsupportedResourcesFailExplicitly)
@@ -368,4 +375,27 @@ TEST(PassResourceBindings, SharedTransactionRejectsWrongTypesAndOverlappingProvi
         ASSERT_EQ(ResolveRasterBindings(draw).images.size(), 1u);
         EXPECT_EQ(ResolveRasterBindings(draw).images.front().binding, 9u);
     }
+}
+
+TEST(PassResourceBindings, InactiveDeclaredBlocksAcceptExplicitDynamicUniforms)
+{
+    auto reflection = shared::GetTextureToScreenPassReflection();
+    // Move uniform resource/block to inactive declarations/declaredBlocks to simulate dead-stripping.
+    reflection.declarations   = reflection.resources;
+    reflection.declaredBlocks = reflection.blocks;
+    std::erase_if(reflection.resources, [](const ShaderResource &r) { return r.type == ShaderResourceType::UNIFORM_BUFFER; });
+    reflection.blocks.clear();
+
+    CounterPtr<ReflectedShader> shader(new ReflectedShader(reflection));
+    ASSERT_TRUE(shader->EnableNames()) << shader->error;
+    PassResourceBindings bindings(shared::GetTextureToScreenPassReflection());
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(
+        bindings.Uniform(Slots::gTextureToScreen, UniformRange(), ShaderResourceType::UNIFORM_BUFFER_DYNAMIC, 256)));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(bindings.Image(Slots::gSourceTexture, {1, 1})));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(bindings.Sampler(Slots::gSourceSampler, SamplerPtr(new Sampler))));
+    RasterDraw draw;
+    draw.shader = shader;
+    ParameterFrameContext       context;
+    const PassResourceBindings *groups[]{&bindings};
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(PassResourceBindings::Apply(context, draw, groups)));
 }

@@ -2,38 +2,64 @@
 
 #include <aurora/rdg/FrozenFrameGraph.h>
 #include <aurora/rhi/PipelineState.h>
+
+#include <cstdint>
+#include <functional>
+#include <string_view>
 #include <list>
 #include <mutex>
 #include <tuple>
+#include <unordered_map>
 
 namespace sky::aurora {
-    template <class Key, class Value>
+    namespace detail {
+        inline uint64_t MixHash64(uint64_t seed, uint64_t value) noexcept
+        {
+            uint64_t z = value + 0x9e3779b97f4a7c15ull;
+            z          = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+            z          = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+            z ^= (z >> 31);
+            return seed ^ (z + 0x9e3779b97f4a7c15ull + (seed << 6) + (seed >> 2));
+        }
+    } // namespace detail
+
+    template <class Key, class Value, class Hash = std::hash<Key>>
     class FrameObjectCache final {
     public:
-        explicit FrameObjectCache(size_t capacity = 128) : capacity(capacity)
+        explicit FrameObjectCache(size_t capacity = 2048) : capacity(capacity)
         {
         }
         template <class Factory>
         std::variant<FrameError, Value> Acquire(Key key, Factory &&factory)
         {
-            std::lock_guard lock(mutex);
-            for (auto it = entries.begin(); it != entries.end(); ++it) {
-                if (it->key == key) {
-                    entries.splice(entries.begin(), entries, it);
+            {
+                std::lock_guard lock(mutex);
+                if (const auto found = index.find(&key); found != index.end()) {
+                    entries.splice(entries.begin(), entries, found->second);
                     return entries.front().value;
                 }
             }
+            // Compile outside the map lock so slow native PSO/render-pass builds never stall unrelated lookups.
             auto result = factory();
             if (auto *value = std::get_if<Value>(&result); value && capacity) {
+                std::lock_guard lock(mutex);
+                if (const auto found = index.find(&key); found != index.end()) {
+                    entries.splice(entries.begin(), entries, found->second);
+                    return entries.front().value;
+                }
                 entries.push_front({std::move(key), *value});
-                if (entries.size() > capacity)
+                index.emplace(&entries.front().key, entries.begin());
+                if (entries.size() > capacity) {
+                    index.erase(&entries.back().key);
                     entries.pop_back();
+                }
             }
             return result;
         }
         void Clear()
         {
             std::lock_guard lock(mutex);
+            index.clear();
             entries.clear();
         }
 
@@ -42,9 +68,23 @@ namespace sky::aurora {
             Key   key;
             Value value;
         };
-        const size_t     capacity;
-        std::mutex       mutex;
-        std::list<Entry> entries;
+        struct KeyPtrHash {
+            size_t operator()(const Key *key) const noexcept
+            {
+                return Hash{}(*key);
+            }
+        };
+        struct KeyPtrEqual {
+            bool operator()(const Key *a, const Key *b) const noexcept
+            {
+                return *a == *b;
+            }
+        };
+        using EntryList = std::list<Entry>;
+        const size_t                                                                 capacity;
+        std::mutex                                                                   mutex;
+        EntryList                                                                    entries;
+        std::unordered_map<const Key *, typename EntryList::iterator, KeyPtrHash, KeyPtrEqual> index;
     };
 
     struct FramePipelineKey {
@@ -57,14 +97,45 @@ namespace sky::aurora {
             draw.attributes = source.attributes;
             for (const auto &stream : source.vertices)
                 draw.vertices.push_back({{}, stream.stride, stream.rate});
+            uint64_t h = 0xcbf29ce484222325ull;
+            h          = detail::MixHash64(h, epoch);
+            h          = detail::MixHash64(h, scope);
+            h          = detail::MixHash64(h, subpass);
+            h          = detail::MixHash64(h, reinterpret_cast<uintptr_t>(draw.shader.Get()));
+            const uint32_t clampedColors = std::min<uint32_t>(format.numColors, MAX_COLOR_ATTACHMENTS);
+            h                            = detail::MixHash64(h, clampedColors);
+            h                            = detail::MixHash64(h, static_cast<uint64_t>(format.depthStencil));
+            h                            = detail::MixHash64(h, static_cast<uint64_t>(format.sampleCount));
+            h                            = detail::MixHash64(h, format.viewMask);
+            for (uint32_t i = 0; i < clampedColors; ++i)
+                h = detail::MixHash64(h, static_cast<uint64_t>(format.colors[i]));
+            h = detail::MixHash64(h, (uint64_t(draw.blend.blendEn) << 0) | (uint64_t(draw.blend.srcColor) << 1) |
+                                         (uint64_t(draw.blend.dstColor) << 9) | (uint64_t(draw.blend.colorBlendOp) << 17) |
+                                         (uint64_t(draw.blend.srcAlpha) << 25) | (uint64_t(draw.blend.dstAlpha) << 33) |
+                                         (uint64_t(draw.blend.alphaBlendOp) << 41) | (uint64_t(draw.blend.writeMask) << 49));
+            h = detail::MixHash64(h, (uint64_t(draw.depth.test) << 0) | (uint64_t(draw.depth.write) << 1) |
+                                         (uint64_t(draw.depth.compare) << 2));
+            h = detail::MixHash64(h, draw.vertices.size());
+            for (const auto &stream : draw.vertices)
+                h = detail::MixHash64(h, (uint64_t(stream.stride) << 8) | static_cast<uint64_t>(stream.rate));
+            h = detail::MixHash64(h, draw.attributes.size());
+            for (const auto &attr : draw.attributes) {
+                h = detail::MixHash64(h, (uint64_t(attr.location) << 48) | (uint64_t(attr.binding) << 32) |
+                                             (uint64_t(attr.offset) << 8) | static_cast<uint64_t>(attr.format));
+                h = detail::MixHash64(h, (uint64_t(attr.semanticIndex) << 32) ^ std::hash<std::string_view>{}(attr.semantic));
+            }
+            hash = h;
         }
         bool operator==(const FramePipelineKey &other) const
         {
+            if (hash != other.hash)
+                return false;
             if (std::tie(epoch, scope, subpass, format.numColors, format.depthStencil, format.sampleCount, format.viewMask) !=
                 std::tie(other.epoch, other.scope, other.subpass, other.format.numColors, other.format.depthStencil, other.format.sampleCount,
                          other.format.viewMask))
                 return false;
-            for (uint32_t i = 0; i < format.numColors; ++i)
+            const uint32_t clampedColors = std::min<uint32_t>(format.numColors, MAX_COLOR_ATTACHMENTS);
+            for (uint32_t i = 0; i < clampedColors; ++i)
                 if (format.colors[i] != other.format.colors[i])
                     return false;
             return !RasterPipelineLess(draw, other.draw) && !RasterPipelineLess(other.draw, draw);
@@ -74,8 +145,15 @@ namespace sky::aurora {
         AttachmentFormat format;
         uint64_t         epoch, scope;
         uint32_t         subpass;
+        uint64_t         hash = 0;
     };
-    using FramePipelineCache = FrameObjectCache<FramePipelineKey, CounterPtr<GraphicsPipeline>>;
+    struct FramePipelineKeyHash {
+        size_t operator()(const FramePipelineKey &key) const noexcept
+        {
+            return static_cast<size_t>(key.hash);
+        }
+    };
+    using FramePipelineCache = FrameObjectCache<FramePipelineKey, CounterPtr<GraphicsPipeline>, FramePipelineKeyHash>;
 
     struct FrameComputePipelineKey {
         ShaderPtr shader;
@@ -86,5 +164,11 @@ namespace sky::aurora {
             return shader.Get() == other.shader.Get() && epoch == other.epoch;
         }
     };
-    using FrameComputePipelineCache = FrameObjectCache<FrameComputePipelineKey, CounterPtr<ComputePipeline>>;
+    struct FrameComputePipelineKeyHash {
+        size_t operator()(const FrameComputePipelineKey &key) const noexcept
+        {
+            return static_cast<size_t>(detail::MixHash64(key.epoch, reinterpret_cast<uintptr_t>(key.shader.Get())));
+        }
+    };
+    using FrameComputePipelineCache = FrameObjectCache<FrameComputePipelineKey, CounterPtr<ComputePipeline>, FrameComputePipelineKeyHash>;
 } // namespace sky::aurora

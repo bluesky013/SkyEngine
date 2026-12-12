@@ -19,7 +19,7 @@ namespace sky::aurora {
 
         // Wrap an externally-owned MTLTexture (e.g. from a CAMetalDrawable).
         // Caller is responsible for keeping it alive until Reset() / destruction.
-        void RebindBorrowed(void *nativeTexture);
+        void RebindBorrowed(void *nativeTexture, const Descriptor &desc = {});
 
         // Release any current texture reference (also drops borrowed wrappers).
         void Reset();

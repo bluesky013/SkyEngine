@@ -263,7 +263,11 @@ namespace sky::aurora {
                             steps.emplace_back(refresh);
                     std::vector<std::pair<uint32_t, uint32_t>> offsets;
                     for (const auto &resource : source.shader->GetReflection().resources) {
-                        if (resource.set != set || resource.type != ShaderResourceType::UNIFORM_BUFFER_DYNAMIC)
+                        if (resource.set != set)
+                            continue;
+                        if (resource.type == ShaderResourceType::STORAGE_BUFFER_DYNAMIC)
+                            return MakeError(FrameErrorCode::UNSUPPORTED, "Metal raster dynamic storage buffers are not supported");
+                        if (resource.type != ShaderResourceType::UNIFORM_BUFFER_DYNAMIC)
                             continue;
                         const auto binding = std::find_if(sourceBindings.uniforms.begin(), sourceBindings.uniforms.end(),
                                                           [&](const auto &value) { return value.set == set && value.binding == resource.binding; });
@@ -321,6 +325,8 @@ namespace sky::aurora {
                 auto      *buffer = static_cast<MetalBuffer *>(bindings.buffers[copy.buffer.index].Get());
                 auto      *image  = static_cast<MetalImage *>(bindings.images[copy.image.index].Get());
                 const bool upload = copy.direction == ImageCopyDirection::BUFFER_TO_IMAGE;
+                if (!image->GetDescriptor().usage.TestBit(upload ? ImageUsageFlagBit::TRANSFER_DST : ImageUsageFlagBit::TRANSFER_SRC))
+                    return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal image copy lacks declared transfer usage");
                 plan.steps.emplace_back(MetalCopyImageStep{buffer, image, copy.region, upload});
 
                 return {};
@@ -334,6 +340,10 @@ namespace sky::aurora {
                 const auto  attachmentView = hasColor ? raster.colorView : raster.depth->view;
                 auto       *image          = static_cast<MetalImage *>(bindings.images[attachment.index].Get());
                 const auto &desc           = data.images[attachment.index].descriptor;
+                if (hasColor && !desc.usage.TestBit(ImageUsageFlagBit::RENDER_TARGET))
+                    return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal color target lacks RENDER_TARGET usage");
+                if (raster.depth && !data.images[raster.depth->image.index].descriptor.usage.TestBit(ImageUsageFlagBit::DEPTH_STENCIL))
+                    return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal depth target lacks DEPTH_STENCIL usage");
                 auto       *colorView      = !hasColor ? nullptr
                                              : (raster.colorView.mip || raster.colorView.layer)
                                                  ? MakeView(image, raster.colorView.mip, 1, raster.colorView.layer, 1, plan.views)
@@ -483,7 +493,7 @@ namespace sky::aurora {
                     }
                     for (const auto &binding : computeBindings.samplers)
                         if (binding.set == set) {
-                            if (binding.sampler->GetDevice() != device)
+                            if (!binding.sampler || binding.sampler->GetDevice() != device)
                                 return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal compute sampler owner mismatch");
                             if (!encoder->WriteSampler(binding.binding, binding.sampler.Get(), 0))
                                 return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal compute sampler binding failed");
@@ -508,8 +518,13 @@ namespace sky::aurora {
                         return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Custom buffer kind does not match usage");
                     step.buffers.push_back(bindings.buffers[binding.range.buffer.index].Get());
                 }
-                for (const auto &binding : custom.images)
+                for (const auto &binding : custom.images) {
+                    const auto *image   = static_cast<MetalImage *>(bindings.images[binding.image.index].Get());
+                    const bool  storage = binding.kind == FrameImageBindingKind::STORAGE;
+                    if (!image->GetDescriptor().usage.TestBit(storage ? ImageUsageFlagBit::STORAGE : ImageUsageFlagBit::SAMPLED))
+                        return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Custom image kind does not match usage");
                     step.images.push_back(bindings.images[binding.image.index].Get());
+                }
                 plan.steps.emplace_back(std::move(step));
 
                 return {};
@@ -560,12 +575,34 @@ namespace sky::aurora {
                 native.mipmapLevelCount != desc.mipLevels || native.arrayLength != desc.arrayLayers ||
                 native.sampleCount != ToMetalSampleCount(desc.samples) || (native.usage & usage) != usage)
                 return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal frame image descriptor does not match native storage");
+            if (desc.usage.TestBit(ImageUsageFlagBit::TRANSIENT))
+                return MakeError(FrameErrorCode::UNSUPPORTED, "Transient image usage flag is unsupported");
+            auto validUsage = [&](ImageLayout state) {
+                return state == ImageLayout::SHADER_READ_ONLY           ? desc.usage.TestBit(ImageUsageFlagBit::SAMPLED)
+                       : state == ImageLayout::COLOR_ATTACHMENT         ? desc.usage.TestBit(ImageUsageFlagBit::RENDER_TARGET)
+                       : state == ImageLayout::DEPTH_STENCIL_ATTACHMENT ? desc.usage.TestBit(ImageUsageFlagBit::DEPTH_STENCIL)
+                       : state == ImageLayout::TRANSFER_SRC             ? desc.usage.TestBit(ImageUsageFlagBit::TRANSFER_SRC)
+                       : state == ImageLayout::TRANSFER_DST             ? desc.usage.TestBit(ImageUsageFlagBit::TRANSFER_DST)
+                                                                        : true;
+            };
+            const auto subresourceCount = desc.mipLevels * desc.arrayLayers;
+            for (uint32_t s = 0; s < subresourceCount; ++s) {
+                if (!validUsage(data.images[index].initial.At(s)) || !validUsage(data.images[index].final.At(s)))
+                    return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal frame image boundary layout lacks required usage");
+            }
         }
 
-        for (const auto index : semantic.livePasses)
+        for (const auto index : semantic.livePasses) {
             for (const auto &use : semantic.passResourceUses[index].buffers)
                 if (!bindings.buffers[use.range.buffer.index]->GetDescriptor().usage.TestBit(FrameBufferUseUsage(use.kind)))
                     return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal frame buffer usage does not match the declared resource use");
+            for (const auto &use : semantic.passResourceUses[index].images) {
+                if (use.kind == FrameImageUseKind::SAMPLED && !bindings.images[use.image.index]->GetDescriptor().usage.TestBit(ImageUsageFlagBit::SAMPLED))
+                    return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal frame image lacks SAMPLED usage");
+                if (use.kind == FrameImageUseKind::STORAGE && !bindings.images[use.image.index]->GetDescriptor().usage.TestBit(ImageUsageFlagBit::STORAGE))
+                    return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal frame image lacks STORAGE usage");
+            }
+        }
 
         auto plan                = std::make_unique<MetalCompiledFrame>();
         plan->livePasses         = semantic.livePasses;

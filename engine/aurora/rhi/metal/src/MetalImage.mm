@@ -63,11 +63,15 @@ namespace sky::aurora {
         return result;
     }
 
-    void MetalImage::RebindBorrowed(void *nativeTexture)
+    void MetalImage::RebindBorrowed(void *nativeTexture, const Descriptor &desc)
     {
         Reset();
-        texture = nativeTexture;
-        owned   = false;
+        texture     = nativeTexture;
+        owned       = false;
+        descriptor  = desc;
+        pixelFormat = desc.format;
+        mipLevels   = std::max(1u, desc.mipLevels);
+        arrayLayers = std::max(1u, desc.arrayLayers);
     }
 
     bool MetalImage::Init(const Descriptor &desc, bool forceArray)

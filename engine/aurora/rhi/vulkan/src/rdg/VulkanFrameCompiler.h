@@ -57,7 +57,6 @@ namespace sky::aurora {
         uint32_t first = 0;
         uint32_t count = 0;
     };
-    constexpr uint32_t VULKAN_DRAWS_PER_FRAGMENT = 32;
 
     class VulkanFrameEncoder {
     public:

@@ -150,84 +150,10 @@ namespace sky::aurora {
         return FrameOperationComplete{};
     }
 
-    FrameOperationResult PassResourceBindings::Apply(RasterDraw &draw, std::span<const PassResourceBindings *const> groups)
-    {
-        return ApplyImpl(nullptr, draw, groups);
-    }
     FrameOperationResult
     PassResourceBindings::Apply(FrameGraphServices &context, RasterDraw &draw, std::span<const PassResourceBindings *const> groups)
     {
-        return ApplyImpl(&context, draw, groups);
-    }
-    FrameOperationResult
-    PassResourceBindings::ApplyImpl(FrameGraphServices *context, RasterDraw &draw, std::span<const PassResourceBindings *const> groups)
-    {
-        if (context)
-            return ApplyTransaction(*context, draw, groups);
-        if (!draw.shader)
-            return Invalid("Pass bindings require the draw shader");
-        using Key = std::pair<uint32_t, uint32_t>;
-        std::map<Key, std::pair<const PassResourceBindings *, const ShaderResource *>> declarations;
-        for (const auto *group : groups) {
-            if (!group || group->failure)
-                return group ? *group->failure : Invalid("Missing pass bindings group");
-            if (!group->cpuUniforms.empty() || !group->data.empty() || !group->namedImages.empty() || !group->namedSamplers.empty())
-                return Invalid("Typed parameter transactions require a frame allocation context");
-            for (const auto &resource : group->schema.resources)
-                if (!declarations.emplace(Key{resource.set, resource.binding}, std::pair{group, &resource}).second)
-                    return Invalid("Pass declarations overlap at the same binding");
-        }
-        RasterBindingDraft staged;
-        const auto        &reflection = draw.shader->GetReflection();
-        for (const auto &resource : reflection.resources) {
-            const auto found = declarations.find({resource.set, resource.binding});
-            if (found == declarations.end())
-                return Invalid("Shader binding is absent from the pass declarations");
-            const auto &[group, expected] = found->second;
-            if (BaseType(resource.type) != BaseType(expected->type) || resource.count != expected->count ||
-                resource.descriptorArray != expected->descriptorArray ||
-                ((resource.type == ShaderResourceType::SAMPLED_IMAGE || resource.type == ShaderResourceType::STORAGE_IMAGE) &&
-                 resource.texture != expected->texture) ||
-                resource.sampler != expected->sampler || resource.bufferKind != expected->bufferKind ||
-                resource.elementStride != expected->elementStride || resource.access != expected->access)
-                return Invalid("Shader resource shape differs from the pass declarations");
-            const auto matches = [&](const auto &value) { return value.set == resource.set && value.binding == resource.binding; };
-            if (resource.type == ShaderResourceType::STORAGE_BUFFER) {
-                const auto value = std::find_if(group->storage.begin(), group->storage.end(), matches);
-                if (value == group->storage.end())
-                    return Invalid("Missing read-only storage binding");
-                staged.storage.push_back(*value);
-            } else if (resource.type == ShaderResourceType::UNIFORM_BUFFER || resource.type == ShaderResourceType::UNIFORM_BUFFER_DYNAMIC) {
-                const auto  value    = std::ranges::find_if(group->uniforms, [&](const auto &item) { return matches(item.binding); });
-                const auto *actual   = Block(reflection, resource.set, resource.binding);
-                const auto *declared = Block(group->schema, resource.set, resource.binding);
-                if (!actual || !declared || actual->size != declared->size || actual->members != declared->members ||
-                    value == group->uniforms.end() || value->type != resource.type)
-                    return Invalid("Explicit uniform range requires its exact encoded target layout");
-                staged.uniforms.push_back(value->binding);
-            } else if (resource.type == ShaderResourceType::SAMPLED_IMAGE) {
-                const auto value = std::ranges::find_if(group->images, matches);
-                if (value == group->images.end())
-                    return Invalid("Missing sampled image binding");
-                staged.images.push_back(*value);
-            } else if (resource.type == ShaderResourceType::SAMPLER) {
-                const auto value = std::ranges::find_if(group->samplers, matches);
-                if (value == group->samplers.end())
-                    return Invalid("Missing sampler binding");
-                staged.samplers.push_back(*value);
-            } else {
-                return FrameError{FrameErrorCode::UNSUPPORTED, "Resource type is not supported by raster bindings"};
-            }
-        }
-        RasterDraw candidate;
-        candidate.shader = draw.shader;
-        auto bound       = SetRasterBindings(candidate, std::move(staged));
-        if (const auto *error = std::get_if<FrameError>(&bound))
-            return *error;
-        if (const auto error = ValidateRasterBindings(candidate, reflection))
-            return *error;
-        draw.groups = std::move(candidate.groups);
-        return FrameOperationComplete{};
+        return ApplyTransaction(context, draw, groups);
     }
 
     FrameOperationResult
@@ -288,22 +214,31 @@ namespace sky::aurora {
                 if ((status != ShaderParameterLookup::READY && status != ShaderParameterLookup::INACTIVE) || result)
                     return nullptr;
                 shader.GetParameterTable().Resolve(handle, result);
-                if (!result || !declarations.contains({result->set, result->binding}) ||
-                    declarations.at({result->set, result->binding}).first != &group)
+                if (!result)
+                    return nullptr;
+                const auto owner = declarations.find({result->set, result->binding});
+                if (owner == declarations.end() || owner->second.first != &group)
                     return nullptr;
             }
             return result;
         };
-        const auto resourceFor = [&](const PassResourceBindings &group, uint32_t set, uint32_t binding) -> const ShaderResource * {
+        struct ResolvedResource {
+            const ShaderResource *resource = nullptr;
+            bool                  active   = false;
+        };
+        const auto baseUniformType = [](ShaderResourceType type) {
+            return type == ShaderResourceType::UNIFORM_BUFFER_DYNAMIC ? ShaderResourceType::UNIFORM_BUFFER : type;
+        };
+        const auto resourceFor = [&](const PassResourceBindings &group, uint32_t set, uint32_t binding) -> ResolvedResource {
             const auto declared = declarations.find({set, binding});
             if (declared == declarations.end() || declared->second.first != &group)
-                return nullptr;
+                return {};
             const auto matches = [&](const auto &item) { return item.set == set && item.binding == binding; };
             const auto active  = std::ranges::find_if(reflection.resources, matches);
             if (active != reflection.resources.end())
-                return &*active;
+                return {&*active, true};
             const auto inactive = std::ranges::find_if(reflection.declarations, matches);
-            return inactive == reflection.declarations.end() ? nullptr : &*inactive;
+            return inactive == reflection.declarations.end() ? ResolvedResource{} : ResolvedResource{&*inactive, false};
         };
         for (const auto *group : groups) {
             for (const auto &[name, value] : group->data) {
@@ -315,31 +250,38 @@ namespace sky::aurora {
                     return Invalid(update.GetError().c_str());
             }
             for (const auto &value : group->cpuUniforms) {
-                const auto *resource = resourceFor(*group, value.set, value.binding);
+                const auto [resource, active] = resourceFor(*group, value.set, value.binding);
                 if (!resource)
                     continue;
-                if (resource->type != value.type)
+                if (active ? resource->type != value.type : baseUniformType(resource->type) != baseUniformType(value.type))
                     return Invalid("CPU block has an incompatible binding policy");
                 auto &update = transaction(value.set);
                 if (!update.WriteBlock(Name(resource->name.c_str()), value.schema, value.bytes))
                     return Invalid(update.GetError().c_str());
             }
             for (const auto &value : group->uniforms) {
-                const auto &binding  = value.binding;
-                const auto *resource = resourceFor(*group, binding.set, binding.binding);
+                const auto &binding           = value.binding;
+                const auto [resource, active] = resourceFor(*group, binding.set, binding.binding);
                 if (!resource)
                     continue;
-                const auto *actual   = Block(reflection, binding.set, binding.binding);
-                const auto *expected = Block(group->schema, binding.set, binding.binding);
-                if (!resource || resource->type != value.type || !actual || !expected || actual->size != expected->size ||
-                    actual->members != expected->members)
+                const auto findBlock = [](const ShaderReflection &r, uint32_t set, uint32_t b) -> const ShaderBlockLayout * {
+                    if (const auto *activeBlock = Block(r, set, b))
+                        return activeBlock;
+                    const auto found = std::ranges::find_if(r.declaredBlocks, [&](const auto &item) { return item.set == set && item.binding == b; });
+                    return found == r.declaredBlocks.end() ? nullptr : &*found;
+                };
+                const auto *actual     = findBlock(reflection, binding.set, binding.binding);
+                const auto *expected   = findBlock(group->schema, binding.set, binding.binding);
+                const bool  typeMatch  = active ? resource->type == value.type : baseUniformType(resource->type) == baseUniformType(value.type);
+                if (!typeMatch || !actual || !expected || actual->size != expected->size || actual->members != expected->members)
                     return Invalid("Explicit uniform range requires its exact encoded target layout");
                 auto &update = transaction(binding.set);
                 if (!update.WriteResource(Name(resource->name.c_str()), resource->type, add(binding)))
                     return Invalid(update.GetError().c_str());
             }
             for (const auto &value : group->storage) {
-                const auto *resource = resourceFor(*group, value.set, value.binding);
+                const auto [resource, active] = resourceFor(*group, value.set, value.binding);
+                (void)active;
                 if (!resource)
                     continue;
                 auto &update = transaction(value.set);
@@ -347,7 +289,8 @@ namespace sky::aurora {
                     return Invalid(update.GetError().c_str());
             }
             for (const auto &value : group->images) {
-                const auto *resource = resourceFor(*group, value.set, value.binding);
+                const auto [resource, active] = resourceFor(*group, value.set, value.binding);
+                (void)active;
                 if (!resource)
                     continue;
                 auto &update = transaction(value.set);
@@ -355,7 +298,8 @@ namespace sky::aurora {
                     return Invalid(update.GetError().c_str());
             }
             for (const auto &value : group->samplers) {
-                const auto *resource = resourceFor(*group, value.set, value.binding);
+                const auto [resource, active] = resourceFor(*group, value.set, value.binding);
+                (void)active;
                 if (!resource)
                     continue;
                 if (!value.sampler || value.sampler->GetDevice() != shader.GetDevice())

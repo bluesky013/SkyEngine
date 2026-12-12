@@ -3,6 +3,7 @@
 #include <VulkanConversion.h>
 #include <VulkanDevice.h>
 #include <algorithm>
+#include <rdg/VulkanDeviceFrameContext.h>
 
 namespace sky::aurora {
     namespace {
@@ -39,21 +40,22 @@ namespace sky::aurora {
                         }
                         continue;
                     }
-                    const auto &raster = std::get<DynamicRasterStep>(step);
+                    const auto &raster         = std::get<DynamicRasterStep>(step);
+                    const bool  inlineCommands = fragments.empty() || !raster.fragments.count;
+                    raster.before.Encode(fn, command);
                     if (profilePool)
                         fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profilePool, 2 + 2 * raster.logicalPass);
-                    raster.before.Encode(fn, command);
                     VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};
-                    info.flags                = fragments.empty() ? 0 : VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+                    info.flags                = inlineCommands ? 0 : VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
                     info.renderArea.extent    = raster.extent;
                     info.layerCount           = 1;
                     info.colorAttachmentCount = raster.color.imageView ? 1 : 0;
                     info.pColorAttachments    = raster.color.imageView ? &raster.color : nullptr;
                     info.pDepthAttachment     = raster.depth.imageView ? &raster.depth : nullptr;
                     fn.vkCmdBeginRendering(command, &info);
-                    if (fragments.empty())
+                    if (inlineCommands)
                         EncodeVulkanDraws(fn, command, raster.extent, raster.draws);
-                    else if (raster.fragments.count)
+                    else
                         fn.vkCmdExecuteCommands(command, raster.fragments.count, fragments.data() + raster.fragments.first);
                     fn.vkCmdEndRendering(command);
                     if (profilePool)
@@ -95,30 +97,13 @@ namespace sky::aurora {
         auto plan                = std::make_unique<VulkanCompiledFrame>();
         plan->livePasses         = semantic.livePasses;
         plan->finalImageContents = semantic.finalImageContents;
+        std::vector<uint32_t> rasterDrawCounts;
         for (auto index : semantic.livePasses) {
             const auto &pass = data.passes[index];
-            if (const auto *copy = std::get_if<BufferCopyPass>(&pass)) {
-                auto step = resources.Copy(*copy, semantic.passResourceUses[index]);
-                if (auto *error = std::get_if<FrameError>(&step))
+            if (!std::holds_alternative<FrameRasterPass>(pass)) {
+                if (auto error = LowerVulkanNonRasterPass(device, context, lease, resources, semantic.passResourceUses[index], index, pass,
+                                                          encoder->steps))
                     return std::move(*error);
-                auto transfer        = std::move(std::get<VulkanTransferStep>(step));
-                transfer.profilePass = copy->profileLabel.empty() ? UINT32_MAX : index;
-                encoder->steps.emplace_back(std::move(transfer));
-            } else if (const auto *copy = std::get_if<BufferImageCopyPass>(&pass)) {
-                auto step = resources.Copy(*copy, semantic.passResourceUses[index]);
-                if (auto *error = std::get_if<FrameError>(&step))
-                    return std::move(*error);
-                encoder->steps.emplace_back(std::move(std::get<VulkanTransferStep>(step)));
-            } else if (const auto *compute = std::get_if<FrameComputePass>(&pass)) {
-                auto step = ResolveVulkanCompute(device, context, lease, resources, *compute, semantic.passResourceUses[index]);
-                if (auto *error = std::get_if<FrameError>(&step))
-                    return std::move(*error);
-                encoder->steps.emplace_back(std::move(std::get<VulkanComputeStep>(step)));
-            } else if (const auto *custom = std::get_if<FrameCustomPass>(&pass)) {
-                auto step = resources.Custom(*custom, semantic.passResourceUses[index]);
-                if (auto *error = std::get_if<FrameError>(&step))
-                    return std::move(*error);
-                encoder->steps.emplace_back(std::move(std::get<VulkanCustomStep>(step)));
             } else {
                 const auto &raster   = std::get<FrameRasterPass>(pass);
                 const bool  hasColor = raster.color != GraphImageHandle{};
@@ -190,14 +175,8 @@ namespace sky::aurora {
                                                 hasColor ? desc.format : PixelFormat::UNDEFINED, nullptr);
                 if (auto *error = std::get_if<FrameError>(&draws))
                     return std::move(*error);
-                step.draws           = std::move(std::get<std::vector<VulkanDraw>>(draws));
-                step.fragments.first = static_cast<uint32_t>(plan->encodeTasks.size());
-                for (uint32_t first = 0; first < step.draws.size();) {
-                    const auto count = static_cast<uint32_t>(std::min<size_t>(VULKAN_DRAWS_PER_FRAGMENT, step.draws.size() - first));
-                    plan->encodeTasks.push_back({static_cast<uint32_t>(plan->rasterPasses.size()), first, count});
-                    first += count;
-                    ++step.fragments.count;
-                }
+                step.draws = std::move(std::get<std::vector<VulkanDraw>>(draws));
+                rasterDrawCounts.push_back(static_cast<uint32_t>(step.draws.size()));
                 // Separate scopes keep intervening attachment hazards outside dynamic rendering.
                 step.logicalPass = index;
                 plan->rasterPasses.push_back(
@@ -207,6 +186,9 @@ namespace sky::aurora {
                 encoder->steps.emplace_back(std::move(step));
             }
         }
+        const auto ranges = PlanVulkanDrawChunks(*plan, rasterDrawCounts, context.GetParallelWorkerCount(), context.GetMaxRecordings());
+        for (size_t i = 0; i < plan->rasterPasses.size(); ++i)
+            std::get<DynamicRasterStep>(encoder->steps[plan->rasterPasses[i].nativeScope]).fragments = ranges[i];
         resources.Finish(semantic, encoder->finalBarriers);
         plan->resources = std::move(resources.bindings);
         plan->graph     = std::move(graph);

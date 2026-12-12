@@ -4,7 +4,7 @@
 
 #include <gtest/gtest.h>
 
-#include <aurora/rdg/DeviceFrameDispatcher.h>
+#include <core/async/TaskDispatcher.h>
 #include <core/async/ThreadPool.h>
 
 #include <array>
@@ -15,7 +15,7 @@ namespace sky::aurora::test {
     TEST(DeviceFrameDispatcherTest, LinearChain)
     {
         ThreadPool            pool(4);
-        DeviceFrameDispatcher graph;
+        TaskDispatcher graph;
 
         std::atomic_int                counter{0};
         std::array<std::atomic_int, 3> order{};
@@ -39,7 +39,7 @@ namespace sky::aurora::test {
     TEST(DeviceFrameDispatcherTest, DiamondDependency)
     {
         ThreadPool            pool(4);
-        DeviceFrameDispatcher graph;
+        TaskDispatcher graph;
 
         std::atomic_int                counter{0};
         std::array<std::atomic_int, 4> order{};
@@ -65,7 +65,7 @@ namespace sky::aurora::test {
     TEST(DeviceFrameDispatcherTest, MultipleRoots)
     {
         ThreadPool            pool(4);
-        DeviceFrameDispatcher graph;
+        TaskDispatcher graph;
 
         std::atomic_int                counter{0};
         std::array<std::atomic_int, 3> order{};
@@ -86,7 +86,7 @@ namespace sky::aurora::test {
     TEST(DeviceFrameDispatcherTest, SingleNodeNoDeps)
     {
         ThreadPool            pool(2);
-        DeviceFrameDispatcher graph;
+        TaskDispatcher graph;
 
         std::atomic_int value{0};
 
@@ -100,7 +100,7 @@ namespace sky::aurora::test {
     TEST(DeviceFrameDispatcherTest, EmptyBatch)
     {
         ThreadPool            pool(2);
-        DeviceFrameDispatcher graph;
+        TaskDispatcher graph;
 
         ASSERT_EQ(graph.Submit(pool).completion.get(), DispatchState::SUCCEEDED);
         ASSERT_EQ(graph.GetNodeCount(), 0u);
@@ -109,7 +109,7 @@ namespace sky::aurora::test {
     TEST(DeviceFrameDispatcherTest, ClearReuse)
     {
         ThreadPool            pool(2);
-        DeviceFrameDispatcher graph;
+        TaskDispatcher graph;
 
         std::atomic_int first{0};
         {
@@ -129,7 +129,7 @@ namespace sky::aurora::test {
     TEST(DeviceFrameDispatcherTest, PerNodeFuture)
     {
         ThreadPool            pool(2);
-        DeviceFrameDispatcher graph;
+        TaskDispatcher graph;
 
         std::atomic_int value{0};
 
@@ -145,7 +145,7 @@ namespace sky::aurora::test {
     TEST(DeviceFrameDispatcherTest, BatchFuture)
     {
         ThreadPool            pool(2);
-        DeviceFrameDispatcher graph;
+        TaskDispatcher graph;
 
         std::atomic_int counter{0};
 

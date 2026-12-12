@@ -39,8 +39,7 @@ namespace sky::aurora {
         std::vector<std::pair<Name, PreparedMaterialLayout>> techniques;
     };
     struct PreparedRasterView {
-        std::vector<ResolvedRasterDraw>                          draws;
-        std::vector<std::shared_ptr<const ResourceVersionLease>> pins;
+        std::vector<ResolvedRasterDraw> draws;
     };
     struct PreparedGraphBuffer {
         RenderResourceKey resource;

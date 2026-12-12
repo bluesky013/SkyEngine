@@ -73,6 +73,19 @@ namespace sky::aurora {
             return false;
         }
 
+        cachedFormatPropsFn      = instFn.vkGetPhysicalDeviceFormatProperties;
+        cachedProps2Fn           = instFn.vkGetPhysicalDeviceProperties2;
+        cachedImageFormatPropsFn = instFn.vkGetPhysicalDeviceImageFormatProperties;
+        {
+            VkPhysicalDeviceDepthStencilResolveProperties resolve{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES};
+            VkPhysicalDeviceProperties2                   props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &resolve};
+            instFn.vkGetPhysicalDeviceProperties2(gpu, &props2);
+            cachedDepthResolveModes = resolve.supportedDepthResolveModes;
+        }
+        for (uint32_t i = 0; i < static_cast<uint32_t>(PixelFormat::MAX); ++i)
+            cachedFormatFeatures[i] = GetFormatFeatureFlags(static_cast<PixelFormat>(i));
+        hasCachedCapabilities = true;
+
         LOG_I(TAG, "VkDevice created on GPU: %s", gpuProperties.properties.deviceName);
         return true;
     }
@@ -348,7 +361,7 @@ namespace sky::aurora {
 
     DirectFrameContext *VulkanDevice::CreateDirectFrameContext(const DeviceFrameContextInitInfo &info)
     {
-        return BackendFrameContext::CreateDirect<VulkanDeviceFrameContext>(this, info);
+        return CreateRingDirectFrameContext(this, info);
     }
 
     Fence *VulkanDevice::CreateFence(const Fence::Descriptor &desc)
@@ -467,8 +480,49 @@ namespace sky::aurora {
         return pipeline;
     }
 
+    VkResolveModeFlags VulkanDevice::GetSupportedDepthResolveModes() const
+    {
+        const auto &instFn = instance.GetInstanceFn();
+        if (hasCachedCapabilities && instFn.vkGetPhysicalDeviceProperties2 == cachedProps2Fn)
+            return cachedDepthResolveModes;
+        VkPhysicalDeviceDepthStencilResolveProperties resolve{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES};
+        VkPhysicalDeviceProperties2                   props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &resolve};
+        instFn.vkGetPhysicalDeviceProperties2(gpu, &props2);
+        return resolve.supportedDepthResolveModes;
+    }
+
+    VkResult VulkanDevice::GetImageFormatProperties2D(VkFormat format, VkImageUsageFlags usage, VkImageFormatProperties &out) const
+    {
+        const auto &instFn = instance.GetInstanceFn();
+        if (!hasCachedCapabilities || instFn.vkGetPhysicalDeviceImageFormatProperties != cachedImageFormatPropsFn) {
+            return instFn.vkGetPhysicalDeviceImageFormatProperties(gpu, format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, 0, &out);
+        }
+        const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(format)) << 32) | static_cast<uint64_t>(usage);
+        {
+            std::lock_guard lock(imageFormatCacheMutex);
+            if (const auto found = imageFormatCache.find(key); found != imageFormatCache.end()) {
+                out = found->second.second;
+                return found->second.first;
+            }
+        }
+        VkImageFormatProperties props{};
+        const VkResult          status =
+            instFn.vkGetPhysicalDeviceImageFormatProperties(gpu, format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, 0, &props);
+        if (status == VK_SUCCESS || status == VK_ERROR_FORMAT_NOT_SUPPORTED) {
+            std::lock_guard lock(imageFormatCacheMutex);
+            imageFormatCache.emplace(key, std::make_pair(status, props));
+        }
+        out = props;
+        return status;
+    }
+
     PixelFormatFeatureFlags VulkanDevice::GetFormatFeatureFlags(PixelFormat format) const
     {
+        const auto index = static_cast<uint32_t>(format);
+        if (hasCachedCapabilities && index < static_cast<uint32_t>(PixelFormat::MAX) &&
+            instance.GetInstanceFn().vkGetPhysicalDeviceFormatProperties == cachedFormatPropsFn) {
+            return cachedFormatFeatures[index];
+        }
         VkFormatProperties props = {};
         instance.GetInstanceFn().vkGetPhysicalDeviceFormatProperties(gpu, FromPixelFormat(format), &props);
 

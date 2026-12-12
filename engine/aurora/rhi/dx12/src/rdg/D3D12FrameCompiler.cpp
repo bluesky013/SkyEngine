@@ -12,6 +12,7 @@
 #include <D3D12Device.h>
 #include <D3D12Sampler.h>
 #include <algorithm>
+#include <common/FrameEncodingDispatcher.h>
 #include <limits>
 #include <map>
 #include <rdg/D3D12DeviceFrameContext.h>
@@ -63,10 +64,12 @@ namespace sky::aurora {
         {
             auto supported = [heap](CopyBufferState state) {
                 if (heap == D3D12_HEAP_TYPE_UPLOAD)
-                    return state == CopyBufferState::HOST_WRITE || state == CopyBufferState::COPY_SOURCE;
+                    return state == CopyBufferState::HOST_WRITE || state == CopyBufferState::COPY_SOURCE || state == CopyBufferState::COMMON ||
+                           state == CopyBufferState::RASTER_READ || state == CopyBufferState::SHADER_READ;
                 if (heap == D3D12_HEAP_TYPE_READBACK)
                     return state == CopyBufferState::HOST_READ || state == CopyBufferState::COPY_DESTINATION;
-                return state == CopyBufferState::COMMON || state == CopyBufferState::RASTER_READ || state == CopyBufferState::SHADER_READ ||
+                return state == CopyBufferState::COMMON || state == CopyBufferState::COPY_SOURCE || state == CopyBufferState::COPY_DESTINATION ||
+                       state == CopyBufferState::RASTER_READ || state == CopyBufferState::SHADER_READ ||
                        state == CopyBufferState::UNORDERED_ACCESS;
             };
             return supported(buffer.initial) && supported(buffer.final);
@@ -152,7 +155,7 @@ namespace sky::aurora {
                         if (!materialize)
                             continue;
                         const auto *binding = samplersLookup.Find(set, resource.binding);
-                        if (!binding || binding->sampler->GetDevice() != &device)
+                        if (!binding || !binding->sampler || binding->sampler->GetDevice() != &device)
                             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Invalid compute sampler"};
                         const auto &desc = static_cast<const D3D12Sampler *>(binding->sampler.Get())->GetNativeDesc();
                         device.GetNativeHandle()->CreateSampler(&desc, samplerDescriptor);
@@ -367,28 +370,8 @@ namespace sky::aurora {
                     return raster && raster->depth && raster->depth->resolve;
                 });
                 if (depthResolve) {
-                    const auto                       &fn = device.GetFunctions();
-                    D3D12_FEATURE_DATA_D3D12_OPTIONS2 options{};
-                    auto                              status = fn.options2(device.GetNativeHandle(), &options);
-                    if (status == E_INVALIDARG)
-                        return FrameError{FrameErrorCode::UNSUPPORTED, "Depth resolve capability query is unavailable"};
-                    if (FAILED(status))
-                        return CompileError(status);
-                    if (options.ProgrammableSamplePositionsTier < D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_1)
-                        return FrameError{FrameErrorCode::UNSUPPORTED, "Native depth resolve is unavailable"};
-                    ComPtr<ID3D12CommandAllocator> allocator;
-                    status = fn.createAllocator(device.GetNativeHandle(), D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.GetAddressOf());
-                    if (FAILED(status))
-                        return CompileError(status);
-                    ComPtr<ID3D12GraphicsCommandList1> command;
-                    status = fn.createList1(device.GetNativeHandle(), D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), command.GetAddressOf());
-                    if (status == E_NOINTERFACE)
-                        return FrameError{FrameErrorCode::UNSUPPORTED, "Command list depth resolve is unavailable"};
-                    if (FAILED(status))
-                        return CompileError(status);
-                    status = fn.closeList(command.Get());
-                    if (FAILED(status))
-                        return CompileError(status);
+                    if (auto error = device.CheckDepthResolveSupport())
+                        return error;
                 }
                 for (auto index : analysis.usedImages) {
                     const auto &desc = data.images[index].descriptor;
@@ -404,12 +387,10 @@ namespace sky::aurora {
                         return FrameError{FrameErrorCode::UNSUPPORTED, "D32 float sampling is unavailable"};
                     if (desc.samples == SampleCount::X1)
                         continue;
-                    D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS quality{FromPixelFormat(desc.format), static_cast<UINT>(desc.samples),
-                                                                          D3D12_MULTISAMPLE_QUALITY_LEVELS_FLAG_NONE, 0};
-                    const auto status = device.GetFunctions().multisampleQuality(device.GetNativeHandle(), &quality);
-                    if (FAILED(status))
-                        return CompileError(status);
-                    if (!quality.NumQualityLevels)
+                    auto quality = device.CheckMultisampleQuality(FromPixelFormat(desc.format), static_cast<UINT>(desc.samples));
+                    if (auto *error = std::get_if<FrameError>(&quality))
+                        return std::move(*error);
+                    if (!std::get<UINT>(quality))
                         return FrameError{FrameErrorCode::UNSUPPORTED, "MSAA sample count is unavailable"};
                 }
 
@@ -424,8 +405,7 @@ namespace sky::aurora {
                 plan->livePasses              = analysis.livePasses;
                 plan->finalImageContents      = analysis.finalImageContents;
                 plan->coordinatorOnly         = std::any_of(analysis.livePasses.begin(), analysis.livePasses.end(), [&](uint32_t index) {
-                    return std::holds_alternative<FrameComputePass>(data.passes[index]) ||
-                           std::holds_alternative<FrameCustomPass>(data.passes[index]);
+                    return std::holds_alternative<FrameCustomPass>(data.passes[index]);
                 });
                 plan->encoder                 = std::make_unique<D3D12FrameEncoder>();
                 encoder                       = plan->encoder.get();
@@ -506,8 +486,15 @@ namespace sky::aurora {
                     images[i] = image;
                     if (plan->resources.imageBacking[i] == i) {
                         imageStates[i].reserve(count);
-                        for (uint32_t subresource = 0; subresource < count; ++subresource)
-                            imageStates[i].push_back(ImageState(input.initial.At(subresource)));
+                        const auto *persisted =
+                            input.transient && i < plan->resources.imageNativeStates.size() ? plan->resources.imageNativeStates[i].get() : nullptr;
+                        if (persisted && persisted->size() == count) {
+                            for (uint32_t subresource = 0; subresource < count; ++subresource)
+                                imageStates[i].push_back(static_cast<D3D12_RESOURCE_STATES>((*persisted)[subresource]));
+                        } else {
+                            for (uint32_t subresource = 0; subresource < count; ++subresource)
+                                imageStates[i].push_back(ImageState(input.initial.At(subresource)));
+                        }
                         imageReady[i].assign(imageStates[i].size(), false);
                         const auto initialized = ResolveInitializedImageContents(input);
                         if (const auto *error = std::get_if<FrameError>(&initialized))
@@ -536,7 +523,8 @@ namespace sky::aurora {
                                std::vector<uint32_t>               &owners,
                                D3D12_RESOURCE_STATES                target,
                                std::vector<D3D12_RESOURCE_BARRIER> &out,
-                               uint32_t                             subresource)
+                               uint32_t                             subresource,
+                               std::vector<D3D12_RESOURCE_BARRIER> *aliasingOut = nullptr)
             {
                 // Consecutive UAV accesses need a dependency even when the logical owner and state do not change.
                 if (states[physical] == D3D12_RESOURCE_STATE_UNORDERED_ACCESS && target == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
@@ -546,7 +534,9 @@ namespace sky::aurora {
                     out.push_back(barrier);
                 } else if (owners[physical] != UINT32_MAX && owners[physical] != logical && states[physical] == target &&
                            target != D3D12_RESOURCE_STATE_COMMON) {
-                    out.push_back(Transition(resource, states[physical], D3D12_RESOURCE_STATE_COMMON, subresource));
+                    // Split S->COMMON into a separate ResourceBarrier batch so one call never transitions a subresource twice.
+                    auto &splitOut = aliasingOut ? *aliasingOut : out;
+                    splitOut.push_back(Transition(resource, states[physical], D3D12_RESOURCE_STATE_COMMON, subresource));
                     states[physical] = D3D12_RESOURCE_STATE_COMMON;
                 }
                 owners[physical] = logical;
@@ -555,42 +545,54 @@ namespace sky::aurora {
                     states[physical] = target;
                 }
             }
-            void BufferBarrier(uint32_t i, D3D12_RESOURCE_STATES target, std::vector<D3D12_RESOURCE_BARRIER> &out)
+            void BufferBarrier(uint32_t                             i,
+                               D3D12_RESOURCE_STATES                target,
+                               std::vector<D3D12_RESOURCE_BARRIER> &out,
+                               std::vector<D3D12_RESOURCE_BARRIER> *aliasingOut = nullptr)
             {
                 if (heaps[i] == D3D12_HEAP_TYPE_DEFAULT)
                     Access(i, plan->resources.bufferBacking[i], buffers[i]->GetNativeHandle(), bufferStates, bufferOwners, target, out,
-                           D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES);
+                           D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, aliasingOut);
             }
-            void ImageBarrier(uint32_t i, D3D12_RESOURCE_STATES target, std::vector<D3D12_RESOURCE_BARRIER> &out, const ImageSubRange &range)
+            void ImageBarrier(uint32_t                             i,
+                              D3D12_RESOURCE_STATES                target,
+                              std::vector<D3D12_RESOURCE_BARRIER> &out,
+                              const ImageSubRange                 &range,
+                              std::vector<D3D12_RESOURCE_BARRIER> *aliasingOut = nullptr)
             {
                 const auto physical = plan->resources.imageBacking[i];
                 const auto mips     = data.images[i].descriptor.mipLevels;
                 for (uint32_t layer = range.baseLayer; layer < range.baseLayer + range.layers; ++layer)
                     for (uint32_t mip = range.baseLevel; mip < range.baseLevel + range.levels; ++mip) {
                         const auto subresource = layer * mips + mip;
-                        Access(i, subresource, images[i]->GetNativeHandle(), imageStates[physical], imageOwners[physical], target, out, subresource);
+                        Access(i, subresource, images[i]->GetNativeHandle(), imageStates[physical], imageOwners[physical], target, out, subresource,
+                               aliasingOut);
                     }
             }
-            std::optional<D3D12_RESOURCE_BARRIER> ImageWriteBarrier(uint32_t                             i,
-                                                                    D3D12_RESOURCE_STATES                target,
-                                                                    std::vector<D3D12_RESOURCE_BARRIER> &out,
-                                                                    const ImageSubRange                 &range,
-                                                                    bool                                 needsInitialization)
+            void ImageWriteBarrier(uint32_t                             i,
+                                   D3D12_RESOURCE_STATES                target,
+                                   D3D12EncodeTask                     &task,
+                                   const ImageSubRange                 &range,
+                                   bool                                 needsInitialization)
             {
                 const auto physical        = plan->resources.imageBacking[i];
-                const auto subresource     = range.baseLayer * data.images[i].descriptor.mipLevels + range.baseLevel;
+                const auto mips            = data.images[i].descriptor.mipLevels;
                 const auto usage           = data.images[i].descriptor.usage;
                 const bool depth           = usage.TestBit(ImageUsageFlagBit::DEPTH_STENCIL);
                 const auto initializeState = depth ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_RENDER_TARGET;
-                const bool discard =
-                    needsInitialization && !imageReady[physical][subresource] && (depth || usage.TestBit(ImageUsageFlagBit::RENDER_TARGET));
-                ImageBarrier(i, discard ? initializeState : target, out, range);
-                imageReady[physical][subresource] = true;
-                if (!discard)
-                    return {};
-                // Discard initializes native metadata only; graph content is still defined by the actual write.
-                imageStates[physical][subresource] = target;
-                return Transition(images[i]->GetNativeHandle(), initializeState, target, subresource);
+                const bool canDiscard      = depth || usage.TestBit(ImageUsageFlagBit::RENDER_TARGET);
+                for (uint32_t layer = range.baseLayer; layer < range.baseLayer + range.layers; ++layer)
+                    for (uint32_t mip = range.baseLevel; mip < range.baseLevel + range.levels; ++mip) {
+                        const auto subresource = layer * mips + mip;
+                        const bool discard     = needsInitialization && !imageReady[physical][subresource] && canDiscard;
+                        ImageBarrier(i, discard ? initializeState : target, task.before, {mip, 1, layer, 1}, &task.beforeAliasing);
+                        imageReady[physical][subresource] = true;
+                        if (!discard)
+                            continue;
+                        // Discard initializes native metadata only; graph content is still defined by the actual write.
+                        imageStates[physical][subresource] = target;
+                        task.initializeImages.push_back(Transition(images[i]->GetNativeHandle(), initializeState, target, subresource));
+                    }
             }
             bool ValidBufferUsage(uint32_t i, bool source) const
             {
@@ -607,7 +609,8 @@ namespace sky::aurora {
                     if (!ValidBufferUsage(logical, source))
                         return FrameError{FrameErrorCode::INVALID_ARGUMENT};
                     if (!used[physical])
-                        BufferBarrier(logical, source ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_COPY_DEST, task.before);
+                        BufferBarrier(logical, source ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_COPY_DEST, task.before,
+                                      &task.beforeAliasing);
                     used[physical] = true;
                 }
                 return {};
@@ -649,9 +652,9 @@ namespace sky::aurora {
                                      copy.region.imageExtent.height != std::max(1u, imageDesc.extent.height >> copy.region.subRange.level);
                 const auto &range = analysis.passResourceUses[index].images.front().range;
                 if (upload)
-                    task.initializeImage = ImageWriteBarrier(im, D3D12_RESOURCE_STATE_COPY_DEST, task.before, range, partial);
+                    ImageWriteBarrier(im, D3D12_RESOURCE_STATE_COPY_DEST, task, range, partial);
                 else
-                    ImageBarrier(im, D3D12_RESOURCE_STATE_COPY_SOURCE, task.before, range);
+                    ImageBarrier(im, D3D12_RESOURCE_STATE_COPY_SOURCE, task.before, range, &task.beforeAliasing);
                 const auto &region     = copy.region;
                 const auto  texelBytes = GetImageFormatInfo(data.images[im].descriptor.format).blockSize;
                 step.bufferRowPitch    = uint64_t(region.bufferRowLength ? region.bufferRowLength : region.imageExtent.width) * texelBytes;
@@ -737,9 +740,12 @@ namespace sky::aurora {
                 const bool hasColor = pass.color != GraphImageHandle{};
 
                 if (hasColor) {
-                    ImageBarrier(pass.color.index, D3D12_RESOURCE_STATE_RENDER_TARGET, task.before, view.range);
-                    if (pass.load != LoadOp::DONT_CARE)
-                        imageReady[plan->resources.imageBacking[pass.color.index]][view.subresource] = true;
+                    const auto physical = plan->resources.imageBacking[pass.color.index];
+                    ImageBarrier(pass.color.index, D3D12_RESOURCE_STATE_RENDER_TARGET, task.before, view.range, &task.beforeAliasing);
+                    if (pass.load == LoadOp::DONT_CARE && !imageReady[physical][view.subresource])
+                        task.initializeImages.push_back(Transition(image->GetNativeHandle(), D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                                                   D3D12_RESOURCE_STATE_RENDER_TARGET, view.subresource));
+                    imageReady[physical][view.subresource] = true;
                     scope.target = firstTarget;
                     scope.target.ptr +=
                         encoder->scopes.size() * device.GetNativeHandle()->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
@@ -770,9 +776,12 @@ namespace sky::aurora {
                         return FrameError{FrameErrorCode::INVALID_ARGUMENT};
                     const auto depthView =
                         std::get<ResolvedRasterAttachmentView>(ResolveRasterAttachmentView(pass.depth->view, depth->GetDescriptor()));
-                    ImageBarrier(pass.depth->image.index, D3D12_RESOURCE_STATE_DEPTH_WRITE, task.before, depthView.range);
-                    if (pass.depth->load != LoadOp::DONT_CARE)
-                        imageReady[plan->resources.imageBacking[pass.depth->image.index]][depthView.subresource] = true;
+                    const auto depthPhysical = plan->resources.imageBacking[pass.depth->image.index];
+                    ImageBarrier(pass.depth->image.index, D3D12_RESOURCE_STATE_DEPTH_WRITE, task.before, depthView.range, &task.beforeAliasing);
+                    if (pass.depth->load == LoadOp::DONT_CARE && !imageReady[depthPhysical][depthView.subresource])
+                        task.initializeImages.push_back(Transition(depth->GetNativeHandle(), D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                                                                   D3D12_RESOURCE_STATE_DEPTH_WRITE, depthView.subresource));
+                    imageReady[depthPhysical][depthView.subresource] = true;
                     scope.depth = nextDepth;
                     nextDepth.ptr += device.GetNativeHandle()->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
                     D3D12_DEPTH_STENCIL_VIEW_DESC depthTarget{};
@@ -841,7 +850,7 @@ namespace sky::aurora {
                     read.state |= state;
                 }
                 for (const auto &[physical, read] : reads)
-                    BufferBarrier(read.logical, read.state, task.before);
+                    BufferBarrier(read.logical, read.state, task.before, &task.beforeAliasing);
                 std::map<std::pair<uint32_t, uint32_t>, Read> imageReads;
                 for (const auto &use : uses.images) {
                     if (use.kind != FrameImageUseKind::SAMPLED && use.kind != FrameImageUseKind::STORAGE)
@@ -865,7 +874,7 @@ namespace sky::aurora {
                 }
                 for (const auto &[key, read] : imageReads) {
                     const auto mips = data.images[read.logical].descriptor.mipLevels;
-                    ImageBarrier(read.logical, read.state, task.before, {key.second % mips, 1, key.second / mips, 1});
+                    ImageBarrier(read.logical, read.state, task.before, {key.second % mips, 1, key.second / mips, 1}, &task.beforeAliasing);
                 }
                 return {};
             }
@@ -931,16 +940,20 @@ namespace sky::aurora {
                     const auto &rect = draw.scissor;
                     D3D12_RECT  scissor{rect.offset.x, rect.offset.y, rect.offset.x + static_cast<LONG>(rect.extent.width),
                                        rect.offset.y + static_cast<LONG>(rect.extent.height)};
-                    if (!rect.extent.width)
+                    if (!rect.extent.width || !rect.extent.height)
                         scissor = {0, 0, static_cast<LONG>(scope.viewport.Width), static_cast<LONG>(scope.viewport.Height)};
                     scope.draws.push_back({pipeline, draw.command, scissor});
                     auto &native = scope.draws.back();
                     for (const auto &stream : draw.vertices) {
+                        if (stream.range.size > std::numeric_limits<UINT>::max())
+                            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Vertex buffer view size exceeds 32-bit DX12 limit"};
                         native.vertices.push_back(
                             {buffers[stream.range.buffer.index]->GetNativeHandle()->GetGPUVirtualAddress() + stream.range.offset,
                              static_cast<UINT>(stream.range.size), stream.stride});
                     }
                     if (draw.indexed) {
+                        if (draw.indexed->range.size > std::numeric_limits<UINT>::max())
+                            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Index buffer view size exceeds 32-bit DX12 limit"};
                         native.index   = {buffers[draw.indexed->range.buffer.index]->GetNativeHandle()->GetGPUVirtualAddress() +
                                               draw.indexed->range.offset,
                                           static_cast<UINT>(draw.indexed->range.size),
@@ -990,15 +1003,22 @@ namespace sky::aurora {
                 if (auto error = CompileRasterDraws(index, pass, image, task, scope)) {
                     return error;
                 }
-                const auto scopeIndex = static_cast<uint32_t>(encoder->scopes.size());
-                const auto count      = static_cast<uint32_t>(scope.draws.size());
+                const auto scopeIndex    = static_cast<uint32_t>(encoder->scopes.size());
+                const auto count         = static_cast<uint32_t>(scope.draws.size());
+                const auto workers       = context.GetParallelWorkerCount();
+                const auto maxRecordings = context.GetMaxRecordings();
+                const auto chunkSize =
+                    (workers <= 1 || plan->coordinatorOnly || maxRecordings <= 1 || count <= kMinDrawsPerParallelChunk)
+                        ? count
+                        : AdaptiveDrawChunkSize(count, workers, maxRecordings);
                 encoder->scopes.push_back(std::move(scope));
                 for (uint32_t first = 0;;) {
-                    task.operation = D3D12RasterFragment{scopeIndex, first, std::min(32u, count - first)};
+                    const uint32_t drawCount = chunkSize ? std::min(chunkSize, count - first) : 0u;
+                    task.operation           = D3D12RasterFragment{scopeIndex, first, drawCount};
                     encoder->tasks.push_back(std::move(task));
-                    if (count - first <= 32)
+                    if (count - first <= drawCount)
                         break;
-                    first += 32;
+                    first += drawCount;
                     task             = {};
                     task.logicalPass = index;
                 }
@@ -1008,11 +1028,11 @@ namespace sky::aurora {
                         ResolveRasterAttachmentView(resolve.view, images[resolve.image.index]->GetDescriptor()));
                     D3D12EncodeTask resolveTask;
                     resolveTask.logicalPass = index;
-                    ImageBarrier(pass.color.index, D3D12_RESOURCE_STATE_RESOLVE_SOURCE, resolveTask.before, view.range);
-                    resolveTask.initializeImage =
-                        ImageWriteBarrier(resolve.image.index, D3D12_RESOURCE_STATE_RESOLVE_DEST, resolveTask.before, targetView.range, true);
+                    ImageBarrier(pass.color.index, D3D12_RESOURCE_STATE_RESOLVE_SOURCE, resolveTask.before, view.range, &resolveTask.beforeAliasing);
+                    ImageWriteBarrier(resolve.image.index, D3D12_RESOURCE_STATE_RESOLVE_DEST, resolveTask, targetView.range, true);
                     resolveTask.operation = D3D12ColorResolveStep{image->GetNativeHandle(), images[resolve.image.index]->GetNativeHandle(),
-                                                                  view.subresource, targetView.subresource};
+                                                                  view.subresource, targetView.subresource,
+                                                                  FromPixelFormat(data.images[pass.color.index].descriptor.format)};
                     encoder->tasks.push_back(std::move(resolveTask));
                 }
                 if (pass.depth && pass.depth->resolve) {
@@ -1024,15 +1044,16 @@ namespace sky::aurora {
                         ResolveRasterAttachmentView(resolve.view, images[resolve.image.index]->GetDescriptor()));
                     D3D12EncodeTask resolveTask;
                     resolveTask.logicalPass = index;
-                    ImageBarrier(depth.image.index, D3D12_RESOURCE_STATE_RESOLVE_SOURCE, resolveTask.before, sourceView.range);
-                    resolveTask.initializeImage =
-                        ImageWriteBarrier(resolve.image.index, D3D12_RESOURCE_STATE_RESOLVE_DEST, resolveTask.before, targetView.range, true);
+                    ImageBarrier(depth.image.index, D3D12_RESOURCE_STATE_RESOLVE_SOURCE, resolveTask.before, sourceView.range,
+                                 &resolveTask.beforeAliasing);
+                    ImageWriteBarrier(resolve.image.index, D3D12_RESOURCE_STATE_RESOLVE_DEST, resolveTask, targetView.range, true);
                     resolveTask.operation =
                         D3D12DepthResolveStep{{images[depth.image.index]->GetNativeHandle(), images[resolve.image.index]->GetNativeHandle(),
-                                               sourceView.subresource, targetView.subresource},
+                                               sourceView.subresource, targetView.subresource, DXGI_FORMAT_D32_FLOAT},
                                               resolve.mode == DepthResolveMode::MINIMUM ? D3D12_RESOLVE_MODE_MIN : D3D12_RESOLVE_MODE_MAX};
                     encoder->tasks.push_back(std::move(resolveTask));
                 }
+                encoder->tasks.back().profileEnd = true;
 
                 return {};
             }
@@ -1040,10 +1061,17 @@ namespace sky::aurora {
             {
                 std::vector<D3D12_RESOURCE_BARRIER> final;
                 for (auto i : analysis.usedBuffers)
-                    if (plan->resources.bufferBacking[i] == i)
+                    if (plan->resources.bufferBacking[i] == i && !data.buffers[i].transient)
                         BufferBarrier(i, BufferState(data.buffers[i].final), final);
                 for (auto i : analysis.usedImages)
                     if (plan->resources.imageBacking[i] == i) {
+                        if (data.images[i].transient) {
+                            auto &pending = plan->resources.pendingImageNativeStates[i];
+                            pending.resize(imageStates[i].size());
+                            for (size_t s = 0; s < imageStates[i].size(); ++s)
+                                pending[s] = static_cast<uint32_t>(imageStates[i][s]);
+                            continue;
+                        }
                         const auto &desc = data.images[i].descriptor;
                         for (uint32_t layer = 0; layer < desc.arrayLayers; ++layer)
                             for (uint32_t mip = 0; mip < desc.mipLevels; ++mip)
@@ -1056,7 +1084,55 @@ namespace sky::aurora {
                     encoder->tasks.back().logicalPass = UINT32_MAX;
                 }
                 encoder->tasks.back().after = std::move(final);
-                plan->graph                 = std::move(graph);
+                const auto totalTasks       = static_cast<uint32_t>(encoder->tasks.size());
+                const auto workers          = context.GetParallelWorkerCount();
+                const auto maxRecordings    = context.GetMaxRecordings();
+                const auto taskWeight       = [](const D3D12EncodeTask &task) noexcept -> uint32_t {
+                    if (const auto *raster = std::get_if<D3D12RasterFragment>(&task.operation))
+                        return std::max<uint32_t>(1u, raster->drawCount);
+                    if (std::holds_alternative<D3D12ComputeStep>(task.operation))
+                        return 2u;
+                    return 1u;
+                };
+                uint64_t totalWeight = 0;
+                for (const auto &t : encoder->tasks)
+                    totalWeight += taskWeight(t);
+                const uint32_t maxBatches =
+                    (workers <= 1 || plan->coordinatorOnly || maxRecordings <= 1 || totalTasks <= 1 || totalWeight < kMinDrawsPerParallelChunk)
+                        ? 1u
+                        : std::min<uint32_t>({totalTasks, maxRecordings, workers * 2});
+                if (maxBatches <= 1) {
+                    encoder->batches.push_back({0, totalTasks});
+                } else {
+                    uint32_t cursor           = 0;
+                    uint64_t remainingWeight  = totalWeight;
+                    uint32_t remainingBatches = maxBatches;
+                    while (cursor < totalTasks) {
+                        const uint32_t start = cursor;
+                        if (remainingBatches <= 1) {
+                            encoder->batches.push_back({start, totalTasks - start});
+                            break;
+                        }
+                        const uint64_t target = (remainingWeight + remainingBatches - 1) / remainingBatches;
+                        uint64_t       weight = 0;
+                        while (cursor < totalTasks) {
+                            const uint32_t w          = taskWeight(encoder->tasks[cursor]);
+                            const uint32_t tasksAfter = totalTasks - (cursor + 1);
+                            if (cursor > start && weight >= target)
+                                break;
+                            if (cursor > start && weight + w > target && (weight + w - target) > (target - weight))
+                                break;
+                            weight += w;
+                            ++cursor;
+                            if (tasksAfter == remainingBatches - 1)
+                                break;
+                        }
+                        encoder->batches.push_back({start, cursor - start});
+                        remainingWeight -= weight;
+                        --remainingBatches;
+                    }
+                }
+                plan->graph = std::move(graph);
                 return std::move(plan);
             }
 
@@ -1095,142 +1171,210 @@ namespace sky::aurora {
         return state.Compile(std::move(graph));
     }
 
-    void D3D12FrameEncoder::Encode(
-        const D3D12Functions &fn, D3D12CommandBuffer &rhi, ID3D12GraphicsCommandList *command, uint32_t index, ID3D12GraphicsCommandList1 *extended)
-    {
-        if (encodeError)
-            return;
-        const auto &task = tasks[index];
-        if (profileHeap && index == 0)
-            command->EndQuery(profileHeap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
-        if (profileHeap && task.profileCopy)
-            command->EndQuery(profileHeap, D3D12_QUERY_TYPE_TIMESTAMP, 2 + 2 * task.logicalPass);
-        if (!task.before.empty())
-            command->ResourceBarrier(static_cast<UINT>(task.before.size()), task.before.data());
-        if (task.initializeImage) {
-            const auto                &transition = task.initializeImage->Transition;
-            const D3D12_DISCARD_REGION region{0, nullptr, transition.Subresource, 1};
-            command->DiscardResource(transition.pResource, &region);
-            command->ResourceBarrier(1, &*task.initializeImage);
-        }
-        if (const auto *copy = std::get_if<D3D12BufferCopyStep>(&task.operation))
-            command->CopyBufferRegion(copy->destination, copy->destinationOffset, copy->source, copy->sourceOffset, copy->size);
-        else if (const auto *copy = std::get_if<D3D12ImageCopyStep>(&task.operation)) {
-            auto                       *scratch = copy->scratch ? static_cast<D3D12Buffer *>(copy->scratch.Get())->GetNativeHandle() : nullptr;
-            D3D12_TEXTURE_COPY_LOCATION texture{}, buffer{};
-            texture.pResource        = copy->image;
-            texture.Type             = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            texture.SubresourceIndex = copy->subresource;
-            buffer.pResource         = copy->direct ? copy->buffer : scratch;
-            buffer.Type              = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-            buffer.PlacedFootprint   = copy->footprint;
-            if (copy->upload && !copy->direct)
-                for (uint32_t row = 0; row < copy->rows; ++row)
-                    command->CopyBufferRegion(scratch, copy->footprint.Offset + uint64_t{row} * copy->footprint.Footprint.RowPitch, copy->buffer,
-                                              copy->bufferOffset + row * copy->bufferRowPitch, copy->rowBytes);
-            if (!copy->upload)
-                command->CopyTextureRegion(&buffer, 0, 0, 0, &texture, &copy->imageBox);
-            if (!copy->direct) {
-                const auto barrier = Transition(scratch, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                command->ResourceBarrier(1, &barrier);
+    namespace {
+        struct D3D12CommandListState {
+            bool                 heapsBound   = false;
+            uint32_t             rasterScope  = UINT32_MAX;
+            ID3D12PipelineState *pipeline     = nullptr;
+            ID3D12RootSignature *graphicsRoot = nullptr;
+            ID3D12RootSignature *computeRoot  = nullptr;
+            bool                 topologySet  = false;
+        };
+        std::optional<FrameError> EncodeD3D12Task(const D3D12FrameEncoder     &encoder,
+                                                  const D3D12Functions        &fn,
+                                                  D3D12CommandBuffer          *rhi,
+                                                  ID3D12GraphicsCommandList   *command,
+                                                  uint32_t                     index,
+                                                  ID3D12GraphicsCommandList1  *extended,
+                                                  D3D12CommandListState       &listState) noexcept
+        {
+            const auto &task      = encoder.tasks[index];
+            auto        bindHeaps = [&]() {
+                if (listState.heapsBound)
+                    return;
+                ID3D12DescriptorHeap *heaps[2]{};
+                uint32_t              heapCount = 0;
+                if (encoder.resources)
+                    heaps[heapCount++] = encoder.resources.Get();
+                if (encoder.samplers)
+                    heaps[heapCount++] = encoder.samplers.Get();
+                if (heapCount)
+                    command->SetDescriptorHeaps(heapCount, heaps);
+                listState.heapsBound = true;
+            };
+            if (encoder.profileHeap && index == 0)
+                command->EndQuery(encoder.profileHeap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+            if (!task.beforeAliasing.empty())
+                command->ResourceBarrier(static_cast<UINT>(task.beforeAliasing.size()), task.beforeAliasing.data());
+            if (!task.before.empty())
+                command->ResourceBarrier(static_cast<UINT>(task.before.size()), task.before.data());
+            if (!task.initializeImages.empty()) {
+                std::vector<D3D12_RESOURCE_BARRIER> transitions;
+                transitions.reserve(task.initializeImages.size());
+                for (const auto &init : task.initializeImages) {
+                    const auto                &transition = init.Transition;
+                    const D3D12_DISCARD_REGION region{0, nullptr, transition.Subresource, 1};
+                    command->DiscardResource(transition.pResource, &region);
+                    if (transition.StateBefore != transition.StateAfter)
+                        transitions.push_back(init);
+                }
+                if (!transitions.empty())
+                    command->ResourceBarrier(static_cast<UINT>(transitions.size()), transitions.data());
             }
-            if (copy->upload)
-                command->CopyTextureRegion(&texture, copy->imageBox.left, copy->imageBox.top, 0, &buffer, nullptr);
-            else if (!copy->direct)
-                for (uint32_t row = 0; row < copy->rows; ++row)
-                    command->CopyBufferRegion(copy->buffer, copy->bufferOffset + row * copy->bufferRowPitch, scratch,
-                                              copy->footprint.Offset + uint64_t{row} * copy->footprint.Footprint.RowPitch, copy->rowBytes);
-        } else if (const auto *resolve = std::get_if<D3D12ColorResolveStep>(&task.operation)) {
-            command->ResolveSubresource(resolve->destination, resolve->destinationSubresource, resolve->source, resolve->sourceSubresource,
-                                        DXGI_FORMAT_R8G8B8A8_UNORM);
-        } else if (const auto *resolve = std::get_if<D3D12DepthResolveStep>(&task.operation)) {
-            extended->ResolveSubresourceRegion(resolve->destination, resolve->destinationSubresource, 0, 0, resolve->source,
-                                               resolve->sourceSubresource, nullptr, DXGI_FORMAT_D32_FLOAT, resolve->mode);
-        } else if (const auto *compute = std::get_if<D3D12ComputeStep>(&task.operation)) {
-            ID3D12DescriptorHeap *heaps[2]{};
-            uint32_t              heapCount = 0;
-            if (resources)
-                heaps[heapCount++] = resources.Get();
-            if (samplers)
-                heaps[heapCount++] = samplers.Get();
-            if (heapCount)
-                command->SetDescriptorHeaps(heapCount, heaps);
-            command->SetPipelineState(compute->pipeline->GetNativeHandle());
-            command->SetComputeRootSignature(compute->pipeline->GetRootSignature()->GetNativeHandle());
-            for (const auto &table : compute->tables)
-                command->SetComputeRootDescriptorTable(table.root, table.descriptor);
-            for (const auto &binding : compute->uniforms) {
-                if (binding.category == ShaderNativeCategory::SRV)
-                    command->SetComputeRootShaderResourceView(binding.root, binding.address);
-                else if (binding.category == ShaderNativeCategory::UAV)
-                    command->SetComputeRootUnorderedAccessView(binding.root, binding.address);
+            if (encoder.profileHeap && task.profileCopy)
+                command->EndQuery(encoder.profileHeap, D3D12_QUERY_TYPE_TIMESTAMP, 2 + 2 * task.logicalPass);
+            if (const auto *copy = std::get_if<D3D12BufferCopyStep>(&task.operation))
+                command->CopyBufferRegion(copy->destination, copy->destinationOffset, copy->source, copy->sourceOffset, copy->size);
+            else if (const auto *copy = std::get_if<D3D12ImageCopyStep>(&task.operation)) {
+                auto                       *scratch = copy->scratch ? static_cast<D3D12Buffer *>(copy->scratch.Get())->GetNativeHandle() : nullptr;
+                D3D12_TEXTURE_COPY_LOCATION texture{}, buffer{};
+                texture.pResource        = copy->image;
+                texture.Type             = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                texture.SubresourceIndex = copy->subresource;
+                buffer.pResource         = copy->direct ? copy->buffer : scratch;
+                buffer.Type              = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                buffer.PlacedFootprint   = copy->footprint;
+                if (copy->upload && !copy->direct)
+                    for (uint32_t row = 0; row < copy->rows; ++row)
+                        command->CopyBufferRegion(scratch, copy->footprint.Offset + uint64_t{row} * copy->footprint.Footprint.RowPitch, copy->buffer,
+                                                  copy->bufferOffset + row * copy->bufferRowPitch, copy->rowBytes);
+                if (!copy->upload)
+                    command->CopyTextureRegion(&buffer, 0, 0, 0, &texture, &copy->imageBox);
+                if (!copy->direct) {
+                    const auto barrier = Transition(scratch, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    command->ResourceBarrier(1, &barrier);
+                }
+                if (copy->upload)
+                    command->CopyTextureRegion(&texture, copy->imageBox.left, copy->imageBox.top, 0, &buffer, nullptr);
+                else if (!copy->direct)
+                    for (uint32_t row = 0; row < copy->rows; ++row)
+                        command->CopyBufferRegion(copy->buffer, copy->bufferOffset + row * copy->bufferRowPitch, scratch,
+                                                  copy->footprint.Offset + uint64_t{row} * copy->footprint.Footprint.RowPitch, copy->rowBytes);
+            } else if (const auto *resolve = std::get_if<D3D12ColorResolveStep>(&task.operation)) {
+                command->ResolveSubresource(resolve->destination, resolve->destinationSubresource, resolve->source, resolve->sourceSubresource,
+                                            resolve->format);
+            } else if (const auto *resolve = std::get_if<D3D12DepthResolveStep>(&task.operation)) {
+                extended->ResolveSubresourceRegion(resolve->destination, resolve->destinationSubresource, 0, 0, resolve->source,
+                                                   resolve->sourceSubresource, nullptr, DXGI_FORMAT_D32_FLOAT, resolve->mode);
+            } else if (const auto *compute = std::get_if<D3D12ComputeStep>(&task.operation)) {
+                bindHeaps();
+                auto *pso = compute->pipeline->GetNativeHandle();
+                if (pso != listState.pipeline) {
+                    command->SetPipelineState(pso);
+                    listState.pipeline = pso;
+                }
+                auto *root = compute->pipeline->GetRootSignature()->GetNativeHandle();
+                if (root != listState.computeRoot) {
+                    command->SetComputeRootSignature(root);
+                    listState.computeRoot = root;
+                }
+                for (const auto &table : compute->tables)
+                    command->SetComputeRootDescriptorTable(table.root, table.descriptor);
+                for (const auto &binding : compute->uniforms) {
+                    if (binding.category == ShaderNativeCategory::SRV)
+                        command->SetComputeRootShaderResourceView(binding.root, binding.address);
+                    else if (binding.category == ShaderNativeCategory::UAV)
+                        command->SetComputeRootUnorderedAccessView(binding.root, binding.address);
+                    else
+                        command->SetComputeRootConstantBufferView(binding.root, binding.address);
+                }
+                if (compute->indirect)
+                    command->ExecuteIndirect(compute->indirectSignature.Get(), 1, compute->indirect, compute->indirectOffset, nullptr, 0);
                 else
-                    command->SetComputeRootConstantBufferView(binding.root, binding.address);
-            }
-            if (compute->indirect)
-                command->ExecuteIndirect(compute->indirectSignature.Get(), 1, compute->indirect, compute->indirectOffset, nullptr, 0);
-            else
-                command->Dispatch(compute->groupsX, compute->groupsY, compute->groupsZ);
-        } else if (const auto *custom = std::get_if<D3D12CustomStep>(&task.operation)) {
-            FrameCustomPassContext context{rhi, std::span<Image *const>(custom->images), std::span<Buffer *const>(custom->buffers)};
-            if (auto result = custom->encoder->Encode(context); auto *error = std::get_if<FrameError>(&result))
-                encodeError = std::move(*error);
-        } else if (const auto *raster = std::get_if<D3D12RasterFragment>(&task.operation)) {
-            const auto &fragment = *raster;
-            const auto &scope    = scopes[fragment.scope];
-            if (profileHeap && !fragment.firstDraw)
-                command->EndQuery(profileHeap, D3D12_QUERY_TYPE_TIMESTAMP, 2 + 2 * task.logicalPass);
-            command->OMSetRenderTargets(scope.target.ptr ? 1 : 0, scope.target.ptr ? &scope.target : nullptr, FALSE,
-                                        scope.depth.ptr ? &scope.depth : nullptr);
-            if (!fragment.firstDraw && scope.target.ptr && scope.load == LoadOp::CLEAR)
-                command->ClearRenderTargetView(scope.target, scope.clear.color.float32, 0, nullptr);
-            if (!fragment.firstDraw && scope.depth.ptr && scope.depthLoad == LoadOp::CLEAR)
-                command->ClearDepthStencilView(scope.depth, D3D12_CLEAR_FLAG_DEPTH, scope.depthClear, 0, 0, nullptr);
-            ID3D12DescriptorHeap *heaps[2]{};
-            uint32_t              heapCount = 0;
-            if (resources)
-                heaps[heapCount++] = resources.Get();
-            if (samplers)
-                heaps[heapCount++] = samplers.Get();
-            if (heapCount)
-                command->SetDescriptorHeaps(heapCount, heaps);
-            command->RSSetViewports(1, &scope.viewport);
-            for (uint32_t i = fragment.firstDraw; i < fragment.firstDraw + fragment.drawCount; ++i) {
-                const auto &draw = scope.draws[i];
-                command->SetPipelineState(draw.pipeline->GetNativeHandle());
-                command->SetGraphicsRootSignature(draw.pipeline->GetRootSignature()->GetNativeHandle());
-                command->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                command->RSSetScissorRects(1, &draw.scissor);
-                for (const auto &table : draw.tables)
-                    command->SetGraphicsRootDescriptorTable(table.root, table.descriptor);
-                for (const auto &binding : draw.uniforms)
-                    command->SetGraphicsRootConstantBufferView(binding.root, binding.address);
-                if (!draw.vertices.empty())
-                    command->IASetVertexBuffers(0, static_cast<UINT>(draw.vertices.size()), draw.vertices.data());
-                if (draw.index.BufferLocation)
-                    command->IASetIndexBuffer(&draw.index);
-                if (draw.indirect) {
-                    command->ExecuteIndirect(draw.indirectSignature.Get(), draw.indirectDrawCount, draw.indirect, draw.indirectOffset, nullptr, 0);
-                } else if (draw.index.BufferLocation) {
-                    command->DrawIndexedInstanced(draw.indexed.indexCount, draw.indexed.instanceCount, draw.indexed.firstIndex,
-                                                  draw.indexed.vertexOffset, draw.indexed.firstInstance);
-                } else {
-                    fn.draw(command, draw.command.vertexCount, draw.command.instanceCount, draw.command.firstVertex, draw.command.firstInstance);
+                    command->Dispatch(compute->groupsX, compute->groupsY, compute->groupsZ);
+            } else if (const auto *custom = std::get_if<D3D12CustomStep>(&task.operation)) {
+                if (!rhi)
+                    return FrameError{FrameErrorCode::INVALID_STATE, "Custom pass requires coordinator encoding"};
+                FrameCustomPassContext context{*rhi, std::span<Image *const>(custom->images), std::span<Buffer *const>(custom->buffers)};
+                auto                   result = custom->encoder->Encode(context);
+                listState                     = {};
+                if (auto *error = std::get_if<FrameError>(&result))
+                    return std::move(*error);
+            } else if (const auto *raster = std::get_if<D3D12RasterFragment>(&task.operation)) {
+                const auto &fragment = *raster;
+                const auto &scope    = encoder.scopes[fragment.scope];
+                if (encoder.profileHeap && !fragment.firstDraw)
+                    command->EndQuery(encoder.profileHeap, D3D12_QUERY_TYPE_TIMESTAMP, 2 + 2 * task.logicalPass);
+                if (listState.rasterScope != fragment.scope) {
+                    command->OMSetRenderTargets(scope.target.ptr ? 1 : 0, scope.target.ptr ? &scope.target : nullptr, FALSE,
+                                                scope.depth.ptr ? &scope.depth : nullptr);
+                    command->RSSetViewports(1, &scope.viewport);
+                    listState.rasterScope = fragment.scope;
+                }
+                if (!fragment.firstDraw && scope.target.ptr && scope.load == LoadOp::CLEAR)
+                    command->ClearRenderTargetView(scope.target, scope.clear.color.float32, 0, nullptr);
+                if (!fragment.firstDraw && scope.depth.ptr && scope.depthLoad == LoadOp::CLEAR)
+                    command->ClearDepthStencilView(scope.depth, D3D12_CLEAR_FLAG_DEPTH, scope.depthClear, 0, 0, nullptr);
+                bindHeaps();
+                if (!listState.topologySet) {
+                    command->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    listState.topologySet = true;
+                }
+                for (uint32_t i = fragment.firstDraw; i < fragment.firstDraw + fragment.drawCount; ++i) {
+                    const auto &draw = scope.draws[i];
+                    auto       *pso  = draw.pipeline->GetNativeHandle();
+                    if (pso != listState.pipeline) {
+                        command->SetPipelineState(pso);
+                        listState.pipeline = pso;
+                    }
+                    auto *root = draw.pipeline->GetRootSignature()->GetNativeHandle();
+                    if (root != listState.graphicsRoot) {
+                        command->SetGraphicsRootSignature(root);
+                        listState.graphicsRoot = root;
+                    }
+                    command->RSSetScissorRects(1, &draw.scissor);
+                    for (const auto &table : draw.tables)
+                        command->SetGraphicsRootDescriptorTable(table.root, table.descriptor);
+                    for (const auto &binding : draw.uniforms)
+                        command->SetGraphicsRootConstantBufferView(binding.root, binding.address);
+                    if (!draw.vertices.empty())
+                        command->IASetVertexBuffers(0, static_cast<UINT>(draw.vertices.size()), draw.vertices.data());
+                    if (draw.index.BufferLocation)
+                        command->IASetIndexBuffer(&draw.index);
+                    if (draw.indirect) {
+                        command->ExecuteIndirect(draw.indirectSignature.Get(), draw.indirectDrawCount, draw.indirect, draw.indirectOffset, nullptr, 0);
+                    } else if (draw.index.BufferLocation) {
+                        command->DrawIndexedInstanced(draw.indexed.indexCount, draw.indexed.instanceCount, draw.indexed.firstIndex,
+                                                      draw.indexed.vertexOffset, draw.indexed.firstInstance);
+                    } else {
+                        fn.draw(command, draw.command.vertexCount, draw.command.instanceCount, draw.command.firstVertex, draw.command.firstInstance);
+                    }
                 }
             }
-            if (profileHeap && fragment.firstDraw + fragment.drawCount == scope.draws.size())
-                command->EndQuery(profileHeap, D3D12_QUERY_TYPE_TIMESTAMP, 3 + 2 * task.logicalPass);
+            if (encoder.profileHeap && (task.profileEnd || task.profileCopy))
+                command->EndQuery(encoder.profileHeap, D3D12_QUERY_TYPE_TIMESTAMP, 3 + 2 * task.logicalPass);
+            if (!task.after.empty())
+                command->ResourceBarrier(static_cast<UINT>(task.after.size()), task.after.data());
+            if (encoder.profileHeap && index + 1 == encoder.tasks.size()) {
+                command->EndQuery(encoder.profileHeap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                command->ResolveQueryData(encoder.profileHeap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, encoder.profileReadback, 0);
+                for (const auto pass : encoder.profilePasses)
+                    command->ResolveQueryData(encoder.profileHeap, D3D12_QUERY_TYPE_TIMESTAMP, 2 + 2 * pass, 2, encoder.profileReadback,
+                                              (2ull + 2ull * pass) * sizeof(uint64_t));
+            }
+            return {};
         }
-        if (!task.after.empty())
-            command->ResourceBarrier(static_cast<UINT>(task.after.size()), task.after.data());
-        if (profileHeap && task.profileCopy)
-            command->EndQuery(profileHeap, D3D12_QUERY_TYPE_TIMESTAMP, 3 + 2 * task.logicalPass);
-        if (profileHeap && index + 1 == tasks.size()) {
-            command->EndQuery(profileHeap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
-            command->ResolveQueryData(profileHeap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, profileReadback, 0);
-            for (const auto pass : profilePasses)
-                command->ResolveQueryData(profileHeap, D3D12_QUERY_TYPE_TIMESTAMP, 2 + 2 * pass, 2, profileReadback,
-                                          (2ull + 2ull * pass) * sizeof(uint64_t));
-        }
+    } // namespace
+
+    void D3D12FrameEncoder::EncodeParallelBatch(const D3D12Functions        &fn,
+                                                ID3D12GraphicsCommandList   *command,
+                                                ID3D12GraphicsCommandList1  *extended,
+                                                const D3D12RecordBatch      &batch) const noexcept
+    {
+        D3D12CommandListState listState;
+        for (uint32_t i = batch.firstTask; i < batch.firstTask + batch.taskCount; ++i)
+            (void)EncodeD3D12Task(*this, fn, nullptr, command, i, extended, listState);
+    }
+
+    std::optional<FrameError> D3D12FrameEncoder::EncodeSerial(const D3D12Functions       &fn,
+                                                              D3D12CommandBuffer         &rhi,
+                                                              ID3D12GraphicsCommandList  *command,
+                                                              ID3D12GraphicsCommandList1 *extended) const noexcept
+    {
+        D3D12CommandListState listState;
+        for (uint32_t i = 0; i < tasks.size(); ++i)
+            if (auto error = EncodeD3D12Task(*this, fn, &rhi, command, i, extended, listState))
+                return error;
+        return {};
     }
 } // namespace sky::aurora

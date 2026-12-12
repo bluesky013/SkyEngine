@@ -189,7 +189,7 @@ namespace sky::aurora {
             bool imagesReady = true;
             for (const auto &image : material->parameters.images) {
                 ShaderParameterHandle handle;
-                const auto            lookup = material->shader->GetParameterTable().Resolve(image.name, 2, handle);
+                const auto            lookup = material->shader->GetParameterTable().Resolve(image.name, material->parameters.set, handle);
                 if (lookup == ShaderParameterLookup::INACTIVE)
                     continue;
                 if (lookup != ShaderParameterLookup::READY || image.resource.deviceEpoch != lease.context.deviceEpoch)
@@ -225,23 +225,35 @@ namespace sky::aurora {
             if (imagesReady)
                 selected.push_back({&draw, &mesh, material, std::move(std::get<std::vector<RasterVertexAttribute>>(attributes))});
         }
-        PreparedRasterView                         result;
-        std::set<PreparedRasterIndex::ResourceKey> retained;
+        PreparedRasterView result;
         result.draws.reserve(selected.size());
         for (auto &[packet, mesh, material, attributes] : selected) {
-            const auto  meshKey     = PreparedRasterIndex::Key(packet->mesh.resource);
-            const auto  materialKey = PreparedRasterIndex::Key(packet->material.resource);
-            const auto &backing     = std::get<ResourceBufferBacking>(*index.pins.at(meshKey)->backing);
-            auto        initial     = backing.state;
-            if (backing.tracking) {
-                const auto tracked = context.GetResourceState(FrameResource{backing.buffer});
-                if (const auto *error = std::get_if<FrameError>(&tracked))
-                    return *error;
-                initial = std::get<CopyBufferState>(std::get<FrameResourceStateSnapshot>(tracked).accepted.state);
+            const auto meshKey = PreparedRasterIndex::Key(packet->mesh.resource);
+            const auto meshPin = index.pins.find(meshKey);
+            const auto *backing =
+                meshPin != index.pins.end() && meshPin->second && meshPin->second->backing
+                    ? std::get_if<ResourceBufferBacking>(meshPin->second->backing.get())
+                    : nullptr;
+            if (!backing)
+                return Invalid("Prepared raster backing is unavailable");
+            const auto                         local = index.localBuffers.find(meshKey);
+            std::variant<FrameError, GraphBufferHandle> buffer;
+            if (local != index.localBuffers.end()) {
+                buffer = local->second;
+            } else {
+                auto initial = backing->state;
+                if (backing->tracking) {
+                    const auto tracked = context.GetResourceState(FrameResource{backing->buffer});
+                    if (const auto *error = std::get_if<FrameError>(&tracked))
+                        return *error;
+                    const auto *snapshot = std::get_if<FrameResourceStateSnapshot>(&tracked);
+                    const auto *state    = snapshot ? std::get_if<CopyBufferState>(&snapshot->accepted.state) : nullptr;
+                    if (!state)
+                        return Invalid("Tracked mesh buffer state is incompatible");
+                    initial = *state;
+                }
+                buffer = builder.Import(backing->buffer, initial, backing->state, true);
             }
-            const auto local  = index.localBuffers.find(meshKey);
-            auto       buffer = local != index.localBuffers.end() ? std::variant<FrameError, GraphBufferHandle>{local->second}
-                                                                  : builder.Import(backing.buffer, initial, backing.state, true);
             if (auto *error = std::get_if<FrameError>(&buffer))
                 return *error;
             RasterDraw draw;
@@ -256,17 +268,9 @@ namespace sky::aurora {
             const auto &lod = mesh->lods[packet->lod];
             draw.indexed =
                 RasterIndexedDraw{{handle, lod.offset, lod.size}, lod.type, lod.sections.empty() ? lod.command : lod.sections[packet->subMesh]};
-            result.draws.push_back({std::move(draw), packet->world, material->parameters, packet->receiveShadow, packet->entity});
+            result.draws.push_back({std::move(draw), packet->world, material->parameters, packet->receiveShadow, packet->entity, {}, packet->subMesh});
             if (packet->skinning != UINT32_MAX)
                 result.draws.back().skinning = skinning[packet->skinning];
-            for (const auto &image : material->parameters.images) {
-                const auto key = PreparedRasterIndex::Key(image.resource);
-                if (index.pins.contains(key) && retained.insert(key).second)
-                    result.pins.push_back(index.pins.at(key));
-            }
-            for (const auto &key : {meshKey, materialKey})
-                if (retained.insert(key).second)
-                    result.pins.push_back(index.pins.at(key));
         }
         return result;
     }

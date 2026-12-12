@@ -533,10 +533,6 @@ namespace {
             passes.push_back(std::move(pass));
             return FrameOperationComplete{};
         }
-        FrameOperationResult Fullscreen(FrameRasterPass) override
-        {
-            return Unsupported();
-        }
         FrameOperationResult Compute(FrameComputePass) override
         {
             return Unsupported();

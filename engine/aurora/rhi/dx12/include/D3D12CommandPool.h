@@ -68,7 +68,7 @@ namespace sky::aurora {
 
     class D3D12CommandPool : public CommandPool {
     public:
-        D3D12CommandPool(D3D12Device &device, D3D12_COMMAND_LIST_TYPE type);
+        D3D12CommandPool(D3D12Device &device, D3D12_COMMAND_LIST_TYPE type, bool sharedAllocator = false);
         ~D3D12CommandPool() override;
 
         bool                                         Init() override;
@@ -78,8 +78,10 @@ namespace sky::aurora {
         std::variant<GpuError, D3D12CommandBuffer *> AllocateChecked(bool requireExtended = false);
 
     private:
-        D3D12Device            &device;
-        D3D12_COMMAND_LIST_TYPE listType;
+        D3D12Device                   &device;
+        D3D12_COMMAND_LIST_TYPE        listType;
+        bool                           sharedAllocator = false;
+        ComPtr<ID3D12CommandAllocator> sharedAllocatorHandle;
 
         std::vector<D3D12CommandBuffer *> allocatedBuffers;
     };

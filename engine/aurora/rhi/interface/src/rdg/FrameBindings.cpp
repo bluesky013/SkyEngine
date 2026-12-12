@@ -238,31 +238,53 @@ namespace sky::aurora {
             for (const auto &image : resources) {
                 if (image.type != ShaderResourceType::SAMPLED_IMAGE)
                     continue;
-                const auto &group  = groups[image.set].group->GetData();
-                const auto *bound  = FindBinding(group.images, image.binding);
-                const auto  format = data.images[bound->image.index].descriptor.format;
-                if ((format != PixelFormat::RGBA32_SFLOAT && format != PixelFormat::R32_SFLOAT) ||
+                if (image.set >= MAX_SHADER_SETS || !groups[image.set].group)
+                    return InvalidBindingGroup("Missing sampled image binding group");
+                const auto &group = groups[image.set].group->GetData();
+                const auto *bound = FindBinding(group.images, image.binding);
+                if (!bound || bound->image.index >= data.images.size())
+                    return InvalidBindingGroup("Missing or out-of-range sampled image binding");
+                const auto format = data.images[bound->image.index].descriptor.format;
+                if ((format != PixelFormat::RGBA32_SFLOAT && format != PixelFormat::R32_SFLOAT && format != PixelFormat::D32) ||
                     features(format).TestBit(PixelFormatFeatureFlagBit::SAMPLE_FILTER))
                     continue;
+                bool hasStageSampler  = false;
+                bool hasPointSampler  = false;
+                bool hasFilterSampler = false;
                 for (const auto &sampler : resources) {
                     if (sampler.type != ShaderResourceType::SAMPLER || (image.stages && sampler.stages && !(image.stages & sampler.stages)))
                         continue;
+                    if (sampler.set >= MAX_SHADER_SETS || !groups[sampler.set].group)
+                        return InvalidBindingGroup("Missing sampler binding group");
                     const auto &samplerGroup = groups[sampler.set].group->GetData();
                     const auto *binding      = FindBinding(samplerGroup.samplers, sampler.binding);
-                    const auto *descriptor   = binding->sampler->GetDescriptor();
+                    if (!binding || !binding->sampler)
+                        return InvalidBindingGroup("Missing sampler binding");
+                    const auto *descriptor = binding->sampler->GetDescriptor();
                     if (!descriptor)
                         return InvalidBindingGroup("32-bit float sampling requires a known sampler descriptor");
-                    if (descriptor->minFilter == Filter::LINEAR || descriptor->magFilter == Filter::LINEAR ||
-                        descriptor->mipmapMode == MipFilter::LINEAR || descriptor->anisotropyEnable)
-                        return FrameError{FrameErrorCode::UNSUPPORTED,
-                                          "32-bit float filtering is unavailable for an active image/sampler stage combination"};
+                    hasStageSampler = true;
+                    const bool filtering = descriptor->minFilter == Filter::LINEAR || descriptor->magFilter == Filter::LINEAR ||
+                                           descriptor->mipmapMode == MipFilter::LINEAR || descriptor->anisotropyEnable;
+                    hasFilterSampler |= filtering;
+                    hasPointSampler |= !filtering;
                 }
+                // Only reject when every overlapping stage sampler requires filtering (avoid false positives on mixed stages).
+                if (hasStageSampler && hasFilterSampler && !hasPointSampler)
+                    return FrameError{FrameErrorCode::UNSUPPORTED,
+                                      "32-bit float filtering is unavailable for an active image/sampler stage combination"};
             }
             return {};
         };
         for (const auto index : analysis.livePasses) {
+            if (index >= data.passes.size())
+                return InvalidBindingGroup("Live pass index exceeds graph passes");
             if (const auto *raster = std::get_if<FrameRasterPass>(&data.passes[index])) {
+                if (raster->color != GraphImageHandle{} && raster->color.index >= data.images.size())
+                    return InvalidBindingGroup("Raster color image handle is out of range");
                 for (const auto &draw : raster->draws) {
+                    if (!draw.shader)
+                        return InvalidBindingGroup("Raster draw is missing a shader");
                     if (raster->color != GraphImageHandle{} && draw.blend.blendEn &&
                         !features(data.images[raster->color.index].descriptor.format).TestBit(PixelFormatFeatureFlagBit::BLEND))
                         return FrameError{FrameErrorCode::UNSUPPORTED, "Color attachment blending is unavailable for this draw"};
@@ -270,8 +292,18 @@ namespace sky::aurora {
                         return error;
                 }
             } else if (const auto *compute = std::get_if<FrameComputePass>(&data.passes[index])) {
+                if (!compute->shader)
+                    return InvalidBindingGroup("Compute pass is missing a shader");
                 if (auto error = sampling(*compute->shader, compute->groups))
                     return error;
+            } else if (const auto *custom = std::get_if<FrameCustomPass>(&data.passes[index])) {
+                for (const auto &image : custom->images) {
+                    if (image.image.index >= data.images.size())
+                        return InvalidBindingGroup("Custom pass image handle is out of range");
+                    const auto format = data.images[image.image.index].descriptor.format;
+                    if (image.kind == FrameImageBindingKind::SAMPLED && !features(format).TestBit(PixelFormatFeatureFlagBit::SAMPLE))
+                        return FrameError{FrameErrorCode::UNSUPPORTED, "Custom pass sampled image format lacks sampling support"};
+                }
             }
         }
         return {};

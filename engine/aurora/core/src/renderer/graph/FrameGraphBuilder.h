@@ -1,6 +1,8 @@
 #pragma once
 
 #include <aurora/rdg/FrozenFrameGraph.h>
+#include <deque>
+#include <string>
 
 namespace sky::aurora {
 
@@ -44,6 +46,10 @@ namespace sky::aurora {
 
     private:
         FrameOperationResult                  Add(FrameGraphPass pass) noexcept;
+#if SKY_ENABLE_RESOURCE_NAME
+        const char                           *InternName(const char *name);
+        std::shared_ptr<std::deque<std::string>> debugNames;
+#endif
         uint64_t                              id     = 0;
         bool                                  sealed = false;
         FrameGraphData                        data;

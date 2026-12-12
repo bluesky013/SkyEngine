@@ -580,10 +580,6 @@ namespace {
             {
                 return source.Raster(std::move(value));
             }
-            FrameOperationResult Fullscreen(FrameRasterPass value) override
-            {
-                return source.Fullscreen(std::move(value));
-            }
             FrameOperationResult Compute(FrameComputePass value) override
             {
                 return source.Compute(std::move(value));
@@ -802,6 +798,44 @@ namespace {
             }
             FrameOperationResult Raster(FrameRasterPass value) override
             {
+                if (captureEnabled && value.profileLabel == "scene.tonemap") {
+                    const auto extent   = observation.extent;
+                    auto      &capture  = observation.capture;
+                    auto       mirror   = value;
+                    auto       rendered = source.Raster(std::move(value));
+                    if (std::holds_alternative<FrameError>(rendered))
+                        return rendered;
+                    Image::Descriptor image;
+                    image.format = PixelFormat::RGBA8_UNORM;
+                    image.extent = {extent.width, extent.height, 1};
+                    image.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
+                    auto created = source.CreateImage(image);
+                    if (const auto *error = std::get_if<FrameError>(&created))
+                        return *error;
+                    mirror.color        = std::get<GraphImageHandle>(created);
+                    mirror.profileLabel = "test.tsaa.native.output.capture";
+                    rendered            = source.Raster(std::move(mirror));
+                    if (std::holds_alternative<FrameError>(rendered))
+                        return rendered;
+                    Buffer::Descriptor buffer;
+                    buffer.size   = uint64_t(extent.width) * extent.height * 4;
+                    buffer.usage  = BufferUsageFlagBit::TRANSFER_DST;
+                    buffer.memory = device.GetAPI() == API::DX12 ? MemoryType::GPU_TO_CPU : MemoryType::CPU_ONLY;
+                    capture       = BufferPtr(device.CreateBuffer(buffer));
+                    if (!capture)
+                        return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Native comparison capture allocation failed"};
+                    auto imported = source.ImportBuffer(capture, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false);
+                    if (const auto *error = std::get_if<FrameError>(&imported))
+                        return *error;
+                    BufferImageCopyPass copy;
+                    copy.buffer             = std::get<GraphBufferHandle>(imported);
+                    copy.image              = std::get<GraphImageHandle>(created);
+                    copy.direction          = ImageCopyDirection::IMAGE_TO_BUFFER;
+                    copy.region.subRange    = {0, 0, 1, AspectFlagBit::COLOR_BIT};
+                    copy.region.imageExtent = {extent.width, extent.height, 1};
+                    copy.sideEffect         = true;
+                    return source.Copy(copy);
+                }
                 RasterCounts *counts = value.profileLabel == "scene.opaque"        ? &observation.opaque
                                        : value.profileLabel == "scene.tsaa.motion" ? &observation.motion
                                                                                    : nullptr;
@@ -823,47 +857,6 @@ namespace {
                     counts->instances += next.instances;
                 }
                 return result;
-            }
-            FrameOperationResult Fullscreen(FrameRasterPass value) override
-            {
-                if (!captureEnabled || value.profileLabel != "scene.tonemap")
-                    return source.Fullscreen(std::move(value));
-                const auto extent   = observation.extent;
-                auto      &capture  = observation.capture;
-                auto       mirror   = value;
-                auto       rendered = source.Fullscreen(std::move(value));
-                if (std::holds_alternative<FrameError>(rendered))
-                    return rendered;
-                Image::Descriptor image;
-                image.format = PixelFormat::RGBA8_UNORM;
-                image.extent = {extent.width, extent.height, 1};
-                image.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
-                auto created = source.CreateImage(image);
-                if (const auto *error = std::get_if<FrameError>(&created))
-                    return *error;
-                mirror.color        = std::get<GraphImageHandle>(created);
-                mirror.profileLabel = "test.tsaa.native.output.capture";
-                rendered            = source.Fullscreen(std::move(mirror));
-                if (std::holds_alternative<FrameError>(rendered))
-                    return rendered;
-                Buffer::Descriptor buffer;
-                buffer.size   = uint64_t(extent.width) * extent.height * 4;
-                buffer.usage  = BufferUsageFlagBit::TRANSFER_DST;
-                buffer.memory = device.GetAPI() == API::DX12 ? MemoryType::GPU_TO_CPU : MemoryType::CPU_ONLY;
-                capture       = BufferPtr(device.CreateBuffer(buffer));
-                if (!capture)
-                    return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Native comparison capture allocation failed"};
-                auto imported = source.ImportBuffer(capture, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false);
-                if (const auto *error = std::get_if<FrameError>(&imported))
-                    return *error;
-                BufferImageCopyPass copy;
-                copy.buffer             = std::get<GraphBufferHandle>(imported);
-                copy.image              = std::get<GraphImageHandle>(created);
-                copy.direction          = ImageCopyDirection::IMAGE_TO_BUFFER;
-                copy.region.subRange    = {0, 0, 1, AspectFlagBit::COLOR_BIT};
-                copy.region.imageExtent = {extent.width, extent.height, 1};
-                copy.sideEffect         = true;
-                return source.Copy(copy);
             }
             FrameOperationResult Compute(FrameComputePass value) override
             {

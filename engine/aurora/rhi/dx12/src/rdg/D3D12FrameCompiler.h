@@ -71,6 +71,7 @@ namespace sky::aurora {
     struct D3D12ColorResolveStep {
         ID3D12Resource *source = nullptr, *destination = nullptr;
         uint32_t        sourceSubresource = 0, destinationSubresource = 0;
+        DXGI_FORMAT     format = DXGI_FORMAT_UNKNOWN;
     };
     struct D3D12RasterFragment {
         uint32_t scope = 0, firstDraw = 0, drawCount = 0;
@@ -104,6 +105,8 @@ namespace sky::aurora {
     struct D3D12EncodeTask {
         uint32_t                            logicalPass = 0;
         bool                                profileCopy = false;
+        bool                                profileEnd  = false;
+        std::vector<D3D12_RESOURCE_BARRIER> beforeAliasing;
         std::vector<D3D12_RESOURCE_BARRIER> before;
         std::variant<std::monostate,
                      D3D12BufferCopyStep,
@@ -113,19 +116,30 @@ namespace sky::aurora {
                      D3D12DepthResolveStep,
                      D3D12ComputeStep,
                      D3D12CustomStep>
-                                              operation;
-        std::vector<D3D12_RESOURCE_BARRIER>   after;
-        std::optional<D3D12_RESOURCE_BARRIER> initializeImage;
+                                            operation;
+        std::vector<D3D12_RESOURCE_BARRIER> after;
+        std::vector<D3D12_RESOURCE_BARRIER> initializeImages;
+    };
+    struct D3D12RecordBatch {
+        uint32_t firstTask = 0;
+        uint32_t taskCount = 0;
     };
     class D3D12FrameEncoder final {
     public:
-        void Encode(const D3D12Functions &, D3D12CommandBuffer &, ID3D12GraphicsCommandList *, uint32_t task, ID3D12GraphicsCommandList1 *extended);
-        std::optional<FrameError>     encodeError;
+        void EncodeParallelBatch(const D3D12Functions &,
+                                 ID3D12GraphicsCommandList *,
+                                 ID3D12GraphicsCommandList1 *,
+                                 const D3D12RecordBatch &) const noexcept;
+        std::optional<FrameError> EncodeSerial(const D3D12Functions &,
+                                               D3D12CommandBuffer &,
+                                               ID3D12GraphicsCommandList *,
+                                               ID3D12GraphicsCommandList1 *) const noexcept;
         bool                          requiresDepthResolve = false;
         ID3D12QueryHeap              *profileHeap          = nullptr;
         ID3D12Resource               *profileReadback      = nullptr;
         std::vector<uint32_t>         profilePasses;
         std::vector<D3D12EncodeTask>  tasks;
+        std::vector<D3D12RecordBatch> batches;
         std::vector<D3D12RasterScope> scopes;
         ComPtr<ID3D12DescriptorHeap>  renderTargets;
         ComPtr<ID3D12DescriptorHeap>  depthTargets;
