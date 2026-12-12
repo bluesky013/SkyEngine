@@ -2,16 +2,15 @@
 // Created by Zach Lee on 2021/12/9.
 //
 
-
-#include <core/logger/Logger.h>
 #include <core/archive/FileArchive.h>
+#include <core/logger/Logger.h>
 #include <core/math/Color.h>
-#include <framework/serialization/SerializationUtil.h>
-#include <framework/serialization/JsonArchive.h>
-#include <framework/serialization/SerializationContext.h>
-#include <framework/serialization/BinaryArchive.h>
 #include <core/type/Container.h>
 #include <filesystem>
+#include <framework/serialization/BinaryArchive.h>
+#include <framework/serialization/JsonArchive.h>
+#include <framework/serialization/SerializationContext.h>
+#include <framework/serialization/SerializationUtil.h>
 #include <fstream>
 #include <gtest/gtest.h>
 
@@ -54,6 +53,18 @@ TEST(SerializationTest, TypeTest)
     auto testReflect = context->FindType("TestReflect");
     ASSERT_NE(testReflect, nullptr);
     ASSERT_EQ(testReflect->members.size(), 7);
+    const auto &direct = testReflect->members.at("a");
+    EXPECT_FALSE(direct.isStatic);
+    EXPECT_FALSE(testReflect->members.at("e").isStatic);
+    EXPECT_TRUE(testReflect->members.at("e").isConst);
+    EXPECT_EQ(testReflect->members.at("e").addressFn, nullptr);
+    EXPECT_TRUE(testReflect->members.at("f").isStatic);
+    EXPECT_EQ(testReflect->members.at("f").addressFn, nullptr);
+    ASSERT_NE(direct.addressFn, nullptr);
+    TestReflect addressed{};
+    EXPECT_EQ(direct.addressFn(&addressed), &addressed.a);
+    *static_cast<uint32_t *>(direct.addressFn(&addressed)) = 19;
+    EXPECT_EQ(addressed.a, 19U);
 
     auto testMember = context->FindType("TestMember");
     ASSERT_NE(testMember, nullptr);
@@ -75,11 +86,207 @@ TEST(SerializationTest, TypeTest)
    ASSERT_EQ(*GetValueRaw(reinterpret_cast<void*>(&v), typeId, "a").GetAs<uint32_t>(), 5U);
    ASSERT_EQ(*GetValueRaw(reinterpret_cast<void*>(&v), typeId, "b").GetAs<float>(), 6.f);
 
-   // Any stores the value by copy; keep it alive while dereferencing GetAs.
-   Any        cValue = GetValueRaw(reinterpret_cast<void*>(&v), typeId, "c");
-   uint32_t **vc     = cValue.GetAs<uint32_t*>();
-   ASSERT_NE(vc, nullptr);
-   ASSERT_EQ(*vc, nullptr);
+    // Any stores the value by copy; keep it alive while dereferencing GetAs.
+    Any        cValue = GetValueRaw(reinterpret_cast<void *>(&v), typeId, "c");
+    uint32_t **vc     = cValue.GetAs<uint32_t *>();
+    ASSERT_NE(vc, nullptr);
+    ASSERT_EQ(*vc, nullptr);
+}
+
+namespace {
+    struct DuplicateMemberBase {};
+    enum class DuplicateMemberEnum : uint32_t { VALUE, END };
+
+    struct DuplicateMemberData : DuplicateMemberBase {
+        DuplicateMemberData() = default;
+        explicit DuplicateMemberData(int value) : first(static_cast<uint32_t>(value))
+        {
+        }
+
+        uint32_t             first     = 7;
+        double               second    = 8.0;
+        const uint32_t       immutable = 9;
+        static uint32_t      shared;
+        std::vector<int32_t> sequence;
+
+        void SetSecond(const double &value)
+        {
+            second = value;
+        }
+        const double &GetSecond() const
+        {
+            return second;
+        }
+        double &GetMutableSecond()
+        {
+            return second;
+        }
+        void Changed()
+        {
+        }
+        uint32_t GetFirst() const
+        {
+            return first;
+        }
+        void LoadJson(JsonInputArchive &)
+        {
+        }
+        void SaveJson(JsonOutputArchive &) const
+        {
+        }
+        void LoadBinary(BinaryInputArchive &)
+        {
+        }
+        void SaveBinary(BinaryOutputArchive &) const
+        {
+        }
+    };
+    uint32_t DuplicateMemberData::shared = 0;
+
+    void ExpectOriginalMember(const serialize::TypeMemberNode &before, const serialize::TypeMemberNode &after)
+    {
+        EXPECT_EQ(after.info, before.info);
+        EXPECT_EQ(after.isConst, before.isConst);
+        EXPECT_EQ(after.isStatic, before.isStatic);
+        EXPECT_EQ(after.setterFn, before.setterFn);
+        EXPECT_EQ(after.getterFn, before.getterFn);
+        EXPECT_EQ(after.getterConstFn, before.getterConstFn);
+        EXPECT_EQ(after.valueChangedFn, before.valueChangedFn);
+        EXPECT_EQ(after.addressFn, before.addressFn);
+        ASSERT_EQ(after.properties.size(), before.properties.size());
+        for (const auto &[key, value] : before.properties) {
+            const auto found = after.properties.find(key);
+            ASSERT_NE(found, after.properties.end());
+            ASSERT_NE(value.GetAsConst<uint32_t>(), nullptr);
+            ASSERT_NE(found->second.GetAsConst<uint32_t>(), nullptr);
+            EXPECT_EQ(*found->second.GetAsConst<uint32_t>(), *value.GetAsConst<uint32_t>());
+        }
+    }
+} // namespace
+
+TEST(SerializationTest, DuplicateMemberRejectsAddressOverwriteAndStopsTheDefinitionChain)
+{
+    TypeNode                         node;
+    TypeFactory<DuplicateMemberData> owner(node);
+    TypeFactory<DuplicateMemberData> sibling(node);
+    auto                             first = owner.Member<&DuplicateMemberData::first>("value").Property(1U, Any(uint32_t{11}));
+    ASSERT_TRUE(first.GetStatus());
+    const auto  before       = node.members.at("value");
+    std::string duplicateKey = "value";
+    auto        rejected     = owner.Member<&DuplicateMemberData::second>(duplicateKey)
+                        .Property(2U, Any(uint32_t{22}))
+                        .Member<&DuplicateMemberData::sequence>("later")
+                        .Property(3U, Any(uint32_t{33}));
+    duplicateKey = "discarded caller storage";
+    EXPECT_FALSE(rejected.GetStatus());
+    EXPECT_EQ(rejected.GetStatus().code, serialize::RegistrationError::DUPLICATE_MEMBER);
+    EXPECT_EQ(rejected.GetStatus().memberKey, "value");
+    EXPECT_EQ(&rejected.GetStatus(), &sibling.GetStatus());
+    EXPECT_FALSE(first.GetStatus());
+    EXPECT_FALSE(node.registrationStatus);
+    EXPECT_EQ(node.members.size(), 1U);
+    ExpectOriginalMember(before, node.members.at("value"));
+
+    first.Property(4U, Any(uint32_t{44}));
+    sibling().Property(5U, Any(uint32_t{55}));
+    sibling.Constructor<int>();
+    EXPECT_FALSE(sibling.Base<DuplicateMemberBase>().GetStatus());
+    sibling.Enum(DuplicateMemberEnum::VALUE, "rejected enum");
+    EXPECT_FALSE(sibling.MemberFunction<&DuplicateMemberData::GetFirst>("rejected function").GetStatus());
+    sibling.JsonLoad<&DuplicateMemberData::LoadJson>()
+        .JsonSave<&DuplicateMemberData::SaveJson>()
+        .BinLoad<&DuplicateMemberData::LoadBinary>()
+        .BinSave<&DuplicateMemberData::SaveBinary>();
+    sibling.MemberNoSetter<&DuplicateMemberData::GetMutableSecond, &DuplicateMemberData::Changed>("rejected callback")
+        .Property(6U, Any(uint32_t{66}));
+    sibling.Member<&DuplicateMemberData::SetSecond, &DuplicateMemberData::GetSecond>("rejected accessor");
+    sibling.Member<&DuplicateMemberData::shared>("rejected static");
+    EXPECT_EQ(node.members.size(), 1U);
+    EXPECT_TRUE(node.properties.empty());
+    EXPECT_TRUE(node.constructList.empty());
+    EXPECT_EQ(node.base, nullptr);
+    EXPECT_TRUE(node.enums.empty());
+    EXPECT_TRUE(node.functions.empty());
+    EXPECT_EQ(node.serialization.jsonLoad, nullptr);
+    EXPECT_EQ(node.serialization.jsonSave, nullptr);
+    EXPECT_EQ(node.serialization.binaryLoad, nullptr);
+    EXPECT_EQ(node.serialization.binarySave, nullptr);
+    EXPECT_EQ(sibling.GetStatus().memberKey, "value");
+    ExpectOriginalMember(before, node.members.at("value"));
+
+    DuplicateMemberData object;
+    const auto         &member = node.members.at("value");
+    ASSERT_NE(member.addressFn, nullptr);
+    EXPECT_EQ(member.addressFn(&object), &object.first);
+    *static_cast<uint32_t *>(member.addressFn(&object)) = 19;
+    const uint32_t assigned                             = 23;
+    ASSERT_TRUE(member.setterFn(&object, &assigned));
+    EXPECT_EQ(object.first, 23U);
+    EXPECT_EQ(object.second, 8.0);
+}
+
+TEST(SerializationTest, DuplicateSequenceMemberDoesNotChangeScalarMetadata)
+{
+    TypeNode                         node;
+    TypeFactory<DuplicateMemberData> owner(node);
+    owner.Member<&DuplicateMemberData::first>("value");
+    const auto before   = node.members.at("value");
+    const auto rejected = owner.Member<&DuplicateMemberData::sequence>("value");
+    EXPECT_EQ(rejected.GetStatus().code, serialize::RegistrationError::DUPLICATE_MEMBER);
+    ExpectOriginalMember(before, node.members.at("value"));
+}
+
+TEST(SerializationTest, DuplicateAccessorAndCallbackMembersPreserveEveryExistingField)
+{
+    TypeNode                         accessorNode;
+    TypeFactory<DuplicateMemberData> accessorOwner(accessorNode);
+    accessorOwner.Member<&DuplicateMemberData::SetSecond, &DuplicateMemberData::GetSecond>("value").Property(1U, Any(uint32_t{1}));
+    const auto accessorBefore = accessorNode.members.at("value");
+    ASSERT_EQ(accessorBefore.addressFn, nullptr);
+    const auto accessorRejected = accessorOwner.Member<&DuplicateMemberData::first>("value").Property(2U, Any(uint32_t{2}));
+    EXPECT_FALSE(accessorRejected.GetStatus());
+    ExpectOriginalMember(accessorBefore, accessorNode.members.at("value"));
+
+    TypeNode                         callbackNode;
+    TypeFactory<DuplicateMemberData> callbackOwner(callbackNode);
+    callbackOwner.MemberNoSetter<&DuplicateMemberData::GetMutableSecond, &DuplicateMemberData::Changed>("value").Property(1U, Any(uint32_t{1}));
+    const auto callbackBefore = callbackNode.members.at("value");
+    ASSERT_NE(callbackBefore.valueChangedFn, nullptr);
+    EXPECT_FALSE(callbackBefore.isStatic);
+    const auto callbackRejected =
+        callbackOwner.Member<&DuplicateMemberData::SetSecond, &DuplicateMemberData::GetSecond>("value").Property(2U, Any(uint32_t{2}));
+    EXPECT_FALSE(callbackRejected.GetStatus());
+    ExpectOriginalMember(callbackBefore, callbackNode.members.at("value"));
+
+    TypeNode                         directNode;
+    TypeFactory<DuplicateMemberData> directOwner(directNode);
+    directOwner.Member<&DuplicateMemberData::first>("value");
+    const auto directBefore      = directNode.members.at("value");
+    const auto callbackDuplicate = directOwner.MemberNoSetter<&DuplicateMemberData::GetMutableSecond, &DuplicateMemberData::Changed>("value");
+    EXPECT_FALSE(callbackDuplicate.GetStatus());
+    ExpectOriginalMember(directBefore, directNode.members.at("value"));
+}
+
+TEST(SerializationTest, DuplicateStaticAndConstMembersKeepTheirOriginalOwnership)
+{
+    TypeNode                         staticNode;
+    TypeFactory<DuplicateMemberData> staticOwner(staticNode);
+    staticOwner.Member<&DuplicateMemberData::shared>("value");
+    const auto staticBefore = staticNode.members.at("value");
+    ASSERT_TRUE(staticBefore.isStatic);
+    const auto staticRejected = staticOwner.Member<&DuplicateMemberData::first>("value");
+    EXPECT_FALSE(staticRejected.GetStatus());
+    ExpectOriginalMember(staticBefore, staticNode.members.at("value"));
+
+    TypeNode                         constNode;
+    TypeFactory<DuplicateMemberData> constOwner(constNode);
+    constOwner.Member<&DuplicateMemberData::immutable>("value");
+    const auto constBefore = constNode.members.at("value");
+    ASSERT_TRUE(constBefore.isConst);
+    ASSERT_EQ(constBefore.addressFn, nullptr);
+    const auto constRejected = constOwner.Member<&DuplicateMemberData::shared>("value").Property(1U, Any(uint32_t{1}));
+    EXPECT_FALSE(constRejected.GetStatus());
+    ExpectOriginalMember(constBefore, constNode.members.at("value"));
 }
 
 struct Ctor1 {
@@ -183,7 +390,6 @@ public:
             REGISTER_MEMBER(d, SetD, GetD);
     }
 
-
     void SetA(const int &v) { data.a = v; }
     const int &GetA() const { return data.a; }
 
@@ -204,6 +410,12 @@ TEST(SerializationTest, GetterSetterTest)
 {
     auto *context = SerializationContext::Get();
     GetterSetterTestController::Reflect(context);
+    const auto *controllerType = context->FindType("GetterSetterTestController");
+    ASSERT_NE(controllerType, nullptr);
+    for (const auto &[name, member] : controllerType->members) {
+        EXPECT_FALSE(member.isStatic) << name;
+        EXPECT_EQ(member.addressFn, nullptr) << name;
+    }
 
     {
         GetterSetterTestData data { 1, 2.f };

@@ -120,7 +120,7 @@ namespace sky::editor {
         const int64_t  value = field->control.enumValues[index];
         openField            = nullptr;
         itemRects.clear();
-        host.Form().Edit(*field, MakeEnumValue(field->descriptor.GetType(), value), host.Commands());
+        host.Form().RequestEdit(*field, MakeEnumValue(field->descriptor.GetType(), value), host.Commands());
         host.RefreshForm();
     }
 

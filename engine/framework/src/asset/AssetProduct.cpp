@@ -61,6 +61,9 @@ namespace sky {
         if (!uuid || handler == assetHandlers.end())
             return {};
         auto asset = handler->second->CreateAsset();
+        if (!asset)
+            return {};
+        asset->constructionOwner = handler->second->constructionOwner;
         asset->SetUuid(uuid);
         asset->SetType(type);
         return asset;
@@ -132,7 +135,7 @@ namespace sky {
         if (!handler->second->Load(validationInput, validationAsset))
             return {ProductError::InvalidData, "encoded product failed handler validation"};
         return EncodePayload(asset->uuid, asset->type.GetStr(), asset->dependencies,
-                             {reinterpret_cast<const uint8_t *>(header.Data()), header.Size()}, asset->bulk, out);
+                             {reinterpret_cast<const uint8_t *>(header.Data()), header.Size()}, asset->GetBuildBulk(), out);
     }
 
     ProductStatus AssetManager::EncodePayload(const Uuid              &uuid,

@@ -245,6 +245,25 @@ namespace {
     };
 } // namespace
 
+TEST_F(AssetProductTest, ToolBundleReusesOnlyItsOwnDirectory)
+{
+    AssetManager manager;
+    ASSERT_TRUE(manager.EnsureAssetProductBundle(fs, "preview"));
+    NativeFileSystemPtr same = new NativeFileSystem(FilePath(root));
+    EXPECT_TRUE(manager.EnsureAssetProductBundle(same, "preview"));
+    NativeFileSystemPtr other = new NativeFileSystem(FilePath(root / "other"));
+    EXPECT_EQ(manager.EnsureAssetProductBundle(other, "preview").error, ProductError::OwnerConflict);
+    EXPECT_FALSE(manager.EnsureAssetProductBundle({}, "preview"));
+    EXPECT_FALSE(manager.EnsureAssetProductBundle(fs, ""));
+    manager.AddAssetProductBundle(new HashedAssetBundle(fs, "release"));
+    EXPECT_EQ(manager.EnsureAssetProductBundle(fs, "release").error, ProductError::OwnerConflict);
+    manager.RegisterAssetHandler("ProductTest", new ProductTestHandler());
+    const auto product = Build(manager, mesh, 42);
+    ASSERT_TRUE(manager.SaveAsset(product, "preview"));
+    AssetProductInspection inspected;
+    EXPECT_TRUE(manager.InspectProduct(mesh, "preview", inspected));
+}
+
 TEST_F(AssetProductTest, OfflineCodecPublishesFlatProductsWithoutRuntimeHandlerAndLoadsAsynchronously)
 {
     AssetManager manager;

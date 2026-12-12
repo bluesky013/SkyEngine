@@ -5,6 +5,7 @@
 #pragma once
 
 #include <core/environment/Singleton.h>
+#include <framework/asset/AssetProduct.h>
 #include <framework/world/World.h>
 #include <framework/world/WorldDesc.h>
 
@@ -19,19 +20,16 @@ namespace sky {
     // Creates a subsystem for a world from an optional reflected config.
     using WorldSubSystemFactory = std::function<std::unique_ptr<IWorldSubSystem>(World &world, const Any &config)>;
 
-    // Everything a plugin declares for a world subsystem: how to create it, the
-    // reflected config type (nullable), a default config for the editor, and an
-    // optional validator that reports a reason on failure.
+    // Runtime factories and persistent metadata share this contract; strict transient admission requires explicit reference collection.
     struct WorldSubSystemRegistration {
-        WorldSubSystemFactory                                      factory;
-        const TypeInfoRT                                          *configType = nullptr;
-        std::function<Any()>                                       makeDefaultConfig;
-        std::function<bool(const Any &config, std::string &error)> validate;
+        WorldSubSystemFactory                                                                 factory;
+        const TypeInfoRT                                                                     *configType = nullptr;
+        std::function<Any()>                                                                  makeDefaultConfig;
+        std::function<bool(const Any &config, std::string &error)>                            validate;
+        std::function<bool(const Any &, std::vector<AssetProductReference> &, std::string &)> collectAssetReferences;
     };
 
-    // Process-wide registry of world subsystem registrations. Derives from
-    // Singleton so a single instance is shared across module DLLs (via Environment),
-    // mirroring PhysicsBackendRegistry's "register once, attach per world" pattern.
+    // Process-wide registration owner is shared across module DLLs through Environment.
     class WorldSubSystemRegistry : public Singleton<WorldSubSystemRegistry> {
     public:
         static WorldSubSystemRegistry &Get()
@@ -47,7 +45,7 @@ namespace sky {
         bool IsRegistered(const Name &name) const;
 
         const WorldSubSystemRegistration *GetRegistration(const Name &name) const;
-        const WorldSubSystemRegistration *GetPersistentSchema(const Name &name) const;
+        const WorldSubSystemRegistration *GetPersistentSchema(const Name &name, bool allowRuntimeFallback = true) const;
 
         // Returns nullptr when the name is not registered.
         std::unique_ptr<IWorldSubSystem> Create(const Name &name, World &world, const Any &config) const;

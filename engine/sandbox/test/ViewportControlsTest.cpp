@@ -127,7 +127,7 @@ TEST(ViewportControls, PitchedFlightKeepsSpeedForVerticalAndForwardCombinations)
 
 TEST(ViewportControls, MinimumRotationSnapCommitsAndUndoRedoPreserveIt)
 {
-    WorldDocument          document("");
+    WorldDocument          document("", WorldDocument::Access::LEGACY_EDITABLE);
     auto                  *actor     = document.GetWorld()->CreateActor("Small rotation");
     auto                  *transform = actor->GetComponent<TransformComponent>();
     SelectionService       selection;
@@ -142,9 +142,11 @@ TEST(ViewportControls, MinimumRotationSnapCommitsAndUndoRedoPreserveIt)
     ASSERT_TRUE(controller.BeginDrag(GizmoHandle::Z, {480, 300}, {800, 600}, {}));
     const float angle = .1f * .01745329252f;
     controller.MovePointer({400 + 80 * std::cos(angle), 300 - 80 * std::sin(angle)});
+    controller.Tick(0);
     const auto expected = transform->GetLocalTransform().rotation;
     EXPECT_NEAR((expected * Vector3{1, 0, 0}).y, std::sin(angle), 1.e-6f);
     controller.Release();
+    controller.Tick(0);
     ASSERT_EQ(commands.GetUndoCount(), 1u);
     EXPECT_TRUE(document.IsDirty());
     EXPECT_FLOAT_EQ(transform->GetLocalTransform().rotation.z, expected.z);
@@ -154,7 +156,9 @@ TEST(ViewportControls, MinimumRotationSnapCommitsAndUndoRedoPreserveIt)
     EXPECT_FLOAT_EQ(transform->GetLocalTransform().rotation.z, expected.z);
     ASSERT_TRUE(controller.BeginDrag(GizmoHandle::Z, {480, 300}, {800, 600}, {}));
     controller.MovePointer({480, 300});
+    controller.Tick(0);
     controller.Release();
+    controller.Tick(0);
     EXPECT_EQ(commands.GetUndoCount(), 1u);
     controller.Bind(nullptr);
 }
@@ -185,7 +189,7 @@ TEST(ViewportControls, ParentedTranslationSnapAndSingularParent)
 
 TEST(ViewportControls, PreviewCancelCommitUndoAndLostTarget)
 {
-    WorldDocument          document("");
+    WorldDocument          document("", WorldDocument::Access::LEGACY_EDITABLE);
     auto                  *actor     = document.GetWorld()->CreateActor("Target");
     auto                  *transform = actor->GetComponent<TransformComponent>();
     SelectionService       selection;
@@ -196,6 +200,7 @@ TEST(ViewportControls, PreviewCancelCommitUndoAndLostTarget)
     selection.SetSelection({{SelectionType::ENTITY, actor->GetUuid()}});
     ASSERT_TRUE(controller.BeginDrag(GizmoHandle::X, {430, 300}, {800, 600}, {}));
     controller.MovePointer({500, 300});
+    controller.Tick(0);
     EXPECT_GT(transform->GetLocalTranslation().x, 0.f);
     EXPECT_EQ(commands.GetUndoCount(), 0u);
     EXPECT_FALSE(document.IsDirty());
@@ -203,8 +208,10 @@ TEST(ViewportControls, PreviewCancelCommitUndoAndLostTarget)
     EXPECT_EQ(transform->GetLocalTranslation().x, 0.f);
     ASSERT_TRUE(controller.BeginDrag(GizmoHandle::X, {430, 300}, {800, 600}, {}));
     controller.MovePointer({500, 300});
+    controller.Tick(0);
     const float finalX = transform->GetLocalTranslation().x;
     controller.Release();
+    controller.Tick(0);
     EXPECT_EQ(commands.GetUndoCount(), 1u);
     EXPECT_TRUE(document.IsDirty());
     ASSERT_TRUE(commands.Undo());
@@ -213,6 +220,7 @@ TEST(ViewportControls, PreviewCancelCommitUndoAndLostTarget)
     EXPECT_EQ(transform->GetLocalTranslation().x, finalX);
     ASSERT_TRUE(controller.BeginDrag(GizmoHandle::X, {430, 300}, {800, 600}, {}));
     controller.MovePointer({450, 300});
+    controller.Tick(0);
     auto removed = document.GetWorld()->DetachFromWorld(actor);
     removed.reset();
     controller.Tick(.01f);
@@ -221,7 +229,7 @@ TEST(ViewportControls, PreviewCancelCommitUndoAndLostTarget)
     Logger::SetOutputCallback([&](const char *, const char *level, const char *message) {
         reportedMissingTarget = std::string(level) == "ERROR" && std::string(message).find("target") != std::string::npos;
     });
-    commands.Undo();
+    EXPECT_FALSE(commands.Undo());
     Logger::SetOutputCallback({});
     EXPECT_TRUE(reportedMissingTarget);
     controller.Bind(nullptr);
@@ -231,7 +239,7 @@ TEST(ViewportControls, PreviewCancelCommitUndoAndLostTarget)
 TEST(ViewportControls, CommittedTransformSurvivesSaveAndReopen)
 {
     const auto             path = std::filesystem::temp_directory_path() / "sky_gizmo_transform_roundtrip.world";
-    WorldDocument          document(path.string());
+    WorldDocument          document(path.string(), WorldDocument::Access::LEGACY_EDITABLE);
     auto                  *actor = document.GetWorld()->CreateActor("Saved gizmo target");
     const auto             id    = actor->GetUuid();
     SelectionService       selection;
@@ -242,11 +250,13 @@ TEST(ViewportControls, CommittedTransformSurvivesSaveAndReopen)
     selection.SetSelection({{SelectionType::ENTITY, id}});
     ASSERT_TRUE(controller.BeginDrag(GizmoHandle::X, {430, 300}, {800, 600}, {}));
     controller.MovePointer({510, 300});
+    controller.Tick(0);
     controller.Release();
+    controller.Tick(0);
     const auto expected = actor->GetComponent<TransformComponent>()->GetLocalTranslation();
     ASSERT_TRUE(document.Save());
     EXPECT_FALSE(document.IsDirty());
-    WorldDocument reopened(path.string());
+    WorldDocument reopened(path.string(), WorldDocument::Access::LEGACY_EDITABLE);
     ASSERT_TRUE(reopened.Load());
     auto *saved = reopened.GetWorld()->GetActorByUuid(id);
     ASSERT_NE(saved, nullptr);
@@ -259,7 +269,7 @@ TEST(ViewportControls, CommittedTransformSurvivesSaveAndReopen)
 
 TEST(ViewportControls, CameraSpeedBoostAndCancellation)
 {
-    WorldDocument          document("");
+    WorldDocument          document("", WorldDocument::Access::LEGACY_EDITABLE);
     SelectionService       selection;
     CommandService         commands;
     PropertyChangeNotifier changes;
@@ -282,7 +292,7 @@ TEST(ViewportControls, CameraSpeedBoostAndCancellation)
 
 TEST(ViewportControls, LookPanOrbitFocusAndPlayRemainEditorOnly)
 {
-    WorldDocument document("");
+    WorldDocument document("", WorldDocument::Access::LEGACY_EDITABLE);
     auto         *actor = document.GetWorld()->CreateActor("Focus target");
     actor->GetComponent<TransformComponent>()->SetLocalTranslation({2, 1, 0});
     SelectionService       selection;
@@ -293,12 +303,15 @@ TEST(ViewportControls, LookPanOrbitFocusAndPlayRemainEditorOnly)
     selection.SetSelection({{SelectionType::ENTITY, actor->GetUuid()}});
     controller.BeginNavigation(ViewportNavigation::LOOK, {400, 300}, 600);
     controller.MovePointer({440, 280});
+    controller.Tick(0);
     EXPECT_NEAR(controller.camera.yaw, 10.f * .01745329252f, 1.e-5f);
     EXPECT_GT(controller.camera.pitch, 0);
     controller.Release();
+    controller.Tick(0);
     const auto before = controller.camera.position;
     controller.BeginNavigation(ViewportNavigation::PAN, {400, 300}, 600);
     controller.MovePointer({430, 300});
+    controller.Tick(0);
     EXPECT_LT((controller.camera.position - before).Dot(controller.camera.Right()), 0);
     EXPECT_TRUE(controller.FocusSelection());
     Vector2 projected;
@@ -308,6 +321,7 @@ TEST(ViewportControls, LookPanOrbitFocusAndPlayRemainEditorOnly)
     controller.BeginNavigation(ViewportNavigation::ORBIT, {400, 300}, 600);
     const float distance = (controller.camera.position - controller.camera.pivot).Length();
     controller.MovePointer({460, 320});
+    controller.Tick(0);
     EXPECT_NEAR((controller.camera.position - controller.camera.pivot).Length(), distance, .0001f);
     const auto editPosition = controller.camera.position;
     controller.SetEditing(false);
@@ -344,7 +358,7 @@ TEST(ViewportControls, RotationSnapAndScalePreserveSigns)
 
 TEST(ViewportControls, HistoryCancelsPreviewBeforeUndoAndDocumentSwitchClearsCommands)
 {
-    WorldDocument          document("");
+    WorldDocument          document("", WorldDocument::Access::LEGACY_EDITABLE);
     auto                  *actor = document.GetWorld()->CreateActor("Target");
     SelectionService       selection;
     CommandService         commands;
@@ -354,12 +368,413 @@ TEST(ViewportControls, HistoryCancelsPreviewBeforeUndoAndDocumentSwitchClearsCom
     selection.SetSelection({{SelectionType::ENTITY, actor->GetUuid()}});
     ASSERT_TRUE(controller.BeginDrag(GizmoHandle::X, {430, 300}, {800, 600}, {}));
     controller.MovePointer({500, 300});
+    controller.Tick(0);
     controller.Release();
+    controller.Tick(0);
     ASSERT_TRUE(controller.BeginDrag(GizmoHandle::X, {430, 300}, {800, 600}, {}));
     controller.MovePointer({550, 300});
+    controller.Tick(0);
     ASSERT_TRUE(commands.Undo());
     EXPECT_FALSE(controller.HasGesture());
     EXPECT_EQ(actor->GetComponent<TransformComponent>()->GetLocalTranslation().x, 0);
     controller.Bind(nullptr);
     EXPECT_FALSE(commands.CanRedo());
+}
+
+namespace {
+    class DeferredSceneDocument final : public WorldDocument {
+    public:
+        DeferredSceneDocument() : WorldDocument("", WorldDocument::Access::LEGACY_EDITABLE)
+        {
+        }
+        UndoCommandPtr MakeTransformCommand(const SceneTransformState &expected, const Transform &after) override
+        {
+            auto command = WorldDocument::MakeTransformCommand(expected, after);
+            return command ? std::make_unique<DeferredCommand>(std::move(command), committed) : nullptr;
+        }
+        std::function<void()> committed;
+
+    private:
+        class DeferredCommand final : public UndoCommand {
+        public:
+            DeferredCommand(UndoCommandPtr command, std::function<void()> committed)
+                : UndoCommand(command->GetName()), command(std::move(command)), committed(std::move(committed))
+            {
+            }
+            void Do() override
+            {
+                TryDo();
+            }
+            void Undo() override
+            {
+                TryUndo();
+            }
+            bool TryDo() override
+            {
+                return command->TryDo();
+            }
+            bool TryUndo() override
+            {
+                return command->TryUndo();
+            }
+            CommandExecutionMode GetExecutionMode() const override
+            {
+                return CommandExecutionMode::HOST_SAFE_TICK;
+            }
+            std::function<void()> TakeCommittedNotification() override
+            {
+                return committed;
+            }
+
+        private:
+            UndoCommandPtr        command;
+            std::function<void()> committed;
+        };
+    };
+
+    class MaskedSceneDocument final : public WorldDocument {
+    public:
+        MaskedSceneDocument() : WorldDocument("", WorldDocument::Access::LEGACY_EDITABLE)
+        {
+        }
+        uint64_t GetEditRevision() const override
+        {
+            return revision;
+        }
+        bool CanEditTransform(const Uuid &id, SceneTransformOperation operation) const override
+        {
+            return operation == SceneTransformOperation::TRANSLATE && WorldDocument::CanEditTransform(id, operation);
+        }
+        bool PreviewTransform(const SceneTransformState &expected, const Transform &value) override
+        {
+            if (expected.revision != revision) {
+                return false;
+            }
+            preview = value;
+            ++previewCalls;
+            return true;
+        }
+        bool IsTransformPreviewCurrent(const SceneTransformState &expected, const Transform &last) const override
+        {
+            return expected.revision == revision && SameSceneTransform(preview ? *preview : expected.local, last);
+        }
+        bool CancelTransformPreview(const SceneTransformState &expected, const Transform &last) override
+        {
+            if (!IsTransformPreviewCurrent(expected, last)) {
+                return false;
+            }
+            preview.reset();
+            ++cancelCalls;
+            if (cancelled)
+                cancelled();
+            return true;
+        }
+        UndoCommandPtr MakeTransformCommand(const SceneTransformState &expected, const Transform &after) override
+        {
+            if (expected.revision != revision || preview) {
+                return {};
+            }
+            ++commandCalls;
+            return std::make_unique<MaskedCommand>(*this, after);
+        }
+        std::optional<Transform> opinion;
+        std::optional<Transform> preview;
+        int                      previewCalls = 0;
+        int                      cancelCalls  = 0;
+        int                      commandCalls = 0;
+        std::function<void()>    cancelled;
+
+    private:
+        class MaskedCommand final : public UndoCommand {
+        public:
+            MaskedCommand(MaskedSceneDocument &document, Transform after)
+                : UndoCommand("Set masked opinion"), document(document), lifetime(document.GetEditLifetime()), before(document.opinion), after(after)
+            {
+            }
+            void Do() override
+            {
+                TryDo();
+            }
+            void Undo() override
+            {
+                TryUndo();
+            }
+            bool TryDo() override
+            {
+                return Apply(after);
+            }
+            bool TryUndo() override
+            {
+                return Apply(before);
+            }
+
+        private:
+            bool Apply(const std::optional<Transform> &value)
+            {
+                if (lifetime.expired()) {
+                    return false;
+                }
+                document.opinion = value;
+                ++document.revision;
+                document.MarkDirty();
+                return true;
+            }
+            MaskedSceneDocument     &document;
+            std::weak_ptr<void>      lifetime;
+            std::optional<Transform> before;
+            Transform                after;
+        };
+        uint64_t revision = 0;
+    };
+} // namespace
+
+TEST(ViewportControls, SceneProviderOwnsMaskedPreviewCommitUndoAndCapabilities)
+{
+    MaskedSceneDocument    document;
+    auto                  *actor     = document.GetWorld()->CreateActor("Masked reference");
+    auto                  *transform = actor->GetComponent<TransformComponent>();
+    SelectionService       selection;
+    CommandService         commands;
+    PropertyChangeNotifier changes;
+    ViewportController     controller(selection, commands, changes);
+    controller.Bind(&document);
+    selection.SetSelection({{SelectionType::ENTITY, actor->GetUuid()}});
+    controller.SetTool(GizmoTool::ROTATE);
+    EXPECT_FALSE(controller.CanTransform(GizmoTool::ROTATE));
+    EXPECT_FALSE(controller.BeginDrag(GizmoHandle::Z, {480, 300}, {800, 600}, {}));
+    controller.SetTool(GizmoTool::TRANSLATE);
+    ASSERT_TRUE(controller.BeginDrag(GizmoHandle::X, {460, 300}, {800, 600}, {}));
+    controller.MovePointer({500, 300});
+    controller.MovePointer({520, 300});
+    EXPECT_EQ(document.previewCalls, 0);
+    EXPECT_EQ(transform->GetLocalTransform().translation, Vector3(0, 0, 0));
+    EXPECT_FALSE(document.IsDirty());
+    controller.Release();
+    EXPECT_EQ(document.previewCalls, 0);
+    EXPECT_EQ(commands.GetUndoCount(), 0U);
+    controller.Tick(0);
+    EXPECT_EQ(document.previewCalls, 1);
+    ASSERT_EQ(commands.GetUndoCount(), 1U);
+    ASSERT_TRUE(document.opinion);
+    EXPECT_GT(document.opinion->translation.x, 0.f);
+    EXPECT_EQ(document.commandCalls, 1);
+    EXPECT_EQ(transform->GetLocalTransform().translation, Vector3(0, 0, 0));
+    ASSERT_TRUE(commands.Undo());
+    EXPECT_FALSE(document.opinion);
+    ASSERT_TRUE(commands.Redo());
+    EXPECT_TRUE(document.opinion);
+    controller.Bind(nullptr);
+}
+
+TEST(ViewportControls, DestroyedSceneCancelsWithoutDereferencingDocument)
+{
+    SelectionService       selection;
+    CommandService         commands;
+    PropertyChangeNotifier changes;
+    ViewportController     controller(selection, commands, changes);
+    {
+        auto  document = std::make_unique<WorldDocument>("", WorldDocument::Access::LEGACY_EDITABLE);
+        auto *actor    = document->GetWorld()->CreateActor("Closing document");
+        controller.Bind(document.get());
+        selection.SetSelection({{SelectionType::ENTITY, actor->GetUuid()}});
+        ASSERT_TRUE(controller.BeginDrag(GizmoHandle::X, {460, 300}, {800, 600}, {}));
+        controller.MovePointer({500, 300});
+        controller.Tick(0);
+    }
+    EXPECT_FALSE(controller.IsEditing());
+    controller.Cancel();
+    EXPECT_FALSE(controller.HasGesture());
+    EXPECT_EQ(commands.GetUndoCount(), 0U);
+    controller.Bind(nullptr);
+}
+
+TEST(ViewportControls, PendingPreviewCancelsWithoutCallingProviderAndEachTickEvaluatesOnlyLatestValue)
+{
+    MaskedSceneDocument    document;
+    auto                  *actor = document.GetWorld()->CreateActor("Coalesced preview");
+    SelectionService       selection;
+    CommandService         commands;
+    PropertyChangeNotifier changes;
+    ViewportController     controller(selection, commands, changes);
+    controller.Bind(&document);
+    selection.SetSelection({{SelectionType::ENTITY, actor->GetUuid()}});
+    ASSERT_TRUE(controller.BeginDrag(GizmoHandle::X, {460, 300}, {800, 600}, {}));
+    controller.MovePointer({480, 300});
+    controller.MovePointer({500, 300});
+    controller.Cancel();
+    controller.Tick(0);
+    EXPECT_EQ(document.previewCalls, 0);
+    EXPECT_EQ(document.commandCalls, 0);
+    EXPECT_FALSE(document.IsDirty());
+    ASSERT_TRUE(controller.BeginDrag(GizmoHandle::X, {460, 300}, {800, 600}, {}));
+    for (int x = 480; x < 520; ++x)
+        controller.MovePointer({static_cast<float>(x), 300});
+    EXPECT_EQ(document.previewCalls, 0);
+    controller.Tick(0);
+    EXPECT_EQ(document.previewCalls, 1);
+    for (int x = 520; x < 560; ++x)
+        controller.MovePointer({static_cast<float>(x), 300});
+    controller.Release();
+    EXPECT_EQ(document.previewCalls, 1);
+    EXPECT_FALSE(commands.CanUndo());
+    controller.Tick(0);
+    EXPECT_EQ(document.previewCalls, 2);
+    EXPECT_EQ(document.commandCalls, 1);
+    EXPECT_EQ(commands.GetUndoCount(), 1U);
+    EXPECT_FALSE(controller.HasGesture());
+}
+
+TEST(ViewportControls, SelectionChangeWhileRestoringPreviewCancelsThePendingCommit)
+{
+    MaskedSceneDocument    document;
+    auto                  *actor = document.GetWorld()->CreateActor("Target");
+    SelectionService       selection;
+    CommandService         commands;
+    PropertyChangeNotifier changes;
+    ViewportController     controller(selection, commands, changes);
+    controller.Bind(&document);
+    selection.SetSelection({{SelectionType::ENTITY, actor->GetUuid()}});
+    ASSERT_TRUE(controller.BeginDrag(GizmoHandle::X, {430, 300}, {800, 600}, {}));
+    controller.MovePointer({500, 300});
+    controller.Tick(0);
+    ASSERT_EQ(document.previewCalls, 1);
+    document.cancelled = [&]() { selection.Clear(); };
+    controller.Release();
+    controller.Tick(0);
+    EXPECT_FALSE(controller.HasGesture());
+    EXPECT_EQ(document.commandCalls, 0);
+    EXPECT_FALSE(commands.CanUndo());
+    EXPECT_FALSE(document.IsDirty());
+}
+
+TEST(ViewportControls, DeferredReleaseRestoresPreviewAndPublishesHistoryBeforeNotification)
+{
+    DeferredSceneDocument  document;
+    auto                  *actor     = document.GetWorld()->CreateActor("Deferred target");
+    auto                  *transform = actor->GetComponent<TransformComponent>();
+    SelectionService       selection;
+    CommandService         commands;
+    PropertyChangeNotifier changes;
+    ViewportController     controller(selection, commands, changes);
+    controller.Bind(&document);
+    selection.SetSelection({{SelectionType::ENTITY, actor->GetUuid()}});
+    UndoCommandPtr                     queued;
+    CommandService::CompletionCallback complete;
+    commands.SetExecutionDispatcher([&](UndoCommandPtr command, CommandService::CompletionCallback completion) {
+        queued   = std::move(command);
+        complete = std::move(completion);
+        return true;
+    });
+    uint32_t notifications = 0;
+    document.committed     = [&]() {
+        EXPECT_EQ(commands.GetUndoCount(), 1U);
+        EXPECT_TRUE(document.IsDirty());
+        EXPECT_GT(transform->GetLocalTranslation().x, 0.0F);
+        ++notifications;
+    };
+    ASSERT_TRUE(controller.BeginDrag(GizmoHandle::X, {430, 300}, {800, 600}, {}));
+    controller.MovePointer({500, 300});
+    controller.Tick(0);
+    const auto after = transform->GetLocalTransform();
+    controller.Release();
+    controller.Tick(0);
+    ASSERT_NE(queued, nullptr);
+    EXPECT_EQ(queued->GetExecutionMode(), CommandExecutionMode::HOST_SAFE_TICK);
+    EXPECT_EQ(commands.GetUndoCount(), 0U);
+    EXPECT_FALSE(document.IsDirty());
+    EXPECT_EQ(transform->GetLocalTranslation(), Vector3{});
+    EXPECT_EQ(notifications, 0U);
+    ASSERT_TRUE(commands.Execute(std::move(queued)));
+    complete(CommandCompletion::SUCCEEDED);
+    EXPECT_EQ(notifications, 1U);
+    EXPECT_TRUE(SameSceneTransform(transform->GetLocalTransform(), after));
+    EXPECT_TRUE(controller.Error().empty());
+}
+
+TEST(ViewportControls, DeferredReleaseWithoutDispatcherRejectsWithoutLeavingPreview)
+{
+    DeferredSceneDocument  document;
+    auto                  *actor = document.GetWorld()->CreateActor("Rejected target");
+    SelectionService       selection;
+    CommandService         commands;
+    PropertyChangeNotifier changes;
+    ViewportController     controller(selection, commands, changes);
+    controller.Bind(&document);
+    selection.SetSelection({{SelectionType::ENTITY, actor->GetUuid()}});
+    ASSERT_TRUE(controller.BeginDrag(GizmoHandle::X, {430, 300}, {800, 600}, {}));
+    controller.MovePointer({500, 300});
+    controller.Tick(0);
+    controller.Release();
+    controller.Tick(0);
+    EXPECT_EQ(actor->GetComponent<TransformComponent>()->GetLocalTranslation(), Vector3{});
+    EXPECT_FALSE(document.IsDirty());
+    EXPECT_FALSE(commands.CanUndo());
+    EXPECT_FALSE(controller.Error().empty());
+}
+
+TEST(ViewportControls, DeferredNotificationCanDestroyViewportBeforeCompletion)
+{
+    DeferredSceneDocument  document;
+    auto                  *actor = document.GetWorld()->CreateActor("Closing viewport");
+    SelectionService       selection;
+    CommandService         commands;
+    PropertyChangeNotifier changes;
+    auto                   controller = std::make_unique<ViewportController>(selection, commands, changes);
+    controller->Bind(&document);
+    selection.SetSelection({{SelectionType::ENTITY, actor->GetUuid()}});
+    UndoCommandPtr                     queued;
+    CommandService::CompletionCallback complete;
+    commands.SetExecutionDispatcher([&](UndoCommandPtr command, CommandService::CompletionCallback completion) {
+        queued   = std::move(command);
+        complete = std::move(completion);
+        return true;
+    });
+    document.committed = [&]() {
+        EXPECT_EQ(commands.GetUndoCount(), 1U);
+        controller.reset();
+    };
+    ASSERT_TRUE(controller->BeginDrag(GizmoHandle::X, {430, 300}, {800, 600}, {}));
+    controller->MovePointer({500, 300});
+    controller->Tick(0);
+    controller->Release();
+    controller->Tick(0);
+    ASSERT_NE(queued, nullptr);
+    const auto revision = changes.GetRevision();
+    ASSERT_TRUE(commands.Execute(std::move(queued)));
+    EXPECT_EQ(controller, nullptr);
+    complete(CommandCompletion::SUCCEEDED);
+    EXPECT_EQ(changes.GetRevision(), revision);
+}
+
+TEST(ViewportControls, DeferredCompletionDoesNotNotifyAReplacementBinding)
+{
+    DeferredSceneDocument  document;
+    WorldDocument          replacement("", WorldDocument::Access::LEGACY_EDITABLE);
+    auto                  *actor = document.GetWorld()->CreateActor("Previous document");
+    SelectionService       selection;
+    CommandService         commands;
+    PropertyChangeNotifier changes;
+    ViewportController     controller(selection, commands, changes);
+    controller.Bind(&document);
+    selection.SetSelection({{SelectionType::ENTITY, actor->GetUuid()}});
+    UndoCommandPtr                     queued;
+    CommandService::CompletionCallback complete;
+    commands.SetExecutionDispatcher([&](UndoCommandPtr command, CommandService::CompletionCallback completion) {
+        queued   = std::move(command);
+        complete = std::move(completion);
+        return true;
+    });
+    ASSERT_TRUE(controller.BeginDrag(GizmoHandle::X, {430, 300}, {800, 600}, {}));
+    controller.MovePointer({500, 300});
+    controller.Tick(0);
+    controller.Release();
+    controller.Tick(0);
+    ASSERT_NE(queued, nullptr);
+    controller.Bind(&replacement);
+    const auto revision = changes.GetRevision();
+    queued.reset();
+    complete(CommandCompletion::CANCELLED);
+    EXPECT_EQ(changes.GetRevision(), revision);
+    EXPECT_TRUE(controller.Error().empty());
+    EXPECT_FALSE(commands.CanUndo());
 }

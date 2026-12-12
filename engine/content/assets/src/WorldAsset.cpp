@@ -847,7 +847,7 @@ namespace sky {
                 if (entry.configType != registration->configType->registeredId || !registration->makeDefaultConfig)
                     return Fail(error, "World subsystem config type or default factory is unavailable");
                 config = registration->makeDefaultConfig();
-                if (!config.Info() || config.Info()->registeredId != entry.configType)
+                if (config.Info() != registration->configType)
                     return Fail(error, "World subsystem config factory returned the wrong type");
                 Budget budget;
                 if (!Payload(entry.configType, entry.payload, config.Data(), budget, error))
@@ -1086,8 +1086,8 @@ namespace sky {
         uint64_t magic = 0, version = 0, length = 0;
         size_t   remaining = 0;
         bool     valid = archive.IsValid() && reader.Integer(magic, 4) && reader.Integer(version, 4) && reader.Integer(length, 4) && magic == MAGIC &&
-                     version == CURRENT_VERSION && length <= MAX_BYTES &&
-                     Remaining(const_cast<IStreamArchive &>(archive.GetStream()), remaining, error) && length == remaining;
+                         version == CURRENT_VERSION && length <= MAX_BYTES &&
+                         Remaining(const_cast<IStreamArchive &>(archive.GetStream()), remaining, error) && length == remaining;
         if (valid) {
             Bytes bytes(static_cast<size_t>(length));
             archive.LoadValue(reinterpret_cast<char *>(bytes.data()), bytes.size());
@@ -1195,14 +1195,302 @@ namespace sky {
         return true;
     }
 
-    bool CaptureWorldAsset(const World &world, WorldAssetData &out, std::string &error)
+    namespace {
+        bool EncodePersistentField(const Any &source, std::string_view name, std::vector<uint8_t> &out, std::string &error)
+        {
+            const auto *node = source ? GetTypeNode(source.Info()->registeredId) : nullptr;
+            if (!node || node->info != source.Info())
+                return Fail(error, "Persistent field has no exact metadata schema");
+            const auto found = node->members.find(name);
+            if (found == node->members.end() || !found->second.info || !found->second.getterConstFn || !found->second.setterFn)
+                return Fail(error, "World component field is unknown or not readable and writable");
+            const auto &member  = found->second;
+            const auto  value   = member.getterConstFn(source.Data());
+            const bool  dynamic = member.info->registeredId == TypeInfo<Any>::RegisteredId();
+            if (!dynamic && (!value || value.Info() != member.info))
+                return Fail(error, "World component field getter returned the wrong schema");
+            Writer writer(error);
+            Budget budget;
+            if (!CaptureValue(writer, member.info, dynamic ? static_cast<const void *>(&value) : value.Data(), budget, 0))
+                return false;
+            out = std::move(writer.bytes);
+            return true;
+        }
+
+        bool DecodePersistentFields(
+            const TypeInfoRT *schema, std::span<const WorldComponentField> fields, Any &out, std::string &error, Any candidate = {})
+        {
+            const auto *node = schema ? GetTypeNode(schema->registeredId) : nullptr;
+            if (!node || node->info != schema || fields.size() > WorldAssetData::MAX_ELEMENTS)
+                return Fail(error, "Persistent fields have no exact metadata schema");
+            uint64_t                   bytes = 0;
+            std::set<std::string_view> names;
+            for (const auto &field : fields) {
+                const auto found = node->members.find(field.name);
+                if (field.name.size() > WorldAssetData::MAX_STRING || field.value.size() > WorldAssetData::MAX_BYTES - bytes ||
+                    !names.insert(field.name).second || found == node->members.end() || !found->second.info || !found->second.getterConstFn ||
+                    !found->second.setterFn)
+                    return Fail(error, "World component field is duplicated, unknown, oversized or not writable");
+                bytes += field.value.size();
+                if (field.name.size() > WorldAssetData::MAX_BYTES - bytes)
+                    return Fail(error, "World component field names exceed the byte budget");
+                bytes += field.name.size();
+            }
+            if (!candidate && !DefaultAny(schema, candidate, error))
+                return false;
+            if (candidate.Info() != schema)
+                return Fail(error, "Persistent default has the wrong exact schema");
+            Budget budget;
+            for (const auto &field : fields) {
+                const auto &member  = node->members.find(field.name)->second;
+                auto        value   = member.getterConstFn(candidate.Data());
+                const bool  dynamic = member.info->registeredId == TypeInfo<Any>::RegisteredId();
+                if (!dynamic && (!value || value.Info() != member.info))
+                    return Fail(error, "World component field getter returned the wrong schema");
+                void *storage = dynamic ? static_cast<void *>(&value) : value.Data();
+                if (!Payload(member.info->registeredId, field.value, storage, budget, error) || !member.setterFn(candidate.Data(), storage))
+                    return Fail(error, error.empty() ? "World component field setter failed" : error);
+            }
+            out = std::move(candidate);
+            return true;
+        }
+
+    } // namespace
+
+    bool EncodeWorldComponentField(const WorldCookComponent &source, std::string_view name, std::vector<uint8_t> &out, std::string &error)
+    {
+        error.clear();
+        const auto *schema = ComponentFactory::Get()->GetPersistentDataType(source.componentType);
+        if (!schema || !source.persistentData || source.persistentData.Info() != schema)
+            return Fail(error, "World component field has no matching registered schema");
+        return EncodePersistentField(source.persistentData, name, out, error);
+    }
+
+    bool DecodeWorldComponentFields(
+        const Uuid &componentType, const Uuid &dataType, std::span<const WorldComponentField> fields, WorldCookComponent &out, std::string &error)
+    {
+        error.clear();
+        const auto *schema = ComponentFactory::Get()->GetPersistentDataType(componentType);
+        if (!schema || schema->registeredId != dataType)
+            return Fail(error, "World component fields have no matching registered schema");
+        WorldCookComponent candidate{componentType, {}};
+        if (!DecodePersistentFields(schema, fields, candidate.persistentData, error))
+            return false;
+        out = std::move(candidate);
+        return true;
+    }
+
+    ProductStatus ValidateWorldConfig(const WorldCookSubSystem &system)
+    {
+        if (system.name.empty() || system.name.size() > WorldAssetData::MAX_STRING || system.name.find('\0') != std::string::npos)
+            return {ProductError::InvalidData, "World config name is empty or invalid"};
+        const auto *schema = WorldSubSystemRegistry::Get().GetPersistentSchema(Name(system.name.c_str()), false);
+        if (!schema || !schema->validate || !schema->collectAssetReferences)
+            return {ProductError::Unsupported, "World config requires persistent metadata, validator and an explicit asset collector"};
+        if (schema->configType ? system.config.Info() != schema->configType : bool(system.config))
+            return {ProductError::InvalidData, "World config does not match its exact persistent schema"};
+        std::string error;
+        if (!schema->validate(system.config, error))
+            return {ProductError::InvalidData, error};
+        std::vector<AssetProductReference> references;
+        if (!schema->collectAssetReferences(system.config, references, error))
+            return {ProductError::InvalidData, error};
+        if (!references.empty())
+            return {ProductError::Unsupported, "World config asset references require a fixed typed closure"};
+        return {};
+    }
+
+    bool EncodeWorldConfigField(const WorldCookSubSystem &source, std::string_view name, std::vector<uint8_t> &out, std::string &error)
+    {
+        error.clear();
+        if (const auto status = ValidateWorldConfig(source); !status)
+            return Fail(error, status.message);
+        return EncodePersistentField(source.config, name, out, error);
+    }
+
+    bool DecodeWorldConfigFields(const std::string                   &name,
+                                 const Uuid                          &dataType,
+                                 bool                                 enabled,
+                                 std::span<const WorldComponentField> fields,
+                                 WorldCookSubSystem                  &out,
+                                 std::string                         &error)
+    {
+        error.clear();
+        if (name.empty() || name.size() > WorldAssetData::MAX_STRING || name.find('\0') != std::string::npos)
+            return Fail(error, "World config name is empty or invalid");
+        const auto *schema = WorldSubSystemRegistry::Get().GetPersistentSchema(Name(name.c_str()), false);
+        if (!schema || !schema->configType || schema->configType->registeredId != dataType || !schema->makeDefaultConfig)
+            return Fail(error, "World config fields require an exact persistent schema and default factory");
+        WorldCookSubSystem candidate{name, enabled, {}};
+        Any                defaults = schema->makeDefaultConfig();
+        if (defaults.Info() != schema->configType)
+            return Fail(error, "World config default has the wrong exact schema");
+        if (const auto status = ValidateWorldConfig({name, enabled, defaults}); !status)
+            return Fail(error, status.message);
+        if (!DecodePersistentFields(schema->configType, fields, candidate.config, error, std::move(defaults)))
+            return false;
+        if (const auto status = ValidateWorldConfig(candidate); !status)
+            return Fail(error, status.message);
+        out = std::move(candidate);
+        return true;
+    }
+
+    bool DecodeWorldData(const WorldAssetData &source, WorldCookInput &out, std::string &error)
+    {
+        if (!source.Validate(error))
+            return false;
+        WorldCookInput candidate;
+        candidate.roots = source.roots;
+        Budget budget;
+        for (const auto &actor : source.actors) {
+            WorldCookActor entry{actor.uuid, actor.name, {}};
+            for (const auto &component : actor.components) {
+                WorldCookComponent value{component.componentType, {}};
+                if (!DefaultAny(FindType(component.dataType), value.persistentData, error) ||
+                    !Payload(component.dataType, component.payload, value.persistentData.Data(), budget, error))
+                    return false;
+                entry.components.push_back(std::move(value));
+            }
+            candidate.actors.push_back(std::move(entry));
+        }
+        for (const auto &system : source.subSystems) {
+            WorldCookSubSystem entry{system.name, system.enabled, {}};
+            if (!Config(system, entry.config, error))
+                return false;
+            candidate.subSystems.push_back(std::move(entry));
+        }
+        out = std::move(candidate);
+        return true;
+    }
+
+    ProductStatus
+    AssetTraits<World>::ValidateTransient(const DataType &data, std::span<const uint8_t> bulk, std::vector<AssetProductReference> &references)
+    {
+        if (!bulk.empty())
+            return {ProductError::InvalidData, "World products do not support bulk payloads"};
+        for (const auto &system : data.subSystems) {
+            const auto *schema = WorldSubSystemRegistry::Get().GetPersistentSchema(Name(system.name.c_str()), false);
+            if (!schema || !schema->validate || !schema->collectAssetReferences)
+                return {ProductError::Unsupported, "Transient World config requires a persistent validator and explicit collector"};
+        }
+        WorldCookInput decoded;
+        std::string    error;
+        if (!DecodeWorldData(data, decoded, error))
+            return {ProductError::InvalidData, error};
+        for (const auto &system : decoded.subSystems)
+            if (const auto status = ValidateWorldConfig(system); !status)
+                return status;
+        std::map<Uuid, std::string>        roots;
+        std::vector<AssetProductReference> candidate;
+        for (const auto &root : decoded.roots) {
+            roots.emplace(root.uuid, root.type);
+            candidate.push_back({root.uuid, root.type});
+        }
+        const auto *factory = ComponentFactory::Get();
+        for (const auto &actor : decoded.actors) {
+            for (const auto &component : actor.components) {
+                const auto *schema  = factory->GetPersistentDataType(component.componentType);
+                const auto  collect = factory->GetPersistentAssetReferences(component.componentType);
+                if (!schema || !component.persistentData.Info() || schema->registeredId != component.persistentData.Info()->registeredId)
+                    return {ProductError::InvalidData, "Transient World component persistence schema does not match"};
+                if (!collect)
+                    return {ProductError::Unsupported, actor.uuid.ToString() + ": component " + component.componentType.ToString() +
+                                                           " has no persistent asset-reference collector"};
+                std::vector<ComponentAssetReference> required;
+                if (!collect(component.persistentData.Data(), required, error))
+                    return {ProductError::InvalidData, actor.uuid.ToString() + ": " + error};
+                for (const auto &reference : required) {
+                    const auto found = roots.find(reference.uuid);
+                    if (!reference.uuid || found == roots.end() || found->second != reference.type)
+                        return {ProductError::InvalidData, "Transient World component references an asset absent from its typed roots"};
+                }
+            }
+        }
+        references = std::move(candidate);
+        return {};
+    }
+
+    bool CookWorldData(const WorldCookInput &source, WorldAssetData &out, std::string &error)
+    {
+        error.clear();
+        if (source.actors.size() > WorldAssetData::MAX_ACTORS || source.subSystems.size() > WorldAssetData::MAX_SUBSYSTEMS ||
+            source.roots.size() > WorldAssetData::MAX_ROOTS)
+            return Fail(error, "World typed input record count exceeds its budget");
+        WorldAssetData candidate;
+        Budget         budget;
+        uint64_t       bytes   = 12;
+        uint64_t       records = source.actors.size();
+        const auto     account = [&](uint64_t count) {
+            if (count > WorldAssetData::MAX_BYTES - bytes)
+                return Fail(error, "World typed input exceeds its byte budget");
+            bytes += count;
+            return true;
+        };
+        for (const auto &root : source.roots) {
+            if (root.type.size() > WorldAssetData::MAX_STRING || !account(20 + root.type.size()))
+                return Fail(error, "World typed input root exceeds its budget");
+            candidate.roots.push_back(root);
+        }
+        for (const auto &actor : source.actors) {
+            if (actor.name.size() > WorldAssetData::MAX_STRING || actor.components.size() > WorldAssetData::MAX_COMPONENTS ||
+                !account(24 + actor.name.size()))
+                return Fail(error, "World typed input actor exceeds its budget");
+            records += actor.components.size();
+            if (records > WorldAssetData::MAX_ELEMENTS)
+                return Fail(error, "World typed input component count exceeds its budget");
+            WorldActorAsset entry{actor.uuid, actor.name, {}};
+            for (const auto &component : actor.components) {
+                const auto *type = ComponentFactory::Get()->GetPersistentDataType(component.componentType);
+                if (!type || !component.persistentData || component.persistentData.Info() != type)
+                    return Fail(error, "World typed component does not match its registered persistent schema");
+                Writer writer(error);
+                if (!CaptureValue(writer, type, component.persistentData.Data(), budget, 0) || !account(36 + writer.bytes.size()))
+                    return false;
+                entry.components.push_back({component.componentType, type->registeredId, std::move(writer.bytes)});
+            }
+            candidate.actors.push_back(std::move(entry));
+        }
+        for (const auto &system : source.subSystems) {
+            if (system.name.size() > WorldAssetData::MAX_STRING || !account(25 + system.name.size()))
+                return Fail(error, "World typed input subsystem exceeds its budget");
+            const auto *registration = WorldSubSystemRegistry::Get().GetPersistentSchema(Name(system.name.c_str()));
+            if (!registration)
+                return Fail(error, "Unknown World subsystem: " + system.name);
+            WorldSubSystemAsset entry{system.name, system.enabled, {}, {}};
+            if (registration->configType) {
+                Any        defaultConfig;
+                const Any *config = &system.config;
+                if (!system.config && registration->makeDefaultConfig) {
+                    defaultConfig = registration->makeDefaultConfig();
+                    config        = &defaultConfig;
+                }
+                if (!*config || config->Info() != registration->configType)
+                    return Fail(error, "World typed subsystem does not match its registered config schema");
+                Writer writer(error);
+                if (!CaptureValue(writer, config->Info(), config->Data(), budget, 0) || !account(writer.bytes.size()))
+                    return false;
+                entry.configType = config->Info()->registeredId;
+                entry.payload    = std::move(writer.bytes);
+            } else if (system.config)
+                return Fail(error, "World subsystem does not accept a config");
+            candidate.subSystems.push_back(std::move(entry));
+        }
+        if (!candidate.Validate(error))
+            return false;
+        out = std::move(candidate);
+        return true;
+    }
+
+    static bool CaptureWorldAssetSelected(const World &world, const std::set<Uuid> *selected, WorldAssetData &out, std::string &error)
     {
         error.clear();
         WorldAssetData candidate;
         Budget         budget;
-        if (world.GetActors().size() > WorldAssetData::MAX_ACTORS)
+        if ((selected ? selected->size() : world.GetActors().size()) > WorldAssetData::MAX_ACTORS)
             return Fail(error, "World actor count exceeds its budget");
         for (const auto &actor : world.GetActors()) {
+            if (selected && !selected->contains(actor->GetUuid()))
+                continue;
             WorldActorAsset entry{actor->GetUuid(), actor->GetName(), {}};
             if (actor->GetComponents().size() > WorldAssetData::MAX_COMPONENTS)
                 return Fail(error, "World component count exceeds its budget");
@@ -1248,6 +1536,29 @@ namespace sky {
         return true;
     }
 
+    bool CaptureWorldAsset(const World &world, WorldAssetData &out, std::string &error)
+    {
+        return CaptureWorldAssetSelected(world, nullptr, out, error);
+    }
+
+    bool CaptureWorldAsset(const World &world, std::span<const Uuid> actorIds, WorldAssetData &out, std::string &error)
+    {
+        error.clear();
+        if (actorIds.size() > WorldAssetData::MAX_ACTORS)
+            return Fail(error, "World capture selection exceeds the actor budget");
+        std::set<Uuid> selected;
+        for (const auto &id : actorIds) {
+            if (!id || !selected.insert(id).second)
+                return Fail(error, "World capture selection contains an invalid or duplicate actor");
+        }
+        size_t found = 0;
+        for (const auto &actor : world.GetActors())
+            found += selected.contains(actor->GetUuid()) ? 1 : 0;
+        if (found != selected.size())
+            return Fail(error, "World capture selection contains an unavailable actor");
+        return CaptureWorldAssetSelected(world, &selected, out, error);
+    }
+
     bool InstantiateWorldAsset(const WorldAssetData &data, WorldPtr &out, std::string &error)
     {
         error.clear();
@@ -1260,7 +1571,9 @@ namespace sky {
             actor->SetName(entry.name);
             for (const auto &saved : entry.components) {
                 auto component = CreateComponent(saved.componentType, error);
-                if (!component || component->GetPersistentDataType()->registeredId != saved.dataType)
+                if (!component)
+                    return false;
+                if (component->GetPersistentDataType()->registeredId != saved.dataType)
                     return Fail(error, "World component data schema mismatch");
                 if (!Payload(saved.dataType, saved.payload, component->GetPersistentData(), budget, error))
                     return false;

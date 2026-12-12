@@ -15,13 +15,13 @@
 
 namespace sky {
     namespace {
-        FileOperationStatus ResolvePath(const FilePath &root, const FilePath &path, std::filesystem::path &out)
+        FileOperationStatus ResolvePath(const FilePath &root, const FilePath &path, std::filesystem::path &out, bool allowRoot = false)
         {
             const std::filesystem::path base(root.GetStr());
             const std::filesystem::path input(path.GetStr());
             const auto                  resolved = (input.is_absolute() ? input : base / input).lexically_normal();
             const auto                  relative = resolved.lexically_relative(base);
-            if (relative.empty() || relative == "." || relative.is_absolute() ||
+            if (path.GetStr().empty() || relative.empty() || (!allowRoot && relative == ".") || relative.is_absolute() ||
                 std::any_of(relative.begin(), relative.end(), [](const auto &part) { return part == ".."; }) ||
                 path.GetStr().find('\0') != std::string::npos) {
                 return {FileOperationError::InvalidPath, "transaction path must name a file inside its filesystem"};
@@ -38,6 +38,33 @@ namespace sky {
             std::error_code error;
             std::filesystem::create_directories(out.parent_path(), error);
             return error ? FileOperationStatus{FileOperationError::IOError, error.message()} : FileOperationStatus{};
+        }
+
+        FileOperationStatus CheckOwnedParents(const FilePath &root, const std::filesystem::path &path)
+        {
+            auto       current  = std::filesystem::path(root.GetStr());
+            const auto relative = path.lexically_relative(current);
+            const auto check    = [](const std::filesystem::path &directory) -> FileOperationStatus {
+                std::error_code error;
+                const auto      status = std::filesystem::symlink_status(directory, error);
+                if (error == std::errc::no_such_file_or_directory)
+                    return {};
+                if (error)
+                    return {FileOperationError::IOError, error.message()};
+                return std::filesystem::is_directory(status)
+                              ? FileOperationStatus{}
+                              : FileOperationStatus{FileOperationError::InvalidPath, "transaction ancestors must be directories, not symbolic links"};
+            };
+            if (const auto status = check(current); !status)
+                return status;
+            for (const auto &part : relative.parent_path()) {
+                if (part == ".")
+                    continue;
+                current /= part;
+                if (const auto status = check(current); !status)
+                    return status;
+            }
+            return {};
         }
 
 #if defined(_WIN32)
@@ -91,6 +118,10 @@ namespace sky {
     FileOperationStatus NativeFileSystem::WriteFileExclusive(const FilePath &path, std::span<const uint8_t> bytes) const
     {
         std::filesystem::path resolved;
+        if (const auto status = ResolvePath(fsRoot, path, resolved); !status)
+            return status;
+        if (const auto status = CheckOwnedParents(fsRoot, resolved); !status)
+            return status;
         if (const auto status = PreparePath(fsRoot, path, resolved); !status) {
             return status;
         }
@@ -170,6 +201,107 @@ namespace sky {
 #endif
     }
 
+    FileOperationStatus NativeFileSystem::InstallFileNoReplace(const FilePath &from, const FilePath &to) const
+    {
+        std::filesystem::path source, destination;
+        if (const auto status = ResolvePath(fsRoot, from, source); !status)
+            return status;
+        if (const auto status = ResolvePath(fsRoot, to, destination); !status)
+            return status;
+        if (source == destination)
+            return {FileOperationError::InvalidPath, "exclusive installation requires distinct files"};
+        if (const auto status = CheckOwnedParents(fsRoot, source); !status)
+            return status;
+        if (const auto status = CheckOwnedParents(fsRoot, destination); !status)
+            return status;
+        std::error_code error;
+        const auto      sourceStatus = std::filesystem::symlink_status(source, error);
+        if (error)
+            return {FileOperationError::IOError, error.message()};
+        if (!std::filesystem::is_regular_file(sourceStatus))
+            return {FileOperationError::InvalidPath, "exclusive installation requires a regular staging file"};
+        if (const auto status = PreparePath(fsRoot, to, destination); !status)
+            return status;
+#if defined(_WIN32)
+        return MoveFileExW(source.c_str(), destination.c_str(), 0) ? FileOperationStatus{} : WinError("exclusive file installation");
+#elif defined(__unix__) || defined(__APPLE__)
+        if (link(source.c_str(), destination.c_str()) != 0)
+            return PosixError("exclusive file installation");
+        // Publication precedes staging cleanup; never remove the final name when cleanup fails.
+        return unlink(source.c_str()) == 0 ? FileOperationStatus{} : PosixError("remove installed staging file");
+#else
+        return {FileOperationError::Unsupported, "exclusive file installation is unavailable"};
+#endif
+    }
+
+    FileOperationStatus NativeFileSystem::FlushFile(const FilePath &path) const
+    {
+        std::filesystem::path resolved;
+        if (const auto status = ResolvePath(fsRoot, path, resolved); !status)
+            return status;
+        if (const auto status = CheckOwnedParents(fsRoot, resolved); !status)
+            return status;
+        std::error_code error;
+        const auto      fileStatus = std::filesystem::symlink_status(resolved, error);
+        if (error)
+            return {FileOperationError::IOError, error.message()};
+        if (!std::filesystem::is_regular_file(fileStatus))
+            return {FileOperationError::InvalidPath, "file flush requires a regular file, not a directory or symbolic link"};
+#if defined(_WIN32)
+        const HANDLE file = CreateFileW(resolved.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE)
+            return WinError("open existing file for flush");
+        auto status = FlushFileBuffers(file) ? FileOperationStatus{} : WinError("flush existing file");
+        if (!CloseHandle(file) && status)
+            status = WinError("close flushed file");
+        return status;
+#elif defined(__unix__) || defined(__APPLE__)
+        const int file = open(resolved.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (file < 0)
+            return PosixError("open existing file for flush");
+        int flushed;
+        do {
+            flushed = fsync(file);
+        } while (flushed != 0 && errno == EINTR);
+        auto status = flushed == 0 ? FileOperationStatus{} : PosixError("flush existing file");
+        if (close(file) != 0 && status)
+            status = PosixError("close flushed file");
+        return status;
+#else
+        return {FileOperationError::Unsupported, "existing file flush is unavailable"};
+#endif
+    }
+
+    FileOperationStatus NativeFileSystem::FlushDirectory(const FilePath &path) const
+    {
+        std::filesystem::path resolved;
+        if (const auto status = ResolvePath(fsRoot, path, resolved, true); !status)
+            return status;
+        if (const auto status = CheckOwnedParents(fsRoot, resolved); !status)
+            return status;
+        std::error_code error;
+        const auto      directoryStatus = std::filesystem::symlink_status(resolved, error);
+        if (error)
+            return {FileOperationError::IOError, error.message()};
+        if (!std::filesystem::is_directory(directoryStatus))
+            return {FileOperationError::InvalidPath, "directory flush requires a directory, not a file or symbolic link"};
+#if defined(__unix__) || defined(__APPLE__)
+        const int directory = open(resolved.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        if (directory < 0)
+            return PosixError("open directory for flush");
+        int flushed;
+        do {
+            flushed = fsync(directory);
+        } while (flushed != 0 && errno == EINTR);
+        auto status = flushed == 0 ? FileOperationStatus{} : PosixError("flush directory");
+        if (close(directory) != 0 && status)
+            status = PosixError("close flushed directory");
+        return status;
+#else
+        return {FileOperationError::Unsupported, "directory flush has not been established for this platform"};
+#endif
+    }
+
     FileOperationStatus NativeFileSystem::RemoveFile(const FilePath &path) const
     {
         std::filesystem::path resolved;
@@ -188,9 +320,19 @@ namespace sky {
     FileOperationStatus NativeFileSystem::AcquireFileLock(const FilePath &path, FileLockPtr &out) const
     {
         std::filesystem::path resolved;
+        if (const auto status = ResolvePath(fsRoot, path, resolved); !status)
+            return status;
+        if (const auto status = CheckOwnedParents(fsRoot, resolved); !status)
+            return status;
         if (const auto status = PreparePath(fsRoot, path, resolved); !status) {
             return status;
         }
+        std::error_code error;
+        const auto      lockStatus = std::filesystem::symlink_status(resolved, error);
+        if (error && error != std::errc::no_such_file_or_directory)
+            return {FileOperationError::IOError, error.message()};
+        if (!error && std::filesystem::exists(lockStatus) && !std::filesystem::is_regular_file(lockStatus))
+            return {FileOperationError::InvalidPath, "lock path must be a regular file, not a directory or symbolic link"};
 #if defined(_WIN32)
         const HANDLE file = CreateFileW(resolved.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file == INVALID_HANDLE_VALUE) {
@@ -199,7 +341,7 @@ namespace sky {
         out = std::make_unique<NativeLock>(file);
         return {};
 #elif defined(__unix__) || defined(__APPLE__)
-        const int file = open(resolved.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+        const int file = open(resolved.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0666);
         if (file < 0) {
             return PosixError("open lock file");
         }

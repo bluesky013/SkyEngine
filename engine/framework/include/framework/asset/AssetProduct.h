@@ -43,6 +43,11 @@ namespace sky {
         }
     };
 
+    struct AssetProductReference {
+        Uuid        uuid;
+        std::string type;
+    };
+
     class AssetPublicationScope {
     public:
         virtual ~AssetPublicationScope() = default;

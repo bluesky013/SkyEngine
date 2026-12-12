@@ -101,6 +101,123 @@ sky_resolve_module_manifest(selected "${CMAKE_CURRENT_SOURCE_DIR}/manifest.json"
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Enabled module target is unavailable", result.stdout)
 
+    def test_usd_rejects_unsupported_host_profiles_before_discovery(self):
+        for develop, mobile, packaging in ((False, False, "dynamic"),
+                                            (True, True, "dynamic"),
+                                            (True, False, "static")):
+            with self.subTest(develop=develop, mobile=mobile, packaging=packaging):
+                result, _ = self.configure(f'''
+set(SKY_DEVELOP {"ON" if develop else "OFF"})
+set(SKY_MOBILE {"ON" if mobile else "OFF"})
+set(SKY_MODULE_PACKAGING {packaging})
+add_subdirectory("{ROOT.as_posix()}/plugins/usd" usd)
+''')
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("SKY_BUILD_USD requires a Windows/macOS", result.stdout)
+
+    def test_usd_tool_manifest_selection_and_consumers(self):
+        manifest_path = ROOT / "configs/modules_asset_tool.json"
+        entries = json.loads(manifest_path.read_text())["modules"]
+        options = sorted({entry["buildOption"] for entry in entries if "buildOption" in entry})
+        modules = sorted({entry["name"] for entry in entries} |
+                         {dependency for entry in entries for dependency in entry.get("dependencies", [])})
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                result, build = self.configure(f'''
+set_property(GLOBAL PROPERTY SKY_RUNTIME_BUILD_OPTIONS {" ".join(options)})
+foreach(option {" ".join(options)})
+    set(${{option}} OFF)
+endforeach()
+set(SKY_BUILD_USD {"ON" if enabled else "OFF"})
+foreach(module {" ".join(modules)})
+    add_library(${{module}} INTERFACE)
+endforeach()
+sky_resolve_module_manifest(selected "{manifest_path.as_posix()}")
+file(WRITE "${{CMAKE_BINARY_DIR}}/selected" "${{selected}}")
+include("{ROOT.as_posix()}/cmake/plugin_config.cmake")
+sky_plugin_apply_target_dependencies(CONFIG "{ROOT.as_posix()}/plugins/usd/plugin.json")
+foreach(consumer Launcher AssetTool SandboxEditor)
+    get_property(dependencies GLOBAL PROPERTY ${{consumer}}_DEP)
+    file(WRITE "${{CMAKE_BINARY_DIR}}/${{consumer}}-dependencies" "${{dependencies}}")
+endforeach()
+''')
+                self.assertEqual(result.returncode, 0, result.stdout)
+                selected = set((build / "selected").read_text().split(";"))
+                self.assertEqual("SkyUsd.Builder" in selected, enabled)
+                self.assertEqual("SkyUsd.Metadata" in selected, enabled)
+                self.assertNotIn("SkyUsd.Editor", selected)
+                self.assertNotIn("SkyUsd", (build / "Launcher-dependencies").read_text())
+                asset_tool_deps = (build / "AssetTool-dependencies").read_text().split(";")
+                for module in ("SkyUsd.Builder", "SkyUsd.Metadata"):
+                    self.assertIn(module, asset_tool_deps)
+                self.assertNotIn("SkyUsd.Editor", asset_tool_deps)
+                dependencies = (build / "SandboxEditor-dependencies").read_text().split(";")
+                for module in ("SkyUsd.Builder", "SkyUsd.Metadata", "SkyUsd.Editor"):
+                    self.assertIn(module, dependencies)
+
+    def test_usd_editor_is_gated_and_initialized_before_sandbox(self):
+        manifest_path = ROOT / "configs/modules_editor.json"
+        entries = json.loads(manifest_path.read_text())["modules"]
+        options = sorted({entry["buildOption"] for entry in entries if "buildOption" in entry})
+        modules = sorted({entry["name"] for entry in entries} |
+                         {dependency for entry in entries for field in ("dependencies", "optionalDependencies")
+                          for dependency in entry.get(field, [])})
+        usd_modules = {"SkyUsd.Editor", "SkyUsd.Metadata", "SkyUsd.Builder"}
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                available = modules if enabled else [module for module in modules if module not in usd_modules]
+                result, build = self.configure(f'''
+set_property(GLOBAL PROPERTY SKY_RUNTIME_BUILD_OPTIONS {" ".join(options)})
+foreach(option {" ".join(options)})
+    set(${{option}} ON)
+endforeach()
+set(SKY_BUILD_USD {"ON" if enabled else "OFF"})
+foreach(module {" ".join(available)})
+    add_library(${{module}} INTERFACE)
+endforeach()
+sky_resolve_module_manifest(selected "{manifest_path.as_posix()}")
+file(WRITE "${{CMAKE_BINARY_DIR}}/selected" "${{selected}}")
+get_target_property(dependencies SandboxModule MANUALLY_ADDED_DEPENDENCIES)
+file(WRITE "${{CMAKE_BINARY_DIR}}/sandbox-dependencies" "${{dependencies}}")
+if(TARGET SkyUsd.Editor)
+    get_target_property(dependencies SkyUsd.Editor MANUALLY_ADDED_DEPENDENCIES)
+    file(WRITE "${{CMAKE_BINARY_DIR}}/editor-dependencies" "${{dependencies}}")
+    get_target_property(dependencies SkyUsd.Builder MANUALLY_ADDED_DEPENDENCIES)
+    file(WRITE "${{CMAKE_BINARY_DIR}}/builder-dependencies" "${{dependencies}}")
+endif()
+''')
+                self.assertEqual(result.returncode, 0, result.stdout)
+                selected = (build / "selected").read_text().split(";")
+                self.assertEqual(usd_modules.intersection(selected), usd_modules if enabled else set())
+                sandbox = (build / "sandbox-dependencies").read_text().split(";")
+                self.assertEqual("SkyUsd.Editor" in sandbox, enabled)
+                if enabled:
+                    dependencies = set((build / "editor-dependencies").read_text().split(";"))
+                    self.assertEqual(dependencies, {"SkyUsd.Metadata", "SkyUsd.Builder"})
+                    builder = set((build / "builder-dependencies").read_text().split(";"))
+                    self.assertEqual(builder, {"SkyUsd.Metadata", "Content.Metadata", "Aurora.Metadata"})
+                else:
+                    self.assertFalse((build / "editor-dependencies").exists())
+
+    def test_usd_is_never_loaded_by_game_or_audit_runtime(self):
+        for filename in ("modules_game.json", "modules_asset_audit.json"):
+            with self.subTest(filename=filename):
+                entries = json.loads((ROOT / "configs" / filename).read_text())["modules"]
+                referenced = {entry["name"] for entry in entries} | {
+                    dependency for entry in entries for field in ("dependencies", "optionalDependencies")
+                    for dependency in entry.get(field, [])}
+                self.assertFalse(any(name.startswith("SkyUsd.") for name in referenced))
+        targets = json.loads((ROOT / "plugins/usd/plugin.json").read_text())["targets"]
+        consumers = {entry["name"]: set(entry.get("dependencies", [])) for entry in targets}
+        self.assertEqual(consumers["SkyUsd.Editor"], {"SandboxEditor"})
+        for name in ("SkyUsd.Metadata", "SkyUsd.Builder"):
+            self.assertEqual(consumers[name], {"SandboxEditor", "AssetTool"})
+
+    def test_usd_plugin_requires_editor_targets(self):
+        plugins = json.loads((ROOT / "plugins/plugins.json").read_text())["plugins"]
+        usd = next(plugin for plugin in plugins if plugin["name"] == "usd")
+        self.assertTrue(usd["requires_editor"])
+
     def test_asset_tool_static_inventory_excludes_legacy_dynamic_modules(self):
         for softbody, weather, particle in ((False, False, False), (True, False, False),
                                           (False, True, False), (False, True, True)):
@@ -109,8 +226,8 @@ sky_resolve_module_manifest(selected "${CMAKE_CURRENT_SOURCE_DIR}/manifest.json"
 set(SKY_DEVELOP ON)
 set(SKY_MODULE_PACKAGING static)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${{CMAKE_BINARY_DIR}}/bin")
-set_property(GLOBAL PROPERTY SKY_RUNTIME_BUILD_OPTIONS SKY_BUILD_AUDIO SKY_BUILD_JOLT SKY_BUILD_RECAST SKY_BUILD_TERRAIN SKY_BUILD_ANIMATION SKY_BUILD_PARTICLE SKY_BUILD_SOFTBODY SKY_BUILD_WEATHER SKY_BUILD_WEATHER_PARTICLE)
-foreach(option SKY_BUILD_AUDIO SKY_BUILD_JOLT SKY_BUILD_RECAST SKY_BUILD_TERRAIN SKY_BUILD_ANIMATION SKY_BUILD_PARTICLE SKY_BUILD_SOFTBODY SKY_BUILD_WEATHER SKY_BUILD_WEATHER_PARTICLE)
+set_property(GLOBAL PROPERTY SKY_RUNTIME_BUILD_OPTIONS SKY_BUILD_AUDIO SKY_BUILD_JOLT SKY_BUILD_RECAST SKY_BUILD_TERRAIN SKY_BUILD_ANIMATION SKY_BUILD_PARTICLE SKY_BUILD_SOFTBODY SKY_BUILD_WEATHER SKY_BUILD_WEATHER_PARTICLE SKY_BUILD_USD)
+foreach(option SKY_BUILD_AUDIO SKY_BUILD_JOLT SKY_BUILD_RECAST SKY_BUILD_TERRAIN SKY_BUILD_ANIMATION SKY_BUILD_PARTICLE SKY_BUILD_SOFTBODY SKY_BUILD_WEATHER SKY_BUILD_WEATHER_PARTICLE SKY_BUILD_USD)
     set(${{option}} OFF)
 endforeach()
 set(SKY_BUILD_SOFTBODY {"ON" if softbody else "OFF"})

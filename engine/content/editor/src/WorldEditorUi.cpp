@@ -31,7 +31,7 @@ namespace sky::editor {
             CreateConfigPanel(sky::ui::UITextSystem *text, const std::string &title, IWorldDocument *document) override
             {
                 auto panel = std::make_unique<Panel>(panels, text, title);
-                panel->SetDocument(document);
+                panel->SetDocument(document ? document->AsSceneDocument() : nullptr);
                 return panel;
             }
             std::unique_ptr<INewWorldDialog> CreateNewWorldDialog(sky::ui::UITextSystem *text) override
@@ -43,7 +43,7 @@ namespace sky::editor {
                 const auto found = panels->find(element);
                 if (found == panels->end())
                     return;
-                found->second->SetDocument(document);
+                found->second->SetDocument(document ? document->AsSceneDocument() : nullptr);
                 if (refresh)
                     found->second->RefreshDocument();
             }

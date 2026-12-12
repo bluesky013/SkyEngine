@@ -46,7 +46,7 @@ namespace sky::editor {
     class PreferencesDialog;
     class PreferencePageRegistry;
     class PreferencesPersistence;
-    class IWorldDocument;
+    class SceneDocument;
     class INewWorldDialog;
     class EditorAssetCatalog;
     class AssetBrowserPanel;
@@ -129,7 +129,7 @@ namespace sky::editor {
         // Project-level world configuration. The shell hosts the dialog over the
         // supplied world document.
         // Repeating the same pointer also notifies in-place document reloads.
-        void SetWorldDocument(IWorldDocument *document);
+        void SetWorldDocument(SceneDocument *document);
 
         // Project export presets (`export_presets.json`), edited by the reflected
         // "Export Presets" panel; `path` is where edits are persisted.
@@ -412,7 +412,7 @@ namespace sky::editor {
         SettingsTarget                          openedSettings;
         bool                                    preferencesOpen = false;
 
-        IWorldDocument                          *worldDocument   = nullptr;
+        SceneDocument                           *worldDocument   = nullptr;
         PlayState                                playState       = PlayState::Editing;
         INewWorldDialog                         *newWorldElement = nullptr;
         bool                                     newWorldOpen    = false;

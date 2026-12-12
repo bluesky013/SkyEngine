@@ -31,6 +31,13 @@ namespace sky::aurora::cook {
 
     void WriteMeshAsset(const CookedMesh &mesh, MeshAssetData &out)
     {
+        WriteMeshAssetHeader(mesh, out);
+        out.vertexData = mesh.vertexData;
+        out.indexData  = mesh.indexData;
+    }
+
+    void WriteMeshAssetHeader(const CookedMesh &mesh, MeshAssetData &out)
+    {
         out.clear();
         out.version = MeshAssetData::CURRENT_VERSION;
 
@@ -40,17 +47,15 @@ namespace sky::aurora::cook {
         out.indexType    = mesh.indexType;
         out.attributes   = mesh.attributes;
 
-        out.vertexData = mesh.vertexData;
-        out.indexData  = mesh.indexData;
-        out.subMeshes  = mesh.subMeshes;
-        out.bounds     = BoundingBoxSphere(mesh.bounds);
+        out.subMeshes = mesh.subMeshes;
+        out.bounds    = BoundingBoxSphere(mesh.bounds);
 
         out.skinInput    = mesh.skinInput;
         out.slotBounds   = mesh.slotBounds;
         out.vertexOffset = 0;
-        out.vertexSize   = out.vertexData.size();
+        out.vertexSize   = mesh.vertexData.size();
         out.indexOffset  = out.vertexSize;
-        out.indexSize    = out.indexData.size();
+        out.indexSize    = mesh.indexData.size();
     }
 
     void WriteSkeletonAsset(const CookMeshSource &source, SkeletonAssetData &out)

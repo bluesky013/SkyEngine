@@ -160,6 +160,10 @@ namespace sky::aurora {
 
             uint32_t blendCount = 0;
             ar.LoadValue(blendCount);
+            if (!ar.IsValid() || blendCount > MAX_COLOR_ATTACHMENTS) {
+                ar.Invalidate();
+                return;
+            }
             rs.blendStates.resize(blendCount);
             for (auto &blend : rs.blendStates) {
                 LoadBlendState(ar, blend);
@@ -460,7 +464,7 @@ namespace sky::aurora {
         for (const auto &technique : data.techniques) {
             if (technique.tag.empty() || !tags.insert(technique.tag).second || technique.program.vertex.relativePath.empty() ||
                 technique.program.fragment.relativePath.empty() || !technique.program.compute.relativePath.empty() ||
-                technique.aliases.size() > 1024) {
+                technique.aliases.size() > 1024 || technique.renderState.blendStates.size() > MAX_COLOR_ATTACHMENTS) {
                 error = "Material requires unique graphics techniques";
                 return false;
             }
@@ -498,6 +502,7 @@ namespace sky {
         using DataType                                   = sky::aurora::MaterialAssetData;
         static constexpr std::string_view ASSET_TYPE     = "AuroraMaterial";
         static constexpr SerializeType    SERIALIZE_TYPE = SerializeType::BIN;
+        static ProductStatus ValidateTransient(const DataType &, std::span<const uint8_t> bulk, std::vector<AssetProductReference> &references);
     };
 
 } // namespace sky

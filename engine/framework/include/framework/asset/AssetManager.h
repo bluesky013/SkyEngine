@@ -6,6 +6,7 @@
 
 #include <core/environment/Singleton.h>
 #include <core/file/FileSystem.h>
+#include <core/util/ImmutableBytes.h>
 
 #include <framework/asset/Asset.h>
 #include <framework/asset/AssetExecutor.h>
@@ -92,6 +93,8 @@ namespace sky {
             compressProducts = false;
         }
         void AddAssetProductBundle(AssetProductBundle *bundle);
+        // Reuses one tool bundle; an existing key must have the same writable native directory.
+        ProductStatus EnsureAssetProductBundle(const NativeFileSystemPtr &directory, const ProductBundleKey &key);
         // Whether a product for the uuid exists in a specific bundle.
         bool HasProduct(const Uuid &uuid, const ProductBundleKey &bundle) const;
         // Offline inspection validates the complete file without loading dependencies or scheduling cook.
@@ -113,6 +116,15 @@ namespace sky {
                                       const ProductBundleKey                             &bundleKey,
                                       const std::shared_ptr<const AssetPublicationGuard> &publication = {});
         AssetPtr      CreateBuildAsset(const Uuid &uuid, const Name &type) const;
+        // The caller exclusively owns fresh build inputs and keeps handler registrations stable for this synchronous call.
+        // Returned ready copies never enter the global cache or publish load events.
+        ProductStatus
+        AdmitTransientProducts(std::span<const AssetPtr> products, std::vector<AssetPtr> &out, AssetAdmissionStats *stats = nullptr) const;
+        // Copies and validates fresh owned bytes; an exact handler-owned metadata proof permits later bulk-only reuse.
+        ProductStatus SealTransientBulk(const AssetPtr &freshProduct, std::shared_ptr<const ImmutableAssetBulk> &out) const;
+        // Caller serializes access to the ready source; metadata/dependencies remain independent and streamed bulk is rejected.
+        // Reusing the UUID is only for an unchanged version; modified metadata or dependencies require a new UUID.
+        ProductStatus CloneBuildAsset(const AssetPtr &readyProduct, const Uuid &newId, AssetPtr &out) const;
 
         // Paths normalize lexically; invalid, missing or conflicting logical identities return an invalid UUID.
         Uuid ResolveProductPath(std::string_view path);
@@ -165,6 +177,11 @@ namespace sky {
         }
 
     private:
+        struct TransientAdmissionBatch;
+        ProductStatus        ValidateTransientBatch(std::span<const AssetPtr> products, TransientAdmissionBatch &batch) const;
+        static ProductStatus TopologicalTransientAdmission(TransientAdmissionBatch &batch);
+        static void          PublishTransientAdmission(TransientAdmissionBatch &batch, std::vector<AssetPtr> &out, AssetAdmissionStats *stats);
+
         Uuid                  FindProductPath(std::string_view canonical, bool &ambiguous);
         std::atomic<uint64_t> productChangeSerial{0};
         FileSystemPtr         workSpace;
@@ -176,8 +193,9 @@ namespace sky {
         IStreamArchivePtr ReadProductPayload(const IStreamArchivePtr &stream,
                                              const std::string       &codec,
                                              const AssetPtr          &asset,
-                                             uint64_t                *declaredBulkSize = nullptr) const;
-        IStreamArchivePtr PreparePayload(const IStreamArchivePtr &archive, const std::string &codec) const;
+                                             uint64_t                *declaredBulkSize = nullptr,
+                                             uint64_t                 maxBytes         = 256ULL * 1024 * 1024) const;
+        IStreamArchivePtr PreparePayload(const IStreamArchivePtr &archive, const std::string &codec, uint64_t maxBytes = 256ULL * 1024 * 1024) const;
         // Resolve an in-flight on-demand cook: refresh the index, deserialize or fail.
         void OnCookFinished(const AssetBuildResult &result);
         void CompleteCookMember(const AssetBuildResult &result);
@@ -208,6 +226,7 @@ namespace sky {
 
         std::unordered_map<Name, std::unique_ptr<AssetHandlerBase>> assetHandlers;
         std::vector<std::unique_ptr<AssetProductBundle>>            bundles;
+        std::unordered_map<ProductBundleKey, AssetProductBundle *>  toolBundles;
 
         // Per-bundle parsed product indexes (canonical logical path -> uuid).
         AssetIndexFileCache productIndices{"product.index", "path"};

@@ -180,7 +180,7 @@ namespace sky::editor {
         if (name.empty()) {
             return;
         }
-        const std::filesystem::path path   = std::filesystem::path(locationEdit.GetText()) / (name + ".world");
+        const std::filesystem::path path   = std::filesystem::path(locationEdit.GetText()) / (name + ".usda");
         const auto                  create = onCreate;
         Close();
         if (create) {
@@ -197,7 +197,7 @@ namespace sky::editor {
         const sky::ui::UIRect panel = layout->panel->GetBounds();
 
         PaintBackdrop(context);
-        skin.DrawPanel(context, panel, "New World", true);
+        skin.DrawPanel(context, panel, "New USD Scene", true);
 
         const auto label = [&](const char *text, int index) {
             uc::Text(context, text, th.fonts.label, layout->label[index]->GetBounds(), th.colors.textMuted, textSystem, uc::HAlign::Left,

@@ -4,8 +4,12 @@
 
 #include <content/editor/WorldDocument.h>
 
+#include <cmath>
+#include <core/logger/Logger.h>
+#include <editor/core/EditorCore.h>
 #include <editor/core/command/PropertyEditCommand.h>
 #include <editor/core/property/PropertyDescriptor.h>
+#include <framework/world/TransformComponent.h>
 
 #include <content/assets/WorldSource.h>
 #include <framework/serialization/JsonArchive.h>
@@ -18,6 +22,173 @@
 #include <sstream>
 
 namespace sky::editor {
+    class WorldTransformCommand final : public UndoCommand {
+    public:
+        WorldTransformCommand(WorldDocument &document, SceneTransformState expected, Transform after)
+            : UndoCommand("Transform object"), document(document), lifetime(document.GetEditLifetime()), expected(std::move(expected)), after(after)
+        {
+        }
+        void Do() override
+        {
+            TryDo();
+        }
+        void Undo() override
+        {
+            TryUndo();
+        }
+        bool TryDo() override
+        {
+            if (!Apply(expected.local, after, first)) {
+                return false;
+            }
+            first = false;
+            return true;
+        }
+        bool TryUndo() override
+        {
+            return Apply(after, expected.local, false);
+        }
+        std::function<void()> TakeCommittedNotification() override
+        {
+            return std::move(notification);
+        }
+
+    private:
+        bool Apply(const Transform &before, const Transform &value, bool initial)
+        {
+            SceneTransformState current;
+            if (lifetime.expired() || !document.ReadTransform(expected.entity, current) || current.incarnation != expected.incarnation ||
+                current.parent != expected.parent || !SameSceneTransform(current.parentWorld, expected.parentWorld) ||
+                !SameSceneTransform(current.local, before) || (initial && current.revision != expected.revision)) {
+                LOG_E("Viewport", "Cannot apply transform history: target %s or its editing context is unavailable",
+                      expected.entity.ToString().c_str());
+                return false;
+            }
+            auto                  updates   = std::make_shared<PreparedTransformUpdates>();
+            std::function<void()> completed = [updates, alive = lifetime] {
+                if (!alive.expired())
+                    updates->Notify();
+            };
+            if (!document.ApplyTransformEdit(current, value, *updates))
+                return false;
+            notification = std::move(completed);
+            return true;
+        }
+        WorldDocument        &document;
+        std::weak_ptr<void>   lifetime;
+        SceneTransformState   expected;
+        Transform             after;
+        bool                  first = true;
+        std::function<void()> notification;
+    };
+
+    namespace {
+        bool FiniteTransform(const Transform &value)
+        {
+            for (size_t i = 0; i < 3; ++i) {
+                if (!std::isfinite(value.translation[i]) || !std::isfinite(value.scale[i])) {
+                    return false;
+                }
+            }
+            for (const auto component : value.rotation.v) {
+                if (!std::isfinite(component)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    } // namespace
+
+    bool WorldDocument::CanEditTransform(const Uuid &entity, SceneTransformOperation operation) const
+    {
+        if (IsReadOnly() || (operation != SceneTransformOperation::TRANSLATE && operation != SceneTransformOperation::ROTATE &&
+                             operation != SceneTransformOperation::SCALE)) {
+            return false;
+        }
+        SceneTransformState state;
+        return ReadTransform(entity, state);
+    }
+    UndoCommandPtr WorldDocument::MakeTransformCommand(const SceneTransformState &expected, const Transform &after)
+    {
+        if (!RequireEditable())
+            return {};
+        if (!FiniteTransform(after) || !IsTransformPreviewCurrent(expected, expected.local)) {
+            return {};
+        }
+        return std::make_unique<WorldTransformCommand>(*this, expected, after);
+    }
+    UndoCommandPtr WorldDocument::MakeClearTransformCommand(const SceneTransformState &expected)
+    {
+        return MakeClearTransformCommand(expected, SceneTransformOperation::TRANSLATE);
+    }
+    UndoCommandPtr WorldDocument::MakeClearTransformCommand(const SceneTransformState &, SceneTransformOperation operation)
+    {
+        if (!RequireEditable())
+            return {};
+        switch (operation) {
+        case SceneTransformOperation::TRANSLATE:
+        case SceneTransformOperation::ROTATE:
+        case SceneTransformOperation::SCALE: lastError = "Clear Opinion is unsupported for a legacy World; it has no authored layer opinions"; break;
+        default: lastError = "Unsupported transform operation"; break;
+        }
+        return {};
+    }
+    bool WorldDocument::IsTransformPreviewCurrent(const SceneTransformState &expected, const Transform &lastRequested) const
+    {
+        SceneTransformState current;
+        return ReadTransform(expected.entity, current) && current.incarnation == expected.incarnation && current.parent == expected.parent &&
+               current.revision == expected.revision && SameSceneTransform(current.parentWorld, expected.parentWorld) &&
+               SameSceneTransform(current.local, lastRequested);
+    }
+    bool WorldDocument::PreviewTransform(const SceneTransformState &expected, const Transform &value)
+    {
+        if (!RequireEditable())
+            return false;
+        SceneTransformState current;
+        if (!FiniteTransform(value) || !ReadTransform(expected.entity, current) || current.incarnation != expected.incarnation ||
+            current.parent != expected.parent || current.revision != expected.revision ||
+            !SameSceneTransform(current.parentWorld, expected.parentWorld)) {
+            return false;
+        }
+        const TransformUpdate    update{world->GetActorByUuid(expected.entity)->GetComponent<TransformComponent>(), value};
+        PreparedTransformUpdates updates;
+        if (!PreparedTransformUpdates::Prepare(std::span(&update, 1), updates, lastError))
+            return false;
+        updates.Commit();
+        updates.Notify();
+        return true;
+    }
+    bool WorldDocument::CancelTransformPreview(const SceneTransformState &expected, const Transform &lastRequested)
+    {
+        if (!RequireEditable())
+            return false;
+        if (!IsTransformPreviewCurrent(expected, lastRequested) || !FiniteTransform(expected.local)) {
+            return false;
+        }
+        const TransformUpdate    update{world->GetActorByUuid(expected.entity)->GetComponent<TransformComponent>(), expected.local};
+        PreparedTransformUpdates updates;
+        if (!PreparedTransformUpdates::Prepare(std::span(&update, 1), updates, lastError))
+            return false;
+        updates.Commit();
+        updates.Notify();
+        return true;
+    }
+    bool WorldDocument::ApplyTransformEdit(const SceneTransformState &expected, const Transform &value, PreparedTransformUpdates &updates)
+    {
+        if (!RequireEditable())
+            return false;
+        if (!IsTransformPreviewCurrent(expected, expected.local) || !FiniteTransform(value) || editRevision == UINT64_MAX) {
+            return false;
+        }
+        const TransformUpdate update{world->GetActorByUuid(expected.entity)->GetComponent<TransformComponent>(), value};
+        if (!PreparedTransformUpdates::Prepare(std::span(&update, 1), updates, lastError))
+            return false;
+        updates.Commit();
+        ++editRevision;
+        MarkDirty();
+        return true;
+    }
+
     namespace {
         class ConfigEditCommand final : public PropertyEditCommand {
         public:
@@ -82,13 +253,25 @@ namespace sky::editor {
         };
     } // namespace
 
-    WorldDocument::WorldDocument(std::string path) : IWorldDocument(std::move(path))
+    WorldDocument::WorldDocument(std::string path, Access access) : SceneDocument(std::move(path)), access(access)
     {
         world = sky::World::CreateWorld();
         world->Init();
     }
 
     WorldDocument::~WorldDocument() = default;
+
+    bool WorldDocument::IsReadOnly() const
+    {
+        return access != Access::LEGACY_EDITABLE;
+    }
+    bool WorldDocument::RequireEditable()
+    {
+        if (!IsReadOnly())
+            return true;
+        lastError = "Legacy World documents are read-only; import into USD to edit or save";
+        return false;
+    }
 
     bool WorldDocument::Load()
     {
@@ -109,7 +292,8 @@ namespace sky::editor {
         }
         world = std::move(candidate);
         ++configRevision;
-        editLifetime = std::make_shared<int>(0);
+        InvalidateEditLifetime();
+        ++editRevision;
         lastError.clear();
         ClearDirty();
         return true;
@@ -117,6 +301,8 @@ namespace sky::editor {
 
     bool WorldDocument::Save()
     {
+        if (!RequireEditable())
+            return false;
         const sky::FilePath filePath(GetPath());
         sky::NativeFile     file(filePath);
         auto                archive = file.WriteAsArchive();
@@ -138,6 +324,8 @@ namespace sky::editor {
 
     bool WorldDocument::SetSubSystemEnabled(const std::string &name, bool enabled)
     {
+        if (!RequireEditable())
+            return false;
         sky::WorldDesc *desc = world->GetMutableWorldDesc();
         for (auto &entry : desc->subSystems) {
             if (entry.name == name.c_str()) {
@@ -160,6 +348,8 @@ namespace sky::editor {
 
     bool WorldDocument::RemoveSubSystem(const std::string &name)
     {
+        if (!RequireEditable())
+            return false;
         if (std::erase_if(world->GetMutableWorldDesc()->subSystems, [&](const auto &entry) { return entry.name == name.c_str(); }) == 0)
             return false;
         ++configRevision;
@@ -167,6 +357,13 @@ namespace sky::editor {
         return true;
     }
 
+    std::vector<std::string> WorldDocument::GetSubSystemNames() const
+    {
+        std::vector<std::string> result;
+        for (const auto &name : WorldSubSystemRegistry::Get().GetNames())
+            result.emplace_back(name.GetStr());
+        return result;
+    }
     bool WorldDocument::IsSubSystemEnabled(const std::string &name, bool &enabled) const
     {
         const sky::WorldDesc *desc = world->GetWorldDesc();
@@ -217,9 +414,11 @@ namespace sky::editor {
 
     Any *WorldDocument::EnsureSubSystemConfig(const std::string &name)
     {
+        if (!RequireEditable())
+            return nullptr;
         const Name                             key(name.c_str());
         const sky::WorldSubSystemRegistration *reg = sky::WorldSubSystemRegistry::Get().GetRegistration(key);
-        if (reg == nullptr) {
+        if (reg == nullptr || reg->configType == nullptr) {
             return nullptr;
         }
 
@@ -249,6 +448,8 @@ namespace sky::editor {
 
     UndoCommandPtr WorldDocument::MakeConfigEditCommand(const std::string &name, const PropertyDescriptor &property, Any value)
     {
+        if (!RequireEditable())
+            return {};
         const auto *member       = property.GetMember();
         const auto *registration = WorldSubSystemRegistry::Get().GetRegistration(Name(name.c_str()));
         if (!member || !registration || !registration->configType)
@@ -257,7 +458,7 @@ namespace sky::editor {
         const auto *node = GetTypeNode(type);
         if (!node || std::none_of(node->members.begin(), node->members.end(), [&](const auto &field) { return &field.second == member; }))
             return {};
-        const std::weak_ptr<void> lifetime = editLifetime;
+        const std::weak_ptr<void> lifetime = GetEditLifetime();
         auto                      resolve  = [lifetime, world = world, name, type]() -> void                       *{
             if (lifetime.expired())
                 return nullptr;
@@ -272,9 +473,11 @@ namespace sky::editor {
 
     UndoCommandPtr WorldDocument::MakeSubSystemEnabledCommand(const std::string &name, bool enabled)
     {
+        if (!RequireEditable())
+            return {};
         if (!WorldSubSystemRegistry::Get().IsRegistered(Name(name.c_str())))
             return {};
-        return std::make_unique<SubSystemEnabledCommand>(*this, editLifetime, name, enabled);
+        return std::make_unique<SubSystemEnabledCommand>(*this, GetEditLifetime(), name, enabled);
     }
 
 } // namespace sky::editor

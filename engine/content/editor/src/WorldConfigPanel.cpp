@@ -11,7 +11,6 @@
 #include <ui/text/UITextSystem.h>
 
 #include <framework/serialization/SerializationContext.h>
-#include <framework/world/WorldSubSystemRegistry.h>
 
 #include <algorithm>
 #include <string>
@@ -24,9 +23,13 @@ namespace sky::editor {
     namespace uc = uidraw;
 
     namespace {
-        std::vector<Name> RegistryNames()
+        std::vector<Name> DocumentNames(const SceneDocument *document)
         {
-            return WorldSubSystemRegistry::Get().GetNames();
+            std::vector<Name> result;
+            if (document)
+                for (const auto &name : document->GetSubSystemNames())
+                    result.emplace_back(name.c_str());
+            return result;
         }
     } // namespace
 
@@ -56,13 +59,6 @@ namespace sky::editor {
         list->SetLayoutVolatile(false);
         layout->list = layout->body->Add(std::move(list), {DockSide::Left});
         formView     = static_cast<ReflectedFormView *>(layout->body->Add(std::make_unique<ReflectedFormView>(text, "")));
-        // Edits to a subsystem's config mark the world document dirty so the
-        // title/status show the unsaved marker and Save persists them.
-        formView->SetOnEdited([this]() {
-            if (lastDocument != nullptr) {
-                lastDocument->MarkDirty();
-            }
-        });
         SynchronizeDocument();
     }
 
@@ -94,8 +90,10 @@ namespace sky::editor {
         MarkPaintDirty();
     }
 
-    void WorldConfigPanel::SetDocument(IWorldDocument *document)
+    void WorldConfigPanel::SetDocument(SceneDocument *document)
     {
+        if (document && !document->AllowsWorldConfiguration())
+            document = nullptr;
         const bool changed = providerMode || lastDocument != document;
         providerMode       = false;
         SetLayoutVolatile(false);
@@ -143,7 +141,9 @@ namespace sky::editor {
 
     void WorldConfigPanel::SynchronizeDocument()
     {
-        IWorldDocument *document = providerMode ? (documentProvider ? documentProvider() : nullptr) : lastDocument;
+        SceneDocument *document = providerMode ? (documentProvider ? documentProvider() : nullptr) : lastDocument;
+        if (document && !document->AllowsWorldConfiguration())
+            document = nullptr;
         if (lastDocument != document) {
             lastDocument = document;
             selected     = 0;
@@ -203,7 +203,7 @@ namespace sky::editor {
         if (!list.Contains(x, y)) {
             return -1;
         }
-        const std::vector<Name> names = RegistryNames();
+        const std::vector<Name> names = DocumentNames(lastDocument);
         for (int i = 0; i < static_cast<int>(names.size()); ++i) {
             if (RowRect(i).Contains(x, y)) {
                 return i;
@@ -229,15 +229,17 @@ namespace sky::editor {
 
     void WorldConfigPanel::ToggleEnabled(int index)
     {
-        IWorldDocument *doc = lastDocument;
+        SceneDocument *doc = lastDocument;
         if (doc == nullptr) {
             return;
         }
-        const std::vector<Name> names = RegistryNames();
+        const std::vector<Name> names = DocumentNames(lastDocument);
         if (index < 0 || index >= static_cast<int>(names.size())) {
             return;
         }
         const std::string name(names[static_cast<std::size_t>(index)].GetStr());
+        if (!doc->CanEditWorldConfiguration(name))
+            return;
 
         // The current config is live here. Restore its preview and detach
         // before appending subsystem storage can invalidate its address.
@@ -248,8 +250,9 @@ namespace sky::editor {
 
         bool flag = false;
         doc->IsSubSystemEnabled(name, flag);
-        EditorCore::GetCommandService().Execute(doc->MakeSubSystemEnabledCommand(name, !flag));
-        Rebind();
+        const auto submitted = EditorCore::GetCommandService().RequestExecute(doc->MakeSubSystemEnabledCommand(name, !flag));
+        if (submitted != CommandSubmission::QUEUED)
+            Rebind();
         MarkPaintDirty();
     }
 
@@ -259,14 +262,14 @@ namespace sky::editor {
             return;
         }
         // No world open: the panel shows an empty state, never fabricated defaults.
-        IWorldDocument *doc = lastDocument;
-        formView->SetVisible(doc != nullptr && !RegistryNames().empty());
+        SceneDocument *doc = lastDocument;
+        formView->SetVisible(doc != nullptr && !DocumentNames(lastDocument).empty());
         if (doc == nullptr) {
             formView->Bind(PropertyObject{});
             return;
         }
 
-        const std::vector<Name> names = RegistryNames();
+        const std::vector<Name> names = DocumentNames(lastDocument);
         if (names.empty()) {
             formView->Bind(PropertyObject{});
             return;
@@ -275,22 +278,20 @@ namespace sky::editor {
             selected = 0;
         }
 
-        const Name                             name = names[static_cast<std::size_t>(selected)];
-        const sky::WorldSubSystemRegistration *reg  = WorldSubSystemRegistry::Get().GetRegistration(name);
-        if (reg == nullptr || reg->configType == nullptr) {
-            formView->Bind(PropertyObject{});
-            return;
-        }
-
+        const Name      name   = names[static_cast<std::size_t>(selected)];
         Any            *config = doc->EnsureSubSystemConfig(std::string(name.GetStr()));
         const TypeNode *node   = (config != nullptr) ? GetTypeNode(*config) : nullptr;
         if (node == nullptr) {
             formView->Bind(PropertyObject{});
             return;
         }
+        const auto lifetime = doc->GetLifetime();
+        formView->Form().SetEditPermission([doc, lifetime, key = std::string(name.GetStr())](const PropertyDescriptor &property) {
+            return !lifetime.expired() && doc->CanEditConfigProperty(key, property);
+        });
         formView->Bind(PropertyObject{config->Data(), node});
-        formView->Form().SetEditCommandFactory([doc, key = std::string(name.GetStr())](const PropertyDescriptor &property, Any value) {
-            return doc->MakeConfigEditCommand(key, property, std::move(value));
+        formView->Form().SetEditCommandFactory([doc, lifetime, key = std::string(name.GetStr())](const PropertyDescriptor &property, Any value) {
+            return lifetime.expired() ? UndoCommandPtr{} : doc->MakeConfigEditCommand(key, property, std::move(value));
         });
     }
 
@@ -305,7 +306,7 @@ namespace sky::editor {
         skin.DrawPanel(context, GetBounds(), title + " (applies on next Play)", titleVisible);
         const sky::ui::UIRect content = layout->body->GetBounds();
         const UiTheme        &th      = skin.Theme();
-        IWorldDocument       *doc     = lastDocument;
+        SceneDocument        *doc     = lastDocument;
 
         // Empty state before any world is opened: no fabricated config values.
         if (doc == nullptr) {
@@ -317,7 +318,7 @@ namespace sky::editor {
 
         const sky::ui::UIRect list = layout->list->GetBounds();
         context.PushClip(list);
-        const std::vector<Name> names = RegistryNames();
+        const std::vector<Name> names = DocumentNames(lastDocument);
 
         uc::Fill(context, list, th.colors.section);
         uc::HLine(context, list.right, list.right, list.bottom, th.colors.border);
@@ -344,7 +345,7 @@ namespace sky::editor {
             return sky::ui::UIEventResult::UNHANDLED;
         }
         SynchronizeLayout();
-        IWorldDocument *doc = lastDocument;
+        SceneDocument *doc = lastDocument;
         if (doc == nullptr) {
             return sky::ui::UIEventResult::UNHANDLED; // empty state: no interactive rows
         }

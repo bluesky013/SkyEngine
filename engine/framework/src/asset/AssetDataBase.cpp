@@ -1360,6 +1360,10 @@ namespace sky {
             }
             auto &paths = std::get<std::vector<FilePath>>(scanned);
             for (auto &path : paths) {
+                if (const auto *builder = AssetBuilderManager::Get()->QueryBuilder(path.Extension());
+                    builder != nullptr && !builder->IsPrimarySource(fs, path)) {
+                    continue;
+                }
                 files.emplace_back(mountInfos[index].id, std::move(path));
             }
         }

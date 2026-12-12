@@ -47,8 +47,19 @@ namespace sky {
             if (!valid) {
                 return;
             }
-            v.resize(length, 0);
-            LoadValue(v.data(), length);
+            auto &stream = archive.GetStream();
+            const auto position = stream.tellg();
+            stream.seekg(0, std::ios::end);
+            const auto end = stream.tellg();
+            stream.seekg(position);
+            if (!stream || position < 0 || end < position || static_cast<uint64_t>(end - position) < length) {
+                valid = false;
+                return;
+            }
+            std::string candidate(length, '\0');
+            LoadValue(candidate.data(), length);
+            if (valid)
+                v = std::move(candidate);
         }
 
         void LoadObject(void *ptr, const Uuid &id);

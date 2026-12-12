@@ -151,6 +151,68 @@ def append_program(program, targets, available, entries, environments):
     return ''
 
 
+def append_material(material, path, targets, available, entries, environments):
+    if (not isinstance(material, dict) or not isinstance(material.get('techniques', []), list)
+            or any(not isinstance(technique, dict) for technique in material.get('techniques', []))
+            or not isinstance(material.get('properties', []), list)
+            or any(not isinstance(prop, dict) for prop in material.get('properties', []))):
+        return f'Invalid material techniques or properties: {path}'
+    for technique in material.get('techniques', []):
+        program = technique.get('program', {})
+        if not isinstance(program, dict) or 'vertex' not in program or 'fragment' not in program or 'compute' in program:
+            return f'Invalid material technique; explicit vertex/fragment program required: {path}'
+        if not isinstance(program.get('variant', {}), dict):
+            return f'Invalid material program variant: {path}'
+        variant_keys = set()
+        complete_schema = True
+        stage_declarations = {}
+        for stage in ('vertex', 'fragment'):
+            shader = program[stage]
+            if (not isinstance(shader, dict) or not isinstance(shader.get('relativePath', ''), str)
+                    or not isinstance(shader.get('entry', ''), str)):
+                return f'Invalid material shader reference: {path}'
+            raw = available.get(shader.get('relativePath', '') + '.json')
+            complete_schema = complete_schema and bool(raw)
+            if raw:
+                metadata = json.loads(raw)
+                vertex_keys = {entry['name'] for entry in metadata.get('vertex', [])}
+                declarations = {entry['key']: entry for entry in metadata.get('variants', [])
+                                if entry.get('domain', 'shader') == 'shader' and entry['key'] not in vertex_keys}
+                stage_declarations[stage] = declarations
+                variant_keys.update(declarations)
+        if complete_schema and set(program.get('variant', {})) - variant_keys:
+            return f'{path}: Material program contains an unknown or non-Shader option'
+        for stage in ('vertex', 'fragment'):
+            shader = program[stage]
+            variant = dict(program.get('variant', {}))
+            if stage in stage_declarations:
+                declarations = stage_declarations[stage]
+                variant = {name: value for name, value in variant.items() if name in declarations}
+                for prop in material.get('properties', []):
+                    name = prop.get('name')
+                    if name not in declarations:
+                        continue
+                    if name in variant:
+                        return f'{path}: duplicate Material option {name}'
+                    value = prop.get('value', {})
+                    scalar_type = {'bool': 2, 'int32': 1, 'uint32': 0}.get(declarations[name].get('type', 'uint32'))
+                    expected_index = {0: 6, 1: 5, 2: 7}.get(scalar_type)
+                    if not isinstance(value, dict) or value.get('index') != expected_index or 'value' not in value:
+                        return f'{path}: Material option has an incompatible value type: {name}'
+                    raw = value['value']
+                    if ((scalar_type == 2 and type(raw) is not bool) or
+                            (scalar_type != 2 and (type(raw) is not int or
+                             not (-0x80000000 if scalar_type == 1 else 0) <= raw <= (0x7fffffff if scalar_type == 1 else 0xffffffff)))):
+                        return f'{path}: Material option is out of range: {name}'
+                    variant[name] = {'type': scalar_type, 'value': int(raw) & 0xffffffff}
+            request = {'path': shader.get('relativePath', ''), 'entries': [
+                {'stage': stage, 'name': shader.get('entry', '')}], 'variants': [variant]}
+            error = append_program(request, targets, available, entries, environments)
+            if error:
+                return f'{path}: {error}'
+    return ''
+
+
 def project_requirements(project, configs, targets, bundles, available, environments):
     entries = {}
     for config in configs:
@@ -179,59 +241,9 @@ def project_requirements(project, configs, targets, bundles, available, environm
         material = json.loads(path.read_text(encoding='utf-8'))
         if material.get('bundle', 'common') not in bundles:
             continue
-        for technique in material.get('techniques', []):
-            program = technique.get('program', {})
-            if not isinstance(program, dict) or 'vertex' not in program or 'fragment' not in program or 'compute' in program:
-                return None, f'Invalid material technique; explicit vertex/fragment program required: {path}'
-            variant_keys = set()
-            complete_schema = True
-            for stage in ('vertex', 'fragment'):
-                shader = program[stage]
-                if not isinstance(shader, dict):
-                    return None, f'Invalid material shader reference: {path}'
-                raw = available.get(shader.get('relativePath', '') + '.json')
-                complete_schema = complete_schema and bool(raw)
-                if raw:
-                    metadata = json.loads(raw)
-                    vertex_keys = {entry['name'] for entry in metadata.get('vertex', [])}
-                    variant_keys.update(entry['key'] for entry in metadata.get('variants', [])
-                                        if entry.get('domain', 'shader') == 'shader' and entry['key'] not in vertex_keys)
-            if complete_schema and set(program.get('variant', {})) - variant_keys:
-                return None, f'{path}: Material program contains an unknown or non-Shader option'
-            for stage in ('vertex', 'fragment'):
-                shader = program[stage]
-                if not isinstance(shader, dict):
-                    return None, f'Invalid material shader reference: {path}'
-                variant = dict(program.get('variant', {}))
-                companion_bytes = available.get(shader.get('relativePath', '') + '.json')
-                if companion_bytes:
-                    companion = json.loads(companion_bytes)
-                    vertex_keys = {entry['name'] for entry in companion.get('vertex', [])}
-                    declarations = {entry['key']: entry for entry in companion.get('variants', [])
-                                    if entry.get('domain', 'shader') == 'shader' and entry['key'] not in vertex_keys}
-                    variant = {name: value for name, value in variant.items() if name in declarations}
-                    for prop in material.get('properties', []):
-                        name = prop.get('name')
-                        if name not in declarations:
-                            continue
-                        if name in variant:
-                            return None, f'{path}: duplicate Material option {name}'
-                        value = prop.get('value', {})
-                        scalar_type = {'bool': 2, 'int32': 1, 'uint32': 0}.get(declarations[name].get('type', 'uint32'))
-                        expected_index = {0: 6, 1: 5, 2: 7}.get(scalar_type)
-                        if not isinstance(value, dict) or value.get('index') != expected_index or 'value' not in value:
-                            return None, f'{path}: Material option has an incompatible value type: {name}'
-                        raw = value['value']
-                        if ((scalar_type == 2 and type(raw) is not bool) or
-                                (scalar_type != 2 and (type(raw) is not int or
-                                 not (-0x80000000 if scalar_type == 1 else 0) <= raw <= (0x7fffffff if scalar_type == 1 else 0xffffffff)))):
-                            return None, f'{path}: Material option is out of range: {name}'
-                        variant[name] = {'type': scalar_type, 'value': int(raw) & 0xffffffff}
-                request = {'path': shader.get('relativePath', ''), 'entries': [
-                    {'stage': stage, 'name': shader.get('entry', '')}], 'variants': [variant]}
-                error = append_program(request, targets, available, entries, environments)
-                if error:
-                    return None, f'{path}: {error}'
+        error = append_material(material, path, targets, available, entries, environments)
+        if error:
+            return None, error
     return {'formatVersion': USAGE_FORMAT, 'entries': [entries[key] for key in sorted(entries)]}, ''
 
 

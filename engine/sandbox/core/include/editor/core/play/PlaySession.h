@@ -22,6 +22,10 @@ namespace sky::editor {
     // ticked or mutated. UI-free so it can live in the editor core and be tested.
     class PlaySession {
     public:
+        PlaySession() = default;
+        ~PlaySession();
+        PlaySession(const PlaySession &)            = delete;
+        PlaySession &operator=(const PlaySession &) = delete;
         // Creates a fresh runtime world (the host wires this to
         // WorldDocument::CreatePlayWorld). Returns null when no world is available.
         using WorldFactory = std::function<sky::WorldPtr()>;

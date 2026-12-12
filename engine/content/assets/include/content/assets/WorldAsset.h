@@ -1,9 +1,11 @@
 #pragma once
 
 #include <framework/asset/Asset.h>
+#include <framework/serialization/Any.h>
 #include <framework/world/World.h>
 
 #include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -11,6 +13,52 @@
 namespace sky {
     class SerializationContext;
     void RegisterWorldAssets(SerializationContext *context);
+
+    struct WorldCookComponent {
+        Uuid componentType;
+        Any  persistentData;
+    };
+
+    struct WorldComponentField {
+        std::string          name;
+        std::vector<uint8_t> value;
+    };
+
+    inline constexpr std::string_view WORLD_COMPONENT_FIELD_CODEC = "sky-world-value-v1";
+
+    // Missing fields retain the registered default; decoding never constructs a runtime component.
+    bool EncodeWorldComponentField(const WorldCookComponent &, std::string_view member, std::vector<uint8_t> &out, std::string &error);
+    bool DecodeWorldComponentFields(
+        const Uuid &componentType, const Uuid &dataType, std::span<const WorldComponentField> fields, WorldCookComponent &out, std::string &error);
+
+    struct WorldCookActor {
+        Uuid                            uuid;
+        std::string                     name;
+        std::vector<WorldCookComponent> components;
+    };
+
+    struct WorldCookSubSystem {
+        std::string name;
+        bool        enabled = true;
+        Any         config;
+    };
+
+    // Strict metadata-only admission requires a validator and a zero-reference collector, including disabled configs.
+    ProductStatus ValidateWorldConfig(const WorldCookSubSystem &);
+    bool          EncodeWorldConfigField(const WorldCookSubSystem &, std::string_view member, std::vector<uint8_t> &out, std::string &error);
+    bool          DecodeWorldConfigFields(const std::string                   &name,
+                                          const Uuid                          &dataType,
+                                          bool                                 enabled,
+                                          std::span<const WorldComponentField> fields,
+                                          WorldCookSubSystem                  &out,
+                                          std::string                         &error);
+
+    // Owned process-local values; callers provide explicit product references without runtime components.
+    struct WorldCookInput {
+        std::vector<WorldCookActor>          actors;
+        std::vector<WorldCookSubSystem>      subSystems;
+        std::vector<ComponentAssetReference> roots;
+    };
 
     struct WorldComponentAsset {
         Uuid                 componentType;
@@ -64,7 +112,10 @@ namespace sky {
     };
 
     bool CookWorldJson(IStreamArchive &source, WorldAssetData &out, std::string &error);
+    bool CookWorldData(const WorldCookInput &source, WorldAssetData &out, std::string &error);
+    bool DecodeWorldData(const WorldAssetData &source, WorldCookInput &out, std::string &error);
     bool CaptureWorldAsset(const World &world, WorldAssetData &out, std::string &error);
+    bool CaptureWorldAsset(const World &world, std::span<const Uuid> actorIds, WorldAssetData &out, std::string &error);
     // Publishes only a validated candidate; subsystems attach before actor component hooks.
     bool InstantiateWorldAsset(const WorldAssetData &data, WorldPtr &out, std::string &error);
 
@@ -73,5 +124,6 @@ namespace sky {
         using DataType                                   = WorldAssetData;
         static constexpr std::string_view ASSET_TYPE     = "World";
         static constexpr SerializeType    SERIALIZE_TYPE = SerializeType::BIN;
+        static ProductStatus ValidateTransient(const DataType &data, std::span<const uint8_t> bulk, std::vector<AssetProductReference> &references);
     };
 } // namespace sky

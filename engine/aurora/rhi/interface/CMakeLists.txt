@@ -9,6 +9,15 @@ target_include_directories(Aurora.RHI.Interface INTERFACE
 target_link_libraries(Aurora.RHI.Interface INTERFACE Core)
 install(TARGETS Aurora.RHI.Interface EXPORT SkyEngineExport)
 
+set(RHI_DATA_SRC ${CMAKE_CURRENT_SOURCE_DIR}/src/Core.cpp)
+list(REMOVE_ITEM SRC_FILES ${RHI_DATA_SRC})
+sky_add_library(TARGET Aurora.RHI.Data.Static STATIC
+    SOURCES ${RHI_DATA_SRC}
+    PUBLIC_INC include
+    LINK_LIBS Aurora.RHI.Interface
+    INSTALL_DIR include
+)
+
 sky_add_library(TARGET Aurora.RHI.Static STATIC
     SOURCES
         ${SRC_FILES}
@@ -19,6 +28,7 @@ sky_add_library(TARGET Aurora.RHI.Static STATIC
         include
     LINK_LIBS
         Aurora.RHI.Interface
+        Aurora.RHI.Data.Static
     INSTALL_DIR
         include
 )

@@ -54,7 +54,7 @@ namespace {
             EditorActionRegistry::Get()->Clear();
             EditorScopeStack::Get()->Clear();
         }
-        WorldDocument                       document{""};
+        WorldDocument                       document{"", WorldDocument::Access::LEGACY_EDITABLE};
         SelectionService                    selection;
         CommandService                      commands;
         PropertyChangeNotifier              changes;
@@ -304,6 +304,8 @@ TEST_F(SceneViewportTest, CustomDrawingPickingCancellationAndOutsideRelease)
     viewport.OnPointerEvent(Pointer(ui::UIPointerAction::DOWN, 150, 120));
     ASSERT_TRUE(controller->HasGesture());
     viewport.OnPointerEvent(Pointer(ui::UIPointerAction::MOVE, 170, 120));
+    EXPECT_EQ(actor->GetComponent<TransformComponent>()->GetLocalTranslation().x, 0);
+    controller->Tick(0);
     EXPECT_GT(actor->GetComponent<TransformComponent>()->GetLocalTranslation().x, 0);
     viewport.OnPointerCancel(1);
     EXPECT_TRUE(controller->HasGesture());
@@ -312,6 +314,9 @@ TEST_F(SceneViewportTest, CustomDrawingPickingCancellationAndOutsideRelease)
     EXPECT_EQ(actor->GetComponent<TransformComponent>()->GetLocalTranslation().x, 0);
     viewport.OnPointerEvent(Pointer(ui::UIPointerAction::DOWN, 150, 120));
     viewport.OnPointerEvent(Pointer(ui::UIPointerAction::UP, 1000, 120));
+    EXPECT_TRUE(controller->HasPendingRelease());
+    EXPECT_EQ(commands.GetUndoCount(), 0u);
+    controller->Tick(0);
     EXPECT_EQ(commands.GetUndoCount(), 1u);
     EXPECT_FALSE(controller->HasGesture());
     ASSERT_TRUE(commands.Undo());
@@ -401,8 +406,15 @@ TEST_F(SceneViewportTest, MixedButtonsRetainCaptureUntilOwnerReleaseOnMainAndFlo
             EXPECT_TRUE(shell.HasPointerCapture(surface));
             route(ui::UIPointerAction::MOVE, x + 30, y, owner);
             route(ui::UIPointerAction::UP, -20, -20, owner);
-            EXPECT_FALSE(controller->HasGesture());
             EXPECT_FALSE(shell.HasPointerCapture(surface));
+            if (owner == 0) {
+                EXPECT_TRUE(controller->HasPendingRelease());
+                EXPECT_EQ(commands.GetUndoCount(), 0u);
+            } else {
+                EXPECT_FALSE(controller->HasGesture());
+            }
+            controller->Tick(0);
+            EXPECT_FALSE(controller->HasGesture());
             const auto yaw      = controller->camera.yaw;
             const auto position = controller->camera.position;
             route(ui::UIPointerAction::MOVE, x + 50, y + 50, 0);
@@ -466,6 +478,7 @@ TEST_F(SceneViewportTest, MainAndFloatingShortcutsRespectFocusAndNavigation)
     shell.DispatchPointer(Pointer(ui::UIPointerAction::DOWN, x, y));
     shell.DispatchPointer(Pointer(ui::UIPointerAction::UP, x, y));
     ASSERT_TRUE(shell.IsPanelInputActive("viewport"));
+    controller->Tick(0);
     shell.DispatchKey(key);
     EXPECT_EQ(invoked, 1);
     shell.DispatchPointer(Pointer(ui::UIPointerAction::DOWN, x, y, 1));
@@ -473,7 +486,11 @@ TEST_F(SceneViewportTest, MainAndFloatingShortcutsRespectFocusAndNavigation)
     controller->Tick(1);
     EXPECT_EQ(invoked, 1);
     EXPECT_LT(controller->camera.position.z, 5);
-    controller->Cancel();
+    shell.DispatchPointer(Pointer(ui::UIPointerAction::UP, x, y, 1));
+    EXPECT_FALSE(controller->IsNavigating());
+    const auto stopped = controller->camera.position;
+    controller->Tick(1);
+    EXPECT_LT((controller->camera.position - stopped).Length(), 1.e-6f);
     shell.ResetInput();
     EXPECT_TRUE(ActionBarBuilder::MatchAccelerator(key).empty());
     FloatingPanel floating;
@@ -488,6 +505,7 @@ TEST_F(SceneViewportTest, MainAndFloatingShortcutsRespectFocusAndNavigation)
     shell.DispatchPointerToSurface(7, Pointer(ui::UIPointerAction::DOWN, floatingBounds.left + 10, floatingBounds.top + 10));
     shell.DispatchPointerToSurface(7, Pointer(ui::UIPointerAction::UP, floatingBounds.left + 10, floatingBounds.top + 10));
     ASSERT_TRUE(shell.IsPanelInputActive("viewport"));
+    controller->Tick(0);
     shell.DispatchKeyToSurface(7, key);
     EXPECT_EQ(invoked, 2);
 }

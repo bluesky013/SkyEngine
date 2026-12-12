@@ -171,6 +171,37 @@ namespace sky::editor::widget_test {
             return GetTypeNode(TypeInfo<Object>::RegisteredId());
         }
 
+        class DeferredPropertyEdit final : public UndoCommand {
+        public:
+            DeferredPropertyEdit(UndoCommandPtr edit, bool succeed) : edit(std::move(edit)), succeed(succeed)
+            {
+            }
+            CommandExecutionMode GetExecutionMode() const override
+            {
+                return CommandExecutionMode::HOST_SAFE_TICK;
+            }
+            void Do() override
+            {
+                TryDo();
+            }
+            void Undo() override
+            {
+                TryUndo();
+            }
+            bool TryDo() override
+            {
+                return succeed && edit && edit->TryDo();
+            }
+            bool TryUndo() override
+            {
+                return edit && edit->TryUndo();
+            }
+
+        private:
+            UndoCommandPtr edit;
+            bool           succeed;
+        };
+
         struct Services {
             CommandService         commands;
             PropertyEditorRegistry registry;
@@ -1194,6 +1225,147 @@ namespace sky::editor::widget_test {
         EXPECT_FALSE(first.enabled);
         EXPECT_TRUE(second.enabled);
         EXPECT_EQ(secondServices.commands.GetUndoCount(), 1u);
+    }
+
+    TEST(ReflectedFormWidgetsTest, InspectorHistoryShortcutRequestsHostDispatchBeforeMutation)
+    {
+        Object            object;
+        Services          services;
+        ReflectedFormView view(nullptr, "", services.Context());
+        view.Bind({&object, ObjectType()});
+        auto *field = Field(view, "enabled");
+        ASSERT_NE(field, nullptr);
+        auto *widget = view.Widgets().Find(PropertyEditorKind::Bool);
+        ASSERT_NE(widget, nullptr);
+        ASSERT_TRUE(widget->OnDown(view, *field, Pointer(ui::UIPointerAction::DOWN, 1.0f, 1.0f), {}));
+        ASSERT_TRUE(object.enabled);
+        std::vector<bool> pending;
+        services.commands.SetHistoryDispatcher([&](bool redo) {
+            pending.push_back(redo);
+            return true;
+        });
+        ui::UIKeyEvent key;
+        key.action    = ui::UIKeyAction::DOWN;
+        key.modifiers = kModCtrl;
+        key.keyCode   = 'Z';
+        EXPECT_EQ(view.OnKeyEvent(key), ui::UIEventResult::HANDLED);
+        ASSERT_EQ(pending, std::vector<bool>{false});
+        EXPECT_TRUE(object.enabled);
+        EXPECT_EQ(services.commands.GetUndoCount(), 1u);
+        ASSERT_TRUE(services.commands.Undo());
+        EXPECT_FALSE(object.enabled);
+        key.keyCode = 'Y';
+        EXPECT_EQ(view.OnKeyEvent(key), ui::UIEventResult::HANDLED);
+        EXPECT_EQ(pending, (std::vector<bool>{false, true}));
+        EXPECT_FALSE(object.enabled);
+        ASSERT_TRUE(services.commands.Redo());
+        EXPECT_TRUE(object.enabled);
+    }
+
+    TEST(ReflectedFormWidgetsTest, DeferredNestedEditAndResetFailureRefreshAcceptedProxyWithoutChanged)
+    {
+        LayoutObject      object;
+        Services          services;
+        ReflectedFormView view(nullptr, "", services.Context());
+        const auto       *type = GetTypeNode(TypeInfo<LayoutObject>::RegisteredId());
+        view.Bind({&object, type});
+        int changed = 0;
+        view.SetOnEdited([&]() { ++changed; });
+        view.Form().SetEditCommandFactory([](const PropertyDescriptor &property, Any value) {
+            return std::make_unique<DeferredPropertyEdit>(property.MakeEditCommand(std::move(value)), false);
+        });
+        UndoCommandPtr                     pending;
+        CommandService::CompletionCallback completion;
+        services.commands.SetExecutionDispatcher([&](UndoCommandPtr command, CommandService::CompletionCallback done) {
+            pending    = std::move(command);
+            completion = std::move(done);
+            return true;
+        });
+        auto *nested = Field(view, "nested");
+        ASSERT_NE(nested, nullptr);
+        ASSERT_EQ(nested->children.size(), 1u);
+        EXPECT_EQ(view.Form().RequestEdit(nested->children.front(), Any(true), services.commands), CommandSubmission::QUEUED);
+        EXPECT_TRUE(*nested->children.front().descriptor.GetValue().GetAsConst<bool>());
+        EXPECT_FALSE(object.nested.enabled);
+        EXPECT_EQ(changed, 0);
+        EXPECT_FALSE(services.commands.Execute(std::move(pending)));
+        completion(CommandCompletion::FAILED);
+        view.SynchronizeLayout();
+        nested = Field(view, "nested");
+        ASSERT_NE(nested, nullptr);
+        EXPECT_FALSE(*nested->children.front().descriptor.GetValue().GetAsConst<bool>());
+        EXPECT_EQ(changed, 0);
+        EXPECT_EQ(services.commands.GetUndoCount(), 0u);
+        object.nested.enabled = true;
+        view.Bind({&object, type});
+        nested = Field(view, "nested");
+        ASSERT_NE(nested, nullptr);
+        EXPECT_EQ(view.Form().RequestResetToDefault(nested->children.front(), services.commands), CommandSubmission::QUEUED);
+        EXPECT_TRUE(object.nested.enabled);
+        completion(CommandCompletion::CANCELLED);
+        pending.reset();
+        view.SynchronizeLayout();
+        nested = Field(view, "nested");
+        EXPECT_TRUE(*nested->children.front().descriptor.GetValue().GetAsConst<bool>());
+        EXPECT_EQ(changed, 0);
+    }
+
+    TEST(ReflectedFormWidgetsTest, DeferredCompletionSkipsReboundOrDestroyedFormsAndSynchronousEditStillExecutes)
+    {
+        Object   original, replacement;
+        Services services;
+        auto     view = std::make_unique<ReflectedFormView>(nullptr, "", services.Context());
+        view->Bind({&original, ObjectType()});
+        int changed = 0;
+        view->SetOnEdited([&]() { ++changed; });
+        view->Form().SetEditCommandFactory([](const PropertyDescriptor &property, Any value) {
+            return std::make_unique<DeferredPropertyEdit>(property.MakeEditCommand(std::move(value)), true);
+        });
+        UndoCommandPtr                     pending;
+        CommandService::CompletionCallback completion;
+        services.commands.SetExecutionDispatcher([&](UndoCommandPtr command, CommandService::CompletionCallback done) {
+            pending    = std::move(command);
+            completion = std::move(done);
+            return true;
+        });
+        EXPECT_EQ(view->Form().RequestEdit(*Field(*view, "enabled"), Any(true), services.commands), CommandSubmission::QUEUED);
+        EXPECT_FALSE(original.enabled);
+        ASSERT_TRUE(services.commands.Execute(std::move(pending)));
+        view->Bind({&replacement, ObjectType()});
+        completion(CommandCompletion::SUCCEEDED);
+        EXPECT_EQ(changed, 0);
+        EXPECT_TRUE(original.enabled);
+        EXPECT_FALSE(replacement.enabled);
+        ASSERT_TRUE(view->Form().Edit(*Field(*view, "enabled"), Any(true), services.commands));
+        EXPECT_TRUE(replacement.enabled);
+        EXPECT_EQ(changed, 1);
+        EXPECT_EQ(view->Form().RequestEdit(*Field(*view, "enabled"), Any(false), services.commands), CommandSubmission::QUEUED);
+        view.reset();
+        pending.reset();
+        completion(CommandCompletion::CANCELLED);
+        EXPECT_EQ(changed, 1);
+    }
+
+    TEST(ReflectedFormWidgetsTest, DynamicEditPermissionMarksNestedFieldsReadOnlyAndRejectsFactory)
+    {
+        LayoutObject      object;
+        Services          services;
+        ReflectedFormView view(nullptr, "", services.Context());
+        view.Form().SetEditPermission([](const PropertyDescriptor &property) { return property.GetName() != "nested"; });
+        view.Bind({&object, GetTypeNode(TypeInfo<LayoutObject>::RegisteredId())});
+        auto *nested = Field(view, "nested");
+        ASSERT_NE(nested, nullptr);
+        EXPECT_TRUE(nested->control.readOnly);
+        ASSERT_EQ(nested->children.size(), 1u);
+        EXPECT_TRUE(nested->children.front().control.readOnly);
+        int prepared = 0;
+        view.Form().SetEditCommandFactory([&](const PropertyDescriptor &, Any) {
+            ++prepared;
+            return UndoCommandPtr{};
+        });
+        EXPECT_EQ(view.Form().RequestEdit(nested->children.front(), Any(true), services.commands), CommandSubmission::REJECTED);
+        EXPECT_EQ(prepared, 0);
+        EXPECT_FALSE(object.nested.enabled);
     }
 
     TEST(ReflectedFormWidgetsTest, EnumPopupUsesInjectedThemeForHitTesting)

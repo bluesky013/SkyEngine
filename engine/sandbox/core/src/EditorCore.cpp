@@ -30,6 +30,7 @@ namespace sky::editor {
         EditorServices()
         {
             EditorCore::RegisterDefaultPropertyEditors(propertyEditors);
+            commands.SetCommittedCallback([this]() { propertyChanges.Notify(); });
         }
 
         CommandService         commands;

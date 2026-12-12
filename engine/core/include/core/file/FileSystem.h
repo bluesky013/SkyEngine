@@ -165,6 +165,23 @@ namespace sky {
         {
             return {FileOperationError::Unsupported, "atomic replacement is unavailable"};
         }
+        // Caller owns closed staging and a stable, symlink-free directory tree.
+        // Never replaces final; failed cleanup may leave both names. Directory durability is confirmed separately.
+        virtual FileOperationStatus InstallFileNoReplace(const FilePath &, const FilePath &) const
+        {
+            return {FileOperationError::Unsupported, "exclusive file installation is unavailable"};
+        }
+        // Confirms OS flush of an existing regular file in the same stable, symlink-free owned tree.
+        virtual FileOperationStatus FlushFile(const FilePath &) const
+        {
+            return {FileOperationError::Unsupported, "existing file flush is unavailable"};
+        }
+        // Requires the same stable directory ownership; confirms only this directory's OS flush.
+        // Newly created ancestors require separate confirmation.
+        virtual FileOperationStatus FlushDirectory(const FilePath &) const
+        {
+            return {FileOperationError::Unsupported, "directory flush is unavailable"};
+        }
         virtual FileOperationStatus AcquireFileLock(const FilePath &, FileLockPtr &) const
         {
             return {FileOperationError::Unsupported, "exclusive file locks are unavailable"};
@@ -218,6 +235,9 @@ namespace sky {
         bool                Rename(const FilePath &from, const FilePath &to) const override;
         FileOperationStatus WriteFileExclusive(const FilePath &path, std::span<const uint8_t> bytes) const override;
         FileOperationStatus ReplaceFileAtomic(const FilePath &from, const FilePath &to) const override;
+        FileOperationStatus InstallFileNoReplace(const FilePath &from, const FilePath &to) const override;
+        FileOperationStatus FlushFile(const FilePath &path) const override;
+        FileOperationStatus FlushDirectory(const FilePath &path) const override;
         FileOperationStatus AcquireFileLock(const FilePath &path, FileLockPtr &out) const override;
         FileOperationStatus RemoveFile(const FilePath &path) const override;
         bool                IsSubDir(const std::string &path) const;

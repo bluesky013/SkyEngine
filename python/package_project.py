@@ -26,6 +26,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -939,28 +940,45 @@ def find_asset_tool(engine):
     return None
 
 
-def run_cook(engine, project_dir, platform):
-    """Rebuild all project products; failed cooks cannot leave deployable output."""
+def run_cook(engine, project_dir, platform, preset=None):
+    """Cook in isolation from previous products and roll back unsuccessful publication."""
     tool = find_asset_tool(engine)
     if tool is None:
         print('Build AssetTool before packaging; a full asset cook is required', file=sys.stderr)
         return False
     products = project_dir / 'products'
-    if products.is_symlink():
-        products.unlink()
-    elif products.exists():
-        shutil.rmtree(products)
-    cmd = [str(tool), '--project', str(project_dir), '--engine', str(tool.parent), '--cook-all', '--platform', platform]
-    print('cook: {}'.format(' '.join(cmd)))
-    result = subprocess.run(cmd, cwd=str(tool.parent))
-    if result.returncode != 0:
-        if products.is_symlink():
-            products.unlink()
-        elif products.exists():
-            shutil.rmtree(products)
-        print('AssetTool cook failed (exit {})'.format(result.returncode), file=sys.stderr)
+    metadata = project_dir / '.sky'
+    metadata.mkdir(exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix='cook-', dir=metadata))
+    backup = staging / 'previous-products'
+    replaced = False
+    complete = False
+    try:
+        if products.exists() or products.is_symlink():
+            products.rename(backup)
+        replaced = True
+        cmd = [str(tool), '--project', str(project_dir), '--engine', str(tool.parent),
+               '--cook-all', '--platform', platform]
+        print('cook: {}'.format(' '.join(cmd)))
+        result = subprocess.run(cmd, cwd=str(tool.parent))
+        if result.returncode != 0:
+            raise ValueError('AssetTool cook failed (exit {})'.format(result.returncode))
+        if preset is not None and not prepare_shader_products(engine, project_dir, preset):
+            raise ValueError('Shader cook failed; restoring previous products')
+        complete = True
+        return True
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(str(error), file=sys.stderr)
         return False
-    return True
+    finally:
+        if not complete and replaced:
+            if products.is_symlink():
+                products.unlink()
+            elif products.exists():
+                shutil.rmtree(products)
+            if backup.exists() or backup.is_symlink():
+                backup.rename(products)
+        shutil.rmtree(staging)
 
 
 def strip_jsonc(text):
@@ -1014,23 +1032,92 @@ def canonical_world_reference(value):
     return None if path in ('.', '..') or path.startswith(('/', '../')) else path
 
 
-def collect_world_documents(project_dir, preset):
+def is_usd_sublayer(world, assets):
+    """Matches UsdSceneBuilder::IsPrimarySource so sublayers are never packaged as standalone Worlds."""
+    rel = world.relative_to(assets)
+    rel_posix = rel.as_posix()
+    if rel_posix.endswith(('.layer.usda', '.layer.usd')) or 'layers' in rel.parts[:-1]:
+        return True
+    try:
+        with world.open('rb') as fp:
+            header = fp.read(4096).decode('utf-8', errors='ignore')
+    except OSError:
+        return False
+    open_paren = header.find('(')
+    if open_paren == -1:
+        return False
+    depth = 0
+    in_quote = False
+    escaped = False
+    close_paren = -1
+    for idx in range(open_paren, len(header)):
+        ch = header[idx]
+        if in_quote:
+            if escaped:
+                escaped = False
+            elif ch == '\\':
+                escaped = True
+            elif ch == '"':
+                in_quote = False
+            continue
+        if ch == '"':
+            in_quote = True
+        elif ch == '(':
+            depth += 1
+        elif ch == ')':
+            depth -= 1
+            if depth == 0:
+                close_paren = idx
+                break
+    meta_block = header[open_paren:close_paren + 1] if close_paren != -1 else header[open_paren:]
+    custom_pos = meta_block.find('customLayerData')
+    if custom_pos == -1:
+        return False
+    key_pos = meta_block.find('skyRole', custom_pos)
+    if key_pos == -1:
+        return False
+    val_pos = meta_block.find('"sublayer"', key_pos)
+    return val_pos != -1 and (val_pos - key_pos) < 48
+
+
+def select_world_paths(project_dir, preset):
     assets = (project_dir / 'assets').resolve()
-    selected = sorted(assets.rglob('*.world'))
-    if preset.get('worlds'):
+    explicit = bool(preset.get('worlds'))
+    if explicit:
         if not isinstance(preset['worlds'], list):
-            return None, None, 'World selection must be an array of logical asset paths'
+            return None, 'World selection must be an array of logical asset paths'
         paths = [canonical_world_reference(path) for path in preset['worlds']]
         if any(not path for path in paths):
-            return None, None, 'World selection must contain relative project asset paths'
+            return None, 'World selection must contain relative project asset paths'
         selected = [assets / path for path in paths]
+    else:
+        selected = sorted([*assets.rglob('*.world'), *assets.rglob('*.usda'), *assets.rglob('*.usd')])
     worlds = []
-    roots = []
     for world in selected:
         world = Path(os.path.abspath(world))
         if not world.is_relative_to(assets) or not world.resolve().is_relative_to(assets) or not world.is_file():
-            return None, None, 'World must be a project asset: {}'.format(world)
+            return None, 'World must be a project asset: {}'.format(world)
+        if world.suffix not in ('.world', '.usda', '.usd'):
+            return None, 'World selection must name .world, .usda, or .usd assets: {}'.format(world)
+        if world.suffix in ('.usda', '.usd') and is_usd_sublayer(world, assets):
+            if explicit:
+                return None, 'USD sublayer cannot be packaged as a standalone World: {}'.format(world)
+            continue
         if world in worlds:
+            continue
+        worlds.append(world)
+    return worlds, None
+
+
+def collect_world_documents(project_dir, preset):
+    selected, error = select_world_paths(project_dir, preset)
+    if error:
+        return None, None, error
+    assets = (project_dir / 'assets').resolve()
+    worlds, roots = [], []
+    for world in selected:
+        if world.suffix in ('.usda', '.usd'):
+            worlds.append(world)
             continue
         document = load_json(world)
         if not isinstance(document, dict) or not isinstance(document.get('assetRoots'), list):
@@ -1090,7 +1177,7 @@ def stage_bundles(project_dir, preset, dest_products_dir, engine=None):
         src = project_dir / 'products' / name
         if src.is_dir():
             shutil.copytree(src, dest_products_dir / name, dirs_exist_ok=True,
-                            ignore=shutil.ignore_patterns('product.lock', '*.tmp'))
+                            ignore=shutil.ignore_patterns('*.lock', '*.tmp'))
         else:
             print('  (bundle "{}" not cooked; skipped copy)'.format(name))
     distribution = preset.get('name') or preset.get('platform', 'default')
@@ -1356,7 +1443,7 @@ def _prepare(engine, project_dir, preset, tokens, credentials, build, archive_re
             out_dir = prepare_harmonyos_project(engine, project_dir, preset, tokens, credentials)
             resources = out_dir / 'entry/src/main/resources/rawfile'
         retire_package_artifacts(project_dir, platform)
-        if not run_cook(engine, project_dir, platform) or not prepare_shader_products(engine, project_dir, preset):
+        if not run_cook(engine, project_dir, platform, preset):
             return 1
         if not stage_runtime_resources(engine, project_dir, preset, resources):
             return 1
@@ -1388,9 +1475,7 @@ def _prepare(engine, project_dir, preset, tokens, credentials, build, archive_re
                 # Reuse compiled objects, but never ship libraries/resources left
                 # by a previous preset or disabled plugin.
                 shutil.rmtree(old_app)
-        if not run_cook(engine, project_dir, platform):
-            return 1
-        if not prepare_shader_products(engine, project_dir, preset):
+        if not run_cook(engine, project_dir, platform, preset):
             return 1
         # IDE builds deploy runtime resources; unsigned package collection owns staging after the build.
         deployment_args = ['-DSKY_APPLE_ARCHIVE_RESOURCES=' + ('ON' if archive_resources else 'OFF')]

@@ -9,6 +9,15 @@ install(TARGETS Aurora.Renderer.Interface EXPORT SkyEngineExport)
 file(GLOB_RECURSE SRC_FILES src/*)
 file(GLOB_RECURSE INC_FILES include/*)
 
+set(RESOURCE_DATA_SRC ${CMAKE_CURRENT_SOURCE_DIR}/src/resource/Skin.cpp)
+list(REMOVE_ITEM SRC_FILES ${RESOURCE_DATA_SRC})
+sky_add_library(TARGET Aurora.ResourceData.Static STATIC
+    SOURCES ${RESOURCE_DATA_SRC}
+    PUBLIC_INC include
+    LINK_LIBS Core Aurora.RHI.Interface
+    INSTALL_DIR include
+)
+
 sky_add_library(TARGET Aurora.Core.Static STATIC
     SOURCES
         ${SRC_FILES}
@@ -20,6 +29,7 @@ sky_add_library(TARGET Aurora.Core.Static STATIC
         include
     LINK_LIBS
         Core
+        Aurora.ResourceData.Static
         Aurora.RHI.Static
         3rdParty::rapidjson
     INSTALL_DIR

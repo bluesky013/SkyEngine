@@ -11,56 +11,15 @@
 
 namespace sky::editor {
     namespace {
-        bool Same(const Transform &a, const Transform &b)
+        SceneTransformOperation TransformOperation(GizmoTool tool)
         {
-            const float sign          = a.rotation.Dot(b.rotation) < 0.f ? -1.f : 1.f;
-            float       rotationDelta = 0.f;
-            for (size_t i = 0; i < 4; ++i) {
-                const float delta = a.rotation.v[i] - sign * b.rotation.v[i];
-                rotationDelta += delta * delta;
+            switch (tool) {
+            case GizmoTool::TRANSLATE: return SceneTransformOperation::TRANSLATE;
+            case GizmoTool::ROTATE: return SceneTransformOperation::ROTATE;
+            case GizmoTool::SCALE: return SceneTransformOperation::SCALE;
+            default: return SceneTransformOperation::END;
             }
-            return (a.translation - b.translation).Length() < 1.e-6f && (a.scale - b.scale).Length() < 1.e-6f && rotationDelta < 1.e-12f;
         }
-        class TransformCommand final : public UndoCommand {
-        public:
-            TransformCommand(IWorldDocument &document, Uuid id, Transform before, Transform after, PropertyChangeNotifier &changes)
-                : UndoCommand("Transform object")
-                , document(document)
-                , world(document.GetWorld())
-                , id(id)
-                , before(before)
-                , after(after)
-                , changes(changes)
-            {
-            }
-            void Do() override
-            {
-                Apply(after);
-            }
-            void Undo() override
-            {
-                Apply(before);
-            }
-
-        private:
-            void Apply(const Transform &value)
-            {
-                auto *actor     = world->GetActorByUuid(id);
-                auto *transform = actor ? actor->GetComponent<TransformComponent>() : nullptr;
-                if (!transform) {
-                    LOG_E("Viewport", "Cannot apply transform history: target %s is unavailable", id.ToString().c_str());
-                    return;
-                }
-                transform->SetLocalTransform(value);
-                document.MarkDirty();
-                changes.Notify();
-            }
-            IWorldDocument         &document;
-            WorldPtr                world;
-            Uuid                    id;
-            Transform               before, after;
-            PropertyChangeNotifier &changes;
-        };
     } // namespace
 
     ViewportController::ViewportController(SelectionService &selection, CommandService &commands, PropertyChangeNotifier &changes)
@@ -71,20 +30,32 @@ namespace sky::editor {
     }
     ViewportController::~ViewportController()
     {
+        callbackLifetime.reset();
         Cancel();
         selection.RemoveChangedCallback(selectionCallback);
         commands.RemoveBeforeHistoryCallback(historyCallback);
     }
-    void ViewportController::Bind(IWorldDocument *value)
+    void ViewportController::Bind(SceneDocument *value)
     {
-        if (value == document && (!value || world.Get() == value->GetWorld()))
+        if (value == document && (!value || (!documentLifetime.expired() && world.Get() == value->GetWorld())))
             return;
+        const std::weak_ptr<void> previousLifetime = callbackLifetime;
         Cancel();
-        commands.Clear();
+        if (previousLifetime.expired())
+            return;
+        callbackLifetime                          = std::make_shared<uint8_t>(0);
+        const std::weak_ptr<void> currentLifetime = callbackLifetime;
+        const bool                changed         = value != document || (value && documentLifetime.expired());
+        if (changed) {
+            commands.Clear();
+            if (currentLifetime.expired())
+                return;
+            camera = {};
+        }
         ++pickContext.document;
-        document = value;
-        world    = value ? value->GetWorld() : nullptr;
-        camera   = {};
+        document         = value;
+        documentLifetime = value ? value->GetLifetime() : std::weak_ptr<void>{};
+        world            = value ? value->GetWorld() : nullptr;
     }
     void ViewportController::SetEditing(bool value)
     {
@@ -94,7 +65,7 @@ namespace sky::editor {
     }
     bool ViewportController::IsEditing() const
     {
-        return editing && document && world;
+        return editing && document && !documentLifetime.expired() && world && document->GetWorld() == world.Get();
     }
     TransformComponent *ViewportController::Selected() const
     {
@@ -106,7 +77,12 @@ namespace sky::editor {
     }
     bool ViewportController::CanTransform() const
     {
-        return Selected() != nullptr;
+        return CanTransform(GizmoTool::TRANSLATE) || CanTransform(GizmoTool::ROTATE) || CanTransform(GizmoTool::SCALE);
+    }
+    bool ViewportController::CanTransform(GizmoTool requestedTool) const
+    {
+        const auto *selected = Selected();
+        return selected && document->CanEditTransform(selected->GetActor()->GetUuid(), TransformOperation(requestedTool));
     }
     void ViewportController::SetTool(GizmoTool value)
     {
@@ -157,7 +133,7 @@ namespace sky::editor {
     bool ViewportController::BuildGeometry(Vector2 extent, const GizmoStyle &style, GizmoGeometry &geometry)
     {
         geometry.clear();
-        if (!CanTransform() || tool == GizmoTool::SELECT)
+        if (!CanTransform(tool) || tool == GizmoTool::SELECT)
             return true;
         Vector2 pivot;
         if (!camera.Project(Selected()->GetWorldTransform().translation, extent, pivot))
@@ -172,47 +148,30 @@ namespace sky::editor {
     bool ViewportController::BeginDrag(GizmoHandle handle, Vector2 pointer, Vector2 extent, const GizmoStyle &style)
     {
         Cancel();
-        auto *target = Selected();
-        if (!target)
+        const auto *target = Selected();
+        if (!target || !CanTransform(tool) || !document->ReadTransform(target->GetActor()->GetUuid(), dragState))
             return false;
-        const auto *parent = target->GetParent();
-        parentBefore       = parent ? parent->GetWorldTransform() : Transform{};
-        before = lastPreview = target->GetLocalTransform();
-        if (!drag.Begin(Context(extent, style), handle, pointer, before, parentBefore, error))
+        before = lastPreview = dragState.local;
+        if (!drag.Begin(Context(extent, style), handle, pointer, before, dragState.parentWorld, error))
             return false;
-        dragId   = target->GetActor()->GetUuid();
-        parentId = parent ? parent->GetActor()->GetUuid() : Uuid::GetEmpty();
-        dragging = true;
-        active   = handle;
+        dragLifetime = document->GetEditLifetime();
+        dragging     = true;
+        active       = handle;
         return true;
-    }
-    TransformComponent *ViewportController::DragTarget() const
-    {
-        auto *actor = world ? world->GetActorByUuid(dragId) : nullptr;
-        return actor ? actor->GetComponent<TransformComponent>() : nullptr;
     }
     bool ViewportController::DragValid() const
     {
-        const auto *target = DragTarget();
-        if (!target || !Same(target->GetLocalTransform(), lastPreview))
-            return false;
-        const auto *parent = target->GetParent();
-        return parent ? parent->GetActor()->GetUuid() == parentId && Same(parent->GetWorldTransform(), parentBefore) : parentId == Uuid::GetEmpty();
+        return IsEditing() && !dragLifetime.expired() && document->IsTransformPreviewCurrent(dragState, lastPreview);
     }
     void ViewportController::MovePointer(Vector2 point)
     {
         settings.Normalize();
         if (dragging) {
-            if (!DragValid()) {
-                Cancel();
+            if (releasePending)
                 return;
-            }
             Transform value;
-            if (drag.Update(point, snapping, settings, value)) {
-                lastPreview = value;
-                DragTarget()->SetLocalTransform(value);
-                changes.Notify();
-            }
+            if (drag.Update(point, snapping, settings, value))
+                pendingPreview = value;
         } else if (navigation != ViewportNavigation::NONE) {
             const auto delta = point - previousPointer;
             if (navigation == ViewportNavigation::PAN)
@@ -224,19 +183,64 @@ namespace sky::editor {
     }
     void ViewportController::Release()
     {
+        if (dragging) {
+            releasePending = true;
+            return;
+        }
+        navigation = ViewportNavigation::NONE;
+        keys.fill(false);
+    }
+    void ViewportController::FinishDrag()
+    {
+        releasePending = false;
         if (!dragging || !DragValid()) {
             Cancel();
             return;
         }
-        auto      *target = DragTarget();
-        const auto after  = lastPreview;
-        dragging          = false;
-        active            = GizmoHandle::NONE;
-        target->SetLocalTransform(before);
-        if (!Same(before, after))
-            commands.Execute(std::make_unique<TransformCommand>(*document, dragId, before, after, changes));
-        else
+        const auto                after     = lastPreview;
+        const std::weak_ptr<void> weak      = callbackLifetime;
+        const bool                cancelled = !previewApplied || document->CancelTransformPreview(dragState, lastPreview);
+        if (weak.expired())
+            return;
+        if (!dragging || documentLifetime.expired()) {
+            Cancel();
+            return;
+        }
+        if (!cancelled) {
+            error = document->GetLastError();
+            Cancel();
+            return;
+        }
+        dragging       = false;
+        previewApplied = false;
+        active         = GizmoHandle::NONE;
+        if (!SameSceneTransform(before, after)) {
+            auto command = document->MakeTransformCommand(dragState, after);
+            if (!command) {
+                error = document->GetLastError();
+                if (error.empty()) {
+                    error = "The scene rejected the transform operation";
+                }
+                changes.Notify();
+                return;
+            }
+            auto complete = [this, weak, editLifetime = document->GetEditLifetime()](CommandCompletion result) {
+                if (weak.expired() || editLifetime.expired())
+                    return;
+                if (result == CommandCompletion::SUCCEEDED) {
+                    error.clear();
+                    return;
+                }
+                error = document->GetLastError();
+                if (error.empty())
+                    error = result == CommandCompletion::CANCELLED ? "The scene transform operation was cancelled"
+                                                                   : "The scene rejected the transform operation";
+                changes.Notify();
+            };
+            commands.RequestExecute(std::move(command), std::move(complete));
+        } else {
             changes.Notify();
+        }
     }
     void ViewportController::Cancel()
     {
@@ -246,15 +250,19 @@ namespace sky::editor {
         pendingPick.reset();
         pickSubmitted = false;
         pickError.clear();
-        const bool wasDragging = dragging;
-        dragging               = false;
-        active                 = GizmoHandle::NONE;
-        navigation             = ViewportNavigation::NONE;
+        const bool wasPreviewed = dragging && previewApplied;
+        dragging                = false;
+        releasePending          = false;
+        previewApplied          = false;
+        pendingPreview.reset();
+        active     = GizmoHandle::NONE;
+        navigation = ViewportNavigation::NONE;
         keys.fill(false);
-        if (wasDragging) {
-            if (auto *target = DragTarget(); target && Same(target->GetLocalTransform(), lastPreview)) {
-                target->SetLocalTransform(before);
-                changes.Notify();
+        if (wasPreviewed) {
+            const std::weak_ptr<void> weak = callbackLifetime;
+            if (document && !documentLifetime.expired() && !dragLifetime.expired() && document->CancelTransformPreview(dragState, lastPreview)) {
+                if (!weak.expired())
+                    changes.Notify();
             }
         }
     }
@@ -300,8 +308,42 @@ namespace sky::editor {
     void ViewportController::Tick(float seconds)
     {
         settings.Normalize();
+        const std::weak_ptr<void> weak = callbackLifetime;
         if (dragging && !DragValid())
             Cancel();
+        if (weak.expired())
+            return;
+        if (dragging && pendingPreview) {
+            const auto value = *pendingPreview;
+            pendingPreview.reset();
+            const auto previous     = lastPreview;
+            const bool wasPreviewed = previewApplied;
+            lastPreview             = value;
+            previewApplied          = true;
+            const bool accepted     = document->PreviewTransform(dragState, value);
+            if (weak.expired())
+                return;
+            if (documentLifetime.expired()) {
+                Cancel();
+                return;
+            }
+            if (!accepted) {
+                lastPreview    = previous;
+                previewApplied = wasPreviewed;
+                error          = document->GetLastError();
+                Cancel();
+                return;
+            }
+            if (!dragging)
+                return;
+            changes.Notify();
+            if (weak.expired())
+                return;
+        }
+        if (dragging && releasePending)
+            FinishDrag();
+        if (weak.expired())
+            return;
         if (navigation == ViewportNavigation::LOOK) {
             camera.Fly({float(keys['D']) - float(keys['A']), float(keys['E']) - float(keys['Q']), float(keys['W']) - float(keys['S'])}, seconds,
                        settings.speed * (keys[0x10] ? settings.boost : 1.f));

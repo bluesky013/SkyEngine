@@ -215,7 +215,7 @@ namespace sky::editor {
                     if (lifetime.expired()) {
                         return;
                     }
-                    h->Form().Edit(*t, BuildColorValue(*t, col), h->Commands());
+                    h->Form().RequestEdit(*t, BuildColorValue(*t, col), h->Commands());
                     h->RefreshForm();
                 },
                 host.Text());
@@ -261,7 +261,7 @@ namespace sky::editor {
             ReadColor(*target, color);
             float *comp[4]   = {&color.r, &color.g, &color.b, &color.a};
             *comp[component] = value;
-            host.Form().Edit(*target, BuildColorValue(*target, color), host.Commands());
+            host.Form().RequestEdit(*target, BuildColorValue(*target, color), host.Commands());
             host.RefreshForm();
         }
         return true;

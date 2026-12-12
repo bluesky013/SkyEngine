@@ -77,9 +77,22 @@ namespace sky::editor {
             editCommands = std::move(factory);
         }
 
-        bool Edit(PropertyField &field, Any value, CommandService &commands);
-        bool AddSequenceElement(PropertyField &field, CommandService &commands);
-        bool RemoveSequenceElement(PropertyField &field, uint32_t index, CommandService &commands);
+        using EditPermission = std::function<bool(const PropertyDescriptor &)>;
+        void SetEditPermission(EditPermission permission)
+        {
+            editPermission = std::move(permission);
+        }
+        void SetOnEditCompleted(CommandService::CompletionCallback callback)
+        {
+            onEditCompleted = std::move(callback);
+        }
+        bool              Edit(PropertyField &field, Any value, CommandService &commands);
+        CommandSubmission RequestEdit(PropertyField &field, Any value, CommandService &commands);
+        CommandSubmission RequestResetToDefault(PropertyField &field, CommandService &commands);
+        CommandSubmission RequestAddSequenceElement(PropertyField &field, CommandService &commands);
+        CommandSubmission RequestRemoveSequenceElement(PropertyField &field, uint32_t index, CommandService &commands);
+        bool              AddSequenceElement(PropertyField &field, CommandService &commands);
+        bool              RemoveSequenceElement(PropertyField &field, uint32_t index, CommandService &commands);
 
         // Invoked after a committed edit (e.g. so the owner can mark a document
         // dirty). ResetToDefault routes through Edit and fires it too.
@@ -116,11 +129,16 @@ namespace sky::editor {
         }
 
     private:
-        void AddRoot(const PropertyObject &object, const PropertyObject *baseline, std::string prefix);
-        void BuildField(PropertyDescriptor descriptor, const PropertyEditorRegistry &registry, const std::string &path, PropertyField &out,
-                        bool readOnly = false);
-        void ApplyAppearance(PropertyField &field, const Uuid &ownerTypeId, const std::string &memberName);
-        void AssignDefaults(PropertyField &node);
+        CommandSubmission SubmitEdit(PropertyField &field, Any value, CommandService &commands, bool request);
+        CommandSubmission SubmitSequenceEdit(PropertyField &field, uint32_t index, bool remove, CommandService &commands, bool request);
+        void              AddRoot(const PropertyObject &object, const PropertyObject *baseline, std::string prefix);
+        void              BuildField(PropertyDescriptor            descriptor,
+                                     const PropertyEditorRegistry &registry,
+                                     const std::string            &path,
+                                     PropertyField                &out,
+                                     bool                          readOnly = false);
+        void              ApplyAppearance(PropertyField &field, const Uuid &ownerTypeId, const std::string &memberName);
+        void              AssignDefaults(PropertyField &node);
 
         struct ActiveEdits {
             uint32_t depth = 0;
@@ -135,7 +153,9 @@ namespace sky::editor {
         std::vector<FormSection>             sections;
         std::unordered_map<std::string, Any> defaults; // path -> type default
         std::function<void()>                onChanged;
+        CommandService::CompletionCallback   onEditCompleted;
         EditCommandFactory                   editCommands;
+        EditPermission                       editPermission;
         std::shared_ptr<ActiveEdits>         activeEdits = std::make_shared<ActiveEdits>();
         // Never lock/retain this token across a command: observers may rebind
         // or destroy the form synchronously during domain persistence.

@@ -1,7 +1,11 @@
+#include <aurora/adaptor/assets/MaterialAsset.h>
 #include <aurora/adaptor/assets/MeshAsset.h>
 #include <aurora/rhi/VertexSemantic.h>
 
+#include <core/archive/MemoryStreamArchive.h>
+
 #include <cmath>
+#include <cstring>
 #include <unordered_set>
 
 namespace sky::aurora {
@@ -201,3 +205,123 @@ namespace sky::aurora {
         *this = MeshAssetData{};
     }
 } // namespace sky::aurora
+
+namespace sky {
+    namespace {
+        uint32_t TransientAttributeSize(uint32_t format)
+        {
+            using aurora::Format;
+            switch (format) {
+            case uint32_t(Format::F_R32): return 4;
+            case uint32_t(Format::F_RG32): return 8;
+            case uint32_t(Format::F_RGB32): return 12;
+            case uint32_t(Format::F_RGBA32): return 16;
+            case uint32_t(Format::U_RGBA8): return 4;
+            default: return 0;
+            }
+        }
+    } // namespace
+    ProductStatus
+    AssetTraits<aurora::Mesh>::ValidateTransient(const DataType &data, std::span<const uint8_t> bulk, std::vector<AssetProductReference> &references)
+    {
+        using namespace aurora;
+        std::vector<AssetProductReference> candidate;
+        if (const auto status = ValidateTransientMetadata(data, bulk.size(), candidate); !status) {
+            return status;
+        }
+        for (const auto &attribute : data.attributes) {
+            if (attribute.format == uint32_t(Format::U_RGBA8)) {
+                continue;
+            }
+            const auto size = TransientAttributeSize(attribute.format);
+            for (uint32_t vertex = 0; vertex < data.vertexCount; ++vertex) {
+                const auto *bytes = bulk.data() + data.vertexOffset + uint64_t(vertex) * data.vertexStride + attribute.offset;
+                for (uint32_t offset = 0; offset < size; offset += sizeof(float)) {
+                    float value = 0;
+                    std::memcpy(&value, bytes + offset, sizeof(value));
+                    if (!std::isfinite(value)) {
+                        return {ProductError::InvalidData, "Transient Mesh vertex values must be finite"};
+                    }
+                }
+            }
+        }
+        for (uint32_t i = 0; i < data.indexCount; ++i) {
+            uint32_t index = 0;
+            if (data.indexType == uint32_t(IndexType::U16)) {
+                uint16_t value = 0;
+                std::memcpy(&value, bulk.data() + data.indexOffset + uint64_t(i) * sizeof(value), sizeof(value));
+                index = value;
+            } else {
+                std::memcpy(&index, bulk.data() + data.indexOffset + uint64_t(i) * sizeof(index), sizeof(index));
+            }
+            if (index >= data.vertexCount) {
+                return {ProductError::InvalidData, "Transient Mesh index exceeds the vertex count"};
+            }
+        }
+        references = std::move(candidate);
+        return {};
+    }
+    ProductStatus
+    AssetTraits<aurora::Mesh>::ValidateTransientMetadata(const DataType &data, uint64_t bulkSize, std::vector<AssetProductReference> &references)
+    {
+        using namespace aurora;
+        if (const auto status = data.Validate(); !status) {
+            return {ProductError::InvalidData, status.message};
+        }
+        if (data.HasSkinInputs()) {
+            return {ProductError::Unsupported, "Transient Mesh currently supports static geometry only"};
+        }
+        if (data.vertexOffset > bulkSize || data.vertexSize > bulkSize - data.vertexOffset || data.indexOffset > bulkSize ||
+            data.indexSize > bulkSize - data.indexOffset ||
+            (data.vertexOffset < data.indexOffset + data.indexSize && data.indexOffset < data.vertexOffset + data.vertexSize)) {
+            return {ProductError::InvalidData, "Transient Mesh vertex/index ranges exceed or overlap the owned bulk"};
+        }
+        bool position = false;
+        for (const auto &attribute : data.attributes) {
+            const auto size = TransientAttributeSize(attribute.format);
+            if (!size) {
+                return {ProductError::Unsupported, "Transient Mesh vertex format is unsupported"};
+            }
+            if (attribute.semantic >= kVertexSemanticCount || attribute.reserved || attribute.offset > data.vertexStride ||
+                size > data.vertexStride - attribute.offset) {
+                return {ProductError::InvalidData, "Transient Mesh attribute semantic or byte range is invalid"};
+            }
+            const auto semantic = static_cast<VertexSemantic>(attribute.semantic);
+            if ((semantic == VertexSemantic::UV1 || semantic == VertexSemantic::UV2 || semantic == VertexSemantic::UV3 ||
+                 semantic == VertexSemantic::UV4) &&
+                attribute.semanticIndex) {
+                return {ProductError::InvalidData, "Transient Mesh UV channels require semantic index zero"};
+            }
+            position |= semantic == VertexSemantic::POSITION && attribute.semanticIndex == 0 && attribute.format == uint32_t(Format::F_RGB32);
+        }
+        if (!position) {
+            return {ProductError::InvalidData, "Transient Mesh requires float3 POSITION with semantic index zero"};
+        }
+        std::vector<AssetProductReference> candidate;
+        for (const auto &material : data.materials) {
+            if (!material) {
+                return {ProductError::InvalidData, "Transient Mesh material slots require nonzero UUIDs"};
+            }
+            candidate.push_back({material, std::string(AssetTraits<Material>::ASSET_TYPE)});
+        }
+        references = std::move(candidate);
+        return {};
+    }
+    ProductStatus AssetTraits<aurora::Mesh>::TransientBulkKey(const DataType &data, std::vector<uint8_t> &out)
+    {
+        if (!data.vertexData.empty() || !data.indexData.empty())
+            return {ProductError::Unsupported, "Unpacked Mesh scratch cannot reuse bulk validation"};
+        if (const auto status = data.Validate(); !status)
+            return {ProductError::InvalidData, status.message};
+        DataType geometry = data;
+        geometry.materials.clear();
+        OMemoryArchive      bytes;
+        BinaryOutputArchive archive(bytes);
+        geometry.Save(archive);
+        if (!archive.IsValid() || !bytes.Size() || bytes.Size() > 1024 * 1024)
+            return {ProductError::InvalidData, "Mesh bulk validation metadata cannot be encoded within budget"};
+        const auto *begin = reinterpret_cast<const uint8_t *>(bytes.Data());
+        out.assign(begin, begin + bytes.Size());
+        return {};
+    }
+} // namespace sky

@@ -159,6 +159,13 @@ namespace sky::editor {
                 InvalidateExternalState();
             }
         };
+        form.SetOnEditCompleted([this, lifetime, invalidate](CommandCompletion result) {
+            if (lifetime.expired())
+                return;
+            if (result != CommandCompletion::SUCCEEDED)
+                rejectedSubmissionRefresh = true;
+            invalidate();
+        });
         propertyChangeId = propertyChanges->Subscribe(invalidate);
         commandChangeId  = commands->AddChangeCallback(invalidate);
         beforeHistoryId  = commands->AddBeforeHistoryCallback([this, lifetime]() {
@@ -200,8 +207,9 @@ namespace sky::editor {
     {
         ResetInteractions(ReflectedInteractionReset::Abandon);
         form.Build(object, *registry, baseline);
-        lastRevision           = propertyChanges->GetRevision();
-        pendingExternalRefresh = false;
+        lastRevision              = propertyChanges->GetRevision();
+        pendingExternalRefresh    = false;
+        rejectedSubmissionRefresh = false;
         MarkLayoutDirty();
     }
 
@@ -209,9 +217,10 @@ namespace sky::editor {
     {
         ResetInteractions(ReflectedInteractionReset::Abandon);
         form.BuildGroups(objects, *registry);
-        lastRevision           = propertyChanges->GetRevision();
-        pendingExternalRefresh = false;
-        scroll                 = 0;
+        lastRevision              = propertyChanges->GetRevision();
+        pendingExternalRefresh    = false;
+        rejectedSubmissionRefresh = false;
+        scroll                    = 0;
         MarkLayoutDirty();
     }
 
@@ -250,8 +259,9 @@ namespace sky::editor {
         for (auto &section : form.GetSections()) {
             restoreExpansion(restoreExpansion, section.fields);
         }
-        lastRevision           = propertyChanges->GetRevision();
-        pendingExternalRefresh = false;
+        lastRevision              = propertyChanges->GetRevision();
+        pendingExternalRefresh    = false;
+        rejectedSubmissionRefresh = false;
         MarkLayoutDirty();
     }
 
@@ -576,7 +586,7 @@ namespace sky::editor {
         // Widgets own only the control rect; clicks elsewhere on the row (label,
         // revert icon) fall through to the view's row interaction. Widget OnDown
         // implementations assume the pointer is inside the control rect.
-        if (row->controlRect.Contains(event.x, event.y)) {
+        if (!row->field->control.readOnly && row->controlRect.Contains(event.x, event.y)) {
             if (auto widget = widgets.FindShared(row->field->kind); widget != nullptr) {
                 WidgetDispatchScope dispatch(dispatchWidget, widget);
                 if (widget->OnDown(*this, *row->field, event, row->controlRect)) {
@@ -600,7 +610,7 @@ namespace sky::editor {
         if (event.action == sky::ui::UIKeyAction::DOWN && (event.modifiers & kModCtrl) != 0 && (event.keyCode == kKeyZ || event.keyCode == kKeyY)) {
             const std::weak_ptr<void> lifetime  = subscriptionLifetime;
             const bool                redo      = event.keyCode == kKeyY || (event.modifiers & kModShift) != 0;
-            const bool                traversed = redo ? commands->Redo() : commands->Undo();
+            const bool                traversed = redo ? commands->RequestRedo() : commands->RequestUndo();
             if (traversed && !lifetime.expired()) {
                 Refresh();
             }
@@ -696,7 +706,9 @@ namespace sky::editor {
         }
         // A revision observed while editing remains pending until the next safe
         // poll, even if the notifier has not advanced again in the meantime.
-        if (pendingExternalRefresh && !IsInteracting()) {
+        if (pendingExternalRefresh && !form.IsEditing() && (!IsInteracting() || rejectedSubmissionRefresh)) {
+            if (rejectedSubmissionRefresh)
+                ResetInteractions(ReflectedInteractionReset::Abandon);
             Refresh();
         }
     }
@@ -990,7 +1002,7 @@ namespace sky::editor {
         PropertyField &field = *row.field;
 
         if (!field.control.readOnly && row.revertRect.Contains(x, y)) {
-            if (form.IsModified(field) && form.ResetToDefault(field, *commands)) {
+            if (form.IsModified(field) && form.RequestResetToDefault(field, *commands) != CommandSubmission::REJECTED) {
                 Refresh();
             }
             return;
@@ -1025,7 +1037,7 @@ namespace sky::editor {
         const sky::ui::UIRect minus{plus.left - btn - 4.0f, rect.top, plus.left - 4.0f, rect.bottom};
         if (plus.Contains(x, plus.top)) {
             const std::string path = field.path;
-            if (!form.AddSequenceElement(field, *commands)) {
+            if (form.RequestAddSequenceElement(field, *commands) == CommandSubmission::REJECTED) {
                 return;
             }
             Refresh();
@@ -1050,7 +1062,7 @@ namespace sky::editor {
         } else if (minus.Contains(x, minus.top)) {
             const int32_t count = static_cast<int32_t>(field.descriptor.GetSequenceCount());
             if (count > 0) {
-                if (!form.RemoveSequenceElement(field, static_cast<uint32_t>(count - 1), *commands)) {
+                if (form.RequestRemoveSequenceElement(field, static_cast<uint32_t>(count - 1), *commands) == CommandSubmission::REJECTED) {
                     return;
                 }
                 Refresh();

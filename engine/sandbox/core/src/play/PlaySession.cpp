@@ -6,6 +6,11 @@
 
 namespace sky::editor {
 
+    PlaySession::~PlaySession()
+    {
+        Stop();
+    }
+
     bool PlaySession::Play()
     {
         if (state == PlayState::Paused) {

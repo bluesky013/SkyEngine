@@ -13,21 +13,22 @@ static const char *TAG = "WorldSubSystemRegistry";
 namespace sky {
 
     namespace {
-        Uuid ConfigType(const WorldSubSystemRegistration &registration)
-        {
-            return registration.configType ? registration.configType->registeredId : Uuid{};
-        }
         bool ValidDefault(const WorldSubSystemRegistration &registration)
         {
-            if (!registration.makeDefaultConfig) {
-                return registration.configType == nullptr;
-            }
-            const Any value = registration.makeDefaultConfig();
-            return registration.configType ? value.Info() && value.Info()->registeredId == ConfigType(registration) : !value;
+            if (registration.configType && !registration.makeDefaultConfig)
+                return false;
+            const Any value = registration.makeDefaultConfig ? registration.makeDefaultConfig() : Any{};
+            if (registration.configType ? value.Info() != registration.configType : bool(value))
+                return false;
+            std::string error;
+            if (registration.validate && !registration.validate(value, error))
+                return false;
+            std::vector<AssetProductReference> references;
+            return !registration.collectAssetReferences || registration.collectAssetReferences(value, references, error);
         }
         bool Compatible(const WorldSubSystemRegistration &runtime, const WorldSubSystemRegistration &schema)
         {
-            return ConfigType(runtime) == ConfigType(schema) && bool(runtime.makeDefaultConfig) == bool(schema.makeDefaultConfig) &&
+            return runtime.configType == schema.configType && bool(runtime.makeDefaultConfig) == bool(schema.makeDefaultConfig) &&
                    ValidDefault(runtime) && ValidDefault(schema);
         }
     } // namespace
@@ -80,10 +81,10 @@ namespace sky {
         return it != registrations.end() ? &it->second : nullptr;
     }
 
-    const WorldSubSystemRegistration *WorldSubSystemRegistry::GetPersistentSchema(const Name &name) const
+    const WorldSubSystemRegistration *WorldSubSystemRegistry::GetPersistentSchema(const Name &name, bool allowRuntimeFallback) const
     {
         const auto it = persistentSchemas.find(name);
-        return it != persistentSchemas.end() ? &it->second : GetRegistration(name);
+        return it != persistentSchemas.end() ? &it->second : allowRuntimeFallback ? GetRegistration(name) : nullptr;
     }
 
     std::unique_ptr<IWorldSubSystem> WorldSubSystemRegistry::Create(const Name &name, World &world, const Any &config) const

@@ -9,6 +9,7 @@
 #include <core/template/ReferenceObject.h>
 #include <core/util/Macros.h>
 #include <core/util/Uuid.h>
+#include <framework/asset/AssetProduct.h>
 #include <framework/serialization/BinaryArchive.h>
 #include <framework/serialization/JsonArchive.h>
 
@@ -17,6 +18,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -28,6 +30,31 @@ namespace sky {
     // The completion handle is a shared_future so it can be copied under the lock and awaited outside
     // it (a plain std::future is move-only and would force waiting while holding the lock).
     using AsyncTask = std::pair<TaskNodePtr, std::shared_future<void>>;
+
+    struct AssetAdmissionStats {
+        uint64_t fullBulkValidations = 0;
+        uint64_t copiedBulkBytes     = 0;
+    };
+
+    // Only checked admission/sealing creates this owned backing; sharing it does not make an Asset wrapper immutable.
+    class ImmutableAssetBulk final {
+    public:
+        std::span<const uint8_t> Bytes() const
+        {
+            return bytes;
+        }
+        uint64_t RetainedBytes() const
+        {
+            return sizeof(ImmutableAssetBulk) + bytes.capacity() + validationKey.capacity();
+        }
+
+    private:
+        friend class AssetManager;
+        ImmutableAssetBulk() = default;
+        std::vector<uint8_t>        bytes;
+        std::vector<uint8_t>        validationKey;
+        std::shared_ptr<const char> validationOwner;
+    };
 
     class AssetBase {
     public:
@@ -72,8 +99,12 @@ namespace sky {
             return revision;
         }
 
-        void AddDependencies(const Uuid &id);
-        void ResetDependencies();
+        void                  AddDependencies(const Uuid &id);
+        void                  ResetDependencies();
+        std::span<const Uuid> GetDependencies() const
+        {
+            return dependencies;
+        }
         // Blocks until the asset reaches LOADED or FAILED.
         // MUST NOT be called from the asset executor's worker (loader or cook) pool threads.
         void BlockUntilLoaded() const;
@@ -81,11 +112,20 @@ namespace sky {
         // ---- bulk payload (build side: opaque bytes appended after the header) ----
         // The per-resource layout (offsets/sizes) lives in the asset's typed header;
         // the bulk is addressed by those (see ReadBulk).
-        void AddBulk(const void *data, size_t size);
+        void                                             AddBulk(const void *data, size_t size);
+        ProductStatus                                    SetImmutableBulk(std::shared_ptr<const ImmutableAssetBulk> payload);
+        const std::shared_ptr<const ImmutableAssetBulk> &GetImmutableBulk() const
+        {
+            return immutableBulk;
+        }
+        std::span<const uint8_t> GetBuildBulk() const
+        {
+            return immutableBulk ? immutableBulk->Bytes() : std::span<const uint8_t>(bulk);
+        }
         // ---- bulk payload (load side: read a byte range of the bulk on demand) ----
         bool HasBulk() const
         {
-            return productStream != nullptr;
+            return immutableBulk || productStream != nullptr;
         }
         std::vector<uint8_t> ReadBulk(uint64_t offset, uint64_t size) const;
 
@@ -126,14 +166,16 @@ namespace sky {
     protected:
         friend class AssetManager;
 
-        Uuid                  instanceId = Uuid::Create();
-        Uuid                  uuid;
-        Name                  type;
-        std::vector<Uuid>     dependencies;
-        std::vector<AssetPtr> depAssets;
+        Uuid                        instanceId = Uuid::Create();
+        Uuid                        uuid;
+        Name                        type;
+        std::vector<Uuid>           dependencies;
+        std::vector<AssetPtr>       depAssets;
+        std::shared_ptr<const char> constructionOwner;
 
         // build side
-        std::vector<uint8_t> bulk;
+        std::vector<uint8_t>                      bulk;
+        std::shared_ptr<const ImmutableAssetBulk> immutableBulk;
         // load side
         uint64_t                  bulkStart = 0;
         mutable IStreamArchivePtr productStream;
@@ -210,6 +252,23 @@ namespace sky {
         virtual bool Load(IStreamArchive &archive, const std::shared_ptr<AssetBase> &asset) = 0;
 
         virtual bool SaveChecked(OStreamArchive &, const std::shared_ptr<AssetBase> &) = 0;
+
+        virtual ProductStatus ValidateTransient(const AssetPtr &, std::span<const uint8_t>, std::vector<AssetProductReference> &) const
+        {
+            return {ProductError::Unsupported, "Asset handler does not support checked transient admission"};
+        }
+        virtual ProductStatus TransientBulkKey(const AssetPtr &, std::vector<uint8_t> &) const
+        {
+            return {ProductError::Unsupported, "Asset handler does not provide an exact bulk validation key"};
+        }
+        virtual ProductStatus ValidateTransientMetadata(const AssetPtr &, uint64_t, std::vector<AssetProductReference> &) const
+        {
+            return {ProductError::Unsupported, "Asset handler requires complete transient validation"};
+        }
+
+    private:
+        friend class AssetManager;
+        const std::shared_ptr<const char> constructionOwner = std::make_shared<const char>();
     };
 
     template <typename T>
@@ -256,6 +315,28 @@ namespace sky {
             BinaryOutputArchive binary(archive);
             binary.SaveObject(assetBase->GetData(), TypeInfo<DataType>::RegisteredId());
             return binary.IsValid() && archive.GetStream().good();
+        }
+
+        ProductStatus
+        ValidateTransient(const AssetPtr &asset, std::span<const uint8_t> bulk, std::vector<AssetProductReference> &references) const override
+        {
+            if constexpr (requires(const DataType &data) { AssetTraits<T>::ValidateTransient(data, bulk, references); }) {
+                return AssetTraits<T>::ValidateTransient(std::static_pointer_cast<Asset<T>>(asset)->Data(), bulk, references);
+            }
+            return {ProductError::Unsupported, "Asset schema does not support checked transient admission"};
+        }
+        ProductStatus TransientBulkKey(const AssetPtr &asset, std::vector<uint8_t> &out) const override
+        {
+            if constexpr (requires(const DataType &data) { AssetTraits<T>::TransientBulkKey(data, out); })
+                return AssetTraits<T>::TransientBulkKey(std::static_pointer_cast<Asset<T>>(asset)->Data(), out);
+            return {ProductError::Unsupported, "Asset schema does not provide an exact bulk validation key"};
+        }
+        ProductStatus
+        ValidateTransientMetadata(const AssetPtr &asset, uint64_t bulkSize, std::vector<AssetProductReference> &references) const override
+        {
+            if constexpr (requires(const DataType &data) { AssetTraits<T>::ValidateTransientMetadata(data, bulkSize, references); })
+                return AssetTraits<T>::ValidateTransientMetadata(std::static_pointer_cast<Asset<T>>(asset)->Data(), bulkSize, references);
+            return {ProductError::Unsupported, "Asset schema requires complete transient validation"};
         }
 
     protected:

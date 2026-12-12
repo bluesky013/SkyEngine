@@ -3,6 +3,7 @@
 //
 
 #include "TestTypes.h"
+#include <editor/core/document/SceneDocument.h>
 #if defined(SKY_TEST_CONTENT_EDITOR)
     #include <content/assets/ContentReflection.h>
     #include <content/editor/WorldEditorUi.h>
@@ -22,6 +23,7 @@ int main(int argc, char **argv)
     sky::editor::test::RegisterTestTypes();
     sky::editor::RegisterEditorSettings(sky::SerializationContext::Get());
     sky::editor::ViewportControlSettings::Reflect();
+    sky::editor::SceneStructureSettings::Reflect();
     sky::editor::refldemo::RegisterTypes(sky::SerializationContext::Get());
 #if defined(SKY_TEST_CONTENT_EDITOR)
     sky::content::RegisterContentAssets(sky::SerializationContext::Get());

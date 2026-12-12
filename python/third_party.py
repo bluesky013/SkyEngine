@@ -147,6 +147,11 @@ def compute_package_key(package, platform=None):
     """Compute a hash from package config to detect changes."""
     relevant = {k: v for k, v in package.items() if k not in ('name',)}
     target = platform or args.platform
+    if package.get('dependencies'):
+        manifest = Path(args.engine) / 'cmake/thirdparty.json'
+        definitions = {item['name']: item for item in json.loads(manifest.read_text(encoding='utf-8'))['packages']}
+        relevant['dependency_keys'] = {name: compute_package_key(definitions[name], target)
+                                      for name in package['dependencies']}
     if target in MACOS_ARCHITECTURES:
         relevant['macos_architecture'] = MACOS_ARCHITECTURES[target]
     elif target == 'IOS':
@@ -307,12 +312,82 @@ def tool_source_error(package):
     return None
 
 
+def sdk_required_files(name, configuration):
+    config = configuration.lower()
+    if name == 'usd':
+        return ['pxrConfig.cmake', 'cmake/pxrTargets.cmake', f'cmake/pxrTargets-{config}.cmake',
+                'lib/usd/plugInfo.json', 'plugin/usd/plugInfo.json', 'share/licenses/usd/LICENSE.txt',
+                'share/licenses/usd/NOTICE.txt', 'share/licenses/usd/SKYENGINE-MODIFICATIONS.txt']
+    if name == 'onetbb':
+        return ['lib/cmake/TBB/TBBConfig.cmake', 'lib/cmake/TBB/TBBTargets.cmake',
+                f'lib/cmake/TBB/TBBTargets-{config}.cmake', 'share/licenses/onetbb/LICENSE.txt',
+                'share/licenses/onetbb/third-party-programs.txt']
+    return []
+
+
+def stage_sdk_licenses(name, source_dir, install_dir, manifest):
+    required = {'usd': ('LICENSE.txt', 'NOTICE.txt'),
+                'onetbb': ('LICENSE.txt', 'third-party-programs.txt')}.get(name, ())
+    for filename in required:
+        if not (Path(source_dir) / filename).is_file():
+            print(f'[third-party] required license missing: {Path(source_dir) / filename}')
+            return False
+    directory = Path(install_dir) / 'share/licenses' / name
+    directory.mkdir(parents=True, exist_ok=True)
+    for filename in dict.fromkeys(('LICENSE.txt', 'LICENSE', 'NOTICE.txt', 'NOTICE', *required)):
+        source = Path(source_dir) / filename
+        if source.is_file():
+            shutil.copy2(source, directory / filename)
+    if name == 'usd':
+        processing = ('lib/libusd_ms.dylib: build-time dependency RPATHs removed, @loader_path added as needed; '
+                      'binary re-signed with an ad-hoc signature.'
+                      if manifest['platform'] in MACOS_ARCHITECTURES else 'No post-install binary path or signature changes.')
+        (directory / 'SKYENGINE-MODIFICATIONS.txt').write_text(
+            'SkyEngine OpenUSD SDK installation processing\n'
+            f"Upstream commit: {manifest['commit']}\n"
+            f"Platform/configuration: {manifest['platform']}/{manifest['configuration']}\n"
+            f'{processing}\nBuild options and dependency identity are recorded in sky-sdk.json (sdk-manifest.json when staged).\n',
+            encoding='utf-8')
+    return True
+
+
 def package_output_error(package, platform):
     if package.get('is_tool'):
         return tool_source_error(package)
     output = Path(args.output) / platform / package['name']
     if not output.is_dir():
         return f'package output missing: {output}'
+    if package.get('install_layout') == 'config-prefix':
+        for configuration in ('Debug', 'Release'):
+            prefix = output / configuration
+            if not (prefix / 'sky-sdk.json').is_file():
+                return f'SDK manifest missing: {prefix}'
+            manifest = json.loads((prefix / 'sky-sdk.json').read_text(encoding='utf-8'))
+            if (manifest.get('commit') != package.get('commit') or manifest.get('configuration') != configuration
+                    or manifest.get('platform') != platform):
+                return f'SDK manifest identity mismatch: {prefix}'
+            if package.get('runtime_layout') and manifest.get('runtime_layout') != package['runtime_layout']:
+                return f'SDK runtime layout mismatch: {prefix}'
+            for option, expected in package.get('options', {}).items():
+                if manifest.get('options', {}).get(option) != expected:
+                    return f'SDK option mismatch: {option} at {prefix}'
+            if package['name'] == 'usd':
+                dependency_path = output.parent / 'onetbb' / configuration / 'sky-sdk.json'
+                if not dependency_path.is_file():
+                    return f'SDK dependency manifest missing: {dependency_path}'
+                dependency = json.loads(dependency_path.read_text(encoding='utf-8'))
+                if manifest.get('dependencies', {}).get('onetbb') != dependency:
+                    return f'SDK dependency identity mismatch: {prefix}'
+            required = sdk_required_files(package['name'], configuration)
+            if manifest.get('required_files') != required:
+                return f'SDK required-file manifest mismatch: {prefix}; republish the pinned SDK'
+            for relative in required:
+                if not (prefix / relative).is_file():
+                    return f'SDK required file missing: {prefix / relative}'
+            artifact_error = apple_artifact_error(prefix, platform)
+            if artifact_error:
+                return artifact_error
+        return None
     if not package.get('header_only'):
         return apple_artifact_error(output, platform)
     return None
@@ -432,7 +507,11 @@ def run_cmake(build_dir: str, source_dir: str, build_type, options: dict[str, st
 
         # A reused build tree keeps old runtime libraries in install/lib; a
         # static package must not publish them.
-        if log_name == 'slang' and str(options.get('SLANG_LIB_TYPE', '')).upper() == 'STATIC':
+        if log_name in ('usd', 'onetbb'):
+            sdk_install = Path(build_dir) / 'install'
+            if sdk_install.exists():
+                shutil.rmtree(sdk_install)
+        elif log_name == 'slang' and str(options.get('SLANG_LIB_TYPE', '')).upper() == 'STATIC':
             shutil.rmtree(os.path.join(build_dir, 'install', 'lib'), ignore_errors=True)
 
         print(f"  [install] {build_type}")
@@ -453,7 +532,13 @@ def run_cmake(build_dir: str, source_dir: str, build_type, options: dict[str, st
         if log_file:
             log_file.close()
 
-def copy_package(name, install_dir, build_type):
+def copy_package(name, install_dir, build_type, install_layout=None):
+    if install_layout == 'config-prefix':
+        destination = Path(get_platform_output_root()) / name / build_type
+        if destination.exists():
+            shutil.rmtree(destination)
+        shutil.copytree(install_dir, destination, symlinks=True)
+        return
     src_inc_path = os.path.join(install_dir, "include")
     src_src_path = os.path.join(install_dir, "src")
     src_lib_path = os.path.join(install_dir, "lib")
@@ -613,7 +698,46 @@ def slang_build_identity(source_dir, options):
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
-def build_package_type(name, source_dir, build_type, options, cache, components, header_only=False):
+def normalize_usd_macos_runtime(install_dir, options):
+    library = Path(install_dir) / 'lib/libusd_ms.dylib'
+    inspection = subprocess.run(['otool', '-l', str(library)], capture_output=True, text=True, check=False)
+    if inspection.returncode:
+        print(f'[usd] otool failed ({inspection.returncode}): {inspection.stderr.strip()}')
+        return False
+    load_commands = inspection.stdout.splitlines()
+    rpaths = []
+    in_rpath = False
+    for line in load_commands:
+        line = line.strip()
+        if line.startswith('cmd '):
+            in_rpath = line == 'cmd LC_RPATH'
+        elif in_rpath and line.startswith('path '):
+            rpaths.append(line[5:].split(' (offset ', 1)[0])
+            in_rpath = False
+    dependency_path = str(Path(options['TBB_DIR']).parent.parent)
+    if any(path not in (dependency_path, '@loader_path', '@loader_path/lib') for path in rpaths):
+        print(f'[usd] unexpected runtime search paths: {rpaths}')
+        return False
+    # The tool deployment co-locates TBB and USD in lib; upstream embeds the build dependency prefix.
+    commands = []
+    for path in rpaths:
+        if path != '@loader_path':
+            commands.append(['install_name_tool', '-delete_rpath', path, str(library)])
+    if '@loader_path' not in rpaths:
+        commands.append(['install_name_tool', '-add_rpath', '@loader_path', str(library)])
+    commands.append(['codesign', '--force', '--sign', '-', '--timestamp=none', str(library)])
+    for command in commands:
+        result = subprocess.run(command, capture_output=True, text=True, check=False)
+        if result.returncode:
+            print(f'[usd] {command[0]} failed ({result.returncode}): {result.stderr.strip()}')
+            return False
+    return True
+
+
+def build_package_type(name, source_dir, build_type, options, cache, components, header_only=False, install_layout=None):
+    if install_layout == 'config-prefix' and get_extra_cmake_args():
+        print(f'[third-party] {name} has a pinned SDK recipe; SKY_3RD_CMAKE_ARGS overrides are not supported')
+        return False
     option_error = apple_option_error(options, args.platform)
     if option_error:
         print(f'[apple] {option_error}')
@@ -627,6 +751,8 @@ def build_package_type(name, source_dir, build_type, options, cache, components,
     install_dir = os.path.join(build_dir, 'install')
 
     fill_common_options(options, build_type, install_dir)
+    if name == 'usd':
+        options['TBB_DIR'] = normalize_cmake_path(Path(get_platform_output_root()) / 'onetbb' / build_type / 'lib/cmake/TBB')
 
     # Reusing Slang's build tree across a tag/option change can keep generated
     # modules from the previous version; rebuild from scratch when it changes.
@@ -661,12 +787,37 @@ def build_package_type(name, source_dir, build_type, options, cache, components,
     else:
         run_cmake(build_dir, source_dir, build_type, options, cache, components, log_name=name)
 
+    if name == 'usd' and args.platform in MACOS_ARCHITECTURES:
+        if not normalize_usd_macos_runtime(install_dir, options):
+            return False
+
     if not header_only:
         artifact_error = apple_artifact_error(install_dir, args.platform)
         if artifact_error:
             print(f'[apple] {artifact_error}')
             return False
-    copy_package(name, install_dir, build_type)
+    if install_layout == 'config-prefix':
+        revision_result = subprocess.run(['git', '-C', source_dir, 'rev-parse', 'HEAD'],
+                                         capture_output=True, text=True, check=False)
+        if revision_result.returncode:
+            print(f'[third-party] SDK source revision unavailable: {revision_result.stderr.strip()}')
+            return False
+        revision = revision_result.stdout.strip()
+        manifest = {'name': name, 'commit': revision, 'configuration': build_type, 'platform': args.platform,
+                    'generator': tool_chain[args.platform], 'options': options}
+        if name == 'usd':
+            dependency = Path(get_platform_output_root()) / 'onetbb' / build_type / 'sky-sdk.json'
+            manifest['dependencies'] = {'onetbb': json.loads(dependency.read_text(encoding='utf-8'))}
+            manifest['runtime_layout'] = 'co-located-usd-tbb-v1'
+        manifest['required_files'] = sdk_required_files(name, build_type)
+        if not stage_sdk_licenses(name, source_dir, install_dir, manifest):
+            return False
+        for relative in manifest['required_files']:
+            if not (Path(install_dir) / relative).is_file():
+                print(f'[third-party] SDK required file missing: {Path(install_dir) / relative}')
+                return False
+        Path(install_dir, 'sky-sdk.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+    copy_package(name, install_dir, build_type, install_layout)
     if identity is not None:
         Path(identity_file).write_text(identity + '\n', encoding='utf-8')
     return True
@@ -754,7 +905,7 @@ def host_generator_error(directory):
 
 
 
-def build_package(name, source_dir, options, cache, components, header_only=False):
+def build_package(name, source_dir, options, cache, components, header_only=False, install_layout=None):
     print("build package ...", name)
     if name == 'slang':
         # GitVersion caches SLANG_VERSION_* in CMakeCache.txt, so a reused build
@@ -776,12 +927,12 @@ def build_package(name, source_dir, options, cache, components, header_only=Fals
             return False
         options['SLANG_GENERATORS_PATH'] = generators
     if header_only:
-        if not build_package_type(name, source_dir, 'Release', dict(options), cache, components, header_only=True):
+        if not build_package_type(name, source_dir, 'Release', dict(options), cache, components, header_only=True, install_layout=install_layout):
             return False
     else:
-        if not build_package_type(name, source_dir, 'Debug', dict(options), cache, components):
+        if not build_package_type(name, source_dir, 'Debug', dict(options), cache, components, install_layout=install_layout):
             return False
-        if not build_package_type(name, source_dir, 'Release', dict(options), cache, components):
+        if not build_package_type(name, source_dir, 'Release', dict(options), cache, components, install_layout=install_layout):
             return False
     print("build package done")
     return True
@@ -861,6 +1012,10 @@ def process_package(package):
         run_git_with_retry(f"fetch tag {tag} for {name}", lambda: repo.git.fetch('--depth=1', 'origin', f'refs/tags/{tag}'))
         repo.git.checkout('--detach', 'FETCH_HEAD')
 
+    if package.get('install_layout') == 'config-prefix' and repo.is_dirty(untracked_files=False):
+        print(f'[third-party] pinned SDK source has local modifications: {clone_dir}')
+        return False
+
     # use custom step
     if custom and custom_engine:
         custom = os.path.join(args.engine, custom)
@@ -904,7 +1059,33 @@ def process_package(package):
     if is_tool is True:
         return
 
-    return build_package(name, source_dir, options, cache, components, header_only=header_only)
+    return build_package(name, source_dir, options, cache, components, header_only=header_only,
+                         install_layout=package.get('install_layout'))
+
+
+def selected_packages(packages, target):
+    definitions = {package['name']: package for package in packages}
+    selected = []
+    visiting = set()
+    completed = set()
+
+    def visit(name):
+        if name not in definitions:
+            parser.error(f'unknown third-party package: {name}')
+        if name in visiting:
+            parser.error(f'cyclic third-party dependency: {name}')
+        if name in completed:
+            return
+        visiting.add(name)
+        for dependency in definitions[name].get('dependencies', []):
+            visit(dependency)
+        visiting.remove(name)
+        completed.add(name)
+        selected.append(definitions[name])
+
+    for name in ([target] if target else definitions):
+        visit(name)
+    return selected
 
 
 def pack_output(zip_path):
@@ -1010,7 +1191,7 @@ def app_main():
     with open(json_file, 'r', encoding='utf-8') as file:
         data = json.load(file)
 
-    packages = data.get('packages', [])
+    packages = selected_packages(data.get('packages', []), args.target)
 
     if args.list:
         list_packages(packages)
@@ -1054,10 +1235,7 @@ def app_main():
 
     metadata = load_build_metadata()
 
-    if args.target:
-        filtered = list(filter(lambda pkg: pkg['name'] == args.target, packages))
-    else:
-        filtered = packages
+    filtered = packages
 
     built_any = False
     for package in filtered:

@@ -3,11 +3,13 @@
 // Created on 2026/10/08.
 //
 
+#include <editor/core/asset/AssetCookService.h>
 #include <editor/core/asset/AssetMutationService.h>
 #include <editor/core/asset/AssetPreviewProvider.h>
 #include <editor/core/asset/AssetThumbnailProvider.h>
 #include <editor/core/asset/EditorAssetCatalog.h>
 #include <editor/core/asset/EditorAssetEditor.h>
+#include <editor/core/document/SceneDocumentBackendRegistry.h>
 
 #include <framework/asset/AssetBuilderManager.h>
 #include <framework/asset/AssetCommon.h>
@@ -667,4 +669,39 @@ TEST(EditorAssetCatalog, CookOverrideReadWrite)
     db->Reset();
     db->SetWorkSpaceFs({});
     fs::remove_all(root);
+}
+
+TEST_F(GeneratedSourceSave, GenericCookRejectsSceneBackendsWithoutExportingAnImplicitRevision)
+{
+    auto *registry = SceneDocumentBackendRegistry::Get();
+    ASSERT_TRUE(registry->Register(".scene-export-test", "SceneCookGateTest",
+                                   [](const SceneDocumentOpenContext &) -> std::shared_ptr<SceneDocument> { return {}; }));
+    auto                        *builders       = sky::AssetBuilderManager::Get();
+    const auto                   previousConfig = builders->GetCookConfig();
+    const std::array<uint8_t, 2> bytes{'{', '}'};
+    for (const bool configured : {false, true}) {
+        sky::CookConfig config;
+        if (configured)
+            EXPECT_TRUE(config.Parse(R"({"targets":{"test":{"bundle":"common"}}})"));
+        builders->SetCookConfig(std::move(config));
+        for (const bool all : {false, true}) {
+            const std::string path    = std::string(configured ? "configured-" : "unconfigured-") + (all ? "all" : "one") + ".scene-export-test";
+            const auto        created = sky::AssetDataBase::Get()->CreateAsset("workspace", sky::FilePath(path), bytes);
+            EXPECT_TRUE(created) << created.Describe();
+            if (!created)
+                continue;
+            if (all)
+                AssetCookService::Get()->RequestCookAll();
+            else
+                AssetCookService::Get()->RequestCook(created.source->uuid);
+            AssetCookService::Get()->Drain();
+            EditorAssetItem item;
+            EXPECT_TRUE(EditorAssetCatalog::Get()->Find(created.source->uuid, item));
+            EXPECT_EQ(item.state, AssetCookState::Failed);
+            EXPECT_NE(item.error.find("Export Current World"), std::string::npos);
+            EXPECT_EQ(Read(path.c_str()), "{}");
+        }
+    }
+    builders->SetCookConfig(previousConfig);
+    EXPECT_TRUE(registry->Unregister(".scene-export-test", "SceneCookGateTest"));
 }

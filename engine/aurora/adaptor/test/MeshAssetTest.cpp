@@ -3,9 +3,16 @@
 //
 
 #include <aurora/adaptor/assets/MeshAsset.h>
+#include <aurora/adaptor/components/AuroraComponentData.h>
+#include <aurora/rhi/VertexSemantic.h>
 
 #include <core/archive/MemoryStreamArchive.h>
+#include <core/hash/Fnv1a.h>
 #include <framework/serialization/BinaryArchive.h>
+#include <framework/world/ComponentFactory.h>
+
+#include <cstring>
+#include <limits>
 
 #include <gtest/gtest.h>
 
@@ -53,6 +60,157 @@ namespace {
     }
 
 } // namespace
+
+namespace {
+    aurora::MeshAssetData MakeTransientMesh(std::vector<uint8_t> &bulk, bool wide)
+    {
+        aurora::MeshAssetData data;
+        data.vertexCount  = 3;
+        data.vertexStride = 12;
+        data.vertexSize   = 36;
+        data.indexOffset  = data.vertexSize;
+        data.indexCount   = 3;
+        data.indexType    = uint32_t(wide ? aurora::IndexType::U32 : aurora::IndexType::U16);
+        data.indexSize    = wide ? 12 : 6;
+        data.attributes.push_back({0, 0, 0, uint32_t(aurora::Format::F_RGB32), 0});
+        data.subMeshes.push_back({0, 3, 0});
+        data.materials.push_back(Uuid::CreateWithSeed(31));
+        bulk.resize(data.vertexSize + data.indexSize);
+        for (uint32_t i = 0; i < 3; ++i) {
+            if (wide) {
+                std::memcpy(bulk.data() + data.indexOffset + i * 4, &i, sizeof(i));
+            } else {
+                const auto value = uint16_t(i);
+                std::memcpy(bulk.data() + data.indexOffset + i * 2, &value, sizeof(value));
+            }
+        }
+        return data;
+    }
+} // namespace
+
+TEST(MeshAssetTest, TransientValidatesBothIndexWidthsAndExtractsMaterialReferences)
+{
+    for (const bool wide : {false, true}) {
+        std::vector<uint8_t>               bulk;
+        const auto                         data = MakeTransientMesh(bulk, wide);
+        std::vector<AssetProductReference> references;
+        ASSERT_TRUE(AssetTraits<aurora::Mesh>::ValidateTransient(data, bulk, references));
+        ASSERT_EQ(references.size(), 1u);
+        EXPECT_EQ(references[0].uuid, data.materials[0]);
+        EXPECT_EQ(references[0].type, "AuroraMaterial");
+        bulk[data.indexOffset + data.indexSize - (wide ? 4 : 2)] = 3;
+        std::vector<AssetProductReference> metadataReferences;
+        ASSERT_TRUE(AssetTraits<aurora::Mesh>::ValidateTransientMetadata(data, bulk.size(), metadataReferences));
+        ASSERT_EQ(metadataReferences.size(), 1u);
+        EXPECT_EQ(metadataReferences[0].uuid, data.materials[0]);
+        const auto sentinel = Uuid::CreateWithSeed(32);
+        references          = {{sentinel, "unchanged"}};
+        const auto status   = AssetTraits<aurora::Mesh>::ValidateTransient(data, bulk, references);
+        EXPECT_EQ(status.error, ProductError::InvalidData);
+        EXPECT_EQ(status.message, "Transient Mesh index exceeds the vertex count");
+        ASSERT_EQ(references.size(), 1u);
+        EXPECT_EQ(references[0].uuid, sentinel);
+        EXPECT_EQ(references[0].type, "unchanged");
+    }
+}
+
+TEST(MeshAssetTest, TransientRejectsMissingBulkInvalidAttributesAndNonfiniteVertices)
+{
+    std::vector<uint8_t> bulk;
+    const auto           original = MakeTransientMesh(bulk, false);
+    const auto           sentinel = Uuid::CreateWithSeed(32);
+    const auto reject = [&](const aurora::MeshAssetData &data, std::span<const uint8_t> bytes, ProductError expected = ProductError::InvalidData) {
+        for (const bool metadata : {false, true}) {
+            SCOPED_TRACE(metadata ? "metadata" : "full");
+            std::vector<AssetProductReference> references{{sentinel, "unchanged"}};
+            const auto status = metadata ? AssetTraits<aurora::Mesh>::ValidateTransientMetadata(data, bytes.size(), references)
+                                         : AssetTraits<aurora::Mesh>::ValidateTransient(data, bytes, references);
+            EXPECT_EQ(status.error, expected);
+            EXPECT_FALSE(status.message.empty());
+            ASSERT_EQ(references.size(), 1u);
+            EXPECT_EQ(references[0].uuid, sentinel);
+            EXPECT_EQ(references[0].type, "unchanged");
+        }
+    };
+    reject(original, std::span(bulk).first(bulk.size() - 1));
+    auto data        = original;
+    data.indexOffset = 0;
+    reject(data, bulk);
+    data                      = original;
+    data.attributes[0].offset = 4;
+    reject(data, bulk);
+    data                        = original;
+    data.attributes[0].semantic = UINT8_MAX;
+    reject(data, bulk);
+    data                      = original;
+    data.attributes[0].format = UINT32_MAX;
+    reject(data, bulk, ProductError::Unsupported);
+    data                        = original;
+    data.attributes[0].reserved = 1;
+    reject(data, bulk);
+    data                             = original;
+    data.attributes[0].semanticIndex = 1;
+    reject(data, bulk);
+    data = original;
+    data.attributes.push_back({uint8_t(aurora::VertexSemantic::UV1), 1, 0, uint32_t(aurora::Format::F_RG32), 0});
+    reject(data, bulk);
+    data              = original;
+    data.vertexStride = UINT32_MAX;
+    reject(data, bulk);
+    data              = original;
+    data.materials[0] = {};
+    reject(data, bulk);
+    const float invalid = std::numeric_limits<float>::infinity();
+    std::memcpy(bulk.data() + original.vertexSize - sizeof(invalid), &invalid, sizeof(invalid));
+    std::vector<AssetProductReference> metadataReferences;
+    ASSERT_TRUE(AssetTraits<aurora::Mesh>::ValidateTransientMetadata(original, bulk.size(), metadataReferences));
+    ASSERT_EQ(metadataReferences.size(), 1u);
+    EXPECT_EQ(metadataReferences[0].uuid, original.materials[0]);
+    std::vector<AssetProductReference> references{{sentinel, "unchanged"}};
+    const auto                         status = AssetTraits<aurora::Mesh>::ValidateTransient(original, bulk, references);
+    EXPECT_EQ(status.error, ProductError::InvalidData);
+    EXPECT_EQ(status.message, "Transient Mesh vertex values must be finite");
+    ASSERT_EQ(references.size(), 1u);
+    EXPECT_EQ(references[0].uuid, sentinel);
+    EXPECT_EQ(references[0].type, "unchanged");
+}
+
+TEST(MeshAssetTest, PersistentReferenceCollectorsReportTypedResourcesWithoutRuntimeComponents)
+{
+    const auto *factory = ComponentFactory::Get();
+    const auto  mesh    = factory->GetPersistentAssetReferences(Uuid::CreateWithSeed(Fnv1a32("StaticMeshComponent")));
+    const auto  camera  = factory->GetPersistentAssetReferences(Uuid::CreateWithSeed(Fnv1a32("CameraComponent")));
+    const auto  light   = factory->GetPersistentAssetReferences(Uuid::CreateWithSeed(Fnv1a32("DirectLightComponent")));
+    ASSERT_NE(mesh, nullptr);
+    ASSERT_NE(camera, nullptr);
+    ASSERT_NE(light, nullptr);
+    EXPECT_EQ(factory->GetPersistentAssetReferences(Uuid::CreateWithSeed(Fnv1a32("SkeletalMeshComponent"))), nullptr);
+    aurora::StaticMeshComponentData data;
+    data.mesh     = Uuid::CreateWithSeed(35);
+    data.material = Uuid::CreateWithSeed(36);
+    std::vector<ComponentAssetReference> references;
+    std::string                          error;
+    ASSERT_TRUE(mesh(&data, references, error));
+    ASSERT_EQ(references.size(), 2u);
+    EXPECT_EQ(references[0].uuid, data.mesh);
+    EXPECT_EQ(references[0].type, "AuroraMesh");
+    EXPECT_EQ(references[1].uuid, data.material);
+    EXPECT_EQ(references[1].type, "AuroraMaterial");
+    references.clear();
+    data.material = {};
+    ASSERT_TRUE(mesh(&data, references, error));
+    ASSERT_EQ(references.size(), 1u);
+    aurora::CameraComponentData cameraData;
+    aurora::DirectLightData     lightData;
+    ASSERT_TRUE(camera(&cameraData, references, error));
+    ASSERT_TRUE(light(&lightData, references, error));
+    EXPECT_EQ(references.size(), 1u);
+    cameraData.farZ = cameraData.nearZ;
+    EXPECT_FALSE(camera(&cameraData, references, error));
+    lightData.intensity = std::numeric_limits<float>::quiet_NaN();
+    EXPECT_FALSE(light(&lightData, references, error));
+    EXPECT_EQ(references.size(), 1u);
+}
 
 TEST(MeshAssetTest, RoundTripMaterialsAndVersion)
 {

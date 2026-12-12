@@ -5,6 +5,7 @@
 #include <editor/core/asset/AssetCookService.h>
 
 #include <editor/core/asset/EditorAssetCatalog.h>
+#include <editor/core/document/SceneDocumentBackendRegistry.h>
 
 #include <framework/asset/AssetBuilderManager.h>
 #include <framework/asset/AssetDataBase.h>
@@ -60,6 +61,14 @@ namespace sky::editor {
         const auto &cookCfg = sky::AssetBuilderManager::Get()->GetCookConfig();
         const auto  targets = cookCfg.GetTargets(db->GetCookJson(owner), cookCfg.GetActivePlatform());
 
+        if (SceneDocumentBackendRegistry::Get()->Has(source->ext)) {
+            if (targets.empty())
+                EditorAssetCatalog::Get()->OnBuildFinished(uuid, {}, false, "Scene sources require Export Current World from the editor");
+            for (const auto &target : targets)
+                EditorAssetCatalog::Get()->OnBuildFinished(uuid, target, false, "Scene sources require Export Current World from the editor");
+            return;
+        }
+
         EditorAssetCatalog::Get()->BeginCook(uuid, targets);
         db->BuildAllTargets(uuid);
     }
@@ -72,7 +81,7 @@ namespace sky::editor {
         }
         auto *builders = sky::AssetBuilderManager::Get();
         db->ForEachSource([&](const sky::AssetSourcePtr &source) {
-            if (source != nullptr && builders->HasBuilder(source->ext)) {
+            if (source != nullptr && (builders->HasBuilder(source->ext) || SceneDocumentBackendRegistry::Get()->Has(source->ext))) {
                 CookOne(source->uuid);
             }
         });

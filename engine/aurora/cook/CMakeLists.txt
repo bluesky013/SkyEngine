@@ -23,6 +23,7 @@ sky_add_library(TARGET AuroraCook.Static STATIC
         lodgroup/include
     LINK_LIBS
         Aurora.Assets.Static
+        Aurora.RHI.Data.Static
         Framework
         Physics.SoftBody.Interface
         Core

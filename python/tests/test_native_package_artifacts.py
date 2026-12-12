@@ -117,7 +117,55 @@ class NativePackageArtifactTest(unittest.TestCase):
             with mock.patch.object(PACKAGE, 'find_asset_tool', return_value=Path('/engine/AssetTool')), \
                     mock.patch.object(PACKAGE.subprocess, 'run', side_effect=fail):
                 self.assertFalse(PACKAGE.run_cook(Path('/engine'), project, 'ios'))
-            self.assertFalse((project / 'products').exists())
+            self.assertEqual(marker.read_bytes(), b'old product')
+
+    def test_interrupted_cook_restores_previous_products(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            project = Path(temporary)
+            marker = project / 'products/common/old.bin'
+            marker.parent.mkdir(parents=True)
+            marker.write_bytes(b'previous')
+            with mock.patch.object(PACKAGE, 'find_asset_tool', return_value=Path('/engine/AssetTool')), \
+                    mock.patch.object(PACKAGE.subprocess, 'run', side_effect=KeyboardInterrupt), \
+                    self.assertRaises(KeyboardInterrupt):
+                PACKAGE.run_cook(Path('/engine'), project, 'macos')
+            self.assertEqual(marker.read_bytes(), b'previous')
+
+    def test_shader_failure_restores_previous_complete_products(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            project = Path(temporary)
+            marker = project / 'products/common/old.bin'
+            marker.parent.mkdir(parents=True)
+            marker.write_bytes(b'previous')
+            with mock.patch.object(PACKAGE, 'find_asset_tool', return_value=Path('/engine/AssetTool')), \
+                    mock.patch.object(PACKAGE.subprocess, 'run', return_value=SimpleNamespace(returncode=0)), \
+                    mock.patch.object(PACKAGE, 'prepare_shader_products', return_value=False):
+                self.assertFalse(PACKAGE.run_cook(Path('/engine'), project, 'macos', {'platform': 'macos'}))
+            self.assertEqual(marker.read_bytes(), b'previous')
+
+    def test_usda_scenes_are_selected_and_cooked_through_unified_asset_tool(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            project = Path(temporary).resolve()
+            source = project / 'assets/scenes/main.usda'
+            source.parent.mkdir(parents=True)
+            source.write_text('#usda 1.0\n')
+            base_sublayer = project / 'assets/scenes/layers/main/base.usda'
+            base_sublayer.parent.mkdir(parents=True)
+            base_sublayer.write_text('#usda 1.0\n(\n    customLayerData = {\n        string skyRole = "sublayer"\n    }\n)\n')
+            custom_sublayer = project / 'assets/scenes/lighting_override.usda'
+            custom_sublayer.write_text('#usda 1.0\n(\n    customLayerData = {\n        string skyRole = "sublayer"\n    }\n)\n')
+            worlds, _, error = PACKAGE.collect_world_documents(project, {})
+            self.assertIsNone(error)
+            self.assertEqual(worlds, [source])
+            _, _, explicit_sublayer_error = PACKAGE.collect_world_documents(project, {'worlds': ['scenes/layers/main/base.usda']})
+            self.assertIsNotNone(explicit_sublayer_error)
+            with mock.patch.object(PACKAGE, 'find_asset_tool', return_value=Path('/engine/AssetTool')), \
+                    mock.patch.object(PACKAGE, 'prepare_shader_products', return_value=True), \
+                    mock.patch.object(PACKAGE.subprocess, 'run', return_value=SimpleNamespace(returncode=0)) as processes:
+                self.assertTrue(PACKAGE.run_cook(Path('/engine'), project, 'macos', {'worlds': ['scenes/main.usda']}))
+                self.assertEqual(processes.call_count, 1)
+                self.assertIn('--cook-all', processes.call_args.args[0])
+                self.assertNotIn('--exclude-extension', processes.call_args.args[0])
 
     def test_every_platform_stops_before_shader_staging_and_native_build_after_cook_failure(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -538,8 +586,11 @@ class NativePackageArtifactTest(unittest.TestCase):
 
     def test_apple_products_are_cooked_before_the_ide_build_deploy_runs(self):
         events = []
+        def cook(engine, project, platform, preset):
+            events.append('assets')
+            return PACKAGE.prepare_shader_products(engine, project, preset)
         with mock.patch.object(PACKAGE, 'prepare_ios_orientation', return_value='-DSKY_IOS_INFO_PLIST=unused'), \
-                mock.patch.object(PACKAGE, 'run_cook', side_effect=lambda *args: events.append('assets') or True), \
+                mock.patch.object(PACKAGE, 'run_cook', side_effect=cook), \
                 mock.patch.object(PACKAGE, 'prepare_shader_products', side_effect=lambda *args: events.append('shaders') or True), \
                 mock.patch.object(PACKAGE, 'run_cmake_preset', side_effect=lambda *args, **kwargs: events.append('native')), \
                 mock.patch.object(PACKAGE, 'collect_apple_package', side_effect=lambda *args: events.append('archive')), \

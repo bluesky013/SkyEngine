@@ -32,22 +32,6 @@ namespace sky::particle {
         }
     } // namespace
 
-    bool ValidateParticleWorldConfig(const ParticleWorldConfig &value, std::string &error)
-    {
-        if (value.maxParticles == 0 || value.maxParticles > MAX_PARTICLE_CAPACITY) {
-            error = "Particle maxParticles must be between 1 and 16777216";
-            return false;
-        }
-        if (!std::isfinite(value.lodStart) || !std::isfinite(value.lodEnd) || !std::isfinite(value.lodMinRate) ||
-            !std::isfinite(value.cullDistance) || value.lodStart < 0.f || value.lodEnd < value.lodStart || value.lodMinRate < 0.f ||
-            value.lodMinRate > 1.f || value.cullDistance < value.lodEnd) {
-            error = "Particle distance LOD requires finite ordered distances and a rate between zero and one";
-            return false;
-        }
-        error.clear();
-        return true;
-    }
-
     void ParticleSystem::OnAttachToWorld(World &inWorld)
     {
         world   = &inWorld;

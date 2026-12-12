@@ -45,3 +45,15 @@ TEST(BinaryArchiveStatus, FailedWriteIsSticky)
     EXPECT_FALSE(writer.IsValid());
     EXPECT_EQ(output.calls, 1U);
 }
+
+TEST(BinaryArchiveStatus, OversizedStringPreservesPreviousOutput)
+{
+    OMemoryArchive encoded;
+    encoded.Save(uint32_t{UINT32_MAX});
+    IMemoryArchive     bytes(encoded.Data(), encoded.Size());
+    BinaryInputArchive archive(bytes);
+    std::string        retained = "previous";
+    archive.LoadValue(retained);
+    EXPECT_FALSE(archive.IsValid());
+    EXPECT_EQ(retained, "previous");
+}

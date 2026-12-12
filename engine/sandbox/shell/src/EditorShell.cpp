@@ -5,7 +5,7 @@
 #include <editor/shell/EditorShell.h>
 
 #include <editor/core/EditorCore.h>
-#include <editor/core/document/IWorldDocument.h>
+#include <editor/core/document/SceneDocument.h>
 #include <editor/core/extension/EditorActionRegistry.h>
 #include <editor/core/extension/EditorScopeStack.h>
 #include <editor/core/extension/IconRegistry.h>
@@ -1341,7 +1341,7 @@ namespace sky::editor {
         newWorldElement->Arrange({0.0f, 0.0f, width, height});
     }
 
-    void EditorShell::SetWorldDocument(IWorldDocument *document)
+    void EditorShell::SetWorldDocument(SceneDocument *document)
     {
         const bool sameDocument = worldDocument == document;
         worldDocument           = document;

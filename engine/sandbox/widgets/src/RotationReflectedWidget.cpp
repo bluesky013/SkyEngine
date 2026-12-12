@@ -216,7 +216,8 @@ namespace sky::editor {
                 } else {
                     q.v[component] = value;
                 }
-                h->Form().Edit(*t, BuildQuaternionValue(*t, q), h->Commands());
+                if (h->Form().RequestEdit(*t, BuildQuaternionValue(*t, q), h->Commands()) == CommandSubmission::REJECTED)
+                    return false;
                 h->RefreshForm();
                 return true;
             });

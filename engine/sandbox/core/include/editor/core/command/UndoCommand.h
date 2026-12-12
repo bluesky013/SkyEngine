@@ -4,11 +4,14 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
 
 namespace sky::editor {
+
+    enum class CommandExecutionMode { IMMEDIATE, HOST_SAFE_TICK, END };
 
     // A single undoable operation. Do() applies the change, Undo() reverts it.
     // Commands carry no UI-toolkit or render dependency.
@@ -34,13 +37,42 @@ namespace sky::editor {
             return true;
         }
 
+        virtual CommandExecutionMode GetExecutionMode() const
+        {
+            return CommandExecutionMode::IMMEDIATE;
+        }
+
+        // Opt-in commands check TryCommitExecution once after validation and immediately before accepting state.
+        virtual bool SupportsCommitCheck() const
+        {
+            return false;
+        }
+
+        // The returned closure owns its notification state; history observers may destroy this command before dispatch.
+        virtual std::function<void()> TakeCommittedNotification()
+        {
+            return {};
+        }
+
         const std::string &GetName() const
         {
             return name;
         }
 
+    protected:
+        bool TryCommitExecution()
+        {
+            if (!commitCheckInstalled)
+                return true;
+            auto check = std::exchange(beforeCommit, {});
+            return check && check();
+        }
+
     private:
-        std::string name;
+        friend class CommandService;
+        std::string           name;
+        std::function<bool()> beforeCommit;
+        bool                  commitCheckInstalled = false;
     };
 
     using UndoCommandPtr = std::unique_ptr<UndoCommand>;

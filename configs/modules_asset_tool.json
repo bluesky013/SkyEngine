@@ -109,6 +109,20 @@
     {
       "name": "Audio.Metadata",
       "dependencies": []
+    },
+    {
+      "name": "SkyUsd.Metadata",
+      "dependencies": [],
+      "buildOption": "SKY_BUILD_USD"
+    },
+    {
+      "name": "SkyUsd.Builder",
+      "dependencies": [
+        "SkyUsd.Metadata",
+        "Content.Metadata",
+        "Aurora.Metadata"
+      ],
+      "buildOption": "SKY_BUILD_USD"
     }
   ]
 }

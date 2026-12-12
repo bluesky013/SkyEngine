@@ -6,6 +6,7 @@
 #include <core/hash/Fnv1a.h>
 #include <core/util/ArrayBitFlag.h>
 #include <core/util/BitUtil.h>
+#include <core/util/ImmutableBytes.h>
 #include <core/util/Memory.h>
 #include <core/util/TimeBlend.h>
 #include <core/util/Uuid.h>
@@ -22,6 +23,20 @@ static constexpr uint32_t hash32 = sky::Fnv1a32("SkyEngine");
 static constexpr uint64_t hash64 = sky::Fnv1a64("SkyEngine");
 
 using namespace sky;
+
+TEST(ImmutableBytesTest, CopiesExternalBytesOnceAndSharesOnlyConstStorage)
+{
+    std::string input("first\0last", 10);
+    const auto  sealed = ImmutableBytes::Copy(input);
+    const auto  shared = sealed;
+    input.assign("changed");
+    EXPECT_EQ(sealed->String(), std::string("first\0last", 10));
+    EXPECT_EQ(sealed->Bytes().size(), 10U);
+    EXPECT_EQ(sealed->Bytes()[5], 0U);
+    EXPECT_EQ(shared.get(), sealed.get());
+    EXPECT_GE(sealed->RetainedBytes(), sealed->Bytes().size());
+    EXPECT_TRUE(ImmutableBytes::Copy({})->Bytes().empty());
+}
 
 struct TestUuid {
     static constexpr Uuid ID = Uuid::CreateFromString("12345678-0123-4567-8901-234567890123");
@@ -169,6 +184,42 @@ TEST(UtilTest, UuIdTest)
         ASSERT_NE(v2, v3);
         ASSERT_NE(v1, v3);
     }
+}
+
+TEST(UtilTest, UuidHexDigitsHaveTheSameValueInBothCases)
+{
+    constexpr std::string_view lower = "0123456789abcdef";
+    constexpr std::string_view upper = "0123456789ABCDEF";
+    for (size_t value = 0; value < lower.size(); ++value) {
+        EXPECT_EQ(GetDigit(lower[value]), value);
+        EXPECT_EQ(GetDigit(upper[value]), value);
+        std::string lowerText = "00000000-0000-0000-0000-000000000000";
+        auto        upperText = lowerText;
+        for (size_t index = 0; index < lowerText.size(); ++index) {
+            if (lowerText[index] != '-') {
+                lowerText[index] = lower[value];
+                upperText[index] = upper[value];
+            }
+        }
+        const auto lowerId = Uuid::CreateFromString(lowerText);
+        const auto upperId = Uuid::CreateFromString(upperText);
+        EXPECT_EQ(lowerId, upperId);
+        EXPECT_EQ(lowerId.ToString(), upperText);
+        for (const auto byte : lowerId.data)
+            EXPECT_EQ(byte, static_cast<uint8_t>((value << 4U) | value));
+    }
+}
+
+TEST(UtilTest, UuidMixedCasePreservesCanonicalIdentity)
+{
+    constexpr auto lower = Uuid::CreateFromString("01234567-89ab-cdef-0123-456789abcdef");
+    constexpr auto upper = Uuid::CreateFromString("01234567-89AB-CDEF-0123-456789ABCDEF");
+    constexpr auto mixed = Uuid::CreateFromString("01234567-89aB-cDeF-0123-456789AbCdEf");
+    static_assert(lower.data[5] == 0xAB && lower.data[6] == 0xCD && lower.data[7] == 0xEF);
+    EXPECT_EQ(lower, upper);
+    EXPECT_EQ(mixed, upper);
+    EXPECT_EQ(lower.ToString(), "01234567-89AB-CDEF-0123-456789ABCDEF");
+    EXPECT_EQ(std::hash<Uuid>()(lower), std::hash<Uuid>()(upper));
 }
 
 static Uuid MakeUuidOrdering(uint64_t w0, uint64_t w1)

@@ -8,6 +8,8 @@
 #include <framework/world/SimpleRotateComponent.h>
 #include <framework/world/TransformComponent.h>
 
+#include <cmath>
+
 namespace sky {
 
     void SimpleRotateComponent::Reflect(SerializationContext *context)
@@ -16,6 +18,17 @@ namespace sky {
 
         REGISTER_BEGIN(SimpleRotateComponent, context)
         REGISTER_MEMBER(Speed, SetSpeed, GetSpeed) SET_REPLICATED();
+
+        const bool persistent = ComponentFactory::Get()->RegisterPersistentDataType(
+            TypeInfo<SimpleRotateComponent>::RegisteredId(), TypeInfoObj<SimpleRotateData>::Get()->RtInfo(),
+            [](const void *value, std::vector<ComponentAssetReference> &, std::string &error) {
+                if (!value || !std::isfinite(static_cast<const SimpleRotateData *>(value)->speed)) {
+                    error = "SimpleRotate speed must be finite";
+                    return false;
+                }
+                return true;
+            });
+        SKY_ASSERT(persistent);
 
         ComponentFactory::Get()->RegisterComponent<SimpleRotateComponent>(*context, "Base");
     }

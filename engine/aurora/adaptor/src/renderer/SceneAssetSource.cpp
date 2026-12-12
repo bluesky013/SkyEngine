@@ -21,6 +21,7 @@
 #include <cstring>
 #include <framework/asset/AssetEvent.h>
 #include <framework/asset/AssetManager.h>
+#include <limits>
 #include <map>
 #include <set>
 #include <tuple>
@@ -31,11 +32,11 @@ namespace sky::aurora {
         {
             return {.code = RendererErrorCode::INVALID_ARGUMENT, .message = std::move(message)};
         }
-        constexpr size_t   MAX_SCENE_ASSETS = 1024;
+        constexpr size_t   MAX_SCENE_ASSETS         = 1024;
         constexpr size_t   MAX_RESOURCE_ENTRIES     = 128;
         constexpr size_t   MAX_PROGRAM_ENTRIES      = 4096;
         constexpr uint64_t MAX_CACHED_PAYLOAD_BYTES = 256ull * 1024 * 1024;
-        constexpr uint64_t MAX_MESH_BYTES   = 64ull * 1024 * 1024;
+        constexpr uint64_t MAX_MESH_BYTES           = 64ull * 1024 * 1024;
     } // namespace
     std::variant<RendererError, RenderResourcePayload> ConvertSceneMesh(const Asset<Mesh> &asset, RendererInfo info)
     {
@@ -194,6 +195,28 @@ namespace sky::aurora {
 
     namespace {
         class SceneAssetSource final : public ISceneResourceSource {
+            template <typename T>
+            struct CacheEntry {
+                std::shared_ptr<const T> value;
+                uint64_t                 used = 0;
+            };
+            struct ResolveScope {
+                explicit ResolveScope(SceneAssetSource &source, const Uuid &geometry = {}) : source(source), geometry(geometry)
+                {
+                    ++source.resolveDepth;
+                    if (geometry)
+                        source.resolvingGeometry.push_back(geometry);
+                }
+                ~ResolveScope()
+                {
+                    if (geometry)
+                        source.resolvingGeometry.pop_back();
+                    if (--source.resolveDepth == 0 && source.pruneAssets)
+                        source.PruneAssets();
+                }
+                SceneAssetSource &source;
+                Uuid              geometry;
+            };
             struct AssetWatch final : IAssetEvent {
                 AssetWatch(Uuid id, SceneAssetSource &source) : id(id), source(source)
                 {
@@ -251,6 +274,7 @@ namespace sky::aurora {
                 watches.clear();
                 bounds.clear();
                 cachedBytes    = 0;
+                pruneAssets    = false;
                 loadedRevision = current;
             }
             SceneAssetSource(ShaderResources                                      inShaders,
@@ -277,6 +301,7 @@ namespace sky::aurora {
             }
             SceneMaterialResult ResolveMaterial(const Uuid &id, RendererInfo info, VertexSemanticMask vertexMask, bool skeletal) override
             {
+                ResolveScope resolving(*this);
                 Refresh();
                 return ResolveMaterialData(id, info, vertexMask, skeletal);
             }
@@ -285,10 +310,12 @@ namespace sky::aurora {
                 if (!id || !info.deviceEpoch)
                     return Invalid("Scene material requires an explicit asset and live device epoch");
                 const auto key = std::tuple{id, info.backend, info.deviceEpoch, vertexMask.mask, skeletal};
-                if (const auto found = materialCache.find(key); found != materialCache.end())
-                    return found->second;
+                if (const auto found = materialCache.find(key); found != materialCache.end()) {
+                    found->second.used = Touch();
+                    return found->second.value;
+                }
                 if (materialCache.size() >= MAX_RESOURCE_ENTRIES)
-                    return RendererError{RendererErrorCode::OUT_OF_MEMORY, "Scene material cache budget exceeded"};
+                    EvictLeastUsed(materialCache);
                 const MaterialAssetData *material = nullptr;
                 AssetPtr                 loaded;
                 MaterialAssetData        instanceMaterial;
@@ -358,20 +385,21 @@ namespace sky::aurora {
                                 [](const auto &blend) { return bool(blend.blendEn); }) ||
                     result->surface.cull != SceneSurfaceCull::NONE)
                     result->surface = {};
-                auto           artifacts = chargedArtifacts;
-                const uint64_t bytes     = RenderResourceCpuBytes(result->material, &artifacts);
-                if (bytes > MAX_CACHED_PAYLOAD_BYTES - cachedBytes)
+                uint64_t                                        bytes = 0;
+                std::unordered_set<const ShaderStageArtifact *> artifacts;
+                if (!ReservePayload(result->material, bytes, artifacts))
                     return RendererError{RendererErrorCode::OUT_OF_MEMORY, "Scene asset CPU byte budget exceeded"};
                 if (Revision() != loadedRevision)
                     return {};
                 cachedBytes += bytes;
                 chargedArtifacts = std::move(artifacts);
-                materialCache.emplace(key, result);
+                materialCache.emplace(key, CacheEntry<SceneMaterialResources>{result, Touch()});
                 return std::shared_ptr<const SceneMaterialResources>(std::move(result));
             }
             SceneSkeletalResult
             ResolveSkeletal(const Uuid &id, const Uuid &material, const Uuid &skinId, const Uuid &rigId, RendererInfo info) override
             {
+                ResolveScope resolving(*this);
                 Refresh();
                 const auto key = std::tuple{id, material, skinId, rigId, info.backend, info.deviceEpoch};
                 if (const auto found = skeletalCache.find(key); found != skeletalCache.end()) {
@@ -442,14 +470,23 @@ namespace sky::aurora {
             }
             SceneResourceResult ResolveGeometry(const Uuid &id, const Uuid &overrideMaterial, RendererInfo info, bool skeletal)
             {
+                ResolveScope resolving(*this, id);
                 Refresh();
                 const auto key = std::tuple{id, overrideMaterial, info.backend, info.deviceEpoch, skeletal};
                 if (const auto found = cache.find(key); found != cache.end()) {
-                    return found->second;
+                    found->second.used = Touch();
+                    const auto &mesh   = *found->second.value->payloads.front()->mesh;
+                    const auto  mask   = RenderVertexMask(mesh.streams, mesh.attributes);
+                    for (const auto &part : found->second.value->parts) {
+                        const auto material =
+                            materialCache.find(std::tuple{part.material.resource.product, info.backend, info.deviceEpoch, mask.mask, skeletal});
+                        if (material != materialCache.end())
+                            material->second.used = Touch();
+                    }
+                    return found->second.value;
                 }
-                if (cache.size() >= MAX_RESOURCE_ENTRIES) {
-                    return RendererError{.code = RendererErrorCode::OUT_OF_MEMORY, .message = "Scene asset cache budget exceeded"};
-                }
+                if (cache.size() >= MAX_RESOURCE_ENTRIES)
+                    EvictLeastUsed(cache);
                 auto asset = Load(id);
                 if (!asset) {
                     return LoadFailure(id, "Scene mesh asset could not be loaded");
@@ -467,26 +504,32 @@ namespace sky::aurora {
                 if (meshAsset->Data().HasSkinInputs() != skeletal) {
                     return RendererError{RendererErrorCode::UNSUPPORTED, "Mesh influence layout does not match the component pose mode"};
                 }
-                bounds[id]     = meshAsset->Data().bounds.ToAABB();
+                bounds[id]                                              = meshAsset->Data().bounds.ToAABB();
                 const auto                                   payloadKey = std::tuple{id, info.backend, info.deviceEpoch, skeletal};
                 std::shared_ptr<const RenderResourcePayload> meshPayload;
                 if (const auto found = meshPayloads.find(payloadKey); found != meshPayloads.end()) {
                     meshPayload = found->second;
                 } else {
-                    if (meshPayloads.size() >= MAX_RESOURCE_ENTRIES)
-                        return RendererError{RendererErrorCode::OUT_OF_MEMORY, "Scene geometry cache capacity exceeded"};
+                    if (meshPayloads.size() >= MAX_RESOURCE_ENTRIES) {
+                        PruneUnusedMeshPayloads();
+                        RecountPayloads();
+                        if (meshPayloads.size() >= MAX_RESOURCE_ENTRIES)
+                            return RendererError{RendererErrorCode::OUT_OF_MEMORY, "Scene geometry cache capacity exceeded"};
+                    }
                     auto converted = ConvertSceneMesh(*meshAsset, info);
                     if (const auto *error = std::get_if<RendererError>(&converted))
                         return *error;
-                    auto payload              = std::move(std::get<RenderResourcePayload>(converted));
-                    payload.resource.revision = meshAsset->GetRevision();
-                    const auto bytes          = RenderResourceCpuBytes(payload);
-                    if (bytes > MAX_CACHED_PAYLOAD_BYTES - cachedBytes)
+                    auto payload                                          = std::move(std::get<RenderResourcePayload>(converted));
+                    payload.resource.revision                             = meshAsset->GetRevision();
+                    uint64_t                                        bytes = 0;
+                    std::unordered_set<const ShaderStageArtifact *> artifacts;
+                    if (!ReservePayload(payload, bytes, artifacts))
                         return RendererError{RendererErrorCode::OUT_OF_MEMORY, "Scene asset CPU payload byte budget exceeded"};
                     if (Revision() != loadedRevision)
                         return {};
                     meshPayload = std::make_shared<const RenderResourcePayload>(std::move(payload));
                     cachedBytes += bytes;
+                    chargedArtifacts = std::move(artifacts);
                     meshPayloads.emplace(payloadKey, meshPayload);
                 }
                 auto result = std::make_shared<SceneMeshResources>();
@@ -531,13 +574,20 @@ namespace sky::aurora {
                                              .material = {.resource = materials.at(materialId), .bindingRevision = 1},
                                              .surface  = surfaces.at(materialId)});
                 }
+                uint64_t                                        retainedBytes = 0;
+                std::unordered_set<const ShaderStageArtifact *> retainedArtifacts;
+                if (!ReserveMesh(*result, retainedBytes, retainedArtifacts))
+                    return RendererError{RendererErrorCode::OUT_OF_MEMORY, "Scene asset CPU payload byte budget exceeded"};
                 if (Revision() != loadedRevision)
                     return {};
-                cache.emplace(key, result);
+                cache.emplace(key, CacheEntry<SceneMeshResources>{result, Touch()});
+                cachedBytes      = retainedBytes;
+                chargedArtifacts = std::move(retainedArtifacts);
                 return std::shared_ptr<const SceneMeshResources>(std::move(result));
             }
             SceneImageResult ResolveImage(const Uuid &id, RendererInfo info, SceneImageUsage usage) override
             {
+                ResolveScope resolving(*this);
                 Refresh();
                 const auto key = std::tuple{id, info.backend, info.deviceEpoch, usage};
                 if (const auto found = imageCache.find(key); found != imageCache.end()) {
@@ -561,19 +611,174 @@ namespace sky::aurora {
                     return *error;
                 }
                 std::get<RenderResourcePayload>(converted).resource.revision = loadedRevision;
-                auto       result = std::make_shared<const RenderResourcePayload>(std::move(std::get<RenderResourcePayload>(converted)));
-                const auto bytes  = RenderResourceCpuBytes(*result);
-                if (bytes > MAX_CACHED_PAYLOAD_BYTES - cachedBytes) {
+                auto     result = std::make_shared<const RenderResourcePayload>(std::move(std::get<RenderResourcePayload>(converted)));
+                uint64_t bytes  = 0;
+                std::unordered_set<const ShaderStageArtifact *> artifacts;
+                if (!ReservePayload(*result, bytes, artifacts)) {
                     return RendererError{.code = RendererErrorCode::OUT_OF_MEMORY, .message = "Scene asset CPU byte budget exceeded"};
                 }
                 if (Revision() != loadedRevision)
                     return {};
                 cachedBytes += bytes;
+                chargedArtifacts = std::move(artifacts);
                 imageCache.emplace(key, result);
                 return result;
             }
 
         private:
+            uint64_t Touch()
+            {
+                if (useClock == std::numeric_limits<uint64_t>::max()) {
+                    std::vector<uint64_t *> uses;
+                    for (auto &[key, entry] : cache)
+                        uses.push_back(&entry.used);
+                    for (auto &[key, entry] : materialCache)
+                        uses.push_back(&entry.used);
+                    std::sort(uses.begin(), uses.end(), [](const auto *a, const auto *b) { return *a < *b; });
+                    useClock = 0;
+                    for (auto *use : uses)
+                        *use = ++useClock;
+                }
+                return ++useClock;
+            }
+            template <typename Map>
+            void EvictLeastUsed(Map &entries)
+            {
+                const auto oldest =
+                    std::min_element(entries.begin(), entries.end(), [](const auto &a, const auto &b) { return a.second.used < b.second.used; });
+                entries.erase(oldest);
+                pruneAssets = true;
+                PruneUnusedMeshPayloads();
+                RecountPayloads();
+            }
+            bool EvictOldest()
+            {
+                const auto older    = [](const auto &a, const auto &b) { return a.second.used < b.second.used; };
+                const auto mesh     = std::min_element(cache.begin(), cache.end(), older);
+                const auto material = std::min_element(materialCache.begin(), materialCache.end(), older);
+                if (mesh == cache.end() && material == materialCache.end())
+                    return false;
+                if (material == materialCache.end() || (mesh != cache.end() && mesh->second.used <= material->second.used))
+                    cache.erase(mesh);
+                else
+                    materialCache.erase(material);
+                pruneAssets = true;
+                PruneUnusedMeshPayloads();
+                RecountPayloads();
+                return true;
+            }
+            void PruneUnusedMeshPayloads()
+            {
+                std::unordered_set<const RenderResourcePayload *> retained;
+                for (const auto &[key, entry] : cache)
+                    for (const auto &payload : entry.value->payloads)
+                        retained.insert(payload.get());
+                for (const auto &[key, entry] : skeletalCache)
+                    for (const auto &payload : entry->geometry->payloads)
+                        retained.insert(payload.get());
+                // Nested material resolution may evict tuples before the current mesh is installed.
+                const auto removed = std::erase_if(meshPayloads, [&](const auto &entry) {
+                    return !retained.contains(entry.second.get()) &&
+                           std::find(resolvingGeometry.begin(), resolvingGeometry.end(), std::get<0>(entry.first)) == resolvingGeometry.end();
+                });
+                pruneAssets |= removed != 0;
+            }
+            template <typename F>
+            void VisitPayloads(F &&visit) const
+            {
+                for (const auto &[key, payload] : meshPayloads)
+                    visit(*payload);
+                for (const auto &[key, payload] : imageCache)
+                    visit(*payload);
+                for (const auto &[key, entry] : materialCache) {
+                    visit(entry.value->material);
+                    for (const auto &payload : entry.value->dependencies)
+                        visit(*payload);
+                }
+                for (const auto &[key, entry] : cache)
+                    for (const auto &payload : entry.value->payloads)
+                        visit(*payload);
+                for (const auto &[key, entry] : skeletalCache)
+                    for (const auto &payload : entry->geometry->payloads)
+                        visit(*payload);
+            }
+            void
+            MeasurePayloads(const SceneMeshResources *candidate, uint64_t &bytes, std::unordered_set<const ShaderStageArtifact *> &artifacts) const
+            {
+                bytes = 0;
+                artifacts.clear();
+                std::unordered_set<const RenderResourcePayload *> counted;
+                const auto                                        add = [&](const auto &payload) {
+                    if (!counted.insert(&payload).second)
+                        return;
+                    const auto size = RenderResourceCpuBytes(payload, &artifacts);
+                    bytes           = size > UINT64_MAX - bytes ? UINT64_MAX : bytes + size;
+                };
+                VisitPayloads(add);
+                if (candidate)
+                    for (const auto &payload : candidate->payloads)
+                        add(*payload);
+            }
+            void RecountPayloads()
+            {
+                MeasurePayloads(nullptr, cachedBytes, chargedArtifacts);
+            }
+            bool ReserveMesh(const SceneMeshResources &candidate, uint64_t &bytes, std::unordered_set<const ShaderStageArtifact *> &artifacts)
+            {
+                do {
+                    MeasurePayloads(&candidate, bytes, artifacts);
+                    if (bytes <= MAX_CACHED_PAYLOAD_BYTES)
+                        return true;
+                } while (EvictOldest());
+                return false;
+            }
+            bool ReservePayload(const RenderResourcePayload &payload, uint64_t &bytes, std::unordered_set<const ShaderStageArtifact *> &artifacts)
+            {
+                do {
+                    artifacts = chargedArtifacts;
+                    bytes     = RenderResourceCpuBytes(payload, &artifacts);
+                    if (cachedBytes <= MAX_CACHED_PAYLOAD_BYTES && bytes <= MAX_CACHED_PAYLOAD_BYTES - cachedBytes)
+                        return true;
+                } while (EvictOldest());
+                return false;
+            }
+            void PruneAssets()
+            {
+                // Cache eviction releases only its own references; snapshots, uploads and frames retain their payloads.
+                std::set<Uuid>    retained;
+                std::vector<Uuid> pending;
+                const auto        keep = [&](const Uuid &id) {
+                    if (assets.contains(id) && retained.insert(id).second)
+                        pending.push_back(id);
+                };
+                VisitPayloads([&](const auto &payload) { keep(payload.resource.product); });
+                for (const auto &[key, entry] : skeletalCache) {
+                    keep(std::get<2>(key));
+                    keep(std::get<3>(key));
+                }
+                while (!pending.empty()) {
+                    const auto id = pending.back();
+                    pending.pop_back();
+                    const auto &asset = assets.at(id);
+                    for (const auto &dependency : asset->GetDependencies())
+                        keep(dependency);
+                    if (!asset->IsLoaded())
+                        continue;
+                    if (asset->GetType() == AssetTraits<MaterialInstance>::ASSET_TYPE)
+                        keep(std::static_pointer_cast<Asset<MaterialInstance>>(asset)->Data().material);
+                    else if (asset->GetType() == AssetTraits<Mesh>::ASSET_TYPE)
+                        for (const auto &material : std::static_pointer_cast<Asset<Mesh>>(asset)->Data().materials)
+                            keep(material);
+                }
+                std::erase_if(assets, [&](const auto &entry) {
+                    if (retained.contains(entry.first))
+                        return false;
+                    watches.erase(entry.first);
+                    bounds.erase(entry.first);
+                    return true;
+                });
+                pruneAssets = false;
+            }
             RendererError LoadFailure(const Uuid &id, const char *message) const
             {
                 if (!assets.contains(id) && assets.size() >= MAX_SCENE_ASSETS)
@@ -983,9 +1188,10 @@ namespace sky::aurora {
             ShaderResources                                                                                            shaders;
             std::function<AssetPtr(const Uuid &)>                                                                      loader;
             std::map<Uuid, AssetPtr>                                                                                   assets;
-            std::map<std::tuple<Uuid, Uuid, API, uint64_t, bool>, std::shared_ptr<const SceneMeshResources>>           cache;
+            std::map<std::tuple<Uuid, Uuid, API, uint64_t, bool>, CacheEntry<SceneMeshResources>>                      cache;
             std::map<std::tuple<Uuid, Uuid, Uuid, Uuid, API, uint64_t>, std::shared_ptr<const SceneSkeletalResources>> skeletalCache;
-            std::map<std::tuple<Uuid, API, uint64_t, uint16_t, bool>, std::shared_ptr<const SceneMaterialResources>>   materialCache;
+            std::map<std::tuple<Uuid, API, uint64_t, uint16_t, bool>, CacheEntry<SceneMaterialResources>>              materialCache;
+            std::vector<Uuid>                                                                                          resolvingGeometry;
             std::map<std::tuple<Uuid, API, uint64_t, bool>, std::shared_ptr<const RenderResourcePayload>>              meshPayloads;
             std::unordered_set<const ShaderStageArtifact *>                                                            chargedArtifacts;
             SkinBindingCache                                                                                           skinBindings;
@@ -994,7 +1200,10 @@ namespace sky::aurora {
             uint64_t                                                                                                   loadedRevision = 1;
             std::map<Uuid, std::optional<AABB>>                                                                        bounds;
             std::map<Uuid, std::unique_ptr<AssetWatch>>                                                                watches;
-            uint64_t                                                                                                   cachedBytes = 0;
+            uint64_t                                                                                                   cachedBytes  = 0;
+            uint64_t                                                                                                   useClock     = 0;
+            uint32_t                                                                                                   resolveDepth = 0;
+            bool                                                                                                       pruneAssets  = false;
             std::shared_ptr<const SceneMaterialCapabilitySource>                                                       capabilities;
             GlobalVariantLayout                                                                                        pipelineLayout;
             bool                                                                                                       pipelineLayoutReady = false;

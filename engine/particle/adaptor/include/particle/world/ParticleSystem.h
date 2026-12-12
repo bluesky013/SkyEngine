@@ -8,6 +8,7 @@
 #include <particle/ParticleSolver.h>
 #include <particle/ParticleView.h>
 #include <particle/world/ParticleComponent.h>
+#include <particle/world/ParticleWorldConfig.h>
 
 #include <memory>
 #include <string>
@@ -18,19 +19,6 @@ namespace sky::particle {
 
     class ParticleEffectAsset;
     struct ParticleViewInfo;
-
-    struct ParticleWorldConfig {
-        static void Reflect(SerializationContext *context);
-
-        uint32_t maxParticles = 65536;
-        bool     simulate     = true;
-        float    lodStart     = 30.f;
-        float    lodEnd       = 120.f;
-        float    lodMinRate   = 0.1f;
-        float    cullDistance = 250.f;
-    };
-
-    bool ValidateParticleWorldConfig(const ParticleWorldConfig &, std::string &error);
 
     class ParticleSystem final : public IWorldSubSystem {
     public:

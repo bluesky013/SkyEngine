@@ -107,6 +107,9 @@ namespace sky {
         using DataType                                   = sky::aurora::MeshAssetData;
         static constexpr std::string_view ASSET_TYPE     = "AuroraMesh";
         static constexpr SerializeType    SERIALIZE_TYPE = SerializeType::BIN;
+        static ProductStatus ValidateTransient(const DataType &, std::span<const uint8_t> bulk, std::vector<AssetProductReference> &references);
+        static ProductStatus TransientBulkKey(const DataType &, std::vector<uint8_t> &out);
+        static ProductStatus ValidateTransientMetadata(const DataType &, uint64_t bulkSize, std::vector<AssetProductReference> &references);
     };
 
 } // namespace sky

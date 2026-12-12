@@ -19,7 +19,7 @@ namespace sky {
             return it;
         }
         if (it >= 16) {
-            it -= 16;
+            it -= 6;
         }
         return it;
     }

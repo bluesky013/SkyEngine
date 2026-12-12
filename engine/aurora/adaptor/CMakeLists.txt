@@ -5,7 +5,6 @@ set(ASSET_SRC_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/MeshAsset.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/SkinAsset.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/MaterialReflection.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/MaterialDefinition.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/assets/LodGroupAsset.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/assets/AuroraAssetReflection.cpp
 )

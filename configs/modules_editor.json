@@ -23,6 +23,28 @@
       ]
     },
     {
+      "name": "SkyUsd.Metadata",
+      "dependencies": [],
+      "buildOption": "SKY_BUILD_USD"
+    },
+    {
+      "name": "SkyUsd.Builder",
+      "dependencies": [
+        "SkyUsd.Metadata",
+        "Content.Metadata",
+        "Aurora.Metadata"
+      ],
+      "buildOption": "SKY_BUILD_USD"
+    },
+    {
+      "name": "SkyUsd.Editor",
+      "dependencies": [
+        "SkyUsd.Metadata",
+        "SkyUsd.Builder"
+      ],
+      "buildOption": "SKY_BUILD_USD"
+    },
+    {
       "name": "SoftBody.Builder",
       "buildOption": "SKY_BUILD_SOFTBODY",
       "dependencies": [
@@ -99,7 +121,8 @@
       ],
       "optionalDependencies": [
         "RecastNavigation.Editor",
-        "Animation.Editor"
+        "Animation.Editor",
+        "SkyUsd.Editor"
       ]
     },
     {

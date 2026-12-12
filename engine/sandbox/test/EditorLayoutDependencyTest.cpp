@@ -366,8 +366,8 @@ namespace {
 
 TEST_F(EditorLayoutDependencyTest, DocumentSwitchRebindsBeforeLayoutOrPaint)
 {
-    WorldDocument first("layout_dependency_first.world");
-    WorldDocument second("layout_dependency_second.world");
+    WorldDocument first("layout_dependency_first.world", WorldDocument::Access::LEGACY_EDITABLE);
+    WorldDocument second("layout_dependency_second.world", WorldDocument::Access::LEGACY_EDITABLE);
     SetGravity(first, -1.0f);
     SetGravity(second, -2.0f);
 
@@ -404,8 +404,8 @@ TEST_F(EditorLayoutDependencyTest, DocumentSwitchRebindsBeforeLayoutOrPaint)
 
 TEST_F(EditorLayoutDependencyTest, EditingAfterSwitchMarksOnlyBoundDocumentDirty)
 {
-    WorldDocument first("layout_dependency_edit_first.world");
-    WorldDocument second("layout_dependency_edit_second.world");
+    WorldDocument first("layout_dependency_edit_first.world", WorldDocument::Access::LEGACY_EDITABLE);
+    WorldDocument second("layout_dependency_edit_second.world", WorldDocument::Access::LEGACY_EDITABLE);
     SetGravity(first, -1.0f);
     SetGravity(second, -2.0f);
 
@@ -428,7 +428,7 @@ TEST_F(EditorLayoutDependencyTest, EditingAfterSwitchMarksOnlyBoundDocumentDirty
 
 TEST_F(EditorLayoutDependencyTest, UnchangedDocumentAndRectangleRetainLayout)
 {
-    WorldDocument document("layout_dependency_unchanged.world");
+    WorldDocument document("layout_dependency_unchanged.world", WorldDocument::Access::LEGACY_EDITABLE);
     SetGravity(document, -3.0f);
     CountingWorldConfigPanel panel(nullptr, [&]() { return &document; }, "Config");
     panel.SetDocument(&document);
@@ -447,7 +447,7 @@ TEST_F(EditorLayoutDependencyTest, UnchangedDocumentAndRectangleRetainLayout)
 
 TEST_F(EditorLayoutDependencyTest, ExplicitRefreshRebindsReplacedConfigInSameDocument)
 {
-    WorldDocument document("layout_dependency_refresh.world");
+    WorldDocument document("layout_dependency_refresh.world", WorldDocument::Access::LEGACY_EDITABLE);
     SetGravity(document, -3.0f);
     WorldConfigPanel panel(nullptr, [&]() { return &document; }, "Config");
     panel.SetDocument(&document);
@@ -472,7 +472,7 @@ TEST_F(EditorLayoutDependencyTest, ConfigReloadAbandonsPreviewAfterSameDocumentS
                                                     [] { return sky::Any(std::in_place_type<PreviewConfig>); },
                                                     {},
                                                 });
-    WorldDocument    document("layout_dependency_preview_reload.world");
+    WorldDocument    document("layout_dependency_preview_reload.world", WorldDocument::Access::LEGACY_EDITABLE);
     WorldConfigPanel panel(nullptr, [&]() { return &document; }, "Config");
     panel.SetDocument(&document);
     panel.Arrange({0.0f, 0.0f, 800.0f, 600.0f});
@@ -991,8 +991,8 @@ TEST(EditorActionOwnerLifetimeTest, OlderShellDestructionPreservesNewOwnersRegis
 
 TEST_F(EditorLayoutDependencyTest, LegacyProviderStillPollsDuringUnchangedLayout)
 {
-    WorldDocument first("layout_dependency_provider_first.world");
-    WorldDocument second("layout_dependency_provider_second.world");
+    WorldDocument first("layout_dependency_provider_first.world", WorldDocument::Access::LEGACY_EDITABLE);
+    WorldDocument second("layout_dependency_provider_second.world", WorldDocument::Access::LEGACY_EDITABLE);
     SetGravity(first, -1.0f);
     SetGravity(second, -2.0f);
     WorldDocument           *current = &first;
@@ -1021,8 +1021,8 @@ TEST_F(EditorLayoutDependencyTest, LegacyProviderStillPollsDuringUnchangedLayout
 
 TEST_F(EditorLayoutDependencyTest, ShellNotifiesAttachedHiddenAndFloatingConfigViews)
 {
-    WorldDocument first("layout_dependency_shell_first.world");
-    WorldDocument second("layout_dependency_shell_second.world");
+    WorldDocument first("layout_dependency_shell_first.world", WorldDocument::Access::LEGACY_EDITABLE);
+    WorldDocument second("layout_dependency_shell_second.world", WorldDocument::Access::LEGACY_EDITABLE);
     SetGravity(first, -1.0f);
     SetGravity(second, -2.0f);
     LayoutModel layout;

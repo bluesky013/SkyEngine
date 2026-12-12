@@ -10,31 +10,46 @@ namespace sky::particle {
         void RegisterMeta() override
         {
             ParticleComponent::Reflect(SerializationContext::Get());
-            ParticleWorldConfig::Reflect(SerializationContext::Get());
         }
         bool Init(const StartArguments &) override
         {
-            if (WorldSubSystemRegistry::Get().IsRegistered(Name(ParticleSystem::NAME.data())))
+            auto       &registry = WorldSubSystemRegistry::Get();
+            const auto *schema   = registry.GetPersistentSchema(Name(ParticleSystem::NAME.data()), false);
+            if (registered || registry.IsRegistered(Name(ParticleSystem::NAME.data())) || !schema ||
+                schema->configType != TypeInfoObj<ParticleWorldConfig>::Get()->RtInfo() || !schema->makeDefaultConfig || !schema->validate ||
+                !schema->collectAssetReferences)
                 return false;
-            WorldSubSystemRegistration registration;
+            auto registration     = *schema;
+            registration.validate = [](const Any &config, std::string &error) {
+                const auto *value = config.GetAsConst<ParticleWorldConfig>();
+                if (config && !value) {
+                    error = "Particle World config requires its exact persistent type";
+                    return false;
+                }
+                return ValidateParticleWorldConfig(value ? *value : ParticleWorldConfig{}, error);
+            };
             registration.factory = [](World &, const Any &config) -> std::unique_ptr<IWorldSubSystem> {
+                const auto *value = config.GetAsConst<ParticleWorldConfig>();
+                if (config && !value)
+                    return {};
                 auto system = std::make_unique<ParticleSystem>();
-                if (const auto *value = config.GetAsConst<ParticleWorldConfig>(); value && !system->SetConfig(*value))
+                if (!system->SetConfig(value ? *value : ParticleWorldConfig{}))
                     return {};
                 return system;
             };
-            registration.configType        = TypeInfoObj<ParticleWorldConfig>::Get()->RtInfo();
-            registration.makeDefaultConfig = [] { return Any(std::in_place_type<ParticleWorldConfig>); };
-            registration.validate          = [](const Any &config, std::string &error) {
-                const auto *value = config.GetAsConst<ParticleWorldConfig>();
-                return !value || ValidateParticleWorldConfig(*value, error);
-            };
-            return WorldSubSystemRegistry::Get().Register(Name(ParticleSystem::NAME.data()), std::move(registration));
+            registered = registry.Register(Name(ParticleSystem::NAME.data()), std::move(registration));
+            return registered;
         }
         void Shutdown() override
         {
-            WorldSubSystemRegistry::Get().Unregister(Name(ParticleSystem::NAME.data()));
+            if (registered) {
+                WorldSubSystemRegistry::Get().Unregister(Name(ParticleSystem::NAME.data()));
+                registered = false;
+            }
         }
+
+    private:
+        bool registered = false;
     };
 } // namespace sky::particle
 REGISTER_MODULE_TAGGED(sky::particle::ParticleWorldModule)

@@ -10,6 +10,7 @@
 #include <particle/assets/ParticlePreviewEffectRegistry.h>
 #include <particle/world/ParticleComponent.h>
 #include <particle/world/ParticleSystem.h>
+#include <particle/world/ParticleWorldConfig.h>
 
 #include <memory>
 #include <sstream>

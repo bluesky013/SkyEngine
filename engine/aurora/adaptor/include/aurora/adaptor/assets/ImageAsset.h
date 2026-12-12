@@ -13,6 +13,7 @@
 
 #include <cstdint>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace sky::aurora {
@@ -22,6 +23,7 @@ namespace sky::aurora {
         TEXTURE_2D_ARRAY,
         TEXTURE_3D,
         TEXTURE_CUBE,
+        END,
     };
 
     struct ImageSliceHeader {
@@ -75,37 +77,48 @@ namespace sky::aurora {
 
         void Load(BinaryInputArchive &ar)
         {
-            ar.LoadValue(version);
-            if (version != CURRENT_VERSION) {
-                clear();
-                return;
-            }
-
-            uint32_t formatValue = 0;
-            uint32_t typeValue   = 0;
+            ImageAssetData candidate;
+            uint32_t       formatValue = 0, typeValue = 0, sliceCount = 0;
+            ar.LoadValue(candidate.version);
             ar.LoadValue(formatValue);
             ar.LoadValue(typeValue);
-            format = static_cast<PixelFormat>(formatValue);
-            type   = static_cast<ImageAssetType>(typeValue);
-
-            ar.LoadValue(width);
-            ar.LoadValue(height);
-            ar.LoadValue(depth);
-            ar.LoadValue(mipLevels);
-            ar.LoadValue(arrayLayers);
-
-            uint32_t sliceCount = 0;
+            if (!ar.IsValid() || candidate.version != CURRENT_VERSION || formatValue <= uint32_t(PixelFormat::UNDEFINED) ||
+                formatValue >= uint32_t(PixelFormat::MAX) || typeValue >= uint32_t(ImageAssetType::END)) {
+                ar.Invalidate();
+                return;
+            }
+            candidate.format = static_cast<PixelFormat>(formatValue);
+            candidate.type   = static_cast<ImageAssetType>(typeValue);
+            ar.LoadValue(candidate.width);
+            ar.LoadValue(candidate.height);
+            ar.LoadValue(candidate.depth);
+            ar.LoadValue(candidate.mipLevels);
+            ar.LoadValue(candidate.arrayLayers);
             ar.LoadValue(sliceCount);
-            slices.resize(sliceCount);
-            for (auto &slice : slices) {
+            if (!ar.IsValid() || sliceCount > 65536) {
+                ar.Invalidate();
+                return;
+            }
+            auto      &stream = ar.GetStream().GetStream();
+            const auto begin  = stream.tellg();
+            stream.seekg(0, std::ios::end);
+            const auto end = stream.tellg();
+            stream.seekg(begin);
+            if (!stream || begin < 0 || end < begin || uint64_t(end - begin) < uint64_t(sliceCount) * 5 * sizeof(uint32_t) + sizeof(uint64_t)) {
+                ar.Invalidate();
+                return;
+            }
+            candidate.slices.resize(sliceCount);
+            for (auto &slice : candidate.slices) {
                 ar.LoadValue(slice.offset);
                 ar.LoadValue(slice.size);
                 ar.LoadValue(slice.mipLevel);
                 ar.LoadValue(slice.layer);
                 ar.LoadValue(slice.depth);
             }
-
-            ar.LoadValue(dataSize);
+            ar.LoadValue(candidate.dataSize);
+            if (ar.IsValid())
+                *this = std::move(candidate);
         }
 
         void clear()
@@ -132,6 +145,8 @@ namespace sky {
         using DataType                                   = sky::aurora::ImageAssetData;
         static constexpr std::string_view ASSET_TYPE     = "AuroraTexture";
         static constexpr SerializeType    SERIALIZE_TYPE = SerializeType::BIN;
+        static ProductStatus              ValidateTransient(const DataType &, std::span<const uint8_t>, std::vector<AssetProductReference> &);
+        static ProductStatus              ValidateTransientMetadata(const DataType &, uint64_t bulkSize, std::vector<AssetProductReference> &);
     };
 
 } // namespace sky

@@ -19,13 +19,11 @@ namespace {
         void Do() override
         {
             *target = value;
-            sky::editor::EditorCore::GetPropertyChanges().Notify();
         }
 
         void Undo() override
         {
             *target = previous;
-            sky::editor::EditorCore::GetPropertyChanges().Notify();
         }
 
     private:

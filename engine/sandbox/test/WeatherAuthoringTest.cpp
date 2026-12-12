@@ -61,7 +61,7 @@ namespace {
 TEST_F(WeatherAuthoring, ReflectedEnvironmentEditsUndoSaveReloadAndPreviewRestart)
 {
     const auto    path = std::filesystem::temp_directory_path() / ("weather-authoring-" + Uuid::Create().ToString() + ".world");
-    WorldDocument document(path.string());
+    WorldDocument document(path.string(), WorldDocument::Access::LEGACY_EDITABLE);
     auto         *actor = document.GetWorld()->CreateActor("Environment");
     ASSERT_TRUE(actor);
     auto *environment = actor->AddComponent<EnvironmentComponent>();
@@ -109,7 +109,7 @@ TEST_F(WeatherAuthoring, ReflectedEnvironmentEditsUndoSaveReloadAndPreviewRestar
 TEST_F(WeatherAuthoring, ReflectedWeatherSubsystemRainSnowAndClockPersist)
 {
     const auto        path = std::filesystem::temp_directory_path() / ("weather-config-" + Uuid::Create().ToString() + ".world");
-    WorldDocument     document(path.string());
+    WorldDocument     document(path.string(), WorldDocument::Access::LEGACY_EDITABLE);
     ReflectedFormView view(nullptr, "Weather");
     view.Commands().Clear();
     ASSERT_TRUE(view.Commands().Execute(document.MakeSubSystemEnabledCommand("Weather", true)));

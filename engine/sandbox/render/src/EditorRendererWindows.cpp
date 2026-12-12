@@ -559,6 +559,23 @@ namespace sky::editor {
             sceneBridge->SetWorld(world);
         }
     }
+    std::string EditorRenderer::GetScenePreparationStatus() const
+    {
+        if (!sceneWorldBound || !sceneBridge)
+            return {};
+        if (!sceneIssue.empty())
+            return "Scene resource preparation failed: " + sceneIssue;
+        const auto snapshot = sceneBridge->GeometrySnapshot();
+        if (!snapshot)
+            return "Preparing scene resources";
+        bool pending = false;
+        for (const auto &instance : snapshot->instances) {
+            if (instance.state == SceneGeometryState::ERROR || instance.state == SceneGeometryState::UNSUPPORTED)
+                return "Scene resource unavailable: " + instance.message;
+            pending |= instance.state == SceneGeometryState::PENDING;
+        }
+        return pending ? "Preparing scene resources" : "";
+    }
     void EditorRenderer::SetSceneExtent(Extent2D extent)
     {
         if (extent.width && extent.height && extent.width <= 4096 && extent.height <= 4096)

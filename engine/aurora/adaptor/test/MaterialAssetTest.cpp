@@ -12,6 +12,7 @@
 #include <framework/serialization/SerializationContext.h>
 
 #include <cstring>
+#include <limits>
 
 #include <gtest/gtest.h>
 
@@ -85,6 +86,49 @@ namespace {
     }
 
 } // namespace
+
+TEST(MaterialAssetTest, TransientExtractsTextureReferencesAndAcceptsConstantMaterial)
+{
+    auto                               data = MakeMaterialData();
+    std::vector<AssetProductReference> references;
+    ASSERT_TRUE(AssetTraits<aurora::Material>::ValidateTransient(data, {}, references));
+    ASSERT_EQ(references.size(), 1u);
+    EXPECT_EQ(references[0].uuid, std::get<Uuid>(data.properties[2].value));
+    EXPECT_EQ(references[0].type, "AuroraTexture");
+    data.properties.pop_back();
+    ASSERT_TRUE(AssetTraits<aurora::Material>::ValidateTransient(data, {}, references));
+    EXPECT_TRUE(references.empty());
+}
+
+TEST(MaterialAssetTest, TransientRejectsInvalidStateValuesAndBulkWithoutReplacingReferences)
+{
+    const auto                         original = MakeMaterialData();
+    const auto                         sentinel = Uuid::CreateWithSeed(33);
+    std::vector<AssetProductReference> references{{sentinel, "unchanged"}};
+    const uint8_t                      byte = 0;
+    EXPECT_FALSE(AssetTraits<aurora::Material>::ValidateTransient(original, {&byte, 1}, references));
+    auto data                                             = original;
+    data.techniques[0].renderState.depthStencil.compareOp = static_cast<aurora::CompareOp>(UINT32_MAX);
+    EXPECT_FALSE(AssetTraits<aurora::Material>::ValidateTransient(data, {}, references));
+    data                                                   = original;
+    data.techniques[0].renderState.blendStates[0].srcAlpha = static_cast<aurora::BlendFactor>(UINT32_MAX);
+    EXPECT_FALSE(AssetTraits<aurora::Material>::ValidateTransient(data, {}, references));
+    data                                               = original;
+    data.techniques[0].program.variant.entries[0].type = aurora::ShaderVariantType::END;
+    EXPECT_FALSE(AssetTraits<aurora::Material>::ValidateTransient(data, {}, references));
+    data                                           = original;
+    data.techniques[0].program.vertex.relativePath = "../outside.slang";
+    EXPECT_FALSE(AssetTraits<aurora::Material>::ValidateTransient(data, {}, references));
+    data                     = original;
+    data.properties[0].value = Vector4{std::numeric_limits<float>::quiet_NaN(), 0, 0, 1};
+    EXPECT_FALSE(AssetTraits<aurora::Material>::ValidateTransient(data, {}, references));
+    data                    = original;
+    data.properties[0].type = static_cast<aurora::MaterialPropertyType>(UINT8_MAX);
+    EXPECT_FALSE(AssetTraits<aurora::Material>::ValidateTransient(data, {}, references));
+    ASSERT_EQ(references.size(), 1u);
+    EXPECT_EQ(references[0].uuid, sentinel);
+    EXPECT_EQ(references[0].type, "unchanged");
+}
 
 TEST(MaterialAssetTest, MaterialRoundTrip)
 {

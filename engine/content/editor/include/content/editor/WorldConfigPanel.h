@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include <editor/core/document/IWorldDocument.h>
+#include <editor/core/document/SceneDocument.h>
 #include <editor/ui/PanelChrome.h>
 #include <editor/widgets/ReflectedFormView.h>
 #include <editor/widgets/UiSkin.h>
@@ -26,7 +26,7 @@ namespace sky::editor {
     // The reflected form is created once; paint never mutates the child tree.
     class WorldConfigPanel : public sky::ui::UIElement, public IPanelChrome {
     public:
-        using DocumentProvider = std::function<IWorldDocument *()>;
+        using DocumentProvider = std::function<SceneDocument *()>;
 
         WorldConfigPanel(sky::ui::UITextSystem *text, DocumentProvider provider, std::string title);
         ~WorldConfigPanel() override;
@@ -39,7 +39,7 @@ namespace sky::editor {
         void SetTitleBarVisible(bool visible) override;
 
         // Direct binding disables polling; clear it before destroying the document.
-        void SetDocument(IWorldDocument *document);
+        void SetDocument(SceneDocument *document);
         // Drop the old binding before input/layout after external config replacement.
         void RefreshDocument();
         // Synchronize external form revisions before an incremental layout pass.
@@ -78,7 +78,7 @@ namespace sky::editor {
         bool                   titleVisible = true;
 
         ReflectedFormView *formView       = nullptr; // owned by this panel via AddChild
-        IWorldDocument    *lastDocument   = nullptr; // document backing the form's current binding
+        SceneDocument     *lastDocument   = nullptr; // document backing the form's current binding
         bool               providerMode   = true;
         int                selected       = 0;
         uint64_t           configRevision = 0;

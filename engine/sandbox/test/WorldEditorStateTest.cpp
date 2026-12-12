@@ -1,6 +1,7 @@
 #include <content/editor/WorldDocument.h>
 #include <content/editor/WorldEditorState.h>
 #include "ReflectionTestEnvironment.h"
+#include "SceneStructureTestDocument.h"
 #include <animation/assets/SkeletonAssetReflection.h>
 
 #include <algorithm>
@@ -29,6 +30,7 @@
 #include <framework/interface/Interface.h>
 #include <framework/serialization/JsonArchive.h>
 #include <framework/world/ComponentFactory.h>
+#include <framework/world/SimpleRotateComponent.h>
 #include <framework/world/TransformComponent.h>
 #include <framework/world/WorldSubSystemRegistry.h>
 #include <gtest/gtest.h>
@@ -249,7 +251,7 @@ TEST_F(WorldSkinDefaultsTest, DeferredComponentCreationRestoresObjectIdentityAnd
     auto *context = SerializationContext::Get();
 
     AuthoringAnimationControl control;
-    WorldDocument             document((root / "components.world").string());
+    WorldDocument             document((root / "components.world").string(), WorldDocument::Access::LEGACY_EDITABLE);
     SelectionService          selection;
     WorldEditorState          editor(selection, &extensions);
     editor.Bind(&document);
@@ -307,7 +309,7 @@ TEST_F(WorldSkinDefaultsTest, DeferredComponentCreationRestoresObjectIdentityAnd
         ASSERT_TRUE(commands.Undo());
         EXPECT_EQ(document.GetWorld()->GetActorByUuid(actorId), actor);
         ASSERT_TRUE(document.Save());
-        WorldDocument reopened((root / "components.world").string());
+        WorldDocument reopened((root / "components.world").string(), WorldDocument::Access::LEGACY_EDITABLE);
         ASSERT_TRUE(reopened.Load());
         auto *restored = reopened.GetWorld()->GetActorByUuid(actorId);
         ASSERT_TRUE(restored);
@@ -332,7 +334,7 @@ TEST_F(WorldSkinDefaultsTest, MeshSelectionIsOneUndoableExplicitBindingAndAmbigu
     ASSERT_TRUE(database->UpdateGeneratedProducts(source->uuid, children, defaults, generated));
     std::map<std::string, Uuid> ids;
     ASSERT_TRUE(database->GetGeneratedDefaults(source->uuid, ids));
-    WorldDocument    document((root / "character.world").string());
+    WorldDocument    document((root / "character.world").string(), WorldDocument::Access::LEGACY_EDITABLE);
     SelectionService selection;
     WorldEditorState editor(selection, &extensions);
     editor.Bind(&document);
@@ -359,7 +361,7 @@ TEST_F(WorldSkinDefaultsTest, MeshSelectionIsOneUndoableExplicitBindingAndAmbigu
     ASSERT_TRUE(commands.Undo());
     EXPECT_EQ(document.GetWorld()->GetActorByUuid(id)->GetComponent<aurora::SkeletalMeshComponent>(), component);
     ASSERT_TRUE(document.Save());
-    WorldDocument reopened((root / "character.world").string());
+    WorldDocument reopened((root / "character.world").string(), WorldDocument::Access::LEGACY_EDITABLE);
     std::string   saved;
     ASSERT_TRUE(filesystem->OpenFile("character.world")->ReadString(saved));
     rapidjson::Document savedDocument;
@@ -398,7 +400,7 @@ TEST_F(RepositoryCreationTest, CreateEditUndoDeleteAndReopenKeepLogicalSceneData
 {
     auto            *context = SerializationContext::Get();
     const auto       path    = std::filesystem::temp_directory_path() / "sky_world_editor_scene.world";
-    WorldDocument    document(path.string());
+    WorldDocument    document(path.string(), WorldDocument::Access::LEGACY_EDITABLE);
     SelectionService selection;
     WorldEditorState editor(selection, &extensions);
     editor.Bind(&document);
@@ -425,7 +427,7 @@ TEST_F(RepositoryCreationTest, CreateEditUndoDeleteAndReopenKeepLogicalSceneData
     ASSERT_TRUE(document.GetWorld()->GetActorByUuid(id));
     EXPECT_EQ(editor.Outline().size(), 1u);
     ASSERT_TRUE(document.Save());
-    WorldDocument reopened(path.string());
+    WorldDocument reopened(path.string(), WorldDocument::Access::LEGACY_EDITABLE);
     ASSERT_TRUE(reopened.Load());
     auto *restored = reopened.GetWorld()->GetActorByUuid(id);
     ASSERT_TRUE(restored);
@@ -444,7 +446,7 @@ TEST_F(RepositoryCreationTest, CreateEditUndoDeleteAndReopenKeepLogicalSceneData
 TEST_F(RepositoryCreationTest, ActorHierarchyAndGroupedInspectorKeepSelectionAndUndo)
 {
     auto            *context = SerializationContext::Get();
-    WorldDocument    document("");
+    WorldDocument    document("", WorldDocument::Access::LEGACY_EDITABLE);
     SelectionService selection;
     WorldEditorState editor(selection, &extensions);
     editor.Bind(&document);
@@ -505,7 +507,7 @@ TEST(WorldEditorState, EnvironmentReflectedEditUndoAndReopenPreserveInputs)
     extensions.Add(std::make_unique<aurora::editor::AuroraEditorExtension>());
     extensions.RegisterAll();
     const auto       path = std::filesystem::temp_directory_path() / "sky_world_editor_environment.world";
-    WorldDocument    document(path.string());
+    WorldDocument    document(path.string(), WorldDocument::Access::LEGACY_EDITABLE);
     SelectionService selection;
     WorldEditorState editor(selection, &extensions);
     editor.Bind(&document);
@@ -538,7 +540,7 @@ TEST(WorldEditorState, EnvironmentReflectedEditUndoAndReopenPreserveInputs)
     edit("diffuseIrradiance", Any(diffuse));
     edit("intensity", Any(3.f));
     ASSERT_TRUE(document.Save());
-    WorldDocument reopened(path.string());
+    WorldDocument reopened(path.string(), WorldDocument::Access::LEGACY_EDITABLE);
     ASSERT_TRUE(reopened.Load());
     const auto *restored = reopened.GetWorld()->GetActorByUuid(id)->GetComponent<aurora::EnvironmentComponent>();
     ASSERT_TRUE(restored);
@@ -556,7 +558,7 @@ TEST(WorldEditorState, EnvironmentReflectedEditUndoAndReopenPreserveInputs)
 
 TEST_F(WorldSkinDefaultsTest, GenericComponentDependenciesAndRegisteredCreatorsUseOneUndoStep)
 {
-    WorldDocument    document((root / "generic.world").string());
+    WorldDocument    document((root / "generic.world").string(), WorldDocument::Access::LEGACY_EDITABLE);
     SelectionService selection;
     WorldEditorState editor(selection, &extensions);
     editor.Bind(&document);
@@ -631,7 +633,7 @@ TEST_F(RepositoryCreationTest, RepositoryDefaultMaterialUsesTheAuthoredCodec)
 TEST_F(RepositoryCreationTest, MissingRepositoryMeshDoesNotCreateAnEmptyActor)
 {
     AssetDataBase::Get()->Reset();
-    WorldDocument    document("");
+    WorldDocument    document("", WorldDocument::Access::LEGACY_EDITABLE);
     SelectionService selection;
     WorldEditorState editor(selection, &extensions);
     editor.Bind(&document);
@@ -648,7 +650,7 @@ TEST_F(RepositoryCreationTest, ProjectSourceCollisionDoesNotReplaceEngineCreatio
     ASSERT_TRUE(projectCube);
     ASSERT_NE(projectCube->uuid, cube->uuid);
     ASSERT_EQ(AssetDataBase::Get()->FindAsset(FilePath(aurora::scene_assets::CUBE))->uuid, projectCube->uuid);
-    WorldDocument    document("");
+    WorldDocument    document("", WorldDocument::Access::LEGACY_EDITABLE);
     SelectionService selection;
     WorldEditorState editor(selection, &extensions);
     editor.Bind(&document);
@@ -663,7 +665,7 @@ TEST_F(RepositoryCreationTest, ProjectSourceCollisionDoesNotReplaceEngineCreatio
 TEST_F(WorldSkinDefaultsTest, FailedDomainExecutionAndAttachmentRestoreDependenciesAndHistory)
 {
     AuthoringAnimationControl control;
-    WorldDocument             document("");
+    WorldDocument             document("", WorldDocument::Access::LEGACY_EDITABLE);
     SelectionService          selection;
     WorldEditorState          editor(selection, &extensions);
     editor.Bind(&document);
@@ -691,7 +693,7 @@ TEST_F(WorldSkinDefaultsTest, FailedDomainExecutionAndAttachmentRestoreDependenc
 
 TEST_F(WorldSkinDefaultsTest, FailedPreparationAndConflictingOwnersDoNotFallbackToPropertyWrite)
 {
-    WorldDocument    document("");
+    WorldDocument    document("", WorldDocument::Access::LEGACY_EDITABLE);
     SelectionService selection;
     WorldEditorState editor(selection, &extensions);
     editor.Bind(&document);
@@ -721,7 +723,7 @@ TEST_F(WorldSkinDefaultsTest, FailedPreparationAndConflictingOwnersDoNotFallback
 
 TEST_F(WorldSkinDefaultsTest, UnregisteredExtensionLeavesGenericEditingAndCommandsRejectMissingActors)
 {
-    WorldDocument    document("");
+    WorldDocument    document("", WorldDocument::Access::LEGACY_EDITABLE);
     SelectionService selection;
     WorldEditorState editor(selection, &extensions);
     editor.Bind(&document);
@@ -753,7 +755,7 @@ TEST_F(WorldSkinDefaultsTest, UnregisteredExtensionLeavesGenericEditingAndComman
 
 TEST_F(RepositoryCreationTest, AuroraExtensionOwnsLightCameraAndEnvironmentCreators)
 {
-    WorldDocument    document("");
+    WorldDocument    document("", WorldDocument::Access::LEGACY_EDITABLE);
     SelectionService selection;
     WorldEditorState editor(selection, &extensions);
     editor.Bind(&document);
@@ -773,7 +775,7 @@ TEST_F(RepositoryCreationTest, AuroraExtensionOwnsLightCameraAndEnvironmentCreat
 TEST_F(WorldSkinDefaultsTest, AnimationSkeletonFieldMustHaveUuidTypeBeforePreparingDetachedComponent)
 {
     AuthoringAnimationControl control(TypeInfo<MalformedAnimationComponent>::RegisteredId());
-    WorldDocument             document("");
+    WorldDocument             document("", WorldDocument::Access::LEGACY_EDITABLE);
     SelectionService          selection;
     WorldEditorState          editor(selection, &extensions);
     editor.Bind(&document);
@@ -798,7 +800,8 @@ TEST_F(WorldSkinDefaultsTest, AnimationSkeletonFieldMustHaveUuidTypeBeforePrepar
 
 TEST_F(WorldSkinDefaultsTest, HeldPropertyCommandsRejectReboundDocumentsAndReplacementComponents)
 {
-    WorldDocument    first((root / "first.world").string()), second((root / "second.world").string());
+    WorldDocument first((root / "first.world").string(), WorldDocument::Access::LEGACY_EDITABLE),
+        second((root / "second.world").string(), WorldDocument::Access::LEGACY_EDITABLE);
     SelectionService selection;
     WorldEditorState editor(selection);
     editor.Bind(&first);
@@ -831,7 +834,7 @@ TEST_F(WorldSkinDefaultsTest, HeldPropertyCommandsRejectReboundDocumentsAndRepla
 
 TEST_F(WorldSkinDefaultsTest, HeldCommandsRejectDestroyedDocumentsAndActorsWithReusedUuid)
 {
-    auto             document = std::make_unique<WorldDocument>((root / "document.world").string());
+    auto             document = std::make_unique<WorldDocument>((root / "document.world").string(), WorldDocument::Access::LEGACY_EDITABLE);
     SelectionService selection;
     WorldEditorState editor(selection);
     editor.Bind(document.get());
@@ -855,7 +858,7 @@ TEST_F(WorldSkinDefaultsTest, HeldCommandsRejectDestroyedDocumentsAndActorsWithR
 
 TEST_F(RepositoryCreationTest, CreationUndoCannotDetachAnActorWithReusedUuid)
 {
-    WorldDocument    document((root / "scene.world").string());
+    WorldDocument    document((root / "scene.world").string(), WorldDocument::Access::LEGACY_EDITABLE);
     SelectionService selection;
     WorldEditorState editor(selection, &extensions);
     editor.Bind(&document);
@@ -874,7 +877,7 @@ TEST_F(RepositoryCreationTest, CreationUndoCannotDetachAnActorWithReusedUuid)
 TEST_F(WorldSkinDefaultsTest, ComponentUndoRejectsReplacementComponentAndRelatedSkeletalTarget)
 {
     AuthoringAnimationControl control;
-    WorldDocument             document((root / "replacement-component.world").string());
+    WorldDocument             document((root / "replacement-component.world").string(), WorldDocument::Access::LEGACY_EDITABLE);
     SelectionService          selection;
     WorldEditorState          editor(selection, &extensions);
     editor.Bind(&document);
@@ -907,7 +910,7 @@ TEST_F(WorldSkinDefaultsTest, ComponentUndoRejectsReplacementComponentAndRelated
 
 TEST_F(WorldSkinDefaultsTest, ComponentUndoRejectsSiblingDependencyAndPreservesHistory)
 {
-    WorldDocument    document((root / "component-dependency.world").string());
+    WorldDocument    document((root / "component-dependency.world").string(), WorldDocument::Access::LEGACY_EDITABLE);
     SelectionService selection;
     WorldEditorState editor(selection, &extensions);
     editor.Bind(&document);
@@ -950,4 +953,75 @@ TEST_F(WorldSkinDefaultsTest, ComponentUndoRejectsSiblingDependencyAndPreservesH
     EXPECT_EQ(commands.GetUndoCount(), undoCount);
     EXPECT_EQ(commands.GetRedoCount(), redoCount);
     editor.Bind(nullptr);
+}
+
+TEST(WorldEditorStateTest, SourceStructureRequestsAreDeferredAndProjectionRebindPreservesHistory)
+{
+    sky::editor::test::StructureDocument document;
+    SelectionService                     selection;
+    WorldEditorState                     editor(selection);
+    auto                                &commands = EditorCore::GetCommandService();
+    editor.Bind(&document);
+    std::vector<SceneStructureRequest> pending;
+    editor.SetStructureDispatcher([&](const SceneStructureRequest &request) {
+        pending.push_back(request);
+        return true;
+    });
+    WorldPtr original = document.GetWorld();
+    ASSERT_TRUE(editor.Create("source-empty"));
+    ASSERT_EQ(pending.size(), 1u);
+    EXPECT_EQ(document.made, 0);
+    EXPECT_TRUE(original->GetActors().empty());
+    const auto created = pending.front().createdEntity;
+    ASSERT_TRUE(created);
+    ASSERT_TRUE(editor.ExecuteStructure(pending.front()));
+    EXPECT_NE(document.GetWorld(), original.Get());
+    EXPECT_TRUE(original->GetActors().empty());
+    EXPECT_EQ(commands.GetUndoCount(), 1u);
+    ASSERT_EQ(selection.GetSelection().size(), 1u);
+    EXPECT_EQ(selection.GetSelection().front().id, created);
+    EXPECT_FALSE(editor.CanAddComponent(TypeInfo<FailedAttachComponent>::RegisteredId()));
+    EXPECT_FALSE(editor.RequestAddComponent(TypeInfo<FailedAttachComponent>::RegisteredId()));
+    EXPECT_FALSE(editor.ExecuteStructure(pending.front()));
+    EXPECT_EQ(commands.GetUndoCount(), 1u);
+    pending.clear();
+    editor.DeleteSelection();
+    ASSERT_EQ(pending.size(), 1u);
+    EXPECT_NE(document.GetWorld()->GetActorByUuid(created), nullptr);
+    ASSERT_TRUE(editor.ExecuteStructure(pending.front()));
+    EXPECT_EQ(document.GetWorld()->GetActorByUuid(created), nullptr);
+    EXPECT_TRUE(selection.IsEmpty());
+    EXPECT_EQ(commands.GetUndoCount(), 2u);
+    ASSERT_TRUE(commands.Undo());
+    editor.Bind(&document);
+    EXPECT_NE(document.GetWorld()->GetActorByUuid(created), nullptr);
+    EXPECT_EQ(commands.GetUndoCount(), 1u);
+    EXPECT_EQ(commands.GetRedoCount(), 1u);
+    ASSERT_TRUE(commands.Redo());
+    editor.Bind(&document);
+    EXPECT_EQ(document.GetWorld()->GetActorByUuid(created), nullptr);
+    EXPECT_EQ(commands.GetUndoCount(), 2u);
+    editor.Bind(nullptr);
+    EXPECT_EQ(commands.GetUndoCount(), 0u);
+}
+
+TEST_F(WorldSkinDefaultsTest, LegacyComponentAdditionDoesNotRequireAnActorTransform)
+{
+    WorldDocument    document((root / "component-without-transform.world").string(), WorldDocument::Access::LEGACY_EDITABLE);
+    SelectionService selection;
+    WorldEditorState editor(selection, &extensions);
+    editor.Bind(&document);
+    auto *actor = document.GetWorld()->CreateActor("No transform", false);
+    ASSERT_NE(actor, nullptr);
+    ASSERT_EQ(actor->GetComponent<TransformComponent>(), nullptr);
+    selection.SetSelection({{SelectionType::ENTITY, actor->GetUuid()}});
+    const auto type = TypeInfo<SimpleRotateComponent>::RegisteredId();
+    ASSERT_TRUE(editor.CanAddComponent(type));
+    ASSERT_TRUE(editor.RequestAddComponent(type));
+    EXPECT_EQ(actor->GetComponent(type), nullptr);
+    editor.Tick();
+    EXPECT_NE(actor->GetComponent(type), nullptr);
+    EXPECT_EQ(actor->GetComponent<TransformComponent>(), nullptr);
+    ASSERT_TRUE(EditorCore::GetCommandService().Undo());
+    EXPECT_EQ(actor->GetComponent(type), nullptr);
 }

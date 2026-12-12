@@ -126,8 +126,10 @@ namespace sky::editor {
         // Configure the owned resource source before binding a World or starting frame production.
         bool SetSceneResources(std::shared_ptr<aurora::ISceneResourceSource> source);
         void SetWorld(World *world);
-        void SetSceneExtent(aurora::Extent2D extent);
-        void SetSceneSource(SceneSource source)
+        // Reports bridge preparation only; an empty message does not certify GPU residency.
+        std::string GetScenePreparationStatus() const;
+        void        SetSceneExtent(aurora::Extent2D extent);
+        void        SetSceneSource(SceneSource source)
         {
             sceneSource = std::move(source);
         }

@@ -4,6 +4,9 @@
 #include <array>
 #include <atomic>
 #include <aurora/adaptor/assets/MaterialAsset.h>
+#include <aurora/adaptor/assets/MaterialInstanceAsset.h>
+#include <aurora/adaptor/components/StaticMeshComponent.h>
+#include <aurora/adaptor/renderer/RenderSceneBridge.h>
 #include <aurora/adaptor/renderer/SceneAssetSource.h>
 #include <aurora/pipeline/SceneMaterialContract.h>
 #include <aurora/shader/IShaderCompiler.h>
@@ -11,6 +14,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <framework/asset/AssetEvent.h>
+#include <framework/world/World.h>
 #include <future>
 #include <gtest/gtest.h>
 #include <mutex>
@@ -688,4 +693,246 @@ TEST_F(AsyncSceneMaterialSource, MeshesShareMaterialPayloadAndCacheChargesOnlyNe
     EXPECT_NE(refreshed->payloads.back(), first->payloads.back());
     EXPECT_EQ(source->CachedCpuPayloadBytes(), initialBytes);
     EXPECT_FALSE(first->payloads.front()->bytes.empty());
+}
+
+TEST_F(AsyncSceneMaterialSource, MaterialChurnRetiresCachesWithoutRepublishingGeometryOrChangingRetainedFrames)
+{
+    materials[0]->Data().properties = {{"inactiveValues.tint", MaterialPropertyType::FLOAT4, Vector4{0.25F}}};
+    compiler->Release();
+    const auto initial = Await(0);
+    ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMeshResources>>(initial));
+    const auto first = std::get<std::shared_ptr<const SceneMeshResources>>(initial);
+    ASSERT_EQ(first->payloads.size(), 2U);
+    ASSERT_TRUE(first->payloads.back()->material);
+    const auto firstMaterial = materials[0]->GetUuid();
+    const auto originalBytes = first->payloads.back()->material->techniques.front().parameters.values.front().value.bytes;
+    const auto compiled      = compiler->calls.load();
+    WorldPtr   world         = World::CreateWorld();
+    auto      *component     = world->CreateActor()->AddComponent<StaticMeshComponent>();
+    component->SetMeshUuid(ScenePrimitiveId(ScenePrimitive::CUBE));
+    component->SetMaterialUuid(firstMaterial);
+    RenderSceneBridge bridge{{API::VULKAN, 9}, source};
+    bridge.SetWorld(world.Get());
+    FramePacket originalFrame;
+    originalFrame.sequence = 1;
+    ASSERT_FALSE(bridge.Append(originalFrame, {0, 1}));
+    ASSERT_FALSE(originalFrame.commands.empty());
+    const auto                                      firstBytes  = source->CachedCpuPayloadBytes();
+    uint64_t                                        steadyBytes = 0;
+    std::vector<std::weak_ptr<LoadedMaterialAsset>> retired;
+    for (uint32_t i = 0; i < 1100; ++i) {
+        SCOPED_TRACE(i);
+        retired.push_back(materials[0]);
+        auto next                             = std::make_shared<LoadedMaterialAsset>();
+        next->Data()                          = materials[0]->Data();
+        next->Data().properties.front().value = Vector4{static_cast<float>(i + 1) / 1101.0F};
+        materials[0]                          = std::move(next);
+        const auto result                     = Await(0);
+        if (const auto *error = std::get_if<RendererError>(&result))
+            ADD_FAILURE() << error->message;
+        ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMeshResources>>(result));
+        const auto current = std::get<std::shared_ptr<const SceneMeshResources>>(result);
+        EXPECT_EQ(current->payloads.front(), first->payloads.front());
+        EXPECT_EQ(current->payloads.back()->resource.product, materials[0]->GetUuid());
+        component->SetMaterialUuid(materials[0]->GetUuid());
+        FramePacket frame;
+        frame.sequence = i + 2;
+        ASSERT_FALSE(bridge.Append(frame, {0, 1}));
+        uint32_t readyMaterials = 0;
+        for (const auto &command : frame.commands) {
+            if (const auto *ready = std::get_if<ResourceCpuReady>(&command)) {
+                EXPECT_FALSE(ready->payload.mesh);
+                readyMaterials += ready->payload.material.has_value();
+            }
+        }
+        EXPECT_EQ(readyMaterials, 1U);
+        if (i == 256)
+            steadyBytes = source->CachedCpuPayloadBytes();
+        if (i > 256)
+            EXPECT_EQ(source->CachedCpuPayloadBytes(), steadyBytes);
+    }
+    EXPECT_LT(steadyBytes, 129 * firstBytes);
+    EXPECT_EQ(compiler->calls.load(), compiled);
+    EXPECT_LE(std::count_if(retired.begin(), retired.end(), [](const auto &value) { return !value.expired(); }), 128);
+    EXPECT_TRUE(retired.front().expired());
+    EXPECT_EQ(first->payloads.back()->material->techniques.front().parameters.values.front().value.bytes, originalBytes);
+    uint32_t oldMaterialCount = 0;
+    for (const auto &command : originalFrame.commands) {
+        if (const auto *ready = std::get_if<ResourceCpuReady>(&command); ready && ready->payload.material) {
+            ++oldMaterialCount;
+            EXPECT_EQ(ready->payload.resource.product, firstMaterial);
+            EXPECT_EQ(ready->payload.material->techniques.front().parameters.values.front().value.bytes, originalBytes);
+        }
+    }
+    EXPECT_EQ(oldMaterialCount, 1U);
+    const auto revision = source->Revision();
+    AsseEvent::BroadCast(firstMaterial, &IAssetEvent::OnAssetReload);
+    EXPECT_EQ(source->Revision(), revision);
+    AsseEvent::BroadCast(materials[0]->GetUuid(), &IAssetEvent::OnAssetReload);
+    EXPECT_GT(source->Revision(), revision);
+    const auto refreshed = Await(0);
+    ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMeshResources>>(refreshed));
+    EXPECT_NE(std::get<std::shared_ptr<const SceneMeshResources>>(refreshed)->payloads.front(), first->payloads.front());
+}
+
+TEST_F(AsyncSceneMaterialSource, MeshChurnRetiresPayloadsBoundsAndWatchesWhileOldFramesRemainValid)
+{
+    auto       current  = std::make_shared<std::shared_ptr<LoadedSceneTestAsset<Mesh>>>();
+    const auto makeMesh = [&] {
+        auto mesh = std::make_shared<LoadedSceneTestAsset<Mesh>>();
+        mesh->SetUuid(Uuid::Create());
+        mesh->Data()           = ScenePrimitiveMesh(ScenePrimitive::CUBE);
+        mesh->Data().materials = {materials[0]->GetUuid()};
+        *current               = std::move(mesh);
+    };
+    makeMesh();
+    source = CreateTestSceneAssetSource(
+        files,
+        [this, current](const Uuid &id) -> AssetPtr {
+            if (id == (*current)->GetUuid())
+                return *current;
+            if (id == materials[0]->GetUuid())
+                return materials[0];
+            return {};
+        },
+        {}, {}, SceneMaterialCompilation::Asynchronous);
+    compiler->Release();
+    const auto awaitMesh = [&] {
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        auto       result   = source->ResolveMesh((*current)->GetUuid(), {}, {API::VULKAN, 9});
+        while (std::holds_alternative<std::monostate>(result) && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(1ms);
+            result = source->ResolveMesh((*current)->GetUuid(), {}, {API::VULKAN, 9});
+        }
+        return result;
+    };
+    const auto firstResult = awaitMesh();
+    ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMeshResources>>(firstResult));
+    const auto first      = std::get<std::shared_ptr<const SceneMeshResources>>(firstResult);
+    const auto firstId    = (*current)->GetUuid();
+    const auto firstBytes = first->payloads.front()->bytes;
+    const auto compiled   = compiler->calls.load();
+    WorldPtr   world      = World::CreateWorld();
+    auto      *component  = world->CreateActor()->AddComponent<StaticMeshComponent>();
+    component->SetMeshUuid(firstId);
+    RenderSceneBridge bridge{{API::VULKAN, 9}, source};
+    bridge.SetWorld(world.Get());
+    FramePacket originalFrame;
+    originalFrame.sequence = 1;
+    ASSERT_FALSE(bridge.Append(originalFrame, {0, 1}));
+    std::vector<std::weak_ptr<LoadedSceneTestAsset<Mesh>>> retired;
+    uint64_t                                               steadyBytes = 0;
+    for (uint32_t i = 0; i < 300; ++i) {
+        SCOPED_TRACE(i);
+        retired.push_back(*current);
+        makeMesh();
+        const auto result = awaitMesh();
+        if (const auto *error = std::get_if<RendererError>(&result))
+            ADD_FAILURE() << error->message;
+        ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMeshResources>>(result));
+        const auto ready    = std::get<std::shared_ptr<const SceneMeshResources>>(result);
+        const auto repeated = awaitMesh();
+        ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMeshResources>>(repeated));
+        EXPECT_EQ(ready, std::get<std::shared_ptr<const SceneMeshResources>>(repeated));
+        EXPECT_EQ(ready->payloads.front()->resource.product, (*current)->GetUuid());
+        component->SetMeshUuid((*current)->GetUuid());
+        FramePacket frame;
+        frame.sequence = i + 2;
+        ASSERT_FALSE(bridge.Append(frame, {0, 1}));
+        if (i == 160)
+            steadyBytes = source->CachedCpuPayloadBytes();
+        if (i > 160)
+            EXPECT_EQ(source->CachedCpuPayloadBytes(), steadyBytes);
+    }
+    EXPECT_EQ(compiler->calls.load(), compiled);
+    EXPECT_TRUE(retired.front().expired());
+    EXPECT_LE(std::count_if(retired.begin(), retired.end(), [](const auto &value) { return !value.expired(); }), 128);
+    EXPECT_FALSE(source->MeshBounds(firstId).has_value());
+    EXPECT_EQ(first->payloads.front()->bytes, firstBytes);
+    uint32_t oldMeshes = 0;
+    for (const auto &command : originalFrame.commands)
+        if (const auto *ready = std::get_if<ResourceCpuReady>(&command); ready && ready->payload.mesh) {
+            ++oldMeshes;
+            EXPECT_EQ(ready->payload.resource.product, firstId);
+            EXPECT_EQ(ready->payload.bytes, firstBytes);
+        }
+    EXPECT_EQ(oldMeshes, 1U);
+    const auto revision = source->Revision();
+    AsseEvent::BroadCast(firstId, &IAssetEvent::OnAssetReload);
+    EXPECT_EQ(source->Revision(), revision);
+    AsseEvent::BroadCast((*current)->GetUuid(), &IAssetEvent::OnAssetReload);
+    EXPECT_GT(source->Revision(), revision);
+}
+
+TEST(SceneMaterialSource, FailedMaterialResolutionsDoNotExhaustUnreferencedMeshPayloadCapacity)
+{
+    std::shared_ptr<LoadedSceneTestAsset<Mesh>> current;
+    const auto                                  source =
+        CreateSceneAssetSource(ShaderResources{}, [&](const Uuid &id) -> AssetPtr { return current && id == current->GetUuid() ? current : AssetPtr{}; });
+    for (uint32_t i = 0; i < 260; ++i) {
+        SCOPED_TRACE(i);
+        current = std::make_shared<LoadedSceneTestAsset<Mesh>>();
+        current->SetUuid(Uuid::Create());
+        current->Data() = ScenePrimitiveMesh(ScenePrimitive::CUBE);
+        current->Data().materials.clear();
+        const auto result = source->ResolveMesh(current->GetUuid(), {}, {API::VULKAN, 9});
+        ASSERT_TRUE(std::holds_alternative<RendererError>(result));
+        EXPECT_NE(std::get<RendererError>(result).code, RendererErrorCode::OUT_OF_MEMORY);
+        EXPECT_NE(std::get<RendererError>(result).message.find("recook"), std::string::npos);
+    }
+}
+
+TEST_F(AsyncSceneMaterialSource, CacheEvictionPreservesReloadWatchForRetainedMaterialInstanceParent)
+{
+    materials[1]->Data().properties = {{"inactiveValues.tint", MaterialPropertyType::FLOAT4, Vector4{0.25F}}};
+    auto instance                   = std::make_shared<LoadedSceneTestAsset<MaterialInstance>>();
+    instance->SetUuid(Uuid::Create());
+    instance->Data().material = materials[1]->GetUuid();
+    source                    = CreateTestSceneAssetSource(
+        files,
+        [this, instance](const Uuid &id) -> AssetPtr {
+            if (id == instance->GetUuid())
+                return instance;
+            for (const auto &material : materials)
+                if (id == material->GetUuid())
+                    return material;
+            return {};
+        },
+        {}, {}, SceneMaterialCompilation::Asynchronous);
+    compiler->Release();
+    const auto resolveInstance = [&] {
+        VertexSemanticMask mask;
+        mask.Set(VertexSemantic::POSITION);
+        auto       result   = source->ResolveMaterial(instance->GetUuid(), {API::VULKAN, 9}, mask);
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (std::holds_alternative<std::monostate>(result) && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(1ms);
+            result = source->ResolveMaterial(instance->GetUuid(), {API::VULKAN, 9}, mask);
+        }
+        return result;
+    };
+    const auto initial = resolveInstance();
+    ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMaterialResources>>(initial));
+    const auto first = std::get<std::shared_ptr<const SceneMaterialResources>>(initial);
+    const auto bytes = first->material.material->techniques.front().parameters.values.front().value.bytes;
+    for (uint32_t i = 0; i < 256; ++i) {
+        SCOPED_TRACE(i);
+        auto next    = std::make_shared<LoadedMaterialAsset>();
+        next->Data() = materials[0]->Data();
+        materials[0] = std::move(next);
+        ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMeshResources>>(Await(0)));
+        const auto retained = resolveInstance();
+        ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMaterialResources>>(retained));
+        EXPECT_EQ(std::get<std::shared_ptr<const SceneMaterialResources>>(retained), first);
+    }
+    materials[1]->Data().properties.front().value = Vector4{0.75F};
+    const auto revision                           = source->Revision();
+    AsseEvent::BroadCast(materials[1]->GetUuid(), &IAssetEvent::OnAssetReload);
+    EXPECT_GT(source->Revision(), revision);
+    const auto refreshed = resolveInstance();
+    ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMaterialResources>>(refreshed));
+    const auto current = std::get<std::shared_ptr<const SceneMaterialResources>>(refreshed);
+    EXPECT_NE(current, first);
+    EXPECT_NE(current->material.material->techniques.front().parameters.values.front().value.bytes, bytes);
+    EXPECT_EQ(first->material.material->techniques.front().parameters.values.front().value.bytes, bytes);
 }

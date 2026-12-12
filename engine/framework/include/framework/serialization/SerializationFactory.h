@@ -4,12 +4,14 @@
 
 #pragma once
 
+#include <core/logger/Logger.h>
 #include <core/type/Type.h>
 #include <framework/serialization/Any.h>
 #include <functional>
 #include <list>
 #include <map>
 #include <optional>
+#include <string>
 #include <type_traits>
 #include <vector>
 
@@ -23,10 +25,23 @@ namespace sky {
     namespace serialize {
         using PropertyMap = std::unordered_map<uint32_t, Any>;
 
+        enum class RegistrationError : uint8_t { OK, DUPLICATE_MEMBER, END };
+
+        struct RegistrationStatus {
+            RegistrationError code = RegistrationError::OK;
+            std::string       memberKey;
+
+            explicit operator bool() const
+            {
+                return code == RegistrationError::OK;
+            }
+        };
+
         using SetterFn        = bool (*)(void *ptr, const void *);
         using GetterFn        = Any (*)(void *ptr);
         using GetterConstFn   = Any (*)(const void *ptr);
         using ValueChangedFn  = void (*)(void *ptr);
+        using AddressFn       = void *(*)(void *ptr);
         using ConstructibleFn = bool (*)(Any *);
         using ConstructFn     = Any (*)(Any *);
         using JsonInFn        = void (*)(void *p, JsonInputArchive &archive);
@@ -46,6 +61,8 @@ namespace sky {
             GetterConstFn     getterConstFn  = nullptr;
             ValueChangedFn    valueChangedFn = nullptr;
             PropertyMap       properties;
+            // Only mutable direct members expose storage; callers must validate the complete owner and field types.
+            AddressFn addressFn = nullptr;
         };
 
         struct ConstructNode {
@@ -88,6 +105,7 @@ namespace sky {
         serialize::SerializationNode             serialization;
         serialize::FunctionMap                   functions;
         std::optional<serialize::EnumValueRange> enumRange;
+        serialize::RegistrationStatus            registrationStatus;
     };
 
     template <auto Func, typename Archive>
@@ -234,9 +252,17 @@ namespace sky {
 
         ~TypeFactory() = default;
 
+        // A definition retains its first error across fluent temporaries and sibling factories.
+        const serialize::RegistrationStatus &GetStatus() const
+        {
+            return type.registrationStatus;
+        }
+
         template <typename... Args>
         TypeFactory &Constructor()
         {
+            if (!GetStatus())
+                return *this;
             using FuncType = FuncTraits<Any (*)(Args...)>;
             using ArgsType = typename FuncType::ARGS_TYPE;
 
@@ -249,75 +275,75 @@ namespace sky {
         }
 
         template <typename U>
-        auto Base()
+        TypeFactory &Base()
         {
-            type.base = TypeInfoObj<U>::Get()->RtInfo();
+            if (GetStatus())
+                type.base = TypeInfoObj<U>::Get()->RtInfo();
+            return *this;
         }
 
         template <auto M>
         auto Member(const std::string_view &key)
         {
             if constexpr (std::is_member_object_pointer_v<decltype(M)>) {
-                return Member<M, M>(key);
+                using Type    = std::remove_reference_t<std::invoke_result_t<decltype(M), T &>>;
+                using Factory = TypeFactory<T, std::integral_constant<decltype(M), M>, std::integral_constant<decltype(M), M>>;
+                if (!GetStatus())
+                    return Factory(type, nullptr);
+                auto member = MakeMember<M, M>();
+                if constexpr (!std::is_const_v<Type>)
+                    member.addressFn = [](void *object) -> void * { return &(static_cast<T *>(object)->*M); };
+                auto *inserted = InsertMember(key, std::move(member));
+                if (inserted)
+                    SetSequenceValueType<Type>(*inserted);
+                return Factory(type, inserted ? &inserted->properties : nullptr);
             } else {
-                using Type = std::remove_pointer_t<decltype(M)>;
-                auto it    = type.members.emplace(key, serialize::TypeMemberNode{
-                                                        TypeInfoObj<std::remove_const_t<Type>>::Get()->RtInfo(),
-                                                        std::is_const_v<Type>,
-                                                        std::is_member_object_pointer_v<Type>,
-                                                    });
-                return TypeFactory<T, std::integral_constant<decltype(M), M>>(type, it.first->second.properties);
+                using Type    = std::remove_pointer_t<decltype(M)>;
+                using Factory = TypeFactory<T, std::integral_constant<decltype(M), M>>;
+                if (!GetStatus())
+                    return Factory(type, nullptr);
+                auto *inserted = InsertMember(
+                    key, serialize::TypeMemberNode{TypeInfoObj<std::remove_const_t<Type>>::Get()->RtInfo(), std::is_const_v<Type>, true});
+                return Factory(type, inserted ? &inserted->properties : nullptr);
             }
         }
 
         template <auto S, auto G>
         auto Member(const std::string_view &key)
         {
-            using Type = std::remove_reference_t<std::invoke_result_t<decltype(G), T &>>;
-            if constexpr (std::is_const_v<Type>) {
-                auto it = type.members.emplace(key, serialize::TypeMemberNode{TypeInfoObj<std::remove_const_t<Type>>::Get()->RtInfo(),
-                                                                              std::is_const_v<Type>, !std::is_member_object_pointer_v<Type>,
-                                                                              &Setter<T, Type, S>, nullptr, &GetterConst<T, G>, nullptr});
-                if constexpr (ContainerTraits<Type>::IS_SEQUENCE) {
-                    it.first->second.info->containerInfo->valueType =
-                        TypeInfoObj<std::remove_cv_t<typename SequenceContainerMap<Type>::ValueType>>::Get()->RtInfo()->registeredId;
-                }
-                return TypeFactory<T, std::integral_constant<decltype(S), S>, std::integral_constant<decltype(G), G>>(type,
-                                                                                                                      it.first->second.properties);
-            } else {
-                auto it = type.members.emplace(key, serialize::TypeMemberNode{TypeInfoObj<std::remove_const_t<Type>>::Get()->RtInfo(),
-                                                                              std::is_const_v<Type>, !std::is_member_object_pointer_v<Type>,
-                                                                              &Setter<T, Type, S>, &Getter<T, G>, &GetterConst<T, G>, nullptr});
-                if constexpr (ContainerTraits<Type>::IS_SEQUENCE) {
-                    it.first->second.info->containerInfo->valueType =
-                        TypeInfoObj<std::remove_cv_t<typename SequenceContainerMap<Type>::ValueType>>::Get()->RtInfo()->registeredId;
-                }
-                return TypeFactory<T, std::integral_constant<decltype(S), S>, std::integral_constant<decltype(G), G>>(type,
-                                                                                                                      it.first->second.properties);
-            }
+            using Type    = std::remove_reference_t<std::invoke_result_t<decltype(G), T &>>;
+            using Factory = TypeFactory<T, std::integral_constant<decltype(S), S>, std::integral_constant<decltype(G), G>>;
+            if (!GetStatus())
+                return Factory(type, nullptr);
+            auto *inserted = InsertMember(key, MakeMember<S, G>());
+            if (inserted)
+                SetSequenceValueType<Type>(*inserted);
+            return Factory(type, inserted ? &inserted->properties : nullptr);
         }
 
         template <auto G, auto N>
         auto MemberNoSetter(const std::string_view &key)
         {
-            using Type = std::remove_reference_t<std::invoke_result_t<decltype(G), T &>>;
-            if constexpr (std::is_const_v<Type>) {
-                auto it = type.members.emplace(key, serialize::TypeMemberNode{TypeInfoObj<std::remove_const_t<Type>>::Get()->RtInfo(),
-                                                                              std::is_const_v<Type>, !std::is_member_object_pointer_v<Type>, nullptr,
-                                                                              nullptr, &GetterConst<T, G>, &ValueChanged_<T, N>});
-                return TypeFactory<T, std::integral_constant<decltype(G), G>>(type, it.first->second.properties);
-            } else {
-                auto it = type.members.emplace(key, serialize::TypeMemberNode{TypeInfoObj<std::remove_const_t<Type>>::Get()->RtInfo(),
-                                                                              std::is_const_v<Type>, !std::is_member_object_pointer_v<Type>, nullptr,
-                                                                              &Getter<T, G>, &GetterConst<T, G>, &ValueChanged_<T, N>});
-                return TypeFactory<T, std::integral_constant<decltype(G), G>>(type, it.first->second.properties);
-            }
+            using Type    = std::remove_reference_t<std::invoke_result_t<decltype(G), T &>>;
+            using Factory = TypeFactory<T, std::integral_constant<decltype(G), G>>;
+            if (!GetStatus())
+                return Factory(type, nullptr);
+            serialize::TypeMemberNode member{TypeInfoObj<std::remove_const_t<Type>>::Get()->RtInfo(), std::is_const_v<Type>,
+                                             !std::is_member_pointer_v<decltype(G)>};
+            member.getterConstFn  = &GetterConst<T, G>;
+            member.valueChangedFn = &ValueChanged_<T, N>;
+            if constexpr (!std::is_const_v<Type>)
+                member.getterFn = &Getter<T, G>;
+            auto *inserted = InsertMember(key, std::move(member));
+            return Factory(type, inserted ? &inserted->properties : nullptr);
         }
 
         template <auto F>
-        auto MemberFunction(const std::string_view &key)
+        TypeFactory &MemberFunction(const std::string_view &key)
         {
             static_assert(std::is_member_function_pointer_v<decltype(F)>);
+            if (!GetStatus())
+                return *this;
 
             using FuncType = FuncTraits<decltype(F)>;
             using ClsType  = typename FuncType::CLASS_TYPE;
@@ -332,12 +358,15 @@ namespace sky {
                                                                            std::make_index_sequence<std::tuple_size_v<ArgsType>>{});
                          },
                          MakeArgTypesFromTuple<ArgsType>(std::make_index_sequence<std::tuple_size_v<ArgsType>>{})});
+            return *this;
         }
 
         template <typename E>
         TypeFactory &Enum(E val, const std::string_view &name)
         {
             static_assert(std::is_integral_v<std::underlying_type_t<E>>, "T must be integral type");
+            if (!GetStatus())
+                return *this;
             type.enums.emplace(static_cast<uint64_t>(val), name);
             return *this;
         }
@@ -345,7 +374,8 @@ namespace sky {
         template <auto Func>
         auto JsonLoad()
         {
-            type.serialization.jsonLoad = SerializationInArchive<Func, JsonInputArchive>();
+            if (GetStatus())
+                type.serialization.jsonLoad = SerializationInArchive<Func, JsonInputArchive>();
             return *this;
         }
         TypeFactory &EnumRange(T first, T end)
@@ -358,36 +388,78 @@ namespace sky {
         template <auto Func>
         auto JsonSave()
         {
-            type.serialization.jsonSave = SerializationOutArchive<Func, JsonOutputArchive>();
+            if (GetStatus())
+                type.serialization.jsonSave = SerializationOutArchive<Func, JsonOutputArchive>();
             return *this;
         }
 
         template <auto Func>
         auto BinLoad()
         {
-            type.serialization.binaryLoad = SerializationInArchive<Func, BinaryInputArchive>();
+            if (GetStatus())
+                type.serialization.binaryLoad = SerializationInArchive<Func, BinaryInputArchive>();
             return *this;
         }
         template <auto Func>
         auto BinSave()
         {
-            type.serialization.binarySave = SerializationOutArchive<Func, BinaryOutputArchive>();
+            if (GetStatus())
+                type.serialization.binarySave = SerializationOutArchive<Func, BinaryOutputArchive>();
             return *this;
         }
 
         auto operator()()
         {
-            return TypeFactory<T, T>(type, type.properties);
+            return TypeFactory<T, T>(type, GetStatus() ? &type.properties : nullptr);
         }
 
     protected:
+        template <auto S, auto G>
+        static serialize::TypeMemberNode MakeMember()
+        {
+            using Type = std::remove_reference_t<std::invoke_result_t<decltype(G), T &>>;
+            serialize::TypeMemberNode member{TypeInfoObj<std::remove_const_t<Type>>::Get()->RtInfo(), std::is_const_v<Type>,
+                                             !std::is_member_pointer_v<decltype(G)>};
+            member.setterFn      = &Setter<T, Type, S>;
+            member.getterConstFn = &GetterConst<T, G>;
+            if constexpr (!std::is_const_v<Type>)
+                member.getterFn = &Getter<T, G>;
+            return member;
+        }
+
+        template <typename Type>
+        static void SetSequenceValueType(serialize::TypeMemberNode &member)
+        {
+            if constexpr (ContainerTraits<Type>::IS_SEQUENCE)
+                member.info->containerInfo->valueType =
+                    TypeInfoObj<std::remove_cv_t<typename SequenceContainerMap<Type>::ValueType>>::Get()->RtInfo()->registeredId;
+        }
+
+        serialize::TypeMemberNode *InsertMember(const std::string_view &key, serialize::TypeMemberNode member)
+        {
+            if (!GetStatus())
+                return nullptr;
+            const auto [entry, inserted] = type.members.emplace(key, std::move(member));
+            if (!inserted) {
+                type.registrationStatus = {serialize::RegistrationError::DUPLICATE_MEMBER, std::string(key)};
+                const std::string name  = type.info ? std::string(type.info->name) : "<local definition>";
+                LOG_E("Serialization", "Duplicate member '%s' in '%s'; registration rejected", type.registrationStatus.memberKey.c_str(),
+                      name.c_str());
+                return nullptr;
+            }
+            return &entry->second;
+        }
+
         TypeNode &type;
     };
 
     template <typename T, typename... S>
     class TypeFactory<T, S...> : public TypeFactory<T> {
     public:
-        TypeFactory(TypeNode &node, serialize::PropertyMap &pMap) : TypeFactory<T>(node), property(pMap)
+        TypeFactory(TypeNode &node, serialize::PropertyMap &pMap) : TypeFactory(node, &pMap)
+        {
+        }
+        TypeFactory(TypeNode &node, serialize::PropertyMap *pMap) : TypeFactory<T>(node), property(pMap)
         {
         }
 
@@ -399,11 +471,12 @@ namespace sky {
 
         TypeFactory &Property(uint32_t key, const Any &any)
         {
-            property.emplace(key, any);
+            if (this->GetStatus() && property)
+                property->emplace(key, any);
             return *this;
         }
 
     protected:
-        serialize::PropertyMap &property;
+        serialize::PropertyMap *property;
     };
 } // namespace sky

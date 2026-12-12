@@ -43,8 +43,12 @@ if (SKY_BUILD_TEST)
         LIBS
             Particle.Adaptor.Static
             Particle.Assets.Static
+            Content.Assets.Static
             Framework
             3rdParty::googletest
     )
     add_dependencies(Particle.ModuleTest Particle.Assets Particle.World)
+    if (TARGET Content.Metadata AND TARGET Content.World)
+        add_dependencies(Particle.ModuleTest Content.Metadata Content.World)
+    endif ()
 endif ()

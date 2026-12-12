@@ -2,6 +2,7 @@
 #include "ReflectionTestEnvironment.h"
 #include <core/type/TypeInfoObj.h>
 #include <editor/core/EditorCore.h>
+#include <content/editor/WorldDocument.h>
 #include <editor/core/input/KeyModifiers.h>
 #include <content/editor/NewWorldDialog.h>
 #include <content/editor/WorldConfigPanel.h>
@@ -167,7 +168,7 @@ namespace sky::editor::small_panel_layout_test {
         dialog.OnTextInput({"Scene"});
         dialog.OnPointerEvent(Down(dialog.ButtonRect(0)));
         EXPECT_FALSE(dialog.IsOpen());
-        EXPECT_EQ(std::filesystem::path(created), path.parent_path() / "Scene.world");
+        EXPECT_EQ(std::filesystem::path(created), path.parent_path() / "Scene.usda");
         EXPECT_EQ(closes, 1);
         dialog.Open("/project", "Discard");
         dialog.OnPointerEvent(Down(dialog.ButtonRect(1)));
@@ -230,7 +231,7 @@ namespace sky::editor::small_panel_layout_test {
 
     TEST_F(EditorSmallPanelLayoutTest, WorldConfigReflectedEditsUndoAndSubsystemToggleStillUseTheDocument)
     {
-        WorldDocument    document(path.string());
+        WorldDocument    document(path.string(), WorldDocument::Access::LEGACY_EDITABLE);
         WorldConfigPanel panel(nullptr, {}, "Config");
         panel.SetDocument(&document);
         panel.ArrangeIfNeeded({0.0f, 0.0f, 600.0f, 400.0f});
@@ -254,7 +255,7 @@ namespace sky::editor::small_panel_layout_test {
 
     TEST_F(EditorSmallPanelLayoutTest, WorldConfigDegenerateAndResizedRegionsDoNotOverlapOrEscapeThePanel)
     {
-        WorldDocument    document(path.string());
+        WorldDocument    document(path.string(), WorldDocument::Access::LEGACY_EDITABLE);
         WorldConfigPanel panel(nullptr, {}, "Config");
         panel.SetDocument(&document);
         auto *form = Form(panel);

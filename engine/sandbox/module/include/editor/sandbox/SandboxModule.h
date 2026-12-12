@@ -5,6 +5,8 @@
 #pragma once
 
 #include <content/editor/WorldDocument.h>
+#include <editor/core/document/DocumentService.h>
+#include <editor/core/document/SceneDocument.h>
 #include <editor/core/extension/EditorExtensionHost.h>
 #include <editor/core/play/PlaySession.h>
 #include <editor/core/preferences/BuiltinPreferencePages.h>
@@ -78,20 +80,78 @@ namespace sky::editor {
 
         bool BuildHub();
         bool BuildEditor(std::string &error);
+        void RegisterEditorActions();
         void OpenProject(const std::string &skyprojPath);
         void AddProject();
         void NewProject();
         void NewWorld();
+        void ImportWorld();
+        void ChooseSceneDestination(const std::string &legacyPath = {});
+        void CreateScene(const std::string &path, const std::string &legacyPath = {});
         void OpenWorld();
         void OpenWorldPath(const std::string &path);
         void OpenAssetById(const sky::Uuid &id);
         void SaveWorld();
+        void SaveActiveLayer();
         void CloseWorld();
         void Quit();
+        void PerformQuit();
         void StopPlay();
+        enum class SceneActionKind {
+            NEW_DIALOG,
+            OPEN_DIALOG,
+            IMPORT_DIALOG,
+            IMPORT_DESTINATION,
+            OPEN,
+            OPEN_ASSET,
+            CREATE,
+            IMPORT,
+            SAVE,
+            CLOSE,
+            PLAY,
+            PAUSE,
+            STOP,
+            QUIT,
+            STRUCTURE,
+            PROPERTY_COMMAND,
+            STRUCTURE_SETTINGS,
+            UNDO,
+            REDO,
+            CLEAR_HISTORY,
+            RELOAD_LAYERS,
+            SAVE_ACTIVE_LAYER,
+            ADD_SUBLAYER,
+            SET_EDIT_LAYER,
+            END
+        };
+        struct PendingSceneAction {
+            SceneActionKind                    kind;
+            std::string                        path, legacyPath, projectDirectory;
+            Uuid                               assetId;
+            std::shared_ptr<SceneDocument>     document;
+            SceneStructureRequest              structure;
+            SceneTransformState                target;
+            UndoCommandPtr                     command;
+            CommandService::CompletionCallback completion;
+            CommandService                    *commands         = nullptr;
+            uint64_t                           commandRevision  = 0;
+            uint64_t                           documentRevision = 0;
+        };
+        void QueueSceneAction(SceneActionKind kind, std::string path = {}, std::string legacyPath = {}, Uuid assetId = {});
+        bool QueueDocumentAction(PendingSceneAction request);
+        bool QueueHistory(SceneActionKind kind);
+        bool QueuePropertyCommand(UndoCommandPtr command, CommandService::CompletionCallback completion);
+        void CancelSceneActions();
+        bool QueueStructure(const SceneStructureRequest &request);
+        void QueueStructureSettings();
+        void OpenStructureSettings(const SceneTransformState &expected);
+        void ApplyStructureSettings(SceneStructureOperation operation);
+        void DrainSceneActions();
+        void ActivateScene(std::shared_ptr<SceneDocument> document, SceneDocumentOpenContext context, std::string type);
+        void SceneFailure(std::string message);
         void RegisterViewportActions();
         void RefreshViewportSpeedAction();
-        void BindWorldEditor(WorldDocument *document);
+        void BindWorldEditor(SceneDocument *document);
         void RefreshDocumentInfo();
         // Directory new/open world dialogs start in (project assets, else user config).
         std::string WorldBasePath() const;
@@ -144,9 +204,24 @@ namespace sky::editor {
         CommandController                           commandController;
         EditorExtensionHost                         extensionHost;
         void                                        RefreshActorCreationActions();
-        std::vector<std::string>                    builtinCreators;
-        std::vector<std::string>                    creationActions;
-        uint64_t                                    creationRevision = ~uint64_t{0};
+        void                                        RefreshLayerActions();
+        void                                        RefreshOpinionActions();
+        UndoCommandPtr                              MakeOpinionCommand(const Uuid &entity, const Uuid &type, const std::string &member);
+        bool                                        CanClearOpinion(const Uuid &entity, const Uuid &type, const std::string &member) const;
+        bool ResolveClearOpinion(const Uuid &entity, const Uuid &type, const std::string &member, PropertyDescriptor &property) const;
+        std::vector<std::string>     opinionActions;
+        std::weak_ptr<SceneDocument> opinionDocument;
+        Uuid                         opinionEntity;
+        uint64_t                     opinionRevision = ~uint64_t{0};
+        std::vector<std::string>     builtinCreators;
+        std::vector<std::string>     creationActions;
+        std::vector<std::string>     layerActions;
+        uint64_t                     creationRevision = ~uint64_t{0};
+        std::weak_ptr<SceneDocument> creationDocument;
+        CommandService               structureSettingsCommands;
+        SceneStructureSettings       structureSettings;
+        SceneTransformState          structureSettingsExpected;
+        std::weak_ptr<SceneDocument> structureSettingsDocument;
 
         // Reflected editor settings (one struct per Preferences page); registered with reflection
         // and exposed to the dialog through PreferencePageRegistry.
@@ -156,7 +231,12 @@ namespace sky::editor {
         std::unique_ptr<BuiltinPreferencePages> preferencePages;
         std::shared_ptr<PreferencesPersistence> preferencePersistence;
         std::shared_ptr<PreferencesPersistence> projectPreferencePersistence;
-        std::unique_ptr<WorldDocument>          worldDocument;
+        DocumentService                         sceneDocuments;
+        SceneDocumentOpenContext                sceneContext;
+        std::string                             sceneType;
+        std::shared_ptr<SceneDocument>          worldDocument;
+        std::vector<PendingSceneAction>         pendingSceneActions;
+        std::string                             sceneStatus;
         std::unique_ptr<sky::ExportPresets>     exportPresets; // project export_presets.json (editor)
         PlaySession                             playSession;
         std::string                             startupWorld;
@@ -173,9 +253,11 @@ namespace sky::editor {
         bool                                    screenshotRequested = false;
         bool                                    screenshotTimedOut  = false;
 
-        WorldDocument *lastDocPtr     = nullptr; // detects document switches
-        bool           lastDocDirty   = false;
-        bool           docInfoApplied = false; // forces the first title/status push
+        SceneDocument *lastDocPtr      = nullptr; // detects document switches
+        bool           lastDocDirty    = false;
+        bool           lastDocReadOnly = false;
+        std::string    lastDocActiveLayer;
+        bool           docInfoApplied  = false; // forces the first title/status push
 
         // UI-linked shell that composes the panels from the services above.
         EditorShell shell;

@@ -167,8 +167,9 @@ namespace sky::editor {
             for (const auto *entry : members) {
                 PropertyDescriptor descriptor(root.object, &entry->second, std::string(entry->first), section.title);
                 section.fields.emplace_back();
-                PropertyField &field = section.fields.back();
-                BuildField(std::move(descriptor), *registry, binding.prefix + std::string(entry->first), field);
+                PropertyField &field  = section.fields.back();
+                const bool     denied = editPermission && !editPermission(descriptor);
+                BuildField(std::move(descriptor), *registry, binding.prefix + std::string(entry->first), field, denied);
                 ApplyAppearance(field, ownerTypeId, std::string(entry->first));
             }
 
@@ -270,40 +271,56 @@ namespace sky::editor {
         return Edit(field, field.defaultValue, commands);
     }
 
-    bool ReflectedForm::AddSequenceElement(PropertyField &field, CommandService &commands)
+    CommandSubmission ReflectedForm::RequestResetToDefault(PropertyField &field, CommandService &commands)
     {
-        if (!field.descriptor.CanEdit() || !field.descriptor.IsSequence()) {
-            return false;
-        }
-        Any         value    = field.descriptor.GetValue();
-        const auto *type     = field.descriptor.GetType();
-        auto       *sequence = type != nullptr && type->containerInfo != nullptr ? type->containerInfo->sequenceView : nullptr;
-        if (!value || sequence == nullptr) {
-            return false;
-        }
-        sequence->Emplace(value.Data());
-        return Edit(field, std::move(value), commands);
+        return field.hasDefault ? RequestEdit(field, field.defaultValue, commands) : CommandSubmission::REJECTED;
     }
 
+    bool ReflectedForm::AddSequenceElement(PropertyField &field, CommandService &commands)
+    {
+        return SubmitSequenceEdit(field, 0, false, commands, false) == CommandSubmission::EXECUTED;
+    }
     bool ReflectedForm::RemoveSequenceElement(PropertyField &field, uint32_t index, CommandService &commands)
     {
-        if (!field.descriptor.CanEdit() || !field.descriptor.IsSequence() || index >= field.descriptor.GetSequenceCount()) {
-            return false;
-        }
+        return SubmitSequenceEdit(field, index, true, commands, false) == CommandSubmission::EXECUTED;
+    }
+    CommandSubmission ReflectedForm::RequestAddSequenceElement(PropertyField &field, CommandService &commands)
+    {
+        return SubmitSequenceEdit(field, 0, false, commands, true);
+    }
+    CommandSubmission ReflectedForm::RequestRemoveSequenceElement(PropertyField &field, uint32_t index, CommandService &commands)
+    {
+        return SubmitSequenceEdit(field, index, true, commands, true);
+    }
+    CommandSubmission ReflectedForm::SubmitSequenceEdit(PropertyField &field, uint32_t index, bool remove, CommandService &commands, bool request)
+    {
+        if (!field.descriptor.CanEdit() || !field.descriptor.IsSequence() || (remove && index >= field.descriptor.GetSequenceCount()))
+            return CommandSubmission::REJECTED;
         Any         value    = field.descriptor.GetValue();
         const auto *type     = field.descriptor.GetType();
-        auto       *sequence = type != nullptr && type->containerInfo != nullptr ? type->containerInfo->sequenceView : nullptr;
-        if (!value || sequence == nullptr) {
-            return false;
-        }
-        sequence->EraseByIndex(value.Data(), index);
-        return Edit(field, std::move(value), commands);
+        auto       *sequence = type && type->containerInfo ? type->containerInfo->sequenceView : nullptr;
+        if (!value || !sequence)
+            return CommandSubmission::REJECTED;
+        if (remove)
+            sequence->EraseByIndex(value.Data(), index);
+        else
+            sequence->Emplace(value.Data());
+        return SubmitEdit(field, std::move(value), commands, request);
     }
 
     bool ReflectedForm::Edit(PropertyField &field, Any value, CommandService &commands)
     {
+        return SubmitEdit(field, std::move(value), commands, false) == CommandSubmission::EXECUTED;
+    }
+    CommandSubmission ReflectedForm::RequestEdit(PropertyField &field, Any value, CommandService &commands)
+    {
+        return SubmitEdit(field, std::move(value), commands, true);
+    }
+
+    CommandSubmission ReflectedForm::SubmitEdit(PropertyField &field, Any value, CommandService &commands, bool request)
+    {
         if (!field.descriptor.CanEdit() || field.control.readOnly) {
-            return false;
+            return CommandSubmission::REJECTED;
         }
 
         // All state used after callbacks is copied before dispatch. The active
@@ -311,7 +328,20 @@ namespace sky::editor {
         // the weak generation deliberately does not keep its binding alive.
         const auto                factory    = editCommands;
         const auto                changed    = onChanged;
+        const auto                finished   = onEditCompleted;
         const std::weak_ptr<void> generation = bindingGeneration;
+        const auto                completed  = [generation, changed, finished](CommandCompletion result) {
+            if (generation.expired())
+                return;
+            if (result == CommandCompletion::SUCCEEDED && changed)
+                changed();
+            if (!generation.expired() && finished)
+                finished(result);
+        };
+        const auto rejected = [&completed]() {
+            completed(CommandCompletion::FAILED);
+            return CommandSubmission::REJECTED;
+        };
         struct EditScope {
             explicit EditScope(std::shared_ptr<ActiveEdits> inState) : state(std::move(inState))
             {
@@ -331,36 +361,39 @@ namespace sky::editor {
         if (field.parent != nullptr) {
             for (auto *node = field.parent; node != nullptr; node = node->parent) {
                 const auto *type = node->ownedValue.Info();
-                if (node->control.readOnly || !node->ownedValue || type == nullptr || type->copy == nullptr) {
-                    return false;
-                }
+                if (node->control.readOnly || !node->ownedValue || type == nullptr || type->copy == nullptr)
+                    return rejected();
                 staged.snapshots.emplace_back(&node->ownedValue, node->ownedValue);
                 rootField = node;
             }
             const PropertyDescriptor descriptor = field.descriptor;
             if (!descriptor.SetValue(newRootValue) || generation.expired())
-                return false;
+                return rejected();
             for (PropertyField *node = field.parent; node != nullptr && node->parent != nullptr; node = node->parent) {
                 const PropertyDescriptor parentDescriptor = node->descriptor;
                 if (!parentDescriptor.SetValue(node->ownedValue) || generation.expired())
-                    return false;
+                    return rejected();
             }
             newRootValue = rootField->ownedValue;
         }
 
         const PropertyDescriptor rootDescriptor = rootField->descriptor;
+        if (editPermission && !editPermission(rootDescriptor))
+            return rejected();
         UndoCommandPtr command = factory ? factory(rootDescriptor, std::move(newRootValue)) : rootDescriptor.MakeEditCommand(std::move(newRootValue));
-        if (!command || generation.expired()) {
-            return false;
+        if (!command || generation.expired())
+            return rejected();
+        if (request) {
+            const auto submission = commands.RequestExecute(std::move(command), completed);
+            if (submission != CommandSubmission::REJECTED)
+                staged.committed = true;
+            return submission;
         }
-        if (!commands.Execute(std::move(command))) {
-            return false;
-        }
+        if (!commands.Execute(std::move(command)))
+            return rejected();
         staged.committed = true;
-        if (!generation.expired() && changed) {
-            changed();
-        }
-        return true;
+        completed(CommandCompletion::SUCCEEDED);
+        return CommandSubmission::EXECUTED;
     }
 
 } // namespace sky::editor

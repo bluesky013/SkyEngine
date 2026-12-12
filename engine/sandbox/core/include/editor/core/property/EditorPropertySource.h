@@ -31,6 +31,18 @@ namespace sky::editor {
         virtual void OnEdited(const Uuid &)
         {
         }
+        virtual bool CanEditProperty(const Uuid &, const PropertyDescriptor &property) const
+        {
+            return property.CanEdit();
+        }
+        virtual bool CanClearOpinion(const Uuid &, const PropertyDescriptor &) const
+        {
+            return false;
+        }
+        virtual UndoCommandPtr MakeClearOpinionCommand(const Uuid &, const PropertyDescriptor &)
+        {
+            return {};
+        }
         virtual UndoCommandPtr MakeEditCommand(const Uuid &, const PropertyDescriptor &property, Any value)
         {
             return property.MakeEditCommand(std::move(value));

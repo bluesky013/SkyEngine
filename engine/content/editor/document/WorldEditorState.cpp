@@ -18,7 +18,7 @@ namespace sky::editor {
             return ComponentFactory::Get()->Find(id) != nullptr;
         }
 
-        bool CollectDependencies(WorldDocument &document, const std::vector<Uuid> &types, std::vector<UndoCommandPtr> &commands)
+        bool CollectDependencies(SceneDocument &document, const std::vector<Uuid> &types, std::vector<UndoCommandPtr> &commands)
         {
             std::unordered_set<Name> visited;
             for (const auto &type : types) {
@@ -44,11 +44,11 @@ namespace sky::editor {
         }
 
         struct EditContext {
-            WorldDocument      *document = nullptr;
+            SceneDocument      *document = nullptr;
             std::weak_ptr<void> documentLifetime, bindingLifetime;
             WorldPtr            world;
             Uuid                runtime, persistent;
-            EditContext(WorldDocument &document, std::weak_ptr<void> binding)
+            EditContext(SceneDocument &document, std::weak_ptr<void> binding)
                 : document(&document)
                 , documentLifetime(document.GetEditLifetime())
                 , bindingLifetime(std::move(binding))
@@ -315,22 +315,38 @@ namespace sky::editor {
     {
         Bind(nullptr);
     }
-    void WorldEditorState::Bind(WorldDocument *next)
+    void WorldEditorState::Bind(SceneDocument *next)
     {
-        if (next == document && (!next || (!documentLifetime.expired() && next->GetWorld() == world.Get())))
+        if (next == document &&
+            (!next || (!documentLifetime.expired() && next->GetWorld() == world.Get() && next->GetProjectionGeneration() == projectionGeneration)))
             return;
+        const bool sameDocument      = next == document && next && !documentLifetime.expired();
+        const auto previousSelection = selection.GetSelection();
+        // Clearing notifies inspectors while the provider still retains old proxy storage.
+        selection.Clear();
         bindingLifetime  = std::make_shared<char>();
         documentLifetime = next ? next->GetLifetime() : std::weak_ptr<void>{};
-        selection.Clear();
         pendingComponents.clear();
         refreshSelection = false;
-        EditorCore::GetCommandService().Clear();
+        if (!sameDocument) {
+            auto &commands = EditorCore::GetCommandService();
+            commands.Clear();
+            commands.SetHistoryLimit(next && next->SupportsStructureCommands() ? 31u : 0u);
+        }
         if (world)
             WorldEvent::DisConnect(world.Get(), this);
-        document = next;
-        world    = next ? next->GetWorld() : nullptr;
+        document             = next;
+        world                = next ? next->GetWorld() : nullptr;
+        projectionGeneration = next ? next->GetProjectionGeneration() : 0;
         if (world)
             WorldEvent::Connect(world.Get(), this);
+        if (sameDocument && world) {
+            std::vector<SelectionItem> retained;
+            for (const auto &item : previousSelection)
+                if (item.type == SelectionType::ENTITY && world->GetActorByUuid(item.id))
+                    retained.push_back(item);
+            selection.SetSelection(std::move(retained));
+        }
     }
     void WorldEditorState::OnActorDetached(Actor *)
     {
@@ -339,6 +355,10 @@ namespace sky::editor {
     }
     std::vector<PropertyObject> WorldEditorState::Resolve(const Uuid &id) const
     {
+        if (document && !documentLifetime.expired()) {
+            if (auto *source = document->GetPropertySource())
+                return source->Resolve(id);
+        }
         if (!world)
             return {};
         auto *actor = world->GetActorByUuid(id);
@@ -363,6 +383,10 @@ namespace sky::editor {
     }
     std::vector<EditorOutlineItem> WorldEditorState::Outline() const
     {
+        if (document && !documentLifetime.expired()) {
+            if (auto *source = document->GetPropertySource())
+                return source->Outline();
+        }
         std::vector<EditorOutlineItem> result;
         if (!world)
             return result;
@@ -394,14 +418,46 @@ namespace sky::editor {
         }
         return result;
     }
-    void WorldEditorState::OnEdited(const Uuid &)
+    void WorldEditorState::OnEdited(const Uuid &id)
     {
-        if (document && !documentLifetime.expired())
+        if (document && !documentLifetime.expired()) {
+            if (auto *source = document->GetPropertySource()) {
+                source->OnEdited(id);
+                return;
+            }
             document->MarkDirty();
+        }
     }
+    bool WorldEditorState::CanEditProperty(const Uuid &owner, const PropertyDescriptor &property) const
+    {
+        if (!document || documentLifetime.expired())
+            return false;
+        if (const auto *source = document->GetPropertySource())
+            return source->CanEditProperty(owner, property);
+        return document->AllowsStructuralEditing() && !document->SupportsStructureCommands() && property.CanEdit();
+    }
+    bool WorldEditorState::CanClearOpinion(const Uuid &owner, const PropertyDescriptor &property) const
+    {
+        if (!document || documentLifetime.expired())
+            return false;
+        const auto *source = document->GetPropertySource();
+        return source && source->CanClearOpinion(owner, property);
+    }
+    UndoCommandPtr WorldEditorState::MakeClearOpinionCommand(const Uuid &owner, const PropertyDescriptor &property)
+    {
+        if (!document || documentLifetime.expired())
+            return {};
+        auto *source = document->GetPropertySource();
+        return source && source->CanClearOpinion(owner, property) ? source->MakeClearOpinionCommand(owner, property) : UndoCommandPtr{};
+    }
+
     UndoCommandPtr WorldEditorState::MakeEditCommand(const Uuid &owner, const PropertyDescriptor &property, Any value)
     {
         if (!document || documentLifetime.expired() || !world)
+            return {};
+        if (auto *source = document->GetPropertySource())
+            return source->MakeEditCommand(owner, property, std::move(value));
+        if (document->SupportsStructureCommands() || !document->AllowsStructuralEditing())
             return {};
         auto *actor = world->GetActorByUuid(owner);
         if (!actor)
@@ -443,8 +499,10 @@ namespace sky::editor {
 
     bool WorldEditorState::Create(const std::string &creatorId)
     {
+        if (document && !documentLifetime.expired() && document->SupportsStructureCommands())
+            return RequestStructure(SceneStructureOperation::CREATE, {}, {}, creatorId);
         const auto creator = EditorActorCreation::Get()->Find(creatorId);
-        if (!world || !document || documentLifetime.expired() || !creator)
+        if (!world || !document || documentLifetime.expired() || !document->AllowsStructuralEditing() || !creator)
             return false;
         auto actor = std::make_unique<Actor>(Uuid::Create());
         actor->AddComponent<TransformComponent>();
@@ -466,9 +524,13 @@ namespace sky::editor {
     }
     void WorldEditorState::DeleteSelection()
     {
-        if (!document || documentLifetime.expired() || !world || selection.IsEmpty() ||
+        if (!document || documentLifetime.expired() || !document->AllowsStructuralEditing() || !world || selection.IsEmpty() ||
             selection.GetSelection().front().type != SelectionType::ENTITY)
             return;
+        if (document->SupportsStructureCommands()) {
+            RequestStructure(SceneStructureOperation::DELETE_SUBTREE);
+            return;
+        }
         const auto id    = selection.GetSelection().front().id;
         auto      *actor = world->GetActorByUuid(id);
         if (!actor)
@@ -481,26 +543,106 @@ namespace sky::editor {
             std::make_unique<ActorCommand>(std::move(context), std::move(detached), false, [this]() { OnEdited({}); }));
     }
 
+    void WorldEditorState::SetStructureDispatcher(StructureDispatcher dispatcher)
+    {
+        structureDispatcher = std::move(dispatcher);
+    }
+
+    bool WorldEditorState::RequestStructure(SceneStructureOperation operation, std::string name, Uuid parent, std::string creatorId)
+    {
+        if (!document || documentLifetime.expired() || !document->AllowsStructuralEditing() || !document->SupportsStructureCommands() ||
+            !structureDispatcher)
+            return false;
+        SceneStructureRequest request;
+        request.operation         = operation;
+        request.expected.revision = document->GetEditRevision();
+        request.name              = std::move(name);
+        request.parent            = parent;
+        request.creatorId         = std::move(creatorId);
+        if (operation != SceneStructureOperation::CREATE) {
+            if (selection.GetSelection().size() != 1 || selection.GetSelection().front().type != SelectionType::ENTITY ||
+                !document->ReadTransform(selection.GetSelection().front().id, request.expected))
+                return false;
+        }
+        if (parent) {
+            SceneTransformState parentState;
+            if (!document->ReadTransform(parent, parentState))
+                return false;
+            request.parentIncarnation = parentState.incarnation;
+        }
+        if (operation == SceneStructureOperation::CREATE || operation == SceneStructureOperation::DUPLICATE_SUBTREE)
+            request.createdEntity = Uuid::Create();
+        return document->CanStructure(request) && structureDispatcher(request);
+    }
+
+    bool WorldEditorState::ExecuteStructure(const SceneStructureRequest &request)
+    {
+        if (!document || documentLifetime.expired() || !document->SupportsStructureCommands() ||
+            request.expected.revision != document->GetEditRevision() || !document->CanStructure(request))
+            return false;
+        auto command = document->MakeStructureCommand(request);
+        if (!command || !EditorCore::GetCommandService().Execute(std::move(command)))
+            return false;
+        Bind(document);
+        if (request.createdEntity && world && world->GetActorByUuid(request.createdEntity))
+            selection.SetSelection({{SelectionType::ENTITY, request.createdEntity}});
+        return true;
+    }
+
+    bool WorldEditorState::BuildComponentRequest(const Uuid &type, SceneComponentOperation operation, SceneComponentRequest &out) const
+    {
+        if (!world || !document || documentLifetime.expired() || selection.GetSelection().size() != 1 ||
+            selection.GetSelection().front().type != SelectionType::ENTITY || !RegisteredComponent(type))
+            return false;
+        SceneTransformState state;
+        if (!document->ReadTransform(selection.GetSelection().front().id, state))
+            return false;
+        out = {operation, state.entity, state.incarnation, type, state.revision};
+        return true;
+    }
     bool WorldEditorState::CanAddComponent(const Uuid &type) const
     {
         if (!world || !document || documentLifetime.expired() || selection.GetSelection().size() != 1 ||
             selection.GetSelection().front().type != SelectionType::ENTITY || !RegisteredComponent(type))
             return false;
+        if (!document->AllowsDirectWorldEditing()) {
+            SceneComponentRequest request;
+            return BuildComponentRequest(type, SceneComponentOperation::ADD, request) && document->CanComponent(request);
+        }
+        if (document->SupportsStructureCommands() || !document->AllowsStructuralEditing())
+            return false;
         const auto *info = ComponentFactory::Get()->Find(type);
         for (const auto &required : info->requiredSubSystems)
             if (!WorldSubSystemRegistry::Get().IsRegistered(required))
                 return false;
-        const auto id    = selection.GetSelection().front().id;
-        auto      *actor = world->GetActorByUuid(id);
+        auto *actor = world->GetActorByUuid(selection.GetSelection().front().id);
         return actor && !actor->GetComponent(type);
     }
 
     bool WorldEditorState::RequestAddComponent(const Uuid &type)
     {
-        if (!CanAddComponent(type) || pendingComponents.size() >= 16)
+        if (!CanAddComponent(type))
+            return false;
+        if (!document->AllowsDirectWorldEditing()) {
+            SceneComponentRequest request;
+            return BuildComponentRequest(type, SceneComponentOperation::ADD, request) &&
+                   EditorCore::GetCommandService().RequestExecute(document->MakeComponentCommand(request)) != CommandSubmission::REJECTED;
+        }
+        if (pendingComponents.size() >= 16)
             return false;
         pendingComponents.emplace_back(selection.GetSelection().front().id, type);
         return true;
+    }
+    bool WorldEditorState::CanRemoveComponent(const Uuid &type) const
+    {
+        SceneComponentRequest request;
+        return BuildComponentRequest(type, SceneComponentOperation::REMOVE, request) && document->CanComponent(request);
+    }
+    bool WorldEditorState::RequestRemoveComponent(const Uuid &type)
+    {
+        SceneComponentRequest request;
+        return BuildComponentRequest(type, SceneComponentOperation::REMOVE, request) && document->CanComponent(request) &&
+               EditorCore::GetCommandService().RequestExecute(document->MakeComponentCommand(request)) != CommandSubmission::REJECTED;
     }
 
     void WorldEditorState::Tick()
@@ -513,7 +655,7 @@ namespace sky::editor {
         pendingComponents.clear();
         for (const auto &[id, type] : requests) {
             auto *actor = world ? world->GetActorByUuid(id) : nullptr;
-            if (!actor || actor->GetComponent(type) || !RegisteredComponent(type))
+            if (!document || document->SupportsStructureCommands() || !actor || actor->GetComponent(type) || !RegisteredComponent(type))
                 continue;
             std::vector<UndoCommandPtr> dependencies;
             if (!CollectDependencies(*document, {type}, dependencies))

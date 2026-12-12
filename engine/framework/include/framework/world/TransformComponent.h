@@ -9,7 +9,38 @@
 #include <framework/interface/ITransformEvent.h>
 #include <framework/world/Component.h>
 
+#include <memory>
+#include <span>
+#include <string>
+
 namespace sky {
+
+    class TransformComponent;
+
+    struct TransformUpdate {
+        TransformComponent *target = nullptr;
+        Transform           local;
+    };
+
+    class PreparedTransformUpdates {
+    public:
+        PreparedTransformUpdates()                                                = default;
+        PreparedTransformUpdates(PreparedTransformUpdates &&) noexcept            = default;
+        PreparedTransformUpdates &operator=(PreparedTransformUpdates &&) noexcept = default;
+        PreparedTransformUpdates(const PreparedTransformUpdates &)                = delete;
+        PreparedTransformUpdates &operator=(const PreparedTransformUpdates &)     = delete;
+
+        static bool Prepare(std::span<const TransformUpdate> updates, PreparedTransformUpdates &out, std::string &error);
+        bool        Check(std::string &error) const;
+        // Check, source acceptance and Commit run consecutively on the owner without callbacks or hierarchy mutation.
+        void Commit();
+        // The caller publishes source/CPU/history before notification; callbacks may remove subsequent targets.
+        void Notify();
+
+    private:
+        struct Impl;
+        std::shared_ptr<Impl> impl;
+    };
 
     struct TransformData {
         Transform local;
@@ -59,6 +90,7 @@ namespace sky {
         const Vector3    &GetLocalScale() const;
 
     private:
+        friend class PreparedTransformUpdates;
         bool LinkParent(TransformComponent *parent);
         bool HasAncestor(const TransformComponent *target) const;
 

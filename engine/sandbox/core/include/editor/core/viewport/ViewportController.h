@@ -6,7 +6,7 @@
 
 #include <array>
 #include <editor/core/command/CommandService.h>
-#include <editor/core/document/IWorldDocument.h>
+#include <editor/core/document/SceneDocument.h>
 #include <editor/core/property/PropertyChangeNotifier.h>
 #include <editor/core/selection/SelectionService.h>
 #include <editor/core/viewport/IViewportPicker.h>
@@ -23,23 +23,28 @@ namespace sky::editor {
     public:
         ViewportController(SelectionService &selection, CommandService &commands, PropertyChangeNotifier &changes);
         ~ViewportController();
-        void                             Bind(IWorldDocument *document);
-        void                             SetEditing(bool value);
-        bool                             IsEditing() const;
-        bool                             CanTransform() const;
-        void                             SetTool(GizmoTool value);
-        GizmoTool                        GetTool() const;
-        void                             ToggleSpace();
-        bool                             IsLocal() const;
-        void                             ToggleSnap();
-        bool                             IsSnapping() const;
-        void                             SetVisualProvider(std::shared_ptr<const IGizmoVisualProvider> provider);
-        bool                             BuildGeometry(Vector2 extent, const GizmoStyle &style, GizmoGeometry &geometry);
-        bool                             BeginDrag(GizmoHandle handle, Vector2 pointer, Vector2 extent, const GizmoStyle &style);
-        void                             MovePointer(Vector2 point);
-        void                             Release();
-        void                             Cancel();
-        bool                             HasGesture() const;
+        void      Bind(SceneDocument *document);
+        void      SetEditing(bool value);
+        bool      IsEditing() const;
+        bool      CanTransform() const;
+        bool      CanTransform(GizmoTool tool) const;
+        void      SetTool(GizmoTool value);
+        GizmoTool GetTool() const;
+        void      ToggleSpace();
+        bool      IsLocal() const;
+        void      ToggleSnap();
+        bool      IsSnapping() const;
+        void      SetVisualProvider(std::shared_ptr<const IGizmoVisualProvider> provider);
+        bool      BuildGeometry(Vector2 extent, const GizmoStyle &style, GizmoGeometry &geometry);
+        bool      BeginDrag(GizmoHandle handle, Vector2 pointer, Vector2 extent, const GizmoStyle &style);
+        void      MovePointer(Vector2 point);
+        void      Release();
+        void      Cancel();
+        bool      HasGesture() const;
+        bool      HasPendingRelease() const
+        {
+            return dragging && releasePending;
+        }
         bool                             IsNavigating() const;
         GizmoHandle                      ActiveHandle() const;
         void                             BeginNavigation(ViewportNavigation kind, Vector2 point, float height);
@@ -64,6 +69,7 @@ namespace sky::editor {
         ViewportControlSettings          settings;
 
     private:
+        void                                        FinishDrag();
         void                                        SyncPickCamera();
         std::shared_ptr<IViewportPicker>            picker;
         std::optional<ViewportPickRequest>          pendingPick;
@@ -75,7 +81,6 @@ namespace sky::editor {
         uint32_t                                    pickImageWidth = 0, pickImageHeight = 0;
         std::string                                 pickError;
         TransformComponent                         *Selected() const;
-        TransformComponent                         *DragTarget() const;
         bool                                        DragValid() const;
         GizmoDrawContext                            Context(Vector2 extent, const GizmoStyle &style) const;
         SelectionService                           &selection;
@@ -83,14 +88,20 @@ namespace sky::editor {
         PropertyChangeNotifier                     &changes;
         SelectionService::CallbackId                selectionCallback = 0;
         CommandService::CallbackId                  historyCallback   = 0;
-        IWorldDocument                             *document          = nullptr;
+        SceneDocument                              *document          = nullptr;
         WorldPtr                                    world;
+        std::shared_ptr<void>                       callbackLifetime = std::make_shared<uint8_t>(0);
+        std::weak_ptr<void>                         documentLifetime;
+        std::weak_ptr<void>                         dragLifetime;
+        SceneTransformState                         dragState;
         std::shared_ptr<const IGizmoVisualProvider> visualProvider;
         GizmoTool                                   tool    = GizmoTool::TRANSLATE;
         bool                                        editing = true, local = false, snapping = false;
-        bool                                        dragging = false;
-        Uuid                                        dragId, parentId;
-        Transform                                   before, lastPreview, parentBefore;
+        bool                                        dragging       = false;
+        bool                                        releasePending = false;
+        bool                                        previewApplied = false;
+        std::optional<Transform>                    pendingPreview;
+        Transform                                   before, lastPreview;
         GizmoDrag                                   drag;
         GizmoHandle                                 active     = GizmoHandle::NONE;
         ViewportNavigation                          navigation = ViewportNavigation::NONE;

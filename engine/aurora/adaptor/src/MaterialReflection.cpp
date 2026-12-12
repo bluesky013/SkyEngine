@@ -7,11 +7,14 @@
 
 #include <aurora/adaptor/assets/MaterialReflection.h>
 
+#include <aurora/adaptor/assets/ImageAsset.h>
+#include <aurora/adaptor/assets/MaterialAsset.h>
 #include <aurora/adaptor/assets/MaterialInstanceAsset.h>
 #include <framework/serialization/PropertyCommon.h>
 #include <framework/serialization/SerializationContext.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <type_traits>
@@ -550,3 +553,151 @@ namespace sky::aurora {
     }
 
 } // namespace sky::aurora
+
+namespace sky {
+    namespace {
+        template <typename T, typename... Values>
+        bool OneOf(T value, Values... values)
+        {
+            return ((value == values) || ...);
+        }
+
+        bool ValidCompare(aurora::CompareOp value)
+        {
+            using enum aurora::CompareOp;
+            return OneOf(value, NEVER, LESS, EQUAL, LESS_OR_EQUAL, GREATER, NOT_EQUAL, GREATER_OR_EQUAL, ALWAYS);
+        }
+
+        bool ValidStencil(aurora::StencilOp value)
+        {
+            using enum aurora::StencilOp;
+            return OneOf(value, KEEP, ZERO, REPLACE, INCREMENT_AND_CLAMP, DECREMENT_AND_CLAMP, INVERT, INCREMENT_AND_WRAP, DECREMENT_AND_WRAP);
+        }
+
+        bool ValidBlend(aurora::BlendFactor value)
+        {
+            using enum aurora::BlendFactor;
+            return OneOf(value, ZERO, ONE, SRC_COLOR, ONE_MINUS_SRC_COLOR, DST_COLOR, ONE_MINUS_DST_COLOR, SRC_ALPHA, ONE_MINUS_SRC_ALPHA, DST_ALPHA,
+                         ONE_MINUS_DST_ALPHA, CONSTANT_COLOR, ONE_MINUS_CONSTANT_COLOR, CONSTANT_ALPHA, ONE_MINUS_CONSTANT_ALPHA, SRC_ALPHA_SATURATE,
+                         SRC1_COLOR, ONE_MINUS_SRC1_COLOR, SRC1_ALPHA, ONE_MINUS_SRC1_ALPHA);
+        }
+
+        bool ValidRenderState(const aurora::MaterialRenderState &value)
+        {
+            using namespace aurora;
+            const auto &depth  = value.depthStencil;
+            const auto &raster = value.rasterState;
+            if (!ValidCompare(depth.compareOp) || depth.rsv || !std::isfinite(depth.minDepth) || !std::isfinite(depth.maxDepth) ||
+                depth.minDepth < 0 || depth.maxDepth > 1 || depth.minDepth > depth.maxDepth ||
+                (raster.cullMode.value & ~(uint32_t(CullModeFlagBits::FRONT) | uint32_t(CullModeFlagBits::BACK))) ||
+                !OneOf(raster.frontFace, FrontFace::CW, FrontFace::CCW) ||
+                !OneOf(raster.polygonMode, PolygonMode::FILL, PolygonMode::LINE, PolygonMode::POINT) ||
+                !std::isfinite(raster.depthBiasConstantFactor) || !std::isfinite(raster.depthBiasClamp) ||
+                !std::isfinite(raster.depthBiasSlopeFactor) || !std::isfinite(raster.lineWidth) || raster.lineWidth <= 0) {
+                return false;
+            }
+            for (const auto *stencil : {&depth.front, &depth.back}) {
+                if (!ValidStencil(stencil->failOp) || !ValidStencil(stencil->passOp) || !ValidStencil(stencil->depthFailOp) ||
+                    !ValidCompare(stencil->compareOp)) {
+                    return false;
+                }
+            }
+            for (const auto &blend : value.blendStates) {
+                if ((blend.writeMask & ~0xFU) || !ValidBlend(blend.srcColor) || !ValidBlend(blend.dstColor) || !ValidBlend(blend.srcAlpha) ||
+                    !ValidBlend(blend.dstAlpha) || !OneOf(blend.colorBlendOp, BlendOp::ADD, BlendOp::SUBTRACT) ||
+                    !OneOf(blend.alphaBlendOp, BlendOp::ADD, BlendOp::SUBTRACT)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        bool BoundedName(const std::string &value)
+        {
+            return !value.empty() && value.size() <= 4096 && value.find('\0') == std::string::npos;
+        }
+
+        bool ValidShaderRef(const aurora::ShaderRef &value)
+        {
+            if (!BoundedName(value.relativePath) || !BoundedName(value.entry) || value.relativePath.front() == '/' ||
+                value.relativePath.find(':') != std::string::npos || value.relativePath.find('\\') != std::string::npos) {
+                return false;
+            }
+            const std::string_view path(value.relativePath);
+            for (size_t start = 0; start < path.size();) {
+                const size_t end  = path.find('/', start);
+                const auto   part = path.substr(start, end == std::string_view::npos ? path.size() - start : end - start);
+                if (part.empty() || part == "." || part == "..") {
+                    return false;
+                }
+                if (end == std::string_view::npos) {
+                    return true;
+                }
+                start = end + 1;
+            }
+            return false;
+        }
+
+        bool FiniteMaterialValue(const aurora::MaterialPropertyValue &value)
+        {
+            return std::visit(
+                [](const auto &typed) {
+                    using T = std::decay_t<decltype(typed)>;
+                    if constexpr (std::is_same_v<T, float>) {
+                        return std::isfinite(typed);
+                    } else if constexpr (std::is_same_v<T, Vector2> || std::is_same_v<T, Vector3> || std::is_same_v<T, Vector4> ||
+                                         std::is_same_v<T, Matrix4>) {
+                        for (const float component : typed.v) {
+                            if (!std::isfinite(component)) {
+                                return false;
+                            }
+                        }
+                    }
+                    return true;
+                },
+                value);
+        }
+    } // namespace
+
+    ProductStatus AssetTraits<aurora::Material>::ValidateTransient(const DataType                     &data,
+                                                                   std::span<const uint8_t>            bulk,
+                                                                   std::vector<AssetProductReference> &references)
+    {
+        using namespace aurora;
+        std::string error;
+        if (!bulk.empty() || !ValidateMaterialAssetData(data, error)) {
+            return {ProductError::InvalidData, bulk.empty() ? error : "Transient Material does not support bulk data"};
+        }
+        for (const auto &technique : data.techniques) {
+            if (!BoundedName(technique.tag) || !ValidShaderRef(technique.program.vertex) || !ValidShaderRef(technique.program.fragment) ||
+                !technique.program.compute.entry.empty() || !ValidRenderState(technique.renderState) ||
+                technique.program.variant.entries.size() > 1024) {
+                return {ProductError::InvalidData, "Transient Material technique or render state is invalid"};
+            }
+            std::set<Name> keys;
+            for (const auto &entry : technique.program.variant.entries) {
+                if (entry.key.Empty() || !keys.insert(entry.key).second ||
+                    static_cast<uint32_t>(entry.type) >= static_cast<uint32_t>(ShaderVariantType::END) ||
+                    (entry.type == ShaderVariantType::BOOL && entry.value > 1)) {
+                    return {ProductError::InvalidData, "Transient Material shader variant values are invalid"};
+                }
+            }
+            for (const auto &alias : technique.aliases) {
+                if (!BoundedName(alias.alias) || !BoundedName(alias.target)) {
+                    return {ProductError::InvalidData, "Transient Material aliases are invalid"};
+                }
+            }
+        }
+        std::vector<AssetProductReference> candidate;
+        for (const auto &property : data.properties) {
+            if (!BoundedName(property.name) || !FiniteMaterialValue(property.value)) {
+                return {ProductError::InvalidData, "Transient Material property names or numeric values are invalid"};
+            }
+            if (const auto *texture = std::get_if<Uuid>(&property.value); texture && *texture) {
+                candidate.push_back({*texture, std::string(AssetTraits<Texture>::ASSET_TYPE)});
+            }
+        }
+        references = std::move(candidate);
+        return {};
+    }
+} // namespace sky

@@ -37,7 +37,7 @@ namespace {
         RegisterParticleAssets(context);
         RegisterParticleAuthoringTypes(context);
         ParticleComponent::Reflect(context);
-        ParticleWorldConfig::Reflect(context);
+        RegisterParticleWorldConfig(context);
         PrecipitationComponent::Reflect(context);
         RegisterParticleBuilder();
     });
@@ -257,7 +257,7 @@ TEST_P(WeatherPrecipitationAuthoring, SaveCookReloadAndRestartFromDisk)
     EXPECT_EQ(reopened.Effect().emitters.front().capacity, 1024u);
 
     const auto    worldPath = root / "assets" / (name + ".world");
-    WorldDocument document(worldPath.string());
+    WorldDocument document(worldPath.string(), WorldDocument::Access::LEGACY_EDITABLE);
     ASSERT_TRUE(document.Save()) << document.GetLastError();
     ASSERT_TRUE(document.Load()) << document.GetLastError();
     ASSERT_TRUE(document.SetSubSystemEnabled("Weather", true));

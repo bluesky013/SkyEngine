@@ -210,7 +210,7 @@ namespace sky::editor {
         openField            = nullptr;
         itemRects.clear();
         items.clear();
-        host.Form().Edit(*field, Any(id), host.Commands());
+        host.Form().RequestEdit(*field, Any(id), host.Commands());
         host.RefreshForm();
     }
 

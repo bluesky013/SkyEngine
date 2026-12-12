@@ -23,7 +23,7 @@ namespace sky::ui {
 
 namespace sky::editor {
 
-    // "New World" create dialog: a name + a location to create the world in.
+    // USD scene creation dialog: a name and a location.
     // Distinct from the file browser (which is for opening/picking).
     class NewWorldDialog : public INewWorldDialog {
     public:

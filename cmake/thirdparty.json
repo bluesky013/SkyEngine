@@ -219,6 +219,78 @@
 			}
 		},
 		{
+			"name": "onetbb",
+			"url": "https://github.com/oneapi-src/oneTBB.git",
+			"tag": "v2021.12.0",
+			"commit": "9afd759b72c0c233cd5ea3c3c06b0894c9da9c54",
+			"header_only": false,
+			"platforms": [
+				"Win32",
+				"MacOS-x86",
+				"MacOS-arm"
+			],
+			"install_layout": "config-prefix",
+			"options": {
+				"BUILD_SHARED_LIBS": "ON",
+				"TBB_TEST": "OFF",
+				"TBB_STRICT": "OFF",
+				"TBBMALLOC_BUILD": "OFF",
+				"TBB_ENABLE_IPO": "OFF",
+				"CMAKE_INSTALL_LIBDIR": "lib",
+				"TBB_DISABLE_HWLOC_AUTOMATIC_SEARCH": "ON"
+			}
+		},
+		{
+			"name": "usd",
+			"url": "https://github.com/PixarAnimationStudios/OpenUSD.git",
+			"tag": "v26.11.1",
+			"commit": "96c1989167d2aaab5bd34627f32a321a6b79866b",
+			"header_only": false,
+			"platforms": [
+				"Win32",
+				"MacOS-x86",
+				"MacOS-arm"
+			],
+			"install_layout": "config-prefix",
+			"dependencies": [
+				"onetbb"
+			],
+			"options": {
+				"BUILD_SHARED_LIBS": "ON",
+				"PXR_BUILD_MONOLITHIC": "ON",
+				"PXR_ENABLE_PYTHON_SUPPORT": "OFF",
+				"PXR_BUILD_IMAGING": "OFF",
+				"PXR_BUILD_USD_IMAGING": "OFF",
+				"PXR_BUILD_USDVIEW": "OFF",
+				"PXR_BUILD_EXEC": "OFF",
+				"PXR_BUILD_USD_VALIDATION": "OFF",
+				"PXR_ENABLE_MATERIALX_SUPPORT": "OFF",
+				"PXR_BUILD_TESTS": "OFF",
+				"PXR_BUILD_EXAMPLES": "OFF",
+				"PXR_BUILD_TUTORIALS": "OFF",
+				"PXR_BUILD_USD_TOOLS": "OFF",
+				"PXR_BUILD_DOCUMENTATION": "OFF",
+				"PXR_BUILD_PYTHON_DOCUMENTATION": "OFF",
+				"PXR_VALIDATE_GENERATED_CODE": "OFF",
+				"PXR_ENABLE_GL_SUPPORT": "OFF",
+				"PXR_ENABLE_METAL_SUPPORT": "OFF",
+				"PXR_ENABLE_VULKAN_SUPPORT": "OFF",
+				"PXR_BUILD_ALEMBIC_PLUGIN": "OFF",
+				"PXR_BUILD_DRACO_PLUGIN": "OFF",
+				"PXR_ENABLE_OPENVDB_SUPPORT": "OFF",
+				"PXR_ENABLE_PTEX_SUPPORT": "OFF",
+				"PXR_ENABLE_OSL_SUPPORT": "OFF",
+				"PXR_PREFER_SAFETY_OVER_SPEED": "ON",
+				"PXR_FIND_TBB_IN_CONFIG": "ON",
+				"PXR_OVERRIDE_PLUGINPATH_NAME": "SKY_USD_PLUGINPATH_NAME",
+				"PXR_INSTALL_LOCATION": "",
+				"PXR_MONOLITHIC_IMPORT": "",
+				"PXR_ENABLE_NAMESPACES": "ON",
+				"PXR_WORK_IMPL": "workTBB"
+			},
+			"runtime_layout": "co-located-usd-tbb-v1"
+		},
+		{
 			"name": "assimp",
 			"url": "https://github.com/assimp/assimp.git",
 			"tag": "v6.0.2",

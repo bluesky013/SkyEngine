@@ -46,6 +46,18 @@ namespace sky {
             return "";
         }
 
+        // Returns false for auxiliary files that share an extension (e.g. USD sublayers) and are not standalone assets.
+        virtual bool IsPrimarySource(const FileSystemPtr &fs, const FilePath &path) const
+        {
+            return true;
+        }
+
+        // Populates additional disk input paths (e.g. USD sublayers) whose content participates in build fingerprinting.
+        virtual bool CollectAdditionalInputFiles(const FileSystemPtr &fs, const FilePath &path, std::vector<std::string> &outAbsolutePaths) const
+        {
+            return true;
+        }
+
         // Human-readable effective settings this builder would apply for a product bundle, as
         // ordered key/value pairs (e.g. encode, srgb, max size, mip generation). Default: none.
         virtual std::vector<std::pair<std::string, std::string>> DescribeSettings(const ProductBundleKey &bundle) const

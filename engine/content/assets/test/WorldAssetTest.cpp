@@ -15,12 +15,96 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <functional>
+#include <limits>
 #include <list>
 #include <map>
 #include <span>
 #include <sstream>
 
 using namespace sky;
+
+TEST(WorldComponentFieldsTest, SparseFieldsUseMetadataDefaultsAndTypedWire)
+{
+    const auto *context = SerializationContext::Get();
+    ASSERT_NE(context, nullptr);
+    const auto         component = TypeInfo<SimpleRotateComponent>::RegisteredId();
+    const auto         schema    = TypeInfo<SimpleRotateData>::RegisteredId();
+    WorldCookComponent decoded;
+    std::string        error;
+    ASSERT_TRUE(DecodeWorldComponentFields(component, schema, {}, decoded, error)) << error;
+    ASSERT_NE(decoded.persistentData.GetAsConst<SimpleRotateData>(), nullptr);
+    EXPECT_FLOAT_EQ(decoded.persistentData.GetAsConst<SimpleRotateData>()->speed, 1.F);
+    decoded.persistentData.GetAs<SimpleRotateData>()->speed = -3.5F;
+    std::vector<uint8_t> wire;
+    ASSERT_TRUE(EncodeWorldComponentField(decoded, "Speed", wire, error)) << error;
+    const WorldComponentField fields[]{{"Speed", wire}};
+    WorldCookComponent        restored;
+    ASSERT_TRUE(DecodeWorldComponentFields(component, schema, fields, restored, error)) << error;
+    EXPECT_FLOAT_EQ(restored.persistentData.GetAsConst<SimpleRotateData>()->speed, -3.5F);
+    std::vector<ComponentAssetReference> references;
+    const auto                           collect = ComponentFactory::Get()->GetPersistentAssetReferences(component);
+    ASSERT_NE(collect, nullptr);
+    EXPECT_TRUE(collect(restored.persistentData.Data(), references, error));
+    EXPECT_TRUE(references.empty());
+    ASSERT_TRUE(DecodeWorldComponentFields(component, schema, {}, restored, error)) << error;
+    EXPECT_FLOAT_EQ(restored.persistentData.GetAsConst<SimpleRotateData>()->speed, 1.F);
+}
+
+TEST(WorldComponentFieldsTest, MalformedSchemaFieldsAndNonFiniteValuesPreserveOutputs)
+{
+    SerializationContext::Get();
+    const auto           component = TypeInfo<SimpleRotateComponent>::RegisteredId();
+    const auto           schema    = TypeInfo<SimpleRotateData>::RegisteredId();
+    WorldCookComponent   source{component, Any(SimpleRotateData{7.F})};
+    std::string          error;
+    std::vector<uint8_t> wire;
+    ASSERT_TRUE(EncodeWorldComponentField(source, "Speed", wire, error)) << error;
+    WorldCookComponent out    = source;
+    const auto         reject = [&](const Uuid &type, const Uuid &data, std::vector<WorldComponentField> fields) {
+        EXPECT_FALSE(DecodeWorldComponentFields(type, data, fields, out, error));
+        EXPECT_EQ(out.componentType, component);
+        ASSERT_NE(out.persistentData.GetAsConst<SimpleRotateData>(), nullptr);
+        EXPECT_FLOAT_EQ(out.persistentData.GetAsConst<SimpleRotateData>()->speed, 7.F);
+    };
+    reject(Uuid::Create(), schema, {});
+    reject(component, TypeInfo<TransformData>::RegisteredId(), {});
+    reject(component, schema, {{"speed", wire}});
+    reject(component, schema, {{"Speed", wire}, {"Speed", wire}});
+    std::vector<uint8_t> otherType;
+    ASSERT_TRUE(EncodeWorldComponentField({TypeInfo<TransformComponent>::RegisteredId(), Any(TransformData{})}, "parent", otherType, error)) << error;
+    reject(component, schema, {{"Speed", otherType}});
+    auto invalid = wire;
+    invalid.push_back(0);
+    reject(component, schema, {{"Speed", invalid}});
+    invalid    = wire;
+    invalid[0] = 255;
+    reject(component, schema, {{"Speed", invalid}});
+    ASSERT_GE(wire.size(), 4U);
+    for (uint8_t mantissa : {uint8_t{0x80}, uint8_t{0xC0}}) {
+        invalid                     = wire;
+        invalid[invalid.size() - 4] = 0;
+        invalid[invalid.size() - 3] = 0;
+        invalid[invalid.size() - 2] = mantissa;
+        invalid[invalid.size() - 1] = 0x7F;
+        reject(component, schema, {{"Speed", invalid}});
+    }
+    auto previous = wire;
+    EXPECT_FALSE(EncodeWorldComponentField(source, "unknown", wire, error));
+    EXPECT_EQ(wire, previous);
+    const auto collect = ComponentFactory::Get()->GetPersistentAssetReferences(component);
+    ASSERT_NE(collect, nullptr);
+    for (float value : {std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()}) {
+        source.persistentData.GetAs<SimpleRotateData>()->speed = value;
+        EXPECT_FALSE(EncodeWorldComponentField(source, "Speed", wire, error));
+        EXPECT_EQ(wire, previous);
+        std::vector<ComponentAssetReference> references{{Uuid::Create(), "untouched"}};
+        const auto                           id = references.front().uuid;
+        EXPECT_FALSE(collect(source.persistentData.Data(), references, error));
+        ASSERT_EQ(references.size(), 1U);
+        EXPECT_EQ(references.front().uuid, id);
+    }
+}
 
 namespace {
     enum class WorldBinaryUnit : uint32_t { LEGACY, PHYSICAL, END };
@@ -380,6 +464,7 @@ TEST_F(WorldAssetTest, MetadataOwnerCanCookWithoutRuntimeComponentFactory)
     EXPECT_EQ(WorldBinaryCountedComponent::constructions, 0u);
     WorldPtr instance;
     EXPECT_FALSE(InstantiateWorldAsset(loaded, instance, error));
+    EXPECT_EQ(error, "Unknown or non-constructible World component: " + id.ToString());
     EXPECT_EQ(instance, nullptr);
 }
 
@@ -428,6 +513,80 @@ TEST_F(WorldAssetTest, MetadataValidationRejectsCookAndColdBinaryWithoutRuntimeF
     EXPECT_TRUE(loaded.actors.empty());
     ASSERT_TRUE(Decode(encoded, loaded)) << loaded.GetLoadError();
     EXPECT_EQ(loaded.actors.front().components.front().payload, original);
+}
+
+TEST_F(WorldAssetTest, TypedCookUsesMetadataWithoutConstructingComponents)
+{
+    WorldCookInput input;
+    WorldCookActor actor{Uuid::Create(), "Typed actor", {}};
+    actor.components.push_back({MetadataOnlyComponentId(), Any(WorldBinaryLeaf{42, "owned value"})});
+    input.actors.push_back(std::move(actor));
+    input.subSystems.push_back({"WorldBinaryTest", true, Any(WorldBinaryConfig{})});
+    input.roots.push_back({Uuid::Create(), "ExampleProduct"});
+    WorldBinaryCountedComponent::constructions = 0;
+    WorldAssetData cooked;
+    std::string    error;
+    ASSERT_TRUE(CookWorldData(input, cooked, error)) << error;
+    EXPECT_EQ(WorldBinaryCountedComponent::constructions, 0U);
+    ASSERT_EQ(cooked.actors.size(), 1U);
+    ASSERT_EQ(cooked.actors.front().components.size(), 1U);
+    EXPECT_EQ(cooked.actors.front().components.front().dataType, TypeInfo<WorldBinaryLeaf>::RegisteredId());
+    EXPECT_EQ(cooked.roots.front().uuid, input.roots.front().uuid);
+    WorldAssetData loaded;
+    ASSERT_TRUE(Decode(Encode(cooked), loaded)) << loaded.GetLoadError();
+    EXPECT_EQ(Encode(loaded), Encode(cooked));
+    EXPECT_EQ(WorldBinaryCountedComponent::constructions, 0U);
+    WorldCookInput decoded;
+    ASSERT_TRUE(DecodeWorldData(loaded, decoded, error)) << error;
+    ASSERT_EQ(decoded.actors.size(), 1U);
+    EXPECT_EQ(decoded.actors.front().uuid, input.actors.front().uuid);
+    const auto *leaf = decoded.actors.front().components.front().persistentData.GetAsConst<WorldBinaryLeaf>();
+    ASSERT_NE(leaf, nullptr);
+    WorldAssetData recooked;
+    ASSERT_TRUE(CookWorldData(decoded, recooked, error)) << error;
+    EXPECT_EQ(Encode(recooked), Encode(cooked));
+    EXPECT_EQ(WorldBinaryCountedComponent::constructions, 0U);
+}
+
+TEST_F(WorldAssetTest, TypedCookRejectsWrongSchemaAndPreservesPreviousOutput)
+{
+    WorldCookInput input;
+    input.actors.push_back({Uuid::Create(), "Typed actor", {{MetadataOnlyComponentId(), Any(WorldBinaryLeaf{})}}});
+    WorldAssetData output;
+    std::string    error;
+    ASSERT_TRUE(CookWorldData(input, output, error)) << error;
+    const auto original                                    = Encode(output);
+    input.actors.front().components.front().persistentData = Any(TransformData{});
+    EXPECT_FALSE(CookWorldData(input, output, error));
+    EXPECT_EQ(Encode(output), original);
+    input.actors.front().components.front().persistentData = Any{};
+    EXPECT_FALSE(CookWorldData(input, output, error));
+    EXPECT_EQ(Encode(output), original);
+    input.actors.front().components.front().persistentData = Any(WorldBinaryLeaf{});
+    WorldBinaryConfig invalid;
+    invalid.count = 2048;
+    input.subSystems.push_back({"WorldBinaryTest", true, Any(invalid)});
+    EXPECT_FALSE(CookWorldData(input, output, error));
+    EXPECT_EQ(Encode(output), original);
+}
+
+TEST_F(WorldAssetTest, TypedCookRejectsHierarchyAndRecordBudgetBeforePublishing)
+{
+    WorldCookInput input;
+    WorldAssetData output;
+    std::string    error;
+    ASSERT_TRUE(CookWorldData(input, output, error)) << error;
+    const auto    original = Encode(output);
+    const auto    id       = Uuid::Create();
+    TransformData transform;
+    transform.parent = id;
+    input.actors.push_back({id, "Self parent", {{TypeInfo<TransformComponent>::RegisteredId(), Any(transform)}}});
+    EXPECT_FALSE(CookWorldData(input, output, error));
+    EXPECT_EQ(Encode(output), original);
+    input.actors.clear();
+    input.roots.resize(WorldAssetData::MAX_ROOTS + 1);
+    EXPECT_FALSE(CookWorldData(input, output, error));
+    EXPECT_EQ(Encode(output), original);
 }
 
 TEST_F(WorldAssetTest, MetadataOnlySubsystemCooksWithoutProvidingARuntimeFactory)
@@ -819,4 +978,151 @@ TEST_F(WorldAssetTest, CyclesMissingParentsUnknownSubsystemAndUnsupportedSchemaF
     unsupported->CreateActor("Unsupported", false)->AddComponent<WorldBinaryUnsupportedComponent>();
     EXPECT_FALSE(CaptureWorldAsset(*unsupported, changed, error));
     EXPECT_FALSE(error.empty());
+}
+
+namespace {
+    class BatchTransformObserver final : public ITransformEvent {
+    public:
+        void OnTransformChanged(const Transform &, const Transform &) override
+        {
+            ++calls;
+            if (observe)
+                observe();
+        }
+        size_t                calls = 0;
+        std::function<void()> observe;
+    };
+} // namespace
+
+TEST(TransformBatchTest, CommitsWholeHierarchyBeforeNotifying)
+{
+    const WorldPtr world  = World::CreateWorld();
+    auto          *parent = world->CreateActor("Parent")->GetComponent<TransformComponent>();
+    auto          *child  = world->CreateActor("Child")->GetComponent<TransformComponent>();
+    auto          *leaf   = world->CreateActor("Leaf")->GetComponent<TransformComponent>();
+    child->SetLocalTranslation({2, 0, 0});
+    child->SetParentPreserveLocal(parent);
+    leaf->SetLocalTranslation({3, 0, 0});
+    leaf->SetParentPreserveLocal(child);
+    Transform parentValue, childValue;
+    parentValue.translation = {10, 0, 0};
+    childValue.translation  = {4, 0, 0};
+    const TransformUpdate        values[]{{parent, parentValue}, {child, childValue}};
+    BatchTransformObserver       observer;
+    EventBinder<ITransformEvent> binder;
+    binder.Bind(&observer, parent->GetActor());
+    bool accepted    = false;
+    observer.observe = [&] {
+        EXPECT_TRUE(accepted);
+        EXPECT_FLOAT_EQ(parent->GetWorldTransform().translation.x, 10);
+        EXPECT_FLOAT_EQ(child->GetWorldTransform().translation.x, 14);
+        EXPECT_FLOAT_EQ(leaf->GetWorldTransform().translation.x, 17);
+    };
+    PreparedTransformUpdates batch;
+    std::string              error;
+    ASSERT_TRUE(PreparedTransformUpdates::Prepare(values, batch, error)) << error;
+    EXPECT_EQ(observer.calls, 0U);
+    EXPECT_FLOAT_EQ(parent->GetLocalTranslation().x, 0);
+    ASSERT_TRUE(batch.Check(error)) << error;
+    batch.Commit();
+    EXPECT_EQ(observer.calls, 0U);
+    EXPECT_FLOAT_EQ(leaf->GetWorldTransform().translation.x, 17);
+    accepted = true;
+    batch.Notify();
+    EXPECT_EQ(observer.calls, 1U);
+}
+
+TEST(TransformBatchTest, RejectsChangedBaselinesAndPreservesPreparedOutputOnFailure)
+{
+    const WorldPtr world  = World::CreateWorld();
+    auto          *actor  = world->CreateActor("Target");
+    auto          *target = actor->GetComponent<TransformComponent>();
+    Transform      value;
+    value.translation = {7, 0, 0};
+    const TransformUpdate    request[]{{target, value}};
+    PreparedTransformUpdates batch;
+    std::string              error;
+    ASSERT_TRUE(PreparedTransformUpdates::Prepare(request, batch, error)) << error;
+    const TransformUpdate duplicate[]{{target, value}, {target, value}};
+    EXPECT_FALSE(PreparedTransformUpdates::Prepare(duplicate, batch, error));
+    auto invalid    = value;
+    invalid.scale.x = std::numeric_limits<float>::quiet_NaN();
+    const TransformUpdate nonfinite[]{{target, invalid}};
+    EXPECT_FALSE(PreparedTransformUpdates::Prepare(nonfinite, batch, error));
+    ASSERT_TRUE(batch.Check(error));
+    target->SetLocalTranslation({3, 0, 0});
+    EXPECT_FALSE(batch.Check(error));
+    EXPECT_FLOAT_EQ(target->GetLocalTranslation().x, 3);
+    ASSERT_TRUE(PreparedTransformUpdates::Prepare(request, batch, error));
+    actor->RemoveComponent<TransformComponent>();
+    target = actor->AddComponent<TransformComponent>();
+    EXPECT_FALSE(batch.Check(error));
+    EXPECT_FLOAT_EQ(target->GetLocalTranslation().x, 0);
+}
+
+TEST(TransformBatchTest, DetectsDescendantMembershipAndSkipsTargetsRemovedDuringNotification)
+{
+    const WorldPtr world      = World::CreateWorld();
+    auto          *parent     = world->CreateActor("Parent")->GetComponent<TransformComponent>();
+    auto          *childActor = world->CreateActor("Child");
+    auto          *child      = childActor->GetComponent<TransformComponent>();
+    child->SetParentPreserveLocal(parent);
+    Transform value;
+    value.translation = {5, 0, 0};
+    const TransformUpdate    request[]{{parent, value}};
+    PreparedTransformUpdates batch;
+    std::string              error;
+    ASSERT_TRUE(PreparedTransformUpdates::Prepare(request, batch, error));
+    auto *extra = world->CreateActor("Extra")->GetComponent<TransformComponent>();
+    extra->SetParentPreserveLocal(parent);
+    EXPECT_FALSE(batch.Check(error));
+    ASSERT_TRUE(PreparedTransformUpdates::Prepare(request, batch, error));
+    BatchTransformObserver       parentObserver, childObserver;
+    EventBinder<ITransformEvent> parentBinder, childBinder;
+    parentBinder.Bind(&parentObserver, parent->GetActor());
+    childBinder.Bind(&childObserver, childActor);
+    parentObserver.observe = [&] { childActor->RemoveComponent<TransformComponent>(); };
+    ASSERT_TRUE(batch.Check(error));
+    batch.Commit();
+    batch.Notify();
+    EXPECT_EQ(parentObserver.calls, 1U);
+    EXPECT_EQ(childObserver.calls, 0U);
+    EXPECT_FLOAT_EQ(extra->GetWorldTransform().translation.x, 5);
+}
+
+TEST_F(WorldAssetTest, SelectedCaptureFiltersToolsBeforeInspectingTheirPersistentSchema)
+{
+    const auto world = World::CreateWorld();
+    auto      *scene = world->CreateActor("Scene");
+    auto      *tool  = world->CreateActor("Editor tool", false);
+    tool->AddComponent<WorldBinaryNoStaticSchemaComponent>();
+    WorldAssetData captured;
+    std::string    error;
+    EXPECT_FALSE(CaptureWorldAsset(*world, captured, error));
+    const Uuid selected[] = {scene->GetUuid()};
+    ASSERT_TRUE(CaptureWorldAsset(*world, selected, captured, error)) << error;
+    ASSERT_EQ(captured.actors.size(), 1U);
+    EXPECT_EQ(captured.actors.front().uuid, scene->GetUuid());
+    const auto saved       = captured.actors.front().uuid;
+    const Uuid duplicate[] = {scene->GetUuid(), scene->GetUuid()};
+    EXPECT_FALSE(CaptureWorldAsset(*world, duplicate, captured, error));
+    EXPECT_EQ(captured.actors.front().uuid, saved);
+    const Uuid missing[] = {Uuid::Create()};
+    EXPECT_FALSE(CaptureWorldAsset(*world, missing, captured, error));
+    EXPECT_EQ(captured.actors.front().uuid, saved);
+    ASSERT_TRUE(CaptureWorldAsset(*world, std::span<const Uuid>{}, captured, error));
+    EXPECT_TRUE(captured.actors.empty());
+}
+
+TEST_F(WorldAssetTest, SelectedCaptureRejectsAParentOutsideTheSelection)
+{
+    const auto world  = World::CreateWorld();
+    auto      *parent = world->CreateActor("Tool parent");
+    auto      *scene  = world->CreateActor("Scene");
+    scene->GetComponent<TransformComponent>()->SetParentPreserveLocal(parent->GetComponent<TransformComponent>());
+    const Uuid     selected[] = {scene->GetUuid()};
+    WorldAssetData captured;
+    std::string    error;
+    EXPECT_FALSE(CaptureWorldAsset(*world, selected, captured, error));
+    EXPECT_TRUE(captured.actors.empty());
 }

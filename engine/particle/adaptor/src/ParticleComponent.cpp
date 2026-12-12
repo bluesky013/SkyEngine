@@ -5,17 +5,6 @@
 #include <particle/world/ParticleSystem.h>
 
 namespace sky::particle {
-    void ParticleWorldConfig::Reflect(SerializationContext *context)
-    {
-        context->Register<ParticleWorldConfig>("ParticleWorldConfig")
-            .Member<&ParticleWorldConfig::maxParticles>("maxParticles")
-            .Member<&ParticleWorldConfig::simulate>("simulate")
-            .Member<&ParticleWorldConfig::lodStart>("lodStart")
-            .Member<&ParticleWorldConfig::lodEnd>("lodEnd")
-            .Member<&ParticleWorldConfig::lodMinRate>("lodMinRate")
-            .Member<&ParticleWorldConfig::cullDistance>("cullDistance");
-    }
-
     void ParticleComponent::Reflect(SerializationContext *context)
     {
         const ParticleComponentData defaults;

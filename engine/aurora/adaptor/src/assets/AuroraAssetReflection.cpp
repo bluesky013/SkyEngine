@@ -20,6 +20,10 @@
 #include <framework/serialization/SerializationContext.h>
 #include <framework/world/ComponentFactory.h>
 
+#include <algorithm>
+#include <bit>
+#include <cmath>
+
 namespace sky::aurora {
     namespace {
         template <typename T>
@@ -36,10 +40,10 @@ namespace sky::aurora {
         }
 
         template <class Data>
-        void RegisterPersistentComponent(const char *name)
+        void RegisterPersistentComponent(const char *name, ComponentFactory::PersistentReferenceCollector collect = nullptr)
         {
             const bool registered =
-                ComponentFactory::Get()->RegisterPersistentDataType(Uuid::CreateWithSeed(Fnv1a32(name)), TypeInfoObj<Data>::Get()->RtInfo());
+                ComponentFactory::Get()->RegisterPersistentDataType(Uuid::CreateWithSeed(Fnv1a32(name)), TypeInfoObj<Data>::Get()->RtInfo(), collect);
             SKY_ASSERT(registered);
         }
     } // namespace
@@ -245,13 +249,128 @@ namespace sky::aurora {
             .Member<&SpotLightData::innerConeAngle>("innerConeAngle")
             .Member<&SpotLightData::outerConeAngle>("outerConeAngle");
 
-        RegisterPersistentComponent<StaticMeshComponentData>("StaticMeshComponent");
         RegisterPersistentComponent<SkeletalMeshComponentData>("SkeletalMeshComponent");
         RegisterPersistentComponent<LodGroupComponentData>("LodGroupComponent");
-        RegisterPersistentComponent<CameraComponentData>("CameraComponent");
-        RegisterPersistentComponent<DirectLightData>("DirectLightComponent");
         RegisterPersistentComponent<PointLightData>("PointLightComponent");
         RegisterPersistentComponent<SpotLightData>("SpotLightComponent");
         RegisterPersistentComponent<EnvironmentData>("EnvironmentComponent");
+
+        RegisterPersistentComponent<StaticMeshComponentData>("StaticMeshComponent",
+                                                             [](const void *value, std::vector<ComponentAssetReference> &out, std::string &error) {
+                                                                 if (!value) {
+                                                                     error = "Static Mesh persistent data is missing";
+                                                                     return false;
+                                                                 }
+                                                                 const auto &data = *static_cast<const StaticMeshComponentData *>(value);
+                                                                 if (data.mesh) {
+                                                                     out.push_back({data.mesh, std::string(AssetTraits<Mesh>::ASSET_TYPE)});
+                                                                 }
+                                                                 if (data.material) {
+                                                                     out.push_back({data.material, std::string(AssetTraits<Material>::ASSET_TYPE)});
+                                                                 }
+                                                                 return true;
+                                                             });
+        RegisterPersistentComponent<CameraComponentData>(
+            "CameraComponent", [](const void *value, std::vector<ComponentAssetReference> &, std::string &error) {
+                if (!value) {
+                    error = "Camera persistent data is missing";
+                    return false;
+                }
+                const auto &data = *static_cast<const CameraComponentData *>(value);
+                if (!std::isfinite(data.fov) || data.fov <= 0 || data.fov >= 3.14159265358979323846F || !std::isfinite(data.nearZ) ||
+                    !std::isfinite(data.farZ) || data.nearZ <= 0 || data.farZ <= data.nearZ) {
+                    error = "Camera persistent projection is invalid";
+                    return false;
+                }
+                return true;
+            });
+        RegisterPersistentComponent<DirectLightData>(
+            "DirectLightComponent", [](const void *value, std::vector<ComponentAssetReference> &, std::string &error) {
+                if (!value) {
+                    error = "Direct Light persistent data is missing";
+                    return false;
+                }
+                const auto &data = *static_cast<const DirectLightData *>(value);
+                if (!std::isfinite(data.intensity) || data.intensity < 0 || !std::isfinite(data.color.x) || !std::isfinite(data.color.y) ||
+                    !std::isfinite(data.color.z) || data.color.x < 0 || data.color.y < 0 || data.color.z < 0) {
+                    error = "Direct Light persistent color or intensity is invalid";
+                    return false;
+                }
+                return true;
+            });
     }
 } // namespace sky::aurora
+
+namespace sky {
+    ProductStatus
+    AssetTraits<aurora::Texture>::ValidateTransientMetadata(const DataType &data, uint64_t bulkSize, std::vector<AssetProductReference> &references)
+    {
+        using namespace aurora;
+        if (data.version != ImageAssetData::CURRENT_VERSION || uint32_t(data.format) <= uint32_t(PixelFormat::UNDEFINED) ||
+            uint32_t(data.format) >= uint32_t(PixelFormat::MAX) || uint32_t(data.type) >= uint32_t(ImageAssetType::END) || !data.width ||
+            data.width > 65536 || !data.height || data.height > 65536 || !data.depth || data.depth > 65536 || !data.arrayLayers ||
+            data.arrayLayers > 65536 || !data.mipLevels || data.mipLevels > std::bit_width(std::max({data.width, data.height, data.depth})) ||
+            !data.rawData.empty() || !bulkSize || bulkSize > 512ULL * 1024 * 1024 || data.dataSize != bulkSize || data.slices.size() > 65536)
+            return {ProductError::InvalidData, "Texture metadata or bulk size is invalid"};
+        const auto &format = GetImageFormatInfo(data.format);
+        if (format.hasDepth || format.hasStencil || !format.blockSize || !format.blockWidth || !format.blockHeight)
+            return {ProductError::Unsupported, "Native texture assets require a supported color format"};
+        switch (data.type) {
+        case ImageAssetType::TEXTURE_2D:
+            if (data.depth != 1 || data.arrayLayers != 1)
+                return {ProductError::InvalidData, "2D texture dimensions are inconsistent"};
+            break;
+        case ImageAssetType::TEXTURE_2D_ARRAY:
+            if (data.depth != 1)
+                return {ProductError::InvalidData, "Array texture depth must be one"};
+            break;
+        case ImageAssetType::TEXTURE_CUBE:
+            if (data.depth != 1 || data.arrayLayers != 6 || data.width != data.height)
+                return {ProductError::InvalidData, "Cube texture requires six square faces"};
+            break;
+        case ImageAssetType::TEXTURE_3D:
+            if (data.arrayLayers != 1)
+                return {ProductError::InvalidData, "Volume texture cannot have array layers"};
+            break;
+        default: return {ProductError::Unsupported, "Unsupported native texture dimension"};
+        }
+        const uint64_t count = uint64_t(data.mipLevels) * data.arrayLayers;
+        if (count > 65536)
+            return {ProductError::InvalidData, "Texture subresource count exceeds its limit"};
+        if (data.slices.empty()) {
+            if (count != 1 || bulkSize != GetImageSlicePitch(data.format, data.width, data.height) * data.depth)
+                return {ProductError::InvalidData, "Texture without slices requires one complete subresource"};
+        } else {
+            if (data.slices.size() != count)
+                return {ProductError::InvalidData, "Texture slice table must cover every subresource"};
+            std::vector<bool> used(static_cast<size_t>(count), false);
+            uint64_t          end = 0;
+            for (const auto &slice : data.slices) {
+                if (slice.mipLevel >= data.mipLevels || slice.layer >= data.arrayLayers || slice.depth || slice.offset != end || !slice.size ||
+                    slice.size > bulkSize - end)
+                    return {ProductError::InvalidData, "Texture slice ranges or coordinates are invalid"};
+                const auto index = size_t(slice.mipLevel) * data.arrayLayers + slice.layer;
+                if (used[index])
+                    return {ProductError::InvalidData, "Texture slice table duplicates a subresource"};
+                used[index]       = true;
+                const auto width  = std::max(1U, data.width >> slice.mipLevel);
+                const auto height = std::max(1U, data.height >> slice.mipLevel);
+                const auto depth  = data.type == ImageAssetType::TEXTURE_3D ? std::max(1U, data.depth >> slice.mipLevel) : 1U;
+                if (slice.size != GetImageSlicePitch(data.format, width, height) * depth)
+                    return {ProductError::InvalidData, "Texture slice byte count disagrees with its format and extent"};
+                end += slice.size;
+            }
+            if (end != bulkSize)
+                return {ProductError::InvalidData, "Texture slice table does not cover its bulk"};
+        }
+        references.clear();
+        return {};
+    }
+
+    ProductStatus AssetTraits<aurora::Texture>::ValidateTransient(const DataType                     &data,
+                                                                  std::span<const uint8_t>            bulk,
+                                                                  std::vector<AssetProductReference> &references)
+    {
+        return ValidateTransientMetadata(data, bulk.size(), references);
+    }
+} // namespace sky

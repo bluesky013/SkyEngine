@@ -5,6 +5,7 @@
 #pragma once
 
 #include <editor/core/document/Document.h>
+#include <editor/core/document/SceneDocumentBackendRegistry.h>
 #include <functional>
 #include <string>
 #include <unordered_map>
@@ -20,10 +21,10 @@ namespace sky::editor {
     public:
         using Factory = std::function<DocumentPtr(const std::string &assetId)>;
 
-        DocumentService() = default;
+        DocumentService()  = default;
         ~DocumentService() = default;
 
-        DocumentService(const DocumentService &) = delete;
+        DocumentService(const DocumentService &)            = delete;
         DocumentService &operator=(const DocumentService &) = delete;
 
         // Registers a document factory for a document type (for example, a file
@@ -38,12 +39,22 @@ namespace sky::editor {
         bool Close(const std::string &assetId);
         void CloseAll();
 
-        const std::vector<DocumentPtr> &GetDocuments() const { return documents; }
+        std::shared_ptr<SceneDocument> OpenScene(const SceneDocumentOpenContext &context, const std::string &type, std::string &error);
+        std::shared_ptr<SceneDocument> FindScene(const SceneDocumentOpenContext &context, const std::string &type) const;
+        bool
+        AdoptScene(const SceneDocumentOpenContext &context, const std::string &type, std::shared_ptr<SceneDocument> document, std::string &error);
+        bool CloseScene(const SceneDocumentOpenContext &context, const std::string &type);
+
+        const std::vector<DocumentPtr> &GetDocuments() const
+        {
+            return documents;
+        }
 
     private:
-        std::unordered_map<std::string, Factory> factories;
-        std::unordered_map<std::string, DocumentPtr> byAsset;
-        std::vector<DocumentPtr> documents;
+        std::unordered_map<std::string, Factory>                        factories;
+        std::unordered_map<std::string, DocumentPtr>                    byAsset;
+        std::vector<DocumentPtr>                                        documents;
+        std::unordered_map<std::string, std::shared_ptr<SceneDocument>> scenes;
     };
 
 } // namespace sky::editor

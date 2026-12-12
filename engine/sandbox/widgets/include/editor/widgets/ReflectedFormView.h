@@ -292,11 +292,12 @@ namespace sky::editor {
         std::shared_ptr<ReflectedWidget> activeWidget;
         std::shared_ptr<ReflectedWidget> dispatchWidget;
 
-        uint64_t lastRevision           = 0;
-        bool     pendingExternalRefresh = false;
-        int      propertyChangeId       = 0;
-        uint32_t commandChangeId        = 0;
-        uint32_t beforeHistoryId        = 0;
+        uint64_t lastRevision              = 0;
+        bool     pendingExternalRefresh    = false;
+        bool     rejectedSubmissionRefresh = false;
+        int      propertyChangeId          = 0;
+        uint32_t commandChangeId           = 0;
+        uint32_t beforeHistoryId           = 0;
         // Service dispatch snapshots callbacks. A closure already copied into
         // a snapshot must be able to reject a form destroyed by another one.
         std::shared_ptr<void> subscriptionLifetime = std::make_shared<int>(0);

@@ -5,6 +5,7 @@
 #include <framework/asset/AssetBuilderManager.h>
 
 #include "AssetBuildGuard.h"
+#include <core/file/FileIO.h>
 #include <core/file/FileUtil.h>
 #include <core/file/MultiFileSystem.h>
 #include <core/platform/Platform.h>
@@ -264,12 +265,27 @@ namespace sky {
             return result;
         }
 
+        ProductStatus CaptureExtraInputs(const std::vector<std::string> &paths, std::string &out)
+        {
+            std::string fingerprint;
+            for (const auto &path : paths) {
+                std::vector<uint8_t> bytes;
+                if (!ReadBin(FilePath(path), bytes))
+                    return {ProductError::Stale, "Additional cook input file is missing or unreadable: " + path};
+                AppendBuildKey(fingerprint, path);
+                AppendBuildKey(fingerprint, std::to_string(BuildInputHash(bytes)));
+            }
+            out = std::move(fingerprint);
+            return {};
+        }
+
     } // namespace
 
     ProductStatus AssetBuilderManager::PrepareRequest(const Uuid &uuid, const std::string &target, AssetBuildRequest &out, AssetDataBase *database)
     {
+        auto             *db = database ? database : AssetDataBase::Get();
         AssetBuildRequest request;
-        if (const auto status = (database ? database : AssetDataBase::Get())->PrepareBuildInput(uuid, request); !status)
+        if (const auto status = db->PrepareBuildInput(uuid, request); !status)
             return status;
         struct ConfigGuard final : AssetPublicationGuard {
             std::shared_ptr<const AssetPublicationGuard> source;
@@ -279,6 +295,8 @@ namespace sky {
             std::vector<NativeFileSystemPtr>             roots;
             std::vector<FilePath>                        inputs;
             std::string                                  fingerprint;
+            std::vector<std::string>                     extraInputs;
+            std::string                                  extraFingerprint;
             ProductStatus                                CheckConfiguration() const
             {
                 if (revision->load(std::memory_order_acquire) != expected)
@@ -286,8 +304,16 @@ namespace sky {
                 std::string current;
                 if (const auto status = CaptureCookConfiguration(roots, inputs, current); !status)
                     return status;
-                return current == fingerprint ? ProductStatus{}
-                                              : ProductStatus{ProductError::Stale, "Cook configuration files changed; reload presets"};
+                if (current != fingerprint)
+                    return {ProductError::Stale, "Cook configuration files changed; reload presets"};
+                if (!extraInputs.empty()) {
+                    std::string currentExtra;
+                    if (const auto status = CaptureExtraInputs(extraInputs, currentExtra); !status)
+                        return status;
+                    if (currentExtra != extraFingerprint)
+                        return {ProductError::Stale, "Additional cook input files changed"};
+                }
+                return {};
             }
             ProductStatus CheckSource(const Uuid &id, const FileSystemPtr &fs, const FilePath &path) const override
             {
@@ -333,11 +359,28 @@ namespace sky {
             request.target     = target;
             request.bundle     = config.ResolveBundleForTarget(target);
             request.settings   = config.GetTargetSettings(request.cookJson, target);
-            settings = GetBuilderSettings(request.assetInfo->ext, request.bundle, request.settings);
+            settings           = GetBuilderSettings(request.assetInfo->ext, request.bundle, request.settings);
+        }
+        if (auto *builder = QueryBuilder(request.assetInfo->ext)) {
+            const auto snapshot = db->CaptureSource(uuid);
+            if (!snapshot.filesystem || !snapshot.source || snapshot.source->path != request.assetInfo->path)
+                return {ProductError::Stale, "Cook source changed before additional inputs were collected"};
+            std::vector<std::string> extra;
+            if (!builder->CollectAdditionalInputFiles(snapshot.filesystem, request.assetInfo->path, extra))
+                return {ProductError::IOError, "Failed to collect additional cook input files"};
+            std::sort(extra.begin(), extra.end());
+            extra.erase(std::unique(extra.begin(), extra.end()), extra.end());
+            if (!extra.empty()) {
+                if (const auto status = CaptureExtraInputs(extra, guard->extraFingerprint); !status)
+                    return status;
+                guard->extraInputs = std::move(extra);
+            }
         }
         if (const auto status = guard->CheckConfiguration(); !status)
             return status;
         AppendBuildKey(request.inputFingerprint, guard->fingerprint);
+        if (!guard->extraFingerprint.empty())
+            AppendBuildKey(request.inputFingerprint, guard->extraFingerprint);
         AppendBuildKey(request.inputFingerprint, request.target);
         AppendBuildKey(request.inputFingerprint, request.bundle);
         std::sort(settings.begin(), settings.end());

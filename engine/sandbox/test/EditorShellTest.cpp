@@ -595,9 +595,14 @@ TEST(EditorShellTest, WorldConfigPanelTogglesSubsystem)
     std::error_code             ec;
     std::filesystem::remove(path, ec);
 
-    WorldDocument    document(path.string());
+    WorldDocument    document(path.string(), WorldDocument::Access::LEGACY_EDITABLE);
     WorldConfigPanel panel(nullptr, [&document]() { return &document; }, "Config");
     panel.SetBounds(sky::ui::UIRect{0.0f, 0.0f, 300.0f, 400.0f});
+
+    bool initiallyEnabled = false;
+    EXPECT_EQ(document.EnsureSubSystemConfig("Test"), nullptr);
+    EXPECT_FALSE(document.IsSubSystemEnabled("Test", initiallyEnabled));
+    EXPECT_FALSE(document.IsDirty());
 
     // Merely displaying a subsystem does not enable it. The checkbox creates an undoable edit.
     sky::ui::UIPointerEvent down;
@@ -635,7 +640,7 @@ TEST(EditorShellTest, ConfigPanelKeepsConfigValidAfterToggleRealloc)
     std::error_code             ec;
     std::filesystem::remove(path, ec);
 
-    WorldDocument    document(path.string());
+    WorldDocument    document(path.string(), WorldDocument::Access::LEGACY_EDITABLE);
     WorldConfigPanel panel(nullptr, [&document]() { return &document; }, "Config");
     panel.SetBounds(sky::ui::UIRect{0.0f, 0.0f, 300.0f, 400.0f});
 
@@ -1661,14 +1666,14 @@ namespace {
         }
         AssetViewDocument OpenDocument(const sky::Uuid &asset, const std::string &) override
         {
-            state            = std::make_shared<DocumentProbe>();
+            state              = std::make_shared<DocumentProbe>();
             state->withPreview = withPreview;
-            documents[asset] = state;
+            documents[asset]   = state;
             return {std::make_unique<ProbeDocument>(state)};
         }
         std::shared_ptr<DocumentProbe>                                state;
         std::unordered_map<sky::Uuid, std::shared_ptr<DocumentProbe>> documents;
-        bool                                                          useWindows = false;
+        bool                                                          useWindows  = false;
         bool                                                          withPreview = false;
     };
 } // namespace

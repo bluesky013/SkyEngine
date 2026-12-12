@@ -44,7 +44,7 @@ namespace sky::editor {
 
     TEST_F(WorldEditorUiTest, OnlyOwningProviderCanReplaceDocument)
     {
-        WorldDocument first(""), second("");
+        WorldDocument first("", WorldDocument::Access::LEGACY_EDITABLE), second("", WorldDocument::Access::LEGACY_EDITABLE);
         auto          owner    = CreateWorldEditorUi();
         auto          stranger = CreateWorldEditorUi();
         auto          panel    = owner->CreateConfigPanel(nullptr, "Config", &first);
@@ -63,7 +63,7 @@ namespace sky::editor {
 
     TEST_F(WorldEditorUiTest, RetainedPanelCanBeReleasedAfterProvider)
     {
-        WorldDocument document("");
+        WorldDocument document("", WorldDocument::Access::LEGACY_EDITABLE);
         auto          provider = CreateWorldEditorUi();
         auto          panel    = provider->CreateConfigPanel(nullptr, "Config", &document);
         provider.reset();

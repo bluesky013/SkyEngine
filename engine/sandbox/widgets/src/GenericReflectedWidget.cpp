@@ -108,10 +108,9 @@ namespace sky::editor {
             return false;
         }
         PropertyDescriptor child(copy.Data(), member, std::string(), field.descriptor.GetCategory());
-        if (!child.SetValue(value)) {
+        if (!child.SetValue(value))
             return false;
-        }
-        return host.Form().Edit(field, Any(copy), host.Commands());
+        return host.Form().RequestEdit(field, Any(copy), host.Commands()) != CommandSubmission::REJECTED;
     }
 
     void GenericReflectedWidget::Paint(ReflectedWidgetHost &host, sky::ui::UIPaintContext &context, PropertyField &field, const sky::ui::UIRect &rect)
@@ -217,9 +216,8 @@ namespace sky::editor {
                 previous.Info()->registeredId == info->registeredId && std::memcmp(previous.Data(), value.Data(), info->staticInfo->size) == 0) {
                 return true;
             }
-            if (!h->Form().Edit(*t, std::move(value), h->Commands())) {
+            if (h->Form().RequestEdit(*t, std::move(value), h->Commands()) == CommandSubmission::REJECTED)
                 return false;
-            }
             h->RefreshForm();
             return true;
         });
@@ -235,7 +233,7 @@ namespace sky::editor {
         case PropertyEditorKind::Bool: {
             const Any  value = field.descriptor.GetValue();
             const bool on    = value.GetAsConst<bool>() != nullptr && *value.GetAsConst<bool>();
-            host.Form().Edit(field, Any(!on), host.Commands());
+            host.Form().RequestEdit(field, Any(!on), host.Commands());
             host.RefreshForm();
             return true;
         }
@@ -331,7 +329,7 @@ namespace sky::editor {
         PropertyField &field = *dragField;
         const double   value = dragValue;
         dragField            = nullptr;
-        host.Form().Edit(field, ConstrainValue(field.descriptor.GetType(), field.control, Any(value)), host.Commands());
+        host.Form().RequestEdit(field, ConstrainValue(field.descriptor.GetType(), field.control, Any(value)), host.Commands());
         host.RefreshForm();
         return true;
     }

@@ -1,14 +1,14 @@
 //
 // GeometryGenerator: parametric generation of builtin primitives (cube,
-// plane, sphere, cylinder, cone, capsule). Pure math — no aurora/rhi types.
+// plane, sphere, cylinder, cone, capsule). Pure math, without aurora/rhi types.
 // Output is SoA (separate arrays per attribute), position as its own stream.
 //
 
 #pragma once
 
-#include "core/math/Vector2.h"
-#include "core/math/Vector3.h"
-#include "core/math/Vector4.h"
+#include <core/math/Vector2.h>
+#include <core/math/Vector3.h>
+#include <core/math/Vector4.h>
 
 #include <cmath>
 #include <cstdint>
@@ -103,8 +103,8 @@ namespace sky {
                 const uint32_t b = i * row + j + 1;
                 const uint32_t c = (i + 1) * row + j + 1;
                 const uint32_t d = (i + 1) * row + j;
-                EmitTriangle(out, a, c, b);
-                EmitTriangle(out, a, d, c);
+                EmitTriangle(out, a, b, c);
+                EmitTriangle(out, a, c, d);
             }
         }
         return out;
@@ -123,8 +123,8 @@ namespace sky {
             Vector3 origin;    // corner at (u=0, v=0)
         };
         const Face faces[6] = {
-            {  VEC3_X, -VEC3_Z,  VEC3_Y, { h, -h, -h}}, // +X
-            { -VEC3_X,  VEC3_Z,  VEC3_Y, {-h, -h,  h}}, // -X
+            {  VEC3_X, -VEC3_Z,  VEC3_Y, { h, -h,  h}}, // +X
+            { -VEC3_X,  VEC3_Z,  VEC3_Y, {-h, -h, -h}}, // -X
             {  VEC3_Y,  VEC3_X, -VEC3_Z, {-h,  h,  h}}, // +Y
             { -VEC3_Y,  VEC3_X,  VEC3_Z, {-h, -h, -h}}, // -Y
             {  VEC3_Z,  VEC3_X,  VEC3_Y, {-h, -h,  h}}, // +Z

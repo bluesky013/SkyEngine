@@ -34,6 +34,7 @@ namespace sky::editor {
     void ReflectedInspectorPanel::ResolveSelection()
     {
         Form().SetEditCommandFactory({});
+        Form().SetEditPermission({});
         SetOnEdited({});
         if (source == nullptr || selection == nullptr || selection->IsEmpty()) {
             Bind(PropertyObject{});
@@ -42,6 +43,8 @@ namespace sky::editor {
         for (const SelectionItem &item : selection->GetSelection()) {
             const std::vector<PropertyObject> objects = source->Resolve(item.id);
             if (!objects.empty()) {
+                Form().SetEditPermission(
+                    [owner = source, id = item.id](const PropertyDescriptor &property) { return owner->CanEditProperty(id, property); });
                 BindGroups(objects);
                 Form().SetEditCommandFactory([owner = source, id = item.id](const PropertyDescriptor &property, Any value) {
                     return owner->MakeEditCommand(id, property, std::move(value));

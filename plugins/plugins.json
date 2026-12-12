@@ -59,6 +59,13 @@
             "dir": "softbody",
             "cmake_var": "SKY_BUILD_SOFTBODY",
             "enabled": true
+        },
+        {
+            "name": "usd",
+            "dir": "usd",
+            "cmake_var": "SKY_BUILD_USD",
+            "requires_editor": true,
+            "enabled": false
         }
     ]
 }
