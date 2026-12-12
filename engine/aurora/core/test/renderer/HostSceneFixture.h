@@ -7,11 +7,16 @@
 #include "SceneBatch.h"
 #include "ShaderSourcesFixture.h"
 #include <aurora/renderer/RenderCommands.h>
+#include <aurora/shader/ShaderCacheService.h>
 #include <aurora/shader/ShaderCompilerSlang.h>
 #include <aurora/shader/ShaderFileSystem.h>
+#include <aurora/shader/ShaderResolver.h>
 #include <aurora/shader/ShaderTechnique.h>
+#include <cstdio>
 #include <cstring>
 #include <gtest/gtest.h>
+#include <mutex>
+#include <unordered_map>
 namespace sky::aurora {
     inline RenderResourcePayload HostMesh(RendererInfo info)
     {
@@ -37,20 +42,72 @@ struct AuroraFieldAttribute { string path; };
 
     inline RenderTechniqueData CompileHostRaster(RendererInfo info, const std::string &source)
     {
+        const char       *overrideRoot = std::getenv("SKY_SHADER_TEST_SOURCE_ROOT");
+        const std::string key          = std::to_string(static_cast<uint32_t>(info.backend)) + '\0' +
+                                         std::string(overrideRoot ? overrideRoot : SHADER_TEST_SOURCE_ROOT) + '\0' + source;
+        static std::mutex                                           cacheMutex;
+        static std::unordered_map<std::string, RenderTechniqueData> cache;
+        {
+            std::lock_guard lock(cacheMutex);
+            if (const auto found = cache.find(key); found != cache.end())
+                return found->second;
+        }
+        auto files = std::make_shared<ShaderFileSystem>();
+        if (!LoadTestShaderSources(*files))
+            return {.backend = info.backend};
+        const std::string fullSource = std::string(HostShaderAttributes) + source;
+        const auto target = info.backend == API::DX12 ? ShaderTarget::DXIL : info.backend == API::METAL ? ShaderTarget::MSL : ShaderTarget::SPIRV;
         RenderTechniqueData material;
         material.backend = info.backend;
+        auto localCache  = ShaderCacheService::Get().GetDefaultLocalCache();
+        if (localCache && ShaderCompilerFactory::Get().GetCompiler() != nullptr) {
+            char hashHex[17]{};
+            std::snprintf(hashHex, sizeof(hashHex), "%016llx", static_cast<unsigned long long>(HashShaderContent(fullSource)));
+            const std::string virtualPath = std::string("fixture/HostRaster_") + hashHex + ".slang";
+            if (files->AddVirtualFile(virtualPath, fullSource)) {
+                ShaderResolver      resolver(nullptr, nullptr, *files, 0, 0, ShaderResolveMode::DEVELOPMENT, nullptr, localCache);
+                ShaderVariantSchema emptySchema;
+                bool                ok = true;
+                for (const bool vertex : {true, false}) {
+                    ShaderResolver::Request request;
+                    request.relativePath = virtualPath;
+                    request.entry        = vertex ? "VSMain" : "FSMain";
+                    request.stage        = vertex ? ShaderStageFlagBit::VS : ShaderStageFlagBit::FS;
+                    request.target       = static_cast<uint32_t>(target);
+                    request.schema       = &emptySchema;
+                    ShaderCompileResult compiled;
+                    std::string         error;
+                    if (!resolver.ResolveShader(request, compiled, &error)) {
+                        ok = false;
+                        break;
+                    }
+                    auto &artifact = vertex ? material.vertex : material.fragment;
+                    artifact       = std::make_shared<const ShaderStageArtifact>(std::move(static_cast<ShaderStageArtifact &>(compiled)));
+                    if (!MergeShaderReflections(artifact->reflection, material.reflection, error)) {
+                        ok = false;
+                        break;
+                    }
+                    if (vertex)
+                        material.reflection.vertexInputs = artifact->reflection.vertexInputs;
+                }
+                if (ok && material.vertex && material.fragment) {
+                    std::lock_guard lock(cacheMutex);
+                    cache.emplace(key, material);
+                    return material;
+                }
+                material         = {};
+                material.backend = info.backend;
+            }
+        }
         ShaderCompilerSlang compiler;
-        ShaderFileSystem    files;
-        if (!LoadTestShaderSources(files))
-            return material;
         for (const bool vertex : {true, false}) {
             ShaderCompileDesc desc{};
-            desc.source     = std::string(HostShaderAttributes) + source;
+            desc.source     = fullSource;
             desc.sourcePath = "fixture/HostRaster.slang";
-            desc.fileSystem = &files;
+            desc.fileSystem = files.get();
             desc.entry      = vertex ? "VSMain" : "FSMain";
             desc.stage      = vertex ? ShaderStageFlagBit::VS : ShaderStageFlagBit::FS;
-            desc.target     = info.backend == API::DX12 ? ShaderTarget::DXIL : info.backend == API::METAL ? ShaderTarget::MSL : ShaderTarget::SPIRV;
+            desc.target     = target;
             ShaderCompileResult compiled;
             const bool success = compiler.Compile(desc, compiled);
             EXPECT_TRUE(success) << compiled.errorInfo;
@@ -65,6 +122,10 @@ struct AuroraFieldAttribute { string path; };
                 return {};
             if (vertex)
                 material.reflection.vertexInputs = artifact->reflection.vertexInputs;
+        }
+        {
+            std::lock_guard lock(cacheMutex);
+            cache.emplace(key, material);
         }
         return material;
     }
