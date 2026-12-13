@@ -3,6 +3,7 @@
 #include "SceneSkyProbePass.h"
 #include "SelectionMaskPass.h"
 #include "SelectionOutlinePass.h"
+#include "ShaderArtifactTest.h"
 #include "ShaderSourcesFixture.h"
 #include <algorithm>
 #include <aurora/pipeline/SceneHighlight.h>
@@ -604,8 +605,8 @@ namespace {
 TEST(SceneViewSettingsTest, GiPreparesOnlyTheRequestedShaderFamily)
 {
     struct CompilerScope {
-        ShaderCompilerSlang compiler;
-        IShaderCompiler    *previous = ShaderCompilerFactory::Get().GetCompiler();
+        test::TestShaderCompiler compiler;
+        IShaderCompiler         *previous = ShaderCompilerFactory::Get().GetCompiler();
         CompilerScope()
         {
             ShaderCompilerFactory::Get().Register(&compiler);

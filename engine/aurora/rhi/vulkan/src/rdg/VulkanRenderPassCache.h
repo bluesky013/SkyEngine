@@ -39,6 +39,10 @@ namespace sky::aurora {
         {
             cache.Clear();
         }
+        void Reset()
+        {
+            cache.Reset();
+        }
         auto GetStats() const noexcept
         {
             return cache.GetStats();

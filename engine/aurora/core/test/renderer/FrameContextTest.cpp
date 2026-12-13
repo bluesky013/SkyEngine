@@ -9,8 +9,7 @@ namespace {
     protected:
         void SetUp() override
         {
-            Instance::Get()->Init({"FrameSlotTest", "SkyEngine", true, GetParam()});
-            device = Instance::Get()->GetDevice();
+            device = gputest::AcquireSharedDevice(GetParam(), true);
             ASSERT_NE(device, nullptr);
             DeviceFrameContextInitInfo info{2, 1, 27, 2};
             context.reset(device->CreateFrameContext(info));
@@ -20,8 +19,10 @@ namespace {
         }
         void TearDown() override
         {
+            backend = nullptr;
             context.reset();
-            Instance::Destroy();
+            gputest::ReleaseSharedDevice(device);
+            device = nullptr;
         }
         std::unique_ptr<RecordedFrame> RecordEmpty(const DeviceFrameLease &lease, FrameRecordingInputs inputs = {})
         {
@@ -43,14 +44,15 @@ namespace {
         std::vector<FrameCompletion> Collect(size_t expected)
         {
             std::vector<FrameCompletion> result;
-            const auto                   deadline = std::chrono::steady_clock::now() + 5s;
+            const auto                   start    = std::chrono::steady_clock::now();
+            const auto                   deadline = start + 5s;
             while (result.size() < expected && std::chrono::steady_clock::now() < deadline) {
                 std::array<FrameCompletion, 2> batch;
                 const auto count = context->PollCompleted(std::span(batch).first(std::min(batch.size(), expected - result.size())));
                 for (size_t i = 0; i < count; ++i)
                     result.push_back(std::move(batch[i]));
                 if (result.size() < expected)
-                    std::this_thread::sleep_for(1ms);
+                    gputest::PollWait(start);
             }
             return result;
         }
@@ -171,8 +173,9 @@ TEST_P(FrameSlots, DroppedPlanRecordingRejectsDirectAllocateAndFinishWithoutCras
     ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
     const auto ticket    = std::get<EncodingTicket>(dispatched);
     auto       collected = context->TryCollect(ticket);
+    const auto start     = std::chrono::steady_clock::now();
     while (std::holds_alternative<FramePending>(collected)) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        gputest::PollWait(start);
         collected = context->TryCollect(ticket);
     }
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));

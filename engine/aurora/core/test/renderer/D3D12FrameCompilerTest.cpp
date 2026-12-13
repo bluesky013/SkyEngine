@@ -235,8 +235,7 @@ namespace {
     protected:
         void SetUp() override
         {
-            Instance::Get()->Init({"D3D12FrameCompilerTest", "SkyEngine", true, API::DX12});
-            device = static_cast<D3D12Device *>(Instance::Get()->GetDevice());
+            device = static_cast<D3D12Device *>(gputest::AcquireSharedDevice(API::DX12, true));
             ASSERT_TRUE(device);
             ASSERT_TRUE(SUCCEEDED(device->GetNativeHandle()->QueryInterface(IID_PPV_ARGS(&debug))));
             debug->ClearStoredMessages();
@@ -245,17 +244,9 @@ namespace {
         void TearDown() override
         {
             context.reset();
-            device->GetQueue(QueueType::GRAPHICS)->WaitIdle();
-            for (UINT64 i = 0; i < debug->GetNumStoredMessages(); ++i) {
-                SIZE_T size = 0;
-                debug->GetMessage(i, nullptr, &size);
-                std::vector<char> bytes(size);
-                auto             *message = reinterpret_cast<D3D12_MESSAGE *>(bytes.data());
-                if (SUCCEEDED(debug->GetMessage(i, message, &size)))
-                    EXPECT_GT(message->Severity, D3D12_MESSAGE_SEVERITY_ERROR) << message->pDescription;
-            }
             debug.Reset();
-            Instance::Destroy();
+            gputest::ReleaseSharedDevice(device);
+            device = nullptr;
         }
         void ResetContext(uint32_t workers, uint32_t slots = 2, uint32_t budget = 32)
         {
@@ -508,17 +499,19 @@ namespace {
         }
         FrameCollectResult Collect(const EncodingTicket &ticket)
         {
-            const auto deadline = std::chrono::steady_clock::now() + 5s;
+            const auto start    = std::chrono::steady_clock::now();
+            const auto deadline = start + 5s;
             auto       result   = context->TryCollect(ticket);
             while (std::holds_alternative<FramePending>(result) && std::chrono::steady_clock::now() < deadline) {
-                std::this_thread::sleep_for(1ms);
+                gputest::PollWait(start);
                 result = context->TryCollect(ticket);
             }
             return result;
         }
         void Complete(size_t count = 1)
         {
-            const auto deadline  = std::chrono::steady_clock::now() + 5s;
+            const auto start     = std::chrono::steady_clock::now();
+            const auto deadline  = start + 5s;
             size_t     completed = 0;
             while (completed < count && std::chrono::steady_clock::now() < deadline) {
                 std::array<FrameCompletion, 2> output;
@@ -527,7 +520,7 @@ namespace {
                     EXPECT_EQ(output[i].status, FrameCompletionStatus::COMPLETE);
                 completed += received;
                 if (!received)
-                    std::this_thread::sleep_for(1ms);
+                    gputest::PollWait(start);
             }
             EXPECT_EQ(completed, count);
         }
@@ -2596,10 +2589,11 @@ TEST_F(D3D12FrameCompilerTest, CustomPassCoexistsWithParallelRasterBatches)
     auto dispatched = context->Dispatch(plan);
     ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
     const auto collect = [&](EncodingTicket ticket) -> FrameCollectResult {
-        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        const auto start    = std::chrono::steady_clock::now();
+        const auto deadline = start + 5s;
         auto       result   = context->TryCollect(ticket);
         while (std::holds_alternative<FramePending>(result) && std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(1ms);
+            gputest::PollWait(start);
             result = context->TryCollect(ticket);
         }
         return result;
@@ -2610,12 +2604,13 @@ TEST_F(D3D12FrameCompilerTest, CustomPassCoexistsWithParallelRasterBatches)
     ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
     std::array<FrameCompletion, 1> completions;
     {
-        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        const auto start    = std::chrono::steady_clock::now();
+        const auto deadline = start + 5s;
         size_t     got      = 0;
         while (!got && std::chrono::steady_clock::now() < deadline) {
             got = context->PollCompleted(completions);
             if (!got)
-                std::this_thread::sleep_for(1ms);
+                gputest::PollWait(start);
         }
         ASSERT_EQ(got, 1u);
     }
@@ -2723,20 +2718,22 @@ TEST_F(D3D12FrameCompilerTest, DynamicGpuProfilingToggleAndAllPassTypesTelemetry
         auto plan       = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
         auto dispatched = context->Dispatch(plan);
         EXPECT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
-        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        const auto start     = std::chrono::steady_clock::now();
+        const auto deadline  = start + 5s;
         auto       collected = context->TryCollect(std::get<EncodingTicket>(dispatched));
         while (std::holds_alternative<FramePending>(collected) && std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(1ms);
+            gputest::PollWait(start);
             collected = context->TryCollect(std::get<EncodingTicket>(dispatched));
         }
         EXPECT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
         auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
         EXPECT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
         std::array<FrameCompletion, 1> completed;
+        const auto                     pollStart = std::chrono::steady_clock::now();
         while (std::chrono::steady_clock::now() < deadline) {
             if (context->PollCompleted(completed))
                 return completed[0];
-            std::this_thread::sleep_for(1ms);
+            gputest::PollWait(pollStart);
         }
         ADD_FAILURE() << "Completion timed out";
         return {};

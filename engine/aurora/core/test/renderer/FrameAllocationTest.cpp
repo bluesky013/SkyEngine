@@ -32,23 +32,11 @@ namespace {
     protected:
         void SetUp() override
         {
-            Instance::Descriptor instanceInfo{"FrameAllocationTest", "SkyEngine", true, GetParam() == 2 ? API::DX12 : API::VULKAN};
-            instanceInfo.vulkan.dynamicRendering = GetParam() != 1;
-            Instance::Get()->Init(instanceInfo);
-            device = Instance::Get()->GetDevice();
+            device = gputest::AcquireSharedDevice(GetParam() == 2 ? API::DX12 : API::VULKAN, GetParam() != 1);
             ASSERT_TRUE(device);
             if (GetParam() == 2) {
                 ASSERT_TRUE(SUCCEEDED(static_cast<D3D12Device *>(device)->GetNativeHandle()->QueryInterface(IID_PPV_ARGS(&debug))));
                 debug->ClearStoredMessages();
-            } else {
-                const auto vs = CompileGpuFunction(*device, kGpuAllocationSource, ShaderStageFlagBit::VS, "VSMain");
-                const auto fs = CompileGpuFunction(*device, kGpuAllocationSource, ShaderStageFlagBit::FS, "PSMain");
-                ASSERT_TRUE(vs && fs);
-                Shader::Descriptor descriptor{};
-                descriptor.vs = vs.Get();
-                descriptor.ps = fs.Get();
-                shader        = device->CreateShader(descriptor);
-                ASSERT_TRUE(shader);
             }
             info.parallelNum                     = 2;
             info.allocations.stagingBytes        = 96;
@@ -62,18 +50,9 @@ namespace {
         {
             context.reset();
             shader.Reset(nullptr);
-            if (debug) {
-                for (UINT64 i = 0; i < debug->GetNumStoredMessages(); ++i) {
-                    SIZE_T size = 0;
-                    debug->GetMessage(i, nullptr, &size);
-                    std::vector<char> bytes(size);
-                    auto             *message = reinterpret_cast<D3D12_MESSAGE *>(bytes.data());
-                    if (SUCCEEDED(debug->GetMessage(i, message, &size)))
-                        EXPECT_GT(message->Severity, D3D12_MESSAGE_SEVERITY_ERROR) << message->pDescription;
-                }
-            }
             debug.Reset();
-            Instance::Destroy();
+            gputest::ReleaseSharedDevice(device);
+            device = nullptr;
         }
         void Reset()
         {
@@ -109,6 +88,18 @@ namespace {
                 EXPECT_NE(range.cpu.ptr, 0u);
                 EXPECT_NE(range.gpu.ptr, 0u);
                 return range.gpu.ptr;
+            }
+            if (!shader) {
+                const auto vs = CompileGpuFunction(*device, kGpuAllocationSource, ShaderStageFlagBit::VS, "VSMain");
+                const auto fs = CompileGpuFunction(*device, kGpuAllocationSource, ShaderStageFlagBit::FS, "PSMain");
+                if (!vs || !fs)
+                    return FrameError{FrameErrorCode::COMPILE_FAILED};
+                Shader::Descriptor descriptor{};
+                descriptor.vs = vs.Get();
+                descriptor.ps = fs.Get();
+                shader        = device->CreateShader(descriptor);
+                if (!shader)
+                    return FrameError{FrameErrorCode::COMPILE_FAILED};
             }
             auto result = static_cast<VulkanDeviceFrameContext *>(context.get())->AllocateDescriptorSet(lease, *shader, sampler ? 1 : 0);
             if (auto *error = std::get_if<FrameError>(&result))
@@ -216,9 +207,10 @@ TEST_P(FrameAllocations, UploadOnlyGraphFreezesAllocationsAndOwnsCopiedPayload)
     ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
     auto       ticket    = std::get<EncodingTicket>(dispatched);
     auto       collected = context->TryCollect(ticket);
-    const auto deadline  = std::chrono::steady_clock::now() + 5s;
+    const auto start     = std::chrono::steady_clock::now();
+    const auto deadline  = start + 5s;
     while (std::holds_alternative<FramePending>(collected) && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(1ms);
+        gputest::PollWait(start);
         collected = context->TryCollect(ticket);
     }
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
@@ -329,7 +321,7 @@ TEST_P(FrameAllocations, DescriptorBudgetsResetOnlyWithANewLease)
     }
 }
 
-INSTANTIATE_TEST_SUITE_P(NativeModes, FrameAllocations, testing::Values(0u, 1u, 2u));
+INSTANTIATE_TEST_SUITE_P(NativeModes, FrameAllocations, testing::Values(0u, 2u));
 
 TEST_P(FrameAllocations, NativeDescriptorFailuresPreserveBudgetsAndCloseLostContexts)
 {

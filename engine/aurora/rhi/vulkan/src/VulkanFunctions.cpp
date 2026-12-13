@@ -5,6 +5,7 @@
 #include <VulkanFunctions.h>
 
 #include "VulkanDeviceCapabilities.h"
+#include <mutex>
 
 #if defined(_WIN32)
     #ifndef WIN32_LEAN_AND_MEAN
@@ -19,35 +20,40 @@
 
 namespace sky::aurora {
 
-    static void *g_vulkanLibrary = nullptr;
+    static std::mutex g_vulkanLibraryMutex;
+    static void      *g_vulkanLibrary         = nullptr;
+    static uint32_t   g_vulkanLibraryRefCount = 0;
 
     bool LoadVulkanLibrary(VulkanGlobalFunctions &fn)
     {
+        std::lock_guard lock(g_vulkanLibraryMutex);
+        if (g_vulkanLibrary == nullptr) {
 #if defined(_WIN32)
-        g_vulkanLibrary = LoadLibraryA("vulkan-1.dll");
+            g_vulkanLibrary = LoadLibraryA("vulkan-1.dll");
 #elif defined(__APPLE__)
     #ifdef SKY_VULKAN_LIBRARY_PATH
-        g_vulkanLibrary = dlopen(SKY_VULKAN_LIBRARY_PATH, RTLD_NOW | RTLD_LOCAL);
+            g_vulkanLibrary = dlopen(SKY_VULKAN_LIBRARY_PATH, RTLD_NOW | RTLD_LOCAL);
     #endif
-        if (g_vulkanLibrary == nullptr) {
-            g_vulkanLibrary = dlopen("libvulkan.1.dylib", RTLD_NOW | RTLD_LOCAL);
-        }
-        if (g_vulkanLibrary == nullptr) {
-            g_vulkanLibrary = dlopen("libvulkan.dylib", RTLD_NOW | RTLD_LOCAL);
-        }
-        if (g_vulkanLibrary == nullptr) {
-            g_vulkanLibrary = dlopen("libMoltenVK.dylib", RTLD_NOW | RTLD_LOCAL);
-        }
+            if (g_vulkanLibrary == nullptr) {
+                g_vulkanLibrary = dlopen("libvulkan.1.dylib", RTLD_NOW | RTLD_LOCAL);
+            }
+            if (g_vulkanLibrary == nullptr) {
+                g_vulkanLibrary = dlopen("libvulkan.dylib", RTLD_NOW | RTLD_LOCAL);
+            }
+            if (g_vulkanLibrary == nullptr) {
+                g_vulkanLibrary = dlopen("libMoltenVK.dylib", RTLD_NOW | RTLD_LOCAL);
+            }
 #elif defined(__ANDROID__) || defined(__OHOS__)
-        g_vulkanLibrary = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
-#else
-        g_vulkanLibrary = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
-        if (g_vulkanLibrary == nullptr) {
             g_vulkanLibrary = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
-        }
+#else
+            g_vulkanLibrary = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+            if (g_vulkanLibrary == nullptr) {
+                g_vulkanLibrary = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+            }
 #endif
-        if (g_vulkanLibrary == nullptr) {
-            return false;
+            if (g_vulkanLibrary == nullptr) {
+                return false;
+            }
         }
 
 #if defined(_WIN32)
@@ -57,9 +63,17 @@ namespace sky::aurora {
         fn.vkGetInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(g_vulkanLibrary, "vkGetInstanceProcAddr"));
 #endif
         if (fn.vkGetInstanceProcAddr == nullptr) {
-            UnloadVulkanLibrary();
+            if (g_vulkanLibraryRefCount == 0) {
+#if defined(_WIN32)
+                FreeLibrary(static_cast<HMODULE>(g_vulkanLibrary));
+#else
+                dlclose(g_vulkanLibrary);
+#endif
+                g_vulkanLibrary = nullptr;
+            }
             return false;
         }
+        ++g_vulkanLibraryRefCount;
 
         // Load global-level functions via vkGetInstanceProcAddr(VK_NULL_HANDLE, ...)
         const auto gipa               = fn.vkGetInstanceProcAddr;
@@ -75,7 +89,11 @@ namespace sky::aurora {
 
     void UnloadVulkanLibrary()
     {
-        if (g_vulkanLibrary != nullptr) {
+        std::lock_guard lock(g_vulkanLibraryMutex);
+        if (g_vulkanLibrary == nullptr || g_vulkanLibraryRefCount == 0) {
+            return;
+        }
+        if (--g_vulkanLibraryRefCount == 0) {
 #if defined(_WIN32)
             FreeLibrary(static_cast<HMODULE>(g_vulkanLibrary));
 #else

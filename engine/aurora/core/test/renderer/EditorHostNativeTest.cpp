@@ -106,14 +106,18 @@ namespace {
         template <typename Predicate>
         bool Until(Predicate done, std::chrono::seconds timeout = 10s)
         {
-            const auto end = std::chrono::steady_clock::now() + timeout;
+            const auto start = std::chrono::steady_clock::now();
+            const auto end   = start + timeout;
             do {
                 bool quit = false;
                 Platform::Get()->PoolEvent(quit);
                 if (done())
                     return true;
                 editor.Tick(1.f / 60);
-                std::this_thread::sleep_for(2ms);
+                if (std::chrono::steady_clock::now() - start < 5ms)
+                    std::this_thread::yield();
+                else
+                    std::this_thread::sleep_for(1ms);
             } while (std::chrono::steady_clock::now() < end);
             // Cold shader compilation can finish the condition during the final Tick.
             return done();
@@ -129,6 +133,7 @@ namespace {
         Microsoft::WRL::ComPtr<ID3D12InfoQueue> debug;
         bool                                    failed = false;
     };
+    class EditorHostPickingTest : public EditorHostNativeTest {};
 } // namespace
 TEST_P(EditorHostNativeTest, B14SceneUiAndToolWindowRetireOnOneRenderer)
 {
@@ -270,15 +275,16 @@ TEST_P(EditorHostNativeTest, SelectionOutlineUsesSceneDepthAndClearsWithoutChang
     editor.Shutdown();
 }
 
-TEST_P(EditorHostNativeTest, StaticPickingUsesProductionSceneAndSharedSelection)
+TEST_P(EditorHostPickingTest, StaticPickingUsesProductionSceneAndSharedSelection)
 {
     CheckProductionPicking(false);
 }
 
-TEST_P(EditorHostNativeTest, TsaaPickingTokensAndGizmoGeometryStayUnjittered)
+TEST_P(EditorHostPickingTest, TsaaPickingTokensAndGizmoGeometryStayUnjittered)
 {
     CheckProductionPicking(true);
 }
+INSTANTIATE_TEST_SUITE_P(Backends, EditorHostPickingTest, testing::Values(0u, 2u));
 
 void EditorHostNativeTest::CheckProductionPicking(bool tsaa)
 {

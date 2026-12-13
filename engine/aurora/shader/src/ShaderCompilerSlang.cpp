@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstring>
 #include <filesystem>
@@ -470,7 +471,8 @@ namespace sky::aurora {
                                    ShaderTarget          target,
                                    ShaderStageFlagBit    stage,
                                    slang::IMetadata     *metadata,
-                                   std::string          &error)
+                                   std::string          &error,
+                                   bool                  includeEntryScope = false)
         {
             reflection.bindingModel = target == ShaderTarget::SPIRV ? ShaderBindingModel::VULKAN_DESCRIPTORS
                                       : target == ShaderTarget::MSL ? ShaderBindingModel::METAL_DIRECT_ARGUMENTS
@@ -552,7 +554,7 @@ namespace sky::aurora {
             for (uint32_t i = 0; i < layout->getParameterCount(); ++i)
                 if (!collect(layout->getParameterByIndex(i), globalScope, false))
                     return false;
-            if (metadata) {
+            if (metadata || includeEntryScope) {
                 auto *entry = layout->getEntryPointByIndex(0);
                 if (!entry)
                     return Fail(error, "Missing entry point target layout");
@@ -561,6 +563,598 @@ namespace sky::aurora {
                         return false;
             }
             reflection.complete = true;
+            return true;
+        }
+
+        bool GuidEquals(const SlangUUID &a, const SlangUUID &b)
+        {
+            return a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && std::memcmp(a.data4, b.data4, sizeof(a.data4)) == 0;
+        }
+
+        // Scoped rebindable file binding keeps cached ISession objects free of dangling ShaderFileSystem pointers.
+        struct ActiveFileBinding {
+            ShaderFileSystem         *files        = nullptr;
+            std::vector<std::string> *recordedDeps = nullptr;
+            std::vector<std::string> *missingDeps  = nullptr;
+        };
+
+        struct ScopedFileBinding {
+            std::shared_ptr<ActiveFileBinding> binding;
+
+            ScopedFileBinding(std::shared_ptr<ActiveFileBinding> target,
+                              ShaderFileSystem                  *files,
+                              std::vector<std::string>          *recordedDeps,
+                              std::vector<std::string>          *missingDeps)
+                : binding(std::move(target))
+            {
+                if (binding) {
+                    binding->files        = files;
+                    binding->recordedDeps = recordedDeps;
+                    binding->missingDeps  = missingDeps;
+                }
+            }
+
+            ~ScopedFileBinding()
+            {
+                if (binding) {
+                    binding->files        = nullptr;
+                    binding->recordedDeps = nullptr;
+                    binding->missingDeps  = nullptr;
+                }
+            }
+        };
+
+        class RebindableSlangFileSystem final : public ISlangFileSystem {
+        public:
+            explicit RebindableSlangFileSystem(std::shared_ptr<ActiveFileBinding> binding) : mBinding(std::move(binding))
+            {
+            }
+
+            SLANG_NO_THROW SlangResult SLANG_MCALL queryInterface(const SlangUUID &uuid, void **outObject) override
+            {
+                ISlangUnknown *intf = getInterface(uuid);
+                if (intf == nullptr) {
+                    return SLANG_E_NO_INTERFACE;
+                }
+                addRef();
+                *outObject = intf;
+                return SLANG_OK;
+            }
+
+            SLANG_NO_THROW uint32_t SLANG_MCALL addRef() override
+            {
+                return ++mRefCount;
+            }
+
+            SLANG_NO_THROW uint32_t SLANG_MCALL release() override
+            {
+                const uint32_t remaining = --mRefCount;
+                if (remaining == 0) {
+                    delete this;
+                    return 0;
+                }
+                return remaining;
+            }
+
+            SLANG_NO_THROW void *SLANG_MCALL castAs(const SlangUUID &uuid) override
+            {
+                return getInterface(uuid);
+            }
+
+            SLANG_NO_THROW SlangResult SLANG_MCALL loadFile(const char *path, ISlangBlob **outBlob) override
+            {
+                if (outBlob == nullptr) {
+                    return SLANG_E_INVALID_ARG;
+                }
+                if (!mBinding || mBinding->files == nullptr) {
+                    return SLANG_E_NOT_FOUND;
+                }
+                std::string content;
+                const char *logicalPath = path != nullptr ? path : "";
+                if (!mBinding->files->ReadFile(logicalPath, content)) {
+                    if (mBinding->missingDeps != nullptr && logicalPath[0] != '\0') {
+                        mBinding->missingDeps->emplace_back(logicalPath);
+                    }
+                    return SLANG_E_NOT_FOUND;
+                }
+                if (mBinding->recordedDeps != nullptr && logicalPath[0] != '\0') {
+                    mBinding->recordedDeps->emplace_back(logicalPath);
+                }
+                *outBlob = slang_createBlob(content.data(), content.size());
+                return *outBlob != nullptr ? SLANG_OK : SLANG_FAIL;
+            }
+
+        private:
+            ISlangUnknown *getInterface(const SlangUUID &uuid)
+            {
+                if (GuidEquals(uuid, ISlangUnknown::getTypeGuid()) || GuidEquals(uuid, ISlangCastable::getTypeGuid()) ||
+                    GuidEquals(uuid, ISlangFileSystem::getTypeGuid())) {
+                    return static_cast<ISlangFileSystem *>(this);
+                }
+                return nullptr;
+            }
+
+            std::shared_ptr<ActiveFileBinding> mBinding;
+            std::atomic<uint32_t>              mRefCount{1};
+        };
+
+        struct CachedSlangModule {
+            ShaderTarget                       target = ShaderTarget::SPIRV;
+            ShaderTargetEnvironment            environment;
+            std::string                        sourcePath;
+            uint64_t                           sourceHash = 0;
+            std::string                        source;
+            uint64_t                           variantHash = 0;
+            std::vector<ShaderVariantValue>    variants;
+            bool                               hasFileSystem = false;
+            std::vector<std::string>           includeRoots;
+            std::vector<ShaderSourceDepHash>   depHashes;
+            std::vector<std::string>           missingDeps;
+            std::shared_ptr<ActiveFileBinding> fileBinding;
+            Slang::ComPtr<slang::ISession>     session;
+            // Borrowed from session's module cache; valid for the lifetime of session.
+            slang::IModule                    *module  = nullptr;
+            uint64_t                           lastUse = 0;
+        };
+
+        struct SlangModuleCache {
+            static constexpr size_t        kMaxEntries = 16;
+            std::vector<CachedSlangModule> entries;
+            uint64_t                       clock = 0;
+        };
+
+        struct CachedBaselineFp {
+            ShaderTarget                     target = ShaderTarget::SPIRV;
+            ShaderTargetEnvironment          environment;
+            std::string                      sourcePath;
+            std::string                      entry;
+            ShaderStageFlagBit               stage       = ShaderStageFlagBit::VS;
+            uint64_t                         sourceHash  = 0;
+            std::string                      source;
+            uint64_t                         variantHash = 0;
+            std::vector<ShaderVariantValue>  variants;
+            bool                             hasFileSystem = false;
+            std::vector<std::string>         includeRoots;
+            std::vector<ShaderSourceDepHash> depHashes;
+            std::vector<std::string>         missingDeps;
+            uint64_t                         materialGroup2Fp = 0;
+            uint64_t                         lastUse          = 0;
+        };
+
+        struct BaselineFpCache {
+            static constexpr size_t       kMaxEntries = 128;
+            std::vector<CachedBaselineFp> entries;
+            uint64_t                      clock = 0;
+        };
+
+        // Deliberately leaked alongside gGlobalSession so COM sessions never tear down after slang.dll unloads.
+        SlangModuleCache *gModuleCache     = nullptr;
+        BaselineFpCache  *gBaselineFpCache = nullptr;
+
+        SlangModuleCache &GetModuleCache()
+        {
+            if (gModuleCache == nullptr) {
+                gModuleCache = new SlangModuleCache();
+            }
+            return *gModuleCache;
+        }
+
+        BaselineFpCache &GetBaselineFpCache()
+        {
+            if (gBaselineFpCache == nullptr) {
+                gBaselineFpCache = new BaselineFpCache();
+            }
+            return *gBaselineFpCache;
+        }
+
+        bool ValidateCachedDeps(ShaderFileSystem                       *activeFiles,
+                                const std::vector<ShaderSourceDepHash> &depHashes,
+                                const std::vector<std::string>         &missingDeps)
+        {
+            if (activeFiles == nullptr) {
+                return depHashes.empty() && missingDeps.empty();
+            }
+            for (const auto &dep : depHashes) {
+                uint64_t currentHash = 0;
+                if (!activeFiles->FileHash(dep.path, currentHash) || currentHash != dep.hash) {
+                    return false;
+                }
+            }
+            for (const auto &missing : missingDeps) {
+                uint64_t dummy = 0;
+                if (activeFiles->FileHash(missing, dummy)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        void CollectObservedDeps(ShaderFileSystem                 *activeFiles,
+                                 std::vector<std::string>         &observedDeps,
+                                 std::vector<std::string>         &missingDeps,
+                                 std::vector<ShaderSourceDepHash> &outDepHashes,
+                                 std::vector<std::string>         &outMissingDeps)
+        {
+            if (activeFiles == nullptr) {
+                return;
+            }
+            std::ranges::sort(observedDeps);
+            observedDeps.erase(std::unique(observedDeps.begin(), observedDeps.end()), observedDeps.end());
+            for (const auto &dep : observedDeps) {
+                uint64_t depHash = 0;
+                if (activeFiles->FileHash(dep, depHash)) {
+                    const auto existing = std::ranges::find(outDepHashes, dep, &ShaderSourceDepHash::path);
+                    if (existing == outDepHashes.end()) {
+                        outDepHashes.push_back({dep, depHash});
+                    } else {
+                        existing->hash = depHash;
+                    }
+                }
+            }
+            std::ranges::sort(outDepHashes, {}, &ShaderSourceDepHash::path);
+            std::ranges::sort(missingDeps);
+            missingDeps.erase(std::unique(missingDeps.begin(), missingDeps.end()), missingDeps.end());
+            for (const auto &missing : missingDeps) {
+                if (std::ranges::find(outDepHashes, missing, &ShaderSourceDepHash::path) != outDepHashes.end()) {
+                    continue;
+                }
+                if (std::ranges::find(outMissingDeps, missing) == outMissingDeps.end()) {
+                    outMissingDeps.push_back(missing);
+                }
+            }
+            std::ranges::sort(outMissingDeps);
+        }
+
+        uint64_t ComputeMaterialGroup2Fingerprint(const ShaderReflection &reflection)
+        {
+            ShaderReflection material;
+            for (const auto &resource : reflection.declarations) {
+                if (resource.set == 2) {
+                    auto copy   = resource;
+                    copy.stages = {};
+                    material.declarations.push_back(std::move(copy));
+                }
+            }
+            for (const auto &block : reflection.declaredBlocks) {
+                if (block.set == 2) {
+                    material.declaredBlocks.push_back(block);
+                }
+            }
+            return ShaderInterfaceFingerprint(material);
+        }
+
+        bool PrepareTargetEnvironment(const ShaderCompileDesc &desc, ShaderTargetEnvironment &environment, std::string &error)
+        {
+            environment = desc.environment == ShaderTargetEnvironment{} ? DefaultShaderEnvironment(desc.target) : desc.environment;
+            if (environment.target != desc.target || !NormalizeShaderEnvironment(environment, error))
+                return Fail(error, "Compile target and requested environment disagree");
+            if (environment.minimumVersion != DefaultShaderEnvironment(desc.target, environment.platform).minimumVersion ||
+                environment.requiredCapabilities || environment.codeFormat == ShaderCodeFormat::METALLIB)
+                return Fail(error, "Unsupported target capability or precompiled code request");
+            if (ToSlangTarget(desc.target) == SLANG_TARGET_UNKNOWN || ToSlangStage(desc.stage) == SLANG_STAGE_NONE || desc.entry.empty() ||
+                desc.source.empty())
+                return Fail(error, "Unsupported shader target, stage, or missing source entry");
+            return true;
+        }
+
+        bool VerifyBoundVariantSymbols(slang::IModule                          *module,
+                                       const std::vector<ShaderVariantBinding> *bindings,
+                                       const ShaderVariant                     *variant,
+                                       std::string                             &error)
+        {
+            if (bindings == nullptr) {
+                return true;
+            }
+            for (const auto &binding : *bindings) {
+                if (binding.symbol.empty())
+                    continue;
+                uint32_t expected = binding.defaultValue;
+                if (binding.lowering == ShaderVariantLowering::COMPILE && variant != nullptr)
+                    for (const auto &value : variant->entries)
+                        if (value.key.GetStr() == binding.key)
+                            expected = value.value;
+                bool verified = false;
+                for (auto *child : module->getModuleReflection()->getChildren()) {
+                    auto *variable = child->asVariable();
+                    if (!variable || !variable->getName() || binding.symbol != variable->getName())
+                        continue;
+                    Slang::ComPtr<slang::IBlob> value;
+                    uint32_t                    bits = 0;
+                    if (SLANG_FAILED(variable->getDefaultValueBlob(value.writeRef())) || !value || value->getBufferSize() != sizeof(bits))
+                        return Fail(error, "Selected variant cannot be reflected: " + binding.key);
+                    std::memcpy(&bits, value->getBufferPointer(), sizeof(bits));
+                    verified = bits == expected;
+                }
+                if (!verified)
+                    return Fail(error, "Selected variant is not represented by its source declaration: " + binding.key);
+            }
+            return true;
+        }
+
+        struct AcquiredSlangModule {
+            Slang::ComPtr<slang::ISession>     session;
+            slang::IModule                    *module = nullptr;
+            std::shared_ptr<ActiveFileBinding> fileBinding;
+            std::vector<ShaderSourceDepHash>   depHashes;
+            std::vector<std::string>           missingDeps;
+        };
+
+        // Caller must hold gCompilerMutex and have initialized gGlobalSession.
+        bool AcquireSlangModule(const ShaderCompileDesc               &desc,
+                                const ShaderTargetEnvironment         &environment,
+                                const std::vector<ShaderVariantValue> &variants,
+                                uint64_t                               variantHash,
+                                ShaderFileSystem                      *activeFiles,
+                                const std::vector<std::string>        &includePaths,
+                                AcquiredSlangModule                   &out,
+                                Slang::ComPtr<slang::IBlob>           &lastDiagnostics,
+                                std::string                           &error)
+        {
+            slang::SessionDesc sessionDesc{};
+            slang::TargetDesc  targetDesc{};
+            targetDesc.format  = ToSlangTarget(desc.target);
+            targetDesc.profile = gGlobalSession->findProfile(environment.profile.c_str());
+            if (targetDesc.profile == SLANG_PROFILE_UNKNOWN)
+                return Fail(error, "Unknown target profile");
+            sessionDesc.defaultMatrixLayoutMode =
+                environment.matrixLayout == ShaderMatrixLayout::ROW_MAJOR ? SLANG_MATRIX_LAYOUT_ROW_MAJOR : SLANG_MATRIX_LAYOUT_COLUMN_MAJOR;
+
+            std::vector<slang::CompilerOptionEntry> options;
+            slang::CompilerOptionEntry              lineOption{};
+            lineOption.name            = slang::CompilerOptionName::LineDirectiveMode;
+            lineOption.value.kind      = slang::CompilerOptionValueKind::Int;
+            lineOption.value.intValue0 = SLANG_LINE_DIRECTIVE_MODE_NONE;
+            options.push_back(lineOption);
+            bool optimizationSet = false;
+            for (const auto &option : environment.options) {
+                if (option.size() != 14 || option.compare(0, 13, "optimization=") || option[13] < '0' || option[13] > '3' || optimizationSet)
+                    return Fail(error, "Unsupported or conflicting target compiler option");
+                slang::CompilerOptionEntry optimization{};
+                optimization.name            = slang::CompilerOptionName::Optimization;
+                optimization.value.kind      = slang::CompilerOptionValueKind::Int;
+                optimization.value.intValue0 = option[13] - '0';
+                options.push_back(optimization);
+                optimizationSet = true;
+            }
+
+            const std::string sourcePath = desc.sourcePath.empty() ? std::string("spike.slang") : desc.sourcePath;
+            const uint64_t    sourceHash = HashString(desc.source);
+            const bool        hasFs      = activeFiles != nullptr;
+
+            auto &cache = GetModuleCache();
+            for (auto &entry : cache.entries) {
+                if (entry.target != desc.target || entry.environment != environment || entry.sourcePath != sourcePath ||
+                    entry.sourceHash != sourceHash || entry.variantHash != variantHash || entry.hasFileSystem != hasFs ||
+                    entry.includeRoots != includePaths || entry.variants != variants || entry.source != desc.source) {
+                    continue;
+                }
+                if (!ValidateCachedDeps(activeFiles, entry.depHashes, entry.missingDeps)) {
+                    continue;
+                }
+                entry.lastUse   = ++cache.clock;
+                out.session     = entry.session;
+                out.module      = entry.module;
+                out.fileBinding = entry.fileBinding;
+                out.depHashes   = entry.depHashes;
+                out.missingDeps = entry.missingDeps;
+                return true;
+            }
+
+            std::vector<std::string>                  macroValues;
+            std::vector<slang::PreprocessorMacroDesc> macros;
+            macros.push_back({"AURORA_TARGET_SPIRV", desc.target == ShaderTarget::SPIRV ? "1" : "0"});
+            macros.push_back({"AURORA_TARGET_MSL", desc.target == ShaderTarget::MSL ? "1" : "0"});
+            macros.push_back({"AURORA_TARGET_DXIL", desc.target == ShaderTarget::DXIL ? "1" : "0"});
+            macroValues.reserve(variants.size());
+            for (const auto &entry : variants) {
+                macroValues.push_back(entry.type == ShaderVariantType::INT32 ? std::to_string(std::bit_cast<int32_t>(entry.value))
+                                                                             : std::to_string(entry.value));
+                macros.push_back({entry.name.c_str(), macroValues.back().c_str()});
+            }
+            sessionDesc.preprocessorMacros      = macros.empty() ? nullptr : macros.data();
+            sessionDesc.preprocessorMacroCount  = static_cast<SlangInt>(macros.size());
+            targetDesc.compilerOptionEntries    = options.data();
+            targetDesc.compilerOptionEntryCount = static_cast<uint32_t>(options.size());
+            sessionDesc.targets                 = &targetDesc;
+            sessionDesc.targetCount             = 1;
+
+            std::vector<const char *>          includeRoots;
+            std::shared_ptr<ActiveFileBinding> fileBinding;
+            Slang::ComPtr<ISlangFileSystem>    slangFileSystem;
+            if (hasFs) {
+                includeRoots.reserve(includePaths.size());
+                for (const auto &path : includePaths) {
+                    includeRoots.push_back(path.c_str());
+                }
+                fileBinding = std::make_shared<ActiveFileBinding>();
+                slangFileSystem.attach(new RebindableSlangFileSystem(fileBinding));
+                sessionDesc.searchPaths     = includeRoots.data();
+                sessionDesc.searchPathCount = static_cast<SlangInt>(includeRoots.size());
+            }
+            sessionDesc.fileSystem = slangFileSystem.get();
+
+            Slang::ComPtr<slang::ISession> session;
+            if (!SLANG_SUCCEEDED(gGlobalSession->createSession(sessionDesc, session.writeRef()))) {
+                error = "createSession failed";
+                return false;
+            }
+
+            std::vector<std::string> observedDeps;
+            std::vector<std::string> missingDeps;
+            slang::IModule          *module = nullptr;
+            {
+                ScopedFileBinding fileGuard(fileBinding, activeFiles, &observedDeps, &missingDeps);
+                // The session's module cache owns the returned module; a ComPtr would release a cache reference.
+                module = session->loadModuleFromSourceString("shader", sourcePath.c_str(), desc.source.c_str(), lastDiagnostics.writeRef());
+            }
+            if (lastDiagnostics != nullptr) {
+                error = static_cast<const char *>(lastDiagnostics->getBufferPointer());
+            }
+            if (module == nullptr) {
+                return false;
+            }
+
+            std::vector<ShaderSourceDepHash> depHashes;
+            std::vector<std::string>         cleanMissingDeps;
+            CollectObservedDeps(activeFiles, observedDeps, missingDeps, depHashes, cleanMissingDeps);
+
+            CachedSlangModule cached;
+            cached.target        = desc.target;
+            cached.environment   = environment;
+            cached.sourcePath    = sourcePath;
+            cached.sourceHash    = sourceHash;
+            cached.source        = desc.source;
+            cached.variantHash   = variantHash;
+            cached.variants      = variants;
+            cached.hasFileSystem = hasFs;
+            cached.includeRoots  = includePaths;
+            cached.depHashes     = depHashes;
+            cached.missingDeps   = cleanMissingDeps;
+            cached.fileBinding   = fileBinding;
+            cached.session       = session;
+            cached.module        = module;
+            cached.lastUse       = ++cache.clock;
+            if (cache.entries.size() < SlangModuleCache::kMaxEntries) {
+                cache.entries.push_back(std::move(cached));
+            } else {
+                const auto victim = std::ranges::min_element(cache.entries, {}, &CachedSlangModule::lastUse);
+                *victim           = std::move(cached);
+            }
+
+            out.session     = std::move(session);
+            out.module      = module;
+            out.fileBinding = std::move(fileBinding);
+            out.depHashes   = std::move(depHashes);
+            out.missingDeps = std::move(cleanMissingDeps);
+            return true;
+        }
+
+        bool ReflectBaselineMaterialFingerprint(const ShaderCompilerSlang               &compiler,
+                                                const ShaderCompileDesc                 &desc,
+                                                const std::vector<ShaderVariantBinding> *bindings,
+                                                uint64_t                                &outFingerprint,
+                                                std::string                             &error)
+        {
+            error.clear();
+            auto baselineDesc        = desc;
+            baselineDesc.variant     = nullptr;
+            baselineDesc.variantHash = 0;
+
+            const auto producer = compiler.GetProducerIdentity(baselineDesc.target);
+            if (producer.compiler.empty() || producer.version.empty())
+                return Fail(error, "Shader target compiler identity is unavailable; DXIL requires the deployed DXC and DXIL libraries");
+            std::lock_guard compilerLock(gCompilerMutex);
+
+            ShaderTargetEnvironment environment;
+            if (!PrepareTargetEnvironment(baselineDesc, environment, error))
+                return false;
+            std::vector<ShaderVariantValue> baselineVariants;
+            if (baselineDesc.schema &&
+                !CanonicalShaderVariants(nullptr, *baselineDesc.schema, baselineDesc.target, baselineVariants, &error, bindings))
+                return false;
+            const uint64_t variantHash = HashShaderVariants(baselineVariants);
+
+            const auto sourceSnapshot = baselineDesc.fileSystem != nullptr && baselineDesc.fileSystem->IsBundlePath(baselineDesc.sourcePath)
+                                            ? baselineDesc.fileSystem->Snapshot(baselineDesc.sourcePath)
+                                            : nullptr;
+            ShaderFileSystem        *activeFiles = baselineDesc.fileSystem != nullptr
+                                                       ? (sourceSnapshot ? sourceSnapshot.get() : baselineDesc.fileSystem)
+                                                       : nullptr;
+            std::vector<std::string> includePaths;
+            if (activeFiles != nullptr) {
+                includePaths = activeFiles->IncludeRoots();
+            }
+
+            const std::string sourcePath = baselineDesc.sourcePath.empty() ? std::string("spike.slang") : baselineDesc.sourcePath;
+            const uint64_t    sourceHash = HashString(baselineDesc.source);
+            const bool        hasFs      = activeFiles != nullptr;
+
+            auto &fpCache = GetBaselineFpCache();
+            for (auto &entry : fpCache.entries) {
+                if (entry.target != baselineDesc.target || entry.environment != environment || entry.sourcePath != sourcePath ||
+                    entry.entry != baselineDesc.entry || entry.stage != baselineDesc.stage || entry.sourceHash != sourceHash ||
+                    entry.variantHash != variantHash || entry.hasFileSystem != hasFs || entry.includeRoots != includePaths ||
+                    entry.variants != baselineVariants || entry.source != baselineDesc.source) {
+                    continue;
+                }
+                if (!ValidateCachedDeps(activeFiles, entry.depHashes, entry.missingDeps)) {
+                    continue;
+                }
+                entry.lastUse  = ++fpCache.clock;
+                outFingerprint = entry.materialGroup2Fp;
+                return true;
+            }
+
+            Slang::ComPtr<slang::IBlob> lastDiagnostics;
+            AcquiredSlangModule         acquired;
+            if (!AcquireSlangModule(baselineDesc, environment, baselineVariants, variantHash, activeFiles, includePaths, acquired, lastDiagnostics,
+                                    error)) {
+                if (error.empty() && lastDiagnostics != nullptr)
+                    error = static_cast<const char *>(lastDiagnostics->getBufferPointer());
+                return false;
+            }
+
+            std::vector<std::string> postObservedDeps;
+            std::vector<std::string> postMissingDeps;
+            ScopedFileBinding        postGuard(acquired.fileBinding, activeFiles, &postObservedDeps, &postMissingDeps);
+
+            if (!VerifyBoundVariantSymbols(acquired.module, bindings, nullptr, error))
+                return false;
+
+            Slang::ComPtr<slang::IEntryPoint> entryPoint;
+            if (!SLANG_SUCCEEDED(acquired.module->findAndCheckEntryPoint(baselineDesc.entry.c_str(), ToSlangStage(baselineDesc.stage),
+                                                                         entryPoint.writeRef(), lastDiagnostics.writeRef()))) {
+                error = lastDiagnostics ? static_cast<const char *>(lastDiagnostics->getBufferPointer()) : "Baseline entry point check failed";
+                return false;
+            }
+
+            std::array<slang::IComponentType *, 2> components = {acquired.module, entryPoint.get()};
+            Slang::ComPtr<slang::IComponentType>   composed;
+            if (!SLANG_SUCCEEDED(acquired.session->createCompositeComponentType(components.data(), components.size(), composed.writeRef(),
+                                                                                lastDiagnostics.writeRef()))) {
+                error = lastDiagnostics ? static_cast<const char *>(lastDiagnostics->getBufferPointer()) : "Baseline compose failed";
+                return false;
+            }
+
+            Slang::ComPtr<slang::IComponentType> linked;
+            if (!SLANG_SUCCEEDED(composed->link(linked.writeRef(), lastDiagnostics.writeRef()))) {
+                error = lastDiagnostics ? static_cast<const char *>(lastDiagnostics->getBufferPointer()) : "Baseline link failed";
+                return false;
+            }
+
+            auto *layout = linked->getLayout(0, lastDiagnostics.writeRef());
+            if (!layout || layout->getEntryPointCount() != 1)
+                return Fail(error, "Missing or ambiguous target entry reflection");
+
+            ShaderReflection baselineReflection;
+            if (!CollectSlangResources(layout, baselineReflection, baselineDesc.target, baselineDesc.stage, nullptr, error, true))
+                return false;
+
+            outFingerprint = ComputeMaterialGroup2Fingerprint(baselineReflection);
+            CollectObservedDeps(activeFiles, postObservedDeps, postMissingDeps, acquired.depHashes, acquired.missingDeps);
+
+            CachedBaselineFp cached;
+            cached.target           = baselineDesc.target;
+            cached.environment      = environment;
+            cached.sourcePath       = sourcePath;
+            cached.entry            = baselineDesc.entry;
+            cached.stage            = baselineDesc.stage;
+            cached.sourceHash       = sourceHash;
+            cached.source           = baselineDesc.source;
+            cached.variantHash      = variantHash;
+            cached.variants         = std::move(baselineVariants);
+            cached.hasFileSystem    = hasFs;
+            cached.includeRoots     = includePaths;
+            cached.depHashes        = std::move(acquired.depHashes);
+            cached.missingDeps      = std::move(acquired.missingDeps);
+            cached.materialGroup2Fp = outFingerprint;
+            cached.lastUse          = ++fpCache.clock;
+            if (fpCache.entries.size() < BaselineFpCache::kMaxEntries) {
+                fpCache.entries.push_back(std::move(cached));
+            } else {
+                const auto victim = std::ranges::min_element(fpCache.entries, {}, &CachedBaselineFp::lastUse);
+                *victim           = std::move(cached);
+            }
             return true;
         }
 
@@ -645,6 +1239,29 @@ namespace sky::aurora {
 
     bool ShaderCompilerSlang::InspectVariants(const ShaderCompileDesc &desc, std::vector<ShaderVariantBinding> &bindings, std::string &error)
     {
+        if (desc.schema && std::ranges::all_of(desc.schema->entries, [](const auto &entry) { return entry.symbol.Empty(); })) {
+            if (!InitGlobalSession()) {
+                error = "createGlobalSession failed";
+                return false;
+            }
+            const auto producer = GetProducerIdentity(desc.target);
+            if (producer.compiler.empty() || producer.version.empty())
+                return Fail(error, "Shader target compiler identity is unavailable; DXIL requires the deployed DXC and DXIL libraries");
+            ShaderTargetEnvironment environment;
+            if (!PrepareTargetEnvironment(desc, environment, error))
+                return false;
+            std::vector<ShaderVariantValue> variants;
+            if (!CanonicalShaderVariants(desc.variant, *desc.schema, desc.target, variants, &error, nullptr))
+                return false;
+            std::vector<ShaderVariantBinding> resolved;
+            resolved.reserve(desc.schema->entries.size());
+            for (const auto &entry : desc.schema->entries) {
+                resolved.push_back({std::string(entry.key.GetStr()), {}, entry.type, ShaderVariantLowering::COMPILE, 0, entry.defaultValue});
+            }
+            std::sort(resolved.begin(), resolved.end(), [](const auto &a, const auto &b) { return a.key < b.key; });
+            bindings = std::move(resolved);
+            return true;
+        }
         ShaderCompileResult inspected;
         if (!CompileImpl(desc, inspected, nullptr, true)) {
             error = inspected.errorInfo;
@@ -685,25 +1302,13 @@ namespace sky::aurora {
                                   (mapping == bindings.end() || mapping->lowering == ShaderVariantLowering::COMPILE));
             }
         if (probe) {
-            auto baselineDesc        = desc;
-            baselineDesc.variant     = nullptr;
-            baselineDesc.variantHash = 0;
-            ShaderCompileResult baseline;
-            if (!CompileImpl(baselineDesc, baseline, &bindings, false)) {
-                result.errorInfo = "Variant baseline declarations are invalid: " + baseline.errorInfo;
+            uint64_t    baselineFp = 0;
+            std::string baselineError;
+            if (!ReflectBaselineMaterialFingerprint(*this, desc, &bindings, baselineFp, baselineError)) {
+                result.errorInfo = "Variant baseline declarations are invalid: " + baselineError;
                 return false;
             }
-            const auto materialInterface = [](const ShaderReflection &reflection) {
-                ShaderReflection material;
-                for (const auto &resource : reflection.declarations)
-                    if (resource.set == 2)
-                        material.declarations.push_back(resource);
-                for (const auto &block : reflection.declaredBlocks)
-                    if (block.set == 2)
-                        material.declaredBlocks.push_back(block);
-                return ShaderInterfaceFingerprint(material);
-            };
-            if (materialInterface(candidate.reflection) != materialInterface(baseline.reflection)) {
+            if (ComputeMaterialGroup2Fingerprint(candidate.reflection) != baselineFp) {
                 result.errorInfo = "Material Group 2 declarations or ABI change with the selected variant; keep declarations stable";
                 return false;
             }
@@ -729,23 +1334,9 @@ namespace sky::aurora {
                 return Fail(candidate.errorInfo, "Shader target compiler identity is unavailable; DXIL requires the deployed DXC and DXIL libraries");
             std::lock_guard compilerLock(gCompilerMutex);
 
-            auto environment = desc.environment == ShaderTargetEnvironment{} ? DefaultShaderEnvironment(desc.target) : desc.environment;
-            if (environment.target != desc.target || !NormalizeShaderEnvironment(environment, candidate.errorInfo))
-                return Fail(candidate.errorInfo, "Compile target and requested environment disagree");
-            if (environment.minimumVersion != DefaultShaderEnvironment(desc.target, environment.platform).minimumVersion ||
-                environment.requiredCapabilities || environment.codeFormat == ShaderCodeFormat::METALLIB)
-                return Fail(candidate.errorInfo, "Unsupported target capability or precompiled code request");
-            const auto slangTarget = ToSlangTarget(desc.target);
-            if (slangTarget == SLANG_TARGET_UNKNOWN || ToSlangStage(desc.stage) == SLANG_STAGE_NONE || desc.entry.empty() || desc.source.empty())
-                return Fail(candidate.errorInfo, "Unsupported shader target, stage, or missing source entry");
-            slang::SessionDesc sessionDesc{};
-            slang::TargetDesc  targetDesc{};
-            targetDesc.format  = slangTarget;
-            targetDesc.profile = gGlobalSession->findProfile(environment.profile.c_str());
-            if (targetDesc.profile == SLANG_PROFILE_UNKNOWN)
-                return Fail(candidate.errorInfo, "Unknown target profile");
-            sessionDesc.defaultMatrixLayoutMode =
-                environment.matrixLayout == ShaderMatrixLayout::ROW_MAJOR ? SLANG_MATRIX_LAYOUT_ROW_MAJOR : SLANG_MATRIX_LAYOUT_COLUMN_MAJOR;
+            ShaderTargetEnvironment environment;
+            if (!PrepareTargetEnvironment(desc, environment, candidate.errorInfo))
+                return false;
 
             std::vector<ShaderVariantValue> variants;
             if (desc.schema) {
@@ -773,77 +1364,26 @@ namespace sky::aurora {
             const auto variantHash = HashShaderVariants(variants);
             if (!inspect && desc.variantHash && desc.variantHash != variantHash)
                 return Fail(candidate.errorInfo, "Compile variant fingerprint does not match effective macros");
-            std::vector<std::string>                  macroValues;
-            std::vector<slang::PreprocessorMacroDesc> macros;
-            macros.push_back({"AURORA_TARGET_SPIRV", desc.target == ShaderTarget::SPIRV ? "1" : "0"});
-            macros.push_back({"AURORA_TARGET_MSL", desc.target == ShaderTarget::MSL ? "1" : "0"});
-            macros.push_back({"AURORA_TARGET_DXIL", desc.target == ShaderTarget::DXIL ? "1" : "0"});
-            macroValues.reserve(variants.size());
-            for (const auto &entry : variants) {
-                macroValues.push_back(entry.type == ShaderVariantType::INT32 ? std::to_string(std::bit_cast<int32_t>(entry.value))
-                                                                                              : std::to_string(entry.value));
-                macros.push_back({entry.name.c_str(), macroValues.back().c_str()});
-            }
-            sessionDesc.preprocessorMacros     = macros.empty() ? nullptr : macros.data();
-            sessionDesc.preprocessorMacroCount = static_cast<SlangInt>(macros.size());
-
-            std::vector<slang::CompilerOptionEntry> options;
-            slang::CompilerOptionEntry              lineOption{};
-            lineOption.name            = slang::CompilerOptionName::LineDirectiveMode;
-            lineOption.value.kind      = slang::CompilerOptionValueKind::Int;
-            lineOption.value.intValue0 = SLANG_LINE_DIRECTIVE_MODE_NONE;
-            options.push_back(lineOption);
-            bool optimizationSet = false;
-            for (const auto &option : environment.options) {
-                if (option.size() != 14 || option.compare(0, 13, "optimization=") || option[13] < '0' || option[13] > '3' || optimizationSet)
-                    return Fail(candidate.errorInfo, "Unsupported or conflicting target compiler option");
-                slang::CompilerOptionEntry optimization{};
-                optimization.name            = slang::CompilerOptionName::Optimization;
-                optimization.value.kind      = slang::CompilerOptionValueKind::Int;
-                optimization.value.intValue0 = option[13] - '0';
-                options.push_back(optimization);
-                optimizationSet = true;
-            }
-            targetDesc.compilerOptionEntries    = options.data();
-            targetDesc.compilerOptionEntryCount = static_cast<uint32_t>(options.size());
-            sessionDesc.targets                 = &targetDesc;
-            sessionDesc.targetCount             = 1;
             // Angle includes need an explicit root; ShaderFileSystem resolves logical paths.
             const auto sourceSnapshot =
                 desc.fileSystem != nullptr && desc.fileSystem->IsBundlePath(desc.sourcePath) ? desc.fileSystem->Snapshot(desc.sourcePath) : nullptr;
-            std::vector<std::string>        includePaths;
-            std::vector<const char *>       includeRoots;
-            std::vector<std::string>        observedDeps;
-            Slang::ComPtr<ISlangFileSystem> slangFileSystem;
-            ShaderFileSystem               *activeFiles = nullptr;
-            if (desc.fileSystem != nullptr) {
-                activeFiles  = sourceSnapshot ? sourceSnapshot.get() : desc.fileSystem;
+            ShaderFileSystem        *activeFiles = desc.fileSystem != nullptr ? (sourceSnapshot ? sourceSnapshot.get() : desc.fileSystem) : nullptr;
+            std::vector<std::string> includePaths;
+            if (activeFiles != nullptr) {
                 includePaths = activeFiles->IncludeRoots();
-                for (const auto &path : includePaths) {
-                    includeRoots.push_back(path.c_str());
-                }
-                slangFileSystem.attach(CreateSlangFileSystem(activeFiles, inspect ? nullptr : &observedDeps));
-                sessionDesc.searchPaths     = includeRoots.data();
-                sessionDesc.searchPathCount = static_cast<SlangInt>(includeRoots.size());
-            }
-            sessionDesc.fileSystem = slangFileSystem.get();
-            Slang::ComPtr<slang::ISession> session;
-            if (!SLANG_SUCCEEDED(gGlobalSession->createSession(sessionDesc, session.writeRef()))) {
-                candidate.errorInfo = "createSession failed";
-                return false;
             }
 
-            auto             &diagnostics = lastDiagnostics;
-            const std::string sourcePath  = desc.sourcePath.empty() ? std::string("spike.slang") : desc.sourcePath;
-            // The session's module cache owns the returned module; a ComPtr would
-            // release a cache reference and corrupt session teardown.
-            slang::IModule *module = session->loadModuleFromSourceString("shader", sourcePath.c_str(), desc.source.c_str(), diagnostics.writeRef());
-            if (diagnostics != nullptr) {
-                candidate.errorInfo = static_cast<const char *>(diagnostics->getBufferPointer());
-            }
-            if (module == nullptr) {
+            AcquiredSlangModule acquired;
+            if (!AcquireSlangModule(desc, environment, variants, variantHash, activeFiles, includePaths, acquired, lastDiagnostics,
+                                    candidate.errorInfo)) {
                 return false;
             }
+            auto                    &diagnostics = lastDiagnostics;
+            auto                    &session     = acquired.session;
+            slang::IModule          *module      = acquired.module;
+            std::vector<std::string> postObservedDeps;
+            std::vector<std::string> postMissingDeps;
+            ScopedFileBinding        postGuard(acquired.fileBinding, activeFiles, &postObservedDeps, &postMissingDeps);
 
             if (inspect) {
                 auto *declarations = module->getModuleReflection();
@@ -918,29 +1458,8 @@ namespace sky::aurora {
             }
             if (bindings) {
                 candidate.variantBindings = *bindings;
-                for (const auto &binding : *bindings) {
-                    if (binding.symbol.empty())
-                        continue;
-                    uint32_t expected = binding.defaultValue;
-                    if (binding.lowering == ShaderVariantLowering::COMPILE && desc.variant)
-                        for (const auto &value : desc.variant->entries)
-                            if (value.key.GetStr() == binding.key)
-                                expected = value.value;
-                    bool verified = false;
-                    for (auto *child : module->getModuleReflection()->getChildren()) {
-                        auto *variable = child->asVariable();
-                        if (!variable || !variable->getName() || binding.symbol != variable->getName())
-                            continue;
-                        Slang::ComPtr<slang::IBlob> value;
-                        uint32_t                    bits = 0;
-                        if (SLANG_FAILED(variable->getDefaultValueBlob(value.writeRef())) || !value || value->getBufferSize() != sizeof(bits))
-                            return Fail(candidate.errorInfo, "Selected variant cannot be reflected: " + binding.key);
-                        std::memcpy(&bits, value->getBufferPointer(), sizeof(bits));
-                        verified = bits == expected;
-                    }
-                    if (!verified)
-                        return Fail(candidate.errorInfo, "Selected variant is not represented by its source declaration: " + binding.key);
-                }
+                if (!VerifyBoundVariantSymbols(module, bindings, desc.variant, candidate.errorInfo))
+                    return false;
             }
 
             Slang::ComPtr<slang::IEntryPoint> entryPoint;
@@ -1034,17 +1553,8 @@ namespace sky::aurora {
             if (!SealShaderArtifact(candidate, candidate.errorInfo))
                 return false;
 
-            if (activeFiles != nullptr && !observedDeps.empty()) {
-                std::ranges::sort(observedDeps);
-                observedDeps.erase(std::unique(observedDeps.begin(), observedDeps.end()), observedDeps.end());
-                candidate.depHashes.reserve(observedDeps.size());
-                for (const auto &dep : observedDeps) {
-                    uint64_t depHash = 0;
-                    if (activeFiles->FileHash(dep, depHash)) {
-                        candidate.depHashes.push_back({dep, depHash});
-                    }
-                }
-            }
+            CollectObservedDeps(activeFiles, postObservedDeps, postMissingDeps, acquired.depHashes, acquired.missingDeps);
+            candidate.depHashes = std::move(acquired.depHashes);
 
             return true;
         }();

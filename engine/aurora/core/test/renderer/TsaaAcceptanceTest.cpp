@@ -360,8 +360,19 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
     protected:
         void SetUp() override
         {
+            const std::string_view testName = testing::UnitTest::GetInstance()->current_test_info()->name();
+            if (testName.starts_with("Performance/")) {
+                const char *perf = std::getenv("SKY_TSAA_PERFORMANCE");
+                if (!perf || std::string_view(perf) != "1")
+                    GTEST_SKIP() << "Set SKY_TSAA_PERFORMANCE=1 for the explicit native benchmark";
+            } else if (testName.starts_with("LongStress/")) {
+                const char *durationText = std::getenv("SKY_TSAA_STRESS_SECONDS");
+                if (!durationText || std::strtoull(durationText, nullptr, 10) == 0)
+                    GTEST_SKIP() << "Set SKY_TSAA_STRESS_SECONDS; >=1800 seconds is required for long-stress acceptance";
+            }
             previousCompiler = ShaderCompilerFactory::Get().GetCompiler();
             ShaderCompilerFactory::Get().Register(&compiler);
+            compilerRegistered           = true;
             info.backend                 = GetParam() == 2 ? API::DX12 : API::VULKAN;
             info.vulkan.dynamicRendering = GetParam() != 1;
             info.encodeWorkers           = 3;
@@ -373,7 +384,7 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
             info.descriptorSets          = 4096;
             info.gpuProfiling            = true;
             // Validation stays enabled for quality/stress; timestamp benchmarks opt out before creation.
-            info.enableValidation = !std::string_view(testing::UnitTest::GetInstance()->current_test_info()->name()).starts_with("Performance/");
+            info.enableValidation = !testName.starts_with("Performance/");
             if (!info.enableValidation)
                 info.transientPoolBytes = 512ull * 1024 * 1024;
             provider     = CreateRendererProvider();
@@ -402,7 +413,10 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
             StopValidation();
             validationQueue.Reset();
             memoryAdapter.Reset();
-            ShaderCompilerFactory::Get().Register(previousCompiler);
+            if (compilerRegistered) {
+                ShaderCompilerFactory::Get().Register(previousCompiler);
+                compilerRegistered = false;
+            }
             Instance::Destroy();
         }
         bool Directory(const char *name)
@@ -604,14 +618,18 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
         template <class Predicate>
         bool Wait(Predicate predicate, std::chrono::steady_clock::duration timeout = 60s)
         {
-            const auto deadline = std::chrono::steady_clock::now() + timeout;
+            const auto start    = std::chrono::steady_clock::now();
+            const auto deadline = start + timeout;
             do {
                 Pump();
                 if (predicate())
                     return true;
                 if (stopped)
                     return false;
-                std::this_thread::sleep_for(1ms);
+                if (std::chrono::steady_clock::now() - start < 5ms)
+                    std::this_thread::yield();
+                else
+                    std::this_thread::sleep_for(1ms);
             } while (std::chrono::steady_clock::now() < deadline);
             return false;
         }
@@ -926,7 +944,8 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
         std::unique_ptr<IRendererProvider>       provider;
         std::unique_ptr<IRenderer>               renderer;
         ShaderCompilerSlang                      compiler;
-        IShaderCompiler                         *previousCompiler = nullptr;
+        IShaderCompiler                         *previousCompiler   = nullptr;
+        bool                                     compilerRegistered = false;
         std::shared_ptr<ShaderFileSystem>        files;
         std::filesystem::path                    root, directory;
         std::string                              backend;
@@ -950,6 +969,7 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
         uint64_t                                 sequence = 0, completedCount = 0, lastCompletedSequence = 0, failures = 0;
         bool                                     stopped = false, hdrReference = false;
     };
+    class TsaaAcceptanceDx12 : public TsaaAcceptance {};
 } // namespace
 
 TEST(TsaaAcceptanceValidation, FiltersMustPreserveEveryDiagnosticSeverity)
@@ -992,7 +1012,7 @@ TEST(TsaaAcceptanceValidation, FiltersMustPreserveEveryDiagnosticSeverity)
     }
 }
 
-TEST_P(TsaaAcceptance, ValidationCallbackSurvivesQueueOverflowAndFiltering)
+TEST_P(TsaaAcceptanceDx12, ValidationCallbackSurvivesQueueOverflowAndFiltering)
 {
     if (GetParam() != 2)
         GTEST_SKIP() << "D3D12 InfoQueue callback test";
@@ -1054,10 +1074,42 @@ TEST_P(TsaaAcceptance, ValidationCallbackSurvivesQueueOverflowAndFiltering)
 
 TEST_P(TsaaAcceptance, Quality)
 {
-    ASSERT_TRUE(Directory("quality"));
+    const char *fullQuality = std::getenv("SKY_TSAA_QUALITY");
+    const bool  exportFull  = fullQuality && std::string_view(fullQuality) == "1";
     const std::array<Extent2D, 3> sizes{
         {{qualityWidth, qualityHeight}, {qualityWidth, qualityHeight}, {qualityWidth * referenceScale, qualityHeight * referenceScale}}};
     ASSERT_TRUE(Initialize(sizes, true));
+    if (!exportFull) {
+        // Default fast CI smoke: verifies GPU profiling intervals, 3-viewport readback, and statistics without writing 1,728 PPM files.
+        constexpr uint32_t smokeWarm = 2, smokeMeasured = 2;
+        for (const uint32_t scenario : {0u, 5u}) {
+            for (uint32_t frame = 0; frame < smokeWarm + smokeMeasured; ++frame) {
+                auto           packet    = Packet();
+                const uint32_t animFrame = frame < smokeWarm ? frame : (warmFrames + frame - smokeWarm);
+                Animate(*packet, scenario, animFrame, frame == 0);
+                Settings(*packet, true, frame >= smokeWarm, true, frame >= smokeWarm);
+                AcceptanceFrame result;
+                ASSERT_TRUE(Run(std::move(packet), result));
+                for (const auto *label : {"test.tsaa.reference.hdr-box", "test.tsaa.reference.tonemap"})
+                    ASSERT_EQ(std::ranges::count_if(result.profile.intervals, [label](const auto &interval) { return interval.label == label; }), 1);
+                if (frame < smokeWarm)
+                    continue;
+                ASSERT_EQ(result.images.size(), 3u);
+                ASSERT_EQ(result.statistics.size(), 1u);
+                EXPECT_EQ(result.statistics.front().view, (ViewId{1, 1}));
+                if (scenario == 5 && frame == smokeWarm)
+                    EXPECT_EQ(result.statistics.front().channelSums[1], 0u);
+                for (uint32_t view : {0u, 1u, referenceViewport.index}) {
+                    const auto found = std::ranges::find_if(result.images, [view](const auto &image) { return image.viewport == ViewportId{view, 1}; });
+                    ASSERT_NE(found, result.images.end());
+                    ASSERT_EQ(found->extent.width, qualityWidth);
+                    ASSERT_EQ(found->extent.height, qualityHeight);
+                }
+            }
+        }
+        return;
+    }
+    ASSERT_TRUE(Directory("quality"));
     std::ofstream manifest(directory / "frames.csv"), statistics(directory / "statistics.csv");
     ASSERT_TRUE(manifest && statistics);
     manifest << "scenario,frame,sequence,none,tsaa,reference\n";
@@ -1351,3 +1403,4 @@ TEST_P(TsaaAcceptance, TransientBudgetConfigurationAndSessionRestart)
 }
 
 INSTANTIATE_TEST_SUITE_P(Windows, TsaaAcceptance, testing::Values(0u, 1u, 2u));
+INSTANTIATE_TEST_SUITE_P(WindowsDx12, TsaaAcceptanceDx12, testing::Values(2u));

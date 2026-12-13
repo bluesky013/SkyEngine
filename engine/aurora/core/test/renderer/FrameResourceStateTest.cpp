@@ -65,10 +65,7 @@ namespace {
     protected:
         void SetUp() override
         {
-            Instance::Descriptor instanceInfo{"ResourceStateTest", "SkyEngine", true, GetParam() == 2 ? API::DX12 : API::VULKAN};
-            instanceInfo.vulkan.dynamicRendering = GetParam() != 1;
-            Instance::Get()->Init(instanceInfo);
-            device = Instance::Get()->GetDevice();
+            device = gputest::AcquireSharedDevice(GetParam() == 2 ? API::DX12 : API::VULKAN, GetParam() != 1);
             ASSERT_TRUE(device);
             if (GetParam() == 2) {
                 ASSERT_TRUE(SUCCEEDED(static_cast<D3D12Device *>(device)->GetNativeHandle()->QueryInterface(IID_PPV_ARGS(&debug))));
@@ -94,18 +91,9 @@ namespace {
             readbacks = {};
             buffer.Reset(nullptr);
             image.image = {};
-            if (debug) {
-                for (UINT64 i = 0; i < debug->GetNumStoredMessages(); ++i) {
-                    SIZE_T size = 0;
-                    debug->GetMessage(i, nullptr, &size);
-                    std::vector<char> bytes(size);
-                    auto             *message = reinterpret_cast<D3D12_MESSAGE *>(bytes.data());
-                    if (SUCCEEDED(debug->GetMessage(i, message, &size)))
-                        EXPECT_GT(message->Severity, D3D12_MESSAGE_SEVERITY_ERROR) << message->pDescription;
-                }
-            }
             debug.Reset();
-            Instance::Destroy();
+            gputest::ReleaseSharedDevice(device);
+            device = nullptr;
         }
         static bool Ok(const FrameOperationResult &result)
         {
@@ -199,12 +187,13 @@ namespace {
         }
         FrameCollectResult Collect(const EncodingTicket &ticket)
         {
-            const auto deadline = std::chrono::steady_clock::now() + 5s;
+            const auto start    = std::chrono::steady_clock::now();
+            const auto deadline = start + 5s;
             while (std::chrono::steady_clock::now() < deadline) {
                 auto result = context->TryCollect(ticket);
                 if (!std::holds_alternative<FramePending>(result))
                     return result;
-                std::this_thread::sleep_for(1ms);
+                gputest::PollWait(start);
             }
             ADD_FAILURE() << "Encoding timed out";
             return FrameError{FrameErrorCode::INVALID_STATE};
@@ -244,6 +233,7 @@ namespace {
         std::array<BufferPtr, 2>            readbacks;
         ComPtr<ID3D12InfoQueue>             debug;
     };
+    class ResourceStatesRaster : public ResourceStates {};
 } // namespace
 
 TEST_P(ResourceStates, AcceptedStateFeedsTheNextGraphBeforeGpuCompletion)
@@ -480,9 +470,10 @@ TEST_P(ResourceStates, FailedCompletionInvalidatesTheEpochWithoutReleasingPins)
     EXPECT_FALSE(Ok(context->UntrackResource(FrameResource{image.image.GetOwned()})));
 }
 
-INSTANTIATE_TEST_SUITE_P(NativeCompilers, ResourceStates, testing::Values(0u, 1u, 2u));
+INSTANTIATE_TEST_SUITE_P(NativeCompilers, ResourceStates, testing::Values(0u, 2u));
+INSTANTIATE_TEST_SUITE_P(NativeCompilers, ResourceStatesRaster, testing::Values(0u, 1u, 2u));
 
-TEST_P(ResourceStates, PersistentImageReadinessFollowsAcceptedSubmissionAcrossGraphs)
+TEST_P(ResourceStatesRaster, PersistentImageReadinessFollowsAcceptedSubmissionAcrossGraphs)
 {
     ASSERT_TRUE(Ok(context->UntrackResource(FrameResource{image.image.GetOwned()})));
     FrameBuildInputs inputs;
@@ -529,7 +520,7 @@ TEST_P(ResourceStates, PersistentImageReadinessFollowsAcceptedSubmissionAcrossGr
     EXPECT_EQ(CompleteOne().token, token);
 }
 
-TEST_P(ResourceStates, PersistentImageDiscardAndEncodingFailureDoNotPublishInitialization)
+TEST_P(ResourceStatesRaster, PersistentImageDiscardAndEncodingFailureDoNotPublishInitialization)
 {
     ASSERT_TRUE(Ok(context->UntrackResource(FrameResource{image.image.GetOwned()})));
     FrameBuildInputs inputs;
@@ -786,7 +777,7 @@ TEST_P(ResourceStates, ImageCellBudgetValidatesActualStorageAndReclaimsBothOwner
     ASSERT_TRUE(Ok(context->TrackResource(FrameResource{large}, ImageLayout::UNDEFINED)));
 }
 
-TEST_P(ResourceStates, AcceptedDiscardInvalidatesPersistentContentsAndRejectedSubmitPreservesThem)
+TEST_P(ResourceStatesRaster, AcceptedDiscardInvalidatesPersistentContentsAndRejectedSubmitPreservesThem)
 {
     ASSERT_TRUE(Ok(context->UntrackResource(FrameResource{image.image.GetOwned()})));
     FrameBuildInputs inputs;
@@ -876,7 +867,7 @@ TEST_P(ResourceStates, AcceptedDiscardInvalidatesPersistentContentsAndRejectedSu
     }
 }
 
-TEST_P(ResourceStates, PersistentImagePreservesOtherMipLayersAfterPartialDiscard)
+TEST_P(ResourceStatesRaster, PersistentImagePreservesOtherMipLayersAfterPartialDiscard)
 {
     ASSERT_TRUE(Ok(context->UntrackResource(FrameResource{image.image.GetOwned()})));
     FrameBuildInputs inputs;

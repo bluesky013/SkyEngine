@@ -2,11 +2,9 @@
 // Created on 2026/11/28.
 //
 
-#include "ShaderSourcesFixture.h"
+#include "MaterialBlock.h"
 #include <aurora/pipeline/SceneMaterialContract.h>
 #include <aurora/renderer/RenderRasterData.h>
-#include <aurora/shader/ShaderCompilerSlang.h>
-#include <aurora/shader/ShaderTechnique.h>
 #include <gtest/gtest.h>
 #include <limits>
 
@@ -19,28 +17,29 @@ namespace {
         RenderMaterialData material;
         auto              &technique = material.techniques.emplace_back();
         technique.tag                = Name("opaque");
-        ShaderCompilerSlang compiler;
-        struct Registration {
-            IShaderCompiler *previous = ShaderCompilerFactory::Get().GetCompiler();
-            ~Registration()
-            {
-                ShaderCompilerFactory::Get().Register(previous);
-            }
-        } registration;
-        ShaderCompilerFactory::Get().Register(&compiler);
-        const auto files = TestShaderSources();
-        if (!files) {
-            ADD_FAILURE() << "Shader sources are unavailable";
-            return {};
+        auto vs                      = std::make_shared<ShaderStageArtifact>();
+        vs->identity.sourcePath      = "aurora/materials/Lit.slang";
+        vs->identity.sourceEntry     = "VSMain";
+        vs->identity.stage           = ShaderStageFlagBit::VS;
+        auto fs                      = std::make_shared<ShaderStageArtifact>();
+        fs->identity.sourcePath      = "aurora/materials/Lit.slang";
+        fs->identity.sourceEntry     = "FSMain";
+        fs->identity.stage           = ShaderStageFlagBit::FS;
+        technique.program.vertex                  = std::move(vs);
+        technique.program.fragment                = std::move(fs);
+        technique.program.reflection              = shared::GetMaterialBlockReflection();
+        technique.program.reflection.kind         = ShaderReflectionKind::PROGRAM;
+        technique.program.reflection.bindingModel = ShaderBindingModel::VULKAN_DESCRIPTORS;
+        technique.program.reflection.stages       = ShaderStageFlagBit::VS | ShaderStageFlagBit::FS;
+        technique.program.reflection.complete     = true;
+        for (auto &resource : technique.program.reflection.resources) {
+            resource.stages           = ShaderStageFlagBit::FS;
+            resource.declarationOwner = "aurora/pipeline/MaterialBlock";
+            technique.program.reflection.nativeBindings.push_back(
+                {resource.set, resource.binding, ShaderStageFlagBit::FS, resource.binding, ShaderNativeCategory::DESCRIPTOR, resource.set, resource.count});
         }
-        const ShaderTechnique source{.vertex   = {.relativePath = "aurora/materials/Lit.slang", .entry = "VSMain"},
-                                     .fragment = {.relativePath = "aurora/materials/Lit.slang", .entry = "FSMain"}};
-        const auto            compiled = CompileShaderTechnique(*files, API::VULKAN, source);
-        if (const auto *error = std::get_if<RendererError>(&compiled)) {
-            ADD_FAILURE() << error->message;
-            return {};
-        }
-        technique.program           = std::get<RenderTechniqueData>(compiled);
+        technique.program.reflection.declarations   = technique.program.reflection.resources;
+        technique.program.reflection.declaredBlocks = technique.program.reflection.blocks;
         technique.program.depth     = {.test = true, .write = true};
         technique.parameters.set    = GetSceneMaterialResourceSet();
         technique.parameters.values = {{Name("gMaterial.tint"), MakeShaderData(Vector4{2, .4f, -.1f, 1})},

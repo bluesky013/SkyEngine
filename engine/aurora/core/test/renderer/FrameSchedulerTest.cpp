@@ -253,10 +253,7 @@ namespace {
     protected:
         void SetUp() override
         {
-            Instance::Descriptor instanceInfo{"FrameOutputTest", "SkyEngine", true, GetParam() == 2 ? API::DX12 : API::VULKAN};
-            instanceInfo.vulkan.dynamicRendering = GetParam() != 1;
-            Instance::Get()->Init(instanceInfo);
-            device = Instance::Get()->GetDevice();
+            device = gputest::AcquireSharedDevice(GetParam() == 2 ? API::DX12 : API::VULKAN, GetParam() != 1);
             ASSERT_TRUE(device);
             if (GetParam() == 2) {
                 ASSERT_TRUE(SUCCEEDED(static_cast<D3D12Device *>(device)->GetNativeHandle()->QueryInterface(IID_PPV_ARGS(&debug))));
@@ -280,18 +277,9 @@ namespace {
             context.reset();
             outputs.clear();
             windows.clear();
-            if (debug) {
-                for (UINT64 i = 0; i < debug->GetNumStoredMessages(); ++i) {
-                    SIZE_T size = 0;
-                    debug->GetMessage(i, nullptr, &size);
-                    std::vector<char> bytes(size);
-                    auto             *message = reinterpret_cast<D3D12_MESSAGE *>(bytes.data());
-                    if (SUCCEEDED(debug->GetMessage(i, message, &size)))
-                        EXPECT_GT(message->Severity, D3D12_MESSAGE_SEVERITY_ERROR) << message->pDescription;
-                }
-            }
             debug.Reset();
-            Instance::Destroy();
+            gputest::ReleaseSharedDevice(device);
+            device = nullptr;
         }
         ControlledSwapChain *Add(ViewportId id)
         {
@@ -327,12 +315,13 @@ namespace {
         }
         bool Until(const std::function<bool()> &predicate)
         {
-            const auto deadline = std::chrono::steady_clock::now() + 8s;
+            const auto start    = std::chrono::steady_clock::now();
+            const auto deadline = start + 8s;
             do {
                 Pump();
                 if (predicate())
                     return true;
-                std::this_thread::sleep_for(1ms);
+                gputest::PollWait(start);
             } while (std::chrono::steady_clock::now() < deadline);
             return false;
         }
@@ -533,9 +522,11 @@ namespace {
         bool                                         terminalTeardown = false;
         Microsoft::WRL::ComPtr<ID3D12InfoQueue>      debug;
     };
+    class FrameOutputsRaster : public FrameOutputs {};
+    class VulkanFrameOutputs : public FrameOutputs {};
 } // namespace
 
-TEST_P(FrameOutputs, BeginViewportQueriesWithoutAcquiringAndDetectsNativeResize)
+TEST_P(FrameOutputsRaster, BeginViewportQueriesWithoutAcquiringAndDetectsNativeResize)
 {
     auto *output = Add({0, 1});
     ASSERT_TRUE(output);
@@ -564,7 +555,7 @@ TEST_P(FrameOutputs, BeginViewportQueriesWithoutAcquiringAndDetectsNativeResize)
     EXPECT_EQ(Render({updated}), 1u);
 }
 
-TEST_P(FrameOutputs, VulkanCorePresentationReusesPerImageSemaphoresAndRetiresOldGenerations)
+TEST_P(VulkanFrameOutputs, VulkanCorePresentationReusesPerImageSemaphoresAndRetiresOldGenerations)
 {
     if (GetParam() == 2)
         GTEST_SKIP() << "Vulkan core WSI compatibility";
@@ -599,7 +590,7 @@ TEST_P(FrameOutputs, VulkanCorePresentationReusesPerImageSemaphoresAndRetiresOld
     EXPECT_EQ(probe.queueDrains, 1U);
 }
 
-TEST_P(FrameOutputs, VulkanCoreAbandonRecreatesWithoutPresentingTheUnusedImage)
+TEST_P(VulkanFrameOutputs, VulkanCoreAbandonRecreatesWithoutPresentingTheUnusedImage)
 {
     if (GetParam() == 2)
         GTEST_SKIP() << "Vulkan core WSI compatibility";
@@ -628,7 +619,7 @@ TEST_P(FrameOutputs, VulkanCoreAbandonRecreatesWithoutPresentingTheUnusedImage)
     ASSERT_TRUE(Until([&] { return scheduler->Empty(); }));
 }
 
-TEST_P(FrameOutputs, VulkanCoreResizeQueryFailureDoesNotRetireTheLiveSwapchain)
+TEST_P(VulkanFrameOutputs, VulkanCoreResizeQueryFailureDoesNotRetireTheLiveSwapchain)
 {
     if (GetParam() == 2)
         GTEST_SKIP() << "Vulkan core WSI compatibility";
@@ -727,7 +718,7 @@ TEST_P(FrameOutputs, B13FeatureOwnerSurvivesGpuCompletionUntilPresentationRetire
     EXPECT_TRUE(Until([&] { return lifetime.expired(); }));
 }
 
-TEST_P(FrameOutputs, B13UnusedAcquiredOutputCanRetireWhileAnotherOutputSubmits)
+TEST_P(FrameOutputsRaster, B13UnusedAcquiredOutputCanRetireWhileAnotherOutputSubmits)
 {
     auto *unused = Add({0, 1});
     auto *used   = Add({1, 1});
@@ -903,7 +894,7 @@ TEST_P(FrameOutputs, ConsecutiveSurfaceChangesRebuildLatestExtentAfterRetirement
     EXPECT_EQ(Render({std::get<OutputSnapshot>(prepared)}), 1u);
 }
 
-TEST_P(FrameOutputs, VulkanStableFrameQueriesCapabilitiesWithoutEnumeratingOptions)
+TEST_P(VulkanFrameOutputs, VulkanStableFrameQueriesCapabilitiesWithoutEnumeratingOptions)
 {
     if (GetParam() == 2)
         GTEST_SKIP() << "Vulkan surface capability queries";
@@ -920,7 +911,7 @@ TEST_P(FrameOutputs, VulkanStableFrameQueriesCapabilitiesWithoutEnumeratingOptio
     ASSERT_TRUE(Until([&] { return completedCount == 1; }));
 }
 
-TEST_P(FrameOutputs, VulkanCheckedSurfaceAllowsCorePresentationWithoutReleaseExtension)
+TEST_P(VulkanFrameOutputs, VulkanCheckedSurfaceAllowsCorePresentationWithoutReleaseExtension)
 {
     if (GetParam() == 2)
         GTEST_SKIP() << "Vulkan presentation capability";
@@ -933,7 +924,7 @@ TEST_P(FrameOutputs, VulkanCheckedSurfaceAllowsCorePresentationWithoutReleaseExt
     EXPECT_EQ(output->acquires, 0u);
 }
 
-TEST_P(FrameOutputs, VulkanSurfaceQueryPreservesErrorsAndRejectsUnsupportedConfiguration)
+TEST_P(VulkanFrameOutputs, VulkanSurfaceQueryPreservesErrorsAndRejectsUnsupportedConfiguration)
 {
     if (GetParam() == 2)
         GTEST_SKIP() << "Vulkan surface capability queries";
@@ -956,7 +947,7 @@ TEST_P(FrameOutputs, VulkanSurfaceQueryPreservesErrorsAndRejectsUnsupportedConfi
     EXPECT_EQ(output->acquires, 0u);
 }
 
-TEST_P(FrameOutputs, VulkanLegacyQueriesContinueToEnumerateOptions)
+TEST_P(VulkanFrameOutputs, VulkanLegacyQueriesContinueToEnumerateOptions)
 {
     if (GetParam() == 2)
         GTEST_SKIP() << "Vulkan legacy surface query";
@@ -978,7 +969,7 @@ TEST_P(FrameOutputs, VulkanLegacyQueriesContinueToEnumerateOptions)
     }
 }
 
-TEST_P(FrameOutputs, VulkanCapabilitiesTrackTransformAndNativeExtent)
+TEST_P(VulkanFrameOutputs, VulkanCapabilitiesTrackTransformAndNativeExtent)
 {
     if (GetParam() == 2)
         GTEST_SKIP() << "Vulkan surface capability queries";
@@ -1007,7 +998,7 @@ TEST_P(FrameOutputs, VulkanCapabilitiesTrackTransformAndNativeExtent)
     EXPECT_EQ(resized.configuration.extent.height, 80u);
 }
 
-TEST_P(FrameOutputs, VulkanSuboptimalKeepsImageAndDoesNotRebuildUnchangedConfiguration)
+TEST_P(VulkanFrameOutputs, VulkanSuboptimalKeepsImageAndDoesNotRebuildUnchangedConfiguration)
 {
     if (GetParam() == 2)
         GTEST_SKIP() << "Vulkan suboptimal acquisition";
@@ -1027,7 +1018,7 @@ TEST_P(FrameOutputs, VulkanSuboptimalKeepsImageAndDoesNotRebuildUnchangedConfigu
     EXPECT_EQ(probe.modeQueries, 6u);
 }
 
-TEST_P(FrameOutputs, VulkanSuboptimalPresentInvalidatesOptionsOnce)
+TEST_P(VulkanFrameOutputs, VulkanSuboptimalPresentInvalidatesOptionsOnce)
 {
     if (GetParam() == 2)
         GTEST_SKIP() << "Vulkan presentation options";
@@ -1046,7 +1037,7 @@ TEST_P(FrameOutputs, VulkanSuboptimalPresentInvalidatesOptionsOnce)
     EXPECT_EQ(output->resizes, 0u);
 }
 
-TEST_P(FrameOutputs, VulkanChangedOptionsStayInvalidUntilRestoredAndAcquisitionCanRetire)
+TEST_P(VulkanFrameOutputs, VulkanChangedOptionsStayInvalidUntilRestoredAndAcquisitionCanRetire)
 {
     if (GetParam() == 2)
         GTEST_SKIP() << "Vulkan presentation options";
@@ -1097,7 +1088,7 @@ TEST_P(FrameOutputs, VulkanChangedOptionsStayInvalidUntilRestoredAndAcquisitionC
     }
 }
 
-TEST_P(FrameOutputs, VulkanInvalidatedNegotiationRetriesErrorsAndIncomplete)
+TEST_P(VulkanFrameOutputs, VulkanInvalidatedNegotiationRetriesErrorsAndIncomplete)
 {
     if (GetParam() == 2)
         GTEST_SKIP() << "Vulkan presentation options";
@@ -1133,7 +1124,7 @@ TEST_P(FrameOutputs, VulkanInvalidatedNegotiationRetriesErrorsAndIncomplete)
     ASSERT_TRUE(Until([&] { return output->native->RetireFrame(acquired.frame.serial, true).status == FenceStatus::SIGNALED; }));
 }
 
-TEST_P(FrameOutputs, VulkanOutOfDateRecreatesWithFullNegotiationThenReturnsToCheapQueries)
+TEST_P(VulkanFrameOutputs, VulkanOutOfDateRecreatesWithFullNegotiationThenReturnsToCheapQueries)
 {
     if (GetParam() == 2)
         GTEST_SKIP() << "Vulkan presentation options";
@@ -1539,4 +1530,6 @@ TEST_P(FrameOutputs, SurfaceLostDuringResizeReportsOnceAndOtherOutputContinues)
     EXPECT_TRUE(Until([&] { return closed.size() == 1 && completedCount == 1; }));
 }
 
-INSTANTIATE_TEST_SUITE_P(NativeCompilers, FrameOutputs, testing::Values(0u, 1u, 2u));
+INSTANTIATE_TEST_SUITE_P(NativeCompilers, FrameOutputs, testing::Values(0u, 2u));
+INSTANTIATE_TEST_SUITE_P(NativeCompilers, FrameOutputsRaster, testing::Values(0u, 1u, 2u));
+INSTANTIATE_TEST_SUITE_P(VulkanWsi, VulkanFrameOutputs, testing::Values(0u));

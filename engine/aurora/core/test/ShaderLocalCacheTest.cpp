@@ -28,6 +28,7 @@ namespace {
         {
             if (desc.preinspectedBindings != nullptr) {
                 ++compileWithPreinspectedCount;
+                lastPreinspectedBindings = *desc.preinspectedBindings;
             }
             const bool ok = TestShaderCompiler::Compile(desc, out);
             if (ok) {
@@ -41,9 +42,10 @@ namespace {
             return ok;
         }
 
-        uint32_t                 inspectCount                 = 0;
-        uint32_t                 compileWithPreinspectedCount = 0;
-        std::vector<std::string> extraObservedDeps;
+        uint32_t                          inspectCount                 = 0;
+        uint32_t                          compileWithPreinspectedCount = 0;
+        std::vector<ShaderVariantBinding> lastPreinspectedBindings;
+        std::vector<std::string>          extraObservedDeps;
     };
 
     ShaderVariantSchema MakeNativeAndCompileSchema()
@@ -442,4 +444,79 @@ TEST(ShaderLocalCacheTest, DevelopmentModeWithOfflineSeedDoesNotBecomeStrictProd
     EXPECT_EQ(compiler.count, 2u);
 
     ShaderCacheService::Get().ResetForTesting();
+}
+
+TEST(ShaderLocalCacheTest, SymbolFreeSchemaSkipsInspectVariantsCall)
+{
+    ShaderCacheService::Get().ResetForTesting();
+
+    ShaderFileSystem sources;
+    sources.AddVirtualFile("fast/Lit.slang", "// lit");
+    ShaderVariantSchema schema;
+    schema.sources   = {{Name("shader"), 0, 2}};
+    schema.entries   = {{Name("USE_NORMAL"), Name("shader"), 0, 1, 0},
+                        {Name("USE_ALBEDO"), Name("shader"), 1, 1, 0}};
+    schema.totalBits = 2;
+
+    CountingCompiler           compiler;
+    const CompilerRegistration registration(&compiler);
+
+    ShaderResolver      resolver(nullptr, nullptr, sources, 0, 0);
+    ShaderCompileResult out;
+    ASSERT_TRUE(resolver.ResolveShader(MakeRequest("fast/Lit.slang", schema), out));
+    EXPECT_EQ(compiler.inspectCount, 0u);
+    EXPECT_EQ(compiler.count, 1u);
+    EXPECT_EQ(compiler.compileWithPreinspectedCount, 1u);
+    ASSERT_EQ(compiler.lastPreinspectedBindings.size(), 2u);
+    EXPECT_EQ(compiler.lastPreinspectedBindings[0].key, "USE_ALBEDO");
+    EXPECT_EQ(compiler.lastPreinspectedBindings[1].key, "USE_NORMAL");
+    EXPECT_EQ(compiler.lastPreinspectedBindings[0].lowering, ShaderVariantLowering::COMPILE);
+    EXPECT_EQ(compiler.lastPreinspectedBindings[1].lowering, ShaderVariantLowering::COMPILE);
+
+    ShaderCacheService::Get().ResetForTesting();
+}
+
+TEST(ShaderLocalCacheTest, OptInMemoryOnlyCacheReusesArtifactsWithoutDiskDdc)
+{
+    ShaderCacheService::Get().ResetForTesting();
+    EXPECT_FALSE(ShaderCacheService::Get().IsMemoryOnlyCacheEnabled());
+    ShaderCacheService::Get().SetMemoryOnlyCacheEnabled(true);
+    EXPECT_TRUE(ShaderCacheService::Get().IsMemoryOnlyCacheEnabled());
+
+    ShaderFileSystem sources;
+    sources.AddVirtualFile("mem/Main.slang", "// v1");
+    sources.AddVirtualFile("mem/Inc.slangh", "// inc v1");
+    const ShaderVariantSchema empty;
+
+    CountingCompiler           compiler;
+    compiler.extraObservedDeps = {"mem/Inc.slangh"};
+    const CompilerRegistration registration(&compiler);
+
+    {
+        ShaderResolver      resolver(nullptr, nullptr, sources, 0, 0);
+        ShaderCompileResult out;
+        ASSERT_TRUE(resolver.ResolveShader(MakeRequest("mem/Main.slang", empty), out));
+        EXPECT_EQ(compiler.count, 1u);
+    }
+
+    // ShutdownLocalCache must preserve the opt-in memory-only pool across host restarts.
+    ShaderCacheService::Get().ShutdownLocalCache();
+    {
+        ShaderResolver      resolver(nullptr, nullptr, sources, 0, 0);
+        ShaderCompileResult out;
+        ASSERT_TRUE(resolver.ResolveShader(MakeRequest("mem/Main.slang", empty), out));
+        EXPECT_EQ(compiler.count, 1u);
+    }
+
+    // Observed dependency edit invalidates the memory-only entry.
+    sources.AddVirtualFile("mem/Inc.slangh", "// inc v2");
+    {
+        ShaderResolver      resolver(nullptr, nullptr, sources, 0, 0);
+        ShaderCompileResult out;
+        ASSERT_TRUE(resolver.ResolveShader(MakeRequest("mem/Main.slang", empty), out));
+        EXPECT_EQ(compiler.count, 2u);
+    }
+
+    ShaderCacheService::Get().ResetForTesting();
+    EXPECT_FALSE(ShaderCacheService::Get().IsMemoryOnlyCacheEnabled());
 }

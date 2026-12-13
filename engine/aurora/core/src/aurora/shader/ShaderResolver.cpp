@@ -570,9 +570,12 @@ namespace sky::aurora {
             }
             projectedKey.variantHash = HashShaderVariants(projectedKey.variants);
 
-            // L0: process-wide RAM artifact cache (scoped to active DDC or read-only offline root).
+            // L0: process-wide RAM artifact cache (scoped to active DDC, offline root, or opt-in memory-only pool).
             sky::IFileSystem *l0Root = mLocalCache && mLocalCache->GetRoot() ? mLocalCache->GetRoot() : mOffline;
-            if (l0Root != nullptr && cacheService.LookupMemory(*l0Root, projectedKey, *snapshot, outResult)) {
+            const bool        l0Hit  = l0Root != nullptr ? cacheService.LookupMemory(*l0Root, projectedKey, *snapshot, outResult)
+                                                         : (cacheService.IsMemoryOnlyCacheEnabled() &&
+                                                            cacheService.LookupMemoryDefault(projectedKey, *snapshot, outResult));
+            if (l0Hit) {
                 cacheService.RecordMemoryHit();
                 bool alreadyInCook = false;
                 if (mLocal != nullptr) {
@@ -647,13 +650,26 @@ namespace sky::aurora {
             return ShaderResolveStatus::Compile;
         };
 
-        // Zero-Slang fast path: obtain cached variantBindings before touching InspectVariants.
-        sky::IFileSystem                 *metaCacheRoot = mLocalCache && mLocalCache->GetRoot() ? mLocalCache->GetRoot() : mOffline;
+        // Zero-Slang fast path: synthesize COMPILE bindings directly when no schema entry declares a source symbol.
+        sky::IFileSystem                 *metaCacheRoot    = mLocalCache && mLocalCache->GetRoot() ? mLocalCache->GetRoot() : mOffline;
+        const bool                        schemaHasSymbols = std::ranges::any_of(schema->entries, [](const auto &entry) { return !entry.symbol.Empty(); });
         std::vector<ShaderVariantBinding> bindings;
-        bool                              haveBindings = schema->entries.empty();
+        bool                              haveBindings = false;
+        if (!schemaHasSymbols) {
+            bindings.reserve(schema->entries.size());
+            for (const auto &entry : schema->entries) {
+                bindings.push_back({std::string(entry.key.GetStr()), {}, entry.type, ShaderVariantLowering::COMPILE, 0, entry.defaultValue});
+            }
+            std::sort(bindings.begin(), bindings.end(), [](const auto &a, const auto &b) { return a.key < b.key; });
+            haveBindings = true;
+        }
         if (!haveBindings) {
             std::vector<ShaderSourceDepHash> metaDeps;
-            if (metaCacheRoot != nullptr && cacheService.LookupMetaMemory(*metaCacheRoot, metaKey, *snapshot, bindings, metaDeps)) {
+            const bool metaMemHit = metaCacheRoot != nullptr
+                                        ? cacheService.LookupMetaMemory(*metaCacheRoot, metaKey, *snapshot, bindings, metaDeps)
+                                        : (cacheService.IsMemoryOnlyCacheEnabled() &&
+                                           cacheService.LookupMetaMemoryDefault(metaKey, *snapshot, bindings, metaDeps));
+            if (metaMemHit) {
                 haveBindings = true;
             } else if (mLocalCache && mLocalCache->LoadMeta(metaKey, *snapshot, bindings, metaDeps)) {
                 if (auto *ddcRoot = mLocalCache->GetRoot()) {
@@ -731,6 +747,8 @@ namespace sky::aurora {
             }
             if (metaCacheRoot != nullptr) {
                 cacheService.StoreMetaMemory(*metaCacheRoot, metaKey, bindings, staticDeps);
+            } else if (cacheService.IsMemoryOnlyCacheEnabled()) {
+                cacheService.StoreMetaMemoryDefault(metaKey, bindings, staticDeps);
             }
             const auto status = probeWithBindings(bindings, projectedKey);
             if (status != ShaderResolveStatus::Compile) {
@@ -784,6 +802,14 @@ namespace sky::aurora {
                                                      task.key.producer};
                     service.StoreMetaMemory(*ddcRoot, metaKey, result.variantBindings, mergedDeps);
                 }
+            }
+        } else if (service.IsMemoryOnlyCacheEnabled()) {
+            service.StoreMemoryDefault(task.key, result, mergedDeps);
+            if (!result.variantBindings.empty()) {
+                const ShaderLocalMetaKey metaKey{task.key.sourcePath, task.key.sourceEntry, static_cast<ShaderStageFlagBit>(task.key.stage),
+                                                 task.key.sourceHash, task.key.schemaFp,    task.key.environment,
+                                                 task.key.producer};
+                service.StoreMetaMemoryDefault(metaKey, result.variantBindings, mergedDeps);
             }
         }
 

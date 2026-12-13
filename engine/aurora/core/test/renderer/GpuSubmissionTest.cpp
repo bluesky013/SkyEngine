@@ -20,15 +20,16 @@ namespace {
     protected:
         void SetUp() override
         {
-            Instance::Get()->Init({"RendererGpuProbe", "SkyEngine", true, GetParam()});
-            device = Instance::Get()->GetDevice();
+            device = gputest::AcquireSharedDevice(GetParam(), true);
             ASSERT_NE(device, nullptr);
             queue = device->GetQueue(QueueType::GRAPHICS);
             ASSERT_NE(queue, nullptr);
         }
         void TearDown() override
         {
-            Instance::Destroy();
+            queue = nullptr;
+            gputest::ReleaseSharedDevice(device);
+            device = nullptr;
         }
         Device *device = nullptr;
         Queue  *queue  = nullptr;
@@ -214,13 +215,13 @@ namespace {
     protected:
         void SetUp() override
         {
-            Instance::Get()->Init({"RendererGpuFault", "SkyEngine", true, API::VULKAN});
-            device = static_cast<VulkanDevice *>(Instance::Get()->GetDevice());
+            device = static_cast<VulkanDevice *>(gputest::AcquireSharedDevice(API::VULKAN, true));
             ASSERT_NE(device, nullptr);
         }
         void TearDown() override
         {
-            Instance::Destroy();
+            gputest::ReleaseSharedDevice(device);
+            device = nullptr;
         }
         VulkanDevice *device = nullptr;
     };

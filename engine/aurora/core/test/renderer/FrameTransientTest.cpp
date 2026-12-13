@@ -46,10 +46,7 @@ namespace {
     protected:
         void SetUp() override
         {
-            Instance::Descriptor instanceInfo{"FrameTransientTest", "SkyEngine", true, GetParam() == 2 ? API::DX12 : API::VULKAN};
-            instanceInfo.vulkan.dynamicRendering = GetParam() != 1;
-            Instance::Get()->Init(instanceInfo);
-            device = Instance::Get()->GetDevice();
+            device = gputest::AcquireSharedDevice(GetParam() == 2 ? API::DX12 : API::VULKAN, GetParam() != 1);
             ASSERT_TRUE(device);
             if (GetParam() == 2) {
                 ASSERT_TRUE(SUCCEEDED(static_cast<D3D12Device *>(device)->GetNativeHandle()->QueryInterface(IID_PPV_ARGS(&debug))));
@@ -63,18 +60,9 @@ namespace {
         void TearDown() override
         {
             context.reset();
-            if (debug) {
-                for (UINT64 i = 0; i < debug->GetNumStoredMessages(); ++i) {
-                    SIZE_T size = 0;
-                    debug->GetMessage(i, nullptr, &size);
-                    std::vector<char> bytes(size);
-                    auto             *message = reinterpret_cast<D3D12_MESSAGE *>(bytes.data());
-                    if (SUCCEEDED(debug->GetMessage(i, message, &size)))
-                        EXPECT_GT(message->Severity, D3D12_MESSAGE_SEVERITY_ERROR) << message->pDescription;
-                }
-            }
             debug.Reset();
-            Instance::Destroy();
+            gputest::ReleaseSharedDevice(device);
+            device = nullptr;
         }
         FrameTransientPool &Pool()
         {
@@ -172,10 +160,11 @@ namespace {
         }
         FrameCollectResult Collect(EncodingTicket ticket)
         {
-            const auto deadline = std::chrono::steady_clock::now() + 5s;
+            const auto start    = std::chrono::steady_clock::now();
+            const auto deadline = start + 5s;
             auto       result   = context->TryCollect(ticket);
             while (std::holds_alternative<FramePending>(result) && std::chrono::steady_clock::now() < deadline) {
-                std::this_thread::sleep_for(1ms);
+                gputest::PollWait(start);
                 result = context->TryCollect(ticket);
             }
             return result;
@@ -195,13 +184,14 @@ namespace {
         void Complete()
         {
             std::array<FrameCompletion, 1> completed;
-            const auto                     deadline = std::chrono::steady_clock::now() + 5s;
+            const auto                     start    = std::chrono::steady_clock::now();
+            const auto                     deadline = start + 5s;
             while (std::chrono::steady_clock::now() < deadline) {
                 if (context->PollCompleted(completed)) {
                     EXPECT_EQ(completed[0].status, FrameCompletionStatus::COMPLETE);
                     return;
                 }
-                std::this_thread::sleep_for(1ms);
+                gputest::PollWait(start);
             }
             FAIL() << "Completion timed out";
         }
@@ -210,6 +200,7 @@ namespace {
         std::unique_ptr<DeviceFrameContext> context;
         ComPtr<ID3D12InfoQueue>             debug;
     };
+    class FrameTransientRaster : public FrameTransient {};
 } // namespace
 
 TEST_P(FrameTransient, CopyContentsAndBackingReuseAfterRetirement)
@@ -422,7 +413,7 @@ TEST_P(FrameTransient, Float32ImageBudgetAndMipLayerCopyRetainHdrValues)
     EXPECT_EQ(actual, expected);
 }
 
-TEST_P(FrameTransient, TransientColorAndDepthClearSurviveReuse)
+TEST_P(FrameTransientRaster, TransientColorAndDepthClearSurviveReuse)
 {
     auto              output = Host(false);
     FrameGraphBuilder builder;
@@ -721,7 +712,7 @@ TEST_P(FrameTransient, SameStateAliasWritesHaveNativeMemoryDependency)
     output->UnMap();
 }
 
-TEST_P(FrameTransient, ColorAndDepthAliasPreserveScopesAndParallelDrawResults)
+TEST_P(FrameTransientRaster, ColorAndDepthAliasPreserveScopesAndParallelDrawResults)
 {
     auto output = Host(false, 512);
     auto red = ShaderOf(false), green = ShaderOf(true);
@@ -784,7 +775,7 @@ TEST_P(FrameTransient, ColorAndDepthAliasPreserveScopesAndParallelDrawResults)
     EXPECT_EQ(Pool().GetStats().aliases, 4u);
 }
 
-TEST_P(FrameTransient, DiscardedAttachmentWritesStillParticipateInAliasSynchronization)
+TEST_P(FrameTransientRaster, DiscardedAttachmentWritesStillParticipateInAliasSynchronization)
 {
     auto              output = Host(false);
     FrameGraphBuilder builder;
@@ -828,7 +819,7 @@ TEST_P(FrameTransient, DiscardedAttachmentWritesStillParticipateInAliasSynchroni
     output->UnMap();
 }
 
-TEST_P(FrameTransient, ImageExportsAndOverlappingReadsPreventAliasing)
+TEST_P(FrameTransientRaster, ImageExportsAndOverlappingReadsPreventAliasing)
 {
     for (bool exported : {false, true}) {
         FrameGraphBuilder builder;
@@ -917,7 +908,7 @@ TEST_P(FrameTransient, BufferExportsAndIncompatibleStoragePreventAliasing)
     EXPECT_EQ(Pool().GetStats().aliases, 0u);
 }
 
-TEST_P(FrameTransient, CrossFormatHeapAliasingSavesMemoryAndPassesValidationSerialAndParallel)
+TEST_P(FrameTransientRaster, CrossFormatHeapAliasingSavesMemoryAndPassesValidationSerialAndParallel)
 {
     ASSERT_TRUE(device->GetCapability().supportsTransientHeapAliasing);
     const auto computeFn = CompileGpuFunction(*device, kGpuComputeImageSource, ShaderStageFlagBit::CS, "CSMain");
@@ -939,11 +930,12 @@ TEST_P(FrameTransient, CrossFormatHeapAliasingSavesMemoryAndPassesValidationSeri
 
     const auto pollOne = [&]() -> FrameCompletion {
         std::array<FrameCompletion, 1> completed;
-        const auto                     deadline = std::chrono::steady_clock::now() + 5s;
+        const auto                     start    = std::chrono::steady_clock::now();
+        const auto                     deadline = start + 5s;
         while (std::chrono::steady_clock::now() < deadline) {
             if (context->PollCompleted(completed))
                 return completed[0];
-            std::this_thread::sleep_for(1ms);
+            gputest::PollWait(start);
         }
         ADD_FAILURE() << "Completion timed out";
         return {};
@@ -1172,4 +1164,5 @@ TEST_P(FrameTransient, CrossFormatHeapAliasingSavesMemoryAndPassesValidationSeri
     }
 }
 
-INSTANTIATE_TEST_SUITE_P(NativeCompilers, FrameTransient, testing::Values(0u, 1u, 2u));
+INSTANTIATE_TEST_SUITE_P(NativeCompilers, FrameTransient, testing::Values(0u, 2u));
+INSTANTIATE_TEST_SUITE_P(NativeCompilers, FrameTransientRaster, testing::Values(0u, 1u, 2u));

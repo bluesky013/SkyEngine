@@ -81,6 +81,19 @@ namespace sky::aurora {
             }
             removed.clear();
         }
+        void Reset()
+        {
+            EntryList removed;
+            {
+                std::lock_guard lock(mutex);
+                index.clear();
+                removed.swap(entries);
+                hits      = 0;
+                misses    = 0;
+                evictions = 0;
+            }
+            removed.clear();
+        }
         Stats GetStats() const noexcept
         {
             std::lock_guard lock(mutex);

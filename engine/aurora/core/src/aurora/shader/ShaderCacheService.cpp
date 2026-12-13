@@ -6,6 +6,8 @@
 
 namespace sky::aurora {
     namespace {
+        constexpr const char *kDefaultMemoryRootKey = "mem:default";
+
         std::string RootIdentity(const sky::IFileSystem &root)
         {
             const auto path = root.GetPath().GetStr();
@@ -90,13 +92,25 @@ namespace sky::aurora {
         {
             std::lock_guard<std::mutex> lock(mMutex);
             previous = std::move(mDefaultLocal);
-            mDevLru.clear();
-            mDevMap.clear();
-            mDevBytes = 0;
+            for (auto it = mDevLru.begin(); it != mDevLru.end();) {
+                if (it->rootKey == kDefaultMemoryRootKey) {
+                    ++it;
+                    continue;
+                }
+                mDevBytes = mDevBytes > it->approxBytes ? mDevBytes - it->approxBytes : 0;
+                mDevMap.erase(it->hash);
+                it = mDevLru.erase(it);
+            }
             mProductLru.clear();
             mProductMap.clear();
             mProductBytes = 0;
-            mMetaMap.clear();
+            for (auto it = mMetaMap.begin(); it != mMetaMap.end();) {
+                if (it->second.rootKey == kDefaultMemoryRootKey) {
+                    ++it;
+                } else {
+                    it = mMetaMap.erase(it);
+                }
+            }
             mProductIndices.clear();
         }
         if (previous) {
@@ -110,14 +124,23 @@ namespace sky::aurora {
         return mDefaultLocal;
     }
 
-    bool ShaderCacheService::LookupMemory(const sky::IFileSystem           &cacheRoot,
-                                          const ShaderCacheKey             &key,
-                                          ShaderFileSystem                 &sourceFs,
-                                          ShaderCompileResult              &outResult,
-                                          std::vector<ShaderSourceDepHash> *outDepHashes) const
+    void ShaderCacheService::SetMemoryOnlyCacheEnabled(bool enabled)
     {
-        const std::string                rootKey = RootIdentity(cacheRoot);
-        const uint64_t                   hash    = HashMixBytes(CompileHash(key), rootKey);
+        mMemoryOnlyEnabled.store(enabled, std::memory_order_release);
+    }
+
+    bool ShaderCacheService::IsMemoryOnlyCacheEnabled() const noexcept
+    {
+        return mMemoryOnlyEnabled.load(std::memory_order_acquire);
+    }
+
+    bool ShaderCacheService::LookupMemoryByRoot(const std::string                &rootKey,
+                                                const ShaderCacheKey             &key,
+                                                ShaderFileSystem                 &sourceFs,
+                                                ShaderCompileResult              &outResult,
+                                                std::vector<ShaderSourceDepHash> *outDepHashes) const
+    {
+        const uint64_t                   hash = HashMixBytes(CompileHash(key), rootKey);
         ShaderStageArtifactPtr           artifact;
         std::vector<ShaderSourceDepHash> deps;
         {
@@ -143,15 +166,14 @@ namespace sky::aurora {
         return true;
     }
 
-    void ShaderCacheService::StoreMemory(const sky::IFileSystem                 &cacheRoot,
-                                         const ShaderCacheKey                   &key,
-                                         const ShaderCompileResult              &result,
-                                         const std::vector<ShaderSourceDepHash> &depHashes)
+    void ShaderCacheService::StoreMemoryByRoot(const std::string                      &rootKey,
+                                               const ShaderCacheKey                   &key,
+                                               const ShaderCompileResult              &result,
+                                               const std::vector<ShaderSourceDepHash> &depHashes)
     {
-        const std::string rootKey  = RootIdentity(cacheRoot);
-        const uint64_t    hash     = HashMixBytes(CompileHash(key), rootKey);
-        auto              artifact = std::make_shared<const ShaderStageArtifact>(result);
-        const uint64_t    bytes    = ApproxArtifactBytes(*artifact);
+        const uint64_t              hash     = HashMixBytes(CompileHash(key), rootKey);
+        auto                        artifact = std::make_shared<const ShaderStageArtifact>(result);
+        const uint64_t              bytes    = ApproxArtifactBytes(*artifact);
         std::lock_guard<std::mutex> lock(mMutex);
         if (const auto it = mDevMap.find(hash); it != mDevMap.end()) {
             mDevBytes = mDevBytes > it->second->approxBytes ? mDevBytes - it->second->approxBytes : 0;
@@ -162,6 +184,38 @@ namespace sky::aurora {
         mDevMap[hash] = mDevLru.begin();
         mDevBytes += bytes;
         EvictDevLruLocked();
+    }
+
+    bool ShaderCacheService::LookupMemory(const sky::IFileSystem           &cacheRoot,
+                                          const ShaderCacheKey             &key,
+                                          ShaderFileSystem                 &sourceFs,
+                                          ShaderCompileResult              &outResult,
+                                          std::vector<ShaderSourceDepHash> *outDepHashes) const
+    {
+        return LookupMemoryByRoot(RootIdentity(cacheRoot), key, sourceFs, outResult, outDepHashes);
+    }
+
+    void ShaderCacheService::StoreMemory(const sky::IFileSystem                 &cacheRoot,
+                                         const ShaderCacheKey                   &key,
+                                         const ShaderCompileResult              &result,
+                                         const std::vector<ShaderSourceDepHash> &depHashes)
+    {
+        StoreMemoryByRoot(RootIdentity(cacheRoot), key, result, depHashes);
+    }
+
+    bool ShaderCacheService::LookupMemoryDefault(const ShaderCacheKey             &key,
+                                                 ShaderFileSystem                 &sourceFs,
+                                                 ShaderCompileResult              &outResult,
+                                                 std::vector<ShaderSourceDepHash> *outDepHashes) const
+    {
+        return LookupMemoryByRoot(kDefaultMemoryRootKey, key, sourceFs, outResult, outDepHashes);
+    }
+
+    void ShaderCacheService::StoreMemoryDefault(const ShaderCacheKey                   &key,
+                                                const ShaderCompileResult              &result,
+                                                const std::vector<ShaderSourceDepHash> &depHashes)
+    {
+        StoreMemoryByRoot(kDefaultMemoryRootKey, key, result, depHashes);
     }
 
     bool ShaderCacheService::LookupProductMemory(const sky::IFileSystem                &offlineRoot,
@@ -215,14 +269,13 @@ namespace sky::aurora {
         EvictProductLruLocked();
     }
 
-    bool ShaderCacheService::LookupMetaMemory(const sky::IFileSystem            &cacheRoot,
-                                              const ShaderLocalMetaKey          &key,
-                                              ShaderFileSystem                  &sourceFs,
-                                              std::vector<ShaderVariantBinding> &outBindings,
-                                              std::vector<ShaderSourceDepHash>  &outDepHashes) const
+    bool ShaderCacheService::LookupMetaMemoryByRoot(const std::string                 &rootKey,
+                                                    const ShaderLocalMetaKey          &key,
+                                                    ShaderFileSystem                  &sourceFs,
+                                                    std::vector<ShaderVariantBinding> &outBindings,
+                                                    std::vector<ShaderSourceDepHash>  &outDepHashes) const
     {
-        const std::string                 rootKey = RootIdentity(cacheRoot);
-        const uint64_t                    hash    = HashMixBytes(ComputeLocalMetaKeyHash(key), rootKey);
+        const uint64_t                    hash = HashMixBytes(ComputeLocalMetaKeyHash(key), rootKey);
         std::vector<ShaderVariantBinding> bindings;
         std::vector<ShaderSourceDepHash>  deps;
         {
@@ -242,18 +295,49 @@ namespace sky::aurora {
         return true;
     }
 
-    void ShaderCacheService::StoreMetaMemory(const sky::IFileSystem                  &cacheRoot,
-                                             const ShaderLocalMetaKey                &key,
-                                             const std::vector<ShaderVariantBinding> &bindings,
-                                             const std::vector<ShaderSourceDepHash>  &depHashes)
+    void ShaderCacheService::StoreMetaMemoryByRoot(const std::string                       &rootKey,
+                                                   const ShaderLocalMetaKey                &key,
+                                                   const std::vector<ShaderVariantBinding> &bindings,
+                                                   const std::vector<ShaderSourceDepHash>  &depHashes)
     {
-        const std::string           rootKey = RootIdentity(cacheRoot);
-        const uint64_t              hash    = HashMixBytes(ComputeLocalMetaKeyHash(key), rootKey);
+        const uint64_t              hash = HashMixBytes(ComputeLocalMetaKeyHash(key), rootKey);
         std::lock_guard<std::mutex> lock(mMutex);
         if (mMetaMap.size() >= mOptions.maxMemoryEntries * 2u) {
             mMetaMap.clear();
         }
         mMetaMap[hash] = {hash, rootKey, key, bindings, depHashes};
+    }
+
+    bool ShaderCacheService::LookupMetaMemory(const sky::IFileSystem            &cacheRoot,
+                                              const ShaderLocalMetaKey          &key,
+                                              ShaderFileSystem                  &sourceFs,
+                                              std::vector<ShaderVariantBinding> &outBindings,
+                                              std::vector<ShaderSourceDepHash>  &outDepHashes) const
+    {
+        return LookupMetaMemoryByRoot(RootIdentity(cacheRoot), key, sourceFs, outBindings, outDepHashes);
+    }
+
+    void ShaderCacheService::StoreMetaMemory(const sky::IFileSystem                  &cacheRoot,
+                                             const ShaderLocalMetaKey                &key,
+                                             const std::vector<ShaderVariantBinding> &bindings,
+                                             const std::vector<ShaderSourceDepHash>  &depHashes)
+    {
+        StoreMetaMemoryByRoot(RootIdentity(cacheRoot), key, bindings, depHashes);
+    }
+
+    bool ShaderCacheService::LookupMetaMemoryDefault(const ShaderLocalMetaKey          &key,
+                                                     ShaderFileSystem                  &sourceFs,
+                                                     std::vector<ShaderVariantBinding> &outBindings,
+                                                     std::vector<ShaderSourceDepHash>  &outDepHashes) const
+    {
+        return LookupMetaMemoryByRoot(kDefaultMemoryRootKey, key, sourceFs, outBindings, outDepHashes);
+    }
+
+    void ShaderCacheService::StoreMetaMemoryDefault(const ShaderLocalMetaKey                &key,
+                                                    const std::vector<ShaderVariantBinding> &bindings,
+                                                    const std::vector<ShaderSourceDepHash>  &depHashes)
+    {
+        StoreMetaMemoryByRoot(kDefaultMemoryRootKey, key, bindings, depHashes);
     }
 
     std::shared_ptr<const ShaderCacheIndexLookup> ShaderCacheService::GetOrLoadProductIndex(sky::IFileSystem &root, uint32_t target) const
@@ -339,6 +423,7 @@ namespace sky::aurora {
             std::lock_guard<std::mutex> lock(mMutex);
             mDefaultLocal.reset();
             mOptions = {};
+            mMemoryOnlyEnabled.store(false, std::memory_order_release);
         }
         ClearMemoryCache();
         ResetStats();

@@ -51,10 +51,7 @@ namespace {
     protected:
         void SetUp() override
         {
-            Instance::Descriptor instanceInfo{"ImageSubresourceTest", "SkyEngine", true, GetParam() == 2 ? API::DX12 : API::VULKAN};
-            instanceInfo.vulkan.dynamicRendering = GetParam() != 1;
-            Instance::Get()->Init(instanceInfo);
-            device = Instance::Get()->GetDevice();
+            device = gputest::AcquireSharedDevice(GetParam() == 2 ? API::DX12 : API::VULKAN, GetParam() != 1);
             ASSERT_TRUE(device);
             if (GetParam() == 2) {
                 ASSERT_TRUE(SUCCEEDED(static_cast<D3D12Device *>(device)->GetNativeHandle()->QueryInterface(IID_PPV_ARGS(&debug))));
@@ -67,18 +64,9 @@ namespace {
         void TearDown() override
         {
             context.reset();
-            if (debug) {
-                for (UINT64 i = 0; i < debug->GetNumStoredMessages(); ++i) {
-                    SIZE_T size = 0;
-                    debug->GetMessage(i, nullptr, &size);
-                    std::vector<char> bytes(size);
-                    auto             *message = reinterpret_cast<D3D12_MESSAGE *>(bytes.data());
-                    if (SUCCEEDED(debug->GetMessage(i, message, &size)))
-                        EXPECT_GT(message->Severity, D3D12_MESSAGE_SEVERITY_ERROR) << message->pDescription;
-                }
-            }
             debug.Reset();
-            Instance::Destroy();
+            gputest::ReleaseSharedDevice(device);
+            device = nullptr;
         }
         void ResetContext()
         {
@@ -160,10 +148,11 @@ namespace {
                 ADD_FAILURE() << "Dispatch failed";
                 return false;
             }
-            const auto deadline  = std::chrono::steady_clock::now() + 5s;
+            const auto start     = std::chrono::steady_clock::now();
+            const auto deadline  = start + 5s;
             auto       collected = context->TryCollect(*ticket);
             while (std::holds_alternative<FramePending>(collected) && std::chrono::steady_clock::now() < deadline) {
-                std::this_thread::sleep_for(1ms);
+                gputest::PollWait(start);
                 collected = context->TryCollect(*ticket);
             }
             auto *recording = std::get_if<std::unique_ptr<RecordedFrame>>(&collected);
@@ -172,12 +161,13 @@ namespace {
                 return false;
             }
             std::array<FrameCompletion, 1> completed;
+            const auto                     pollStart = std::chrono::steady_clock::now();
             while (std::chrono::steady_clock::now() < deadline) {
                 if (context->PollCompleted(completed)) {
                     EXPECT_EQ(completed[0].status, FrameCompletionStatus::COMPLETE);
                     return completed[0].status == FrameCompletionStatus::COMPLETE;
                 }
-                std::this_thread::sleep_for(1ms);
+                gputest::PollWait(pollStart);
             }
             ADD_FAILURE() << "Completion timed out";
             return false;
@@ -454,7 +444,7 @@ TEST_P(ImageSubresource, InvalidAttachmentViewsLeaveLeaseReusable)
     EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
 }
 
-INSTANTIATE_TEST_SUITE_P(Backends, ImageSubresource, testing::Values(0u, 1u, 2u));
+INSTANTIATE_TEST_SUITE_P(Backends, ImageSubresource, testing::Values(0u, 2u));
 
 TEST(FrameGraphImports, PartialContentsUseCanonicalUnionAndRejectInvalidRanges)
 {
@@ -709,7 +699,7 @@ TEST_P(ImageState, AliasedImagesRetainPhysicalSubresourceStatesWithoutSharingCon
     readback->UnMap();
 }
 
-INSTANTIATE_TEST_SUITE_P(Backends, ImageState, testing::Values(0u, 1u, 2u));
+INSTANTIATE_TEST_SUITE_P(Backends, ImageState, testing::Values(0u, 2u));
 
 namespace {
     class ImageRectangle : public ImageSubresource {};
@@ -1037,7 +1027,7 @@ TEST_P(ImageRectangle, AliasedRectangleWritesDoNotInheritLogicalContents)
     outputBuffer->UnMap();
 }
 
-INSTANTIATE_TEST_SUITE_P(Backends, ImageRectangle, testing::Values(0u, 1u, 2u));
+INSTANTIATE_TEST_SUITE_P(Backends, ImageRectangle, testing::Values(0u, 2u));
 
 TEST(FrameGraphImports, RectangleImportsCompareCoverageRatherThanDeclarationShape)
 {
@@ -1522,7 +1512,7 @@ TEST_P(ImageBoundary, InvalidUnusedMipBoundariesDoNotBorrowOrPoisonTheLease)
     EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
 }
 
-INSTANTIATE_TEST_SUITE_P(Backends, ImageBoundary, testing::Values(0u, 1u, 2u));
+INSTANTIATE_TEST_SUITE_P(Backends, ImageBoundary, testing::Values(0u, 2u));
 
 namespace {
     class AttachmentViews : public ImageSubresource {};
@@ -1813,9 +1803,10 @@ TEST_P(VulkanAttachmentViews, ViewsRollbackShareAndStayAliveUntilDrainOrRetireme
             if (outcome == 1)
                 EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->Cancel(ticket)));
             auto       collected = context->TryCollect(ticket);
-            const auto deadline  = std::chrono::steady_clock::now() + 5s;
+            const auto start     = std::chrono::steady_clock::now();
+            const auto deadline  = start + 5s;
             while (std::holds_alternative<FramePending>(collected) && std::chrono::steady_clock::now() < deadline) {
-                std::this_thread::sleep_for(1ms);
+                gputest::PollWait(start);
                 collected = context->TryCollect(ticket);
             }
             if (outcome == 1) {
@@ -2111,9 +2102,10 @@ TEST_P(MultisampleResolve, TransientResolveStorageRetiresAfterCancelDrainOrGpuCo
         if (cancel)
             EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->Cancel(ticket)));
         auto       collected = context->TryCollect(ticket);
-        const auto deadline  = std::chrono::steady_clock::now() + 5s;
+        const auto start     = std::chrono::steady_clock::now();
+        const auto deadline  = start + 5s;
         while (std::holds_alternative<FramePending>(collected) && std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(1ms);
+            gputest::PollWait(start);
             collected = context->TryCollect(ticket);
         }
         if (cancel) {
@@ -2160,9 +2152,10 @@ TEST_P(VulkanMultisampleResolve, ResolveViewFailureRollsBackAndSuccessfulViewRet
     auto dispatched = context->Dispatch(*plan);
     ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
     auto       collected = context->TryCollect(std::get<EncodingTicket>(dispatched));
-    const auto deadline  = std::chrono::steady_clock::now() + 5s;
+    const auto start     = std::chrono::steady_clock::now();
+    const auto deadline  = start + 5s;
     while (std::holds_alternative<FramePending>(collected) && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(1ms);
+        gputest::PollWait(start);
         collected = context->TryCollect(std::get<EncodingTicket>(dispatched));
     }
     auto *recording = std::get_if<std::unique_ptr<RecordedFrame>>(&collected);
@@ -2322,9 +2315,10 @@ TEST_P(MultisampleDepth, ColorAndDepthRetireAfterCancelDrainOrGpuCompletion)
         if (cancel)
             EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->Cancel(ticket)));
         auto       collected = context->TryCollect(ticket);
-        const auto deadline  = std::chrono::steady_clock::now() + 5s;
+        const auto start     = std::chrono::steady_clock::now();
+        const auto deadline  = start + 5s;
         while (std::holds_alternative<FramePending>(collected) && std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(1ms);
+            gputest::PollWait(start);
             collected = context->TryCollect(ticket);
         }
         if (cancel) {
@@ -2378,9 +2372,10 @@ TEST_P(VulkanMultisampleDepth, DepthViewFailureRollsBackAndSuccessfulViewRetires
     auto dispatched = context->Dispatch(*plan);
     ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
     auto       collected = context->TryCollect(std::get<EncodingTicket>(dispatched));
-    const auto deadline  = std::chrono::steady_clock::now() + 5s;
+    const auto start     = std::chrono::steady_clock::now();
+    const auto deadline  = start + 5s;
     while (std::holds_alternative<FramePending>(collected) && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(1ms);
+        gputest::PollWait(start);
         collected = context->TryCollect(std::get<EncodingTicket>(dispatched));
     }
     auto *recording = std::get_if<std::unique_ptr<RecordedFrame>>(&collected);

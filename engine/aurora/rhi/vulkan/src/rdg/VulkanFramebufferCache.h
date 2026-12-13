@@ -93,6 +93,24 @@ namespace sky::aurora {
             }
             removed.clear();
         }
+        void Reset() noexcept
+        {
+            std::vector<std::shared_ptr<VulkanCachedFramebuffer>> removed;
+            {
+                std::lock_guard lock(mutex);
+                removed.reserve(entries.size());
+                for (auto &entry : entries)
+                    removed.push_back(std::move(entry.value));
+                index.clear();
+                imageIndex.clear();
+                entries.clear();
+                hits          = 0;
+                misses        = 0;
+                evictions     = 0;
+                invalidations = 0;
+            }
+            removed.clear();
+        }
         Stats GetStats() const noexcept
         {
             std::lock_guard lock(mutex);

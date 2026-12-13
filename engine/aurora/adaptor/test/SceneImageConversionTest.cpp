@@ -10,6 +10,7 @@
 #include <aurora/adaptor/renderer/SceneAssetSource.h>
 #include <aurora/pipeline/SceneMaterialContract.h>
 #include <aurora/shader/IShaderCompiler.h>
+#include <aurora/shader/ShaderCacheService.h>
 #include <aurora/shader/ShaderCompilerSlang.h>
 #include <chrono>
 #include <condition_variable>
@@ -385,6 +386,8 @@ namespace {
     protected:
         void SetUp() override
         {
+            previousMemoryOnlyCache = ShaderCacheService::Get().IsMemoryOnlyCacheEnabled();
+            ShaderCacheService::Get().SetMemoryOnlyCacheEnabled(false);
             ASSERT_TRUE(ShaderCompilerFactory::Get().RegisterOwned(compiler));
             files = std::make_shared<ShaderFileSystem>();
             files->AddVirtualFile("aurora/config/pipeline_variants.slang", "// @variant\n// @reserved 16\n// @source pipeline\n// @end\n");
@@ -410,6 +413,7 @@ namespace {
             compiler->Release();
             source.reset();
             ShaderCompilerFactory::Get().Unregister(compiler.get());
+            ShaderCacheService::Get().SetMemoryOnlyCacheEnabled(previousMemoryOnlyCache);
         }
         SceneResourceResult Resolve(size_t material)
         {
@@ -431,6 +435,7 @@ namespace {
         std::shared_ptr<GatedMaterialCompiler>              compiler = std::make_shared<GatedMaterialCompiler>();
         std::shared_ptr<ShaderFileSystem>                   files;
         std::shared_ptr<ISceneResourceSource>               source;
+        bool                                                previousMemoryOnlyCache = false;
     };
 
     class AsyncVirtualSceneMaterialSource : public AsyncSceneMaterialSource {

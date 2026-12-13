@@ -102,6 +102,22 @@ namespace sky::aurora {
         return limits.aliasingMode;
     }
 
+    void FrameTransientPool::Reset()
+    {
+        std::vector<Entry>     removedEntries;
+        std::vector<HeapBlock> removedHeaps;
+        {
+            std::lock_guard lock(mutex);
+            removedEntries.swap(entries);
+            removedHeaps.swap(heapBlocks);
+            stats              = {};
+            stats.aliasingMode = limits.aliasingMode;
+            useTick            = 0;
+        }
+        removedEntries.clear();
+        removedHeaps.clear();
+    }
+
     bool FrameTransientPool::MakeRoom(uint64_t bytes, uint64_t epoch)
     {
         if (!limits.objects || bytes > limits.bytes)

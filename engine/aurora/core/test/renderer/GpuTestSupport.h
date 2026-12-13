@@ -22,6 +22,29 @@ using namespace sky;
 using namespace sky::aurora;
 using namespace std::chrono_literals;
 
+namespace sky::aurora::gputest {
+    // Process-wide shared devices (VK Dynamic, VK RenderPass2, DX12) and GPU shader artifact cache (defined in GpuTestMain.cpp).
+    Device *AcquireSharedDevice(API api, bool dynamicRendering = true);
+    void    ReleaseSharedDevice(Device *device, bool checkDx12Errors = true);
+    void    ShutdownSharedDevices();
+
+    std::shared_ptr<const ShaderStageArtifact> CompileCachedGpuArtifact(ShaderTarget       target,
+                                                                        const std::string &source,
+                                                                        ShaderStageFlagBit stage,
+                                                                        const char        *entry,
+                                                                        std::string       &error);
+
+    // Avoids Windows 15.6ms sleep_for(1ms) quantization during fast GPU completion waits.
+    inline void PollWait(std::chrono::steady_clock::time_point start) noexcept
+    {
+        if (std::chrono::steady_clock::now() - start < std::chrono::milliseconds(5)) {
+            std::this_thread::yield();
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+} // namespace sky::aurora::gputest
+
 namespace {
     constexpr const char *kGpuResourceAttributes   = R"(
 [__AttributeUsage(_AttributeTargets.Var)]
@@ -196,22 +219,18 @@ float4 PSMain(float4 pos : SV_Position) : SV_Target {
         std::memcpy(&out, &bits, sizeof(out));
         return out;
     }
-    ShaderFunctionPtr     CompileGpuFunction(Device &device, const std::string &source, ShaderStageFlagBit stage, const char *entry)
+    ShaderFunctionPtr CompileGpuFunction(Device &device, const std::string &source, ShaderStageFlagBit stage, const char *entry)
     {
-        ShaderCompilerSlang compiler;
-        ShaderCompileDesc   descriptor{};
-        descriptor.source = kGpuResourceAttributes + source;
-        descriptor.entry  = entry;
-        descriptor.stage  = stage;
-        descriptor.target = device.GetAPI() == API::DX12 ? ShaderTarget::DXIL : ShaderTarget::SPIRV;
-        ShaderCompileResult result;
-        if (!compiler.Compile(descriptor, result)) {
-            ADD_FAILURE() << result.errorInfo;
+        const auto  target = device.GetAPI() == API::DX12 ? ShaderTarget::DXIL : ShaderTarget::SPIRV;
+        std::string error;
+        const auto  artifact = sky::aurora::gputest::CompileCachedGpuArtifact(target, kGpuResourceAttributes + source, stage, entry, error);
+        if (!artifact) {
+            ADD_FAILURE() << error;
             return {};
         }
         ShaderFunction::Descriptor function{};
         function.stage    = stage;
-        function.artifact = std::make_shared<const ShaderStageArtifact>(std::move(result));
+        function.artifact = artifact;
         return ShaderFunctionPtr(device.CreateShaderFunction(function));
     }
     std::vector<ShaderBindingPolicy> ComputeUniformPolicies(bool dynamic)
@@ -454,10 +473,11 @@ float4 PSMain(float4 pos : SV_Position) : SV_Target {
     };
     FenceQueryResult Await(Fence &fence)
     {
-        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        const auto start    = std::chrono::steady_clock::now();
+        const auto deadline = start + 5s;
         auto       result   = fence.Query();
         while (result.status == FenceStatus::PENDING && std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(1ms);
+            sky::aurora::gputest::PollWait(start);
             result = fence.Query();
         }
         return result;

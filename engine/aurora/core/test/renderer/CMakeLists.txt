@@ -63,6 +63,9 @@ if (SKY_BUILD_TEST AND WIN32)
         ${PROJECT_SOURCE_DIR}/engine/aurora/rhi/dx12/include
         ${PROJECT_SOURCE_DIR}/engine/aurora/rhi/dx12/src)
     target_compile_definitions(Aurora.Renderer.GpuSubmissionTest PRIVATE VK_NO_PROTOTYPES VK_USE_PLATFORM_WIN32_KHR)
+    if (MSVC)
+        target_compile_options(Aurora.Renderer.GpuSubmissionTest PRIVATE /bigobj)
+    endif()
     add_dependencies(Aurora.Renderer.GpuSubmissionTest Aurora.Vulkan Aurora.DX12)
     target_compile_definitions(Aurora.Renderer.GpuSubmissionTest PRIVATE
         SHADER_TEST_PACKAGE_ROOT="${PROJECT_BINARY_DIR}/shader-package-test/relocated/shaders"

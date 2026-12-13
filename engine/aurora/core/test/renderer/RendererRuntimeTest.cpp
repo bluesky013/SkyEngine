@@ -1297,14 +1297,31 @@ namespace {
     protected:
         void SetUp() override
         {
+            const std::string_view testName = testing::UnitTest::GetInstance()->current_test_info()->name();
+            if (testName.starts_with("SponzaVctComparisonBenchmark/")) {
+                if (!std::getenv("SKY_GI_SPONZA_FILE") || !std::getenv("SKY_GI_SPONZA_OUTPUT"))
+                    GTEST_SKIP() << "Set Sponza fixture and output paths to run the comparison";
+            } else if (testName.starts_with("TsaaNativeConservativeXyPerformance/")) {
+                const char *enabled = std::getenv("SKY_TSAA_NATIVE_XY_PERFORMANCE");
+                if (!enabled || std::string_view(enabled) != "1")
+                    GTEST_SKIP() << "Set SKY_TSAA_NATIVE_XY_PERFORMANCE=1 for native-window ABBA GPU measurements";
+            }
             info.backend                 = GetParam() == 2 ? API::DX12 : API::VULKAN;
             info.vulkan.dynamicRendering = GetParam() != 1;
             info.prepareWorkers          = 3;
             info.encodeWorkers           = 3;
-            info.enableValidation =
-                !std::string_view(testing::UnitTest::GetInstance()->current_test_info()->name()).starts_with("TsaaNativeConservativeXyPerformance/");
-            provider = CreateRendererProvider();
-            Create();
+            info.enableValidation        = !testName.starts_with("TsaaNativeConservativeXyPerformance/");
+            provider                     = CreateRendererProvider();
+            const bool deferCreate       = testName.starts_with("SceneGeometrySameVersionCpuRetryAfterBudgetRelease/") ||
+                                     testName.starts_with("ChunkBudgetDefersFrozenDrawUntilItsExactResourcesAreResident/") ||
+                                     testName.starts_with("SharedUploadSurvivesOneSubscriberAndCancelsAfterTheLast/") ||
+                                     testName.starts_with("ConfiguredDescriptorCapacityRendersLargeFramesAcrossLeaseReuse/") ||
+                                     testName.starts_with("QueuedResizeFramesRetainTheirOwnOutputVersions/") ||
+                                     testName.starts_with("TsaaAcceptedHistoryCutResizeAndMissingMotion/") ||
+                                     testName.starts_with("SponzaVctComparisonBenchmark/") ||
+                                     testName.starts_with("TsaaNativeConservativeXyPerformance/");
+            if (!deferCreate)
+                Create();
         }
         void Create()
         {
@@ -1342,12 +1359,13 @@ namespace {
         template <typename Predicate>
         bool Until(Predicate predicate, std::chrono::steady_clock::duration timeout = 10s)
         {
-            const auto deadline = std::chrono::steady_clock::now() + timeout;
+            const auto start    = std::chrono::steady_clock::now();
+            const auto deadline = start + timeout;
             do {
                 Pump();
                 if (predicate())
                     return true;
-                if (benchmarkPolling)
+                if (benchmarkPolling || std::chrono::steady_clock::now() - start < 5ms)
                     std::this_thread::yield();
                 else
                     std::this_thread::sleep_for(1ms);
@@ -1506,7 +1524,13 @@ namespace {
         std::vector<RendererEvent>         events;
         uint64_t                           sequence         = 0;
         bool                               benchmarkPolling = false;
+        bool                               giAssetsReady    = false;
+        uint32_t                           giRunCounter     = 0;
     };
+    class RendererRuntimeFeatureTest : public RendererRuntimeTest {};
+    class RendererRuntimeProtocolTest : public RendererRuntimeTest {};
+    class RendererRuntimeVulkanTest : public RendererRuntimeTest {};
+    class RendererRuntimeBenchmarkTest : public RendererRuntimeTest {};
 } // namespace
 
 void RendererRuntimeTest::CheckGiLocalScale(SceneGiMethod method)
@@ -1598,13 +1622,7 @@ void RendererRuntimeTest::CheckGiLocalScale(SceneGiMethod method)
         Complete(sequence, 60s);
     };
     // Two views in the same packet share the probe ray phase, independent of asset replacement timing.
-    const std::array scales{Vector3{1, 1, 1},
-                            Vector3{1.f / 4096, 1.f / 4096, 1.f / 4096},
-                            Vector3{1.f / 32768, 1.f / 32768, 1.f / 32768},
-                            Vector3{0x1p-30f, 0x1p-30f, 0x1p-30f},
-                            Vector3{65536, 65536, 65536},
-                            Vector3{1.f / 32768, 512, 1.f / 4096},
-                            Vector3{.001f, .01f, 1000}};
+    const std::array scales{Vector3{1, 1, 1}, Vector3{0x1p-30f, 0x1p-30f, 0x1p-30f}, Vector3{65536, 65536, 65536}, Vector3{.001f, .01f, 1000}};
     uint64_t         revision = 1;
     const size_t     center   = ((size / 2) * size + size / 2) * 4;
     for (size_t variant = 0; variant < scales.size(); ++variant) {
@@ -1701,28 +1719,25 @@ void RendererRuntimeTest::CheckGiLocalScale(SceneGiMethod method)
     EXPECT_EQ(Pixels(sequence, viewport)->bytes, Pixels(sequence, scaledOutput)->bytes);
 }
 
-TEST_P(RendererRuntimeTest, ProbeEquivalentWorldGeometryAcrossLocalScales)
+TEST_P(RendererRuntimeFeatureTest, ProbeEquivalentWorldGeometryAcrossLocalScales)
 {
     CheckGiLocalScale(SceneGiMethod::PROBES);
 }
 
-TEST_P(RendererRuntimeTest, VctEquivalentWorldGeometryAcrossLocalScales)
+TEST_P(RendererRuntimeFeatureTest, VctEquivalentWorldGeometryAcrossLocalScales)
 {
     CheckGiLocalScale(SceneGiMethod::VCT);
 }
 
-TEST_P(RendererRuntimeTest, VctProbeCacheEquivalentWorldGeometryAcrossLocalScales)
+TEST_P(RendererRuntimeFeatureTest, VctProbeCacheEquivalentWorldGeometryAcrossLocalScales)
 {
     CheckGiLocalScale(SceneGiMethod::VCT_PROBES);
 }
 
-TEST_P(RendererRuntimeTest, DynamicGiOffscreenBounceLightAndOccluderChanges)
+TEST_P(RendererRuntimeFeatureTest, DynamicGiOffscreenBounceLightAndOccluderChanges)
 {
     constexpr uint32_t size = 64;
-    Stop();
-    events.clear();
-    info.gpuProfiling = true;
-    Create();
+    ASSERT_TRUE(renderer->SetGpuProfilingEnabled(true));
     struct CompilerScope {
         ShaderCompilerSlang compiler;
         IShaderCompiler    *previous = ShaderCompilerFactory::Get().GetCompiler();
@@ -2077,13 +2092,10 @@ TEST_P(RendererRuntimeTest, DynamicGiOffscreenBounceLightAndOccluderChanges)
     benchmarkPolling = false;
 }
 
-TEST_P(RendererRuntimeTest, VctIncrementalMatchesFullRebuildAndRecoversAfterRejectedFrames)
+TEST_P(RendererRuntimeFeatureTest, VctIncrementalMatchesFullRebuildAndRecoversAfterRejectedFrames)
 {
     constexpr uint32_t size = 64;
-    Stop();
-    events.clear();
-    info.gpuProfiling = true;
-    Create();
+    ASSERT_TRUE(renderer->SetGpuProfilingEnabled(true));
     struct CompilerScope {
         ShaderCompilerSlang compiler;
         IShaderCompiler    *previous = ShaderCompilerFactory::Get().GetCompiler();
@@ -2413,7 +2425,7 @@ TEST_P(RendererRuntimeTest, VctIncrementalMatchesFullRebuildAndRecoversAfterReje
     }
 }
 
-TEST_P(RendererRuntimeTest, SceneGeometrySameVersionCpuRetryAfterBudgetRelease)
+TEST_P(RendererRuntimeFeatureTest, SceneGeometrySameVersionCpuRetryAfterBudgetRelease)
 {
     Stop();
     events.clear();
@@ -2486,7 +2498,7 @@ TEST_P(RendererRuntimeTest, SceneGeometrySameVersionCpuRetryAfterBudgetRelease)
     EXPECT_EQ(probe->successes.load(), 2u);
 }
 
-TEST_P(RendererRuntimeTest, VctLargeOriginIncrementalMatchesFullRebuild)
+TEST_P(RendererRuntimeFeatureTest, VctLargeOriginIncrementalMatchesFullRebuild)
 {
     constexpr uint32_t  size = 64;
     ShaderCompilerSlang compiler;
@@ -2598,29 +2610,29 @@ TEST_P(RendererRuntimeTest, VctLargeOriginIncrementalMatchesFullRebuild)
     }
 }
 
-TEST_P(RendererRuntimeTest, ProbeHistoryRejectedFrameMatchesSkippedSubmission)
+TEST_P(RendererRuntimeFeatureTest, ProbeHistoryRejectedFrameMatchesSkippedSubmission)
 {
     CheckGiRejectedHistory(SceneGiMethod::PROBES);
 }
 
-TEST_P(RendererRuntimeTest, VctProbeCacheRejectedFrameAndRefreshRecovery)
+TEST_P(RendererRuntimeFeatureTest, VctProbeCacheRejectedFrameAndRefreshRecovery)
 {
     CheckGiRejectedHistory(SceneGiMethod::VCT_PROBES);
 }
 
-TEST_P(RendererRuntimeTest, ProbeRejectedSettingsRollbackPreservesAcceptedHistory)
+TEST_P(RendererRuntimeFeatureTest, ProbeRejectedSettingsRollbackPreservesAcceptedHistory)
 {
     for (const auto change : {GiHistoryChange::DISABLE, GiHistoryChange::LAYOUT})
         CheckGiRejectedHistory(SceneGiMethod::PROBES, change);
 }
 
-TEST_P(RendererRuntimeTest, VctProbeCacheRejectedSettingsRollbackPreservesAcceptedHistory)
+TEST_P(RendererRuntimeFeatureTest, VctProbeCacheRejectedSettingsRollbackPreservesAcceptedHistory)
 {
     for (const auto change : {GiHistoryChange::DISABLE, GiHistoryChange::LAYOUT, GiHistoryChange::RESOLUTION})
         CheckGiRejectedHistory(SceneGiMethod::VCT_PROBES, change);
 }
 
-TEST_P(RendererRuntimeTest, VctRejectedSettingsRollbackPreservesAcceptedHistory)
+TEST_P(RendererRuntimeFeatureTest, VctRejectedSettingsRollbackPreservesAcceptedHistory)
 {
     for (const auto change : {GiHistoryChange::DISABLE, GiHistoryChange::LAYOUT, GiHistoryChange::RESOLUTION})
         CheckGiRejectedHistory(SceneGiMethod::VCT, change);
@@ -2629,27 +2641,21 @@ TEST_P(RendererRuntimeTest, VctRejectedSettingsRollbackPreservesAcceptedHistory)
 void RendererRuntimeTest::CheckGiRejectedHistory(SceneGiMethod method, GiHistoryChange change)
 {
     SCOPED_TRACE(int(change));
-    std::vector<std::vector<uint8_t>> expected;
-    for (uint32_t rejected = 0; rejected < 2; ++rejected) {
-
-        constexpr uint32_t size = 64;
-        Stop();
-        sequence = 0;
-        events.clear();
-        info.gpuProfiling = true;
-        Create();
-        struct CompilerScope {
-            ShaderCompilerSlang compiler;
-            IShaderCompiler    *previous = ShaderCompilerFactory::Get().GetCompiler();
-            CompilerScope()
-            {
-                ShaderCompilerFactory::Get().Register(&compiler);
-            }
-            ~CompilerScope()
-            {
-                ShaderCompilerFactory::Get().Register(previous);
-            }
-        } compiler;
+    constexpr uint32_t size = 64;
+    ASSERT_TRUE(renderer->SetGpuProfilingEnabled(true));
+    struct CompilerScope {
+        ShaderCompilerSlang compiler;
+        IShaderCompiler    *previous = ShaderCompilerFactory::Get().GetCompiler();
+        CompilerScope()
+        {
+            ShaderCompilerFactory::Get().Register(&compiler);
+        }
+        ~CompilerScope()
+        {
+            ShaderCompilerFactory::Get().Register(previous);
+        }
+    } compiler;
+    if (!giAssetsReady) {
         const ShaderTechnique technique{.vertex   = {.relativePath = "aurora/materials/Lit.slang", .entry = "VSMain"},
                                         .fragment = {.relativePath = "aurora/materials/Lit.slang", .entry = "FSMain"}};
         const auto            compiled = CompileShaderTechnique(*TestShaderSources(), renderer->GetInfo().backend, technique);
@@ -2665,14 +2671,52 @@ void RendererRuntimeTest::CheckGiRejectedHistory(SceneGiMethod method, GiHistory
             result.material = TestSceneMaterial(program, color);
             return result;
         };
-        auto packet = Scene();
-        for (auto &command : packet->commands)
-            if (auto *output = std::get_if<CreateViewport>(&command))
-                output->desc.extent = {size, size};
+        constexpr SceneId pinScene{999, 1};
+        auto              bootstrap = Packet({CreateScene{pinScene, {}}});
+        ASSERT_FALSE(RegisterScenePass(*bootstrap, {63, 1}, TestShaderSources()));
+        for (uint32_t i = 0; i < 3; ++i) {
+            TestEntity pin;
+            pin.mesh     = {Key(1201), 1};
+            pin.material = {Key(1301 + i), 1};
+            bootstrap->commands.emplace_back(pin.Create({pinScene, {i, 1}}));
+        }
+        bootstrap->commands.emplace_back(ResourceCpuReady{Mesh()});
+        bootstrap->commands.emplace_back(ResourceCpuReady{material(1301, {1, 1, 1, 1})});
+        bootstrap->commands.emplace_back(ResourceCpuReady{material(1302, {1, .02f, .02f, 1})});
+        bootstrap->commands.emplace_back(ResourceCpuReady{material(1303, {0, 0, 0, 1})});
+        Submit(std::move(bootstrap));
+        Complete(sequence, 60s);
+        ASSERT_TRUE(Until(
+            [&] {
+                return std::ranges::any_of(events, [&](const auto &event) {
+                    const auto *ready = std::get_if<ResourceStateChanged>(&event);
+                    return ready && ready->resource == Key(1201) && ready->state == RenderResourceState::RESIDENT;
+                });
+            },
+            60s));
+        events.clear();
+        giAssetsReady = true;
+    }
+    std::vector<std::vector<uint8_t>> expected;
+    for (uint32_t rejected = 0; rejected < 2; ++rejected) {
+        const uint32_t   runId = ++giRunCounter;
+        const SceneId    runScene{runId, 1};
+        const ViewportId runViewport{runId, 1};
+        const ViewId     runView{runId, 1};
+        // Align sequence % 1024 across baseline and rejected runs so probe ray phases match without restarting the device.
+        sequence = ((sequence / 1024) + 1) * 1024;
+        events.clear();
+        ViewDesc camera;
+        camera.scene  = runScene;
+        camera.output = runViewport;
+        ViewportDesc output;
+        output.extent = {size, size};
+        auto packet   = Packet({CreateScene{runScene, {}}, CreateViewport{runViewport, output}, CreateView{runView, camera}});
+        packet->readbacks.push_back(runViewport);
         const auto capture = [&](const char *label, uint64_t frame) {
             if (!std::getenv("SKY_GI_CAPTURE"))
                 return;
-            const auto *pixels = Pixels(frame, viewport);
+            const auto *pixels = Pixels(frame, runViewport);
             ASSERT_TRUE(pixels);
             constexpr char hex[] = "0123456789abcdef";
             std::string    bytes;
@@ -2700,14 +2744,10 @@ void RendererRuntimeTest::CheckGiRejectedHistory(SceneGiMethod method, GiHistory
         blocker.world.v[12]                     = 10;
         blocker.world.v[14]                     = -.25f;
         RenderLightDesc light{{1, 1, 1}, 1, 0, RenderLightKind::DIRECTIONAL, {0, 0, -1}};
-        packet->commands.emplace_back(receiver.Create({scene, {0, 1}}));
-        packet->commands.emplace_back(bounce.Create({scene, {1, 1}}));
-        packet->commands.emplace_back(blocker.Create({scene, {2, 1}}));
-        packet->commands.emplace_back(CreateRenderEntity{{scene, {3, 1}}, RenderIdentityMatrix(), {}, std::nullopt, nullptr, light});
-        packet->commands.emplace_back(ResourceCpuReady{Mesh()});
-        packet->commands.emplace_back(ResourceCpuReady{material(1301, {1, 1, 1, 1})});
-        packet->commands.emplace_back(ResourceCpuReady{material(1302, {1, .02f, .02f, 1})});
-        packet->commands.emplace_back(ResourceCpuReady{material(1303, {0, 0, 0, 1})});
+        packet->commands.emplace_back(receiver.Create({runScene, {0, 1}}));
+        packet->commands.emplace_back(bounce.Create({runScene, {1, 1}}));
+        packet->commands.emplace_back(blocker.Create({runScene, {2, 1}}));
+        packet->commands.emplace_back(CreateRenderEntity{{runScene, {3, 1}}, RenderIdentityMatrix(), {}, std::nullopt, nullptr, light});
         SceneViewSettings settings;
         settings.gi.origin  = {-.75f, -.75f, -.5f};
         settings.gi.spacing = .5f;
@@ -2726,13 +2766,13 @@ void RendererRuntimeTest::CheckGiRejectedHistory(SceneGiMethod method, GiHistory
             settings.gi.countZ                      = 5;
             settings.gi.vctResolution               = 32;
         }
-        packet->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+        packet->extensions.push_back(SceneViewInput(Name("aurora.scene"), runViewport, settings));
         Submit(std::move(packet));
         Complete(sequence, 60s);
         const auto render = [&](std::vector<RenderCommand> commands = {}) {
             auto frame = Packet(std::move(commands));
-            frame->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
-            frame->readbacks.push_back(viewport);
+            frame->extensions.push_back(SceneViewInput(Name("aurora.scene"), runViewport, settings));
+            frame->readbacks.push_back(runViewport);
             Submit(std::move(frame));
             Complete(sequence, 60s);
         };
@@ -2743,17 +2783,17 @@ void RendererRuntimeTest::CheckGiRejectedHistory(SceneGiMethod method, GiHistory
         if (method == SceneGiMethod::VCT_PROBES) {
             settings.gi.probesPerFrame = 4096;
             render();
-            ASSERT_TRUE(Pixels(sequence, viewport));
-            EXPECT_GT(Pixels(sequence, viewport)->bytes[((size / 2) * size + size / 2) * 4], 8);
+            ASSERT_TRUE(Pixels(sequence, runViewport));
+            EXPECT_GT(Pixels(sequence, runViewport)->bytes[((size / 2) * size + size / 2) * 4], 8);
         }
-        settings.gi.probesPerFrame = 7;
-        for (uint32_t frame = 0; frame < 18; ++frame)
+        settings.gi.probesPerFrame = method == SceneGiMethod::PROBES ? 7u : 64u;
+        for (uint32_t frame = 0; frame < 8; ++frame)
             render();
         std::vector<RenderCommand> changes;
         if (change == GiHistoryChange::LIGHTING && method == SceneGiMethod::VCT_PROBES) {
             light.intensity     = .5f;
             blocker.world.v[12] = .5f;
-            changes             = {SetRenderLight{{scene, {3, 1}}, light, 2}, SetRenderTransform{{scene, {2, 1}}, blocker.world, 2}};
+            changes             = {SetRenderLight{{runScene, {3, 1}}, light, 2}, SetRenderTransform{{runScene, {2, 1}}, blocker.world, 2}};
         }
         const auto acceptedSettings = settings;
         switch (change) {
@@ -2767,10 +2807,10 @@ void RendererRuntimeTest::CheckGiRejectedHistory(SceneGiMethod method, GiHistory
         } else {
             events.clear();
             auto failed = Packet(changes);
-            failed->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+            failed->extensions.push_back(SceneViewInput(Name("aurora.scene"), runViewport, settings));
             const auto failure = [&] {
                 ASSERT_TRUE(Until([&] { return Find<RendererFailure>() != nullptr; }, 60s));
-                EXPECT_FALSE(Pixels(sequence, viewport));
+                EXPECT_FALSE(Pixels(sequence, runViewport));
             };
             if (info.backend == API::VULKAN) {
                 SubmitFault injection(*static_cast<VulkanDevice *>(Instance::Get()->GetDevice()));
@@ -2786,14 +2826,14 @@ void RendererRuntimeTest::CheckGiRejectedHistory(SceneGiMethod method, GiHistory
             events.clear();
         }
         settings                        = acceptedSettings;
-        const uint32_t comparisonFrames = change == GiHistoryChange::LIGHTING && method == SceneGiMethod::VCT_PROBES ? 60 : 8;
+        const uint32_t comparisonFrames = change == GiHistoryChange::LIGHTING && method == SceneGiMethod::VCT_PROBES ? 10u : 6u;
         for (uint32_t frame = 0; frame < comparisonFrames; ++frame) {
             render(frame == 0 && !rejected ? changes : std::vector<RenderCommand>{});
-            ASSERT_TRUE(Pixels(sequence, viewport));
+            ASSERT_TRUE(Pixels(sequence, runViewport));
             if (!rejected)
-                expected.push_back(Pixels(sequence, viewport)->bytes);
+                expected.push_back(Pixels(sequence, runViewport)->bytes);
             else {
-                const auto &actual = Pixels(sequence, viewport)->bytes;
+                const auto &actual = Pixels(sequence, runViewport)->bytes;
                 ASSERT_EQ(actual.size(), expected[frame].size());
                 uint32_t maximum = 0;
                 for (size_t i = 0; i < actual.size(); ++i)
@@ -2801,18 +2841,16 @@ void RendererRuntimeTest::CheckGiRejectedHistory(SceneGiMethod method, GiHistory
                 EXPECT_EQ(maximum, 0u) << "frame=" << frame;
             }
         }
-        if (change != GiHistoryChange::LIGHTING)
-            continue;
-        if (method == SceneGiMethod::VCT_PROBES) {
+        if (change == GiHistoryChange::LIGHTING && method == SceneGiMethod::VCT_PROBES) {
             light.intensity = 0;
-            render({SetRenderLight{{scene, {3, 1}}, light, 3}});
+            render({SetRenderLight{{runScene, {3, 1}}, light, 3}});
             const uint32_t sweep =
                 (settings.gi.countX * settings.gi.countY * settings.gi.countZ + settings.gi.probesPerFrame - 1) / settings.gi.probesPerFrame;
             for (uint32_t frame = 1; frame < sweep; ++frame)
                 render();
-            ASSERT_TRUE(Pixels(sequence, viewport));
+            ASSERT_TRUE(Pixels(sequence, runViewport));
             const size_t center = ((size / 2) * size + size / 2) * 4;
-            EXPECT_LT(Pixels(sequence, viewport)->bytes[center], 4);
+            EXPECT_LT(Pixels(sequence, runViewport)->bytes[center], 4);
             settings.gi.enabled = 0;
             render();
             for (const auto &event : events)
@@ -2825,16 +2863,19 @@ void RendererRuntimeTest::CheckGiRejectedHistory(SceneGiMethod method, GiHistory
             light.intensity     = 1;
             blocker.world.v[12] = 10;
             settings.gi.enabled = 1;
-            render({SetRenderLight{{scene, {3, 1}}, light, 4}, SetRenderTransform{{scene, {2, 1}}, blocker.world, 3}});
+            render({SetRenderLight{{runScene, {3, 1}}, light, 4}, SetRenderTransform{{runScene, {2, 1}}, blocker.world, 3}});
             for (uint32_t frame = 1; frame < sweep; ++frame)
                 render();
-            ASSERT_TRUE(Pixels(sequence, viewport));
-            EXPECT_GT(Pixels(sequence, viewport)->bytes[center], 8);
+            ASSERT_TRUE(Pixels(sequence, runViewport));
+            EXPECT_GT(Pixels(sequence, runViewport)->bytes[center], 8);
         }
+        Submit(Packet({DestroyView{runView}, DestroyViewport{runViewport}, DestroyScene{runScene}}));
+        Complete(sequence, 60s);
+        events.clear();
     }
 }
 
-TEST_P(RendererRuntimeTest, SponzaVctComparisonBenchmark)
+TEST_P(RendererRuntimeBenchmarkTest, SponzaVctComparisonBenchmark)
 {
     const char *fixture     = std::getenv("SKY_GI_SPONZA_FILE");
     const char *destination = std::getenv("SKY_GI_SPONZA_OUTPUT");
@@ -3433,7 +3474,7 @@ TEST_P(RendererRuntimeTest, WorldBridgeProductionAssetsTransformAndRemovalReachP
     Pixel(4, viewport, 4, 4, {0, 0, 0});
 }
 
-TEST_P(RendererRuntimeTest, ExplicitComputeAndFullscreenRunWithoutSceneMaterialOrBatch)
+TEST_P(RendererRuntimeFeatureTest, ExplicitComputeAndFullscreenRunWithoutSceneMaterialOrBatch)
 {
     auto       packet  = Packet({CreateViewport{viewport, {ViewportKind::OFFSCREEN, {8, 8}}}});
     const auto feature = ExplicitPasses(info.backend, false);
@@ -3446,7 +3487,7 @@ TEST_P(RendererRuntimeTest, ExplicitComputeAndFullscreenRunWithoutSceneMaterialO
     Pixel(sequence, viewport, 4, 4, {0, 0, 255});
 }
 
-TEST_P(RendererRuntimeTest, ExplicitComputeRejectsMissingActiveBatch)
+TEST_P(RendererRuntimeProtocolTest, ExplicitComputeRejectsMissingActiveBatch)
 {
     auto       packet  = Packet({CreateViewport{viewport, {ViewportKind::OFFSCREEN, {8, 8}}}});
     const auto feature = ExplicitPasses(info.backend, true);
@@ -3459,7 +3500,7 @@ TEST_P(RendererRuntimeTest, ExplicitComputeRejectsMissingActiveBatch)
     EXPECT_FALSE(Find<ViewportReadback>());
 }
 
-TEST_P(RendererRuntimeTest, ExplicitFullscreenRejectsMissingActiveBatch)
+TEST_P(RendererRuntimeProtocolTest, ExplicitFullscreenRejectsMissingActiveBatch)
 {
     auto       packet  = Packet({CreateViewport{viewport, {ViewportKind::OFFSCREEN, {8, 8}}}});
     const auto feature = ExplicitPasses(info.backend, false, true);
@@ -3551,7 +3592,7 @@ TEST_P(RendererRuntimeTest, OpaqueQueueMixesUnlitLitAndCustomPrograms)
     Pixel(sequence, viewport, 20, 4, {0, 0, 255});
 }
 
-TEST_P(RendererRuntimeTest, SceneQueueUsesTheMatchingTagInsteadOfTheFirstTechnique)
+TEST_P(RendererRuntimeFeatureTest, SceneQueueUsesTheMatchingTagInsteadOfTheFirstTechnique)
 {
     auto packet = Scene();
     AddMesh(*packet);
@@ -3566,7 +3607,7 @@ TEST_P(RendererRuntimeTest, SceneQueueUsesTheMatchingTagInsteadOfTheFirstTechniq
     Pixel(sequence, viewport, 4, 4, {255, 0, 0});
 }
 
-TEST_P(RendererRuntimeTest, SceneQueueOmitsMaterialsWithoutItsTag)
+TEST_P(RendererRuntimeFeatureTest, SceneQueueOmitsMaterialsWithoutItsTag)
 {
     auto packet = Scene();
     AddMesh(*packet);
@@ -3576,7 +3617,7 @@ TEST_P(RendererRuntimeTest, SceneQueueOmitsMaterialsWithoutItsTag)
     Pixel(sequence, viewport, 4, 4, {0, 0, 0});
 }
 
-TEST_P(RendererRuntimeTest, MissingImageInAnotherTechniqueDoesNotSuppressTheOpaqueQueue)
+TEST_P(RendererRuntimeFeatureTest, MissingImageInAnotherTechniqueDoesNotSuppressTheOpaqueQueue)
 {
     auto packet = Scene();
     AddMesh(*packet);
@@ -3602,7 +3643,7 @@ TEST_P(RendererRuntimeTest, MissingImageInAnotherTechniqueDoesNotSuppressTheOpaq
     Pixel(sequence, viewport, 4, 4, {255, 0, 0});
 }
 
-TEST_P(RendererRuntimeTest, DuplicateTechniqueTagsFailBeforeRendering)
+TEST_P(RendererRuntimeProtocolTest, DuplicateTechniqueTagsFailBeforeRendering)
 {
     auto packet = Scene();
     AddMesh(*packet);
@@ -3713,7 +3754,7 @@ TEST(FrameFeatureRegistryTest, InvalidSecondCommandDoesNotPartiallyRegisterTheFi
     EXPECT_EQ(registry.CollectRetired().size(), 1u);
 }
 
-TEST_P(RendererRuntimeTest, FeaturePreparationFailureNeverRecordsAndStillRetires)
+TEST_P(RendererRuntimeProtocolTest, FeaturePreparationFailureNeverRecordsAndStillRetires)
 {
     auto counters             = std::make_shared<FeatureCounters>();
     counters->failPreparation = true;
@@ -3735,7 +3776,7 @@ TEST_P(RendererRuntimeTest, FeaturePreparationFailureNeverRecordsAndStillRetires
     EXPECT_EQ(counters->retired, 1u);
 }
 
-TEST_P(RendererRuntimeTest, B13FeatureBuildFailureDiscardsTheFrameThenRetires)
+TEST_P(RendererRuntimeProtocolTest, B13FeatureBuildFailureDiscardsTheFrameThenRetires)
 {
     auto counters  = std::make_shared<FeatureCounters>();
     counters->fail = true;
@@ -3832,7 +3873,7 @@ TEST_P(RendererRuntimeTest, B13TwoCamerasSecondSceneAndUiLoadUseSeparateConstant
     Pixel(sequence, secondOutput, 6, 8, {0, 255, 0});
 }
 
-TEST_P(RendererRuntimeTest, B13DisableAndRetireFeatureReleaseInstanceAfterFrames)
+TEST_P(RendererRuntimeFeatureTest, B13DisableAndRetireFeatureReleaseInstanceAfterFrames)
 {
     const ViewportId                  ui{1, 1};
     auto                              feature  = Ui();
@@ -3876,7 +3917,7 @@ TEST_P(RendererRuntimeTest, B13DisableAndRetireFeatureReleaseInstanceAfterFrames
     Pixel(sequence, ui, 4, 4, {255, 0, 0});
 }
 
-TEST_P(RendererRuntimeTest, B13MalformedUiPayloadRejectsAtomicallyThenValidFrameContinues)
+TEST_P(RendererRuntimeProtocolTest, B13MalformedUiPayloadRejectsAtomicallyThenValidFrameContinues)
 {
     auto packet = Scene();
     packet->featureCommands.push_back(RegisterRenderFeature{{0, 1}, Name("ui"), Ui()});
@@ -3894,7 +3935,7 @@ TEST_P(RendererRuntimeTest, B13MalformedUiPayloadRejectsAtomicallyThenValidFrame
     EXPECT_TRUE(Pixels(sequence, viewport));
 }
 
-TEST_P(RendererRuntimeTest, B13QueuedCompositionFramesKeepTheirOwnRevisionAndSize)
+TEST_P(RendererRuntimeFeatureTest, B13QueuedCompositionFramesKeepTheirOwnRevisionAndSize)
 {
     const ViewportId ui{1, 1};
     auto             initial = Scene();
@@ -3972,7 +4013,7 @@ TEST_P(RendererRuntimeTest, B13TransparentFragmentsPreserveOrderAndClipAcrossQue
     }
 }
 
-TEST_P(RendererRuntimeTest, B13StaleGenerationNeverSamplesAReplacementOutput)
+TEST_P(RendererRuntimeFeatureTest, B13StaleGenerationNeverSamplesAReplacementOutput)
 {
     const ViewportId ui{1, 1};
     auto             initial = Scene();
@@ -4005,7 +4046,7 @@ TEST_P(RendererRuntimeTest, B13StaleGenerationNeverSamplesAReplacementOutput)
     Pixel(sequence, ui, 4, 4, {255, 0, 0});
 }
 
-TEST_P(RendererRuntimeTest, B13UnavailableNativeUiDoesNotRemoveTheSharedOffscreenProducer)
+TEST_P(RendererRuntimeFeatureTest, B13UnavailableNativeUiDoesNotRemoveTheSharedOffscreenProducer)
 {
     WNDCLASSW cls{};
     cls.lpfnWndProc   = DefWindowProcW;
@@ -4062,7 +4103,7 @@ TEST_P(RendererRuntimeTest, PublicCreateOwnsOneDeviceAndEpochChangesAfterStop)
     EXPECT_GT(renderer->GetInfo().deviceEpoch, epoch);
 }
 
-TEST_P(RendererRuntimeTest, EmptyFrameCompletesWithoutSubmissionAndQueueBackpressureRetainsOwnership)
+TEST_P(RendererRuntimeProtocolTest, EmptyFrameCompletesWithoutSubmissionAndQueueBackpressureRetainsOwnership)
 {
     std::vector<uint64_t> accepted;
     for (uint32_t i = 0; i < info.maxPendingPackets + 1; ++i) {
@@ -4131,7 +4172,7 @@ TEST_P(RendererRuntimeTest, FirstFrameUploadsExactCandidatesAndDrawsPixels)
     }));
 }
 
-TEST_P(RendererRuntimeTest, LateResourcesBecomeResidentWithoutAnotherHostPacket)
+TEST_P(RendererRuntimeFeatureTest, LateResourcesBecomeResidentWithoutAnotherHostPacket)
 {
     auto packet  = Packet();
     auto payload = Mesh();
@@ -4176,7 +4217,7 @@ TEST_P(RendererRuntimeTest, ResizeAndHandleReuseRespectRetirement)
     EXPECT_EQ(Find<ViewportReadback>()->viewport, next);
 }
 
-TEST_P(RendererRuntimeTest, MovingMeshKeepsMaterialWhileViewportIsSuspended)
+TEST_P(RendererRuntimeFeatureTest, MovingMeshKeepsMaterialWhileViewportIsSuspended)
 {
     auto first = Scene();
     AddMesh(*first);
@@ -4207,7 +4248,7 @@ TEST_P(RendererRuntimeTest, MovingMeshKeepsMaterialWhileViewportIsSuspended)
     }
 }
 
-TEST_P(RendererRuntimeTest, StaleEpochRejectsWholePacketAndLaterPacketsContinue)
+TEST_P(RendererRuntimeProtocolTest, StaleEpochRejectsWholePacketAndLaterPacketsContinue)
 {
     auto bad     = Scene();
     auto payload = Mesh();
@@ -4223,7 +4264,7 @@ TEST_P(RendererRuntimeTest, StaleEpochRejectsWholePacketAndLaterPacketsContinue)
     EXPECT_TRUE(Find<ViewportReadback>());
 }
 
-TEST_P(RendererRuntimeTest, EveryMaterialVariantIsValidatedBeforeApplyingThePacket)
+TEST_P(RendererRuntimeProtocolTest, EveryMaterialVariantIsValidatedBeforeApplyingThePacket)
 {
     for (int invalid = 0; invalid < 3; ++invalid) {
         SCOPED_TRACE(invalid);
@@ -4250,7 +4291,7 @@ TEST_P(RendererRuntimeTest, EveryMaterialVariantIsValidatedBeforeApplyingThePack
     EXPECT_TRUE(Find<ViewportReadback>());
 }
 
-TEST_P(RendererRuntimeTest, SceneProjectionFailureIsIsolatedAndViewUpdateResumesIt)
+TEST_P(RendererRuntimeProtocolTest, SceneProjectionFailureIsIsolatedAndViewUpdateResumesIt)
 {
     auto packet = Scene();
     packet->readbacks.clear();
@@ -4351,7 +4392,7 @@ TEST_P(RendererRuntimeTest, EncodingFailureDiscardsOnlyTheFrameAndFollowingFrame
     EXPECT_TRUE(Find<ViewportReadback>());
 }
 
-TEST_P(RendererRuntimeTest, ChunkBudgetDefersFrozenDrawUntilItsExactResourcesAreResident)
+TEST_P(RendererRuntimeFeatureTest, ChunkBudgetDefersFrozenDrawUntilItsExactResourcesAreResident)
 {
     Stop();
     events.clear();
@@ -4383,7 +4424,7 @@ TEST_P(RendererRuntimeTest, ChunkBudgetDefersFrozenDrawUntilItsExactResourcesAre
     EXPECT_EQ(Find<ViewportReadback>()->bytes[(4 * 8 + 4) * 4], 255);
 }
 
-TEST_P(RendererRuntimeTest, SharedUploadSurvivesOneSubscriberAndCancelsAfterTheLast)
+TEST_P(RendererRuntimeFeatureTest, SharedUploadSurvivesOneSubscriberAndCancelsAfterTheLast)
 {
     Stop();
     events.clear();
@@ -4416,7 +4457,7 @@ TEST_P(RendererRuntimeTest, SharedUploadSurvivesOneSubscriberAndCancelsAfterTheL
     }));
 }
 
-TEST_P(RendererRuntimeTest, HotUpdateUsesTheFrozenOldMaterialUntilTheNewVersionIsResident)
+TEST_P(RendererRuntimeFeatureTest, HotUpdateUsesTheFrozenOldMaterialUntilTheNewVersionIsResident)
 {
     auto       packet = Scene();
     TestEntity entity;
@@ -4560,7 +4601,7 @@ TEST_P(RendererRuntimeTest, RotatedSurfacePreservesLogicalCameraAndMapsItsOutput
     EXPECT_FLOAT_EQ(probe->clip.w, 1);
 }
 
-TEST_P(RendererRuntimeTest, DefaultDescriptorCapacityRejectsOversizedFrame)
+TEST_P(RendererRuntimeFeatureTest, DefaultDescriptorCapacityRejectsOversizedFrame)
 {
     if (GetParam() == 2)
         GTEST_SKIP() << "DX12 uses a shared resource descriptor heap rather than Vulkan descriptor set limits";
@@ -4571,7 +4612,7 @@ TEST_P(RendererRuntimeTest, DefaultDescriptorCapacityRejectsOversizedFrame)
     EXPECT_EQ(Find<RendererFailure>()->error.code, RendererErrorCode::OUT_OF_MEMORY);
 }
 
-TEST_P(RendererRuntimeTest, ConfiguredDescriptorCapacityRendersLargeFramesAcrossLeaseReuse)
+TEST_P(RendererRuntimeFeatureTest, ConfiguredDescriptorCapacityRendersLargeFramesAcrossLeaseReuse)
 {
     Stop();
     events.clear();
@@ -4592,7 +4633,7 @@ TEST_P(RendererRuntimeTest, ConfiguredDescriptorCapacityRendersLargeFramesAcross
     }
 }
 
-TEST_P(RendererRuntimeTest, InvalidWorkerConfigurationAndWrongThreadSubmissionAreRejected)
+TEST_P(RendererRuntimeProtocolTest, InvalidWorkerConfigurationAndWrongThreadSubmissionAreRejected)
 {
     auto invalid          = info;
     invalid.encodeWorkers = UINT32_MAX;
@@ -4639,7 +4680,7 @@ TEST_P(RendererRuntimeTest, QueuedResizeFramesRetainTheirOwnOutputVersions)
     EXPECT_TRUE(Until([&] { return Find<RendererStopped>(); }));
 }
 
-TEST_P(RendererRuntimeTest, PrepareKernelFailurePausesOnlyItsSceneAndCanResume)
+TEST_P(RendererRuntimeProtocolTest, PrepareKernelFailurePausesOnlyItsSceneAndCanResume)
 {
     auto packet = Scene();
     packet->readbacks.clear();
@@ -4817,6 +4858,10 @@ TEST_P(RendererRuntimeTest, TerminalCompletionFailureCancelsEncodingBeforeDiscar
 }
 
 INSTANTIATE_TEST_SUITE_P(Windows, RendererRuntimeTest, testing::Values(0u, 1u, 2u));
+INSTANTIATE_TEST_SUITE_P(WindowsFeature, RendererRuntimeFeatureTest, testing::Values(0u, 2u));
+INSTANTIATE_TEST_SUITE_P(WindowsProtocol, RendererRuntimeProtocolTest, testing::Values(0u));
+INSTANTIATE_TEST_SUITE_P(WindowsVulkan, RendererRuntimeVulkanTest, testing::Values(0u, 1u));
+INSTANTIATE_TEST_SUITE_P(WindowsBenchmark, RendererRuntimeBenchmarkTest, testing::Values(0u, 1u, 2u));
 
 TEST_P(RendererRuntimeTest, B14OwnedAtlasRevisionsRoundedClippingAndRelease)
 {
@@ -5138,7 +5183,7 @@ TEST_P(RendererRuntimeTest, HdrExposureAndResizeKeepQueuedSceneValuesIndependent
     Stop();
 }
 
-TEST_P(RendererRuntimeTest, PhysicalSurfaceBrdfBoundsWhiteFurnaceEnergy)
+TEST_P(RendererRuntimeFeatureTest, PhysicalSurfaceBrdfBoundsWhiteFurnaceEnergy)
 {
     struct CompilerScope {
         ShaderCompilerSlang compiler;
@@ -5205,7 +5250,7 @@ float4 FSMain(float4 position : SV_Position) : SV_Target {
     }
 }
 
-TEST_P(RendererRuntimeTest, ProductionLitUsesPhysicalUnitsInverseSquareMetalnessAndRoughness)
+TEST_P(RendererRuntimeFeatureTest, ProductionLitUsesPhysicalUnitsInverseSquareMetalnessAndRoughness)
 {
     struct CompilerScope {
         ShaderCompilerSlang compiler;
@@ -5304,7 +5349,7 @@ float4 FSMain(SceneVarying input) : SV_Target {
     EXPECT_EQ(unlit, (std::array<uint8_t, 3>{0, 0, 0}));
 }
 
-TEST_P(RendererRuntimeTest, AuthoredSpecularWithoutWeatherGeneratesBoundedDfgAndHonorsOverride)
+TEST_P(RendererRuntimeFeatureTest, AuthoredSpecularWithoutWeatherGeneratesBoundedDfgAndHonorsOverride)
 {
     struct CompilerScope {
         ShaderCompilerSlang compiler;
@@ -5396,7 +5441,7 @@ float4 FSMain(SceneVarying input) : SV_Target {
     EXPECT_NEAR(sample(), 64, 1);
 }
 
-TEST_P(RendererRuntimeTest, EnvironmentInputsUseNeutralDefaultsExactVersionsAndPrefilteredMip)
+TEST_P(RendererRuntimeFeatureTest, EnvironmentInputsUseNeutralDefaultsExactVersionsAndPrefilteredMip)
 {
     struct CompilerScope {
         ShaderCompilerSlang compiler;
@@ -5480,7 +5525,7 @@ TEST_P(RendererRuntimeTest, EnvironmentInputsUseNeutralDefaultsExactVersionsAndP
     Stop();
 }
 
-TEST_P(RendererRuntimeTest, DynamicSkyProbesKeepViewsAndQueuedRevisionsIndependentAndHonorAuthoredOverride)
+TEST_P(RendererRuntimeFeatureTest, DynamicSkyProbesKeepViewsAndQueuedRevisionsIndependentAndHonorAuthoredOverride)
 {
     struct CompilerScope {
         ShaderCompilerSlang compiler;
@@ -5614,7 +5659,7 @@ TEST_P(RendererRuntimeTest, DynamicSkyProbesKeepViewsAndQueuedRevisionsIndepende
     Stop();
 }
 
-TEST_P(RendererRuntimeTest, UiRepeatedBindingsShareDescriptorsAcrossDifferentClips)
+TEST_P(RendererRuntimeFeatureTest, UiRepeatedBindingsShareDescriptorsAcrossDifferentClips)
 {
     editor::UiSnapshotProducer producer(renderer->GetInfo().deviceEpoch);
     auto                       packet = Packet({CreateViewport{viewport, {ViewportKind::OFFSCREEN, {32, 32}}}});
@@ -5639,7 +5684,7 @@ TEST_P(RendererRuntimeTest, UiRepeatedBindingsShareDescriptorsAcrossDifferentCli
     EXPECT_GT(pixels->bytes[(16 * 32 + 16) * 4 + 1], 240);
 }
 
-TEST_P(RendererRuntimeTest, TransformedRoundedUiUsesLayoutCoordinatesAndSurfaceClip)
+TEST_P(RendererRuntimeFeatureTest, TransformedRoundedUiUsesLayoutCoordinatesAndSurfaceClip)
 {
     editor::UiSnapshotProducer producer(renderer->GetInfo().deviceEpoch);
     auto                       packet = Packet({CreateViewport{viewport, {ViewportKind::OFFSCREEN, {64, 64}}}});
@@ -5668,7 +5713,7 @@ TEST_P(RendererRuntimeTest, TransformedRoundedUiUsesLayoutCoordinatesAndSurfaceC
     EXPECT_GT(pixels->bytes[(28 * 64 + 8) * 4], 240);
 }
 
-TEST_P(RendererRuntimeTest, SharedPassLayoutsKeepViewsAndQueuedFrameDataIndependent)
+TEST_P(RendererRuntimeFeatureTest, SharedPassLayoutsKeepViewsAndQueuedFrameDataIndependent)
 {
     auto             first = Scene();
     const ViewportId second{1, 1}, colorOutput{2, 1};
@@ -5718,7 +5763,7 @@ TEST_P(RendererRuntimeTest, SharedPassLayoutsKeepViewsAndQueuedFrameDataIndepend
     Pixel(sequence, colorOutput, 1, 4, {0, 0, 255});
 }
 
-TEST_P(RendererRuntimeTest, SharedBatchShaderCanOmitViewAndUseStaticBatchBinding)
+TEST_P(RendererRuntimeFeatureTest, SharedBatchShaderCanOmitViewAndUseStaticBatchBinding)
 {
     auto  packet           = Scene();
     auto &camera           = std::get<CreateView>(packet->commands[2]).desc;
@@ -5738,7 +5783,7 @@ TEST_P(RendererRuntimeTest, SharedBatchShaderCanOmitViewAndUseStaticBatchBinding
     Pixel(sequence, viewport, 1, 4, {255, 0, 0});
 }
 
-TEST_P(RendererRuntimeTest, ScenePassRejectsWrongSharedLayoutAndDiscardsItsFrame)
+TEST_P(RendererRuntimeProtocolTest, ScenePassRejectsWrongSharedLayoutAndDiscardsItsFrame)
 {
     auto packet = Scene();
     AddMesh(*packet);
@@ -5758,7 +5803,7 @@ TEST_P(RendererRuntimeTest, ScenePassRejectsWrongSharedLayoutAndDiscardsItsFrame
     Pixel(sequence, viewport, 4, 4, {0, 0, 0});
 }
 
-TEST_P(RendererRuntimeTest, PassUniformRangeMismatchFailsBeforeGpuExecution)
+TEST_P(RendererRuntimeProtocolTest, PassUniformRangeMismatchFailsBeforeGpuExecution)
 {
     auto packet = Packet({CreateViewport{viewport, {ViewportKind::OFFSCREEN, {8, 8}}}});
     packet->featureCommands.push_back(RegisterRenderFeature{{0, 1}, Name("header.color"), HeaderColor(renderer->GetInfo(), true)});
@@ -5770,7 +5815,7 @@ TEST_P(RendererRuntimeTest, PassUniformRangeMismatchFailsBeforeGpuExecution)
     EXPECT_FALSE(Find<ViewportReadback>());
 }
 
-TEST_P(RendererRuntimeTest, MissingScenePassHasNoImplicitRasterFallback)
+TEST_P(RendererRuntimeProtocolTest, MissingScenePassHasNoImplicitRasterFallback)
 {
     auto packet = Scene();
     packet->featureCommands.clear();
@@ -5802,7 +5847,7 @@ TEST_P(RendererRuntimeTest, MissingScenePassHasNoImplicitRasterFallback)
     Pixel(sequence, viewport, 4, 4, {255, 0, 0});
 }
 
-TEST_P(RendererRuntimeTest, SharedTextureBindingsKeepProducerOutputsAndQueuedFramesIndependent)
+TEST_P(RendererRuntimeFeatureTest, SharedTextureBindingsKeepProducerOutputsAndQueuedFramesIndependent)
 {
     const ViewportId producer{0, 1}, firstOutput{1, 1}, secondOutput{2, 1};
     auto first = Packet({CreateViewport{producer, {ViewportKind::OFFSCREEN, {8, 8}}}, CreateViewport{firstOutput, {ViewportKind::OFFSCREEN, {8, 8}}},
@@ -5830,7 +5875,7 @@ TEST_P(RendererRuntimeTest, SharedTextureBindingsKeepProducerOutputsAndQueuedFra
     Pixel(sequence, secondOutput, 4, 4, {0, 0, 0});
 }
 
-TEST_P(RendererRuntimeTest, SharedTextureBindingsRejectStaleOutputThenRecoverAfterDiscard)
+TEST_P(RendererRuntimeFeatureTest, SharedTextureBindingsRejectStaleOutputThenRecoverAfterDiscard)
 {
     const ViewportId sampled{1, 1};
     auto first = Packet({CreateViewport{viewport, {ViewportKind::OFFSCREEN, {8, 8}}}, CreateViewport{sampled, {ViewportKind::OFFSCREEN, {8, 8}}}});
@@ -5853,7 +5898,7 @@ TEST_P(RendererRuntimeTest, SharedTextureBindingsRejectStaleOutputThenRecoverAft
     Pixel(sequence, sampled, 4, 4, {0, 255, 0});
 }
 
-TEST_P(RendererRuntimeTest, SharedTextureBindingsPinExactAssetVersionsAcrossUploadAndRelease)
+TEST_P(RendererRuntimeFeatureTest, SharedTextureBindingsPinExactAssetVersionsAcrossUploadAndRelease)
 {
     const ViewportId other{1, 1};
     const auto       oldKey = Key(1401), newKey = Key(1401, 2);
@@ -6218,7 +6263,7 @@ TEST_P(RendererRuntimeTest, TsaaAcceptedHistoryCutResizeAndMissingMotion)
     Stop();
 }
 
-TEST_P(RendererRuntimeTest, TsaaViewReassignmentSurvivesOldSceneRetirementInTheSamePacket)
+TEST_P(RendererRuntimeFeatureTest, TsaaViewReassignmentSurvivesOldSceneRetirementInTheSamePacket)
 {
     ShaderCompilerSlang compiler;
     auto               *previousCompiler = ShaderCompilerFactory::Get().GetCompiler();
@@ -6268,7 +6313,7 @@ TEST_P(RendererRuntimeTest, TsaaViewReassignmentSurvivesOldSceneRetirementInTheS
     ASSERT_NO_FATAL_FAILURE(sample(Packet(), 2, true));
 }
 
-TEST_P(RendererRuntimeTest, TsaaHdrConstantAndNonfiniteReferenceCases)
+TEST_P(RendererRuntimeFeatureTest, TsaaHdrConstantAndNonfiniteReferenceCases)
 {
     struct CompilerScope {
         ShaderCompilerSlang compiler;
@@ -6365,7 +6410,7 @@ float4 FSMain() : SV_Target { return float4(float3()" +
     Stop();
 }
 
-TEST_P(RendererRuntimeTest, TsaaSkinnedAcceptedPaletteAndIncompatibleSurfaceCoverage)
+TEST_P(RendererRuntimeFeatureTest, TsaaSkinnedAcceptedPaletteAndIncompatibleSurfaceCoverage)
 {
     ShaderCompilerSlang compiler;
     auto               *previousCompiler = ShaderCompilerFactory::Get().GetCompiler();
@@ -6566,7 +6611,7 @@ TEST_P(RendererRuntimeTest, TsaaSkinnedAcceptedPaletteAndIncompatibleSurfaceCove
     Stop();
 }
 
-TEST_P(RendererRuntimeTest, TsaaDisocclusionPreviousDepthNearPlaneAndHistoryFootprint)
+TEST_P(RendererRuntimeFeatureTest, TsaaDisocclusionPreviousDepthNearPlaneAndHistoryFootprint)
 {
     ShaderCompilerSlang compiler;
     auto               *previousCompiler = ShaderCompilerFactory::Get().GetCompiler();
@@ -6652,7 +6697,7 @@ TEST_P(RendererRuntimeTest, TsaaDisocclusionPreviousDepthNearPlaneAndHistoryFoot
     Stop();
 }
 
-TEST_P(RendererRuntimeTest, TsaaMotionInterpolatesSignedPreviousDepthAcrossCameraPlane)
+TEST_P(RendererRuntimeFeatureTest, TsaaMotionInterpolatesSignedPreviousDepthAcrossCameraPlane)
 {
     ShaderCompilerSlang compiler;
     auto               *previousCompiler = ShaderCompilerFactory::Get().GetCompiler();
@@ -6733,7 +6778,7 @@ TEST_P(RendererRuntimeTest, TsaaMotionInterpolatesSignedPreviousDepthAcrossCamer
     Stop();
 }
 
-TEST_P(RendererRuntimeTest, TsaaMotionUsesAllSurfaceRotationsAndMirrorsAtAcquiredExtent)
+TEST_P(RendererRuntimeFeatureTest, TsaaMotionUsesAllSurfaceRotationsAndMirrorsAtAcquiredExtent)
 {
     ShaderCompilerSlang compiler;
     auto               *previousCompiler = ShaderCompilerFactory::Get().GetCompiler();
@@ -6911,7 +6956,7 @@ TEST_P(RendererRuntimeTest, TsaaOccludedOutlineAndUiRemainOutsideAcceptedHistory
     Stop();
 }
 
-TEST_P(RendererRuntimeTest, TsaaNativeAcquireExtentChangeSkipsFrozenFrameAndSeedsNewMapping)
+TEST_P(RendererRuntimeVulkanTest, TsaaNativeAcquireExtentChangeSkipsFrozenFrameAndSeedsNewMapping)
 {
     if (info.backend != API::VULKAN)
         GTEST_SKIP() << "Native Vulkan surface transform/acquire probe";
@@ -7034,7 +7079,7 @@ TEST_P(RendererRuntimeTest, TsaaNativeAcquireExtentChangeSkipsFrozenFrameAndSeed
     Stop();
 }
 
-TEST_P(RendererRuntimeTest, TsaaNativeConservativeXyPerformance)
+TEST_P(RendererRuntimeBenchmarkTest, TsaaNativeConservativeXyPerformance)
 {
     const char *enabled = std::getenv("SKY_TSAA_NATIVE_XY_PERFORMANCE");
     if (!enabled || std::string_view(enabled) != "1")

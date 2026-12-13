@@ -459,10 +459,11 @@ namespace {
 
     FrameCollectResult AwaitEncoding(DeviceFrameContext &context, const EncodingTicket &ticket)
     {
-        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        const auto start    = std::chrono::steady_clock::now();
+        const auto deadline = start + 5s;
         auto       result   = context.TryCollect(ticket);
         while (std::holds_alternative<FramePending>(result) && std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(1ms);
+            gputest::PollWait(start);
             result = context.TryCollect(ticket);
         }
         return result;
@@ -485,13 +486,11 @@ namespace {
     protected:
         void SetUp() override
         {
-            Instance::Descriptor instanceInfo{"VulkanFrameCompilerTest", "SkyEngine", true, API::VULKAN};
-            instanceInfo.vulkan.dynamicRendering = GetParam() == TestVulkanMode::DYNAMIC_RENDERING;
-            Instance::Get()->Init(instanceInfo);
-            device = static_cast<VulkanDevice *>(Instance::Get()->GetDevice());
+            const bool requestDynamic = GetParam() == TestVulkanMode::DYNAMIC_RENDERING;
+            device                    = static_cast<VulkanDevice *>(gputest::AcquireSharedDevice(API::VULKAN, requestDynamic));
             ASSERT_TRUE(device);
-            EXPECT_EQ(device->IsDynamicRenderingRequested(), instanceInfo.vulkan.dynamicRendering);
-            if (!instanceInfo.vulkan.dynamicRendering)
+            EXPECT_EQ(device->IsDynamicRenderingRequested(), requestDynamic);
+            if (!requestDynamic)
                 ASSERT_FALSE(device->IsDynamicRenderingEnabled());
             context.reset(device->CreateFrameContext({2, 1, 91, 2}));
             ASSERT_TRUE(context);
@@ -499,7 +498,8 @@ namespace {
         void TearDown() override
         {
             context.reset();
-            Instance::Destroy();
+            gputest::ReleaseSharedDevice(device);
+            device = nullptr;
         }
         ShaderPtr ShaderOf(bool green = false)
         {
@@ -610,7 +610,8 @@ namespace {
         }
         void AwaitCompletions(size_t count)
         {
-            const auto deadline  = std::chrono::steady_clock::now() + 5s;
+            const auto start     = std::chrono::steady_clock::now();
+            const auto deadline  = start + 5s;
             size_t     completed = 0;
             while (completed < count && std::chrono::steady_clock::now() < deadline) {
                 std::array<FrameCompletion, 2> output;
@@ -619,7 +620,7 @@ namespace {
                     EXPECT_EQ(output[i].status, FrameCompletionStatus::COMPLETE);
                 completed += received;
                 if (!received)
-                    std::this_thread::sleep_for(1ms);
+                    gputest::PollWait(start);
             }
             EXPECT_EQ(completed, count);
         }
@@ -676,6 +677,7 @@ namespace {
         VulkanDevice                       *device = nullptr;
         std::unique_ptr<DeviceFrameContext> context;
     };
+    class VulkanFrameCompilerComputeFixture : public VulkanFrameCompilerFixture {};
 } // namespace
 
 TEST_P(VulkanFrameCompilerFixture, FullscreenGeneratedTriangleReadsBackThroughOwnCompiler)
@@ -750,7 +752,7 @@ TEST_P(VulkanFrameCompilerFixture, IndirectDrawUsesEnabledFeaturesAndNativeCount
     readback->UnMap();
 }
 
-TEST_P(VulkanFrameCompilerFixture, ComputeUniformOffsetsAreIndependentOfDeclarationOrder)
+TEST_P(VulkanFrameCompilerComputeFixture, ComputeUniformOffsetsAreIndependentOfDeclarationOrder)
 {
     const auto function = CompileGpuFunction(*device, kGpuComputeUniformSource, ShaderStageFlagBit::CS, "CSMain");
     ASSERT_TRUE(function);
@@ -793,7 +795,7 @@ TEST_P(VulkanFrameCompilerFixture, GpuProducedStorageCombinesVertexAndShaderRead
     }
 }
 
-TEST_P(VulkanFrameCompilerFixture, BindingGroupsReuseDescriptorsWhileDynamicOffsetsAndBaseRangesStayIndependent)
+TEST_P(VulkanFrameCompilerComputeFixture, BindingGroupsReuseDescriptorsWhileDynamicOffsetsAndBaseRangesStayIndependent)
 {
     const auto function = CompileGpuFunction(*device, kGpuComputeUniformSource, ShaderStageFlagBit::CS, "CSMain");
     ASSERT_TRUE(function);
@@ -819,7 +821,7 @@ TEST_P(VulkanFrameCompilerFixture, BindingGroupsReuseDescriptorsWhileDynamicOffs
     }
 }
 
-TEST_P(VulkanFrameCompilerFixture, ComputeSamplersRemainPinnedAfterCpuGraphRelease)
+TEST_P(VulkanFrameCompilerComputeFixture, ComputeSamplersRemainPinnedAfterCpuGraphRelease)
 {
     const auto function = CompileGpuFunction(*device, kGpuComputeSampleSource, ShaderStageFlagBit::CS, "CSMain");
     ASSERT_TRUE(function);
@@ -877,7 +879,7 @@ TEST_P(VulkanFrameCompilerFixture, ComputeSamplersRemainPinnedAfterCpuGraphRelea
     readback->UnMap();
 }
 
-TEST_P(VulkanFrameCompilerFixture, ComputePipelinesReuseAcrossFramesAndRemainPinnedAfterCacheClear)
+TEST_P(VulkanFrameCompilerComputeFixture, ComputePipelinesReuseAcrossFramesAndRemainPinnedAfterCacheClear)
 {
     const auto shader = ComputeShaderOf();
     ASSERT_TRUE(shader);
@@ -900,7 +902,7 @@ TEST_P(VulkanFrameCompilerFixture, ComputePipelinesReuseAcrossFramesAndRemainPin
     readback->UnMap();
 }
 
-TEST_P(VulkanFrameCompilerFixture, ComputePipelineFailurePreservesNativeCauseAndDoesNotPoisonCache)
+TEST_P(VulkanFrameCompilerComputeFixture, ComputePipelineFailurePreservesNativeCauseAndDoesNotPoisonCache)
 {
     const auto shader = ComputeShaderOf();
     ASSERT_TRUE(shader);
@@ -924,7 +926,7 @@ TEST_P(VulkanFrameCompilerFixture, ComputePipelineFailurePreservesNativeCauseAnd
     EXPECT_EQ(probe.computePipelineAttempts, 2u);
 }
 
-TEST_P(VulkanFrameCompilerFixture, DirectAndIndirectComputeStorageBufferWritesReadBack)
+TEST_P(VulkanFrameCompilerComputeFixture, DirectAndIndirectComputeStorageBufferWritesReadBack)
 {
     for (const bool indirect : {false, true}) {
         SCOPED_TRACE(indirect ? "indirect" : "direct");
@@ -1011,7 +1013,7 @@ TEST_P(VulkanFrameCompilerFixture, ComputeStorageImageIsSampledByRaster)
     readback->UnMap();
 }
 
-TEST_P(VulkanFrameCompilerFixture, CustomReadsStorageImageAndBuffer)
+TEST_P(VulkanFrameCompilerComputeFixture, CustomReadsStorageImageAndBuffer)
 {
     const auto function = CompileGpuFunction(*device, kGpuStorageReadSource, ShaderStageFlagBit::CS, "CSMain");
     ASSERT_TRUE(function);
@@ -1033,7 +1035,7 @@ TEST_P(VulkanFrameCompilerFixture, CustomReadsStorageImageAndBuffer)
     readback->UnMap();
 }
 
-TEST_P(VulkanFrameCompilerFixture, CustomComputeWritesDeclaredBufferReadBack)
+TEST_P(VulkanFrameCompilerComputeFixture, CustomComputeWritesDeclaredBufferReadBack)
 {
     auto                        shader = ComputeShaderOf();
     ComputePipeline::Descriptor pipelineDesc{};
@@ -1072,7 +1074,7 @@ TEST_P(VulkanFrameCompilerFixture, CustomComputeWritesDeclaredBufferReadBack)
     readback->UnMap();
 }
 
-TEST_P(VulkanFrameCompilerFixture, InvalidResourceOwnersAndImageDescriptorsDoNotConsumeLease)
+TEST_P(VulkanFrameCompilerComputeFixture, InvalidResourceOwnersAndImageDescriptorsDoNotConsumeLease)
 {
     const auto [graph, readback] = FragmentGraph();
     const auto lease             = Begin();
@@ -1311,7 +1313,7 @@ TEST_P(VulkanFrameCompilerFixture, ParallelFailureAndCancellationDrainBeforeRele
     }
 }
 
-TEST_P(VulkanFrameCompilerFixture, CustomFailureStopsEncodingAndPreservesDeviceLoss)
+TEST_P(VulkanFrameCompilerComputeFixture, CustomFailureStopsEncodingAndPreservesDeviceLoss)
 {
     class Callback final : public FrameCustomPassEncoder {
     public:
@@ -1364,7 +1366,7 @@ TEST_P(VulkanFrameCompilerFixture, CustomFailureStopsEncodingAndPreservesDeviceL
     }
 }
 
-TEST_P(VulkanFrameCompilerFixture, ResourceFreeCustomExecutes)
+TEST_P(VulkanFrameCompilerComputeFixture, ResourceFreeCustomExecutes)
 {
     class Callback final : public FrameCustomPassEncoder {
     public:
@@ -1385,7 +1387,7 @@ TEST_P(VulkanFrameCompilerFixture, ResourceFreeCustomExecutes)
     EXPECT_EQ(callback->calls, 1u);
 }
 
-TEST_P(VulkanFrameCompilerFixture, DeviceLostInLaterFragmentCannotBeHiddenByEarlierFailure)
+TEST_P(VulkanFrameCompilerComputeFixture, DeviceLostInLaterFragmentCannotBeHiddenByEarlierFailure)
 {
     context.reset(device->CreateFrameContext({1, 2, 101, 16}));
     ASSERT_TRUE(context);
@@ -1476,7 +1478,7 @@ TEST_P(VulkanFrameCompilerFixture, NativeEncodingFaultsDrainWithoutSubmissionAnd
     }
 }
 
-TEST_P(VulkanFrameCompilerFixture, WrongTicketsAndLateCancellationCannotConsumeAnotherSession)
+TEST_P(VulkanFrameCompilerComputeFixture, WrongTicketsAndLateCancellationCannotConsumeAnotherSession)
 {
     context.reset(device->CreateFrameContext({1, 2, 103, 16}));
     ASSERT_TRUE(context);
@@ -2082,7 +2084,7 @@ TEST_P(VulkanFrameCompilerFixture, LaterPipelineFailureReleasesEarlierSubpasses)
     EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
 }
 
-TEST_P(VulkanFrameCompilerFixture, CompileRejectsUndefinedContentsAndUnsupportedImportsWithoutBorrowingSlot)
+TEST_P(VulkanFrameCompilerComputeFixture, CompileRejectsUndefinedContentsAndUnsupportedImportsWithoutBorrowingSlot)
 {
     const auto graph  = ClearGraph();
     const auto lease  = Begin();
@@ -2129,7 +2131,7 @@ TEST_P(VulkanFrameCompilerFixture, CompileRejectsUndefinedContentsAndUnsupported
     EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
 }
 
-TEST_P(VulkanFrameCompilerFixture, ForeignContextRejectsPlanAndCancellationReleasesNativeObjects)
+TEST_P(VulkanFrameCompilerComputeFixture, ForeignContextRejectsPlanAndCancellationReleasesNativeObjects)
 {
     NativeProbe                           probe(*device);
     const auto                            lease  = Begin();
@@ -2188,7 +2190,7 @@ TEST_P(VulkanFrameCompilerFixture, NativeCreationFailuresCleanUpAndPreserveError
     EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(next)));
 }
 
-TEST_P(VulkanFrameCompilerFixture, DeviceLostDuringCompilationClosesContext)
+TEST_P(VulkanFrameCompilerComputeFixture, DeviceLostDuringCompilationClosesContext)
 {
     NativeProbe probe(*device);
     auto        graph     = ClearGraph();
@@ -2598,11 +2600,12 @@ TEST_P(VulkanFrameCompilerFixture, MultiPassModerateDrawsActivateParallelEncodin
 
     const auto pollOne = [&]() -> FrameCompletion {
         std::array<FrameCompletion, 1> completed;
-        const auto                     deadline = std::chrono::steady_clock::now() + 5s;
+        const auto                     start    = std::chrono::steady_clock::now();
+        const auto                     deadline = start + 5s;
         while (std::chrono::steady_clock::now() < deadline) {
             if (context->PollCompleted(completed))
                 return completed[0];
-            std::this_thread::sleep_for(1ms);
+            gputest::PollWait(start);
         }
         ADD_FAILURE() << "Completion timed out";
         return {};
@@ -2723,11 +2726,12 @@ TEST_P(VulkanFrameCompilerFixture, DynamicGpuProfilingToggleAndAllPassTypesTelem
         auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
         EXPECT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
         std::array<FrameCompletion, 1> completed;
-        const auto                     deadline = std::chrono::steady_clock::now() + 5s;
+        const auto                     start    = std::chrono::steady_clock::now();
+        const auto                     deadline = start + 5s;
         while (std::chrono::steady_clock::now() < deadline) {
             if (context->PollCompleted(completed))
                 return completed[0];
-            std::this_thread::sleep_for(1ms);
+            gputest::PollWait(start);
         }
         ADD_FAILURE() << "Completion timed out";
         return {};
@@ -2770,3 +2774,4 @@ TEST_P(VulkanFrameCompilerFixture, DynamicGpuProfilingToggleAndAllPassTypesTelem
 }
 
 INSTANTIATE_TEST_SUITE_P(VulkanModes, VulkanFrameCompilerFixture, testing::Values(TestVulkanMode::DYNAMIC_RENDERING, TestVulkanMode::RENDER_PASS));
+INSTANTIATE_TEST_SUITE_P(VulkanCompute, VulkanFrameCompilerComputeFixture, testing::Values(TestVulkanMode::DYNAMIC_RENDERING));

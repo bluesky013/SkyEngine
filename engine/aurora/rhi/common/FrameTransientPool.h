@@ -71,6 +71,7 @@ namespace sky::aurora {
         FrameTransientPoolStats                         GetStats() const;
         bool                                            SetAliasingMode(TransientAliasingMode mode) noexcept;
         TransientAliasingMode                           GetAliasingMode() const noexcept;
+        void                                            Reset();
 
     private:
         struct Entry {

@@ -73,13 +73,10 @@ namespace {
         {
             context.reset();
             if (device) {
+                gputest::ReleaseSharedDevice(device);
                 device = nullptr;
-                Instance::Destroy();
             }
-            Instance::Descriptor instanceInfo{"CopyGraphTest", "SkyEngine", true, GetParam()};
-            instanceInfo.vulkan.dynamicRendering = dynamicRendering;
-            Instance::Get()->Init(instanceInfo);
-            device = Instance::Get()->GetDevice();
+            device = gputest::AcquireSharedDevice(GetParam(), dynamicRendering);
             if (!device)
                 return false;
             context.reset(device->CreateFrameContext({2, 1, 61, 2}));
@@ -88,7 +85,8 @@ namespace {
         void TearDown() override
         {
             context.reset();
-            Instance::Destroy();
+            gputest::ReleaseSharedDevice(device);
+            device = nullptr;
         }
         BufferPtr BufferOf(MemoryType memory, BufferUsageFlags usage, uint64_t size = 64)
         {
@@ -135,13 +133,14 @@ namespace {
         std::vector<FrameCompletion> Collect(size_t expected)
         {
             std::vector<FrameCompletion> result;
-            const auto                   deadline = std::chrono::steady_clock::now() + 5s;
+            const auto                   start    = std::chrono::steady_clock::now();
+            const auto                   deadline = start + 5s;
             while (result.size() < expected && std::chrono::steady_clock::now() < deadline) {
                 std::array<FrameCompletion, 1> output;
                 if (context->PollCompleted(output))
                     result.push_back(std::move(output[0]));
                 else
-                    std::this_thread::sleep_for(1ms);
+                    gputest::PollWait(start);
             }
             return result;
         }

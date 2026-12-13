@@ -1,11 +1,9 @@
 //
 // Created on 2026/11/29.
 //
+#include "MaterialBlock.h"
 #include "SceneGiGeometry.h"
-#include "ShaderSourcesFixture.h"
 #include <aurora/pipeline/SceneMaterialContract.h>
-#include <aurora/shader/ShaderCompilerSlang.h>
-#include <aurora/shader/ShaderTechnique.h>
 #include <chrono>
 #include <core/shapes/RayQuery.h>
 #include <core/shapes/TriangleMesh.h>
@@ -26,22 +24,30 @@ namespace {
         auto &technique                          = material->techniques.emplace_back();
         technique.tag                            = Name("opaque");
         static const RenderTechniqueData program = [] {
-            ShaderCompilerSlang compiler;
-            auto               *previous = ShaderCompilerFactory::Get().GetCompiler();
-            ShaderCompilerFactory::Get().Register(&compiler);
-            const auto          files = TestShaderSources();
             RenderTechniqueData result;
-            if (files) {
-                auto compiled = CompileShaderTechnique(*files, API::VULKAN,
-                                                       {.vertex   = {.relativePath = "aurora/materials/Lit.slang", .entry = "VSMain"},
-                                                        .fragment = {.relativePath = "aurora/materials/Lit.slang", .entry = "FSMain"}});
-                if (const auto *error = std::get_if<RendererError>(&compiled))
-                    ADD_FAILURE() << error->message;
-                else
-                    result = std::get<RenderTechniqueData>(std::move(compiled));
-            } else
-                ADD_FAILURE() << "Shader sources are unavailable";
-            ShaderCompilerFactory::Get().Register(previous);
+            auto                vs = std::make_shared<ShaderStageArtifact>();
+            vs->identity.sourcePath  = "aurora/materials/Lit.slang";
+            vs->identity.sourceEntry = "VSMain";
+            vs->identity.stage       = ShaderStageFlagBit::VS;
+            auto fs                  = std::make_shared<ShaderStageArtifact>();
+            fs->identity.sourcePath  = "aurora/materials/Lit.slang";
+            fs->identity.sourceEntry = "FSMain";
+            fs->identity.stage       = ShaderStageFlagBit::FS;
+            result.vertex                    = std::move(vs);
+            result.fragment                  = std::move(fs);
+            result.reflection                = shared::GetMaterialBlockReflection();
+            result.reflection.kind           = ShaderReflectionKind::PROGRAM;
+            result.reflection.bindingModel   = ShaderBindingModel::VULKAN_DESCRIPTORS;
+            result.reflection.stages         = ShaderStageFlagBit::VS | ShaderStageFlagBit::FS;
+            result.reflection.complete       = true;
+            for (auto &resource : result.reflection.resources) {
+                resource.stages           = ShaderStageFlagBit::FS;
+                resource.declarationOwner = "aurora/pipeline/MaterialBlock";
+                result.reflection.nativeBindings.push_back(
+                    {resource.set, resource.binding, ShaderStageFlagBit::FS, resource.binding, ShaderNativeCategory::DESCRIPTOR, resource.set, resource.count});
+            }
+            result.reflection.declarations   = result.reflection.resources;
+            result.reflection.declaredBlocks = result.reflection.blocks;
             return result;
         }();
         technique.program           = program;

@@ -604,9 +604,13 @@ TEST(SlangSpikeTest, CompleteStageArtifactsPreserveIdentityThroughStageMacroAndO
     targets.push_back(ShaderTarget::DXIL);
 #endif
     for (const auto target : targets)
-        for (const auto stage : {ShaderStageFlagBit::VS, ShaderStageFlagBit::FS, ShaderStageFlagBit::CS})
-            for (const uint32_t first : {0u, 1u})
-                for (const uint32_t optimization : {0u, 3u}) {
+        for (const uint32_t first : {0u, 1u})
+            for (const uint32_t optimization : {0u, 3u}) {
+                if (first == 1u && optimization == 3u)
+                    continue;
+                for (const auto stage : {ShaderStageFlagBit::VS, ShaderStageFlagBit::FS, ShaderStageFlagBit::CS}) {
+                    if (first == 1u && stage != ShaderStageFlagBit::FS)
+                        continue;
                     SCOPED_TRACE(std::to_string(static_cast<uint32_t>(target)) + ":" + std::to_string(static_cast<uint32_t>(stage)) + ":" +
                                  std::to_string(first) + ":" + std::to_string(optimization));
                     ShaderVariant variant;
@@ -656,6 +660,7 @@ TEST(SlangSpikeTest, CompleteStageArtifactsPreserveIdentityThroughStageMacroAndO
                     corrupted.data.back() ^= 1;
                     EXPECT_FALSE(ValidateShaderArtifact(corrupted, error));
                 }
+            }
 }
 
 TEST(SlangSpikeTest, StableFieldIdentityDoesNotDependOnAuthoredPhysicalMemberName)

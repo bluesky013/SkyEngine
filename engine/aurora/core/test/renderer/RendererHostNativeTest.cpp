@@ -91,7 +91,8 @@ namespace {
         template <typename Predicate>
         bool Until(Predicate predicate)
         {
-            const auto deadline = std::chrono::steady_clock::now() + 10s;
+            const auto start    = std::chrono::steady_clock::now();
+            const auto deadline = start + 10s;
             do {
                 bool quit = false;
                 Platform::Get()->PoolEvent(quit);
@@ -105,7 +106,10 @@ namespace {
                 if (predicate())
                     return true;
                 module.Tick(1.f / 60);
-                std::this_thread::sleep_for(1ms);
+                if (std::chrono::steady_clock::now() - start < 5ms)
+                    std::this_thread::yield();
+                else
+                    std::this_thread::sleep_for(1ms);
             } while (std::chrono::steady_clock::now() < deadline);
             return false;
         }
