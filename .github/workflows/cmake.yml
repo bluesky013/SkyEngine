@@ -1,45 +1,61 @@
-name: CMake
+name: CI
 
 on:
   push:
-    branches: [ "main" ]
   pull_request:
-    branches: [ "main" ]
+  workflow_dispatch:
 
-env:
-  # Customize the CMake build type here (Release, Debug, RelWithDebInfo, etc.)
-  BUILD_TYPE: Release
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build:
-    runs-on: windows-latest
+  windows-debug:
+    name: Windows (Win32 Debug)
+    runs-on: windows-2022
+    timeout-minutes: 90
 
     steps:
-    - uses: actions/checkout@v3
-      with:
-          submodules: "recursive"
-    
-    - name: Config ThirdyParty
-      run: cmake -B ${{github.workspace}}/thirdparty/build -S thirdparty
-      
-    - name: Build ThirdyParty
-      run: cmake --build ${{github.workspace}}/thirdparty/build --config ${{env.BUILD_TYPE}}
-      
-    - name: Build ThirdyParty
-      run: cmake --install ${{github.workspace}}/thirdparty/build --config ${{env.BUILD_TYPE}}
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-    - name: Configure CMake
-      # Configure CMake in a 'build' subdirectory. `CMAKE_BUILD_TYPE` is only required if you are using a single-configuration generator such as make.
-      # See https://cmake.org/cmake/help/latest/variable/CMAKE_BUILD_TYPE.html?highlight=cmake_build_type
-      run: cmake -B ${{github.workspace}}/build -D3RD_PATH=${{github.workspace}}/thirdparty/build/install -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}}
+      - name: Cache prebuilt Win32 Debug third-party SDK
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/sky_3rd/Win32
+          key: sky-3rd-Win32-Debug-${{ hashFiles('cmake/thirdparty_prebuilt.json', 'cmake/thirdparty.json') }}
 
-    - name: Build
-      # Build your program with the given configuration
-      run: cmake --build ${{github.workspace}}/build --config ${{env.BUILD_TYPE}}
+      - name: Fetch and verify prebuilt Win32 Debug third-party SDK
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python python/third_party_fetch.py -p Win32 -o "${{ runner.temp }}/sky_3rd" --config Debug
 
-    - name: Test
-      working-directory: ${{github.workspace}}/build
-      # Execute tests defined by the CMake configuration.  
-      # See https://cmake.org/cmake/help/latest/manual/ctest.1.html for more detail
-      run: ctest -C ${{env.BUILD_TYPE}}
-      
+      - name: Configure CMake
+        shell: pwsh
+        run: |
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
+            -D3RD_PATH="${{ runner.temp }}/sky_3rd/Win32" `
+            -DSKY_BUILD_SANDBOX=ON `
+            -DSKY_BUILD_TEST=ON `
+            -DSKY_BUILD_USD=OFF `
+            -DSKY_BUILD_PYTHON=OFF `
+            -DSKY_USE_TRACY=OFF
+
+      - name: Build (Debug)
+        shell: pwsh
+        run: cmake --build build --config Debug --parallel
+
+      - name: Run headless tests
+        shell: pwsh
+        run: |
+          ctest --test-dir build -C Debug --output-on-failure --timeout 180 `
+            -E '^(Aurora\.RHITest|Aurora\.Renderer\.GpuSubmissionTest|Weather\.NativeTest)$'
+
+      - name: Upload CTest log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-debug-ctest-log
+          path: build/Testing/Temporary/LastTest.log
+          if-no-files-found: ignore

@@ -1,0 +1,198 @@
+"""Unit tests for prebuilt third-party SDK packaging, verification, and fetching."""
+
+import importlib.util
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest import mock
+import zipfile
+
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'python'))
+
+import third_party_fetch as FETCH  # noqa: E402
+import third_party_prebuilt as PREBUILT  # noqa: E402
+
+
+def _load_third_party_module():
+    spec = importlib.util.spec_from_file_location('third_party_ref', ROOT / 'python/third_party.py')
+    module = importlib.util.module_from_spec(spec)
+    with mock.patch.object(sys, 'argv', [str(spec.origin)]):
+        spec.loader.exec_module(module)
+    return module
+
+
+class ThirdPartyPrebuiltTest(unittest.TestCase):
+    def test_package_key_matches_third_party_bootstrap(self):
+        bootstrap = _load_third_party_module()
+        packages = PREBUILT.load_thirdparty_packages(ROOT)
+        definitions = {item['name']: item for item in packages}
+        for platform in ('Win32', 'Linux', 'MacOS-arm', 'Android', 'IOS'):
+            for pkg in PREBUILT.select_prebuilt_packages(packages, platform):
+                expected = bootstrap.compute_package_key(pkg, platform)
+                actual = PREBUILT.compute_package_key(pkg, platform, definitions=definitions, engine_root=ROOT)
+                self.assertEqual(actual, expected, f'key mismatch for {pkg["name"]} on {platform}')
+
+    def test_default_exclude_filters_optional_and_unused_packages(self):
+        cfg = PREBUILT.load_prebuilt_config(ROOT)
+        packages = PREBUILT.load_thirdparty_packages(ROOT)
+        excluded = PREBUILT.resolve_exclude_set(cfg)
+        selected_names = {pkg['name'] for pkg in PREBUILT.select_prebuilt_packages(packages, 'Win32', excluded=excluded)}
+
+        for omitted in ('usd', 'onetbb', 'cpython', 'openssl', 'GKlib', 'metis', 'ios-cmake'):
+            self.assertNotIn(omitted, selected_names)
+        for required in ('sfmt', 'slang', 'dxcompiler', 'jolt', 'recast', 'miniaudio', 'enet', 'tracy', 'assimp'):
+            self.assertIn(required, selected_names)
+
+    def test_debug_filtering_skips_release_pdb_and_dxcompiler_libs(self):
+        self.assertTrue(PREBUILT.should_include_package_file('jolt', 'lib/Debug/Jolt.lib', 'Win32', 'Debug'))
+        self.assertFalse(PREBUILT.should_include_package_file('jolt', 'lib/Release/Jolt.lib', 'Win32', 'Debug'))
+        self.assertFalse(PREBUILT.should_include_package_file('jolt', 'lib/Debug/Jolt.pdb', 'Win32', 'Debug'))
+        self.assertTrue(PREBUILT.should_include_package_file('jolt', 'lib/Debug/Jolt.pdb', 'Win32', 'Debug', include_pdb=True))
+        self.assertTrue(PREBUILT.should_include_package_file('dxcompiler', 'bin/dxcompiler.dll', 'Win32', 'Debug'))
+        self.assertTrue(PREBUILT.should_include_package_file('dxcompiler', 'include/dxc/dxcapi.h', 'Win32', 'Debug'))
+        self.assertFalse(PREBUILT.should_include_package_file('dxcompiler', 'lib/Debug/dxcompiler.lib', 'Win32', 'Debug'))
+
+    def _create_fake_engine_and_3rd(self, root):
+        engine = root / 'engine'
+        (engine / 'cmake').mkdir(parents=True)
+        packages = [
+            {'name': 'sfmt', 'tag': '1.5.4', 'header_only': False},
+            {'name': 'rapidjson', 'tag': 'v1.1.0', 'header_only': True},
+            {'name': 'dxcompiler', 'tag': 'v1.9.2602', 'header_only': False, 'platforms': ['Win32']},
+            {'name': 'usd', 'tag': 'v26.11.1', 'header_only': False, 'platforms': ['Win32']},
+        ]
+        (engine / 'cmake/thirdparty.json').write_text(json.dumps({'packages': packages}), encoding='utf-8')
+        (engine / 'cmake/thirdparty_prebuilt.json').write_text(
+            json.dumps({
+                'repo': 'Zhuyin-Graphics/SkyEngine-3RD',
+                'version': 'v1.0.0',
+                'default_config': 'Debug',
+                'archive_pattern': 'sky_3rd_{version}_{platform}_{config}.zip',
+                'default_exclude': ['usd'],
+            }),
+            encoding='utf-8',
+        )
+
+        src_3rd = root / 'src_3rd'
+        win_dir = src_3rd / 'Win32'
+        definitions = {item['name']: item for item in packages}
+        metadata = {}
+        for pkg in packages[:3]:
+            metadata[pkg['name']] = {
+                'key': PREBUILT.compute_package_key(pkg, 'Win32', definitions=definitions, engine_root=engine),
+                'platform': 'Win32',
+            }
+        win_dir.mkdir(parents=True)
+        (win_dir / 'build_metadata.json').write_text(json.dumps(metadata), encoding='utf-8')
+
+        for rel, content in [
+            ('sfmt/include/SFMT.h', 'header'),
+            ('sfmt/lib/Debug/sfmt.lib', 'debug-lib'),
+            ('sfmt/lib/Debug/sfmt.pdb', 'debug-pdb'),
+            ('sfmt/lib/Release/sfmt.lib', 'release-lib'),
+            ('rapidjson/include/rapidjson.h', 'rj'),
+            ('dxcompiler/include/dxc/dxcapi.h', 'dxc-h'),
+            ('dxcompiler/bin/dxcompiler.dll', 'dxc-dll'),
+            ('dxcompiler/bin/dxil.dll', 'dxil-dll'),
+            ('dxcompiler/lib/Debug/dxcompiler.lib', 'unused-llvm-lib'),
+        ]:
+            path = win_dir / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding='utf-8')
+
+        return engine, src_3rd
+
+    def test_pack_fetch_verify_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            engine, src_3rd = self._create_fake_engine_and_3rd(root)
+            archive = root / 'stage/sky_3rd_v1.0.0_Win32_Debug.zip'
+
+            result = PREBUILT.pack_platform_archive(
+                output_root=src_3rd,
+                platform='Win32',
+                archive_path=archive,
+                version='v1.0.0',
+                build_config='Debug',
+                engine_root=engine,
+                excluded={'usd'},
+            )
+            self.assertTrue(result['archive_path'].is_file())
+            self.assertTrue(result['sha256_path'].is_file())
+
+            with zipfile.ZipFile(archive, 'r') as zf:
+                names = set(zf.namelist())
+                self.assertIn('sfmt/lib/Debug/sfmt.lib', names)
+                self.assertNotIn('sfmt/lib/Release/sfmt.lib', names)
+                self.assertNotIn('sfmt/lib/Debug/sfmt.pdb', names)
+                self.assertIn('dxcompiler/bin/dxcompiler.dll', names)
+                self.assertNotIn('dxcompiler/lib/Debug/dxcompiler.lib', names)
+                self.assertIn('build_metadata.json', names)
+                self.assertIn('prebuilt_manifest.json', names)
+
+            dst_3rd = root / 'dst_3rd'
+            rc = FETCH.main([
+                '-p', 'Win32',
+                '-o', str(dst_3rd),
+                '-e', str(engine),
+                '--config', 'Debug',
+                '--local-archive', str(archive),
+            ])
+            self.assertEqual(rc, 0)
+            self.assertTrue((dst_3rd / 'Win32/sfmt/lib/Debug/sfmt.lib').is_file())
+            self.assertTrue((dst_3rd / 'Win32/dxcompiler/bin/dxcompiler.dll').is_file())
+            self.assertTrue((dst_3rd / 'thirdparty_cache_Win32.cmake').is_file())
+
+            # Second run should short-circuit as up-to-date even without --local-archive.
+            rc_cached = FETCH.main(['-p', 'Win32', '-o', str(dst_3rd), '-e', str(engine), '--config', 'Debug'])
+            self.assertEqual(rc_cached, 0)
+
+    def test_fetch_rejects_corrupted_sha256(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            engine, src_3rd = self._create_fake_engine_and_3rd(root)
+            archive = root / 'stage/sky_3rd_v1.0.0_Win32_Debug.zip'
+            result = PREBUILT.pack_platform_archive(
+                output_root=src_3rd,
+                platform='Win32',
+                archive_path=archive,
+                version='v1.0.0',
+                build_config='Debug',
+                engine_root=engine,
+                excluded={'usd'},
+            )
+            result['sha256_path'].write_text('0' * 64 + '  sky_3rd_v1.0.0_Win32_Debug.zip\n', encoding='utf-8')
+            with self.assertRaisesRegex(RuntimeError, 'SHA-256 mismatch'):
+                FETCH.main([
+                    '-p', 'Win32',
+                    '-o', str(root / 'dst_3rd'),
+                    '-e', str(engine),
+                    '--local-archive', str(archive),
+                ])
+
+    def test_pack_rejects_stale_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            engine, src_3rd = self._create_fake_engine_and_3rd(root)
+            meta_path = src_3rd / 'Win32/build_metadata.json'
+            meta = json.loads(meta_path.read_text(encoding='utf-8'))
+            meta['sfmt']['key'] = 'deadbeef00000000'
+            meta_path.write_text(json.dumps(meta), encoding='utf-8')
+            with self.assertRaisesRegex(RuntimeError, 'stale build metadata'):
+                PREBUILT.pack_platform_archive(
+                    output_root=src_3rd,
+                    platform='Win32',
+                    archive_path=root / 'stage/test.zip',
+                    version='v1.0.0',
+                    build_config='Debug',
+                    engine_root=engine,
+                    excluded={'usd'},
+                )
+
+
+if __name__ == '__main__':
+    unittest.main()

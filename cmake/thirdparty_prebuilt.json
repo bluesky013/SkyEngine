@@ -1,0 +1,14 @@
+{
+  "repo": "Zhuyin-Graphics/SkyEngine-3RD",
+  "version": "v1.0.0",
+  "default_config": "Debug",
+  "archive_pattern": "sky_3rd_{version}_{platform}_{config}.zip",
+  "default_exclude": [
+    "usd",
+    "onetbb",
+    "cpython",
+    "openssl",
+    "GKlib",
+    "metis"
+  ]
+}
