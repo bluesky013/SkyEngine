@@ -20,7 +20,8 @@ if (SKY_BUILD_TEST AND WIN32)
              ${PROJECT_SOURCE_DIR}/engine/aurora/core/test/renderer
              ${PROJECT_SOURCE_DIR}/engine/aurora/pipeline/shaders
         LIBS Weather.Render.Static Aurora.Adaptor.Static Aurora.ShaderCompiler.Static 3rdParty::googletest
-        WORKING_DIR $<TARGET_FILE_DIR:Weather.NativeTest>)
+        WORKING_DIR $<TARGET_FILE_DIR:Weather.NativeTest>
+        LABELS gpu)
     target_compile_definitions(Weather.NativeTest PRIVATE
         SHADER_TEST_SOURCE_ROOT="$<TARGET_FILE_DIR:Weather.NativeTest>/assets/shaders"
         WEATHER_TEST_BUNDLE="$<TARGET_FILE_DIR:Weather.NativeTest>")

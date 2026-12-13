@@ -133,7 +133,7 @@ function(sky_add_test)
     cmake_parse_arguments(TMP
         ""
         "TARGET;WORKING_DIR"
-        "SOURCES;INCS;LIBS"
+        "SOURCES;INCS;LIBS;LABELS"
         ${ARGN}
         )
 
@@ -161,6 +161,9 @@ function(sky_add_test)
         COMMAND ${TMP_TARGET}
         WORKING_DIRECTORY ${TMP_WORKING_DIR}
     )
+    if(TMP_LABELS)
+        set_tests_properties(${TMP_TARGET} PROPERTIES LABELS "${TMP_LABELS}")
+    endif()
     if(CURRENT_FOLDER)
         set_target_properties(${TMP_TARGET} PROPERTIES FOLDER ${CURRENT_FOLDER})
     endif ()

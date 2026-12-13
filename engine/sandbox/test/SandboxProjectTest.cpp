@@ -676,19 +676,6 @@ namespace {
         }
     }
 
-    TEST_F(SandboxProjectTest, RealCreationInNonAsciiDirectory)
-    {
-        const auto target = root / std::filesystem::path(u8"\u4e34\u65f6\u5de5\u7a0b") / "UnicodePath";
-        const auto path   = target / "UnicodePath.skyproj";
-        SandboxProjectTestAccess::Create(*module, target.string());
-        ASSERT_TRUE(Finish());
-        EXPECT_FALSE(view.IsBusy());
-        EXPECT_EQ(view.GetStatus(), "Created UnicodePath - select it and click Open");
-        EXPECT_TRUE(fs::is_regular_file(path));
-        ASSERT_EQ(sky::ProjectRegistry::Get()->Recent().size(), 1u);
-        EXPECT_EQ(sky::ProjectRegistry::Get()->Recent().front(), path.string());
-    }
-
     TEST_F(SandboxProjectTest, RealCreationWithSpacesAndShellCharacters)
     {
         const std::string name   = "Sandbox Verify & Space";

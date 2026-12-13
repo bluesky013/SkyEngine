@@ -37,6 +37,14 @@ sky_add_library(TARGET Aurora.Core.Static STATIC
 )
 
 file(GLOB TEST_FILES test/*.cpp)
+set(GPU_TEST_FILES
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/BufferResourceTest.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/BuiltinGeometryTest.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/FrameGraphCompositionTest.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/RenderGeometryTest.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/TextureResourceTest.cpp
+)
+list(REMOVE_ITEM TEST_FILES ${GPU_TEST_FILES})
 
 if (SKY_BUILD_TEST)
     sky_add_test(TARGET Aurora.CoreTest
@@ -53,4 +61,27 @@ if (SKY_BUILD_TEST)
     )
     target_compile_definitions(Aurora.CoreTest PRIVATE
         SHADER_TEST_PACKAGE_ROOT="${PROJECT_BINARY_DIR}/shader-package-test/relocated/shaders")
+
+    sky_add_test(TARGET Aurora.Core.GpuTest
+        SOURCES
+            ${GPU_TEST_FILES}
+            ${CMAKE_CURRENT_SOURCE_DIR}/../rhi/test/main.cpp
+        INCS
+            ${CMAKE_CURRENT_SOURCE_DIR}/../rhi/test
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/renderer
+        LIBS
+            Aurora.Core.Static
+            Aurora.RHI.Static
+            3rdParty::googletest
+        LABELS gpu
+    )
+    if (TARGET Aurora.Vulkan)
+        add_dependencies(Aurora.Core.GpuTest Aurora.Vulkan)
+    endif()
+    if (TARGET Aurora.DX12)
+        add_dependencies(Aurora.Core.GpuTest Aurora.DX12)
+    endif()
+    if (TARGET Aurora.Metal)
+        add_dependencies(Aurora.Core.GpuTest Aurora.Metal)
+    endif()
 endif ()

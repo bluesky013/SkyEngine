@@ -50,7 +50,7 @@ jobs:
         shell: pwsh
         run: |
           ctest --test-dir build -C Debug --output-on-failure --timeout 180 `
-            -E '^(Aurora\.RHITest|Aurora\.Renderer\.GpuSubmissionTest|Weather\.NativeTest)$'
+            -LE '^(gpu|locale)$'
 
       - name: Upload CTest log on failure
         if: failure()

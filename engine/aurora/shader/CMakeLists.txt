@@ -74,6 +74,14 @@ if (NOT SKY_MOBILE)
 endif()
 
 if (SKY_BUILD_TEST)
+    set(GPU_TEST_FILES
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/RgBlockDescTest.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/SlangVulkanTest.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/SlangD3D12Test.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/SlangMetalTest.cpp
+    )
+    list(REMOVE_ITEM TEST_FILES ${GPU_TEST_FILES})
+
     sky_add_test(TARGET Aurora.ShaderTest
         SOURCES
             ${TEST_FILES}
@@ -84,8 +92,6 @@ if (SKY_BUILD_TEST)
             Aurora.RHI.Static
             3rdParty::googletest
     )
-
-    # backends are dlopen'd at runtime; only need them built, not linked
     target_include_directories(Aurora.ShaderTest PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
         "${CMAKE_CURRENT_SOURCE_DIR}/../core/test")
@@ -93,13 +99,34 @@ if (SKY_BUILD_TEST)
         SLANG_STATIC
         SHADER_TEST_BUNDLE_ROOT="$<TARGET_FILE_DIR:Aurora.ShaderTest>/test-assets/shaders")
 
+    sky_add_test(TARGET Aurora.Shader.GpuTest
+        SOURCES
+            ${GPU_TEST_FILES}
+            ${CMAKE_CURRENT_SOURCE_DIR}/../rhi/test/main.cpp
+        INCS
+            ${CMAKE_CURRENT_SOURCE_DIR}/../rhi/test
+        LIBS
+            Aurora.ShaderCompiler.Static
+            Aurora.RHI.Static
+            3rdParty::googletest
+        LABELS gpu
+    )
+
+    # backends are dlopen'd at runtime; only need them built, not linked
+    target_include_directories(Aurora.Shader.GpuTest PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../core/test")
+    target_compile_definitions(Aurora.Shader.GpuTest PRIVATE
+        SLANG_STATIC
+        SHADER_TEST_BUNDLE_ROOT="$<TARGET_FILE_DIR:Aurora.Shader.GpuTest>/test-assets/shaders")
+
     if (TARGET Aurora.Vulkan)
-        add_dependencies(Aurora.ShaderTest Aurora.Vulkan)
+        add_dependencies(Aurora.Shader.GpuTest Aurora.Vulkan)
     endif()
     if (TARGET Aurora.DX12)
-        add_dependencies(Aurora.ShaderTest Aurora.DX12)
+        add_dependencies(Aurora.Shader.GpuTest Aurora.DX12)
     endif()
     if (TARGET Aurora.Metal)
-        add_dependencies(Aurora.ShaderTest Aurora.Metal)
+        add_dependencies(Aurora.Shader.GpuTest Aurora.Metal)
     endif()
 endif ()

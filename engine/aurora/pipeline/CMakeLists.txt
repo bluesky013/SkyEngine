@@ -20,6 +20,10 @@ sky_add_library(TARGET Aurora.Pipeline.Static STATIC
 )
 
 file(GLOB_RECURSE TEST_FILES test/*)
+set(GPU_TEST_FILES
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/ResourceTiersTest.cpp
+)
+list(REMOVE_ITEM TEST_FILES ${GPU_TEST_FILES})
 
 if (SKY_BUILD_TEST)
     sky_add_test(TARGET Aurora.PipelineTest
@@ -40,4 +44,33 @@ if (SKY_BUILD_TEST)
         AURORA_SHADER_ASSET_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../assets/shaders"
         AURORA_TEST_SHADER_ASSET_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/assets/shaders"
         SHADER_TEST_SOURCE_ROOT="$<TARGET_FILE_DIR:Aurora.PipelineTest>/assets/shaders")
+
+    sky_add_test(TARGET Aurora.Pipeline.GpuTest
+        SOURCES
+            ${GPU_TEST_FILES}
+            ${CMAKE_CURRENT_SOURCE_DIR}/../rhi/test/main.cpp
+        INCS
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+            ${CMAKE_CURRENT_SOURCE_DIR}/../rhi/test
+            ${CMAKE_CURRENT_SOURCE_DIR}/../core/test
+            ${CMAKE_CURRENT_SOURCE_DIR}/shaders
+        LIBS
+            Aurora.Pipeline.Static
+            Aurora.ShaderCompiler.Static
+            3rdParty::googletest
+        LABELS gpu
+    )
+    target_compile_definitions(Aurora.Pipeline.GpuTest PRIVATE
+        AURORA_SHADER_ASSET_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../assets/shaders"
+        AURORA_TEST_SHADER_ASSET_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/assets/shaders"
+        SHADER_TEST_SOURCE_ROOT="$<TARGET_FILE_DIR:Aurora.Pipeline.GpuTest>/assets/shaders")
+    if (TARGET Aurora.Vulkan)
+        add_dependencies(Aurora.Pipeline.GpuTest Aurora.Vulkan)
+    endif()
+    if (TARGET Aurora.DX12)
+        add_dependencies(Aurora.Pipeline.GpuTest Aurora.DX12)
+    endif()
+    if (TARGET Aurora.Metal)
+        add_dependencies(Aurora.Pipeline.GpuTest Aurora.Metal)
+    endif()
 endif ()
