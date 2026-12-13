@@ -52,9 +52,21 @@ def load_thirdparty_packages(engine_root=REPO_ROOT):
     return json.loads(path.read_text(encoding='utf-8')).get('packages', [])
 
 
+def _is_relevant_package_key_field(field, platform):
+    if field in ('name', 'platforms'):
+        return False
+    if field.startswith('options_'):
+        if field == f'options_{platform}':
+            return True
+        if platform == 'HarmonyOS' and field == 'options_Android':
+            return True
+        return False
+    return True
+
+
 def compute_package_key(package, platform, definitions=None, engine_root=REPO_ROOT, ios_platform='OS64'):
     """Mirror python/third_party.py compute_package_key without importing GitPython."""
-    relevant = {k: v for k, v in package.items() if k != 'name'}
+    relevant = {k: v for k, v in package.items() if _is_relevant_package_key_field(k, platform)}
     if package.get('dependencies'):
         if definitions is None:
             definitions = {item['name']: item for item in load_thirdparty_packages(engine_root)}

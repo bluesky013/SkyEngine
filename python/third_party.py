@@ -143,10 +143,23 @@ def run_git_with_retry(label, operation):
 def is_commit_hash(ref):
     return bool(ref) and COMMIT_HASH_RE.fullmatch(ref) is not None
 
+def _is_relevant_package_key_field(field, target):
+    if field in ('name', 'platforms'):
+        return False
+    if field.startswith('options_'):
+        if field == f'options_{target}':
+            return True
+        # HarmonyOS inherits options_Android in package_options().
+        if target == 'HarmonyOS' and field == 'options_Android':
+            return True
+        return False
+    return True
+
+
 def compute_package_key(package, platform=None):
-    """Compute a hash from package config to detect changes."""
-    relevant = {k: v for k, v in package.items() if k not in ('name',)}
+    """Compute a hash from package config fields that affect the target platform."""
     target = platform or args.platform
+    relevant = {k: v for k, v in package.items() if _is_relevant_package_key_field(k, target)}
     if package.get('dependencies'):
         manifest = Path(args.engine) / 'cmake/thirdparty.json'
         definitions = {item['name']: item for item in json.loads(manifest.read_text(encoding='utf-8'))['packages']}

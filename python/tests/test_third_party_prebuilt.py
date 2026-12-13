@@ -38,6 +38,56 @@ class ThirdPartyPrebuiltTest(unittest.TestCase):
                 actual = PREBUILT.compute_package_key(pkg, platform, definitions=definitions, engine_root=ROOT)
                 self.assertEqual(actual, expected, f'key mismatch for {pkg["name"]} on {platform}')
 
+    def test_package_key_ignores_unrelated_platform_fields(self):
+        bootstrap = _load_third_party_module()
+        base = {
+            'name': 'assimp',
+            'tag': 'v6.0.2',
+            'header_only': False,
+            'platforms': ['Win32', 'MacOS-x86', 'MacOS-arm'],
+            'options': {'BUILD_SHARED_LIBS': 'ON'},
+        }
+        with_linux = dict(base)
+        with_linux['platforms'] = ['Win32', 'MacOS-x86', 'MacOS-arm', 'Linux']
+        with_linux['options_Linux'] = {'CMAKE_POSITION_INDEPENDENT_CODE': 'ON'}
+
+        for platform in ('Win32', 'MacOS-x86', 'MacOS-arm'):
+            self.assertEqual(
+                PREBUILT.compute_package_key(base, platform),
+                PREBUILT.compute_package_key(with_linux, platform),
+            )
+            self.assertEqual(
+                bootstrap.compute_package_key(base, platform),
+                bootstrap.compute_package_key(with_linux, platform),
+            )
+
+        self.assertNotEqual(
+            PREBUILT.compute_package_key(base, 'Linux'),
+            PREBUILT.compute_package_key(with_linux, 'Linux'),
+        )
+
+        with_win32 = dict(base)
+        with_win32['options_Win32'] = {'FOO': 'ON'}
+        self.assertNotEqual(
+            PREBUILT.compute_package_key(base, 'Win32'),
+            PREBUILT.compute_package_key(with_win32, 'Win32'),
+        )
+        self.assertEqual(
+            PREBUILT.compute_package_key(base, 'MacOS-x86'),
+            PREBUILT.compute_package_key(with_win32, 'MacOS-x86'),
+        )
+
+        with_android = dict(base)
+        with_android['options_Android'] = {'CPP_RTTI_ENABLED': 'ON'}
+        self.assertNotEqual(
+            PREBUILT.compute_package_key(base, 'Android'),
+            PREBUILT.compute_package_key(with_android, 'Android'),
+        )
+        self.assertEqual(
+            PREBUILT.compute_package_key(base, 'Win32'),
+            PREBUILT.compute_package_key(with_android, 'Win32'),
+        )
+
     def test_default_exclude_filters_optional_and_unused_packages(self):
         cfg = PREBUILT.load_prebuilt_config(ROOT)
         packages = PREBUILT.load_thirdparty_packages(ROOT)
