@@ -1,6 +1,14 @@
 # SkyEngine
 
-SkyEngine is a modular C++20 game engine with a layered runtime, renderer, editor, plugin system, and Python-based build helpers. The repository targets desktop and mobile platforms and uses CMake as the primary build system.
+[![Build contracts](https://github.com/bluesky013/SkyEngine/actions/workflows/build-contracts.yml/badge.svg)](https://github.com/bluesky013/SkyEngine/actions/workflows/build-contracts.yml)
+
+SkyEngine is a modular C++20 game engine with a layered runtime, Aurora renderer, engine-drawn Sandbox editor, plugin system, and Python-based build helpers. The repository targets desktop and mobile platforms and uses CMake as the primary build system.
+
+## Showcase
+
+![SkyEngine Sandbox Editor](docs/images/editor-scene-physics.png)
+
+*Sandbox Editor (engine-drawn UI on Aurora Vulkan): scene outliner, 3D viewport with physical atmosphere and shadows, selection highlight, asset browser, and reflection-driven component inspector.*
 
 ## Overview
 
@@ -285,5 +293,3 @@ Shader compilation is provided by the Aurora Slang-based shader compiler (`Auror
 - The editor is the sandbox editor (`-DSKY_BUILD_SANDBOX=ON`)
 - The runtime launcher is project-owned (generated under `<Project>/native` + `<Project>/build/<platform>`); the engine ships launcher **templates** under `engine/templates/launcher/`
 - The top-level `tools/` directory contains additional experiments and tooling targets, but the default build currently focuses on engine, plugins, and aurora render tooling
-
-![SkyEngine screenshot](https://user-images.githubusercontent.com/35895395/195400282-ca50e99a-090b-4c52-a84c-d7e31a489e2f.png)
