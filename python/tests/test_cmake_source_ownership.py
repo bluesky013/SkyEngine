@@ -15,7 +15,7 @@ class SourceOwnershipTest(unittest.TestCase):
     def setUpClass(cls):
         cls.temp = tempfile.TemporaryDirectory(prefix='sky-source-ownership-')
         cls.addClassCleanup(cls.temp.cleanup)
-        cls.root = Path(cls.temp.name)
+        cls.root = Path(cls.temp.name).resolve()
         cls.source = cls.root / 'source'
         for name in ('owner/impl.cpp', 'owner/impl.extra.cpp', 'owner/impl.inc', 'consumer/main.cpp',
                      'owner/test/shared.cpp', 'consumer/test/main.cpp', 'consumer/module_test/main.cpp'):
