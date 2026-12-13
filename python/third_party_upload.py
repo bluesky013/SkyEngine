@@ -1,11 +1,14 @@
-"""Package and upload prebuilt SkyEngine third-party SDK archives to GitHub Releases.
+"""Build (optional), package, and upload prebuilt SkyEngine third-party SDK archives to GitHub Releases.
 
 Examples:
-  # Package only (inspect size breakdown without uploading)
+  # Package existing Win32 Debug output only (inspect size breakdown without uploading)
   python python/third_party_upload.py -p Win32 -o D:/Code/Engine/sky_3rd --package-only
 
-  # Package and upload Win32 Debug archive to Zhuyin-Graphics/SkyEngine-3RD release v1.0.0
-  python python/third_party_upload.py -p Win32 -o D:/Code/Engine/sky_3rd --version v1.0.0
+  # One-click build and upload Android arm64-v8a Debug archive to v1.0.0
+  python python/third_party_upload.py -p Android -o D:/Code/Engine/sky_3rd --build --clobber
+
+  # One-click build and upload both Debug and Release archives for a platform
+  python python/third_party_upload.py -p Android -o D:/Code/Engine/sky_3rd --build --config Debug,Release --clobber
 """
 
 import argparse
@@ -20,20 +23,38 @@ from third_party_prebuilt import (
     SUPPORTED_PLATFORMS,
     archive_filename,
     load_prebuilt_config,
+    load_thirdparty_packages,
     pack_platform_archive,
     resolve_exclude_set,
+    select_prebuilt_packages,
 )
+
+
+def parse_upload_configs(raw):
+    items = [item.strip() for item in (raw or 'Debug').split(',') if item.strip()]
+    if not items or any(item not in SUPPORTED_CONFIGS for item in items):
+        raise ValueError(f'--config must be one or more of {SUPPORTED_CONFIGS} (comma-separated); got {raw!r}')
+    if 'All' in items and len(items) > 1:
+        raise ValueError('--config All cannot be combined with Debug/Release')
+    return list(dict.fromkeys(items))
 
 
 def parse_args(argv=None):
     config = load_prebuilt_config(REPO_ROOT)
-    parser = argparse.ArgumentParser(description='Pack and upload prebuilt SkyEngine third-party archive')
+    parser = argparse.ArgumentParser(description='Build (optional), pack, and upload prebuilt SkyEngine third-party archive')
     parser.add_argument('-p', '--platform', required=True, choices=SUPPORTED_PLATFORMS, help='Target platform')
     parser.add_argument('-o', '--output', required=True, help='Third-party output root (parent of <platform>)')
     parser.add_argument('-i', '--intermediate', help='Third-party intermediate root (defaults to <output>/intermediate)')
     parser.add_argument('-e', '--engine', default=str(REPO_ROOT), help='SkyEngine root directory')
-    parser.add_argument('--config', default=config.get('default_config', 'Debug'), choices=SUPPORTED_CONFIGS,
-                        help='Build configuration to pack (default: Debug)')
+    parser.add_argument('--build', action='store_true',
+                        help='Build missing/stale required packages via python/third_party.py before packing')
+    parser.add_argument('-j', '--jobs', type=int, default=0, help='Parallel build jobs for --build (0=auto)')
+    parser.add_argument('-f', '--force', action='store_true', help='Force rebuild when used with --build')
+    parser.add_argument('--ios-platform', choices=['OS64', 'SIMULATOR64', 'SIMULATORARM64'],
+                        help='iOS SDK/architecture for --build (IOS only)')
+    parser.add_argument('--ohos-sdk', help='HarmonyOS native SDK root for --build (HarmonyOS only)')
+    parser.add_argument('--config', default=config.get('default_config', 'Debug'),
+                        help='Build configuration(s) to build/pack, e.g. Debug, Release, Debug,Release, or All (default: Debug)')
     parser.add_argument('--version', default=config.get('version', 'v1.0.0'), help='Release tag / SDK version')
     parser.add_argument('--repo', default=config.get('repo', 'Zhuyin-Graphics/SkyEngine-3RD'),
                         help='GitHub repository (owner/name) hosting prebuilt Releases')
@@ -47,7 +68,43 @@ def parse_args(argv=None):
     parser.add_argument('--package-only', action='store_true', help='Build zip and sha256 locally without uploading')
     parser.add_argument('--clobber', action='store_true', help='Overwrite existing assets with the same name in the Release')
     parser.add_argument('--compress-level', type=int, default=6, choices=range(0, 10), help='Zip deflate compression level (0-9)')
-    return parser.parse_args(argv)
+    parser.add_argument('--dry-run', action='store_true', help='Print selected packages and planned actions without executing')
+    args = parser.parse_args(argv)
+    if args.ios_platform is not None and args.platform != 'IOS':
+        parser.error('--ios-platform is only valid with --platform IOS')
+    try:
+        args.config_list = parse_upload_configs(args.config)
+    except ValueError as err:
+        parser.error(str(err))
+    return args
+
+
+def build_third_party_command(args, engine_root, excluded):
+    if 'All' in args.config_list or set(args.config_list) == {'Debug', 'Release'}:
+        configs_arg = 'Debug,Release'
+    else:
+        configs_arg = ','.join(args.config_list)
+    cmd = [
+        sys.executable,
+        str(Path(engine_root) / 'python' / 'third_party.py'),
+        '-p', args.platform,
+        '-o', str(args.output),
+        '-e', str(engine_root),
+        '--configs', configs_arg,
+    ]
+    if args.intermediate:
+        cmd.extend(['-i', str(args.intermediate)])
+    if args.jobs:
+        cmd.extend(['-j', str(args.jobs)])
+    if args.force:
+        cmd.append('-f')
+    if args.ios_platform:
+        cmd.extend(['--ios-platform', args.ios_platform])
+    if args.ohos_sdk:
+        cmd.extend(['--ohos-sdk', args.ohos_sdk])
+    for pkg in sorted(excluded):
+        cmd.extend(['--exclude', pkg])
+    return cmd
 
 
 def format_mb(num_bytes):
@@ -119,50 +176,72 @@ def main(argv=None):
         extra_exclude=args.exclude,
         include_optional=args.include_optional,
     )
-
+    packages = load_thirdparty_packages(engine_root)
+    selected = select_prebuilt_packages(packages, args.platform, excluded=excluded)
     stage_dir = Path(args.stage_dir) if args.stage_dir else (Path(args.output) / '_prebuilt_stage')
-    filename = archive_filename(prebuilt_config, args.version, args.platform, args.config)
-    archive_path = stage_dir / filename
 
-    print(f'[pack] platform={args.platform} config={args.config} version={args.version}')
+    print(f'[upload] platform={args.platform} configs={",".join(args.config_list)} version={args.version} repo={args.repo}')
+    print(f'[upload] selected ({len(selected)}): {", ".join(pkg["name"] for pkg in selected)}')
     if excluded:
-        print(f'[pack] excluded packages: {", ".join(sorted(excluded))}')
+        print(f'[upload] excluded ({len(excluded)}): {", ".join(sorted(excluded))}')
 
-    result = pack_platform_archive(
-        output_root=args.output,
-        platform=args.platform,
-        archive_path=archive_path,
-        version=args.version,
-        build_config=args.config,
-        engine_root=engine_root,
-        excluded=excluded,
-        include_pdb=args.include_pdb,
-        allow_stale=args.allow_stale,
-        allow_oversize=args.allow_oversize,
-        intermediate_root=args.intermediate,
-        compresslevel=args.compress_level,
-    )
-    print_size_report(result)
-
-    if args.package_only:
-        print('\n[pack] --package-only specified; skipped GitHub Release upload.')
+    if args.dry_run:
+        if args.build:
+            print(f'[dry-run] build : {" ".join(build_third_party_command(args, engine_root, excluded))}')
+        for cfg in args.config_list:
+            filename = archive_filename(prebuilt_config, args.version, args.platform, cfg)
+            action = 'pack only' if args.package_only else f'pack + upload to {args.repo}@{args.version}'
+            print(f'[dry-run] {cfg:<7}: {stage_dir / filename} ({action})')
         return 0
 
-    upload_to_github_release(
-        repo=args.repo,
-        version=args.version,
-        archive_path=result['archive_path'],
-        sha_path=result['sha256_path'],
-        platform=args.platform,
-        build_config=args.config,
-        clobber=args.clobber,
-    )
+    if args.build:
+        build_cmd = build_third_party_command(args, engine_root, excluded)
+        print(f'\n[build] running: {" ".join(build_cmd)}')
+        subprocess.run(build_cmd, check=True)
+
+    for cfg in args.config_list:
+        filename = archive_filename(prebuilt_config, args.version, args.platform, cfg)
+        archive_path = stage_dir / filename
+        print(f'\n[pack] platform={args.platform} config={cfg} version={args.version}')
+        result = pack_platform_archive(
+            output_root=args.output,
+            platform=args.platform,
+            archive_path=archive_path,
+            version=args.version,
+            build_config=cfg,
+            engine_root=engine_root,
+            excluded=excluded,
+            include_pdb=args.include_pdb,
+            allow_stale=args.allow_stale,
+            allow_oversize=args.allow_oversize,
+            intermediate_root=args.intermediate,
+            compresslevel=args.compress_level,
+        )
+        print_size_report(result)
+
+        if args.package_only:
+            print(f'\n[pack] --package-only specified; skipped GitHub Release upload for {filename}.')
+            continue
+
+        upload_to_github_release(
+            repo=args.repo,
+            version=args.version,
+            archive_path=result['archive_path'],
+            sha_path=result['sha256_path'],
+            platform=args.platform,
+            build_config=cfg,
+            clobber=args.clobber,
+        )
+
     return 0
 
 
 if __name__ == '__main__':
     try:
         sys.exit(main())
+    except subprocess.CalledProcessError as exc:
+        print(f'[error] command failed with exit code {exc.returncode}', file=sys.stderr)
+        sys.exit(exc.returncode or 1)
     except Exception as exc:
         print(f'[error] {exc}', file=sys.stderr)
         sys.exit(1)

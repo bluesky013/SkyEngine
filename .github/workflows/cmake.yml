@@ -108,3 +108,52 @@ jobs:
           name: macos-x86-debug-ctest-log
           path: build/Testing/Temporary/LastTest.log
           if-no-files-found: ignore
+
+  android-debug:
+    name: Android (arm64-v8a Debug)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure Ninja is installed
+        run: |
+          if ! command -v ninja >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y ninja-build
+          fi
+
+      - name: Cache prebuilt Android Debug third-party SDK
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/sky_3rd/Android
+          key: sky-3rd-Android-Debug-${{ hashFiles('cmake/thirdparty_prebuilt.json', 'cmake/thirdparty.json') }}
+
+      - name: Fetch and verify prebuilt Android Debug third-party SDK
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 python/third_party_fetch.py -p Android -o "${{ runner.temp }}/sky_3rd" --config Debug
+
+      - name: Configure CMake (Android arm64-v8a Debug)
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-$(ls -d "${ANDROID_HOME}"/ndk/* | sort -V | tail -n 1)}}}"
+          echo "Using Android NDK: ${NDK}"
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="${NDK}/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_STL=c++_static \
+            -DANDROID_PLATFORM=android-31 \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -D3RD_PATH="${{ runner.temp }}/sky_3rd/Android" \
+            -DSKY_BUILD_SANDBOX=OFF \
+            -DSKY_BUILD_TOOL=OFF \
+            -DSKY_BUILD_TEST=OFF \
+            -DSKY_BUILD_NETWORK_ENET=OFF \
+            -DSKY_BUILD_AUDIO=OFF \
+            -DSKY_BUILD_USD=OFF \
+            -DSKY_BUILD_PYTHON=OFF \
+            -DSKY_USE_TRACY=OFF
+
+      - name: Build (Android arm64-v8a Debug)
+        run: cmake --build build --parallel

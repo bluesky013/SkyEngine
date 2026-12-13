@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / 'python'))
 
 import third_party_fetch as FETCH  # noqa: E402
 import third_party_prebuilt as PREBUILT  # noqa: E402
+import third_party_upload as UPLOAD  # noqa: E402
 
 
 def _load_third_party_module():
@@ -295,6 +296,54 @@ class ThirdPartyPrebuiltTest(unittest.TestCase):
             extracted = dst_3rd / 'MacOS-x86/sfmt/lib/Debug/libSFMT.dylib'
             self.assertTrue(extracted.is_file())
             self.assertEqual(stat.S_IMODE(extracted.stat().st_mode) & 0o111, 0o111)
+
+
+    def test_upload_build_mode_android_single_and_multi_config(self):
+        cfg = PREBUILT.load_prebuilt_config(ROOT)
+        packages = PREBUILT.load_thirdparty_packages(ROOT)
+        excluded = PREBUILT.resolve_exclude_set(cfg)
+        selected = [pkg['name'] for pkg in PREBUILT.select_prebuilt_packages(packages, 'Android', excluded=excluded)]
+        self.assertEqual(
+            selected,
+            [
+                'sfmt',
+                'rapidjson',
+                'googletest',
+                'vulkan_headers',
+                'vma',
+                'recast',
+                'jolt',
+                'lz4',
+                'zlib',
+                'tracy',
+                'freetype',
+                'slang',
+                'acl',
+            ],
+        )
+        args = UPLOAD.parse_args(['-p', 'Android', '-o', '/tmp/sky_3rd', '--build', '--config', 'Debug', '--clobber', '-j', '8'])
+        self.assertEqual(args.config_list, ['Debug'])
+        build_cmd = UPLOAD.build_third_party_command(args, ROOT, excluded)
+        self.assertIn('--configs', build_cmd)
+        self.assertEqual(build_cmd[build_cmd.index('--configs') + 1], 'Debug')
+        self.assertIn('--exclude', build_cmd)
+        self.assertIn('openssl', build_cmd)
+        self.assertIn('cpython', build_cmd)
+
+        multi = UPLOAD.parse_args(['-p', 'Android', '-o', '/tmp/sky_3rd', '--build', '--config', 'Debug,Release'])
+        self.assertEqual(multi.config_list, ['Debug', 'Release'])
+        multi_cmd = UPLOAD.build_third_party_command(multi, ROOT, excluded)
+        self.assertEqual(multi_cmd[multi_cmd.index('--configs') + 1], 'Debug,Release')
+        self.assertEqual(UPLOAD.main(['-p', 'Android', '-o', '/tmp/sky_3rd', '--build', '--config', 'Debug,Release', '--dry-run']), 0)
+
+    def test_third_party_configs_flag_builds_only_requested_config(self):
+        bootstrap = _load_third_party_module()
+        self.assertEqual(bootstrap.parse_build_configs('Debug'), ['Debug'])
+        self.assertEqual(bootstrap.parse_build_configs('Debug,Release'), ['Debug', 'Release'])
+        with mock.patch.multiple(bootstrap.args, platform='Android', configs='Debug'), \
+                mock.patch.object(bootstrap, 'build_package_type', return_value=True) as build_type:
+            self.assertTrue(bootstrap.build_package('sfmt', '/src/sfmt', {}, None, None, header_only=False))
+            self.assertEqual([call.args[2] for call in build_type.call_args_list], ['Debug'])
 
 
 if __name__ == '__main__':

@@ -30,9 +30,24 @@ parser.add_argument('-k', '--check', action='store_true', default=False, help='�
 parser.add_argument('--strict', action='store_true', default=False, help='配合 --check：输出目录缺失也视为失败')
 parser.add_argument('-f', '--force', action='store_true', default=False, help='强制重新构建（忽略增量缓存）')
 parser.add_argument('-a', '--archive', type=str, help='可选：将平台输出打包到指定的 zip 路径（不修改受跟踪文件）')
+parser.add_argument('--configs', type=str, default='Debug,Release',
+                    help='编译配置列表，逗号分隔（如 Debug、Release、Debug,Release；默认 Debug,Release）')
+parser.add_argument('--exclude', action='append', default=[],
+                    help='跳过的三方库包名（可重复传入）')
 args = parser.parse_args()
 if args.ios_platform is not None and args.platform != 'IOS':
     parser.error('--ios-platform is only valid with --platform IOS')
+
+
+def parse_build_configs(raw):
+    items = [item.strip() for item in (raw or 'Debug,Release').split(',') if item.strip()]
+    valid = {'Debug', 'Release'}
+    if not items or any(item not in valid for item in items):
+        parser.error(f'--configs must be a comma-separated subset of Debug,Release; got {raw!r}')
+    return list(dict.fromkeys(items))
+
+
+BUILD_CONFIGS = parse_build_configs(args.configs)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -644,6 +659,13 @@ def fill_android_config(options):
     options['ANDROID_STL'] = 'c++_static'
     options['ANDROID_PLATFORM'] = 'android-31'
     options['CMAKE_TOOLCHAIN_FILE'] = toolchain
+    if not shutil.which('ninja'):
+        cmake_root = Path(get_android_sdk_path()) / 'cmake'
+        ninja_name = 'ninja.exe' if os.name == 'nt' else 'ninja'
+        if cmake_root.is_dir():
+            candidates = sorted(cmake_root.glob(f'*/bin/{ninja_name}'))
+            if candidates:
+                options['CMAKE_MAKE_PROGRAM'] = candidates[-1].as_posix()
 
 def resolve_harmonyos_sdk():
     value = args.ohos_sdk or os.environ.get('OHOS_SDK_NATIVE')
@@ -943,10 +965,10 @@ def build_package(name, source_dir, options, cache, components, header_only=Fals
         if not build_package_type(name, source_dir, 'Release', dict(options), cache, components, header_only=True, install_layout=install_layout):
             return False
     else:
-        if not build_package_type(name, source_dir, 'Debug', dict(options), cache, components, install_layout=install_layout):
-            return False
-        if not build_package_type(name, source_dir, 'Release', dict(options), cache, components, install_layout=install_layout):
-            return False
+        configs = ('Debug', 'Release') if install_layout == 'config-prefix' else parse_build_configs(getattr(args, 'configs', 'Debug,Release'))
+        for build_type in configs:
+            if not build_package_type(name, source_dir, build_type, dict(options), cache, components, install_layout=install_layout):
+                return False
     print("build package done")
     return True
 
@@ -1157,9 +1179,10 @@ def check_platform(packages, platform):
 
     hard_fail = 0
     warn = 0
+    excluded = set(getattr(args, 'exclude', None) or ())
     for pkg in packages:
         name = pkg.get('name', '')
-        if not name:
+        if not name or name in excluded:
             continue
 
         platforms = pkg.get('platforms')
@@ -1251,9 +1274,10 @@ def app_main():
     filtered = packages
 
     built_any = False
+    excluded = set(getattr(args, 'exclude', None) or ())
     for package in filtered:
         name = package.get('name', '')
-        if not name:
+        if not name or name in excluded:
             continue
         platforms = package.get('platforms')
         if platforms and args.platform not in platforms:
