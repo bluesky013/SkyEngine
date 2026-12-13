@@ -1,0 +1,23 @@
+// Generated from aurora/pipeline/OpaquePass.h; do not edit.
+// Inputs: b93588d2e59b1e9cff404754a7b52ad6487c75dd34c7cded1d39fba4841f47b6; exporter: ee42e0a2c193b06c9b0503fea4a45b1fe22818f0143090d748b907c5ae7d1a91
+#pragma once
+
+#ifndef AURORA_DECLARATION_ATTRIBUTES
+#define AURORA_DECLARATION_ATTRIBUTES
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraResourceAttribute { int logicalSet; int logicalBinding; string owner; };
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraFieldAttribute { string path; };
+#endif
+
+struct OpaquePassParams
+{
+    [AuroraField("viewProjection")] column_major float4x4 viewProjection;
+    [AuroraField("cameraPosition")] float4 cameraPosition;
+};
+[AuroraResource(1, 0, "aurora/pipeline/OpaquePass.h")]
+[[vk::binding(0, 1)]] ConstantBuffer<OpaquePassParams> gOpaquePass
+#if !AURORA_TARGET_MSL
+    : register(b0, space1)
+#endif
+;

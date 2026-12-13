@@ -1,0 +1,75 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -24,7 +24,7 @@
+ endif()
+ 
+ # Determine if we should include unit tests
+-set(INCLUDE_UNIT_TESTS true)
++set(INCLUDE_UNIT_TESTS false)
+ 
+ if(PLATFORM_IOS)
+ 	# Catch2 2.13 doesn't compile on iOS with Xcode 8 and 9
+@@ -70,18 +70,26 @@
+ enable_testing()
+ 
+ # Add other projects
+-add_subdirectory("${PROJECT_SOURCE_DIR}/tools/acl_compressor")
++if(NOT ACL_HEADER_ONLY)
++	add_subdirectory("${PROJECT_SOURCE_DIR}/tools/acl_compressor")
+ 
+-if(BUILD_BENCHMARK_EXE)
+-	add_subdirectory("${PROJECT_SOURCE_DIR}/tools/acl_decompressor")
++	if(BUILD_BENCHMARK_EXE)
++		add_subdirectory("${PROJECT_SOURCE_DIR}/tools/acl_decompressor")
++	endif()
++
++	if(INCLUDE_UNIT_TESTS)
++		add_subdirectory("${PROJECT_SOURCE_DIR}/tests")
++	endif()
+ endif()
+ 
+-if(INCLUDE_UNIT_TESTS)
+-	add_subdirectory("${PROJECT_SOURCE_DIR}/tests")
++# install headers for header-only consumption
++install(DIRECTORY "${PROJECT_SOURCE_DIR}/includes/" DESTINATION include)
++if(EXISTS "${PROJECT_SOURCE_DIR}/external/rtm/includes")
++	install(DIRECTORY "${PROJECT_SOURCE_DIR}/external/rtm/includes/" DESTINATION include)
+ endif()
+ 
+ # Custom regression testing (requires SJSON support)
+-if(USE_SJSON)
++if(USE_SJSON AND NOT ACL_HEADER_ONLY)
+ 	if(PLATFORM_ANDROID)
+ 		add_subdirectory("${PROJECT_SOURCE_DIR}/tools/regression_tester_android")
+ 	elseif(PLATFORM_IOS)
+diff --git a/cmake/CMakePlatforms.cmake b/cmake/CMakePlatforms.cmake
+--- a/cmake/CMakePlatforms.cmake
++++ b/cmake/CMakePlatforms.cmake
+@@ -8,8 +8,9 @@
+ if(${CMAKE_SYSTEM_NAME} STREQUAL "Windows")
+ 	set(PLATFORM_WINDOWS 1)
+ 	set(PLATFORM_NAME "Windows")
+-elseif(${CMAKE_SYSTEM_NAME} STREQUAL "Darwin")
+-	if(PLATFORM_IOS)
++elseif(${CMAKE_SYSTEM_NAME} STREQUAL "Darwin" OR ${CMAKE_SYSTEM_NAME} STREQUAL "iOS")
++	if(PLATFORM_IOS OR ${CMAKE_SYSTEM_NAME} STREQUAL "iOS")
++		set(PLATFORM_IOS 1)
+ 		set(PLATFORM_NAME "iOS")
+ 	else()
+ 		set(PLATFORM_OSX 1)
+@@ -30,7 +31,10 @@
+ elseif(${CMAKE_SYSTEM_NAME} STREQUAL "Android")
+-	set(PLATFORM_ANDROID 1)
+-	set(PLATFORM_NAME "Android")
++	set(PLATFORM_ANDROID 1)
++	set(PLATFORM_NAME "Android")
++elseif(${CMAKE_SYSTEM_NAME} STREQUAL "OHOS")
++	set(PLATFORM_OHOS 1)
++	set(PLATFORM_NAME "HarmonyOS")
+ elseif(${CMAKE_SYSTEM_NAME} STREQUAL "Emscripten")
+-	set(PLATFORM_EMSCRIPTEN 1)
+-	set(PLATFORM_NAME "Emscripten")
++	set(PLATFORM_EMSCRIPTEN 1)
++	set(PLATFORM_NAME "Emscripten")
+ else()

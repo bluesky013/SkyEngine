@@ -12,11 +12,11 @@ namespace sky {
     class XRApplication : public Application {
     public:
         XRApplication() = default;
-        ~XRApplication() override = default;
+        ~XRApplication() override;
 
         bool Init(int argc, char **argv) override;
     private:
-        void LoadConfigs() override;
+        bool LoadConfigs() override;
 
         std::unique_ptr<NativeWindow> nativeWindow;
         uint32_t width = 1024;

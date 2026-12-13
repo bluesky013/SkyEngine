@@ -19,15 +19,11 @@ namespace sky {
             return it;
         }
         if (it >= 16) {
-            it -= 16;
+            it -= 6;
         }
         return it;
     }
 
-    /**
-     * Version 4
-     * RFC_4122
-     */
     class Uuid {
     public:
         using BinarySerializable = void;
@@ -43,6 +39,10 @@ namespace sky {
         static Uuid Create();
 
         static Uuid CreateWithSeed(uint32_t);
+
+        // RFC 9562 v5: name bytes are verbatim (UTF-8 for text), including embedded NULs; no normalization.
+        // Returns nil if namespace + name exceeds SHA-1's 64-bit bit-length field. Empty names/nil namespaces are valid.
+        static Uuid CreateNameV5(const Uuid &nameSpace, std::string_view name);
 
         /**
          * create uuid from string view
@@ -73,7 +73,7 @@ namespace sky {
         }
 
         std::string ToString() const;
-        void FromString(const std::string & string);
+        void        FromString(const std::string &string);
 
         explicit operator bool() const
         {
@@ -82,7 +82,7 @@ namespace sky {
 
         constexpr bool operator<(const Uuid &v) const noexcept
         {
-            return (word[0] < v.word[0]) && (word[1] < v.word[1]);
+            return (word[0] < v.word[0]) || (word[0] == v.word[0] && word[1] < v.word[1]);
         }
 
         union {
@@ -118,7 +118,7 @@ namespace std {
 
     template <>
     struct less<sky::Uuid> {
-        constexpr auto operator()(const sky::Uuid& x, const sky::Uuid& y) const
+        constexpr auto operator()(const sky::Uuid &x, const sky::Uuid &y) const
         {
             return x < y;
         }

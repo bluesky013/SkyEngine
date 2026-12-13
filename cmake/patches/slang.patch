@@ -1,0 +1,224 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 6cb480038..b4c2e410b 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -66,6 +66,13 @@ endif()
+ #
+ enable_language(C CXX)
+
++# Treat source files as UTF-8 so MSVC does not emit C4819 (and turn it into a
++# hard error via C2220 under /WX) when building on a non-UTF-8 system code page
++# (e.g., GBK/936 on Chinese Windows).
++if(MSVC)
++    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/utf-8>)
++endif()
++
+ include(FindPackageHandleStandardArgs)
+ include(CMakeDependentOption)
+ include(GNUInstallDirs)
+@@ -657,7 +664,19 @@ if(${SLANG_USE_SYSTEM_GLSLANG})
+ endif()
+
+ if(SLANG_ENABLE_DXIL)
+-    include(FetchDXC)
++    # Reuse the engine's dxcompiler package (3RD_PATH) instead of downloading.
++    set(_sky_dxc_bin "${3RD_PATH}/dxcompiler/bin")
++    foreach(_dll dxcompiler dxil)
++        set(_dst "${CMAKE_BINARY_DIR}/$<CONFIG>/bin/${_dll}.dll")
++        add_custom_command(
++            OUTPUT "${_dst}"
++            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_sky_dxc_bin}/${_dll}.dll" "${_dst}"
++            DEPENDS "${_sky_dxc_bin}/${_dll}.dll"
++            VERBATIM
++        )
++        add_custom_target(copy-${_dll} DEPENDS "${_dst}")
++        set_target_properties(copy-${_dll} PROPERTIES FOLDER generated)
++    endforeach()
+ endif()
+
+ add_subdirectory(external)
+diff --git a/cmake/SlangTarget.cmake b/cmake/SlangTarget.cmake
+index 6a2e9a85d..705a97f5c 100644
+--- a/cmake/SlangTarget.cmake
++++ b/cmake/SlangTarget.cmake
+@@ -137,6 +137,13 @@ function(slang_add_target dir type)
+     # Find the source for this target
+     #
+     if(ARG_NO_SOURCE)
++        if(CMAKE_GENERATOR STREQUAL "Xcode")
++            # Xcode omits the link step for a library with no compiled sources.
++            set(xcode_link_source "${CMAKE_CURRENT_BINARY_DIR}/${target}-xcode-link.cpp")
++            file(GENERATE OUTPUT "${xcode_link_source}" CONTENT "// Xcode library link anchor.
++")
++            list(APPEND source "${xcode_link_source}")
++        endif()
+     elseif(ARG_EXPLICIT_SOURCE)
+         list(APPEND source ${ARG_EXPLICIT_SOURCE})
+     else()
+diff --git a/source/slang-glsl-module/CMakeLists.txt b/source/slang-glsl-module/CMakeLists.txt
+index a90ae8dae..74a0beb8a 100644
+--- a/source/slang-glsl-module/CMakeLists.txt
++++ b/source/slang-glsl-module/CMakeLists.txt
+@@ -19,7 +19,6 @@ slang_add_target(
+         ./slang-embedded-glsl-module.cpp
+         ${glsl_module_generated_header}
+     REQUIRES generate_glsl_module_header
+-    EXCLUDE_FROM_ALL
+     EXTRA_COMPILE_DEFINITIONS_PRIVATE SLANG_SHARED_LIBRARY_TOOL
+     EXPORT_SET_NAME SlangTargets
+     INCLUDE_DIRECTORIES_PRIVATE
+diff --git a/source/slang/CMakeLists.txt b/source/slang/CMakeLists.txt
+index 342eb0f41..be58d0c95 100644
+--- a/source/slang/CMakeLists.txt
++++ b/source/slang/CMakeLists.txt
+@@ -72,16 +72,19 @@ target_include_directories(
+ # level is incompatible with precompiled headers (warning C4653).
+ # Skip optimization in MSVC Debug builds to avoid /RTC1 conflicts.
+ # GCC/Clang don't have this issue, so they get size optimization in all configs.
+-string(
+-    CONCAT
+-    RICH_DIAG_SIZE_OPT_FLAGS
+-    "$<$<NOT:"
+-    "$<AND:$<CONFIG:Debug>,$<CXX_COMPILER_ID:MSVC>>"
+-    ">:"
+-    "$<IF:$<CXX_COMPILER_ID:MSVC>,/O1;/Os,"
+-    "$<IF:$<CXX_COMPILER_ID:GNU>,-Os,-Oz>>"
+-    ">"
+-)
++# NOTE: the MSVC branch uses $<CONFIG>, which the Xcode generator does not
++# support in per-source COMPILE_OPTIONS, so keep the branches separate.
++if(MSVC)
++    string(
++        CONCAT
++        RICH_DIAG_SIZE_OPT_FLAGS
++        "$<$<NOT:$<CONFIG:Debug>>:/O1;/Os>"
++    )
++elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
++    set(RICH_DIAG_SIZE_OPT_FLAGS "-Os")
++else()
++    set(RICH_DIAG_SIZE_OPT_FLAGS "-Oz")
++endif()
+ set_source_files_properties(
+     slang-rich-diagnostics.cpp
+     PROPERTIES
+@@ -375,8 +378,6 @@ endif()
+ set_target_properties(
+     slang
+     PROPERTIES
+-        VERSION 0.${SLANG_VERSION_NUMERIC}
+-        SOVERSION 0.${SLANG_VERSION_NUMERIC}
+         MACHO_COMPATIBILITY_VERSION 0.0.0
+         MACHO_CURRENT_VERSION ${SLANG_VERSION_NUMERIC}
+ )
+diff --git a/source/core/slang-internally-linked-list.h b/source/core/slang-internally-linked-list.h
+--- a/source/core/slang-internally-linked-list.h
++++ b/source/core/slang-internally-linked-list.h
+@@ -119,6 +119,6 @@
+ };
+
+ template<typename T>
+-using InternallyLinkedListNode = InternallyLinkedList<T>::Node;
++using InternallyLinkedListNode = typename InternallyLinkedList<T>::Node;
+
+ } // namespace Slang
+diff --git a/source/compiler-core/slang-rich-diagnostics-render.cpp b/source/compiler-core/slang-rich-diagnostics-render.cpp
+--- a/source/compiler-core/slang-rich-diagnostics-render.cpp
++++ b/source/compiler-core/slang-rich-diagnostics-render.cpp
+@@ -12,5 +12,4 @@
+ #include <cctype>
+ #include <limits>
+-#include <ranges>
+
+ #ifdef SLANG_ENABLE_DIAGNOSTIC_RENDER_UNIT_TESTS
+@@ -611,6 +610,7 @@
+             StringBuilder conn;
+             Int64 p = 1;
+-            for (const auto& l : labels | std::views::reverse)
+-            {
++            for (Index labelIndex = labels.getCount(); labelIndex-- > 0;)
++            {
++                const auto& l = labels[labelIndex];
+                 conn << repeat(' ', l.col - p)
+                      << color(
+@@ -624,6 +624,7 @@
+             Int64 c = 1;
+             Label target = labels[0];
+-            for (const auto& l : labels | std::views::reverse)
+-            {
++            for (Index labelIndex = labels.getCount(); labelIndex-- > 0;)
++            {
++                const auto& l = labels[labelIndex];
+                 if (l.col > target.col)
+                     break;
+diff --git a/source/slang/slang-capability.cpp b/source/slang/slang-capability.cpp
+--- a/source/slang/slang-capability.cpp
++++ b/source/slang/slang-capability.cpp
+@@ -7,5 +7,4 @@
+ #include "slang-capability-val.h"
+
+-#include <ranges>
+
+ // This file implements the core of the "capability" system.
+@@ -946,6 +945,7 @@
+     // The key and the "target" member of the target sets are always the same,
+     // so we can just hash the values
+-    auto stageSetsView = shaderStageSets | std::views::values;
+-    HashCode64 stageSetsHash = symmetricHash(stageSetsView.begin(), stageSetsView.end());
++    HashCode64 stageSetsHash = symmetricHash(
++        shaderStageSets.begin(), shaderStageSets.end(),
++        [](const auto& entry) { return ::Slang::getHashCode(entry.second); });
+     return combineHash(targetHash, stageSetsHash);
+ }
+@@ -955,6 +955,7 @@
+     // The key and the "target" member of the target sets are always the same,
+     // so we can just hash the values
+-    auto targetSetsView = m_targetSets | std::views::values;
+-    return symmetricHash(targetSetsView.begin(), targetSetsView.end());
++    return symmetricHash(
++        m_targetSets.begin(), m_targetSets.end(),
++        [](const auto& entry) { return ::Slang::getHashCode(entry.second); });
+ }
+
+diff --git a/source/core/slang-hash.h b/source/core/slang-hash.h
+--- a/source/core/slang-hash.h
++++ b/source/core/slang-hash.h
+@@ -197,9 +197,7 @@
+ }
+
+-template<typename I>
+-HashCode64 symmetricHash(I begin, I end)
+-{
+-    using V = typename std::iterator_traits<I>::value_type;
+-
++template<typename I, typename ElementHash>
++HashCode64 symmetricHash(I begin, I end, ElementHash hashElement)
++{
+     HashCode64 sum = 0;
+     HashCode64 product = 1;
+@@ -208,5 +206,5 @@
+     for (I it = begin; it != end; ++it)
+     {
+-        HashCode64 element_hash = getHashCode(*it);
++        HashCode64 element_hash = hashElement(*it);
+
+         sum += element_hash;
+@@ -217,4 +215,9 @@
+
+     return sum ^ (product * prime);
++}
++template<typename I>
++HashCode64 symmetricHash(I begin, I end)
++{
++    return symmetricHash(begin, end, [](const auto& value) { return getHashCode(value); });
+ }
+ struct Hasher
+diff --git a/source/slang/slang-fossil.h b/source/slang/slang-fossil.h
+--- a/source/slang/slang-fossil.h
++++ b/source/slang/slang-fossil.h
+@@ -127,5 +127,5 @@
+
+ template<typename T>
+-using Fossilized = FossilizedTypeTraits<T>::FossilizedType;
++using Fossilized = typename FossilizedTypeTraits<T>::FossilizedType;
+
+ //

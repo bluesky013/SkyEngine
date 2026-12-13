@@ -3,10 +3,17 @@
 //
 
 #include <core/file/FileSystem.h>
-#include <core/file/FileIO.h>
+
+#include <algorithm>
 #include <core/archive/FileArchive.h>
+#include <core/archive/MemoryStreamArchive.h>
+#include <core/file/FileIO.h>
 #include <core/util/String.h>
 #include <filesystem>
+#include <limits>
+#if defined(SKY_PLATFORM_WINDOWS)
+    #include <windows.h>
+#endif
 
 namespace sky {
 
@@ -22,8 +29,7 @@ namespace sky {
     {
     }
 
-    FilePath::FilePath(const std::string &filePath_)
-        : filePath(filePath_) // NOLINT
+    FilePath::FilePath(const std::string &filePath_) : filePath(filePath_) // NOLINT
     {
         filePath.make_preferred();
     }
@@ -75,19 +81,24 @@ namespace sky {
         return std::fstream(filePath, mode);
     }
 
-    FilePath FilePath::Relative(const FilePath& base) const
+    std::ifstream FilePath::OpenIFStream(std::ios_base::openmode mode) const
+    {
+        return std::ifstream(filePath, mode);
+    }
+
+    FilePath FilePath::Relative(const FilePath &base) const
     {
         auto result = std::filesystem::relative(filePath, base.filePath);
         return FilePath(result);
     }
 
-    FilePath& FilePath::operator/=(const FilePath& sub)
+    FilePath &FilePath::operator/=(const FilePath &sub)
     {
         filePath /= sub.filePath;
         return *this;
     }
 
-    FilePath FilePath::operator/(const FilePath& sub) const
+    FilePath FilePath::operator/(const FilePath &sub) const
     {
         return FilePath(filePath) /= sub;
     }
@@ -129,16 +140,26 @@ namespace sky {
 
     void NativeFile::ReadData(uint64_t offset, uint64_t size, uint8_t *out)
     {
-        std::fstream stream = filePath.OpenFStream(std::ios::in | std::ios::binary);
+        if (size == 0 || out == nullptr) {
+            return;
+        }
+        if (offset > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max()) ||
+            size > static_cast<uint64_t>(std::numeric_limits<std::streamsize>::max())) {
+            return;
+        }
+        std::ifstream stream = filePath.OpenIFStream(std::ios::binary);
         if (!stream.is_open()) {
             return;
         }
 
-        stream.seekg(static_cast<int>(offset), std::ios::beg);
-        stream.read(reinterpret_cast<char *>(out), static_cast<int64_t>(size));
+        stream.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+        if (!stream.good()) {
+            return;
+        }
+        stream.read(reinterpret_cast<char *>(out), static_cast<std::streamsize>(size));
     }
 
-    uint64_t NativeFile::AppendData(const char* data, uint64_t size)
+    uint64_t NativeFile::AppendData(const char *data, uint64_t size)
     {
         std::fstream file = filePath.OpenFStream(std::ios::out | std::ios::binary | std::ios::app);
         file.write(reinterpret_cast<const char *>(data), size);
@@ -177,7 +198,7 @@ namespace sky {
         return {};
     }
 
-    uint64_t RawBufferView::AppendData(const char* data, uint64_t size)
+    uint64_t RawBufferView::AppendData(const char *data, uint64_t size)
     {
         SKY_ASSERT(0) // read only
         return 0;
@@ -203,12 +224,17 @@ namespace sky {
         res.MakeDirectory();
     }
 
+    bool NativeFileSystem::Rename(const FilePath &from, const FilePath &to) const
+    {
+        return static_cast<bool>(ReplaceFileAtomic(from, to));
+    }
+
     FilePtr NativeFileSystem::OpenFile(const FilePath &path)
     {
         FilePath res = fsRoot;
         res /= path;
 
-        return res.Exist() ?  new NativeFile(res) : nullptr;
+        return res.Exist() ? new NativeFile(res) : nullptr;
     }
 
     FilePtr NativeFileSystem::CreateOrOpenFile(const FilePath &path)
@@ -222,7 +248,7 @@ namespace sky {
     void NativeFileSystem::Copy(const FilePath &from, const FilePath &to) const
     {
         auto fromPath = from.filePath.is_absolute() ? from.filePath : (fsRoot / from).filePath;
-        auto toPath = to.filePath.is_absolute() ? to.filePath : (fsRoot / to).filePath;
+        auto toPath   = to.filePath.is_absolute() ? to.filePath : (fsRoot / to).filePath;
 
         std::filesystem::copy(fromPath, toPath, std::filesystem::copy_options::overwrite_existing);
     }
@@ -241,18 +267,42 @@ namespace sky {
         return new NativeFileSystem(subDir);
     }
 
-    std::vector<FilePath> NativeFileSystem::FilterFiles(const FilePath &path, const std::string &ext)
+    FileScanResult NativeFileSystem::FilterFiles(const FilePath &path, const std::string &ext)
+    {
+        return FilterFiles(path, std::vector<std::string>{ext});
+    }
+
+    FileScanResult NativeFileSystem::FilterFiles(const FilePath &path, const std::vector<std::string> &extensions)
     {
         std::vector<FilePath> result;
-
-        if (std::filesystem::exists(path.filePath)) {
-            for (const auto &entry : std::filesystem::recursive_directory_iterator{path.filePath}) {
-                if (entry.is_regular_file() && entry.path().extension() == ext) {
-                    result.emplace_back(FilePath( std::filesystem::relative(entry.path(), path.filePath)));
-                }
-            }
+        if (extensions.empty()) {
+            return result;
         }
 
+        std::error_code                               error;
+        std::filesystem::recursive_directory_iterator iter(path.filePath, error), end;
+        if (error) {
+            return FileScanError{path, error};
+        }
+        while (iter != end) {
+            const auto entryPath = iter->path();
+            const bool regular   = iter->is_regular_file(error);
+            if (error) {
+                return FileScanError{FilePath(entryPath), error};
+            }
+            if (regular) {
+                const auto ext = entryPath.extension().string();
+                if (std::find(extensions.begin(), extensions.end(), ext) != extensions.end()) {
+                    // Source identity follows the scanned name, including file symlink aliases.
+                    const auto relative = entryPath.lexically_relative(path.filePath);
+                    result.emplace_back(relative);
+                }
+            }
+            iter.increment(error);
+            if (error) {
+                return FileScanError{FilePath(entryPath), error};
+            }
+        }
         return result;
     }
 } // namespace sky

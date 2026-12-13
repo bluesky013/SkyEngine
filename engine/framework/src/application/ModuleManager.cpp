@@ -4,24 +4,75 @@
 
 #include <framework/application/ModuleManager.h>
 
-#include <boost/graph/topological_sort.hpp>
-
+#include "BuildOptions.h"
+#include <core/environment/Singleton.h>
 #include <core/logger/Logger.h>
+#include <framework/serialization/SerializationContext.h>
 
 static const char *TAG = "ModuleManager";
 
 namespace sky {
 
-    using ModuleStart = IModule *(*)(Environment *);
-    using ModuleStop  = void (*)();
+    namespace {
+        struct ModuleDefinition {
+            ModuleDefinition(ModuleInfo info, IModule &module) : info(std::move(info))
+            {
+                module.RegisterMeta();
+            }
+            ModuleInfo info;
+        };
 
-    void ModuleManager::RegisterModule(const ModuleInfo &info)
+        class ModuleDefinitions : public Singleton<ModuleDefinitions> {
+        public:
+            const ModuleDefinition &Resolve(ModuleInfo info, IModule &module)
+            {
+                if (const auto found = definitions.find(info.name); found != definitions.end()) {
+                    return found->second;
+                }
+                const auto name              = info.name;
+                const auto [entry, inserted] = definitions.try_emplace(name, std::move(info), module);
+                SKY_ASSERT(inserted)
+                return entry->second;
+            }
+
+        private:
+            friend class Singleton<ModuleDefinitions>;
+            ModuleDefinitions() = default;
+            std::unordered_map<std::string, ModuleDefinition> definitions;
+        };
+    } // namespace
+
+    ModuleManager::~ModuleManager()
     {
-        auto src = RegisterModuleImpl(info.name);
+        UnLoadModules();
+    }
+
+    std::optional<bool> ModuleManager::GetBuildOption(std::string_view option)
+    {
+        for (const auto &[name, enabled] : build::BUILD_OPTIONS)
+            if (name == option)
+                return enabled;
+        return std::nullopt;
+    }
+
+    using ModuleStart = IModule *(*)(Environment *);
+
+    bool ModuleManager::RegisterModule(const ModuleInfo &info)
+    {
+        if (phase != Phase::Idle) {
+            LOG_E(TAG, "Cannot register modules during lifecycle callbacks");
+            return false;
+        }
+        auto  src      = RegisterModuleImpl(info.name);
+        auto &required = dependencies[info.name];
+        for (const auto &dep : info.dependencies)
+            if (std::find(required.begin(), required.end(), dep) == required.end())
+                required.push_back(dep);
         for (const auto &dep : info.dependencies) {
             auto dst = RegisterModuleImpl(dep);
-            boost::add_edge(src, dst, dependencyGraph);
+            dependencyGraph.AddEdge(src, dst);
         }
+        return true;
     }
 
     ModuleManager::vertex_descriptor ModuleManager::RegisterModuleImpl(const std::string &str)
@@ -30,7 +81,7 @@ namespace sky {
         if (iter != names.end()) {
             return std::distance(names.begin(), iter);
         }
-        auto vtx = boost::add_vertex(dependencyGraph);
+        auto vtx = dependencyGraph.AddVertex();
         if (vtx >= names.size()) {
             names.resize(vtx + 1);
             names[vtx] = str;
@@ -38,75 +89,193 @@ namespace sky {
         return vtx;
     }
 
-
-    void ModuleManager::TopoSort()
+    bool ModuleManager::TopoSort()
     {
-        boost::topological_sort(dependencyGraph, std::back_inserter(sortedContainer));
+        if (phase != Phase::Idle)
+            return false;
+        sortedContainer = dependencyGraph.TopologicalSort();
+        return !dependencyGraph.IsCyclic();
     }
 
-    void ModuleManager::Tick(float time)
+    static IModule *FindModule(const std::unordered_map<std::string, std::unique_ptr<IModule>> &modules, const std::string &name)
     {
-        WalkModules([this, time](const std::string &moduleName) {
-            modules[moduleName]->PreTick(time);
-        }, sortedContainer);
-
-        WalkModules([this, time](const std::string &moduleName) {
-            modules[moduleName]->Tick(time);
-        }, sortedContainer);
-
-        WalkModules([this, time](const std::string &moduleName) {
-            modules[moduleName]->PostTick(time);
-        }, sortedContainer);
+        const auto iter = modules.find(name);
+        return iter == modules.end() ? nullptr : iter->second.get();
     }
 
-    void ModuleManager::LoadModules(const StartArguments &args)
+    bool ModuleManager::Tick(float time)
     {
-        WalkModules([this, &args](const std::string &moduleName) {
-            auto dynModule = std::make_unique<DynamicModule>(moduleName);
-            LOG_I(TAG, "Load Module : %s", moduleName.c_str());
-            if (dynModule->Load()) {
-                auto startFn = dynModule->GetAddress<ModuleStart>("StartModule");
-                if (startFn == nullptr) {
-                    LOG_E(TAG, "Load Module : %s failed", moduleName.c_str());
-                    return;
+        if (phase != Phase::Idle)
+            return false;
+        phase = Phase::Dispatching;
+        WalkModules(
+            [this, time](const std::string &moduleName) {
+                if (auto *module = FindModule(modules, moduleName); module && IsModuleInitialized(moduleName)) {
+                    module->PreTick(time);
                 }
-                auto *module = startFn(Environment::Get());
-                if (module == nullptr || !module->Init(args)) {
+            },
+            sortedContainer);
+
+        WalkModules(
+            [this, time](const std::string &moduleName) {
+                if (auto *module = FindModule(modules, moduleName); module && IsModuleInitialized(moduleName)) {
+                    module->Tick(time);
+                }
+            },
+            sortedContainer);
+
+        WalkModules(
+            [this, time](const std::string &moduleName) {
+                if (auto *module = FindModule(modules, moduleName); module && IsModuleInitialized(moduleName)) {
+                    module->PostTick(time);
+                }
+            },
+            sortedContainer);
+        phase = Phase::Idle;
+        return true;
+    }
+
+    bool ModuleManager::AddStaticModule(const std::string &id, StaticModuleFactory factory)
+    {
+        if (phase != Phase::Idle || id.empty() || !factory) {
+            LOG_E(TAG, "Cannot add an empty static factory or register during lifecycle callbacks");
+            return false;
+        }
+        if (modules.contains(id) || staticFactories.contains(id)) {
+            LOG_W(TAG, "Static module '%s' already registered; ignoring duplicate", id.c_str());
+            return false;
+        }
+        staticFactories.emplace(id, std::move(factory));
+        return true;
+    }
+
+    bool ModuleManager::IsModuleInitialized(const std::string &name) const
+    {
+        return initializedModules.contains(name);
+    }
+    bool ModuleManager::LoadModules(const StartArguments &args)
+    {
+        if (phase != Phase::Idle)
+            return false;
+        phase          = Phase::Initializing;
+        bool succeeded = true;
+        WalkModules(
+            [this, &args, &succeeded](const std::string &moduleName) {
+                if (IsModuleInitialized(moduleName))
+                    return;
+                for (const auto &dependency : dependencies[moduleName]) {
+                    if (!IsModuleInitialized(dependency)) {
+                        LOG_E(TAG, "Module '%s' requires loaded '%s'", moduleName.c_str(), dependency.c_str());
+                        succeeded = false;
+                        modules.erase(moduleName);
+                        return;
+                    }
+                }
+                if (const auto factory = staticFactories.find(moduleName); factory != staticFactories.end()) {
+                    LOG_I(TAG, "Load Module (static) : %s", moduleName.c_str());
+                    auto module = factory->second();
+                    if (module)
+                        ModuleDefinitions::Get()->Resolve({moduleName, dependencies[moduleName]}, *module);
+                    if (!module || !module->Init(args)) {
+                        succeeded = false;
+                        LOG_E(TAG, "Load Module (static) : %s failed", moduleName.c_str());
+                        if (module)
+                            module->Shutdown();
+                    } else {
+                        modules.emplace(moduleName, std::move(module));
+                        initializedModules.insert(moduleName);
+                    }
                     return;
                 }
 
-                modules.emplace(moduleName, std::unique_ptr<IModule>(module));
-                dynLibs.emplace(moduleName, std::move(dynModule));
-                LOG_I(TAG, "Load Module : %s success", moduleName.c_str());
-            } else {
-                LOG_E(TAG, "Load Module : %s Failed, [%s]", moduleName.c_str(), dynModule->GetLastError().c_str());
+                auto dynModule = std::make_unique<DynamicModule>(moduleName);
+                LOG_I(TAG, "Load Module : %s", moduleName.c_str());
+                if (dynModule->IsLoaded() || dynModule->Load()) {
+                    auto startFn = dynModule->GetAddress<ModuleStart>("StartModule");
+                    if (startFn == nullptr) {
+                        succeeded = false;
+                        LOG_E(TAG, "Load Module : %s failed", moduleName.c_str());
+                        return;
+                    }
+                    dynLibs[moduleName] = std::move(dynModule);
+                    auto module         = std::unique_ptr<IModule>(startFn(Environment::Get()));
+                    if (module)
+                        ModuleDefinitions::Get()->Resolve({moduleName, dependencies[moduleName]}, *module);
+                    if (module == nullptr || !module->Init(args)) {
+                        succeeded = false;
+                        if (module) {
+                            module->Shutdown();
+                            module.reset();
+                        }
+                        dynLibs.erase(moduleName);
+                        LOG_E(TAG, "Load Module : %s initialization failed", moduleName.c_str());
+                        return;
+                    }
+
+                    modules.emplace(moduleName, std::move(module));
+                    initializedModules.insert(moduleName);
+
+                    LOG_I(TAG, "Load Module : %s success", moduleName.c_str());
+                } else {
+                    succeeded = false;
+#if defined(SKY_MODULE_STATIC)
+                    // Static packaging: a missing module means it was not compiled in.
+                    LOG_E(TAG,
+                          "Load Module : '%s' Failed, [%s] - not statically registered (declare its target via "
+                          "sky_add_module + REGISTER_MODULE_TAGGED and list it in the runtime module config)",
+                          moduleName.c_str(), dynModule->GetLastError().c_str());
+#else
+                    LOG_E(TAG, "Load Module : %s Failed, [%s]", moduleName.c_str(), dynModule->GetLastError().c_str());
+#endif
+                }
+            },
+            sortedContainer);
+        phase = Phase::Idle;
+        return succeeded;
+    }
+
+    bool ModuleManager::StartModules()
+    {
+        if (phase != Phase::Idle)
+            return false;
+        phase = Phase::Dispatching;
+        WalkModules([this](const std::string &moduleName) {
+            if (auto *module = FindModule(modules, moduleName); module && IsModuleInitialized(moduleName)) {
+                module->Start();
             }
-        }, sortedContainer);
-    }
-
-    void ModuleManager::StartModules()
-    {
-        WalkModules([this](const std::string &moduleName) {
-            modules[moduleName]->Start();
         });
+        phase = Phase::Idle;
+        return true;
     }
 
-    void ModuleManager::UnLoadModules()
+    bool ModuleManager::UnLoadModules()
     {
-        std::list<vertex_descriptor> container;
-        boost::topological_sort(dependencyGraph, std::front_inserter(container));
+        if (phase == Phase::Initializing || phase == Phase::Dispatching)
+            return false;
+        if (phase == Phase::Stopping)
+            return true;
+        if (sortedContainer.empty()) {
+            TopoSort();
+        }
+        phase = Phase::Stopping;
+        std::vector<vertex_descriptor> container(sortedContainer.rbegin(), sortedContainer.rend());
 
-        WalkModules([this](const std::string &moduleName) {
-            modules[moduleName]->Shutdown();
-        }, container);
+        WalkModules(
+            [this](const std::string &moduleName) {
+                if (const auto found = modules.find(moduleName); found != modules.end()) {
+                    auto module = std::move(found->second);
+                    modules.erase(found);
+                    if (initializedModules.erase(moduleName))
+                        module->Shutdown();
+                }
+            },
+            container);
         modules.clear();
 
-        for (auto &[key, lib] : dynLibs) {
-            auto stopFn = lib->GetAddress<ModuleStop>("StopModule");
-            if (stopFn != nullptr) {
-                stopFn();
-            }
-        }
+        initializedModules.clear();
+        dynLibs.clear();
+        phase = Phase::Idle;
+        return true;
     }
 
 } // namespace sky

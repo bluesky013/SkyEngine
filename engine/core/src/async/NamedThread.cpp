@@ -9,14 +9,16 @@ namespace sky {
         void SetCurrentThreadName(const std::string_view &name);
     }
 
-    NamedThread::NamedThread(const Name& name)
-        : executor(1)
-        , semaphore(1)
+    NamedThread::NamedThread(const Name &name) : pool(std::make_unique<ThreadPool>(1)), semaphore(1)
     {
         Dispatch([name]() { impl::SetCurrentThreadName(name.GetStr()); });
     }
 
-    NamedThread::~NamedThread() = default;
+    NamedThread::~NamedThread()
+    {
+        // Queued Signal callbacks borrow the semaphore, so the pool must drain before member destruction.
+        pool.reset();
+    }
 
     void NamedThread::Sync()
     {

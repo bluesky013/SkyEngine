@@ -1,0 +1,30 @@
+// Generated from aurora/pipeline/SelectionMaskPass.h; do not edit.
+// Inputs: 7ab72f8c4399dc5b519adb60d4116b1f4cf7e9190ea0970d58c3a3f90bafe29c; exporter: ee42e0a2c193b06c9b0503fea4a45b1fe22818f0143090d748b907c5ae7d1a91
+#pragma once
+
+#ifndef AURORA_DECLARATION_ATTRIBUTES
+#define AURORA_DECLARATION_ATTRIBUTES
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraResourceAttribute { int logicalSet; int logicalBinding; string owner; };
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraFieldAttribute { string path; };
+#endif
+
+struct SelectionMaskParams
+{
+    [AuroraField("viewProjection")] column_major float4x4 viewProjection;
+    [AuroraField("depthPolicy")] float4 depthPolicy;
+};
+[AuroraResource(1, 0, "aurora/pipeline/SelectionMaskPass.h")]
+[[vk::binding(0, 1)]] ConstantBuffer<SelectionMaskParams> gSelectionMask
+#if !AURORA_TARGET_MSL
+    : register(b0, space1)
+#endif
+;
+
+[AuroraResource(1, 1, "aurora/pipeline/SelectionMaskPass.h")]
+[[vk::binding(1, 1)]] Texture2D<float> gSceneDepth
+#if !AURORA_TARGET_MSL
+    : register(t1, space1)
+#endif
+;

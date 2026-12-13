@@ -1,0 +1,22 @@
+// Generated from aurora/pipeline/SceneSurfaceBatch.h; do not edit.
+// Inputs: 784010527bad500deb4504af26832c2ade354f07d1eefa161c8a65216186e914; exporter: ee42e0a2c193b06c9b0503fea4a45b1fe22818f0143090d748b907c5ae7d1a91
+#pragma once
+
+#ifndef AURORA_DECLARATION_ATTRIBUTES
+#define AURORA_DECLARATION_ATTRIBUTES
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraResourceAttribute { int logicalSet; int logicalBinding; string owner; };
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraFieldAttribute { string path; };
+#endif
+
+struct SceneSurfaceParams
+{
+    [AuroraField("surface")] float4 surface;
+};
+[AuroraResource(3, 1, "aurora/pipeline/SceneSurfaceBatch.h")]
+[[vk::binding(1, 3)]] ConstantBuffer<SceneSurfaceParams> gSceneSurface
+#if !AURORA_TARGET_MSL
+    : register(b1, space3)
+#endif
+;

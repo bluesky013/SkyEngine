@@ -1,0 +1,46 @@
+// Generated from second/pipeline/ToonPass.h; do not edit.
+// Inputs: 326b0afb5bb8289cabc465d72943622d25fcd2d964810b10c5a9677d2eaa04cc; exporter: ee42e0a2c193b06c9b0503fea4a45b1fe22818f0143090d748b907c5ae7d1a91
+#pragma once
+
+#ifndef AURORA_DECLARATION_ATTRIBUTES
+#define AURORA_DECLARATION_ATTRIBUTES
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraResourceAttribute { int logicalSet; int logicalBinding; string owner; };
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraFieldAttribute { string path; };
+#endif
+
+struct GlobalParams
+{
+    [AuroraField("transform")] column_major float4x4 transform;
+};
+[AuroraResource(0, 3, "second/pipeline/ToonPass.h")]
+[[vk::binding(3, 0)]] ConstantBuffer<GlobalParams> gGlobal
+#if !AURORA_TARGET_MSL
+    : register(b3, space0)
+#endif
+;
+
+struct ToonParams
+{
+    [AuroraField("viewProjection")] column_major float4x4 viewProjection;
+    [AuroraField("color")] float4 color;
+};
+[AuroraResource(1, 2, "second/pipeline/ToonPass.h")]
+[[vk::binding(2, 1)]] ConstantBuffer<ToonParams> gPass
+#if !AURORA_TARGET_MSL
+    : register(b2, space1)
+#endif
+;
+
+struct BatchParams
+{
+    [AuroraField("color")] float4 color;
+    [AuroraField("surface")] float4 surface;
+};
+[AuroraResource(2, 1, "second/pipeline/ToonPass.h")]
+[[vk::binding(1, 2)]] ConstantBuffer<BatchParams> gBatch
+#if !AURORA_TARGET_MSL
+    : register(b1, space2)
+#endif
+;

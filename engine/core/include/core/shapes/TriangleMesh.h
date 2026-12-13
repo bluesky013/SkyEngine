@@ -10,6 +10,8 @@
 
 namespace sky {
 
+    struct Triangle;
+
     struct TriangleMeshView {
         uint32_t numVert;
         uint32_t numTris;
@@ -27,6 +29,7 @@ namespace sky {
 
     struct TriangleMesh : public RefObject {
         void AddView(uint32_t firstVtx, uint32_t numVtx, uint32_t firstIdx, uint32_t numIdx, const AABB &box);
+        bool TryGetTriangle(uint32_t viewIndex, uint32_t triangleIndex, Triangle &out) const;
 
         std::vector<uint8_t> indexRaw;
         std::vector<uint8_t> position;

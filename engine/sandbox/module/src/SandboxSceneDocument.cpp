@@ -1,0 +1,415 @@
+//
+// Created on 2026/12/06.
+//
+
+#include <editor/sandbox/SandboxModule.h>
+
+#include <content/editor/WorldEditorState.h>
+#include <core/file/FileSystem.h>
+#include <core/logger/Logger.h>
+#include <editor/core/EditorCore.h>
+#include <editor/core/asset/EditorAssetCatalog.h>
+#include <editor/core/asset/EditorAssetEditor.h>
+#include <editor/core/document/EditorWorldContext.h>
+#include <editor/core/document/SceneDocumentBackendRegistry.h>
+#include <content/editor/WorldDocument.h>
+#include <filesystem>
+#include <framework/asset/AssetBuilderManager.h>
+#include <framework/asset/AssetDataBase.h>
+#include <framework/asset/AssetManager.h>
+#include <framework/platform/PlatformBase.h>
+#include <fstream>
+
+namespace {
+    constexpr const char *TAG = "SandboxModule";
+
+    bool IsUsdSceneExtension(const std::string &ext)
+    {
+        return ext == ".usda" || ext == ".usd";
+    }
+} // namespace
+
+namespace sky::editor {
+
+    std::string SandboxModule::WorldBasePath() const
+    {
+        if (!project.Dir().empty()) {
+            return (std::filesystem::path(project.Dir()) / "assets").string();
+        }
+        const std::string cfg = Platform::Get() != nullptr ? Platform::Get()->GetUserConfigPath() : std::string{};
+        return cfg.empty() ? std::string(".") : (std::filesystem::path(cfg) / "skyengine").string();
+    }
+
+    void SandboxModule::NewWorld()
+    {
+        ChooseSceneDestination();
+    }
+
+    void SandboxModule::ChooseSceneDestination(const std::string &legacyPath)
+    {
+        if (!SceneDocumentBackendRegistry::Get()->CanCreate(".usda")) {
+            SceneFailure("USD scene authoring is unavailable; enable the USD editor and builder modules");
+            return;
+        }
+        const auto name             = legacyPath.empty() ? std::string("main") : std::filesystem::path(legacyPath).stem().string();
+        const auto expectedProject  = project.Dir();
+        const auto expectedDocument = worldDocument;
+        shell.OpenNewWorldDialog(WorldBasePath(), name, [this, legacyPath, expectedProject, expectedDocument](const std::string &path) {
+            if (project.Dir() != expectedProject || worldDocument != expectedDocument) {
+                SceneFailure("Scene creation was cancelled because its project or document changed");
+                return;
+            }
+            QueueSceneAction(legacyPath.empty() ? SceneActionKind::CREATE : SceneActionKind::IMPORT, path, legacyPath);
+        });
+    }
+
+    void SandboxModule::ImportWorld()
+    {
+        if (!SceneDocumentBackendRegistry::Get()->CanCreate(".usda")) {
+            SceneFailure("USD scene authoring is unavailable; enable the USD editor and builder modules");
+            return;
+        }
+        if (worldDocument && worldDocument->IsReadOnly() && std::filesystem::path(worldDocument->GetPath()).extension() == ".world") {
+            ChooseSceneDestination(worldDocument->GetPath());
+            return;
+        }
+        FileBrowserRequest request;
+        request.mode                = FileBrowserMode::OPEN_FILE;
+        request.title               = "Import World to USD";
+        request.directory           = WorldBasePath();
+        request.filters             = {{"Legacy World (*.world)", {"world"}}};
+        const auto expectedProject  = project.Dir();
+        const auto expectedDocument = worldDocument;
+        shell.OpenFileBrowser(request, [this, expectedProject, expectedDocument](const FileBrowserResult &result) {
+            if (result.accepted && project.Dir() == expectedProject && worldDocument == expectedDocument)
+                QueueSceneAction(SceneActionKind::IMPORT_DESTINATION, result.path);
+        });
+    }
+
+    void SandboxModule::CreateScene(const std::string &path, const std::string &legacyPath)
+    {
+        std::error_code error;
+        const auto      absolute = std::filesystem::weakly_canonical(path, error);
+        const auto      ext      = absolute.extension().string();
+        if (error || project.Dir().empty() || !IsUsdSceneExtension(ext)) {
+            SceneFailure("A new USD scene needs a .usda or .usd destination in the active project's assets directory");
+            return;
+        }
+        const auto root     = std::filesystem::weakly_canonical(std::filesystem::path(project.Dir()) / "assets", error);
+        const auto relative = absolute.lexically_relative(root);
+        if (error || relative.empty() || relative.is_absolute() || *relative.begin() == "..") {
+            SceneFailure("USD scene destination must belong to this project's assets directory");
+            return;
+        }
+        const bool exists = std::filesystem::exists(absolute, error);
+        if (error || exists) {
+            SceneFailure("USD scene creation does not overwrite an existing file: " + absolute.string());
+            return;
+        }
+        SceneDocumentCreateRequest request{project.Dir(), absolute.string(), {}};
+        if (!legacyPath.empty()) {
+            if (std::filesystem::path(legacyPath).extension() != ".world") {
+                SceneFailure("Only legacy .world sources can be imported");
+                return;
+            }
+            constexpr uintmax_t maxSourceBytes = 64u * 1024u * 1024u;
+            const auto          size           = std::filesystem::file_size(legacyPath, error);
+            if (error || size == 0 || size > maxSourceBytes) {
+                SceneFailure("Cannot read legacy source, or it exceeds the 64 MiB import limit: " + legacyPath);
+                return;
+            }
+            std::ifstream stream(legacyPath, std::ios::binary);
+            std::string   bytes(static_cast<size_t>(size), '\0');
+            if (!stream.read(bytes.data(), static_cast<std::streamsize>(size)) || stream.peek() != std::char_traits<char>::eof()) {
+                SceneFailure("Legacy source could not be captured completely: " + legacyPath);
+                return;
+            }
+            request.legacy = SceneDocumentImportSource{legacyPath, std::move(bytes)};
+        }
+        std::vector<std::string> report;
+        std::string              failure;
+        auto                     prepared = SceneDocumentBackendRegistry::Get()->Prepare(ext, request, report, failure);
+        for (const auto &entry : report)
+            LOG_I(TAG, "USD migration: %s", entry.c_str());
+        if (!prepared) {
+            SceneFailure("Cannot prepare USD scene: " + failure);
+            return;
+        }
+        const auto &initialSource = prepared->GetInitialSourceBytes();
+        if (initialSource.empty()) {
+            SceneFailure("Scene backend did not provide initial source content");
+            return;
+        }
+        if (viewportController)
+            viewportController->Cancel();
+        if (worldDocument && worldDocument->IsDirty() && !worldDocument->Save()) {
+            SceneFailure("Cannot replace scene: " + worldDocument->GetLastError());
+            return;
+        }
+        const std::vector<uint8_t> sourceBytes(initialSource.begin(), initialSource.end());
+        auto                      *database = AssetDataBase::Get();
+        const auto                 created  = database->CreateAsset("workspace", FilePath(relative), sourceBytes);
+        if (!created || !created.source) {
+            SceneFailure("Cannot create USD scene '" + absolute.string() + "': " + created.Describe());
+            return;
+        }
+        SceneDocumentOpenContext       context{created.source->uuid, project.Dir(), absolute.string(), {}, prepared->GetDefaultProfile()};
+        std::shared_ptr<SceneDocument> candidate;
+        if (!prepared->Commit(context, candidate, failure) || !candidate) {
+            SceneFailure("USD scene creation failed: " + failure);
+            return;
+        }
+        if (!sceneDocuments.AdoptScene(context, ext, candidate, failure)) {
+            SceneFailure("USD scene was saved but could not be activated: " + failure);
+            return;
+        }
+        ActivateScene(std::move(candidate), std::move(context), ext);
+        LOG_I(TAG, "%s USD scene '%s'", legacyPath.empty() ? "created" : "imported", absolute.string().c_str());
+    }
+
+    void SandboxModule::OpenWorld()
+    {
+        FileBrowserRequest request;
+        request.mode      = FileBrowserMode::OPEN_FILE;
+        request.title     = "Open Scene";
+        request.directory = WorldBasePath();
+        request.filters   = {{"Legacy World (read-only)", {"world"}}};
+        auto extensions   = SceneDocumentBackendRegistry::Get()->GetExtensions();
+        for (auto &extension : extensions) {
+            if (extension.starts_with('.'))
+                extension.erase(extension.begin());
+        }
+        if (!extensions.empty())
+            request.filters.push_back({"USD Scenes", extensions});
+
+        const auto expectedProject  = project.Dir();
+        const auto expectedDocument = worldDocument;
+        shell.OpenFileBrowser(request, [this, expectedProject, expectedDocument](const FileBrowserResult &result) {
+            if (result.accepted && project.Dir() == expectedProject && worldDocument == expectedDocument)
+                QueueSceneAction(SceneActionKind::OPEN, result.path);
+        });
+    }
+
+    void SandboxModule::OpenWorldPath(const std::string &path)
+    {
+        if (viewportController)
+            viewportController->Cancel();
+        if (worldDocument && worldDocument->IsDirty() && !worldDocument->Save()) {
+            LOG_E(TAG, "Cannot replace scene: %s", worldDocument->GetLastError().c_str());
+            return;
+        }
+        const auto                     type = std::filesystem::path(path).extension().string();
+        std::shared_ptr<SceneDocument> document;
+        SceneDocumentOpenContext       nextContext;
+        std::string                    nextType;
+        if (SceneDocumentBackendRegistry::Get()->Has(type)) {
+            std::error_code error;
+            const auto      absolute = std::filesystem::weakly_canonical(path, error);
+            if (error || project.Dir().empty()) {
+                LOG_E(TAG, "Scene source path or project is unavailable");
+                return;
+            }
+            const auto assetRoot = std::filesystem::weakly_canonical(std::filesystem::path(project.Dir()) / "assets", error);
+            const auto relative  = absolute.lexically_relative(assetRoot);
+            if (error || relative.empty() || relative.is_absolute() || *relative.begin() == "..") {
+                LOG_E(TAG, "Scene source must belong to this project's assets directory");
+                return;
+            }
+            if (const auto *builder = AssetBuilderManager::Get()->QueryBuilder(type); builder != nullptr) {
+                const FileSystemPtr assetsFs = new NativeFileSystem(FilePath(assetRoot.string()));
+                if (!builder->IsPrimarySource(assetsFs, FilePath(relative))) {
+                    SceneFailure("Selected file is a USD sublayer; open its root assembly .usda scene instead");
+                    return;
+                }
+            }
+            auto       *database = AssetDataBase::Get();
+            auto        source   = database->RegisterAsset("workspace", FilePath(relative), false);
+            std::string registeredPath;
+            if (!source || !database->GetAbsoluteSourcePath(source->uuid, registeredPath) ||
+                std::filesystem::weakly_canonical(registeredPath, error) != absolute || error) {
+                LOG_E(TAG, "Scene source identity does not match the requested path");
+                return;
+            }
+            const auto persisted = database->PersistSourceIdentity(source->uuid);
+            if (!persisted) {
+                LOG_E(TAG, "Cannot persist scene source identity: %s", persisted.Describe().c_str());
+                return;
+            }
+            nextContext = {source->uuid, project.Dir(), absolute.string(), {}, SceneDocumentBackendRegistry::Get()->GetDefaultProfile(type)};
+            nextType    = type;
+            std::string failure;
+            document = sceneDocuments.OpenScene(nextContext, type, failure);
+            if (!document) {
+                SceneFailure("Cannot open scene '" + path + "': " + failure);
+                return;
+            }
+        } else if (type == ".world") {
+            document = std::make_shared<WorldDocument>(path);
+            if (!document->Load()) {
+                LOG_E(TAG, "Cannot open world '%s': %s", path.c_str(), document->GetLastError().c_str());
+                return;
+            }
+        } else {
+            SceneFailure(IsUsdSceneExtension(type) ? "USD scene authoring is unavailable; enable the USD editor and builder modules"
+                                                   : "No scene document backend for '" + type + "'");
+            return;
+        }
+        ActivateScene(std::move(document), std::move(nextContext), std::move(nextType));
+        LOG_I(TAG, "opened scene '%s'", path.c_str());
+    }
+
+    void SandboxModule::ActivateScene(std::shared_ptr<SceneDocument> document, SceneDocumentOpenContext context, std::string type)
+    {
+        if (document == worldDocument)
+            return;
+        StopPlay();
+        renderer.SetWorld(nullptr);
+        EditorWorldContext::Get()->Clear();
+        shell.SetWorldDocument(nullptr);
+        BindWorldEditor(nullptr);
+        if (!sceneType.empty())
+            sceneDocuments.CloseScene(sceneContext, sceneType);
+        sceneContext  = std::move(context);
+        sceneType     = std::move(type);
+        worldDocument = std::move(document);
+        sceneStatus.clear();
+        BindWorldEditor(worldDocument.get());
+        shell.SetWorldDocument(worldDocument.get());
+        shell.SetPanelVisible("config", worldDocument->AllowsWorldConfiguration());
+        RefreshLayerActions();
+        RefreshDocumentInfo();
+    }
+
+    void SandboxModule::OpenAssetById(const sky::Uuid &id)
+    {
+        const auto source = AssetDataBase::Get()->FindAsset(id);
+        if (source && (IsUsdSceneExtension(source->ext) || source->ext == ".world" || SceneDocumentBackendRegistry::Get()->Has(source->ext))) {
+            std::string path;
+            if (AssetDataBase::Get()->GetAbsoluteSourcePath(id, path))
+                OpenWorldPath(path);
+            else
+                LOG_E(TAG, "Scene source path is unavailable: %s", id.ToString().c_str());
+            return;
+        }
+        auto       *catalog = EditorAssetCatalog::Get();
+        std::string type;
+        if (catalog != nullptr && catalog->GetType(id, type)) {
+            if (auto *editor = EditorAssetEditorRegistry::Get()->Find(type); editor != nullptr) {
+                AssetManager::Get()->LoadAsset(id);
+                editor->Open(id);
+                return;
+            }
+        }
+        shell.OpenAssetViewer(id);
+    }
+
+    void SandboxModule::SaveWorld()
+    {
+        if (viewportController)
+            viewportController->Cancel();
+        if (worldDocument == nullptr) {
+            LOG_W(TAG, "save: no world open");
+            return;
+        }
+        if (worldDocument->IsReadOnly()) {
+            SceneFailure(worldDocument->GetReadOnlyReason());
+            return;
+        }
+        if (worldDocument->Save()) {
+            sceneStatus.clear();
+            LOG_I(TAG, "saved scene");
+            RefreshDocumentInfo();
+        } else {
+            LOG_W(TAG, "failed to save scene: %s", worldDocument->GetLastError().c_str());
+        }
+    }
+
+    void SandboxModule::SaveActiveLayer()
+    {
+        if (viewportController)
+            viewportController->Cancel();
+        if (worldDocument == nullptr) {
+            LOG_W(TAG, "save layer: no world open");
+            return;
+        }
+        if (worldDocument->IsReadOnly()) {
+            SceneFailure(worldDocument->GetReadOnlyReason());
+            return;
+        }
+        if (worldDocument->SaveActiveLayer()) {
+            sceneStatus.clear();
+            LOG_I(TAG, "saved active USD layer '%s'", worldDocument->GetActiveEditLayer().c_str());
+            RefreshDocumentInfo();
+        } else {
+            SceneFailure("Failed to save active layer: " + worldDocument->GetLastError());
+        }
+    }
+
+    void SandboxModule::CloseWorld()
+    {
+        if (viewportController)
+            viewportController->Cancel();
+        if (worldDocument == nullptr) {
+            LOG_W(TAG, "close: no world open");
+            return;
+        }
+        StopPlay();
+        if (worldDocument->IsDirty() && !worldDocument->Save()) {
+            LOG_E(TAG, "Cannot close scene: %s", worldDocument->GetLastError().c_str());
+            return;
+        }
+        EditorWorldContext::Get()->Clear();
+        renderer.SetWorld(nullptr);
+        shell.SetWorldDocument(nullptr);
+        BindWorldEditor(nullptr);
+        worldDocument.reset();
+        sceneDocuments.CloseAll();
+        sceneContext = {};
+        sceneType.clear();
+        sceneStatus.clear();
+        RefreshLayerActions();
+        RefreshDocumentInfo();
+        LOG_I(TAG, "closed scene");
+    }
+
+    void SandboxModule::StopPlay()
+    {
+        const auto stoppedWorld = playSession.GetWorld();
+        if (playSession.Stop()) {
+            auto *editWorld = worldDocument ? worldDocument->GetWorld() : nullptr;
+            renderer.SetWorld(editWorld);
+            if (worldDocument)
+                worldDocument->ReleasePlayWorld(stoppedWorld.Get());
+            shell.SetPlayState(playSession.GetState());
+            LOG_I(TAG, "PIE stopped");
+        }
+    }
+
+    void SandboxModule::RefreshDocumentInfo()
+    {
+        const bool        dirty       = worldDocument != nullptr && worldDocument->IsDirty();
+        const bool        readOnly    = worldDocument != nullptr && worldDocument->IsReadOnly();
+        const std::string activeLayer = worldDocument != nullptr ? worldDocument->GetActiveEditLayer() : std::string{};
+        const bool        docChanged  = worldDocument.get() != lastDocPtr;
+        if (docInfoApplied && !docChanged && dirty == lastDocDirty && readOnly == lastDocReadOnly && activeLayer == lastDocActiveLayer) {
+            return;
+        }
+        lastDocPtr         = worldDocument.get();
+        lastDocDirty       = dirty;
+        lastDocReadOnly    = readOnly;
+        lastDocActiveLayer = activeLayer;
+        docInfoApplied     = true;
+
+        std::string title = (worldDocument != nullptr) ? std::filesystem::path(worldDocument->GetPath()).filename().string() : std::string{};
+        if (!activeLayer.empty()) {
+            const std::string layerName = std::filesystem::path(activeLayer).filename().string();
+            if (!layerName.empty() && layerName != title) {
+                title += " [Layer: " + layerName + "]";
+            }
+        }
+        if (readOnly)
+            title += " [Read-only]";
+        shell.SetDocumentInfo(title, dirty);
+    }
+
+} // namespace sky::editor

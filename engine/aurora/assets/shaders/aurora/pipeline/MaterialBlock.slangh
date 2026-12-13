@@ -1,0 +1,23 @@
+// Generated from aurora/pipeline/MaterialBlock.h; do not edit.
+// Inputs: 49fd73f8e5de51bb12e73a69560bcb0abfb41a343ea4a4f9767f96db3d983ba4; exporter: ee42e0a2c193b06c9b0503fea4a45b1fe22818f0143090d748b907c5ae7d1a91
+#pragma once
+
+#ifndef AURORA_DECLARATION_ATTRIBUTES
+#define AURORA_DECLARATION_ATTRIBUTES
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraResourceAttribute { int logicalSet; int logicalBinding; string owner; };
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraFieldAttribute { string path; };
+#endif
+
+struct MaterialBlockParams
+{
+    [AuroraField("tint")] float4 tint;
+    [AuroraField("surface")] float4 surface;
+};
+[AuroraResource(2, 0, "aurora/pipeline/MaterialBlock.h")]
+[[vk::binding(0, 2)]] ConstantBuffer<MaterialBlockParams> gMaterial
+#if !AURORA_TARGET_MSL
+    : register(b0, space2)
+#endif
+;

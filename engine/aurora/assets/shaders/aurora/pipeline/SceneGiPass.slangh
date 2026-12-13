@@ -1,0 +1,146 @@
+// Generated from aurora/pipeline/SceneGiPass.h; do not edit.
+// Inputs: ab694f900c767d4dc7ad05d0457862e576e7d5019a3fc0d3d10b2ab49c4b353a; exporter: ee42e0a2c193b06c9b0503fea4a45b1fe22818f0143090d748b907c5ae7d1a91
+#pragma once
+
+#ifndef AURORA_DECLARATION_ATTRIBUTES
+#define AURORA_DECLARATION_ATTRIBUTES
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraResourceAttribute { int logicalSet; int logicalBinding; string owner; };
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraFieldAttribute { string path; };
+#endif
+
+struct SceneGiParams
+{
+    [AuroraField("originSpacing")] float4 originSpacing;
+    [AuroraField("countsDistance")] float4 countsDistance;
+    [AuroraField("controls")] float4 controls;
+    [AuroraField("update")] float4 update;
+    [AuroraField("trace")] float4 trace;
+    [AuroraField("lightCount")] float4 lightCount;
+    [AuroraField("vct")] float4 vct;
+    [AuroraField("vctExtent")] float4 vctExtent;
+    [AuroraField("vctTracing")] float4 vctTracing;
+    [AuroraField("positions")] float4 positions[8];
+    [AuroraField("directions")] float4 directions[8];
+    [AuroraField("colors")] float4 colors[8];
+    [AuroraField("cones")] float4 cones[8];
+};
+[AuroraResource(1, 12, "aurora/pipeline/SceneGiPass.h")]
+[[vk::binding(12, 1)]] ConstantBuffer<SceneGiParams> gSceneGi
+#if !AURORA_TARGET_MSL
+    : register(b12, space1)
+#endif
+;
+
+[AuroraResource(1, 13, "aurora/pipeline/SceneGiPass.h")]
+[[vk::binding(13, 1)]] Texture2D<float4> gGiIrradiance
+#if !AURORA_TARGET_MSL
+    : register(t13, space1)
+#endif
+;
+
+[AuroraResource(1, 14, "aurora/pipeline/SceneGiPass.h")]
+[[vk::binding(14, 1)]] Texture2D<float4> gGiDistance
+#if !AURORA_TARGET_MSL
+    : register(t14, space1)
+#endif
+;
+
+[AuroraResource(1, 15, "aurora/pipeline/SceneGiPass.h")]
+[[vk::binding(15, 1)]] SamplerState gGiSampler
+#if !AURORA_TARGET_MSL
+    : register(s15, space1)
+#endif
+;
+
+[AuroraResource(1, 16, "aurora/pipeline/SceneGiPass.h")]
+[[vk::binding(16, 1)]] StructuredBuffer<float4> gGiNodes
+#if !AURORA_TARGET_MSL
+    : register(t16, space1)
+#endif
+;
+
+[AuroraResource(1, 17, "aurora/pipeline/SceneGiPass.h")]
+[[vk::binding(17, 1)]] StructuredBuffer<float4> gGiTriangles
+#if !AURORA_TARGET_MSL
+    : register(t17, space1)
+#endif
+;
+
+[AuroraResource(1, 18, "aurora/pipeline/SceneGiPass.h")]
+[[vk::binding(18, 1)]] Texture2D<float4> gGiRays
+#if !AURORA_TARGET_MSL
+    : register(t18, space1)
+#endif
+;
+
+[AuroraResource(1, 19, "aurora/pipeline/SceneGiPass.h")]
+[[vk::binding(19, 1)]] StructuredBuffer<float4> gGiInstances
+#if !AURORA_TARGET_MSL
+    : register(t19, space1)
+#endif
+;
+
+[AuroraResource(1, 20, "aurora/pipeline/SceneGiPass.h")]
+[[vk::binding(20, 1)]] Texture2D<float4> gVctSource
+#if !AURORA_TARGET_MSL
+    : register(t20, space1)
+#endif
+;
+
+[AuroraResource(1, 21, "aurora/pipeline/SceneGiPass.h")]
+[[vk::binding(21, 1)]] Texture2D<float4> gVct0
+#if !AURORA_TARGET_MSL
+    : register(t21, space1)
+#endif
+;
+
+[AuroraResource(1, 22, "aurora/pipeline/SceneGiPass.h")]
+[[vk::binding(22, 1)]] Texture2D<float4> gVct1
+#if !AURORA_TARGET_MSL
+    : register(t22, space1)
+#endif
+;
+
+[AuroraResource(1, 23, "aurora/pipeline/SceneGiPass.h")]
+[[vk::binding(23, 1)]] Texture2D<float4> gVct2
+#if !AURORA_TARGET_MSL
+    : register(t23, space1)
+#endif
+;
+
+[AuroraResource(1, 24, "aurora/pipeline/SceneGiPass.h")]
+[[vk::binding(24, 1)]] Texture2D<float4> gVct3
+#if !AURORA_TARGET_MSL
+    : register(t24, space1)
+#endif
+;
+
+[AuroraResource(1, 25, "aurora/pipeline/SceneGiPass.h")]
+[[vk::binding(25, 1)]] Texture2D<float4> gVct4
+#if !AURORA_TARGET_MSL
+    : register(t25, space1)
+#endif
+;
+
+[AuroraResource(1, 26, "aurora/pipeline/SceneGiPass.h")]
+[[vk::binding(26, 1)]] Texture2D<float4> gVct5
+#if !AURORA_TARGET_MSL
+    : register(t26, space1)
+#endif
+;
+
+[AuroraResource(1, 27, "aurora/pipeline/SceneGiPass.h")]
+[[vk::binding(27, 1)]] Texture2D<float4> gVct6
+#if !AURORA_TARGET_MSL
+    : register(t27, space1)
+#endif
+;
+
+[AuroraResource(1, 28, "aurora/pipeline/SceneGiPass.h")]
+[[vk::binding(28, 1)]] StructuredBuffer<float4> gVctTransforms
+#if !AURORA_TARGET_MSL
+    : register(t28, space1)
+#endif
+;

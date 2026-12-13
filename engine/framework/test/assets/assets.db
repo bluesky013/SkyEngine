@@ -1,0 +1,46 @@
+{
+    "assets": [
+        {
+            "uuid": "C1FB4505-C6C4-4DB0-8397-82362F74B00D",
+            "markedName": "",
+            "ext": ".t1",
+            "path": "framework\\data\\concurrent.t1",
+            "dependencies": []
+        },
+        {
+            "uuid": "68B2D41F-720D-4E2A-8B91-716336A3A6A0",
+            "markedName": "",
+            "ext": ".t1",
+            "path": "framework\\data\\compressed.t1",
+            "dependencies": []
+        },
+        {
+            "uuid": "E8BB2DFD-5C20-4C76-8A96-6861181A23B5",
+            "markedName": "",
+            "ext": ".t1",
+            "path": "framework\\data\\test_asset.t1",
+            "dependencies": []
+        },
+        {
+            "uuid": "0B508004-BBCC-41AD-84FD-E7A58D89005A",
+            "markedName": "",
+            "ext": ".t2",
+            "path": "framework\\data\\test_asset.t2",
+            "dependencies": []
+        },
+        {
+            "uuid": "6F5AE619-6C26-46CB-BED1-F119B00FD650",
+            "markedName": "",
+            "ext": ".t1",
+            "path": "framework\\data\\imported.t1",
+            "dependencies": []
+        },
+        {
+            "uuid": "C7DBBC9F-57E0-47BC-938D-B31574339818",
+            "markedName": "",
+            "ext": ".t3",
+            "path": "framework\\data\\test_asset.t3",
+            "dependencies": []
+        }
+    ]
+}

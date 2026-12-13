@@ -1,0 +1,128 @@
+{
+  "modules": [
+    {
+      "name": "Content.Metadata",
+      "dependencies": []
+    },
+    {
+      "name": "Aurora.Metadata",
+      "dependencies": [
+        "Animation.GraphAssets"
+      ]
+    },
+    {
+      "name": "Aurora.Cook",
+      "dependencies": [
+        "Aurora.Metadata"
+      ]
+    },
+    {
+      "name": "SkyAudio.Builder",
+      "dependencies": [
+        "Audio.Metadata"
+      ],
+      "buildOption": "SKY_BUILD_AUDIO"
+    },
+    {
+      "name": "JoltPhysics.Builder",
+      "dependencies": [
+        "JoltPhysicsModule"
+      ],
+      "buildOption": "SKY_BUILD_JOLT"
+    },
+    {
+      "name": "SkyNavigation.Builder",
+      "dependencies": [
+        "RecastNavigation",
+        "Content.Metadata"
+      ],
+      "buildOption": "SKY_BUILD_RECAST"
+    },
+    {
+      "name": "SkyTerrain.Builder",
+      "dependencies": [],
+      "buildOption": "SKY_BUILD_TERRAIN"
+    },
+    {
+      "name": "Content.Builder.Module",
+      "dependencies": [
+        "Content.Metadata"
+      ]
+    },
+    {
+      "name": "Animation.Builder",
+      "dependencies": [
+        "Animation.GraphAssets"
+      ]
+    },
+    {
+      "name": "SoftBody.Builder",
+      "dependencies": [
+        "SoftBody.Assets",
+        "Aurora.Cook"
+      ],
+      "buildOption": "SKY_BUILD_SOFTBODY"
+    },
+    {
+      "name": "Particle.World",
+      "dependencies": [
+        "Particle.Assets"
+      ],
+      "buildOption": "SKY_BUILD_PARTICLE"
+    },
+    {
+      "name": "Particle.Builder",
+      "dependencies": [
+        "Particle.Assets"
+      ],
+      "buildOption": "SKY_BUILD_PARTICLE"
+    },
+    {
+      "name": "Weather.Metadata",
+      "buildOption": "SKY_BUILD_WEATHER",
+      "dependencies": []
+    },
+    {
+      "name": "Weather.World",
+      "buildOption": "SKY_BUILD_WEATHER",
+      "dependencies": [
+        "Weather.Metadata"
+      ]
+    },
+    {
+      "name": "Weather.Render",
+      "buildOption": "SKY_BUILD_WEATHER",
+      "dependencies": [
+        "Weather.Metadata",
+        "Aurora.Metadata"
+      ]
+    },
+    {
+      "name": "Weather.Particle",
+      "buildOption": "SKY_BUILD_WEATHER_PARTICLE",
+      "dependencies": [
+        "Weather.Metadata",
+        "Weather.World",
+        "Particle.World"
+      ]
+    },
+    {
+      "name": "Audio.Metadata",
+      "dependencies": []
+    },
+    {
+      "name": "SkyUsd.Metadata",
+      "dependencies": [],
+      "buildOption": "SKY_BUILD_USD"
+    },
+    {
+      "name": "SkyUsd.Builder",
+      "dependencies": [
+        "SkyUsd.Metadata",
+        "Content.Metadata",
+        "Aurora.Metadata"
+      ],
+      "buildOption": "SKY_BUILD_USD"
+    }
+  ]
+}

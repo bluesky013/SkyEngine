@@ -1,0 +1,26 @@
+diff --git a/Source/CMakeLists.txt b/Source/CMakeLists.txt
+index 89a1d00..8ee9ff1 100644
+--- a/Source/CMakeLists.txt
++++ b/Source/CMakeLists.txt
+@@ -66,6 +66,9 @@ foreach(INDEX RANGE ${ASTCENC_ARTIFACTS_LEN})
+     endif()
+ endforeach()
+ 
++# SkyEngine: install the public encoder header once for the linked static lib.
++install(FILES astcenc.h DESTINATION include)
++
+ if(${ASTCENC_CLI} AND ${ASTCENC_UNIVERSAL_BUILD})
+     add_custom_target(
+         astc${ASTCENC_CODEC}
+diff --git a/Source/cmake_core.cmake b/Source/cmake_core.cmake
+index daf06f4..2327f0e 100644
+--- a/Source/cmake_core.cmake
++++ b/Source/cmake_core.cmake
+@@ -541,3 +541,7 @@ if(${ASTCENC_CLI})
+         install(TARGETS ${ASTCENC_TARGET})
+     endif()
+ endif()
++
++# SkyEngine: always install the core static library so the encoder can be
++# linked in-process (the upstream rules only install it indirectly via the CLI).
++install(TARGETS ${ASTCENC_TARGET}-static ARCHIVE DESTINATION lib)

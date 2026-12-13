@@ -11,20 +11,39 @@
 #include <core/math/Quaternion.h>
 #include <core/math/Transform.h>
 #include <core/math/Color.h>
+#include <core/name/Name.h>
 #include <core/util/Uuid.h>
 
-#include <framework/world/World.h>
-#include <framework/serialization/SerializationContext.h>
+#include <algorithm>
+#include <array>
 #include <framework/serialization/JsonArchive.h>
-#include <framework/serialization/PropertyCommon.h>
+#include <framework/serialization/SerializationContext.h>
+#include <framework/world/SimpleRotateComponent.h>
+#include <framework/world/TransformComponent.h>
 
 namespace sky {
     template <uint32_t N>
     static void LoadN(float *v, JsonInputArchive &ar)
     {
-        for (uint32_t i = 0; i < N; ++i) {
-            ar.LoadArrayElement(v[i]);
+        if (!ar.GetError().empty())
+            return;
+        const bool nestedArray = ar.IsRootArray();
+        if (nestedArray) {
+            ar.StartRootArray();
         }
+        std::array<float, N> loaded{};
+        if (ar.RequireArraySize(N)) {
+            for (uint32_t i = 0; i < N; ++i) {
+                ar.LoadArrayElement(loaded[i]);
+                if (!ar.GetError().empty())
+                    break;
+            }
+        }
+        if (nestedArray) {
+            ar.End();
+        }
+        if (ar.GetError().empty())
+            std::copy(loaded.begin(), loaded.end(), v);
     }
 
     template <uint32_t N>
@@ -69,13 +88,20 @@ namespace sky {
         ar.LoadValue(uuid.word[1]);
     }
 
+    void JsonSaveName(const Name &name, JsonOutputArchive &archive)
+    {
+        archive.SaveValue(name.GetStr());
+    }
+    void JsonLoadName(Name &name, JsonInputArchive &archive)
+    {
+        name = Name(archive.LoadString().c_str());
+    }
+
     void CoreReflection(SerializationContext *context)
     {
-        context->Register<Vector2>("Vector2")
-            .Member<&Vector2::x>("x")
-            .Member<&Vector2::y>("y")
-            .JsonSave<&JsonSaveVec2>()
-            .JsonLoad<&JsonLoadVec2>();
+        context->Register<Name>("Name").JsonSave<&JsonSaveName>().JsonLoad<&JsonLoadName>();
+        context->Register<Any>("Any");
+        context->Register<Vector2>("Vector2").Member<&Vector2::x>("x").Member<&Vector2::y>("y").JsonSave<&JsonSaveVec2>().JsonLoad<&JsonLoadVec2>();
 
         context->Register<Vector3>("Vector3")
             .Member<&Vector3::x>("x")
@@ -113,7 +139,7 @@ namespace sky {
             .Member<&Color::r>("r")
             .Member<&Color::g>("g")
             .Member<&Color::b>("b")
-            .Member<&Color::b>("a");
+            .Member<&Color::a>("a");
 
         context->Register<ColorRGB>("ColorRGB")
             .Member<&ColorRGB::r>("r")
@@ -126,5 +152,8 @@ namespace sky {
             .JsonLoad<&JsonLoadUuid>()
             .BinLoad<&BinaryLoadUuid>()
             .BinSave<&BinarySaveUuid>();
+
+        TransformComponent::Reflect(context);
+        SimpleRotateComponent::Reflect(context);
     }
 } // namespace sky

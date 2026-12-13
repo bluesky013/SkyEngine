@@ -2,9 +2,9 @@
 // Created by blues on 2024/5/19.
 //
 
+#include <algorithm>
 #include <framework/controller/SimpleController.h>
 #include <framework/window/NativeWindow.h>
-#include <algorithm>
 
 namespace sky {
 
@@ -29,15 +29,17 @@ namespace sky {
             startX = currentX;
             startY = currentY;
 
-            euler.y -= diffX * 20000.0f * time;
-            euler.x -= diffY * 20000.0f * time;
+            // Mouse rotation is driven by pixel delta (per-frame input),
+            // not by deltaTime �� otherwise sensitivity varies with frame rate.
+            euler.y -= diffX * mouseSensitivity;
+            euler.x -= diffY * mouseSensitivity;
             res.rotation.FromEulerYZX(euler);
             isDirty = true;
         }
 
         auto forward = trans.rotation * (-VEC3_Z);
-        auto up = trans.rotation * (VEC3_Y);
-        auto right = forward.Cross(up);
+        auto up      = trans.rotation * (VEC3_Y);
+        auto right   = forward.Cross(up);
 
         if (keyButtons[ScanCode::KEY_W]) {
             res.translation += forward * time * moveSpeed;
@@ -111,7 +113,7 @@ namespace sky {
             return;
         }
 
-        moveSpeed += static_cast<float>(event.y);
+        moveSpeed += static_cast<float>(event.delta);
         moveSpeed = std::clamp(moveSpeed, 0.1f, 10000.f);
     }
 

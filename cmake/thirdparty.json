@@ -1,137 +1,20 @@
 {
-	"packages":[
+	"packages": [
 		{
 			"name": "ios-cmake",
 			"url": "https://github.com/leetal/ios-cmake.git",
 			"tag": "4.5.0",
 			"header_only": false,
 			"is_tool": true,
-			"platforms": ["IOS"]
-		},
-		{
-			"name": "crc32c",
-			"url": "https://github.com/google/crc32c.git",
-			"tag": "1.1.2",
-			"header_only": false,
-			"options": {
-				"CRC32C_BUILD_BENCHMARKS": "OFF",
-				"CRC32C_BUILD_TESTS": "OFF",
-				"CRC32C_USE_GLOG": "OFF"
-			}
-		},
-		{
-			"name": "nodeeditor",
-			"url": "https://github.com/paceholder/nodeeditor.git",
-			"tag": "3.0.12",
-			"header_only": false,
-			"platforms": ["Win32", "MacOS-x86", "MacOS-arm", "Linux"],
-			"options": {
-				"BUILD_TESTING": "OFF",
-				"BUILD_SHARED_LIBS": "OFF",
-				"USE_QT6": "OFF"
-			}
-		},
-		{
-			"name": "boost",
-			"url": "https://github.com/boostorg/boost.git",
-			"tag": "boost-1.88.0",
-			"header_only": false,
-			"submodules": [
-				"tools/cmake",
-				"libs/graph",
-				"libs/container",
-				"libs/assert",
-				"libs/intrusive",
-				"libs/move",
-				"libs/algorithm",
-				"libs/array",
-				"libs/bind",
-				"libs/concept_check",
-				"libs/core",
-				"libs/exception",
-				"libs/function",
-				"libs/static_assert",
-				"libs/preprocessor",
-				"libs/smart_ptr",
-				"libs/any",
-				"libs/iterator",
-				"libs/throw_exception",
-				"libs/type_traits",
-				"libs/bimap",
-				"libs/detail",
-				"libs/tuple",
-				"libs/type_index",
-				"libs/mpl",
-				"libs/container_hash",
-				"libs/predef",
-				"libs/fusion",
-				"libs/range",
-				"libs/conversion",
-				"libs/utility",
-				"libs/optional",
-				"libs/function_types",
-				"libs/describe",
-				"libs/lambda",
-				"libs/regex",
-				"libs/io",
-				"libs/foreach",
-				"libs/typeof",
-				"libs/mp11",
-				"libs/multi_index",
-				"libs/unordered",
-				"libs/integer",
-				"libs/functional",
-				"libs/lexical_cast",
-				"libs/math",
-				"libs/random",
-				"libs/parameter",
-				"libs/dynamic_bitset",
-				"libs/property_map",
-				"libs/system",
-				"libs/property_tree",
-				"libs/serialization",
-				"libs/variant",
-				"libs/variant2",
-				"libs/winapi",
-				"libs/spirit",
-				"libs/endian",
-				"libs/tti",
-				"libs/phoenix",
-				"libs/xpressive",
-				"libs/numeric/conversion",
-				"libs/pool",
-				"libs/proto",
-				"libs/align",
-				"libs/chrono",
-				"libs/thread",
-				"libs/atomic",
-				"libs/date_time",
-				"libs/tokenizer",
-				"libs/ratio",
-				"libs/config"
-			],
-			"options": {
-				"BOOST_INSTALL_INCLUDE_SUBDIR": "",
-				"BOOST_INSTALL_LAYOUT": "system"
-			}
+			"platforms": [
+				"IOS"
+			]
 		},
 		{
 			"name": "sfmt",
 			"url": "https://github.com/MersenneTwister-Lab/SFMT.git",
 			"tag": "1.5.4",
 			"header_only": false
-		},
-		{
-			"name": "sdl",
-			"url": "https://github.com/libsdl-org/SDL.git",
-			"tag": "release-2.32.6",
-			"header_only": false,
-			"platforms": ["Win32", "MacOS-x86", "MacOS-arm", "Linux"],
-			"options": {
-				"SDL_SHARED": "OFF",
-				"SDL_STATIC": "ON",
-				"SDL_TEST_LIBRARY": "OFF"
-			}
 		},
 		{
 			"name": "rapidjson",
@@ -145,30 +28,19 @@
 			}
 		},
 		{
-			"name": "taskflow",
-			"url": "https://github.com/taskflow/taskflow.git",
-			"tag": "v3.7.0",
-			"header_only": true,
+			"name": "miniaudio",
+			"url": "https://github.com/mackron/miniaudio.git",
+			"tag": "0.11.25",
+			"header_only": false,
+			"platforms": [
+				"Win32",
+				"MacOS-x86",
+				"MacOS-arm",
+				"Linux"
+			],
 			"options": {
-				"TF_BUILD_TESTS": "OFF",
-				"TF_BUILD_EXAMPLES": "OFF"
+				"MINIAUDIO_NO_JACK": "ON"
 			}
-		},
-		{
-			"name": "cxxopts",
-			"url": "https://github.com/jarro2783/cxxopts.git",
-			"tag": "v3.2.1",
-			"header_only": true,
-			"options": {
-				"CXXOPTS_BUILD_EXAMPLES": "OFF",
-				"CXXOPTS_BUILD_TESTS": "OFF"
-			}
-		},
-		{
-			"name": "imgui",
-			"url": "https://github.com/ocornut/imgui.git",
-			"tag": "v1.88",
-			"header_only": true
 		},
 		{
 			"name": "googletest",
@@ -177,36 +49,39 @@
 			"header_only": false
 		},
 		{
+			"name": "vulkan_headers",
+			"url": "https://github.com/KhronosGroup/Vulkan-Headers.git",
+			"tag": "v1.4.348",
+			"header_only": true
+		},
+		{
 			"name": "vma",
 			"url": "https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator.git",
 			"tag": "v3.2.1",
 			"header_only": true
 		},
 		{
-			"name": "glslang",
-			"url": "https://github.com/KhronosGroup/glslang.git",
-			"tag": "15.3.0",
+			"name": "d3d12ma",
+			"url": "https://github.com/GPUOpen-LibrariesAndSDKs/D3D12MemoryAllocator.git",
+			"tag": "v3.1.0",
 			"header_only": false,
-			"custom": "update_glslang_sources.py",
+			"platforms": [
+				"Win32"
+			],
 			"options": {
-				"GLSLANG_TESTS": "OFF",
-				"INSTALL_GTEST": "OFF"
+				"D3D12MA_BUILD_SAMPLE": "OFF"
 			}
-		},
-		{
-			"name": "SPIRV-Cross",
-			"url": "https://github.com/KhronosGroup/SPIRV-Cross.git",
-			"tag": "vulkan-sdk-1.4.313.0",
-			"header_only": false
 		},
 		{
 			"name": "dxcompiler",
 			"url": "https://github.com/microsoft/DirectXShaderCompiler.git",
-			"tag": "v1.8.2502",
+			"tag": "v1.9.2602",
 			"header_only": false,
 			"cache": "cmake/caches/PredefinedParams.cmake",
 			"submodule": true,
-			"platforms": ["Win32"],
+			"platforms": [
+				"Win32"
+			],
 			"options": {
 				"HLSL_BUILD_DXILCONV": "OFF",
 				"HLSL_INCLUDE_TESTS": "OFF",
@@ -225,23 +100,87 @@
 				"RECASTNAVIGATION_DEMO": "OFF",
 				"RECASTNAVIGATION_EXAMPLES": "OFF",
 				"RECASTNAVIGATION_TESTS": "OFF"
+			},
+			"options_Linux": {
+				"CMAKE_POSITION_INDEPENDENT_CODE": "ON"
 			}
 		},
 		{
-			"name": "bullet3",
-			"url": "https://github.com/bulletphysics/bullet3.git",
-			"tag": "3.25",
+			"name": "enet",
+			"url": "https://github.com/zpl-c/enet.git",
+			"tag": "v2.7.0",
+			"header_only": false,
+			"platforms": [
+				"Win32",
+				"MacOS-x86",
+				"MacOS-arm",
+				"Linux"
+			],
+			"options": {
+				"ENET_STATIC": "ON",
+				"ENET_SHARED": "OFF",
+				"ENET_TEST": "OFF"
+			},
+			"options_Linux": {
+				"CMAKE_POSITION_INDEPENDENT_CODE": "ON"
+			}
+		},
+		{
+			"name": "jolt",
+			"url": "https://github.com/jrouwe/JoltPhysics.git",
+			"tag": "v5.6.0",
+			"commit": "e77f175595e64cb44218cc9d9d56fc365ad0e36a",
+			"source": "Build",
 			"header_only": false,
 			"options": {
-				"BUILD_BULLET2_DEMOS": "OFF",
-				"BUILD_OPENGL3_DEMOS": "OFF",
-				"BUILD_CPU_DEMOS": "OFF",
-				"BUILD_UNIT_TESTS": "OFF",
-				"USE_GRAPHICAL_BENCHMARK": "OFF",
-				"USE_MSVC_RUNTIME_LIBRARY_DLL": "ON",
-				"BUILD_EXTRAS": "OFF",
-				"INSTALL_LIBS": "ON",
-				"CMAKE_DEBUG_POSTFIX": "d"
+				"JPH_BUILD_SHARED_LIBS": "OFF",
+				"DOUBLE_PRECISION": "OFF",
+				"CPP_EXCEPTIONS_ENABLED": "OFF",
+				"CPP_RTTI_ENABLED": "OFF",
+				"INTERPROCEDURAL_OPTIMIZATION": "OFF",
+				"USE_STATIC_MSVC_RUNTIME_LIBRARY": "OFF",
+				"OVERRIDE_CXX_FLAGS": "OFF",
+				"FLOATING_POINT_EXCEPTIONS_ENABLED": "OFF",
+				"CROSS_PLATFORM_DETERMINISTIC": "OFF",
+				"ENABLE_ALL_WARNINGS": "OFF",
+				"DEBUG_RENDERER_IN_DEBUG_AND_RELEASE": "ON",
+				"PROFILER_IN_DEBUG_AND_RELEASE": "OFF",
+				"ENABLE_OBJECT_STREAM": "OFF",
+				"ENABLE_INSTALL": "ON",
+				"USE_SSE4_1": "OFF",
+				"USE_SSE4_2": "OFF",
+				"USE_AVX": "OFF",
+				"USE_AVX2": "OFF",
+				"USE_AVX512": "OFF",
+				"USE_LZCNT": "OFF",
+				"USE_TZCNT": "OFF",
+				"USE_F16C": "OFF",
+				"USE_FMADD": "OFF",
+				"JPH_USE_DX12": "OFF",
+				"JPH_USE_VK": "OFF",
+				"JPH_USE_MTL": "OFF",
+				"JPH_USE_CPU_COMPUTE": "OFF",
+				"TARGET_UNIT_TESTS": "OFF",
+				"TARGET_HELLO_WORLD": "OFF",
+				"TARGET_PERFORMANCE_TEST": "OFF",
+				"TARGET_SAMPLES": "OFF",
+				"TARGET_VIEWER": "OFF"
+			},
+			"options_Android": {
+				"CPP_RTTI_ENABLED": "ON"
+			},
+			"options_IOS": {
+				"CPP_RTTI_ENABLED": "ON"
+			},
+			"options_MacOS-x86": {
+				"CPP_RTTI_ENABLED": "ON"
+			},
+			"options_MacOS-arm": {
+				"CPP_RTTI_ENABLED": "ON"
+			},
+			"options_Linux": {
+				"CMAKE_POSITION_INDEPENDENT_CODE": "ON",
+				"CPP_RTTI_ENABLED": "ON"
 			}
 		},
 		{
@@ -280,11 +219,88 @@
 			}
 		},
 		{
+			"name": "onetbb",
+			"url": "https://github.com/oneapi-src/oneTBB.git",
+			"tag": "v2021.12.0",
+			"commit": "9afd759b72c0c233cd5ea3c3c06b0894c9da9c54",
+			"header_only": false,
+			"platforms": [
+				"Win32",
+				"MacOS-x86",
+				"MacOS-arm"
+			],
+			"install_layout": "config-prefix",
+			"options": {
+				"BUILD_SHARED_LIBS": "ON",
+				"TBB_TEST": "OFF",
+				"TBB_STRICT": "OFF",
+				"TBBMALLOC_BUILD": "OFF",
+				"TBB_ENABLE_IPO": "OFF",
+				"CMAKE_INSTALL_LIBDIR": "lib",
+				"TBB_DISABLE_HWLOC_AUTOMATIC_SEARCH": "ON"
+			}
+		},
+		{
+			"name": "usd",
+			"url": "https://github.com/PixarAnimationStudios/OpenUSD.git",
+			"tag": "v26.11.1",
+			"commit": "96c1989167d2aaab5bd34627f32a321a6b79866b",
+			"header_only": false,
+			"platforms": [
+				"Win32",
+				"MacOS-x86",
+				"MacOS-arm"
+			],
+			"install_layout": "config-prefix",
+			"dependencies": [
+				"onetbb"
+			],
+			"options": {
+				"BUILD_SHARED_LIBS": "ON",
+				"PXR_BUILD_MONOLITHIC": "ON",
+				"PXR_ENABLE_PYTHON_SUPPORT": "OFF",
+				"PXR_BUILD_IMAGING": "OFF",
+				"PXR_BUILD_USD_IMAGING": "OFF",
+				"PXR_BUILD_USDVIEW": "OFF",
+				"PXR_BUILD_EXEC": "OFF",
+				"PXR_BUILD_USD_VALIDATION": "OFF",
+				"PXR_ENABLE_MATERIALX_SUPPORT": "OFF",
+				"PXR_BUILD_TESTS": "OFF",
+				"PXR_BUILD_EXAMPLES": "OFF",
+				"PXR_BUILD_TUTORIALS": "OFF",
+				"PXR_BUILD_USD_TOOLS": "OFF",
+				"PXR_BUILD_DOCUMENTATION": "OFF",
+				"PXR_BUILD_PYTHON_DOCUMENTATION": "OFF",
+				"PXR_VALIDATE_GENERATED_CODE": "OFF",
+				"PXR_ENABLE_GL_SUPPORT": "OFF",
+				"PXR_ENABLE_METAL_SUPPORT": "OFF",
+				"PXR_ENABLE_VULKAN_SUPPORT": "OFF",
+				"PXR_BUILD_ALEMBIC_PLUGIN": "OFF",
+				"PXR_BUILD_DRACO_PLUGIN": "OFF",
+				"PXR_ENABLE_OPENVDB_SUPPORT": "OFF",
+				"PXR_ENABLE_PTEX_SUPPORT": "OFF",
+				"PXR_ENABLE_OSL_SUPPORT": "OFF",
+				"PXR_PREFER_SAFETY_OVER_SPEED": "ON",
+				"PXR_FIND_TBB_IN_CONFIG": "ON",
+				"PXR_OVERRIDE_PLUGINPATH_NAME": "SKY_USD_PLUGINPATH_NAME",
+				"PXR_INSTALL_LOCATION": "",
+				"PXR_MONOLITHIC_IMPORT": "",
+				"PXR_ENABLE_NAMESPACES": "ON",
+				"PXR_WORK_IMPL": "workTBB"
+			},
+			"runtime_layout": "co-located-usd-tbb-v1"
+		},
+		{
 			"name": "assimp",
 			"url": "https://github.com/assimp/assimp.git",
 			"tag": "v6.0.2",
 			"header_only": false,
-			"platforms": ["Win32", "MacOS-x86", "MacOS-arm"],
+			"platforms": [
+				"Win32",
+				"MacOS-x86",
+				"MacOS-arm",
+				"Linux"
+			],
 			"options": {
 				"BUILD_SHARED_LIBS": "ON",
 				"CMAKE_DEBUG_POSTFIX": "",
@@ -297,98 +313,181 @@
 			"url": "https://github.com/zeux/meshoptimizer.git",
 			"tag": "v0.23",
 			"header_only": false,
-			"platforms": ["Win32", "MacOS-x86", "MacOS-arm"]
+			"platforms": [
+				"Win32",
+				"MacOS-x86",
+				"MacOS-arm",
+				"Linux"
+			],
+			"options_Linux": {
+				"CMAKE_POSITION_INDEPENDENT_CODE": "ON"
+			}
 		},
 		{
 			"name": "stb",
 			"url": "https://github.com/nothings/stb.git",
+			"commit": "f75e8d1cad7d90d72ef7a4661f1b994ef78b4e31",
 			"header_only": true,
-			"platforms": ["Win32", "MacOS-x86", "MacOS-arm"]
+			"platforms": [
+				"Win32",
+				"MacOS-x86",
+				"MacOS-arm",
+				"Linux"
+			]
 		},
 		{
-			"name": "PerlinNoise",
-			"url": "https://github.com/Reputeless/PerlinNoise.git",
-			"tag": "v3.0.0",
-			"header_only": true,
-			"platforms": ["Win32", "MacOS-x86", "MacOS-arm"]
-		},
-		{
-			"name": "ImGuizmo",
-			"url": "https://github.com/CedricGuillemet/ImGuizmo.git",
-			"tag": "1.83",
-			"header_only": true,
-			"platforms": ["Win32", "MacOS-x86", "MacOS-arm"]
+			"name": "nanosvg",
+			"url": "https://github.com/memononen/nanosvg.git",
+			"commit": "239e102ec2c691f2902e20ace2ed36ee4a35cfe6",
+			"platforms": [
+				"Win32",
+				"MacOS-x86",
+				"MacOS-arm"
+			]
 		},
 		{
 			"name": "GKlib",
 			"url": "https://github.com/KarypisLab/GKlib.git",
 			"tag": "METIS-v5.1.1-DistDGL-0.5",
 			"header_only": false,
-			"platforms": ["Win32", "MacOS-x86", "MacOS-arm"]
+			"platforms": [
+				"Win32",
+				"MacOS-x86",
+				"MacOS-arm"
+			]
 		},
 		{
 			"name": "metis",
 			"url": "https://github.com/KarypisLab/METIS.git",
 			"tag": "v5.2.1",
 			"header_only": false,
-			"platforms": ["Win32", "MacOS-x86", "MacOS-arm"]
+			"platforms": [
+				"Win32",
+				"MacOS-x86",
+				"MacOS-arm"
+			]
 		},
 		{
 			"name": "astc",
 			"url": "https://github.com/ARM-software/astc-encoder.git",
-			"tag": "5.2.0",
+			"tag": "5.7.0",
 			"header_only": false,
-			"platforms": ["Win32", "MacOS-x86", "MacOS-arm"],
+			"platforms": [
+				"Win32",
+				"MacOS-x86",
+				"MacOS-arm",
+				"Linux"
+			],
 			"options": {
-				"ASTCENC_CLI": "OFF"
-			}
-		},
-		{
-			"name": "tbb",
-			"url": "https://github.com/uxlfoundation/oneTBB.git",
-			"tag": "v2021.13.0",
-			"header_only": false,
-			"platforms": ["Win32", "MacOS-x86", "MacOS-arm", "Linux"],
-			"options": {
-				"TBB_TEST": "OFF",
-				"TBB_STRICT": "OFF",
-				"BUILD_SHARED_LIBS": "ON"
-			}
-		},
-		{
-			"name": "usd",
-			"url": "https://github.com/PixarAnimationStudios/OpenUSD.git",
-			"tag": "v26.08",
-			"header_only": false,
-			"deps": ["tbb"],
-			"extra_copy": {
-				"plugin": "plugin"
+				"ASTCENC_CLI": "OFF",
+				"ASTCENC_SHAREDLIB": "OFF",
+				"ASTCENC_DECOMPRESSOR": "OFF",
+				"ASTCENC_INVARIANCE": "ON",
+				"ASTCENC_UNIVERSAL_BUILD": "OFF"
 			},
-			"platforms": ["Win32", "MacOS-x86", "MacOS-arm", "Linux"],
-			"options": {
-				"PXR_ENABLE_PYTHON_SUPPORT": "OFF",
-				"PXR_ENABLE_GL_SUPPORT": "OFF",
-				"PXR_BUILD_IMAGING": "OFF",
-				"PXR_BUILD_USDVIEW": "OFF",
-				"PXR_BUILD_USD_TOOLS": "OFF",
-				"PXR_BUILD_TESTS": "OFF",
-				"PXR_BUILD_EXAMPLES": "OFF",
-				"PXR_BUILD_TUTORIALS": "OFF",
-				"PXR_BUILD_MONOLITHIC": "ON",
-				"BUILD_SHARED_LIBS": "ON",
-				"PXR_ENABLE_MATERIALX_SUPPORT": "OFF",
-				"PXR_ENABLE_OPENVDB_SUPPORT": "OFF",
-				"PXR_ENABLE_PTEX_SUPPORT": "OFF",
-				"PXR_ENABLE_HDF5_SUPPORT": "OFF"
+			"options_Linux": {
+				"CMAKE_POSITION_INDEPENDENT_CODE": "ON"
 			}
 		},
 		{
 			"name": "ispc_texcomp",
 			"url": "https://github.com/bluesky013/ISPCTextureCompressor.git",
 			"header_only": false,
-			"platforms": ["Win32", "MacOS-x86", "MacOS-arm"],
+			"platforms": [
+				"Win32",
+				"MacOS-x86",
+				"MacOS-arm"
+			],
 			"custom": "build.py",
 			"custom_need_platform": true
+		},
+		{
+			"name": "slang",
+			"url": "https://github.com/shader-slang/slang.git",
+			"tag": "v2026.19",
+			"header_only": false,
+			"options": {
+				"SLANG_ENABLE_TESTS": "OFF",
+				"SLANG_ENABLE_EXAMPLES": "OFF",
+				"SLANG_ENABLE_SLANGD": "OFF",
+				"SLANG_ENABLE_SLANGC": "OFF",
+				"SLANG_ENABLE_GFX": "OFF",
+				"SLANG_SLANG_LLVM_FLAVOR": "DISABLE",
+				"SLANG_ENABLE_SLANG_RHI": "OFF",
+				"SLANG_ENABLE_DXIL": "ON",
+				"SLANG_ENABLE_SLANGI": "OFF",
+				"SLANG_ENABLE_SLANGRT": "OFF",
+				"SLANG_ENABLE_REPLAYER": "OFF",
+				"SLANG_ENABLE_SLANG_GLSLANG": "OFF",
+				"SLANG_ENABLE_SPLIT_DEBUG_INFO": "OFF",
+				"SLANG_LIB_TYPE": "STATIC",
+				"SLANG_EMBED_CORE_MODULE": "ON"
+			},
+			"options_Linux": {
+				"SLANG_ENABLE_DXIL": "OFF"
+			},
+			"submodules": [
+				"external/spirv-headers",
+				"external/unordered_dense",
+				"external/miniz",
+				"external/lz4",
+				"external/cmark",
+				"external/vulkan",
+				"external/lua",
+				"external/mimalloc",
+				"external/fast_float"
+			]
+		},
+		{
+			"name": "acl",
+			"url": "https://github.com/nfrechette/acl.git",
+			"tag": "v2.1.0",
+			"header_only": true,
+			"submodules": [
+				"external/rtm"
+			],
+			"options": {
+				"USE_SJSON": "false",
+				"BUILD_BENCHMARK_EXE": "false",
+				"ENABLE_ALL_WARNINGS": "false",
+				"ACL_HEADER_ONLY": "true"
+			}
+		},
+		{
+			"name": "openssl",
+			"url": "https://github.com/openssl/openssl.git",
+			"tag": "openssl-3.0.18",
+			"header_only": false,
+			"custom": "python/build_openssl.py",
+			"custom_engine": true,
+			"custom_need_platform": true,
+			"custom_only": true,
+			"platforms": [
+				"Win32",
+				"MacOS-x86",
+				"MacOS-arm",
+				"Android",
+				"HarmonyOS",
+				"Linux"
+			]
+		},
+		{
+			"name": "cpython",
+			"url": "https://github.com/python/cpython.git",
+			"tag": "v3.13.9",
+			"header_only": false,
+			"custom": "python/build_cpython.py",
+			"custom_engine": true,
+			"custom_need_platform": true,
+			"custom_only": true,
+			"platforms": [
+				"Win32",
+				"MacOS-x86",
+				"MacOS-arm",
+				"Android",
+				"HarmonyOS",
+				"Linux"
+			]
 		}
 	]
 }

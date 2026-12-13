@@ -1,0 +1,16 @@
+{
+    "targets": [
+        {
+            "name": "RecastNavigation",
+            "dependencies": [
+                "Launcher"
+            ]
+        },
+        {
+            "name": "RecastNavigation.Editor",
+            "dependencies": [
+                "SandboxEditor"
+            ]
+        }
+    ]
+}

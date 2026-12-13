@@ -1,0 +1,65 @@
+//
+// Created on 2026/12/03.
+//
+
+#include <core/hash/Sha256.h>
+
+#include <gtest/gtest.h>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace {
+    std::string Hex(std::span<const uint8_t> bytes)
+    {
+        constexpr char digits[] = "0123456789abcdef";
+        std::string    result;
+        for (const auto value : sky::Sha256(bytes)) {
+            result.push_back(digits[value >> 4]);
+            result.push_back(digits[value & 15]);
+        }
+        return result;
+    }
+
+    std::string Hash(std::string_view text)
+    {
+        return Hex({reinterpret_cast<const uint8_t *>(text.data()), text.size()});
+    }
+} // namespace
+
+TEST(Sha256Test, StandardVectors)
+{
+    EXPECT_EQ(Hex({}), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    EXPECT_EQ(Hash("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    EXPECT_EQ(Hash("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+    EXPECT_EQ(Hash(std::string(1000000, 'a')), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+}
+
+TEST(Sha256Test, PaddingAndBlockBoundaries)
+{
+    constexpr std::pair<size_t, std::string_view> vectors[] = {
+        {55, "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"},
+        {56, "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"},
+        {63, "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34"},
+        {64, "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"},
+        {65, "635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0"},
+        {127, "c57e9278af78fa3cab38667bef4ce29d783787a2f731d4e12200270f0c32320a"},
+        {128, "6836cf13bac400e9105071cd6af47084dfacad4e5e302c94bfed24e013afb73e"},
+        {129, "c12cb024a2e5551cca0e08fce8f1c5e314555cc3fef6329ee994a3db752166ae"},
+    };
+    for (const auto &[size, expected] : vectors) {
+        SCOPED_TRACE(size);
+        EXPECT_EQ(Hash(std::string(size, 'a')), expected);
+    }
+}
+
+TEST(Sha256Test, BinarySubspanDoesNotReadOrModifyItsSurroundings)
+{
+    std::vector<uint8_t> input(770, 0xA5);
+    for (size_t i = 0; i < 768; ++i)
+        input[i + 1] = static_cast<uint8_t>(i % 256);
+    const auto before = input;
+    EXPECT_EQ(Hex(std::span<const uint8_t>(input).subspan(1, 768)), "f3a25aa93aa2fbba28d79260535bbd6a5eb0fc1c24a8b0f04e12b484c1dfe363");
+    EXPECT_EQ(input, before);
+}

@@ -1,0 +1,1021 @@
+{
+  "schema": 1,
+  "date": "2026-11-28",
+  "columns": [
+    {
+      "title": "ENGINE / 基础、内容、渲染与编辑装配",
+      "cards": [
+        {
+          "name": "Core / Framework",
+          "path": "engine/core · engine/framework",
+          "rows": [
+            {
+              "sources": [
+                "Core"
+              ],
+              "role": "core",
+              "note": "Curve 纯数据与算法；基础容器、数学、序列化",
+              "links": [],
+              "loads": []
+            },
+            {
+              "sources": [
+                "Framework"
+              ],
+              "role": "core",
+              "note": "World / Actor / Component；通用资产与服务接口",
+              "links": [
+                "Core"
+              ],
+              "loads": []
+            },
+            {
+              "sources": [
+                "Physics / Navigation",
+                "Terrain / Vegetation"
+              ],
+              "role": "interface",
+              "note": "业务能力接口；实现位于 plugins",
+              "links": [
+                "Framework"
+              ],
+              "loads": []
+            },
+            {
+              "sources": [
+                "Network"
+              ],
+              "role": "interface",
+              "note": "网络数据与后端消费接口",
+              "links": [
+                "Core"
+              ],
+              "loads": []
+            },
+            {
+              "sources": [
+                "Physics.SoftBody.Interface"
+              ],
+              "role": "interface",
+              "note": "软体跨模块数据与接口",
+              "links": [
+                "Physics"
+              ],
+              "loads": []
+            }
+          ]
+        },
+        {
+          "name": "Content",
+          "path": "engine/content · foundation 内容层",
+          "rows": [
+            {
+              "sources": [
+                "Content.Assets.Static",
+                "Content.Metadata"
+              ],
+              "role": "assets",
+              "owner": "Content.Metadata",
+              "note": "World / Curve schema、编解码与 handler",
+              "links": [
+                "Framework",
+                "Core"
+              ],
+              "loads": []
+            },
+            {
+              "sources": [
+                "Content.World.Static",
+                "Content.World"
+              ],
+              "role": "runtime",
+              "note": "World 资产加载；实现 Framework 服务接口",
+              "links": [
+                "Content.Assets.Static",
+                "Framework"
+              ],
+              "loads": [
+                "Content.Metadata"
+              ]
+            },
+            {
+              "sources": [
+                "Content.Builder.Static",
+                "Content.Builder.Module"
+              ],
+              "role": "builder",
+              "note": "World / Curve 离线构建",
+              "links": [
+                "Content.Assets.Static",
+                "Framework"
+              ],
+              "loads": [
+                "Content.Metadata"
+              ]
+            },
+            {
+              "sources": [
+                "Content.Editor.Documents"
+              ],
+              "role": "editor",
+              "note": "UI 无关的 World 文档 / 编辑状态",
+              "links": [
+                "Content.Assets.Static",
+                "EditorCore"
+              ],
+              "loads": []
+            },
+            {
+              "sources": [
+                "Content.Editor.Static",
+                "Content.Editor"
+              ],
+              "role": "editor",
+              "note": "World / Curve 专属文档与编辑视图",
+              "links": [
+                "Content.Editor.Documents",
+                "Content.Assets.Static",
+                "EditorCore",
+                "EditorUi",
+                "EditorWidgets"
+              ],
+              "loads": [
+                "Content.Metadata"
+              ]
+            }
+          ]
+        },
+        {
+          "name": "Aurora",
+          "path": "engine/aurora · foundation 渲染层",
+          "rows": [
+            {
+              "sources": [
+                "Aurora.RHI.Interface",
+                "Aurora.Renderer.Interface"
+              ],
+              "role": "interface",
+              "note": "Renderer 接口还直接引用 RHI.Interface",
+              "links": [
+                "Core"
+              ],
+              "loads": []
+            },
+            {
+              "sources": [
+                "Aurora.RHI.Static",
+                "Aurora.Core.Static",
+                "Aurora.Pipeline.Static"
+              ],
+              "role": "core",
+              "note": "组内依赖：Pipeline / Core / RHI；RHI 后端按平台选用",
+              "links": [
+                "Core",
+                "Aurora.RHI.Interface"
+              ],
+              "loads": [
+                "Aurora.Vulkan / Aurora.DX12 / Aurora.Metal（按配置选择）"
+              ]
+            },
+            {
+              "sources": [
+                "Aurora.Assets.Static",
+                "Aurora.Metadata"
+              ],
+              "role": "assets",
+              "owner": "Aurora.Metadata",
+              "note": "渲染资产；Skin / Skeleton 使用 Animation 资产",
+              "links": [
+                "Aurora.Core.Static",
+                "Animation.Assets.Static",
+                "Framework",
+                "Core"
+              ],
+              "loads": [
+                "Animation.GraphAssets"
+              ]
+            },
+            {
+              "sources": [
+                "Aurora.Adaptor.Static",
+                "Aurora.Render"
+              ],
+              "role": "runtime",
+              "note": "渲染会话 / World 对接；入口位于 runtime",
+              "links": [
+                "Aurora.Assets.Static",
+                "Aurora.Core.Static",
+                "Aurora.Pipeline.Static",
+                "Aurora.RHI.Static",
+                "Animation",
+                "Framework",
+                "Core"
+              ],
+              "loads": [
+                "Aurora.Metadata"
+              ]
+            },
+            {
+              "sources": [
+                "AuroraCook.Static",
+                "Aurora.Cook"
+              ],
+              "role": "builder",
+              "note": "离线渲染资产 cook",
+              "links": [
+                "Aurora.Assets.Static",
+                "Physics.SoftBody.Interface",
+                "Framework",
+                "Core"
+              ],
+              "loads": [
+                "Aurora.Metadata"
+              ]
+            },
+            {
+              "sources": [
+                "Aurora.ShaderCompiler.Static",
+                "Aurora.ShaderCompiler"
+              ],
+              "role": "builder",
+              "note": "Shader 编译服务",
+              "links": [
+                "Aurora.Core.Static",
+                "Aurora.RHI.Static",
+                "Framework",
+                "Core"
+              ],
+              "loads": []
+            },
+            {
+              "sources": [
+                "Aurora.Render.Editor"
+              ],
+              "role": "editor",
+              "note": "渲染资产与预览编辑集成",
+              "links": [
+                "Aurora.Adaptor.Static",
+                "Physics.SoftBody.Interface",
+                "EditorCore / EditorUi / EditorWidgets",
+                "UI",
+                "Framework",
+                "Core"
+              ],
+              "loads": [
+                "Aurora.Metadata",
+                "Aurora.Render"
+              ]
+            }
+          ]
+        },
+        {
+          "name": "Sandbox",
+          "path": "engine/sandbox · 基础编辑框架与应用装配",
+          "rows": [
+            {
+              "sources": [
+                "EditorCore / EditorUi",
+                "EditorWidgets / EditorShell"
+              ],
+              "role": "editor",
+              "note": "基础编辑层；组内按 Core / Ui / Widgets / Shell 分层",
+              "links": [
+                "Framework",
+                "Core",
+                "UI"
+              ],
+              "loads": []
+            },
+            {
+              "sources": [
+                "EditorRender"
+              ],
+              "role": "editor",
+              "note": "预览渲染；平台额外 UI / RHI 依赖未展开",
+              "links": [
+                "EditorCore",
+                "Framework / Core / UI",
+                "Aurora.Renderer.Interface",
+                "Aurora.Adaptor.Static",
+                "Aurora.Core.Static"
+              ],
+              "loads": []
+            },
+            {
+              "sources": [
+                "SandboxModule.Static",
+                "SandboxModule"
+              ],
+              "role": "editor",
+              "note": "应用装配层：在此接入 Content 专属编辑器",
+              "links": [
+                "EditorCore / EditorShell / EditorRender",
+                "Content.Editor.Static",
+                "Framework",
+                "Core"
+              ],
+              "loads": [
+                "Aurora.Render",
+                "Aurora.ShaderCompiler",
+                "Aurora.Render.Editor",
+                "Content.Builder.Module / Content.Editor",
+                "Animation.Builder",
+                "RecastNavigation.Editor（可选）",
+                "Animation.Editor（可选）"
+              ]
+            },
+            {
+              "sources": [
+                "SandboxEditor"
+              ],
+              "role": "runtime",
+              "note": "宿主按 manifest / fallback 装载模块",
+              "links": [
+                "Framework",
+                "Core"
+              ],
+              "loads": [
+                "SandboxModule",
+                "Content.Metadata（fallback）",
+                "Content.Editor（fallback）"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "title": "ENGINE / 完整领域子系统",
+      "cards": [
+        {
+          "name": "Animation",
+          "path": "engine/animation · 完整 engine 子系统",
+          "rows": [
+            {
+              "sources": [
+                "Animation"
+              ],
+              "role": "core",
+              "note": "算法与纯 Graph；不依赖 World / editor",
+              "links": [
+                "Core"
+              ],
+              "loads": []
+            },
+            {
+              "sources": [
+                "Animation.Assets.Static",
+                "Animation.GraphAssets"
+              ],
+              "role": "assets",
+              "owner": "Animation.GraphAssets",
+              "note": "Clip / Graph / Skeleton 资产与持久 metadata",
+              "links": [
+                "Animation",
+                "Framework"
+              ],
+              "loads": []
+            },
+            {
+              "sources": [
+                "Animation.World.Static",
+                "Animation.World"
+              ],
+              "role": "runtime",
+              "note": "World 动画会话与渲染接口对接",
+              "links": [
+                "Animation.Assets.Static",
+                "Framework",
+                "Aurora.Renderer.Interface"
+              ],
+              "loads": [
+                "Animation.GraphAssets"
+              ]
+            },
+            {
+              "sources": [
+                "Animation.Builder.Static",
+                "Animation.Builder"
+              ],
+              "role": "builder",
+              "note": "离线动画资产构建",
+              "links": [
+                "Animation.Assets.Static",
+                "Framework"
+              ],
+              "loads": [
+                "Animation.GraphAssets"
+              ]
+            },
+            {
+              "sources": [
+                "Animation.Editor.Static",
+                "Animation.Editor"
+              ],
+              "role": "editor",
+              "note": "动画编辑器集成",
+              "links": [
+                "Animation.Assets.Static",
+                "EditorCore",
+                "EditorUi",
+                "EditorWidgets",
+                "Aurora.Renderer.Interface"
+              ],
+              "loads": [
+                "Animation.GraphAssets",
+                "Animation.World",
+                "Aurora.Render.Editor"
+              ]
+            }
+          ]
+        },
+        {
+          "name": "Audio · ENGINE",
+          "path": "engine/audio · 设备后端另在 plugins/audio",
+          "rows": [
+            {
+              "sources": [
+                "Audio",
+                "Audio.Assets.Static",
+                "Audio.Metadata"
+              ],
+              "role": "assets",
+              "owner": "Audio.Metadata",
+              "note": "核心只链 Core；资产层增加 Framework",
+              "links": [
+                "Core",
+                "Framework"
+              ],
+              "loads": []
+            },
+            {
+              "sources": [
+                "Audio.World.Static",
+                "Audio.World"
+              ],
+              "role": "runtime",
+              "note": "World 音频组件、会话与播放资源",
+              "links": [
+                "Audio.Assets.Static",
+                "Framework"
+              ],
+              "loads": [
+                "Audio.Metadata",
+                "AudioModule（可选）"
+              ]
+            }
+          ]
+        },
+        {
+          "name": "Particle · ENGINE",
+          "path": "engine/particle · core / assets / adaptor / builder / editor",
+          "rows": [
+            {
+              "sources": [
+                "Particle",
+                "Particle.Assets.Static",
+                "Particle.Assets"
+              ],
+              "role": "assets",
+              "owner": "Particle.Assets",
+              "note": "模拟核心只链 Core；资产层增加 Framework",
+              "links": [
+                "Core",
+                "Framework"
+              ],
+              "loads": []
+            },
+            {
+              "sources": [
+                "Particle.Adaptor.Static",
+                "Particle.World"
+              ],
+              "role": "runtime",
+              "note": "World 粒子会话",
+              "links": [
+                "Particle",
+                "Particle.Assets.Static",
+                "Framework"
+              ],
+              "loads": [
+                "Particle.Assets"
+              ]
+            },
+            {
+              "sources": [
+                "Particle.Render.Static",
+                "Particle.Render"
+              ],
+              "role": "runtime",
+              "note": "Aurora RenderFeature 对接",
+              "links": [
+                "Particle",
+                "Aurora.Core.Static",
+                "Aurora.Adaptor.Static",
+                "Framework"
+              ],
+              "loads": [
+                "Particle.Assets",
+                "Aurora.Render"
+              ]
+            },
+            {
+              "sources": [
+                "Particle.Builder.Static",
+                "Particle.Builder"
+              ],
+              "role": "builder",
+              "note": "粒子离线构建",
+              "links": [
+                "Particle",
+                "Particle.Assets.Static",
+                "Framework"
+              ],
+              "loads": [
+                "Particle.Assets"
+              ]
+            },
+            {
+              "sources": [
+                "Particle.Editor.Static",
+                "Particle.Editor"
+              ],
+              "role": "editor",
+              "note": "粒子编辑器集成",
+              "links": [
+                "Particle / Particle.Assets.Static",
+                "EditorCore / EditorUi / EditorWidgets",
+                "Framework"
+              ],
+              "loads": [
+                "Particle.Assets",
+                "Particle.World",
+                "Particle.Render"
+              ]
+            }
+          ]
+        },
+        {
+          "name": "Weather · ENGINE",
+          "path": "engine/weather · 无独立 builder / editor target",
+          "rows": [
+            {
+              "sources": [
+                "Weather.Interface / Weather",
+                "Weather.Assets.Static / Weather.Metadata"
+              ],
+              "role": "assets",
+              "owner": "Weather.Metadata",
+              "note": "天气数据、算法与资产",
+              "links": [
+                "Core",
+                "Framework"
+              ],
+              "loads": []
+            },
+            {
+              "sources": [
+                "Weather.Adaptor.Static",
+                "Weather.World"
+              ],
+              "role": "runtime",
+              "note": "World 天气会话",
+              "links": [
+                "Weather.Interface",
+                "Weather",
+                "Framework"
+              ],
+              "loads": [
+                "Weather.Metadata"
+              ]
+            },
+            {
+              "sources": [
+                "Weather.Render.Static",
+                "Weather.RenderAdaptor.Static",
+                "Weather.Render"
+              ],
+              "role": "runtime",
+              "note": "天气渲染；AssetTool 装载 Aurora.Metadata 代替 Render",
+              "links": [
+                "Weather.Interface",
+                "Aurora.Core.Static",
+                "Aurora.Adaptor.Static",
+                "Framework"
+              ],
+              "loads": [
+                "Weather.Metadata",
+                "Aurora.Render（game / editor）",
+                "Aurora.Metadata（AssetTool）"
+              ]
+            },
+            {
+              "sources": [
+                "Weather.Particle.Static",
+                "Weather.Particle"
+              ],
+              "role": "runtime",
+              "note": "提供方持有的粒子桥接",
+              "links": [
+                "Weather.Interface",
+                "Particle",
+                "Framework"
+              ],
+              "loads": [
+                "Weather.Metadata",
+                "Weather.World",
+                "Particle.World"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "title": "PLUGINS / 清单中的全部 10 个",
+      "cards": [
+        {
+          "name": "01  jolt",
+          "path": "plugins/jolt · 物理后端；metadata 仍归 runtime",
+          "plugin": "jolt",
+          "rows": [
+            {
+              "sources": [
+                "JoltPhysics.AssetCodec.Static",
+                "JoltPhysics.Adaptor.Static",
+                "JoltPhysicsModule"
+              ],
+              "role": "runtime",
+              "owner": "JoltPhysicsModule",
+              "note": "资产 codec + Jolt World 后端",
+              "links": [
+                "Physics",
+                "Physics.SoftBody.Interface",
+                "Framework"
+              ],
+              "loads": []
+            },
+            {
+              "sources": [
+                "JoltPhysics.Builder.Static",
+                "JoltPhysics.Builder"
+              ],
+              "role": "builder",
+              "note": "离线物理资产构建",
+              "links": [
+                "JoltPhysics.AssetCodec.Static",
+                "Physics",
+                "Framework"
+              ],
+              "loads": [
+                "JoltPhysicsModule"
+              ]
+            },
+            {
+              "sources": [
+                "JoltPhysics.Render.Static",
+                "JoltPhysicsRenderModule"
+              ],
+              "role": "runtime",
+              "note": "Aurora 物理调试渲染桥接",
+              "links": [
+                "Physics",
+                "Framework",
+                "Aurora.Adaptor.Static"
+              ],
+              "loads": []
+            }
+          ]
+        },
+        {
+          "name": "02  recast",
+          "path": "plugins/recast · 导航实现；metadata 仍归 runtime",
+          "plugin": "recast",
+          "rows": [
+            {
+              "sources": [
+                "RecastNavigation.Shared.Static",
+                "RecastNavigation.Runtime.Static",
+                "RecastNavigation.Static / RecastNavigation"
+              ],
+              "role": "runtime",
+              "owner": "RecastNavigation",
+              "note": "资产、导航查询与构建实现",
+              "links": [
+                "Navigation",
+                "Physics",
+                "Framework"
+              ],
+              "loads": []
+            },
+            {
+              "sources": [
+                "NavigationBuilder.Static",
+                "SkyNavigation.Builder"
+              ],
+              "role": "builder",
+              "note": "读取 World 资产进行离线导航构建",
+              "links": [
+                "RecastNavigation.Shared.Static",
+                "Navigation",
+                "Content.Assets.Static",
+                "Framework"
+              ],
+              "loads": [
+                "RecastNavigation",
+                "Content.Metadata"
+              ]
+            },
+            {
+              "sources": [
+                "RecastNavigation.Render.Static",
+                "RecastNavigation.Editor.Static",
+                "RecastNavigation.Editor"
+              ],
+              "role": "editor",
+              "note": "调试渲染与导航编辑工具",
+              "links": [
+                "Navigation",
+                "Aurora.Adaptor.Static",
+                "EditorCore",
+                "EditorRender"
+              ],
+              "loads": [
+                "RecastNavigation",
+                "Aurora.Render.Editor"
+              ]
+            }
+          ]
+        },
+        {
+          "name": "03  softbody",
+          "path": "plugins/softbody · 不直接链接 Jolt",
+          "plugin": "softbody",
+          "rows": [
+            {
+              "sources": [
+                "SoftBody.Solver.Static",
+                "SoftBody.Authoring.Static",
+                "SoftBody.Assets.Static / SoftBody.Assets"
+              ],
+              "role": "assets",
+              "owner": "SoftBody.Assets",
+              "note": "solver / authoring / 资产独立 target",
+              "links": [
+                "Physics.SoftBody.Interface",
+                "Framework",
+                "Core"
+              ],
+              "loads": []
+            },
+            {
+              "sources": [
+                "SoftBody.World.Static",
+                "SoftBody.World"
+              ],
+              "role": "runtime",
+              "note": "软体 World 与 Animation 集成",
+              "links": [
+                "SoftBody.Assets.Static",
+                "SoftBody.Solver.Static",
+                "Physics.SoftBody.Interface",
+                "Animation",
+                "Framework"
+              ],
+              "loads": [
+                "SoftBody.Assets",
+                "Animation.World"
+              ]
+            },
+            {
+              "sources": [
+                "SoftBody.Builder.Static",
+                "SoftBody.Builder"
+              ],
+              "role": "builder",
+              "note": "离线软体构建",
+              "links": [
+                "SoftBody.Assets.Static",
+                "SoftBody.Authoring.Static"
+              ],
+              "loads": [
+                "SoftBody.Assets",
+                "Aurora.Cook"
+              ]
+            },
+            {
+              "sources": [
+                "SoftBody.Editor.Static",
+                "SoftBody.Editor"
+              ],
+              "role": "editor",
+              "note": "软体 authoring 工具",
+              "links": [
+                "SoftBody.Assets.Static",
+                "SoftBody.Authoring.Static",
+                "EditorCore",
+                "Aurora.Render.Editor"
+              ],
+              "loads": [
+                "SoftBody.Assets",
+                "Aurora.Render.Editor"
+              ]
+            }
+          ]
+        },
+        {
+          "name": "04  terrain",
+          "path": "plugins/terrain · 当前混合实现目标",
+          "plugin": "terrain",
+          "rows": [
+            {
+              "sources": [
+                "Terrain.Static",
+                "TerrainRender"
+              ],
+              "role": "runtime",
+              "note": "field / 生成 / World / 资产；当前不直接链接 Aurora",
+              "links": [
+                "Terrain",
+                "Framework"
+              ],
+              "loads": []
+            },
+            {
+              "sources": [
+                "TerrainBuilder.Static",
+                "SkyTerrain.Builder"
+              ],
+              "role": "builder",
+              "note": "当前复用含 World 实现的 Terrain.Static",
+              "links": [
+                "Terrain.Static",
+                "Framework"
+              ],
+              "loads": []
+            },
+            {
+              "sources": [
+                "NavigationTerrain",
+                "TerrainPhysics"
+              ],
+              "role": "runtime",
+              "note": "两个静态桥接；各自消费 Navigation / Physics 接口",
+              "links": [
+                "Navigation（NavigationTerrain）",
+                "Terrain（NavigationTerrain）",
+                "Terrain.Static（TerrainPhysics）",
+                "Physics（TerrainPhysics）",
+                "Framework"
+              ],
+              "loads": []
+            }
+          ]
+        },
+        {
+          "name": "05  vegetation",
+          "path": "plugins/vegetation · 无独立 builder / editor",
+          "plugin": "vegetation",
+          "rows": [
+            {
+              "sources": [
+                "Vegetation.Static",
+                "VegetationRender"
+              ],
+              "role": "runtime",
+              "note": "placement / World / 资产；当前不直接链接 Aurora",
+              "links": [
+                "Vegetation",
+                "Framework"
+              ],
+              "loads": []
+            },
+            {
+              "sources": [
+                "VegetationTerrain"
+              ],
+              "role": "runtime",
+              "note": "静态地表桥接；消费 Terrain 接口",
+              "links": [
+                "Vegetation",
+                "Terrain",
+                "Framework"
+              ],
+              "loads": []
+            }
+          ]
+        },
+        {
+          "name": "06  audio",
+          "path": "plugins/audio · miniaudio 设备与离线 decoder",
+          "plugin": "audio",
+          "rows": [
+            {
+              "sources": [
+                "AudioBackend.Static",
+                "AudioModule"
+              ],
+              "role": "runtime",
+              "note": "设备后端；不持有 World / 持久 metadata",
+              "links": [
+                "Audio",
+                "Framework"
+              ],
+              "loads": []
+            },
+            {
+              "sources": [
+                "AudioBuilder.Static",
+                "SkyAudio.Builder"
+              ],
+              "role": "builder",
+              "note": "离线 decoder；不链接 World 或设备后端",
+              "links": [
+                "Audio.Assets.Static",
+                "Framework"
+              ],
+              "loads": [
+                "Audio.Metadata"
+              ]
+            }
+          ]
+        },
+        {
+          "name": "07  network-enet",
+          "path": "plugins/network-enet · ENet 后端",
+          "plugin": "network-enet",
+          "rows": [
+            {
+              "sources": [
+                "EnetNetwork.Static",
+                "EnetNetwork"
+              ],
+              "role": "runtime",
+              "note": "网络 backend / module；无独立资产、builder、editor",
+              "links": [
+                "Network",
+                "Framework"
+              ],
+              "loads": []
+            }
+          ]
+        },
+        {
+          "name": "08  pvs",
+          "path": "plugins/pvs · 仅静态实现库",
+          "plugin": "pvs",
+          "rows": [
+            {
+              "sources": [
+                "PVS.Core"
+              ],
+              "role": "core",
+              "note": "可见性网格、sector、streaming / query；无动态入口",
+              "links": [
+                "Core",
+                "Framework"
+              ],
+              "loads": []
+            }
+          ]
+        },
+        {
+          "name": "09  python",
+          "path": "plugins/python · 清单默认关闭",
+          "plugin": "python",
+          "rows": [
+            {
+              "sources": [
+                "PythonModule"
+              ],
+              "role": "runtime",
+              "note": "Python 脚本接入；无独立资产、builder、editor",
+              "links": [
+                "Framework"
+              ],
+              "loads": []
+            }
+          ]
+        },
+        {
+          "name": "10  console",
+          "path": "plugins/console",
+          "plugin": "console",
+          "rows": [
+            {
+              "sources": [
+                "ConsoleModule"
+              ],
+              "role": "runtime",
+              "note": "控制台接入；无独立资产、builder、editor",
+              "links": [
+                "Framework"
+              ],
+              "loads": []
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

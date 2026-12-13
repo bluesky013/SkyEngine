@@ -2,23 +2,35 @@
 // Created by blues on 2025/2/21.
 //
 
-#include <framework/world/SimpleRotateComponent.h>
-#include <framework/world/ComponentFactory.h>
-#include <framework/world/TransformComponent.h>
-#include <framework/world/Actor.h>
 #include <framework/serialization/SerializationContext.h>
+#include <framework/world/Actor.h>
+#include <framework/world/ComponentFactory.h>
+#include <framework/world/SimpleRotateComponent.h>
+#include <framework/world/TransformComponent.h>
+
+#include <cmath>
 
 namespace sky {
 
     void SimpleRotateComponent::Reflect(SerializationContext *context)
     {
-        context->Register<SimpleRotateData>("SimpleRotateData")
-            .Member<&SimpleRotateData::speed>("Speed");
+        context->Register<SimpleRotateData>("SimpleRotateData").Member<&SimpleRotateData::speed>("Speed");
 
         REGISTER_BEGIN(SimpleRotateComponent, context)
-        REGISTER_MEMBER(Speed, SetSpeed, GetSpeed);
+        REGISTER_MEMBER(Speed, SetSpeed, GetSpeed) SET_REPLICATED();
 
-        ComponentFactory::Get()->RegisterComponent<SimpleRotateComponent>("Base");
+        const bool persistent = ComponentFactory::Get()->RegisterPersistentDataType(
+            TypeInfo<SimpleRotateComponent>::RegisteredId(), TypeInfoObj<SimpleRotateData>::Get()->RtInfo(),
+            [](const void *value, std::vector<ComponentAssetReference> &, std::string &error) {
+                if (!value || !std::isfinite(static_cast<const SimpleRotateData *>(value)->speed)) {
+                    error = "SimpleRotate speed must be finite";
+                    return false;
+                }
+                return true;
+            });
+        SKY_ASSERT(persistent);
+
+        ComponentFactory::Get()->RegisterComponent<SimpleRotateComponent>(*context, "Base");
     }
 
     void SimpleRotateComponent::Tick(float time)
@@ -26,6 +38,9 @@ namespace sky {
         angle += time * data.speed;
 
         auto *trans = actor->GetComponent<TransformComponent>();
+        if (trans == nullptr) {
+            return;
+        }
 
         Quaternion quad;
         quad.FromEulerYZX(Vector3{0, angle, 0.f});
