@@ -2,7 +2,9 @@
 
 import importlib.util
 import json
+import os
 from pathlib import Path
+import stat
 import sys
 import tempfile
 import unittest
@@ -30,7 +32,7 @@ class ThirdPartyPrebuiltTest(unittest.TestCase):
         bootstrap = _load_third_party_module()
         packages = PREBUILT.load_thirdparty_packages(ROOT)
         definitions = {item['name']: item for item in packages}
-        for platform in ('Win32', 'Linux', 'MacOS-arm', 'Android', 'IOS'):
+        for platform in ('Win32', 'Linux', 'MacOS-x86', 'MacOS-arm', 'Android', 'IOS'):
             for pkg in PREBUILT.select_prebuilt_packages(packages, platform):
                 expected = bootstrap.compute_package_key(pkg, platform)
                 actual = PREBUILT.compute_package_key(pkg, platform, definitions=definitions, engine_root=ROOT)
@@ -192,6 +194,57 @@ class ThirdPartyPrebuiltTest(unittest.TestCase):
                     engine_root=engine,
                     excluded={'usd'},
                 )
+
+    def test_extract_preserves_posix_permissions(self):
+        if os.name == 'nt':
+            self.skipTest('POSIX permission bits are not preserved on Windows')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            engine, _ = self._create_fake_engine_and_3rd(root)
+            packages = json.loads((engine / 'cmake/thirdparty.json').read_text(encoding='utf-8'))['packages']
+            definitions = {item['name']: item for item in packages}
+            src_3rd = root / 'src_mac_3rd'
+            mac_dir = src_3rd / 'MacOS-x86'
+            metadata = {
+                pkg['name']: {
+                    'key': PREBUILT.compute_package_key(pkg, 'MacOS-x86', definitions=definitions, engine_root=engine),
+                    'platform': 'MacOS-x86',
+                }
+                for pkg in packages[:2]
+            }
+            mac_dir.mkdir(parents=True)
+            (mac_dir / 'build_metadata.json').write_text(json.dumps(metadata), encoding='utf-8')
+            dylib = mac_dir / 'sfmt/lib/Debug/libSFMT.dylib'
+            dylib.parent.mkdir(parents=True, exist_ok=True)
+            dylib.write_bytes(b'fake-dylib')
+            os.chmod(dylib, 0o755)
+            rj = mac_dir / 'rapidjson/include/rapidjson.h'
+            rj.parent.mkdir(parents=True, exist_ok=True)
+            rj.write_text('rj', encoding='utf-8')
+
+            archive = root / 'stage/sky_3rd_v1.0.0_MacOS-x86_Debug.zip'
+            PREBUILT.pack_platform_archive(
+                output_root=src_3rd,
+                platform='MacOS-x86',
+                archive_path=archive,
+                version='v1.0.0',
+                build_config='Debug',
+                engine_root=engine,
+                excluded={'usd'},
+            )
+
+            dst_3rd = root / 'dst_mac_3rd'
+            rc = FETCH.main([
+                '-p', 'MacOS-x86',
+                '-o', str(dst_3rd),
+                '-e', str(engine),
+                '--config', 'Debug',
+                '--local-archive', str(archive),
+            ])
+            self.assertEqual(rc, 0)
+            extracted = dst_3rd / 'MacOS-x86/sfmt/lib/Debug/libSFMT.dylib'
+            self.assertTrue(extracted.is_file())
+            self.assertEqual(stat.S_IMODE(extracted.stat().st_mode) & 0o111, 0o111)
 
 
 if __name__ == '__main__':

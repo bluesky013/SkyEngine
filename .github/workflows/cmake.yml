@@ -61,3 +61,50 @@ jobs:
           name: windows-debug-ctest-log
           path: build/Testing/Temporary/LastTest.log
           if-no-files-found: ignore
+
+  macos-x86-debug:
+    name: macOS (MacOS-x86 Debug)
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache prebuilt MacOS-x86 Debug third-party SDK
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/sky_3rd/MacOS-x86
+          key: sky-3rd-MacOS-x86-Debug-${{ hashFiles('cmake/thirdparty_prebuilt.json', 'cmake/thirdparty.json') }}
+
+      - name: Fetch and verify prebuilt MacOS-x86 Debug third-party SDK
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 python/third_party_fetch.py -p MacOS-x86 -o "${{ runner.temp }}/sky_3rd" --config Debug
+
+      - name: Configure CMake
+        run: |
+          cmake -S . -B build -G Xcode \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64 \
+            -D3RD_PATH="${{ runner.temp }}/sky_3rd/MacOS-x86" \
+            -DSKY_BUILD_SANDBOX=ON \
+            -DSKY_BUILD_TEST=ON \
+            -DSKY_BUILD_USD=OFF \
+            -DSKY_BUILD_PYTHON=OFF \
+            -DSKY_USE_TRACY=OFF
+
+      - name: Build (Debug)
+        run: cmake --build build --config Debug --parallel
+
+      - name: Run headless tests
+        run: |
+          ctest --test-dir build -C Debug --output-on-failure --timeout 180 \
+            -LE '^(gpu|locale)$'
+
+      - name: Upload CTest log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-x86-debug-ctest-log
+          path: build/Testing/Temporary/LastTest.log
+          if-no-files-found: ignore

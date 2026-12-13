@@ -440,6 +440,10 @@ def extract_archive_safely(archive_path, platform_root, intermediate_root=None):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with zf.open(member, 'r') as src, open(target, 'wb') as dst:
                     shutil.copyfileobj(src, dst, length=1024 * 1024)
+                if os.name != 'nt':
+                    mode = (member.external_attr >> 16) & 0o777
+                    if mode:
+                        os.chmod(target, mode)
 
         if platform_root.exists():
             shutil.rmtree(platform_root)
