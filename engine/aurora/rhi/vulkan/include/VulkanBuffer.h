@@ -5,6 +5,7 @@
 #pragma once
 
 #include <aurora/rhi/Buffer.h>
+#include <aurora/rhi/Device.h>
 #include <vk_mem_alloc.h>
 
 namespace sky::aurora {
@@ -17,6 +18,7 @@ namespace sky::aurora {
         ~VulkanBuffer() override;
 
         bool     Init(const Descriptor &desc);
+        bool     InitAliased(TransientMemoryHeap &heap, VmaAllocation heapAllocation, uint64_t offset, const Descriptor &desc);
         VkResult GetCreateResult() const noexcept
         {
             return createResult;
@@ -54,10 +56,11 @@ namespace sky::aurora {
         VkResult      mapResult    = VK_SUCCESS;
         VulkanDevice &device;
         Descriptor    descriptor;
-        VkBuffer      buffer     = VK_NULL_HANDLE;
-        VmaAllocation allocation = VK_NULL_HANDLE;
-        uint8_t      *mappedPtr  = nullptr;
-        uint64_t      mId        = 0;
+        VkBuffer               buffer     = VK_NULL_HANDLE;
+        VmaAllocation          allocation = VK_NULL_HANDLE;
+        TransientMemoryHeapPtr owningHeap;
+        uint8_t               *mappedPtr  = nullptr;
+        uint64_t               mId        = 0;
     };
 
 } // namespace sky::aurora

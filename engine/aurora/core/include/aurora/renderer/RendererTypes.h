@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <aurora/rdg/FrameExecutionTypes.h>
 #include <aurora/rhi/Core.h>
@@ -9,6 +10,8 @@
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <thread>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -90,15 +93,30 @@ namespace sky::aurora {
         uint32_t                  samplerDescriptors      = 128;
         uint32_t                  descriptorSets          = 256;
         VulkanConfig              vulkan;
-        bool                      enableValidation   = false;
-        bool                      gpuProfiling       = false;
-        uint64_t                  transientPoolBytes = 256ull * 1024 * 1024;
+        bool                      enableValidation      = false;
+        bool                      gpuProfiling          = false;
+        uint64_t                  transientPoolBytes    = 256ull * 1024 * 1024;
+        TransientAliasingMode     transientAliasingMode = TransientAliasingMode::HEAP;
     };
 
+    inline std::pair<uint32_t, uint32_t> ResolveDefaultRendererWorkers(uint32_t hardwareThreads = 0) noexcept
+    {
+        const uint32_t cores = hardwareThreads ? hardwareThreads : std::max<uint32_t>(1u, std::thread::hardware_concurrency());
+        if (cores <= 2u)
+            return {1u, 1u};
+        if (cores <= 4u)
+            return {2u, 2u};
+        const uint32_t workers = std::clamp<uint32_t>(cores / 4u, 2u, 4u);
+        return {workers, workers};
+    }
+
     struct RendererInfo {
-        API      backend        = API::DEFAULT; // resolved backend after successful Create
-        uint64_t deviceEpoch    = 0;            // nonzero, stable for this renderer's lifetime
-        uint32_t inflightFrames = 2;
+        API                   backend               = API::DEFAULT; // resolved backend after successful Create
+        uint64_t              deviceEpoch           = 0;            // nonzero, stable for this renderer's lifetime
+        uint32_t              inflightFrames        = 2;
+        uint32_t              prepareWorkers        = 1;
+        uint32_t              encodeWorkers         = 1;
+        TransientAliasingMode transientAliasingMode = TransientAliasingMode::OBJECT;
     };
 
     struct SceneDesc {
@@ -157,6 +175,7 @@ namespace sky::aurora {
         FrameGpuProfileResult gpuProfile;
         // Diagnostic RGBA8 histogram/sums become visible only after successful GPU completion.
         std::vector<FrameImageStatistics> imageStatistics;
+        FrameGraphTelemetry               telemetry;
     };
     // Retires all scene entities; referencing Views stop scene rendering but retain their lifetime/output.
     struct SceneDestroyed {

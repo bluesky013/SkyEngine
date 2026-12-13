@@ -1,6 +1,7 @@
 
 #include <common/FrameContext.h>
 #include <common/FrameTransientPool.h>
+#include <common/FrameTransientPool.h>
 
 #include <algorithm>
 #include <array>
@@ -65,6 +66,7 @@ namespace sky::aurora {
             std::vector<CounterPtr<RefObject>>           resources;
             std::shared_ptr<const void>                  payload;
             std::shared_ptr<const FrameGpuProfileReader> profile;
+            FrameGraphTelemetry                          telemetry;
             std::shared_ptr<const void>                  synchronizationOwner;
             std::shared_ptr<const uint8_t>               borrower;
             std::shared_ptr<const FrameStateChanges>     states;
@@ -151,6 +153,43 @@ namespace sky::aurora {
             fences.push_back(std::move(fence));
         }
         return new RingDirectFrameContext(queue, std::move(fences), std::move(onBeginSlot));
+    }
+
+    void PopulateCommonFrameGraphTelemetry(const FrozenFrameGraph        &graph,
+                                           std::span<const uint32_t>      livePasses,
+                                           const FrameResourceBindings   &bindings,
+                                           const FrameTransientPoolStats &poolStats,
+                                           FrameGraphTelemetry           &out) noexcept
+    {
+        const auto &passes  = graph.GetData().passes;
+        out.totalPasses     = static_cast<uint32_t>(passes.size());
+        out.livePasses      = static_cast<uint32_t>(livePasses.size());
+        out.culledPasses    = out.totalPasses >= out.livePasses ? out.totalPasses - out.livePasses : 0u;
+        for (const auto index : livePasses) {
+            if (index >= passes.size())
+                continue;
+            const auto &pass = passes[index];
+            if (const auto *raster = std::get_if<FrameRasterPass>(&pass)) {
+                ++out.rasterPasses;
+                out.drawCalls += static_cast<uint32_t>(raster->draws.size());
+            } else if (std::holds_alternative<FrameComputePass>(pass)) {
+                ++out.computePasses;
+                ++out.computeDispatches;
+            } else if (std::holds_alternative<BufferCopyPass>(pass) || std::holds_alternative<BufferImageCopyPass>(pass)) {
+                ++out.copyPasses;
+            } else if (std::holds_alternative<ClearImagePass>(pass)) {
+                ++out.clearPasses;
+            } else if (std::holds_alternative<FrameCustomPass>(pass)) {
+                ++out.customPasses;
+            }
+        }
+        out.aliasingMode           = bindings.aliasingMode;
+        out.transientLogicalBytes  = bindings.transientLogicalBytes;
+        out.transientPhysicalBytes = bindings.transientPhysicalBytes;
+        out.transientHeapBlocks    = bindings.transientHeapBlocks;
+        out.transientObjectAliases = bindings.transientObjectAliases;
+        out.transientHeapAliases   = bindings.transientHeapAliases;
+        out.transientEvictions     = poolStats.evictions;
     }
 
     FrameError *FindEncodingFailure(std::span<std::optional<FrameError>> errors) noexcept
@@ -572,6 +611,7 @@ namespace sky::aurora {
         frame->resources                   = std::move(inputs.resources);
         frame->payload                     = std::move(inputs.payload);
         frame->profile                     = std::move(inputs.profile);
+        frame->telemetry                   = inputs.telemetry;
         frame->receipt                     = std::move(inputs.receipt);
         frame->onAccepted                  = std::move(inputs.onAccepted);
         frame->onIndeterminate             = std::move(inputs.onIndeterminate);
@@ -693,10 +733,12 @@ namespace sky::aurora {
             completion.token      = slot.token;
             completion.error      = {};
             completion.gpuProfile = {};
+            completion.telemetry  = {};
             slot.reported         = true;
             if (query.status == FenceStatus::SIGNALED) {
-                completion.status = FrameCompletionStatus::COMPLETE;
-                const auto &frame = static_cast<const SlotRecording &>(*slot.retained);
+                completion.status    = FrameCompletionStatus::COMPLETE;
+                const auto &frame    = static_cast<const SlotRecording &>(*slot.retained);
+                completion.telemetry = frame.telemetry;
                 if (frame.profile)
                     completion.gpuProfile = frame.profile->Read();
                 if (!state->terminal && frame.states)

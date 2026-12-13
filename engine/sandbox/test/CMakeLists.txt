@@ -18,6 +18,7 @@ sky_add_test(TARGET EditorCoreTest
         EditorExtensionTest.cpp
         ViewportTest.cpp
         ViewportControlsTest.cpp
+        FrameProfilerModelTest.cpp
         FileBrowserModelTest.cpp
         TextEditStateTest.cpp
         EditorSettingsTest.cpp

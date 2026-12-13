@@ -1320,3 +1320,87 @@ TEST(UiRenderFeature, MetalDx12AndVulkanKeepTopAndBottomClipsInTheSamePhysicalRo
         feature->OnRetired();
     }
 }
+
+TEST(RendererWorkerDefaults, BoundedHeuristicScalesWithCoreCount)
+{
+    const auto autoDetected = ResolveDefaultRendererWorkers(0);
+    EXPECT_GE(autoDetected.first, 1u);
+    EXPECT_LE(autoDetected.first, 4u);
+    EXPECT_EQ(autoDetected.first, autoDetected.second);
+
+    const auto single = ResolveDefaultRendererWorkers(1);
+    EXPECT_EQ(single.first, 1u);
+    EXPECT_EQ(single.second, 1u);
+
+    const auto dual = ResolveDefaultRendererWorkers(2);
+    EXPECT_EQ(dual.first, 1u);
+    EXPECT_EQ(dual.second, 1u);
+
+    const auto quad = ResolveDefaultRendererWorkers(4);
+    EXPECT_EQ(quad.first, 2u);
+    EXPECT_EQ(quad.second, 2u);
+
+    const auto eight = ResolveDefaultRendererWorkers(8);
+    EXPECT_EQ(eight.first, 2u);
+    EXPECT_EQ(eight.second, 2u);
+
+    const auto twelve = ResolveDefaultRendererWorkers(12);
+    EXPECT_EQ(twelve.first, 3u);
+    EXPECT_EQ(twelve.second, 3u);
+
+    const auto sixteen = ResolveDefaultRendererWorkers(16);
+    EXPECT_EQ(sixteen.first, 4u);
+    EXPECT_EQ(sixteen.second, 4u);
+
+    const auto many = ResolveDefaultRendererWorkers(64);
+    EXPECT_EQ(many.first, 4u);
+    EXPECT_EQ(many.second, 4u);
+}
+
+TEST_F(AuroraModuleLifecycleTest, DefaultWorkersAndCliOverridesForWorkersAndAliasingMode)
+{
+    {
+        auto         provider = std::make_unique<HostProvider>();
+        const auto  *source   = provider.get();
+        AuroraModule module(std::move(provider), {});
+        ASSERT_TRUE(module.Init({}));
+        const auto defaults = ResolveDefaultRendererWorkers();
+        EXPECT_EQ(source->configuration.prepareWorkers, defaults.first);
+        EXPECT_EQ(source->configuration.encodeWorkers, defaults.second);
+        EXPECT_EQ(source->configuration.transientAliasingMode, TransientAliasingMode::HEAP);
+        module.Shutdown();
+    }
+    {
+        auto           provider = std::make_unique<HostProvider>();
+        const auto    *source   = provider.get();
+        AuroraModule   module(std::move(provider), {});
+        StartArguments args;
+        args.args = {"AuroraModuleLifecycleTest", "--aurora-prepare-workers", "3", "--aurora-encode-workers", "4",
+                     "--aurora-transient-aliasing", "heap"};
+        ASSERT_TRUE(module.Init(args));
+        EXPECT_EQ(source->configuration.prepareWorkers, 3u);
+        EXPECT_EQ(source->configuration.encodeWorkers, 4u);
+        EXPECT_EQ(source->configuration.transientAliasingMode, TransientAliasingMode::HEAP);
+        module.Shutdown();
+    }
+    {
+        auto           provider = std::make_unique<HostProvider>();
+        const auto    *source   = provider.get();
+        AuroraModule   module(std::move(provider), {});
+        StartArguments args;
+        args.args = {"AuroraModuleLifecycleTest", "--aurora-transient-aliasing", "object"};
+        ASSERT_TRUE(module.Init(args));
+        EXPECT_EQ(source->configuration.transientAliasingMode, TransientAliasingMode::OBJECT);
+        module.Shutdown();
+    }
+    for (const auto &badArgs : {std::vector<const char *>{"t", "--aurora-prepare-workers", "0"},
+                                std::vector<const char *>{"t", "--aurora-encode-workers", "65"},
+                                std::vector<const char *>{"t", "--aurora-transient-aliasing", "invalid"}}) {
+        auto           provider = std::make_unique<HostProvider>();
+        AuroraModule   module(std::move(provider), {});
+        StartArguments args;
+        args.args = badArgs;
+        EXPECT_FALSE(module.Init(args));
+        module.Shutdown();
+    }
+}

@@ -320,6 +320,20 @@ namespace sky::editor {
         InstallUiIconBuilder();
         shell.SetLogService(&logService);
         shell.SetCommandController(&commandController);
+        profilerModel.SetGpuProfilingToggle(
+            [this]() { return renderer.IsGpuProfilingEnabled(); },
+            [this](bool enabled) { return renderer.SetGpuProfilingEnabled(enabled); });
+        profilerModel.SetAliasingModeToggle(
+            [this]() {
+                return renderer.GetTransientAliasingMode() == sky::aurora::TransientAliasingMode::HEAP ? FrameAliasingMode::HEAP
+                                                                                                       : FrameAliasingMode::OBJECT;
+            },
+            [this](FrameAliasingMode mode) {
+                const auto mapped = mode == FrameAliasingMode::HEAP ? sky::aurora::TransientAliasingMode::HEAP
+                                                                    : sky::aurora::TransientAliasingMode::OBJECT;
+                return renderer.SetTransientAliasingMode(mapped);
+            });
+        shell.SetProfilerModel(&profilerModel);
 
         shell.SetUiScale(systemUiScale);
         LoadPreferences();
@@ -381,6 +395,8 @@ namespace sky::editor {
                 renderer.SetSceneExtent({width, height});
             };
             image->orbitHeld = [this]() { return viewportAlt; };
+            image->SetProfilerModel(&profilerModel);
+            image->SetTextSystem(renderer.GetTextSystem());
             image->SetTexture(texture);
             return image;
         });

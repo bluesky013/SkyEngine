@@ -20,6 +20,7 @@
 #include <aurora/rhi/Instance.h>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -46,6 +47,24 @@ namespace sky::aurora {
             return {code, (error.message.empty() ? "Renderer frame operation failed" : error.message) + " (frame=" +
                               std::to_string(static_cast<uint32_t>(error.code)) + ", native=" + std::to_string(error.cause.nativeCode) + ")"};
         }
+        using Clock = std::chrono::steady_clock;
+        double ElapsedMs(Clock::time_point start, Clock::time_point end) noexcept
+        {
+            return std::chrono::duration<double, std::milli>(end - start).count();
+        }
+        struct FrameCpuTelemetry {
+            double   applyMs               = 0;
+            double   prepareMs             = 0;
+            double   buildGraphMs          = 0;
+            double   compileMs             = 0;
+            double   encodeWaitMs          = 0;
+            double   submitMs              = 0;
+            uint32_t prepareChunks         = 0;
+            bool     prepareSerialFallback = false;
+            uint32_t uploadPages           = 0;
+            uint32_t uploadCopyPasses      = 0;
+            uint64_t uploadBytes           = 0;
+        };
         struct RuntimeEvents {
             void Push(RendererEvent event)
             {
@@ -59,10 +78,21 @@ namespace sky::aurora {
                 }
                 events.push_back(std::move(event));
             }
+            RendererInfo SnapshotInfo() const noexcept
+            {
+                RendererInfo result        = info;
+                result.transientAliasingMode = static_cast<TransientAliasingMode>(aliasingModeActive.load(std::memory_order_acquire));
+                return result;
+            }
             std::mutex                mutex;
             std::deque<RendererEvent> events;
             RendererInfo              info;
-            std::atomic_bool          failed = false;
+            std::atomic_bool          failed               = false;
+            bool                      supportsGpuProfiling = false;
+            std::atomic_bool          desiredGpuProfiling  = false;
+            std::atomic_bool          gpuProfilingActive   = false;
+            std::atomic<uint8_t>      desiredAliasingMode{static_cast<uint8_t>(TransientAliasingMode::OBJECT)};
+            std::atomic<uint8_t>      aliasingModeActive{static_cast<uint8_t>(TransientAliasingMode::OBJECT)};
         };
         struct RuntimeOutput;
         // GPU work owns snapshots collected after ECS preparation and borrower drain.
@@ -76,6 +106,7 @@ namespace sky::aurora {
             std::vector<PreparedMaterialTechniques>            materials;
             std::vector<FrameFeatureUse>                       features;
             std::vector<SceneExtensionUse>                     sceneExtensions;
+            FrameCpuTelemetry                                  cpuTelemetry;
         };
         struct PendingReadback {
             ViewportId  viewport;
@@ -87,6 +118,7 @@ namespace sky::aurora {
             uint64_t                            sequence = 0;
             std::vector<PendingReadback>        readbacks;
             std::vector<PendingImageStatistics> statistics;
+            FrameCpuTelemetry                   cpuTelemetry;
         };
         struct EncodingFrame {
             uint64_t                                    sequence = 0;
@@ -97,6 +129,8 @@ namespace sky::aurora {
             std::vector<PendingReadback>                readbacks;
             std::vector<FrameFeatureUse>                features;
             std::vector<PendingImageStatistics>         statistics;
+            FrameCpuTelemetry                           cpuTelemetry;
+            Clock::time_point                           dispatchTime;
         };
         struct FrameFeatureOwners {
             std::vector<FrameFeatureUse>   features;
@@ -136,6 +170,7 @@ namespace sky::aurora {
             std::optional<RendererError> Validate(const FramePacket &packet) const override;
             std::optional<RendererError> Applied(CpuSceneStore &store, FramePacket &packet, const PacketApplyResult &applied) override
             {
+                const auto applyStart = Clock::now();
                 ApplyPacketEffects(store, packet, applied);
                 SynchronizeSceneResources(store, packet.sequence, applied.changedScenes);
                 SupplyCpuResources(packet);
@@ -144,11 +179,14 @@ namespace sky::aurora {
                     catalog->Release(key);
                 RefreshResources(store);
                 SnapshotOutputs(store);
+                pendingCpuTelemetry         = {};
+                pendingCpuTelemetry.applyMs = ElapsedMs(applyStart, Clock::now());
                 return terminal;
             }
             // Declares ECS work; CpuRenderCoordinator submits it to ScenePrepareScheduler.
             CpuPrepareBuildResult Build(const FrozenCpuFrame &frame) override
             {
+                pendingPrepareStart = Clock::now();
                 for (const auto &input : frame.Views()) {
                     const auto clip = input.view.desc.projection * input.view.desc.view;
                     if (!std::all_of(std::begin(clip.v), std::end(clip.v), [](float value) { return std::isfinite(value); })) {
@@ -167,7 +205,16 @@ namespace sky::aurora {
                     if (payload.conservativeRasterVisibility)
                         conservativeOutputs.insert(conservativeOutputs.end(), payload.outputs.begin(), payload.outputs.end());
                 }
-                auto built = BuildPreparedSceneProgram(frame, prepareResources.cpu, 1024, pausedScenes, geometryOutputs, conservativeOutputs);
+                size_t rowsPerChunk = 1024;
+                if (init.prepareWorkers > 1) {
+                    size_t maxSceneEntities = 0;
+                    for (const SceneId scene : frame.Scenes())
+                        maxSceneEntities = std::max(maxSceneEntities, frame.SceneEntityCount(scene));
+                    const size_t targetChunks = size_t(init.prepareWorkers) * 2;
+                    const size_t adaptive     = (maxSceneEntities + targetChunks - 1) / targetChunks;
+                    rowsPerChunk              = std::clamp<size_t>(adaptive, 64, 512);
+                }
+                auto built = BuildPreparedSceneProgram(frame, prepareResources.cpu, rowsPerChunk, pausedScenes, geometryOutputs, conservativeOutputs);
                 if (const auto *error = std::get_if<RendererError>(&built))
                     return *error;
                 scenePreparation                     = std::move(std::get<PreparedSceneProgram>(built));
@@ -188,14 +235,25 @@ namespace sky::aurora {
                 scenePreparation.reset();
                 if (const auto *error = std::get_if<RendererError>(&collected))
                     return *error;
+                pendingCpuTelemetry.prepareMs             = ElapsedMs(pendingPrepareStart, Clock::now());
+                pendingCpuTelemetry.prepareChunks         = result.preparation.parallelChunks;
+                pendingCpuTelemetry.prepareSerialFallback = result.preparation.serialFallback;
                 while (pending.size() >= init.maxPendingPackets) {
+                    uint64_t seen = 0;
+                    {
+                        std::lock_guard lock(backpressureMutex);
+                        seen = backpressureEpoch;
+                    }
                     if (auto error = Pump(store)) {
                         terminal = std::move(error);
                         events->Push(RendererFailure{result.application.sequence, *terminal});
                         prepareResources = {};
                         return {};
                     }
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    if (pending.size() < init.maxPendingPackets || stopping)
+                        break;
+                    std::unique_lock lock(backpressureMutex);
+                    backpressureCv.wait_for(lock, std::chrono::milliseconds(1), [&] { return backpressureEpoch != seen || stopping; });
                 }
                 QueuePreparedFrame(std::move(std::get<std::shared_ptr<const PreparedFrame>>(collected)));
                 // GPU work owns the frame's final result; the CPU acknowledgement must not duplicate it.
@@ -293,12 +351,22 @@ namespace sky::aurora {
             std::set<std::pair<uint32_t, uint32_t>>            closing;
             std::optional<RendererError>                       terminal;
             bool                                               stopping = false;
+            FrameCpuTelemetry                                  pendingCpuTelemetry;
+            Clock::time_point                                  pendingPrepareStart;
+            std::mutex                                         backpressureMutex;
+            std::condition_variable                            backpressureCv;
+            uint64_t                                           backpressureEpoch = 0;
         };
 
         std::optional<RendererError> RendererRuntime::Initialize()
         {
-            auto acquired = instance.Acquire(
-                {"Aurora Renderer", "SkyEngine", init.enableValidation, init.backend, init.vulkan, {.transientPoolBytes = init.transientPoolBytes}});
+            auto acquired = instance.Acquire({"Aurora Renderer",
+                                              "SkyEngine",
+                                              init.enableValidation,
+                                              init.backend,
+                                              init.vulkan,
+                                              {.transientPoolBytes    = init.transientPoolBytes,
+                                               .transientAliasingMode = init.transientAliasingMode}});
             if (const auto *error = std::get_if<GpuError>(&acquired))
                 return RendererError{error->code == GpuErrorCode::INVALID_ARGUMENT ? RendererErrorCode::NOT_READY : RendererErrorCode::UNSUPPORTED,
                                      "Renderer requires an available, exclusive backend device"};
@@ -316,8 +384,15 @@ namespace sky::aurora {
             context.reset(device->CreateFrameContext(info));
             if (!context || context->GetIdentity().deviceEpoch != info.deviceEpoch)
                 return RendererError{RendererErrorCode::UNSUPPORTED, "Backend could not initialize its frame context"};
-            if (wakeCoordinator)
-                context->SetEncodingWakeup(wakeCoordinator);
+            context->SetEncodingWakeup([this]() {
+                {
+                    std::lock_guard lock(backpressureMutex);
+                    ++backpressureEpoch;
+                }
+                backpressureCv.notify_all();
+                if (wakeCoordinator)
+                    wakeCoordinator();
+            });
             auto created = ResourceCatalog::Create({info.deviceEpoch, init.maxPendingResourceBytes});
             if (const auto *error = std::get_if<RendererError>(&created))
                 return *error;
@@ -330,9 +405,24 @@ namespace sky::aurora {
             auto uploaded               = ResourceUploader::Create(*device, *context, *catalog, limits);
             if (const auto *error = std::get_if<FrameError>(&uploaded))
                 return Error(*error);
-            uploader     = std::move(std::get<std::unique_ptr<ResourceUploader>>(uploaded));
-            scheduler    = std::make_unique<FrameScheduler>(*device, *context);
-            events->info = {device->GetAPI(), info.deviceEpoch, init.inflightFrames};
+            uploader  = std::move(std::get<std::unique_ptr<ResourceUploader>>(uploaded));
+            scheduler = std::make_unique<FrameScheduler>(*device, *context);
+            const auto activeAliasing = device->GetTransientAliasingMode();
+            const bool activeProfile  = context->IsGpuProfilingEnabled();
+            bool       canProfile     = activeProfile;
+            if (!activeProfile) {
+                if (context->SetGpuProfilingEnabled(true)) {
+                    canProfile = context->IsGpuProfilingEnabled();
+                    context->SetGpuProfilingEnabled(false);
+                }
+            }
+            events->info                 = {device->GetAPI(),    info.deviceEpoch, init.inflightFrames,
+                                            init.prepareWorkers, init.encodeWorkers, activeAliasing};
+            events->supportsGpuProfiling = canProfile;
+            events->desiredGpuProfiling.store(activeProfile, std::memory_order_release);
+            events->gpuProfilingActive.store(activeProfile, std::memory_order_release);
+            events->desiredAliasingMode.store(static_cast<uint8_t>(activeAliasing), std::memory_order_release);
+            events->aliasingModeActive.store(static_cast<uint8_t>(activeAliasing), std::memory_order_release);
             return {};
         }
 
@@ -614,6 +704,8 @@ namespace sky::aurora {
             frame.outputVersions  = outputs;
             frame.features        = features.Snapshot();
             frame.sceneExtensions = features.SnapshotExtensions();
+            frame.cpuTelemetry    = pendingCpuTelemetry;
+            pendingCpuTelemetry   = {};
             for (const auto &pin : frame.resources.pins) {
                 const auto key = Key(pin->cpu->resource);
                 if (const auto found = meshes.find(key); found != meshes.end())
@@ -626,10 +718,12 @@ namespace sky::aurora {
 
         void RendererRuntime::BuildFrame(PreparedRenderFrame frame)
         {
+            const auto     buildStart = Clock::now();
             FrameGraphWork graph;
-            graph.encoding.sequence = frame.inputs.prepared->packetSequence;
-            graph.encoding.lease    = frame.inputs.lease;
-            graph.encoding.features = frame.features;
+            graph.encoding.sequence     = frame.inputs.prepared->packetSequence;
+            graph.encoding.lease        = frame.inputs.lease;
+            graph.encoding.features     = frame.features;
+            graph.encoding.cpuTelemetry = frame.cpuTelemetry;
             // Drop graph borrowers before abandoning outputs or returning the slot.
             const auto fail = [&](const FrameError &error) {
                 graph.outputBatch.outputs.clear();
@@ -663,10 +757,15 @@ namespace sky::aurora {
             }
             FinalizeFrameOutputs(frame, graph, composer);
             graph.encoding.statistics = composer.TakeImageStatistics();
+            const auto uploadStats    = composer.GetUploadTelemetry();
+            graph.encoding.cpuTelemetry.uploadPages      = uploadStats.pages;
+            graph.encoding.cpuTelemetry.uploadCopyPasses = uploadStats.copyPasses;
+            graph.encoding.cpuTelemetry.uploadBytes      = uploadStats.bytes;
             if (auto error = AppendReadbacks(frame, graph)) {
                 fail(*error);
                 return;
             }
+            graph.encoding.cpuTelemetry.buildGraphMs = ElapsedMs(buildStart, Clock::now());
             if (auto error = DispatchFrame(frame, graph)) {
                 fail(*error);
                 return;
@@ -706,7 +805,7 @@ namespace sky::aurora {
                 Device                 &device;
                 RendererInfo            info;
                 const FrameBuildInputs &inputs;
-            } preparation(*device, events->info, frame.inputs);
+            } preparation(*device, events->SnapshotInfo(), frame.inputs);
             std::erase_if(frame.features, [](const auto &feature) { return !feature.CanBuild(); });
             std::erase_if(frame.sceneExtensions, [](const auto &extension) { return !extension.CanBuild(); });
             for (const auto &use : frame.sceneExtensions) {
@@ -998,7 +1097,9 @@ namespace sky::aurora {
             if (const auto *error = std::get_if<FrameError>(&frozen)) {
                 return *error;
             }
-            auto compiled = context->Compile(graph.encoding.lease, std::move(std::get<std::shared_ptr<const FrozenFrameGraph>>(frozen)));
+            const auto compileStart = Clock::now();
+            auto       compiled     = context->Compile(graph.encoding.lease, std::move(std::get<std::shared_ptr<const FrozenFrameGraph>>(frozen)));
+            graph.encoding.cpuTelemetry.compileMs = ElapsedMs(compileStart, Clock::now());
             if (std::holds_alternative<FrameNoWork>(compiled)) {
                 for (const auto &feature : graph.encoding.features)
                     feature.lease->registration.feature->OnFrameDiscarded(graph.encoding.sequence);
@@ -1016,7 +1117,18 @@ namespace sky::aurora {
                     if (terminal)
                         events->Push(RendererFailure{graph.encoding.sequence, *terminal});
                     else {
-                        events->Push(FrameCompleted{graph.encoding.sequence, 0});
+                        FrameGraphTelemetry telemetry;
+                        telemetry.prepareWorkers        = init.prepareWorkers;
+                        telemetry.encodeWorkers         = init.encodeWorkers;
+                        telemetry.prepareChunks         = graph.encoding.cpuTelemetry.prepareChunks;
+                        telemetry.prepareSerialFallback = graph.encoding.cpuTelemetry.prepareSerialFallback;
+                        telemetry.applyMs               = graph.encoding.cpuTelemetry.applyMs;
+                        telemetry.prepareMs             = graph.encoding.cpuTelemetry.prepareMs;
+                        telemetry.buildGraphMs          = graph.encoding.cpuTelemetry.buildGraphMs;
+                        telemetry.compileMs             = graph.encoding.cpuTelemetry.compileMs;
+                        telemetry.totalCpuMs            = telemetry.applyMs + telemetry.prepareMs + telemetry.buildGraphMs + telemetry.compileMs;
+                        telemetry.aliasingMode          = device->GetTransientAliasingMode();
+                        events->Push(FrameCompleted{graph.encoding.sequence, 0, {}, {}, telemetry});
                     }
                 }
                 return {};
@@ -1030,7 +1142,8 @@ namespace sky::aurora {
                 plan.reset();
                 return *error;
             }
-            graph.encoding.ticket = std::get<EncodingTicket>(dispatched);
+            graph.encoding.dispatchTime = Clock::now();
+            graph.encoding.ticket       = std::get<EncodingTicket>(dispatched);
             encoding.push_back(std::move(graph.encoding));
             return {};
         }
@@ -1078,7 +1191,24 @@ namespace sky::aurora {
                     if (readbackFailed)
                         events->Push(RendererFailure{found->second.sequence, {RendererErrorCode::INTERNAL_ERROR, "Readback mapping failed"}});
                     else {
-                        events->Push(FrameCompleted{found->second.sequence, completion.token.serial, completion.gpuProfile, std::move(statistics)});
+                        FrameGraphTelemetry telemetry   = completion.telemetry;
+                        const auto         &cpu         = found->second.cpuTelemetry;
+                        telemetry.prepareWorkers        = init.prepareWorkers;
+                        telemetry.encodeWorkers         = init.encodeWorkers;
+                        telemetry.prepareChunks         = cpu.prepareChunks;
+                        telemetry.prepareSerialFallback = cpu.prepareSerialFallback;
+                        telemetry.applyMs               = cpu.applyMs;
+                        telemetry.prepareMs             = cpu.prepareMs;
+                        telemetry.buildGraphMs          = cpu.buildGraphMs;
+                        telemetry.compileMs             = cpu.compileMs;
+                        telemetry.encodeWaitMs          = cpu.encodeWaitMs;
+                        telemetry.submitMs              = cpu.submitMs;
+                        telemetry.totalCpuMs            = cpu.applyMs + cpu.prepareMs + cpu.buildGraphMs + cpu.compileMs + cpu.encodeWaitMs + cpu.submitMs;
+                        telemetry.uploadPages           = cpu.uploadPages;
+                        telemetry.uploadCopyPasses      = cpu.uploadCopyPasses;
+                        telemetry.uploadBytes           = cpu.uploadBytes;
+                        events->Push(FrameCompleted{found->second.sequence, completion.token.serial, completion.gpuProfile, std::move(statistics),
+                                                    telemetry});
                     }
                 }
                 if (found != submissions.end())
@@ -1106,11 +1236,14 @@ namespace sky::aurora {
                     continue;
                 }
                 if (auto *recording = std::get_if<std::unique_ptr<RecordedFrame>>(&result)) {
-                    auto submitted = scheduler->Submit(*recording, it->upload ? uploader.get() : nullptr, it->upload);
+                    const auto collectedTime  = Clock::now();
+                    it->cpuTelemetry.encodeWaitMs = ElapsedMs(it->dispatchTime, collectedTime);
+                    auto submitted            = scheduler->Submit(*recording, it->upload ? uploader.get() : nullptr, it->upload);
+                    it->cpuTelemetry.submitMs = ElapsedMs(collectedTime, Clock::now());
                     if (const auto *accepted = std::get_if<SubmissionAccepted>(&submitted)) {
                         for (const auto &feature : it->features)
                             feature.lease->registration.feature->OnFrameSubmitted(it->sequence);
-                        submissions[accepted->token.serial] = {it->sequence, std::move(it->readbacks), std::move(it->statistics)};
+                        submissions[accepted->token.serial] = {it->sequence, std::move(it->readbacks), std::move(it->statistics), it->cpuTelemetry};
                         for (const auto &output : it->offscreen)
                             output->initialized = true;
                     } else if (const auto *uncertain = std::get_if<SubmissionIndeterminate>(&submitted)) {
@@ -1144,6 +1277,16 @@ namespace sky::aurora {
         std::optional<RendererError> RendererRuntime::StartPendingFrame()
         {
             if (encoding.empty()) {
+                const bool wantProfile = events->desiredGpuProfiling.load(std::memory_order_acquire);
+                if (wantProfile != context->IsGpuProfilingEnabled()) {
+                    context->SetGpuProfilingEnabled(wantProfile);
+                    events->gpuProfilingActive.store(context->IsGpuProfilingEnabled(), std::memory_order_release);
+                }
+                const auto wantAliasing = static_cast<TransientAliasingMode>(events->desiredAliasingMode.load(std::memory_order_acquire));
+                if (wantAliasing != device->GetTransientAliasingMode()) {
+                    device->SetTransientAliasingMode(wantAliasing);
+                    events->aliasingModeActive.store(static_cast<uint8_t>(device->GetTransientAliasingMode()), std::memory_order_release);
+                }
                 if (!pending.empty()) {
                     auto begun = context->TryBeginSlot();
                     if (const auto *error = std::get_if<FrameError>(&begun))
@@ -1480,9 +1623,12 @@ namespace sky::aurora {
                 owner  = std::this_thread::get_id();
                 events = std::make_shared<RuntimeEvents>();
                 CpuCoordinatorInit cpu;
-                cpu.maxPendingPackets     = info.maxPendingPackets;
-                cpu.maxOutstandingResults = info.maxPendingPackets + 1;
-                cpu.prepare.workers       = info.prepareWorkers;
+                cpu.maxPendingPackets        = info.maxPendingPackets;
+                cpu.maxOutstandingResults    = info.maxPendingPackets + 1;
+                cpu.prepare.workers          = info.prepareWorkers;
+                cpu.prepare.maxParallelNodes = std::max<uint32_t>(256u, info.prepareWorkers * 256u);
+                cpu.prepare.maxOutputRecords = 262144;
+                cpu.prepare.maxOutputBytes   = 64ull * 1024 * 1024;
                 return coordinator.Init(cpu, {}, std::make_unique<RendererRuntime>(info, *Instance::Get(), events));
             }
             ~RuntimeRenderer() override
@@ -1525,11 +1671,33 @@ namespace sky::aurora {
             }
             RendererInfo GetInfo() const override
             {
-                return events->info;
+                return events->SnapshotInfo();
             }
             void RequestShutdown() override
             {
                 coordinator.RequestShutdown();
+            }
+            bool SetGpuProfilingEnabled(bool enabled) override
+            {
+                if (std::this_thread::get_id() != owner || (enabled && !events->supportsGpuProfiling))
+                    return false;
+                events->desiredGpuProfiling.store(enabled, std::memory_order_release);
+                return true;
+            }
+            bool IsGpuProfilingEnabled() const override
+            {
+                return events->desiredGpuProfiling.load(std::memory_order_acquire);
+            }
+            bool SetTransientAliasingMode(TransientAliasingMode mode) override
+            {
+                if (std::this_thread::get_id() != owner || !IsValidTransientAliasingMode(mode))
+                    return false;
+                events->desiredAliasingMode.store(static_cast<uint8_t>(mode), std::memory_order_release);
+                return true;
+            }
+            TransientAliasingMode GetTransientAliasingMode() const override
+            {
+                return static_cast<TransientAliasingMode>(events->desiredAliasingMode.load(std::memory_order_acquire));
             }
 
         private:

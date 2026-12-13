@@ -85,7 +85,16 @@ namespace sky::aurora {
         FrameOperationResult                           Export(GraphBufferExport) override;
         FrameOperationResult                           Export(GraphImageHandle) override;
         FrameOperationResult                           CollectImageStatistics(FrameImageStatisticsRequest) override;
+        struct UploadTelemetry {
+            uint32_t pages      = 0;
+            uint32_t copyPasses = 0;
+            uint64_t bytes      = 0;
+        };
         std::vector<PendingImageStatistics>            TakeImageStatistics();
+        UploadTelemetry                                GetUploadTelemetry() const noexcept
+        {
+            return {uploadPagesCount, uploadCopyCount, uploadBytesTotal};
+        }
 
     private:
         struct ParameterGroupKey {
@@ -168,6 +177,9 @@ namespace sky::aurora {
         std::map<std::shared_ptr<const FrameBindingGroup>, std::shared_ptr<const FrameBindingGroup>, InternedGroupLess> internedGroups;
         std::map<UniformUploadKey, RasterUniformBinding, UniformUploadLess>   uniformUploads;
         std::vector<PendingImageStatistics>                                   imageStatistics;
-        uint64_t                                                              statisticsBytes = 0;
+        uint64_t                                                              statisticsBytes  = 0;
+        uint32_t                                                              uploadPagesCount = 0;
+        uint32_t                                                              uploadCopyCount  = 0;
+        uint64_t                                                              uploadBytesTotal = 0;
     };
 } // namespace sky::aurora

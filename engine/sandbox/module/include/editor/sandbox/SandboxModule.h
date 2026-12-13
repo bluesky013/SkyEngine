@@ -13,6 +13,7 @@
 #include <editor/core/preferences/EditorSettings.h>
 #include <editor/core/preferences/PreferencePageRegistry.h>
 #include <editor/core/preferences/PreferencesPersistence.h>
+#include <editor/core/profiler/FrameProfilerModel.h>
 #include <editor/core/viewport/ViewportController.h>
 #include <editor/render/EditorRenderer.h>
 #include <editor/sandbox/UiTarget.h>
@@ -202,6 +203,9 @@ namespace sky::editor {
         std::string                                 viewportError;
         LogService                                  logService;
         CommandController                           commandController;
+        FrameProfilerModel                          profilerModel;
+        std::chrono::steady_clock::time_point       lastFrameCompletedTime;
+        bool                                        hasFrameCompletedTime = false;
         EditorExtensionHost                         extensionHost;
         void                                        RefreshActorCreationActions();
         void                                        RefreshLayerActions();

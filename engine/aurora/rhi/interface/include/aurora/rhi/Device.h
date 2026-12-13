@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <aurora/rdg/FrameExecutionTypes.h>
 #include <aurora/rhi/Buffer.h>
 #include <aurora/rhi/CommandBuffer.h>
 #include <aurora/rhi/Core.h>
@@ -33,11 +34,41 @@ namespace sky::aurora {
     class DirectFrameContext;
     struct DeviceFrameContextInitInfo;
 
+    enum class TransientHeapClass : uint8_t {
+        BUFFER = 0,
+        TEXTURE_NON_RT,
+        TEXTURE_RT_DS,
+        TEXTURE_MSAA,
+        END
+    };
+
+    struct TransientMemoryRequirements {
+        uint64_t size           = 0;
+        uint64_t alignment      = 0;
+        uint32_t memoryTypeBits = 0;
+        bool     valid          = false;
+    };
+
+    class Device;
+
+    class TransientMemoryHeap : public RefObject {
+    public:
+        ~TransientMemoryHeap() override = default;
+
+        virtual Device            *GetDevice() const noexcept         = 0;
+        virtual TransientHeapClass GetHeapClass() const noexcept      = 0;
+        virtual uint64_t           GetSize() const noexcept           = 0;
+        virtual uint64_t           GetAlignment() const noexcept      = 0;
+        virtual uint32_t           GetMemoryTypeBits() const noexcept = 0;
+    };
+    using TransientMemoryHeapPtr = CounterPtr<TransientMemoryHeap>;
+
     struct DeviceInit {
         static constexpr uint64_t MAX_TRANSIENT_POOL_BYTES = 4ull * 1024 * 1024 * 1024;
         uint32_t                  parallelContextNum       = 1;
         // Device-wide logical buffer/texel bytes, including backing still borrowed by GPU work.
-        uint64_t transientPoolBytes = 256ull * 1024 * 1024;
+        uint64_t              transientPoolBytes    = 256ull * 1024 * 1024;
+        TransientAliasingMode transientAliasingMode = TransientAliasingMode::HEAP;
     };
 
     struct DeviceCapability {
@@ -54,7 +85,8 @@ namespace sky::aurora {
         //   false -> +Y points up   (D3D12 / Metal; NDC origin bottom-left)
         // Projection builders authored for a +Y-up convention must flip Y when
         // this is true. The backend fills it in UpdateDeviceCaps().
-        bool clipSpaceYDown = false;
+        bool clipSpaceYDown              = false;
+        bool supportsTransientHeapAliasing = false;
     };
 
     class Device {
@@ -97,6 +129,36 @@ namespace sky::aurora {
 
         virtual DeviceFrameContext *CreateFrameContext(const DeviceFrameContextInitInfo &info) = 0;
         virtual DirectFrameContext *CreateDirectFrameContext(const DeviceFrameContextInitInfo &info) = 0;
+
+        // Optional placement heap hooks for cross-descriptor transient memory aliasing.
+        virtual TransientMemoryRequirements GetTransientBufferMemoryRequirements(const Buffer::Descriptor &) const
+        {
+            return {};
+        }
+        virtual TransientMemoryRequirements GetTransientImageMemoryRequirements(const Image::Descriptor &) const
+        {
+            return {};
+        }
+        virtual TransientMemoryHeap *CreateTransientHeap(TransientHeapClass, uint64_t, uint64_t, uint32_t)
+        {
+            return nullptr;
+        }
+        virtual Buffer *CreateAliasingBuffer(TransientMemoryHeap &, uint64_t, const Buffer::Descriptor &)
+        {
+            return nullptr;
+        }
+        virtual Image *CreateAliasingImage(TransientMemoryHeap &, uint64_t, const Image::Descriptor &)
+        {
+            return nullptr;
+        }
+        virtual bool SetTransientAliasingMode(TransientAliasingMode)
+        {
+            return false;
+        }
+        virtual TransientAliasingMode GetTransientAliasingMode() const
+        {
+            return TransientAliasingMode::OBJECT;
+        }
 
         // queue
         virtual Queue *GetQueue(QueueType type) = 0;

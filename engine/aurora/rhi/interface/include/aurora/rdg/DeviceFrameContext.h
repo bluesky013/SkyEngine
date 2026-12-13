@@ -112,6 +112,15 @@ namespace sky::aurora {
         virtual void SetEncodingWakeup(std::function<void()>)
         {
         }
+        // Dynamic GPU timestamp profiling toggle taking effect on the next frame slot.
+        virtual bool SetGpuProfilingEnabled(bool)
+        {
+            return false;
+        }
+        virtual bool IsGpuProfilingEnabled() const
+        {
+            return false;
+        }
     };
 
 } // namespace sky::aurora

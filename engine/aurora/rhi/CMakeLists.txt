@@ -23,6 +23,7 @@ if (SKY_BUILD_TEST)
             ${TEST_FILES}
         LIBS
             Aurora.RHI.Static
+            Aurora.FrameBackend.Static
             Aurora.Pipeline.Static
             3rdParty::googletest
     )

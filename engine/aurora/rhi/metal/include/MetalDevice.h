@@ -55,6 +55,14 @@ namespace sky::aurora {
         DeviceFrameContext *CreateFrameContext(const DeviceFrameContextInitInfo &info) override;
         DirectFrameContext *CreateDirectFrameContext(const DeviceFrameContextInitInfo &info) override;
 
+        TransientMemoryRequirements GetTransientBufferMemoryRequirements(const Buffer::Descriptor &desc) const override;
+        TransientMemoryRequirements GetTransientImageMemoryRequirements(const Image::Descriptor &desc) const override;
+        TransientMemoryHeap        *CreateTransientHeap(TransientHeapClass heapClass, uint64_t size, uint64_t alignment, uint32_t memoryTypeBits) override;
+        Buffer                     *CreateAliasingBuffer(TransientMemoryHeap &heap, uint64_t offset, const Buffer::Descriptor &desc) override;
+        Image                      *CreateAliasingImage(TransientMemoryHeap &heap, uint64_t offset, const Image::Descriptor &desc) override;
+        bool                        SetTransientAliasingMode(TransientAliasingMode mode) override;
+        TransientAliasingMode       GetTransientAliasingMode() const override;
+
         Queue       *GetQueue(QueueType type) override;
         CommandPool *CreateCommandPool(QueueType type) override;
 

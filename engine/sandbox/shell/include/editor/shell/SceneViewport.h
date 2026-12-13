@@ -4,10 +4,15 @@
 
 #pragma once
 
+#include <editor/core/profiler/FrameProfilerModel.h>
 #include <editor/core/viewport/ViewportController.h>
 #include <functional>
 #include <memory>
 #include <ui/widgets/Image.h>
+
+namespace sky::ui {
+    class UITextSystem;
+}
 
 namespace sky::editor {
     class SceneViewport final : public ui::Image {
@@ -21,6 +26,14 @@ namespace sky::editor {
         void                         OnPointerCancel(uint32_t pointerId) override;
         void                         OnPointerButtonConflict(uint32_t pointerId) override;
         bool                         WantsPointerCapture() const override;
+        void                         SetProfilerModel(const FrameProfilerModel *model) noexcept
+        {
+            profilerModel = model;
+        }
+        void                         SetTextSystem(ui::UITextSystem *text) noexcept
+        {
+            textSystem = text;
+        }
         std::function<void(Vector2)> extentChanged;
         std::function<bool()>        orbitHeld;
 
@@ -28,10 +41,13 @@ namespace sky::editor {
         void ArrangeChildren(const ui::UIRect &content) override;
 
     private:
+        void                                PaintProfilerHud(ui::UIPaintContext &paint) const;
         void                                SyncPickScale();
         float                               pickScale = 0;
         GizmoStyle                          Style() const;
         std::shared_ptr<ViewportController> controller;
+        const FrameProfilerModel           *profilerModel = nullptr;
+        ui::UITextSystem                   *textSystem    = nullptr;
         ui::UIRect                          contentRect;
         Vector2                             clickStart;
         float                               clickThreshold = 0;

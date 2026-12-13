@@ -2541,3 +2541,236 @@ TEST_F(D3D12FrameCompilerTest, ReadOnlyDepthCoSamplingAndClearImageSerialAndPara
         readback->UnMap();
     }
 }
+
+TEST_F(D3D12FrameCompilerTest, CustomPassCoexistsWithParallelRasterBatches)
+{
+    ResetContext(3, 2, 16);
+    const auto red   = ShaderOf(false);
+    const auto green = ShaderOf(true);
+    ASSERT_TRUE(red && green);
+
+    class NoOpCustomEncoder final : public FrameCustomPassEncoder {
+    public:
+        FrameOperationResult Encode(FrameCustomPassContext &) const noexcept override
+        {
+            return FrameOperationComplete{};
+        }
+    };
+
+    FrameGraphBuilder builder;
+    const auto        image = std::get<GraphImageHandle>(builder.Import(ImageOf()));
+    FrameCustomPass   custom;
+    custom.name         = "dx12.custom.boundary";
+    custom.profileLabel = "dx12.custom";
+    custom.encoder      = std::make_shared<NoOpCustomEncoder>();
+    custom.sideEffect   = true;
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Custom(std::move(custom))));
+
+    FrameRasterPass raster;
+    raster.color        = image;
+    raster.profileLabel = "dx12.parallel.raster";
+    for (uint32_t i = 0; i < 65; ++i)
+        raster.draws.push_back({i == 64 ? green : red, {}, {3, 1, 0, i}, {}});
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(raster))));
+    auto readback = Readback(builder, image);
+    auto graph    = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
+
+    const auto lease    = Begin();
+    auto       compiled = context->Compile(lease, graph);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
+    auto  plan    = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
+    auto &d3dPlan = static_cast<const D3D12CompiledFrame &>(*plan);
+    EXPECT_FALSE(d3dPlan.coordinatorOnly);
+    ASSERT_GE(d3dPlan.encoder->batches.size(), 3u);
+    uint32_t coordBatches    = 0;
+    uint32_t parallelBatches = 0;
+    for (const auto &batch : d3dPlan.encoder->batches) {
+        if (batch.coordinatorOnly)
+            ++coordBatches;
+        else
+            ++parallelBatches;
+    }
+    EXPECT_GE(coordBatches, 1u);
+    EXPECT_GE(parallelBatches, 2u);
+
+    auto dispatched = context->Dispatch(plan);
+    ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
+    const auto collect = [&](EncodingTicket ticket) -> FrameCollectResult {
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        auto       result   = context->TryCollect(ticket);
+        while (std::holds_alternative<FramePending>(result) && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(1ms);
+            result = context->TryCollect(ticket);
+        }
+        return result;
+    };
+    auto collected = collect(std::get<EncodingTicket>(dispatched));
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
+    auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
+    std::array<FrameCompletion, 1> completions;
+    {
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        size_t     got      = 0;
+        while (!got && std::chrono::steady_clock::now() < deadline) {
+            got = context->PollCompleted(completions);
+            if (!got)
+                std::this_thread::sleep_for(1ms);
+        }
+        ASSERT_EQ(got, 1u);
+    }
+    ASSERT_EQ(completions[0].status, FrameCompletionStatus::COMPLETE);
+    EXPECT_GE(completions[0].telemetry.encodeBatches, 3u);
+    EXPECT_FALSE(completions[0].telemetry.encodeSerialFallback);
+    EXPECT_EQ(completions[0].telemetry.customPasses, 1u);
+    EXPECT_EQ(completions[0].telemetry.rasterPasses, 1u);
+    EXPECT_EQ(completions[0].telemetry.drawCalls, 65u);
+
+    const auto *px = readback->Map();
+    ASSERT_TRUE(px);
+    EXPECT_EQ(px[0], 0u);
+    EXPECT_EQ(px[1], 255u);
+    EXPECT_EQ(px[2], 0u);
+    EXPECT_EQ(px[3], 255u);
+    readback->UnMap();
+}
+
+TEST_F(D3D12FrameCompilerTest, DynamicGpuProfilingToggleAndAllPassTypesTelemetry)
+{
+    DeviceFrameContextInitInfo ctxInfo{};
+    ctxInfo.inflightNum          = 2;
+    ctxInfo.parallelNum          = 2;
+    ctxInfo.deviceEpoch          = 101;
+    ctxInfo.maxRecordingsPerSlot = 8;
+    ctxInfo.gpuProfiling         = false;
+    context.reset(device->CreateFrameContext(ctxInfo));
+    ASSERT_TRUE(context);
+    EXPECT_FALSE(context->IsGpuProfilingEnabled());
+
+    const auto computeShader = ComputeShaderOf();
+    const auto drawShader    = ShaderOf(true);
+    ASSERT_TRUE(computeShader && drawShader);
+
+    class NoOpCustomEncoder final : public FrameCustomPassEncoder {
+    public:
+        FrameOperationResult Encode(FrameCustomPassContext &) const noexcept override
+        {
+            return FrameOperationComplete{};
+        }
+    };
+
+    const auto buildAllPasses = [&]() {
+        FrameGraphBuilder builder;
+        auto              dstBuf = StorageBufferOf();
+        auto              bufRb  = BufferOf(false, 256);
+        auto              rbBuf  = BufferOf(false, 256);
+        const auto        storH  = std::get<GraphBufferHandle>(builder.Import(dstBuf, CopyBufferState::COMMON, CopyBufferState::COMMON, false));
+        const auto        bufRbH = std::get<GraphBufferHandle>(builder.Import(bufRb, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
+        const auto        rbH    = std::get<GraphBufferHandle>(builder.Import(rbBuf, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
+        const auto        imgH   = std::get<GraphImageHandle>(builder.Import(ImageOf()));
+
+        ClearImagePass clearPass;
+        clearPass.image        = imgH;
+        clearPass.color        = ClearValue{0.f, 0.f, 1.f, 1.f};
+        clearPass.profileLabel = "prof.clear";
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.ClearImage(clearPass)));
+
+        FrameComputePass comp;
+        comp.shader       = computeShader;
+        comp.dispatch     = CmdDispatch{4, 1, 1};
+        comp.profileLabel = "prof.compute";
+        ComputeBindingDraft cb;
+        cb.buffers.push_back({0, 0, {storH, 0, 64}, 0, FrameAccessMode::WRITE});
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(SetComputeBindings(comp, std::move(cb))));
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Compute(std::move(comp))));
+
+        BufferCopyPass bufCopy{storH, bufRbH, 0, 0, 64};
+        bufCopy.profileLabel = "prof.bufcopy";
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy(bufCopy)));
+
+        FrameRasterPass raster;
+        raster.color        = imgH;
+        raster.load         = LoadOp::LOAD;
+        raster.profileLabel = "prof.raster";
+        raster.draws.push_back({drawShader, {}, {3, 1, 0, 0}, {}});
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(raster))));
+
+        FrameCustomPass custom;
+        custom.name         = "custom.noop";
+        custom.profileLabel = "prof.custom";
+        custom.encoder      = std::make_shared<NoOpCustomEncoder>();
+        custom.sideEffect   = true;
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Custom(std::move(custom))));
+
+        BufferImageCopy region{};
+        region.subRange.layers = 1;
+        region.imageExtent     = {8, 8, 1};
+        BufferImageCopyPass imgCopy{rbH, imgH, region, ImageCopyDirection::IMAGE_TO_BUFFER};
+        imgCopy.profileLabel = "prof.imgcopy";
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy(imgCopy)));
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export(GraphBufferExport{bufRbH, 0, 64})));
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export(GraphBufferExport{rbH, 0, 256})));
+        return std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
+    };
+
+    const auto run = [&](const std::shared_ptr<const FrozenFrameGraph> &graph) -> FrameCompletion {
+        const auto lease    = Begin();
+        auto       compiled = context->Compile(lease, graph);
+        EXPECT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled))
+            << (std::holds_alternative<FrameError>(compiled) ? std::get<FrameError>(compiled).message : "no-work");
+        if (!std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled))
+            return {};
+        auto plan       = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
+        auto dispatched = context->Dispatch(plan);
+        EXPECT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        auto       collected = context->TryCollect(std::get<EncodingTicket>(dispatched));
+        while (std::holds_alternative<FramePending>(collected) && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(1ms);
+            collected = context->TryCollect(std::get<EncodingTicket>(dispatched));
+        }
+        EXPECT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
+        auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
+        EXPECT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
+        std::array<FrameCompletion, 1> completed;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (context->PollCompleted(completed))
+                return completed[0];
+            std::this_thread::sleep_for(1ms);
+        }
+        ADD_FAILURE() << "Completion timed out";
+        return {};
+    };
+
+    const auto off1 = run(buildAllPasses());
+    ASSERT_EQ(off1.status, FrameCompletionStatus::COMPLETE);
+    EXPECT_TRUE(std::holds_alternative<std::monostate>(off1.gpuProfile));
+
+    ASSERT_TRUE(context->SetGpuProfilingEnabled(true));
+    EXPECT_TRUE(context->IsGpuProfilingEnabled());
+    const auto on = run(buildAllPasses());
+    ASSERT_EQ(on.status, FrameCompletionStatus::COMPLETE);
+    const auto *profile = std::get_if<FrameGpuProfile>(&on.gpuProfile);
+    ASSERT_NE(profile, nullptr);
+    EXPECT_TRUE(std::isfinite(profile->totalMilliseconds));
+    EXPECT_GE(profile->totalMilliseconds, 0.0);
+    for (const char *expectedLabel : {"prof.clear", "prof.bufcopy", "prof.compute", "prof.raster", "prof.custom", "prof.imgcopy"}) {
+        const auto found = std::ranges::find_if(profile->intervals, [&](const auto &i) { return i.label == expectedLabel; });
+        ASSERT_NE(found, profile->intervals.end()) << "Missing GPU interval: " << expectedLabel;
+        EXPECT_TRUE(std::isfinite(found->milliseconds));
+        EXPECT_GE(found->milliseconds, 0.0);
+    }
+    EXPECT_EQ(on.telemetry.rasterPasses, 1u);
+    EXPECT_EQ(on.telemetry.computePasses, 1u);
+    EXPECT_EQ(on.telemetry.copyPasses, 2u);
+    EXPECT_EQ(on.telemetry.clearPasses, 1u);
+    EXPECT_EQ(on.telemetry.customPasses, 1u);
+    EXPECT_GT(on.telemetry.barriers, 0u);
+    EXPECT_GT(on.telemetry.psoHits + on.telemetry.psoMisses, 0u);
+
+    ASSERT_TRUE(context->SetGpuProfilingEnabled(false));
+    EXPECT_FALSE(context->IsGpuProfilingEnabled());
+    const auto off2 = run(buildAllPasses());
+    ASSERT_EQ(off2.status, FrameCompletionStatus::COMPLETE);
+    EXPECT_TRUE(std::holds_alternative<std::monostate>(off2.gpuProfile));
+}

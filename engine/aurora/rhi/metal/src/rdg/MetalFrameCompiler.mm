@@ -645,7 +645,32 @@ namespace sky::aurora {
         plan->finalImageContents = semantic.finalImageContents;
         plan->encoder            = std::make_unique<MetalFrameEncoder>();
         MetalPassCompiler compiler(&device, data, bindings, *plan->encoder, epoch);
+        std::vector<uint8_t> aliasBufferHasPred(data.buffers.size(), 0), aliasImageHasPred(data.images.size(), 0);
+        std::vector<uint8_t> aliasBufferActivated(data.buffers.size(), 0), aliasImageActivated(data.images.size(), 0);
+        for (const auto &dep : bindings.heapAliasDependencies) {
+            if (dep.nextIsImage)
+                aliasImageHasPred[bindings.imageBacking[dep.nextResource]] = 1;
+            else
+                aliasBufferHasPred[bindings.bufferBacking[dep.nextResource]] = 1;
+        }
         for (auto index : semantic.livePasses) {
+            bool needAliasBarrier = false;
+            for (const auto &use : semantic.passResourceUses[index].buffers) {
+                const uint32_t phys = bindings.bufferBacking[use.range.buffer.index];
+                if (aliasBufferHasPred[phys] && !aliasBufferActivated[phys]) {
+                    aliasBufferActivated[phys] = 1;
+                    needAliasBarrier           = true;
+                }
+            }
+            for (const auto &use : semantic.passResourceUses[index].images) {
+                const uint32_t phys = bindings.imageBacking[use.image.index];
+                if (aliasImageHasPred[phys] && !aliasImageActivated[phys]) {
+                    aliasImageActivated[phys] = 1;
+                    needAliasBarrier          = true;
+                }
+            }
+            if (needAliasBarrier)
+                plan->encoder->steps.emplace_back(MetalAliasBarrierStep{});
             if (auto error = std::visit([&](const auto &pass) { return compiler.Compile(pass); }, data.passes[index]))
                 return *error;
         }
@@ -657,11 +682,25 @@ namespace sky::aurora {
 
     std::optional<FrameError> MetalFrameEncoder::Encode(MetalDevice &device, MetalCommandBuffer &buffer) const
     {
-        auto                     *command = &buffer;
+        auto                     *command     = &buffer;
         std::optional<FrameError> encodeError;
+        id<MTLEvent>              aliasEvent  = nil;
+        uint64_t                  eventSignal = 0;
         for (const auto &step : steps) {
             if (command->GetRecordingError().code != GpuErrorCode::NONE)
                 break;
+            if (std::holds_alternative<MetalAliasBarrierStep>(step)) {
+                auto       mtlDevice = (__bridge id<MTLDevice>)device.GetNativeDevice();
+                const auto native    = (__bridge id<MTLCommandBuffer>)command->GetNativeHandle();
+                if (!aliasEvent)
+                    aliasEvent = [mtlDevice newEvent];
+                if (aliasEvent && native) {
+                    const uint64_t value = ++eventSignal;
+                    [native encodeSignalEvent:aliasEvent value:value];
+                    [native encodeWaitForEvent:aliasEvent value:value];
+                }
+                continue;
+            }
             if (const auto *copy = std::get_if<MetalCopyBufferStep>(&step)) {
                 auto encoder = command->CreateBlitEncoder();
                 encoder->CopyBuffer(copy->source, copy->destination, copy->size, copy->sourceOffset, copy->destinationOffset);

@@ -53,6 +53,12 @@ namespace sky::aurora {
         return it == scenes.end() ? nullptr : *it;
     }
 
+    size_t FrozenCpuFrame::SceneEntityCount(SceneId id) const
+    {
+        const auto *scene = FindScene(id);
+        return scene ? scene->liveEntityCount : 0;
+    }
+
     FrozenBindResult FrozenCpuFrame::Bind(const SystemDesc &system) const
     {
         FrozenPrepareContext context(shared_from_this(), system);

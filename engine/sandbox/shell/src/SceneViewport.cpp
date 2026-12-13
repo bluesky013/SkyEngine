@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <editor/ui/UiDraw.h>
 #include <editor/ui/UiTheme.h>
 #include <ui/UIPaintContext.h>
 
@@ -92,6 +94,80 @@ namespace sky::editor {
                 }
             }
         }
+        paint.PopClip();
+        PaintProfilerHud(paint);
+    }
+    void SceneViewport::PaintProfilerHud(ui::UIPaintContext &paint) const
+    {
+        if (!controller || !controller->HasOverlay(ViewportOverlayFlagBit::PROFILER) || profilerModel == nullptr)
+            return;
+        const auto &theme = GetDefaultUiTheme();
+        const float pad   = theme.metrics.padX;
+        const float rowH  = theme.metrics.popupItemHeight;
+        const float hudW  = std::min(std::max(0.0f, contentRect.Width() - pad * 2.0f),
+                                     theme.metrics.fieldWidth + theme.metrics.buttonMinWidth);
+        constexpr int kHudRows = 7;
+        const float   hudH     = std::min(std::max(0.0f, contentRect.Height() - pad * 2.0f),
+                                          theme.metrics.cellPadding * 2.0f + rowH * kHudRows);
+        if (hudW <= pad * 2.0f || hudH <= rowH)
+            return;
+
+        const ui::UIRect hud{contentRect.left + pad, contentRect.top + pad, contentRect.left + pad + hudW, contentRect.top + pad + hudH};
+        paint.PushClip(contentRect);
+        uidraw::RoundedField(paint, hud, uidraw::WithAlpha(theme.colors.panel, 0.85f), theme.colors.border, theme.metrics.panelRadius);
+
+        float       y    = hud.top + theme.metrics.cellPadding;
+        const float left = hud.left + theme.metrics.cellPadding;
+        const float right = hud.right - theme.metrics.cellPadding;
+        const auto  line = [&](const std::string &text, uint32_t color) {
+            if (y + rowH > hud.bottom)
+                return;
+            uidraw::Text(paint, text, theme.fonts.small, {left, y, right, y + rowH}, color, textSystem);
+            y += rowH;
+        };
+
+        line("FrameGraph HUD", theme.colors.accentSoft);
+        if (!profilerModel->HasSamples()) {
+            line("Waiting for completed frames...", theme.colors.textMuted);
+            paint.PopClip();
+            return;
+        }
+        const FrameProfilerSample &s = profilerModel->Latest();
+        char                       buf[160];
+        if (s.gpuProfileAvailable) {
+            std::snprintf(buf, sizeof(buf), "FPS: %.1f | CPU: %.2f ms | GPU: %.2f ms",
+                          profilerModel->SmoothedFps(), profilerModel->SmoothedCpuMs(), profilerModel->SmoothedGpuMs());
+        } else {
+            std::snprintf(buf, sizeof(buf), "FPS: %.1f | CPU: %.2f ms | GPU: off",
+                          profilerModel->SmoothedFps(), profilerModel->SmoothedCpuMs());
+        }
+        line(buf, theme.colors.text);
+
+        std::snprintf(buf, sizeof(buf), "Passes: %u/%u (%u culled) | Draws: %u | Disp: %u",
+                      s.livePasses, s.totalPasses, s.culledPasses, s.drawCalls, s.computeDispatches);
+        line(buf, theme.colors.text);
+
+        std::snprintf(buf, sizeof(buf), "Workers: %u/%u | Tasks: %u | Batches: %u",
+                      s.prepareWorkers, s.encodeWorkers, s.encodeTasks, s.encodeBatches);
+        line(buf, theme.colors.textMuted);
+
+        const double savings = FrameProfilerModel::AliasingSavingsPercent(s.transientLogicalBytes, s.transientPhysicalBytes);
+        std::snprintf(buf, sizeof(buf), "Alias [%s]: %.2f/%.2f MB (Save %.1f%%)",
+                      s.aliasingMode == FrameAliasingMode::HEAP ? "Heap" : "Obj",
+                      static_cast<double>(s.transientPhysicalBytes) / (1024.0 * 1024.0),
+                      static_cast<double>(s.transientLogicalBytes) / (1024.0 * 1024.0),
+                      savings);
+        line(buf, theme.colors.text);
+
+        std::snprintf(buf, sizeof(buf), "Cache PSO:%.0f%% RP:%.0f%% FB:%.0f%%",
+                      FrameProfilerModel::CacheHitRatePercent(s.psoHits, s.psoMisses),
+                      FrameProfilerModel::CacheHitRatePercent(s.renderPassHits, s.renderPassMisses),
+                      FrameProfilerModel::CacheHitRatePercent(s.framebufferHits, s.framebufferMisses));
+        line(buf, theme.colors.textMuted);
+
+        std::snprintf(buf, sizeof(buf), "Barriers: %u | Uploads: %u pg / %u cp",
+                      s.barriers, s.uploadPages, s.uploadCopyPasses);
+        line(buf, theme.colors.textMuted);
         paint.PopClip();
     }
     ui::UIEventResult SceneViewport::OnPointerEvent(const ui::UIPointerEvent &event)

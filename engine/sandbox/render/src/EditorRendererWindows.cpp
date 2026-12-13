@@ -102,8 +102,12 @@ namespace sky::editor {
             return false;
         }
         RendererInitInfo init;
-        init.backend = api;
-        init.vulkan  = vulkan;
+        const auto [defaultPrepare, defaultEncode] = aurora::ResolveDefaultRendererWorkers();
+        init.prepareWorkers                        = prepareWorkersOverride.value_or(defaultPrepare);
+        init.encodeWorkers                         = encodeWorkersOverride.value_or(defaultEncode);
+        init.transientAliasingMode                 = aliasingModeOverride.value_or(aurora::TransientAliasingMode::HEAP);
+        init.backend                               = api;
+        init.vulkan                                = vulkan;
 #if SKY_ENABLE_GPU_VALIDATION
         init.enableValidation = true;
 #endif

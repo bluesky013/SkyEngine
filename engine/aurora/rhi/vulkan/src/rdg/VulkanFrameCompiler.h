@@ -68,6 +68,14 @@ namespace sky::aurora {
         EncodeFragment(const VulkanDeviceFunctions &, VkCommandBuffer, const VulkanRasterPassPlan &, const VulkanEncodeTask &) const noexcept = 0;
         std::optional<FrameError> encodeError;
         VkQueryPool               profilePool = VK_NULL_HANDLE;
+        // Dense query slot per logical pass (UINT32_MAX when unprofiled); always written in [0, queryCount).
+        std::vector<uint32_t>     profileQuerySlots;
+        uint32_t                  totalBarrierCount = 0;
+
+        uint32_t QuerySlot(uint32_t logicalPass) const noexcept
+        {
+            return logicalPass < profileQuerySlots.size() ? profileQuerySlots[logicalPass] : UINT32_MAX;
+        }
     };
     class VulkanCompiledFrame final : public BackendCompiledFrame {
     public:

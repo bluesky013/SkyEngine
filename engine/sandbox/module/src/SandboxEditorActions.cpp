@@ -231,6 +231,17 @@ namespace sky::editor {
                       .enabled     = [this]() { return shell.ActiveCommands().CanRedo() || viewportController->HasGesture(); },
                       .invoke      = [this]() { shell.ActiveCommands().RequestRedo(); },
                       .accelerator = "Ctrl+Y, Ctrl+Shift+Z"});
+        actions->Add({.id = "view.profiler", .label = "FrameGraph Profiler", .menu = EditorMenu::View, .order = 3, .invoke = [this]() {
+                          shell.SetPanelVisible("profiler", true);
+                      }});
+        actions->Add({.id        = "view.profiler_overlay",
+                      .label     = "Profiler Overlay",
+                      .menu      = EditorMenu::View,
+                      .submenu   = "Viewport",
+                      .order     = 30,
+                      .invoke    = [this]() { viewportController->ToggleOverlay(ViewportOverlayFlagBit::PROFILER); },
+                      .checkable = true,
+                      .checked   = [this]() { return viewportController->HasOverlay(ViewportOverlayFlagBit::PROFILER); }});
         actions->Add(
             {.id = "view.reset", .label = "Reset Layout", .menu = EditorMenu::View, .order = 5, .invoke = [this]() { shell.ResetLayout(); }});
         actions->Add({.id = "view.assets", .label = "Assets", .menu = EditorMenu::View, .order = 4, .invoke = [this]() {

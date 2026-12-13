@@ -45,7 +45,8 @@ namespace sky::aurora {
 
     bool D3D12Device::OnInit(const DeviceInit &init)
     {
-        transientPool = std::make_unique<FrameTransientPool>(*this, FrameTransientPoolLimits{.bytes = init.transientPoolBytes});
+        transientPool = std::make_unique<FrameTransientPool>(
+            *this, FrameTransientPoolLimits{.bytes = init.transientPoolBytes, .aliasingMode = init.transientAliasingMode});
         adapter       = instance.GetAdapter(0);
         if (!adapter) {
             LOG_E(TAG, "no adapter available");
@@ -89,7 +90,8 @@ namespace sky::aurora {
         capability.minStorageBufferOffsetAlignment = 4;
 
         // D3D12 NDC has +Y pointing up.
-        capability.clipSpaceYDown = false;
+        capability.clipSpaceYDown              = false;
+        capability.supportsTransientHeapAliasing = allocator != nullptr && device != nullptr;
 
         D3D12_FEATURE_DATA_ARCHITECTURE arch = {};
         if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &arch, sizeof(arch)))) {
@@ -263,6 +265,173 @@ namespace sky::aurora {
             return nullptr;
         }
         return swc;
+    }
+
+    namespace {
+        class D3D12TransientHeap final : public TransientMemoryHeap {
+        public:
+            D3D12TransientHeap(D3D12Device &dev, TransientHeapClass cls, ComPtr<D3D12MA::Allocation> alloc, uint64_t sz, uint64_t align)
+                : device(dev), heapClass(cls), allocation(std::move(alloc)), size(sz), alignment(align)
+            {
+            }
+            ~D3D12TransientHeap() override
+            {
+                allocation.Reset();
+            }
+            Device *GetDevice() const noexcept override
+            {
+                return &device;
+            }
+            TransientHeapClass GetHeapClass() const noexcept override
+            {
+                return heapClass;
+            }
+            uint64_t GetSize() const noexcept override
+            {
+                return size;
+            }
+            uint64_t GetAlignment() const noexcept override
+            {
+                return alignment;
+            }
+            uint32_t GetMemoryTypeBits() const noexcept override
+            {
+                return 0;
+            }
+            D3D12MA::Allocation *GetAllocation() const noexcept
+            {
+                return allocation.Get();
+            }
+
+        private:
+            D3D12Device                &device;
+            TransientHeapClass          heapClass;
+            ComPtr<D3D12MA::Allocation> allocation;
+            uint64_t                    size      = 0;
+            uint64_t                    alignment = 0;
+        };
+    } // namespace
+
+    TransientMemoryRequirements D3D12Device::GetTransientBufferMemoryRequirements(const Buffer::Descriptor &desc) const
+    {
+        if (!capability.supportsTransientHeapAliasing || desc.memory != MemoryType::GPU_ONLY || !desc.size)
+            return {};
+        D3D12_RESOURCE_DESC resDesc{};
+        resDesc.Dimension        = D3D12_RESOURCE_DIMENSION_BUFFER;
+        resDesc.Alignment        = 0;
+        resDesc.Width            = desc.size;
+        resDesc.Height           = 1;
+        resDesc.DepthOrArraySize = 1;
+        resDesc.MipLevels        = 1;
+        resDesc.Format           = DXGI_FORMAT_UNKNOWN;
+        resDesc.SampleDesc       = {1, 0};
+        resDesc.Layout           = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        resDesc.Flags            = FromBufferUsageFlags(desc.usage);
+        const auto info          = device->GetResourceAllocationInfo(0, 1, &resDesc);
+        if (info.SizeInBytes == UINT64_MAX || !info.SizeInBytes)
+            return {};
+        return {info.SizeInBytes, std::max<uint64_t>(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, info.Alignment), 0, true};
+    }
+
+    TransientMemoryRequirements D3D12Device::GetTransientImageMemoryRequirements(const Image::Descriptor &desc) const
+    {
+        if (!capability.supportsTransientHeapAliasing || desc.memory != MemoryType::GPU_ONLY ||
+            desc.usage.TestBit(ImageUsageFlagBit::TRANSIENT))
+            return {};
+        const DXGI_FORMAT dxgiFormat = FromPixelFormat(desc.format);
+        if (dxgiFormat == DXGI_FORMAT_UNKNOWN)
+            return {};
+        D3D12_RESOURCE_DESC resDesc{};
+        resDesc.Dimension        = FromImageType(desc.imageType);
+        resDesc.Alignment        = 0;
+        resDesc.Width            = desc.extent.width;
+        resDesc.Height           = desc.extent.height;
+        resDesc.DepthOrArraySize = static_cast<UINT16>(desc.imageType == ImageType::IMAGE_3D ? desc.extent.depth : desc.arrayLayers);
+        resDesc.MipLevels        = static_cast<UINT16>(desc.mipLevels);
+        resDesc.Format = desc.format == PixelFormat::D32 && desc.usage.TestBit(ImageUsageFlagBit::SAMPLED) ? DXGI_FORMAT_R32_TYPELESS : dxgiFormat;
+        resDesc.SampleDesc       = {static_cast<UINT>(desc.samples), 0};
+        resDesc.Layout           = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        resDesc.Flags            = FromImageUsageFlags(desc.usage);
+        const auto info          = device->GetResourceAllocationInfo(0, 1, &resDesc);
+        if (info.SizeInBytes == UINT64_MAX || !info.SizeInBytes)
+            return {};
+        const uint64_t minAlign = desc.samples != SampleCount::X1 ? D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT
+                                                                  : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+        return {info.SizeInBytes, std::max<uint64_t>(minAlign, info.Alignment), 0, true};
+    }
+
+    TransientMemoryHeap *
+    D3D12Device::CreateTransientHeap(TransientHeapClass heapClass, uint64_t size, uint64_t alignment, uint32_t)
+    {
+        if (!capability.supportsTransientHeapAliasing || !size)
+            return nullptr;
+        const uint64_t minAlign = heapClass == TransientHeapClass::TEXTURE_MSAA ? D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT
+                                                                                : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+        const uint64_t align    = std::max<uint64_t>(alignment, minAlign);
+        const uint64_t alignedSize = ((size + align - 1) / align) * align;
+
+        D3D12_HEAP_FLAGS heapFlags = D3D12_HEAP_FLAG_ALLOW_ALL_BUFFERS_AND_TEXTURES;
+        if (allocator->GetD3D12Options().ResourceHeapTier == D3D12_RESOURCE_HEAP_TIER_1) {
+            switch (heapClass) {
+            case TransientHeapClass::BUFFER: heapFlags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS; break;
+            case TransientHeapClass::TEXTURE_NON_RT: heapFlags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES; break;
+            case TransientHeapClass::TEXTURE_RT_DS:
+            case TransientHeapClass::TEXTURE_MSAA: heapFlags = D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES; break;
+            default: return nullptr;
+            }
+        }
+
+        D3D12MA::ALLOCATION_DESC allocDesc{};
+        allocDesc.Flags          = D3D12MA::ALLOCATION_FLAG_COMMITTED;
+        allocDesc.HeapType       = D3D12_HEAP_TYPE_DEFAULT;
+        allocDesc.ExtraHeapFlags = heapFlags;
+        D3D12_RESOURCE_ALLOCATION_INFO allocInfo{alignedSize, align};
+
+        D3D12MA::Allocation *rawAlloc = nullptr;
+        const HRESULT        hr       = allocator->AllocateMemory(&allocDesc, &allocInfo, &rawAlloc);
+        if (FAILED(hr) || !rawAlloc) {
+            LOG_E(TAG, "D3D12MA::AllocateMemory for transient heap failed: 0x%08x", static_cast<unsigned>(hr));
+            return nullptr;
+        }
+        ComPtr<D3D12MA::Allocation> ownedAlloc;
+        ownedAlloc.Attach(rawAlloc);
+        return new D3D12TransientHeap(*this, heapClass, std::move(ownedAlloc), alignedSize, align);
+    }
+
+    Buffer *D3D12Device::CreateAliasingBuffer(TransientMemoryHeap &heap, uint64_t offset, const Buffer::Descriptor &desc)
+    {
+        if (heap.GetDevice() != this)
+            return nullptr;
+        auto &dxHeap = static_cast<D3D12TransientHeap &>(heap);
+        auto *buf    = new D3D12Buffer(*this);
+        if (!buf->InitAliased(heap, dxHeap.GetAllocation(), offset, desc)) {
+            delete buf;
+            return nullptr;
+        }
+        return buf;
+    }
+
+    Image *D3D12Device::CreateAliasingImage(TransientMemoryHeap &heap, uint64_t offset, const Image::Descriptor &desc)
+    {
+        if (heap.GetDevice() != this)
+            return nullptr;
+        auto &dxHeap = static_cast<D3D12TransientHeap &>(heap);
+        auto *img    = new D3D12Image(*this);
+        if (!img->InitAliased(heap, dxHeap.GetAllocation(), offset, desc)) {
+            delete img;
+            return nullptr;
+        }
+        return img;
+    }
+
+    bool D3D12Device::SetTransientAliasingMode(TransientAliasingMode mode)
+    {
+        return transientPool && transientPool->SetAliasingMode(mode);
+    }
+
+    TransientAliasingMode D3D12Device::GetTransientAliasingMode() const
+    {
+        return transientPool ? transientPool->GetAliasingMode() : TransientAliasingMode::OBJECT;
     }
 
     IDXGIFactory4 *D3D12Device::GetDXGIFactory() const

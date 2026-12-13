@@ -110,7 +110,8 @@ namespace sky::aurora {
 
     bool MetalDevice::OnInit(const DeviceInit &init)
     {
-        transientPool = std::make_unique<FrameTransientPool>(*this, FrameTransientPoolLimits{.bytes = init.transientPoolBytes});
+        transientPool = std::make_unique<FrameTransientPool>(
+            *this, FrameTransientPoolLimits{.bytes = init.transientPoolBytes, .aliasingMode = init.transientAliasingMode});
 
         auto *device = (__bridge id<MTLDevice>)instance.GetNativeDevice();
         if (device == nil) {
@@ -158,6 +159,8 @@ namespace sky::aurora {
         capability.minStorageBufferOffsetAlignment = 16u;
 
         if (mtlDevice != nil) {
+            if (@available(macOS 10.15, iOS 13.0, *))
+                capability.supportsTransientHeapAliasing = true;
             // object/mesh pipeline requires Apple7 (A15) / Mac2 class GPUs
             feature.meshShader = [mtlDevice supportsFamily:MTLGPUFamilyApple7] || [mtlDevice supportsFamily:MTLGPUFamilyMac2];
             // framebuffer fetch (programmable blending input) is an Apple-GPU feature
@@ -342,6 +345,160 @@ namespace sky::aurora {
     DirectFrameContext *MetalDevice::CreateDirectFrameContext(const DeviceFrameContextInitInfo &info)
     {
         return CreateRingDirectFrameContext(this, info);
+    }
+
+    namespace {
+        class MetalTransientHeap final : public TransientMemoryHeap {
+        public:
+            MetalTransientHeap(MetalDevice &dev, TransientHeapClass cls, void *mtlHeapPtr, uint64_t sz, uint64_t align)
+                : device(dev), heapClass(cls), heap(mtlHeapPtr), size(sz), alignment(align)
+            {
+            }
+            ~MetalTransientHeap() override
+            {
+                if (heap != nullptr) {
+                    (void)(__bridge_transfer id<MTLHeap>)heap;
+                    heap = nullptr;
+                }
+            }
+            Device *GetDevice() const noexcept override
+            {
+                return &device;
+            }
+            TransientHeapClass GetHeapClass() const noexcept override
+            {
+                return heapClass;
+            }
+            uint64_t GetSize() const noexcept override
+            {
+                return size;
+            }
+            uint64_t GetAlignment() const noexcept override
+            {
+                return alignment;
+            }
+            uint32_t GetMemoryTypeBits() const noexcept override
+            {
+                return 0;
+            }
+            void *GetNativeHeap() const noexcept
+            {
+                return heap;
+            }
+
+        private:
+            MetalDevice       &device;
+            TransientHeapClass heapClass;
+            void              *heap      = nullptr;
+            uint64_t           size      = 0;
+            uint64_t           alignment = 0;
+        };
+    } // namespace
+
+    TransientMemoryRequirements MetalDevice::GetTransientBufferMemoryRequirements(const Buffer::Descriptor &desc) const
+    {
+        if (!capability.supportsTransientHeapAliasing || desc.memory != MemoryType::GPU_ONLY || !desc.size)
+            return {};
+        auto *mtlDevice = (__bridge id<MTLDevice>)metalDevice;
+        if (mtlDevice == nil)
+            return {};
+        if (@available(macOS 10.15, iOS 13.0, *)) {
+            const MTLResourceOptions options = MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeTracked;
+            const MTLSizeAndAlign    sa      = [mtlDevice heapBufferSizeAndAlignWithLength:desc.size options:options];
+            if (!sa.size)
+                return {};
+            return {sa.size, std::max<uint64_t>(1, sa.align), 0, true};
+        }
+        return {};
+    }
+
+    TransientMemoryRequirements MetalDevice::GetTransientImageMemoryRequirements(const Image::Descriptor &desc) const
+    {
+        if (!capability.supportsTransientHeapAliasing || desc.memory != MemoryType::GPU_ONLY ||
+            desc.usage.TestBit(ImageUsageFlagBit::TRANSIENT))
+            return {};
+        auto *mtlDevice = (__bridge id<MTLDevice>)metalDevice;
+        if (mtlDevice == nil || !SupportsMetalPixelFormat(mtlDevice, desc.format))
+            return {};
+        if (@available(macOS 10.15, iOS 13.0, *)) {
+            auto *textureDesc              = [[MTLTextureDescriptor alloc] init];
+            textureDesc.textureType        = ToMetalTextureType(desc);
+            textureDesc.pixelFormat        = ToMetalPixelFormat(desc.format);
+            textureDesc.width              = desc.extent.width;
+            textureDesc.height             = desc.extent.height;
+            textureDesc.depth              = desc.extent.depth;
+            textureDesc.mipmapLevelCount   = desc.mipLevels;
+            textureDesc.arrayLength        = desc.arrayLayers;
+            textureDesc.sampleCount        = ToMetalSampleCount(desc.samples);
+            textureDesc.storageMode        = MTLStorageModePrivate;
+            textureDesc.hazardTrackingMode = MTLHazardTrackingModeTracked;
+            textureDesc.usage              = ToMetalTextureUsage(desc.usage);
+            const MTLSizeAndAlign sa       = [mtlDevice heapTextureSizeAndAlignWithDescriptor:textureDesc];
+            if (!sa.size)
+                return {};
+            return {sa.size, std::max<uint64_t>(1, sa.align), 0, true};
+        }
+        return {};
+    }
+
+    TransientMemoryHeap *
+    MetalDevice::CreateTransientHeap(TransientHeapClass heapClass, uint64_t size, uint64_t alignment, uint32_t)
+    {
+        if (!capability.supportsTransientHeapAliasing || !size)
+            return nullptr;
+        auto *mtlDevice = (__bridge id<MTLDevice>)metalDevice;
+        if (mtlDevice == nil)
+            return nullptr;
+        if (@available(macOS 10.15, iOS 13.0, *)) {
+            auto *heapDesc              = [[MTLHeapDescriptor alloc] init];
+            heapDesc.type               = MTLHeapTypePlacement;
+            heapDesc.storageMode        = MTLStorageModePrivate;
+            heapDesc.hazardTrackingMode = MTLHazardTrackingModeTracked;
+            heapDesc.size               = size;
+            id<MTLHeap> mtlHeap         = [mtlDevice newHeapWithDescriptor:heapDesc];
+            if (mtlHeap == nil) {
+                LOG_E(TAG, "Metal newHeapWithDescriptor failed for size=%llu", size);
+                return nullptr;
+            }
+            return new MetalTransientHeap(*this, heapClass, (__bridge_retained void *)mtlHeap, [mtlHeap size], std::max<uint64_t>(alignment, 1));
+        }
+        return nullptr;
+    }
+
+    Buffer *MetalDevice::CreateAliasingBuffer(TransientMemoryHeap &heap, uint64_t offset, const Buffer::Descriptor &desc)
+    {
+        if (heap.GetDevice() != this)
+            return nullptr;
+        auto &mtlHeap = static_cast<MetalTransientHeap &>(heap);
+        auto *buf     = new MetalBuffer(*this);
+        if (!buf->InitAliased(heap, mtlHeap.GetNativeHeap(), offset, desc)) {
+            delete buf;
+            return nullptr;
+        }
+        return buf;
+    }
+
+    Image *MetalDevice::CreateAliasingImage(TransientMemoryHeap &heap, uint64_t offset, const Image::Descriptor &desc)
+    {
+        if (heap.GetDevice() != this)
+            return nullptr;
+        auto &mtlHeap = static_cast<MetalTransientHeap &>(heap);
+        auto *img     = new MetalImage(*this);
+        if (!img->InitAliased(heap, mtlHeap.GetNativeHeap(), offset, desc)) {
+            delete img;
+            return nullptr;
+        }
+        return img;
+    }
+
+    bool MetalDevice::SetTransientAliasingMode(TransientAliasingMode mode)
+    {
+        return transientPool && transientPool->SetAliasingMode(mode);
+    }
+
+    TransientAliasingMode MetalDevice::GetTransientAliasingMode() const
+    {
+        return transientPool ? transientPool->GetAliasingMode() : TransientAliasingMode::OBJECT;
     }
 
 } // namespace sky::aurora

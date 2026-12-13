@@ -166,6 +166,7 @@ namespace sky::aurora {
         BufferImageCopy    region;
         ImageCopyDirection direction  = ImageCopyDirection::BUFFER_TO_IMAGE;
         bool               sideEffect = false;
+        std::string        profileLabel;
     };
     struct RasterBufferRange {
         GraphBufferHandle buffer;
@@ -398,6 +399,7 @@ namespace sky::aurora {
         std::variant<CmdDispatch, ComputeIndirectDispatch> dispatch = CmdDispatch{};
         FrameBindingGroups                                 groups;
         bool                                               sideEffect = false;
+        std::string                                        profileLabel;
     };
 
     class FrameCustomPassEncoder;
@@ -419,6 +421,7 @@ namespace sky::aurora {
         std::vector<FrameBufferBinding>               buffers;
         std::vector<FrameImageBinding>                images;
         bool                                          sideEffect = false;
+        std::string                                   profileLabel;
     };
     using FrameGraphPass = std::variant<BufferCopyPass, BufferImageCopyPass, FrameRasterPass, FrameComputePass, FrameCustomPass, ClearImagePass>;
 

@@ -82,8 +82,14 @@ namespace sky::aurora {
         std::vector<Image *>                          images;
         std::vector<Buffer *>                         buffers;
     };
-    using MetalStep =
-        std::variant<MetalCopyBufferStep, MetalCopyImageStep, MetalSampledDepthCopyStep, MetalRasterStep, MetalComputeStep, MetalCustomStep>;
+    struct MetalAliasBarrierStep {};
+    using MetalStep = std::variant<MetalCopyBufferStep,
+                                   MetalCopyImageStep,
+                                   MetalSampledDepthCopyStep,
+                                   MetalRasterStep,
+                                   MetalComputeStep,
+                                   MetalCustomStep,
+                                   MetalAliasBarrierStep>;
 
     class MetalFrameEncoder final {
     public:

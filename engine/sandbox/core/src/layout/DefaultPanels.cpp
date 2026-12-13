@@ -17,6 +17,7 @@ namespace sky::editor {
         registry.Register(PanelInfo{"outputlog", "Output Log", 240.f, 120.f, nullptr});
         registry.Register(PanelInfo{"console", "Console", 240.f, 120.f, nullptr});
         registry.Register(PanelInfo{"assets", "Assets", 240.f, 160.f, nullptr});
+        registry.Register(PanelInfo{"profiler", "FrameGraph Profiler", 300.f, 220.f, nullptr});
     }
 
 } // namespace sky::editor

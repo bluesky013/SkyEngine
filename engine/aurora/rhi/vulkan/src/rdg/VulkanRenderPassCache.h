@@ -39,6 +39,10 @@ namespace sky::aurora {
         {
             cache.Clear();
         }
+        auto GetStats() const noexcept
+        {
+            return cache.GetStats();
+        }
 
     private:
         VulkanDevice                                                                                           &device;

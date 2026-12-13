@@ -22,6 +22,7 @@ namespace sky::aurora {
             (void)(__bridge_transfer id<MTLBuffer>)buffer;
             buffer = nullptr;
         }
+        owningHeap = {};
     }
 
     bool MetalBuffer::Init(const Descriptor &desc)
@@ -54,6 +55,31 @@ namespace sky::aurora {
 #endif
 
         return true;
+    }
+
+    bool MetalBuffer::InitAliased(TransientMemoryHeap &heap, void *mtlHeapPtr, uint64_t offset, const Descriptor &desc)
+    {
+        if (desc.size == 0 || mtlHeapPtr == nullptr) {
+            LOG_E(TAG, "invalid aliased Metal buffer size or heap");
+            return false;
+        }
+        if (@available(macOS 10.15, iOS 13.0, *)) {
+            auto *mtlHeap      = (__bridge id<MTLHeap>)mtlHeapPtr;
+            auto  options      = MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeTracked;
+            auto *nativeBuffer = [mtlHeap newBufferWithLength:desc.size options:options offset:offset];
+            if (nativeBuffer == nil) {
+                LOG_E(TAG, "MTLHeap newBufferWithLength failed, size=%llu offset=%llu", desc.size, offset);
+                return false;
+            }
+            buffer     = (__bridge_retained void *)nativeBuffer;
+            owningHeap = &heap;
+            descriptor = desc;
+#if SKY_ENABLE_RESOURCE_NAME
+            descriptor.name = nullptr;
+#endif
+            return true;
+        }
+        return false;
     }
 
     const Device *MetalBuffer::GetDevice() const noexcept

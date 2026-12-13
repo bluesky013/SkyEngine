@@ -407,9 +407,7 @@ namespace sky::aurora {
                 plan->resources               = std::move(std::get<FrameResourceBindings>(allocated));
                 plan->livePasses              = analysis.livePasses;
                 plan->finalImageContents      = analysis.finalImageContents;
-                plan->coordinatorOnly         = std::any_of(analysis.livePasses.begin(), analysis.livePasses.end(), [&](uint32_t index) {
-                    return std::holds_alternative<FrameCustomPass>(data.passes[index]);
-                });
+                plan->coordinatorOnly         = false;
                 plan->encoder                 = std::make_unique<D3D12FrameEncoder>();
                 encoder                       = plan->encoder.get();
                 encoder->requiresDepthResolve = depthResolve;
@@ -527,8 +525,76 @@ namespace sky::aurora {
                 imageOwners.resize(images.size());
                 for (auto i : analysis.usedImages)
                     imageOwners[i].assign(imageStates[i].size(), UINT32_MAX);
+                aliasBufferPreds.assign(buffers.size(), {});
+                aliasImagePreds.assign(images.size(), {});
+                aliasBufferActivated.assign(buffers.size(), 0);
+                aliasImageActivated.assign(images.size(), 0);
+                for (const auto &dep : plan->resources.heapAliasDependencies) {
+                    const uint32_t prevPhys = dep.prevIsImage ? plan->resources.imageBacking[dep.prevResource]
+                                                              : plan->resources.bufferBacking[dep.prevResource];
+                    const uint32_t nextPhys = dep.nextIsImage ? plan->resources.imageBacking[dep.nextResource]
+                                                              : plan->resources.bufferBacking[dep.nextResource];
+                    if (dep.nextIsImage)
+                        aliasImagePreds[nextPhys].push_back({dep.prevIsImage, prevPhys});
+                    else
+                        aliasBufferPreds[nextPhys].push_back({dep.prevIsImage, prevPhys});
+                }
 
                 return {};
+            }
+            void ActivateAliasedBuffer(uint32_t physical, std::vector<D3D12_RESOURCE_BARRIER> &out)
+            {
+                if (physical >= aliasBufferActivated.size() || aliasBufferActivated[physical])
+                    return;
+                const bool hasPreds = !aliasBufferPreds[physical].empty();
+                const bool aliased  = physical < plan->resources.bufferHeapAliased.size() && plan->resources.bufferHeapAliased[physical];
+                if (!hasPreds && !aliased)
+                    return;
+                aliasBufferActivated[physical] = 1;
+                ID3D12Resource *after          = buffers[physical]->GetNativeHandle();
+                if (hasPreds) {
+                    for (const auto &pred : aliasBufferPreds[physical]) {
+                        D3D12_RESOURCE_BARRIER barrier{};
+                        barrier.Type                     = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+                        barrier.Aliasing.pResourceBefore = pred.isImage ? images[pred.physical]->GetNativeHandle()
+                                                                        : buffers[pred.physical]->GetNativeHandle();
+                        barrier.Aliasing.pResourceAfter  = after;
+                        out.push_back(barrier);
+                    }
+                } else {
+                    D3D12_RESOURCE_BARRIER barrier{};
+                    barrier.Type                     = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+                    barrier.Aliasing.pResourceBefore = nullptr;
+                    barrier.Aliasing.pResourceAfter  = after;
+                    out.push_back(barrier);
+                }
+            }
+            void ActivateAliasedImage(uint32_t physical, std::vector<D3D12_RESOURCE_BARRIER> &out)
+            {
+                if (physical >= aliasImageActivated.size() || aliasImageActivated[physical])
+                    return;
+                const bool hasPreds = !aliasImagePreds[physical].empty();
+                const bool aliased  = physical < plan->resources.imageHeapAliased.size() && plan->resources.imageHeapAliased[physical];
+                if (!hasPreds && !aliased)
+                    return;
+                aliasImageActivated[physical] = 1;
+                ID3D12Resource *after         = images[physical]->GetNativeHandle();
+                if (hasPreds) {
+                    for (const auto &pred : aliasImagePreds[physical]) {
+                        D3D12_RESOURCE_BARRIER barrier{};
+                        barrier.Type                     = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+                        barrier.Aliasing.pResourceBefore = pred.isImage ? images[pred.physical]->GetNativeHandle()
+                                                                        : buffers[pred.physical]->GetNativeHandle();
+                        barrier.Aliasing.pResourceAfter  = after;
+                        out.push_back(barrier);
+                    }
+                } else {
+                    D3D12_RESOURCE_BARRIER barrier{};
+                    barrier.Type                     = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+                    barrier.Aliasing.pResourceBefore = nullptr;
+                    barrier.Aliasing.pResourceAfter  = after;
+                    out.push_back(barrier);
+                }
             }
             static void Access(uint32_t                             logical,
                                uint32_t                             physical,
@@ -564,9 +630,12 @@ namespace sky::aurora {
                                std::vector<D3D12_RESOURCE_BARRIER> &out,
                                std::vector<D3D12_RESOURCE_BARRIER> *aliasingOut = nullptr)
             {
-                if (heaps[i] == D3D12_HEAP_TYPE_DEFAULT)
-                    Access(i, plan->resources.bufferBacking[i], buffers[i]->GetNativeHandle(), bufferStates, bufferOwners, target, out,
+                if (heaps[i] == D3D12_HEAP_TYPE_DEFAULT) {
+                    const auto physical = plan->resources.bufferBacking[i];
+                    ActivateAliasedBuffer(physical, aliasingOut ? *aliasingOut : out);
+                    Access(i, physical, buffers[i]->GetNativeHandle(), bufferStates, bufferOwners, target, out,
                            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, aliasingOut);
+                }
             }
             void ImageBarrier(uint32_t                             i,
                               D3D12_RESOURCE_STATES                target,
@@ -575,7 +644,8 @@ namespace sky::aurora {
                               std::vector<D3D12_RESOURCE_BARRIER> *aliasingOut = nullptr)
             {
                 const auto physical = plan->resources.imageBacking[i];
-                const auto mips     = data.images[i].descriptor.mipLevels;
+                ActivateAliasedImage(physical, aliasingOut ? *aliasingOut : out);
+                const auto mips = data.images[i].descriptor.mipLevels;
                 for (uint32_t layer = range.baseLayer; layer < range.baseLayer + range.layers; ++layer)
                     for (uint32_t mip = range.baseLevel; mip < range.baseLevel + range.levels; ++mip) {
                         const auto subresource = layer * mips + mip;
@@ -648,6 +718,7 @@ namespace sky::aurora {
             {
                 D3D12EncodeTask task;
                 task.logicalPass = index;
+                task.profileCopy = !copy.profileLabel.empty();
 
                 const auto bi = copy.buffer.index, im = copy.image.index;
                 const bool upload = copy.direction == ImageCopyDirection::BUFFER_TO_IMAGE;
@@ -717,6 +788,7 @@ namespace sky::aurora {
             {
                 D3D12EncodeTask task;
                 task.logicalPass = index;
+                task.profileCopy = !compute.profileLabel.empty();
                 if (const auto error = PrepareInputs(index, task))
                     return *error;
                 auto resolved = ResolveCompute(device, context, lease, compute, buffers, images, *encoder, bindingGroups);
@@ -731,6 +803,7 @@ namespace sky::aurora {
             {
                 D3D12EncodeTask task;
                 task.logicalPass = index;
+                task.profileCopy = !custom.profileLabel.empty();
 
                 D3D12CustomStep step;
                 step.encoder = custom.encoder;
@@ -916,8 +989,12 @@ namespace sky::aurora {
                         }
                 }
                 for (const auto &[key, read] : imageReads) {
-                    const auto mips = data.images[read.logical].descriptor.mipLevels;
-                    ImageBarrier(read.logical, read.state, task.before, {key.second % mips, 1, key.second / mips, 1}, &task.beforeAliasing);
+                    const auto          mips = data.images[read.logical].descriptor.mipLevels;
+                    const ImageSubRange sub{key.second % mips, 1, key.second / mips, 1};
+                    if (read.state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+                        ImageWriteBarrier(read.logical, read.state, task, sub, true);
+                    else
+                        ImageBarrier(read.logical, read.state, task.before, sub, &task.beforeAliasing);
                 }
                 return {};
             }
@@ -1144,49 +1221,114 @@ namespace sky::aurora {
                 const auto totalTasks       = static_cast<uint32_t>(encoder->tasks.size());
                 const auto workers          = context.GetParallelWorkerCount();
                 const auto maxRecordings    = context.GetMaxRecordings();
-                const auto taskWeight       = [](const D3D12EncodeTask &task) noexcept -> uint32_t {
+                const auto taskWeight = [](const D3D12EncodeTask &task) noexcept -> uint32_t {
                     if (const auto *raster = std::get_if<D3D12RasterFragment>(&task.operation))
                         return std::max<uint32_t>(1u, raster->drawCount);
                     if (std::holds_alternative<D3D12ComputeStep>(task.operation))
                         return 2u;
                     return 1u;
                 };
-                uint64_t totalWeight = 0;
-                for (const auto &t : encoder->tasks)
-                    totalWeight += taskWeight(t);
-                const uint32_t maxBatches =
-                    (workers <= 1 || plan->coordinatorOnly || maxRecordings <= 1 || totalTasks <= 1 || totalWeight < kMinDrawsPerParallelChunk)
-                        ? 1u
-                        : std::min<uint32_t>({totalTasks, maxRecordings, workers * 2});
-                if (maxBatches <= 1) {
-                    encoder->batches.push_back({0, totalTasks});
+                uint64_t totalParallelWeight = 0;
+                uint32_t customTaskCount     = 0;
+                for (const auto &t : encoder->tasks) {
+                    if (std::holds_alternative<D3D12CustomStep>(t.operation))
+                        ++customTaskCount;
+                    else
+                        totalParallelWeight += taskWeight(t);
+                }
+                const uint32_t nonCustomTasks = totalTasks - customTaskCount;
+                const bool     allowParallel =
+                    workers > 1 && maxRecordings > 1 && nonCustomTasks > 1 && totalParallelWeight >= kMinDrawsPerParallelChunk &&
+                    customTaskCount + 2 <= maxRecordings;
+                if (!allowParallel) {
+                    encoder->batches.push_back({0, totalTasks, true});
+                    plan->coordinatorOnly = customTaskCount > 0;
                 } else {
-                    uint32_t cursor           = 0;
-                    uint64_t remainingWeight  = totalWeight;
-                    uint32_t remainingBatches = maxBatches;
-                    while (cursor < totalTasks) {
-                        const uint32_t start = cursor;
-                        if (remainingBatches <= 1) {
-                            encoder->batches.push_back({start, totalTasks - start});
-                            break;
+                    const uint32_t maxParallelBatches =
+                        std::min<uint32_t>({nonCustomTasks, maxRecordings - customTaskCount, workers * 2});
+                    // Partition tasks at custom-pass boundaries so custom passes stay sequential on coordinator
+                    // while surrounding raster/compute segments balance across encode workers.
+                    struct Segment {
+                        uint32_t start    = 0;
+                        uint32_t count    = 0;
+                        bool     isCustom = false;
+                        uint64_t weight   = 0;
+                    };
+                    std::vector<Segment> segments;
+                    for (uint32_t i = 0; i < totalTasks;) {
+                        if (std::holds_alternative<D3D12CustomStep>(encoder->tasks[i].operation)) {
+                            segments.push_back({i, 1, true, 0});
+                            ++i;
+                            continue;
                         }
-                        const uint64_t target = (remainingWeight + remainingBatches - 1) / remainingBatches;
+                        const uint32_t start  = i;
                         uint64_t       weight = 0;
-                        while (cursor < totalTasks) {
-                            const uint32_t w          = taskWeight(encoder->tasks[cursor]);
-                            const uint32_t tasksAfter = totalTasks - (cursor + 1);
-                            if (cursor > start && weight >= target)
-                                break;
-                            if (cursor > start && weight + w > target && (weight + w - target) > (target - weight))
-                                break;
-                            weight += w;
-                            ++cursor;
-                            if (tasksAfter == remainingBatches - 1)
-                                break;
+                        while (i < totalTasks && !std::holds_alternative<D3D12CustomStep>(encoder->tasks[i].operation)) {
+                            weight += taskWeight(encoder->tasks[i]);
+                            ++i;
                         }
-                        encoder->batches.push_back({start, cursor - start});
-                        remainingWeight -= weight;
-                        --remainingBatches;
+                        segments.push_back({start, i - start, false, weight});
+                    }
+                    uint32_t parallelSegCount = 0;
+                    for (const auto &seg : segments)
+                        if (!seg.isCustom)
+                            ++parallelSegCount;
+                    uint32_t remainingParallelBudget = maxParallelBatches;
+                    uint64_t remainingParallelWeight = totalParallelWeight;
+                    uint32_t remainingParallelSegs   = parallelSegCount;
+                    for (const auto &seg : segments) {
+                        if (seg.isCustom) {
+                            encoder->batches.push_back({seg.start, seg.count, true});
+                            continue;
+                        }
+                        --remainingParallelSegs;
+                        const uint32_t minForRest = remainingParallelSegs;
+                        const uint32_t avail      = remainingParallelBudget > minForRest ? remainingParallelBudget - minForRest : 1u;
+                        uint32_t       segBatches = 1u;
+                        if (remainingParallelWeight > 0) {
+                            segBatches = static_cast<uint32_t>(
+                                std::max<uint64_t>(1u, (seg.weight * remainingParallelBudget + remainingParallelWeight - 1) / remainingParallelWeight));
+                        }
+                        segBatches = std::clamp<uint32_t>(segBatches, 1u, std::min<uint32_t>(seg.count, avail));
+                        uint32_t cursor       = seg.start;
+                        const uint32_t segEnd = seg.start + seg.count;
+                        uint64_t segRemWeight = seg.weight;
+                        uint32_t segRemBatch  = segBatches;
+                        while (cursor < segEnd) {
+                            const uint32_t start = cursor;
+                            if (segRemBatch <= 1) {
+                                encoder->batches.push_back({start, segEnd - start, false});
+                                break;
+                            }
+                            const uint64_t target = (segRemWeight + segRemBatch - 1) / segRemBatch;
+                            uint64_t       weight = 0;
+                            while (cursor < segEnd) {
+                                const uint32_t w          = taskWeight(encoder->tasks[cursor]);
+                                const uint32_t tasksAfter = segEnd - (cursor + 1);
+                                if (cursor > start && weight >= target)
+                                    break;
+                                if (cursor > start && weight + w > target && (weight + w - target) > (target - weight))
+                                    break;
+                                weight += w;
+                                ++cursor;
+                                if (tasksAfter == segRemBatch - 1)
+                                    break;
+                            }
+                            encoder->batches.push_back({start, cursor - start, false});
+                            segRemWeight -= weight;
+                            --segRemBatch;
+                        }
+                        remainingParallelBudget = remainingParallelBudget > segBatches ? remainingParallelBudget - segBatches : 0u;
+                        remainingParallelWeight = remainingParallelWeight > seg.weight ? remainingParallelWeight - seg.weight : 0u;
+                    }
+                    uint32_t parallelBatchCount = 0;
+                    for (const auto &b : encoder->batches)
+                        if (!b.coordinatorOnly)
+                            ++parallelBatchCount;
+                    if (parallelBatchCount <= 1) {
+                        encoder->batches.clear();
+                        encoder->batches.push_back({0, totalTasks, true});
+                        plan->coordinatorOnly = customTaskCount > 0;
                     }
                 }
                 plan->graph = std::move(graph);
@@ -1213,6 +1355,12 @@ namespace sky::aurora {
             std::vector<std::vector<bool>>                  imageReady;
             std::vector<uint32_t>                           bufferOwners;
             std::vector<std::vector<uint32_t>>              imageOwners;
+            struct AliasPred {
+                bool     isImage  = false;
+                uint32_t physical = 0;
+            };
+            std::vector<std::vector<AliasPred>> aliasBufferPreds, aliasImagePreds;
+            std::vector<uint8_t>                aliasBufferActivated, aliasImageActivated;
         };
     } // namespace
     D3D12CompileResult D3D12FrameCompiler::Compile(std::shared_ptr<const FrozenFrameGraph> graph)
@@ -1431,6 +1579,19 @@ namespace sky::aurora {
         D3D12CommandListState listState;
         for (uint32_t i = batch.firstTask; i < batch.firstTask + batch.taskCount; ++i)
             (void)EncodeD3D12Task(*this, fn, nullptr, command, i, extended, listState);
+    }
+
+    std::optional<FrameError> D3D12FrameEncoder::EncodeCoordinatorBatch(const D3D12Functions       &fn,
+                                                                        D3D12CommandBuffer         &rhi,
+                                                                        ID3D12GraphicsCommandList  *command,
+                                                                        ID3D12GraphicsCommandList1 *extended,
+                                                                        const D3D12RecordBatch     &batch) const noexcept
+    {
+        D3D12CommandListState listState;
+        for (uint32_t i = batch.firstTask; i < batch.firstTask + batch.taskCount; ++i)
+            if (auto error = EncodeD3D12Task(*this, fn, &rhi, command, i, extended, listState))
+                return error;
+        return {};
     }
 
     std::optional<FrameError> D3D12FrameEncoder::EncodeSerial(const D3D12Functions       &fn,

@@ -12,6 +12,7 @@
 #include <editor/core/layout/PanelRegistry.h>
 #include <editor/core/log/LogService.h>
 #include <editor/core/play/PlaySession.h>
+#include <editor/core/profiler/FrameProfilerModel.h>
 #include <editor/core/property/EditorPropertySource.h>
 #include <editor/core/property/PropertyModel.h>
 #include <editor/core/selection/SelectionService.h>
@@ -75,6 +76,7 @@ namespace sky::editor {
         void SetSelection(SelectionService *selection);
         void SetLogService(LogService *log);
         void SetCommandController(CommandController *console);
+        void SetProfilerModel(FrameProfilerModel *model);
         // Optional: the object the Inspector renders. Null shows an empty state.
         void SetInspectorModel(PropertyModel *model);
 
@@ -344,6 +346,7 @@ namespace sky::editor {
         SelectionService                                     *selection         = nullptr;
         LogService                                           *logService        = nullptr;
         CommandController                                    *commandController = nullptr;
+        FrameProfilerModel                                   *profilerModel     = nullptr;
         PropertyModel                                        *inspectorModel    = nullptr;
         IEditorPropertySource                                *propertySource    = nullptr;
         float                                                 uiScale           = 1.0f;

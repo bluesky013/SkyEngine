@@ -69,6 +69,7 @@ namespace sky::aurora {
         } else if (owned && image != VK_NULL_HANDLE) {
             device.GetDeviceFn().vkDestroyImage(device.GetNativeHandle(), image, nullptr);
         }
+        owningHeap = {};
     }
 
     VkResult VulkanImage::GetOrCreateView(const VulkanImageViewKey &key, VkImageView &outView)
@@ -167,6 +168,54 @@ namespace sky::aurora {
         }
 #endif
 
+        owned                = true;
+        const auto viewUsage = ImageUsageFlagBit::SAMPLED | ImageUsageFlagBit::STORAGE | ImageUsageFlagBit::RENDER_TARGET |
+                               ImageUsageFlagBit::DEPTH_STENCIL | ImageUsageFlagBit::INPUT_ATTACHMENT;
+        if (!(desc.usage & viewUsage))
+            return true;
+        return CreateDefaultView(desc);
+    }
+
+    bool VulkanImage::InitAliased(TransientMemoryHeap &heap, VmaAllocation heapAllocation, uint64_t offset, const Descriptor &desc)
+    {
+        descriptor = desc;
+#if SKY_ENABLE_RESOURCE_NAME
+        descriptor.name = nullptr;
+#endif
+        pixelFormat = desc.format;
+        vkFormat    = FromPixelFormat(desc.format);
+        if (vkFormat == VK_FORMAT_UNDEFINED || heapAllocation == VK_NULL_HANDLE) {
+            LOG_E(TAG, "invalid aliased image format or heap allocation");
+            return false;
+        }
+
+        VkImageCreateInfo imageCI = {};
+        imageCI.sType             = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        imageCI.flags             = VK_IMAGE_CREATE_ALIAS_BIT;
+        imageCI.imageType         = FromImageType(desc.imageType);
+        imageCI.format            = vkFormat;
+        imageCI.extent.width      = desc.extent.width;
+        imageCI.extent.height     = desc.extent.height;
+        imageCI.extent.depth      = desc.extent.depth;
+        imageCI.mipLevels         = desc.mipLevels;
+        imageCI.arrayLayers       = desc.arrayLayers;
+        imageCI.samples           = FromSampleCount(desc.samples);
+        imageCI.tiling            = VK_IMAGE_TILING_OPTIMAL;
+        imageCI.usage             = FromImageUsageFlags(desc.usage);
+        imageCI.sharingMode       = VK_SHARING_MODE_EXCLUSIVE;
+        imageCI.initialLayout     = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (desc.viewUsage & ImageViewUsageFlagBit::CUBE_MAP_COMPATIBLE) {
+            imageCI.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+        }
+
+        const VkResult res = vmaCreateAliasingImage2(device.GetAllocator(), heapAllocation, offset, &imageCI, &image);
+        if (res != VK_SUCCESS) {
+            LOG_E(TAG, "vmaCreateAliasingImage2 failed: %d", res);
+            return false;
+        }
+
+        owningHeap           = &heap;
+        allocation           = VK_NULL_HANDLE;
         owned                = true;
         const auto viewUsage = ImageUsageFlagBit::SAMPLED | ImageUsageFlagBit::STORAGE | ImageUsageFlagBit::RENDER_TARGET |
                                ImageUsageFlagBit::DEPTH_STENCIL | ImageUsageFlagBit::INPUT_ATTACHMENT;

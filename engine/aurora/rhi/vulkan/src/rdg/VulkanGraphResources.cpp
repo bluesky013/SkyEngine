@@ -79,21 +79,23 @@ namespace sky::aurora {
     }
     void VulkanBarriers::Encode(const VulkanDeviceFunctions &fn, VkCommandBuffer command) const noexcept
     {
-        if (buffers.empty() && images.empty())
+        if (memory.empty() && buffers.empty() && images.empty())
             return;
         VkDependencyInfo info{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        info.memoryBarrierCount       = static_cast<uint32_t>(memory.size());
+        info.pMemoryBarriers          = memory.data();
         info.bufferMemoryBarrierCount = static_cast<uint32_t>(buffers.size());
         info.pBufferMemoryBarriers    = buffers.data();
         info.imageMemoryBarrierCount  = static_cast<uint32_t>(images.size());
         info.pImageMemoryBarriers     = images.data();
         fn.vkCmdPipelineBarrier2(command, &info);
     }
-    void VulkanTransferStep::Encode(const VulkanDeviceFunctions &fn, VkCommandBuffer command, VkQueryPool pool) const noexcept
+    void VulkanTransferStep::Encode(const VulkanDeviceFunctions &fn, VkCommandBuffer command, VkQueryPool pool, uint32_t querySlot) const noexcept
     {
         before.Encode(fn, command);
-        const bool profiled = pool && profilePass != UINT32_MAX;
+        const bool profiled = pool && querySlot != UINT32_MAX;
         if (profiled)
-            fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, 2 + 2 * profilePass);
+            fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, querySlot);
         if (!image)
             fn.vkCmdCopyBuffer(command, source, destination, 1, &bufferRegion);
         else if (source)
@@ -101,7 +103,7 @@ namespace sky::aurora {
         else
             fn.vkCmdCopyImageToBuffer(command, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, destination, 1, &imageRegion);
         if (profiled)
-            fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, 3 + 2 * profilePass);
+            fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, querySlot + 1);
     }
     std::optional<FrameError> VulkanGraphResources::Resolve(const FrameGraphAnalysis &analysis)
     {
@@ -142,6 +144,18 @@ namespace sky::aurora {
         bufferStates.resize(data.buffers.size());
         images.resize(data.images.size());
         imageStates.resize(data.images.size());
+        aliasBufferPreds.assign(data.buffers.size(), {});
+        aliasImagePreds.assign(data.images.size(), {});
+        aliasBufferActivated.assign(data.buffers.size(), 0);
+        aliasImageActivated.assign(data.images.size(), 0);
+        for (const auto &dep : bindings.heapAliasDependencies) {
+            const uint32_t prevPhys = dep.prevIsImage ? bindings.imageBacking[dep.prevResource] : bindings.bufferBacking[dep.prevResource];
+            const uint32_t nextPhys = dep.nextIsImage ? bindings.imageBacking[dep.nextResource] : bindings.bufferBacking[dep.nextResource];
+            if (dep.nextIsImage)
+                aliasImagePreds[nextPhys].push_back({dep.prevIsImage, prevPhys});
+            else
+                aliasBufferPreds[nextPhys].push_back({dep.prevIsImage, prevPhys});
+        }
         for (auto i : analysis.usedBuffers) {
             const auto &input = data.buffers[i];
             if (!bindings.buffers[i] || bindings.buffers[i]->GetDevice() != &device || bindings.buffers[i]->GetSize() != input.size)
@@ -192,15 +206,80 @@ namespace sky::aurora {
         }
         return {};
     }
+    VulkanResourceAccess VulkanGraphResources::ActivateAliasedBuffer(uint32_t index, VulkanBarriers &out)
+    {
+        index = bindings.bufferBacking[index];
+        if (aliasBufferActivated[index] || aliasBufferPreds[index].empty())
+            return {};
+        aliasBufferActivated[index] = 1;
+        VkPipelineStageFlags2 srcStage  = VK_PIPELINE_STAGE_2_NONE;
+        VkAccessFlags2        srcAccess = VK_ACCESS_2_NONE;
+        for (const auto &pred : aliasBufferPreds[index]) {
+            if (pred.isImage) {
+                for (const auto state : imageStates[pred.physical]) {
+                    const auto acc = ImageAccess(state);
+                    srcStage |= acc.stage;
+                    srcAccess |= acc.access;
+                }
+            } else {
+                srcStage |= bufferStates[pred.physical].stage;
+                srcAccess |= bufferStates[pred.physical].access;
+            }
+        }
+        if (srcStage == VK_PIPELINE_STAGE_2_NONE) {
+            srcStage  = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            srcAccess = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+        }
+        VkMemoryBarrier2 mem{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        mem.srcStageMask  = srcStage;
+        mem.srcAccessMask = srcAccess;
+        mem.dstStageMask  = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        mem.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+        out.memory.push_back(mem);
+        return {srcStage, srcAccess};
+    }
+    VulkanResourceAccess VulkanGraphResources::ActivateAliasedImage(uint32_t index, VulkanBarriers &out)
+    {
+        index = bindings.imageBacking[index];
+        if (aliasImageActivated[index] || aliasImagePreds[index].empty())
+            return {};
+        aliasImageActivated[index] = 1;
+        VkPipelineStageFlags2 srcStage  = VK_PIPELINE_STAGE_2_NONE;
+        VkAccessFlags2        srcAccess = VK_ACCESS_2_NONE;
+        for (const auto &pred : aliasImagePreds[index]) {
+            if (pred.isImage) {
+                for (const auto state : imageStates[pred.physical]) {
+                    const auto acc = ImageAccess(state);
+                    srcStage |= acc.stage;
+                    srcAccess |= acc.access;
+                }
+            } else {
+                srcStage |= bufferStates[pred.physical].stage;
+                srcAccess |= bufferStates[pred.physical].access;
+            }
+        }
+        if (srcStage == VK_PIPELINE_STAGE_2_NONE) {
+            srcStage  = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            srcAccess = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+        }
+        VkMemoryBarrier2 mem{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        mem.srcStageMask  = srcStage;
+        mem.srcAccessMask = srcAccess;
+        mem.dstStageMask  = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        mem.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+        out.memory.push_back(mem);
+        return {srcStage, srcAccess};
+    }
     void VulkanGraphResources::BufferBarrier(
         uint32_t index, CopyBufferState target, VulkanBarriers &out, VkPipelineStageFlags2 stages, VkAccessFlags2 access)
     {
-        index                       = bindings.bufferBacking[index];
-        const auto             from = bufferStates[index];
-        const auto             to   = BufferAccess(target);
+        const auto             aliasSrc = ActivateAliasedBuffer(index, out);
+        index                           = bindings.bufferBacking[index];
+        const auto             from     = bufferStates[index];
+        const auto             to       = BufferAccess(target);
         VkBufferMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
-        barrier.srcStageMask        = from.stage;
-        barrier.srcAccessMask       = from.access;
+        barrier.srcStageMask        = from.stage | aliasSrc.stage;
+        barrier.srcAccessMask       = from.access | aliasSrc.access;
         barrier.dstStageMask        = stages ? stages : to.stage;
         barrier.dstAccessMask       = access ? access : to.access;
         barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -211,9 +290,10 @@ namespace sky::aurora {
     }
     void VulkanGraphResources::ImageBarrier(uint32_t index, ImageLayout target, VulkanBarriers &out, const ImageSubRange &range)
     {
-        index              = bindings.imageBacking[index];
-        const auto &desc   = images[index]->GetDescriptor();
-        auto       &states = imageStates[index];
+        const auto  aliasSrc = ActivateAliasedImage(index, out);
+        index                = bindings.imageBacking[index];
+        const auto &desc     = images[index]->GetDescriptor();
+        auto       &states   = imageStates[index];
         for (uint32_t layer = range.baseLayer; layer < range.baseLayer + range.layers; ++layer) {
             for (uint32_t mip = range.baseLevel; mip < range.baseLevel + range.levels;) {
                 const auto old   = states[layer * desc.mipLevels + mip];
@@ -224,8 +304,8 @@ namespace sky::aurora {
                     continue;
                 const auto            from = ImageAccess(old), to = ImageAccess(target);
                 VkImageMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-                barrier.srcStageMask        = from.stage;
-                barrier.srcAccessMask       = from.access;
+                barrier.srcStageMask        = from.stage | aliasSrc.stage;
+                barrier.srcAccessMask       = from.access | aliasSrc.access;
                 barrier.dstStageMask        = to.stage;
                 barrier.dstAccessMask       = to.access;
                 barrier.oldLayout           = FromImageLayout(old);
@@ -712,9 +792,12 @@ namespace sky::aurora {
             step.images.push_back(images[use.image.index]);
         return step;
     }
-    void VulkanComputeStep::Encode(const VulkanDeviceFunctions &fn, VkCommandBuffer command) const noexcept
+    void VulkanComputeStep::Encode(const VulkanDeviceFunctions &fn, VkCommandBuffer command, VkQueryPool pool, uint32_t querySlot) const noexcept
     {
         before.Encode(fn, command);
+        const bool profiled = pool && querySlot != UINT32_MAX;
+        if (profiled)
+            fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, querySlot);
         fn.vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->GetNativeHandle());
         for (const auto &set : sets)
             fn.vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, layout, set.set, 1, &set.descriptor,
@@ -723,12 +806,24 @@ namespace sky::aurora {
             fn.vkCmdDispatchIndirect(command, indirect, indirectOffset);
         else
             fn.vkCmdDispatch(command, groupsX, groupsY, groupsZ);
+        if (profiled)
+            fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, querySlot + 1);
     }
-    FrameOperationResult VulkanCustomStep::Encode(const VulkanDeviceFunctions &fn, VkCommandBuffer command, CommandBuffer &rhi) const noexcept
+    FrameOperationResult VulkanCustomStep::Encode(const VulkanDeviceFunctions &fn,
+                                                  VkCommandBuffer              command,
+                                                  CommandBuffer               &rhi,
+                                                  VkQueryPool                  pool,
+                                                  uint32_t                     querySlot) const noexcept
     {
         before.Encode(fn, command);
+        const bool profiled = pool && querySlot != UINT32_MAX;
+        if (profiled)
+            fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, querySlot);
         FrameCustomPassContext context{rhi, std::span<Image *const>(images), std::span<Buffer *const>(buffers)};
-        return encoder->Encode(context);
+        auto                   result = encoder->Encode(context);
+        if (profiled)
+            fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, querySlot + 1);
+        return result;
     }
     void EncodeVulkanDraws(const VulkanDeviceFunctions &fn, VkCommandBuffer command, VkExtent2D extent, std::span<const VulkanDraw> draws) noexcept
     {

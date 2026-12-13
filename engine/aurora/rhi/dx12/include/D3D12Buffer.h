@@ -6,6 +6,7 @@
 
 #include <aurora/rdg/FrameExecutionTypes.h>
 #include <aurora/rhi/Buffer.h>
+#include <aurora/rhi/Device.h>
 #include <aurora/rhi/ShaderReflection.h>
 
 #include <D3D12MemAlloc.h>
@@ -26,6 +27,7 @@ namespace sky::aurora {
         ~D3D12Buffer() override;
 
         bool    Init(const Descriptor &desc);
+        bool    InitAliased(TransientMemoryHeap &heap, D3D12MA::Allocation *heapAllocation, uint64_t offset, const Descriptor &desc);
         HRESULT GetCreateResult() const noexcept
         {
             return createResult;
@@ -64,6 +66,7 @@ namespace sky::aurora {
         Descriptor                  descriptor;
         ComPtr<ID3D12Resource>      resource;
         ComPtr<D3D12MA::Allocation> allocation;
+        TransientMemoryHeapPtr      owningHeap;
         uint64_t                    size = 0;
     };
 

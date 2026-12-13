@@ -22,6 +22,8 @@ namespace sky::aurora {
         FrameDispatchResult  Dispatch(std::unique_ptr<BackendCompiledFrame> &) override;
         FrameCollectResult   TryCollect(const EncodingTicket &) override;
         FrameOperationResult Cancel(const EncodingTicket &) override;
+        bool                 SetGpuProfilingEnabled(bool enabled) override;
+        bool                 IsGpuProfilingEnabled() const override;
 
         AURORA_VULKAN_FRAME_API std::variant<FrameError, VkDescriptorSet>
                                 AllocateDescriptorSet(const DeviceFrameLease &, const Shader &, uint32_t set);

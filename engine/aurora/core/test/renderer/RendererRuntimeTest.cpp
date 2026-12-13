@@ -7368,3 +7368,84 @@ TEST_P(RendererRuntimeTest, TsaaNativeConservativeXyPerformance)
     RecordProperty("native_xy_output", directory.string());
     Stop();
 }
+
+TEST_P(RendererRuntimeTest, MultiWorkerTelemetryAdaptivePrepareAndDynamicToggles)
+{
+    const auto rendererInfo = renderer->GetInfo();
+    EXPECT_EQ(rendererInfo.prepareWorkers, 3u);
+    EXPECT_EQ(rendererInfo.encodeWorkers, 3u);
+    EXPECT_EQ(rendererInfo.transientAliasingMode, TransientAliasingMode::HEAP);
+    EXPECT_FALSE(renderer->IsGpuProfilingEnabled());
+
+    // Submit scene + 200 light entities so adaptive rowsPerChunk (clamp(200/6, 64, 512) = 64) splits PrepareLights into > 1 parallel chunks!
+    auto setup = Scene();
+    for (uint32_t i = 0; i < 200; ++i) {
+        RenderEntityId eid{i + 1, 1};
+        setup->commands.push_back(CreateRenderEntity{{scene, eid}, RenderIdentityMatrix(), {}, std::nullopt, nullptr, RenderLightDesc{}});
+    }
+    const uint64_t seq1 = setup->sequence;
+    Submit(std::move(setup));
+    ASSERT_TRUE(Until([&] {
+        return std::ranges::any_of(events, [&](const auto &e) {
+            const auto *c = std::get_if<FrameCompleted>(&e);
+            return c && c->sequence == seq1;
+        });
+    }));
+
+    const auto findCompleted = [&](uint64_t targetSeq) -> const FrameCompleted * {
+        for (const auto &e : events) {
+            if (const auto *c = std::get_if<FrameCompleted>(&e); c && c->sequence == targetSeq)
+                return c;
+        }
+        return nullptr;
+    };
+
+    const auto *c1 = findCompleted(seq1);
+    ASSERT_NE(c1, nullptr);
+    EXPECT_NE(c1->submissionSerial, 0u);
+    EXPECT_TRUE(std::holds_alternative<std::monostate>(c1->gpuProfile));
+    EXPECT_EQ(c1->telemetry.prepareWorkers, 3u);
+    EXPECT_EQ(c1->telemetry.encodeWorkers, 3u);
+    EXPECT_GT(c1->telemetry.prepareChunks, 1u);
+    EXPECT_FALSE(c1->telemetry.prepareSerialFallback);
+    EXPECT_EQ(c1->telemetry.aliasingMode, TransientAliasingMode::HEAP);
+    EXPECT_GT(c1->telemetry.livePasses, 0u);
+    EXPECT_GE(c1->telemetry.totalCpuMs, 0.0);
+
+    // Dynamically enable GPU profiling and switch transient aliasing to OBJECT without restarting the renderer.
+    ASSERT_TRUE(renderer->SetGpuProfilingEnabled(true));
+    EXPECT_TRUE(renderer->IsGpuProfilingEnabled());
+    ASSERT_TRUE(renderer->SetTransientAliasingMode(TransientAliasingMode::OBJECT));
+    EXPECT_EQ(renderer->GetTransientAliasingMode(), TransientAliasingMode::OBJECT);
+    EXPECT_FALSE(renderer->SetTransientAliasingMode(TransientAliasingMode::END));
+
+    auto           frame2 = Packet();
+    const uint64_t seq2   = frame2->sequence;
+    Submit(std::move(frame2));
+    ASSERT_TRUE(Until([&] { return findCompleted(seq2) != nullptr; }));
+
+    const auto *c2 = findCompleted(seq2);
+    ASSERT_NE(c2, nullptr);
+    EXPECT_EQ(c2->telemetry.aliasingMode, TransientAliasingMode::OBJECT);
+    EXPECT_EQ(renderer->GetInfo().transientAliasingMode, TransientAliasingMode::OBJECT);
+    const auto *profile2 = std::get_if<FrameGpuProfile>(&c2->gpuProfile);
+    ASSERT_NE(profile2, nullptr);
+    EXPECT_TRUE(std::isfinite(profile2->totalMilliseconds));
+    EXPECT_GE(profile2->totalMilliseconds, 0.0);
+    EXPECT_FALSE(profile2->intervals.empty());
+
+    // Dynamically disable GPU profiling and switch back to HEAP mode.
+    ASSERT_TRUE(renderer->SetGpuProfilingEnabled(false));
+    ASSERT_TRUE(renderer->SetTransientAliasingMode(TransientAliasingMode::HEAP));
+    auto           frame3 = Packet();
+    const uint64_t seq3   = frame3->sequence;
+    Submit(std::move(frame3));
+    ASSERT_TRUE(Until([&] { return findCompleted(seq3) != nullptr; }));
+
+    const auto *c3 = findCompleted(seq3);
+    ASSERT_NE(c3, nullptr);
+    EXPECT_TRUE(std::holds_alternative<std::monostate>(c3->gpuProfile));
+    EXPECT_EQ(c3->telemetry.aliasingMode, TransientAliasingMode::HEAP);
+    EXPECT_EQ(renderer->GetInfo().transientAliasingMode, TransientAliasingMode::HEAP);
+    Stop();
+}

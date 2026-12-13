@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <aurora/rhi/Device.h>
 #include <aurora/rhi/Image.h>
 #include <mutex>
 #include <utility>
@@ -31,6 +32,7 @@ namespace sky::aurora {
         ~VulkanImage() override;
 
         bool Init(const Descriptor &desc);
+        bool InitAliased(TransientMemoryHeap &heap, VmaAllocation heapAllocation, uint64_t offset, const Descriptor &desc);
 
         // Adopt an externally-owned image (e.g. swapchain image). Not destroyed on cleanup.
         void InitFromSwapChain(VkImage swapImage, VkFormat fmt, PixelFormat pixFmt, const Extent3D &ext);
@@ -88,6 +90,7 @@ namespace sky::aurora {
         mutable std::mutex                                   viewCacheMutex;
         std::vector<std::pair<VulkanImageViewKey, VkImageView>> cachedViews;
         VmaAllocation                                        allocation = VK_NULL_HANDLE;
+        TransientMemoryHeapPtr                               owningHeap;
         VkFormat      vkFormat    = VK_FORMAT_UNDEFINED;
         PixelFormat   pixelFormat = PixelFormat::UNDEFINED;
         bool          owned       = true;

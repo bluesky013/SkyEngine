@@ -379,6 +379,9 @@ namespace sky::aurora {
             auto       copied = builder.Copy(BufferCopyPass{stagingHandle, handle, slice.offset, 0, slice.size});
             if (const auto *error = std::get_if<FrameError>(&copied))
                 return *error;
+            ++uploadPagesCount;
+            ++uploadCopyCount;
+            uploadBytesTotal += bytes.size();
             const uint64_t newRemaining = pageSize - slice.size;
             const uint64_t oldRemaining = activeUploadPage ? (activeUploadPage->capacity - activeUploadPage->gpuOffset) : 0;
             if (!activeUploadPage || newRemaining >= oldRemaining)
@@ -395,7 +398,9 @@ namespace sky::aurora {
             auto copied = builder.Copy(BufferCopyPass{stagingHandle, activeUploadPage->gpuBuffer, slice.offset, alignedGpuOffset, slice.size});
             if (const auto *error = std::get_if<FrameError>(&copied))
                 return *error;
+            ++uploadCopyCount;
         }
+        uploadBytesTotal += bytes.size();
         activeUploadPage->stagingBuffer  = stagingHandle;
         activeUploadPage->stagingRaw     = slice.buffer.Get();
         activeUploadPage->gpuOffset      = alignedGpuOffset + slice.size;

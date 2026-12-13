@@ -11,6 +11,7 @@
 #include <editor/core/selection/SelectionService.h>
 #include <editor/core/viewport/IViewportPicker.h>
 #include <editor/core/viewport/TransformGizmo.h>
+#include <editor/core/viewport/Viewport.h>
 #include <memory>
 #include <optional>
 
@@ -34,6 +35,25 @@ namespace sky::editor {
         bool      IsLocal() const;
         void      ToggleSnap();
         bool      IsSnapping() const;
+        ViewportOverlayFlags GetOverlays() const noexcept
+        {
+            return overlays;
+        }
+        bool HasOverlay(ViewportOverlayFlagBit flag) const noexcept
+        {
+            return overlays.TestBit(flag);
+        }
+        void SetOverlay(ViewportOverlayFlagBit flag, bool enabled) noexcept
+        {
+            if (enabled)
+                overlays |= flag;
+            else
+                overlays &= ~ViewportOverlayFlags(flag);
+        }
+        void ToggleOverlay(ViewportOverlayFlagBit flag) noexcept
+        {
+            SetOverlay(flag, !HasOverlay(flag));
+        }
         void      SetVisualProvider(std::shared_ptr<const IGizmoVisualProvider> provider);
         bool      BuildGeometry(Vector2 extent, const GizmoStyle &style, GizmoGeometry &geometry);
         bool      BeginDrag(GizmoHandle handle, Vector2 pointer, Vector2 extent, const GizmoStyle &style);
@@ -95,7 +115,8 @@ namespace sky::editor {
         std::weak_ptr<void>                         dragLifetime;
         SceneTransformState                         dragState;
         std::shared_ptr<const IGizmoVisualProvider> visualProvider;
-        GizmoTool                                   tool    = GizmoTool::TRANSLATE;
+        GizmoTool                                   tool     = GizmoTool::TRANSLATE;
+        ViewportOverlayFlags                        overlays = ViewportOverlayFlagBit::GIZMO | ViewportOverlayFlagBit::GRID;
         bool                                        editing = true, local = false, snapping = false;
         bool                                        dragging       = false;
         bool                                        releasePending = false;

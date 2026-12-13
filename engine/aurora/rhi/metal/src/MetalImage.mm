@@ -32,6 +32,7 @@ namespace sky::aurora {
             (void)(__bridge_transfer id<MTLTexture>)texture;
         }
         texture = nullptr;
+        owningHeap = {};
     }
 
     MetalImage *MetalImage::CreateView(uint32_t baseMip, uint32_t mipCount, uint32_t baseLayer, uint32_t layerCount, bool arrayView)
@@ -141,6 +142,54 @@ namespace sky::aurora {
 #endif
 
         return true;
+    }
+
+    bool MetalImage::InitAliased(TransientMemoryHeap &heap, void *mtlHeapPtr, uint64_t offset, const Descriptor &desc)
+    {
+        auto *metalDevice = (__bridge id<MTLDevice>)device.GetNativeDevice();
+        if (metalDevice == nil || mtlHeapPtr == nullptr) {
+            LOG_E(TAG, "invalid Metal device or heap for aliased image creation");
+            return false;
+        }
+        descriptor        = desc;
+#if SKY_ENABLE_RESOURCE_NAME
+        descriptor.name = nullptr;
+#endif
+        this->pixelFormat = desc.format;
+        this->mipLevels   = desc.mipLevels;
+        this->arrayLayers = desc.arrayLayers;
+
+        const auto mtlFmt = ToMetalPixelFormat(desc.format);
+        if (!SupportsMetalPixelFormat(metalDevice, desc.format) || desc.extent.width == 0 || desc.extent.height == 0 || desc.extent.depth == 0) {
+            LOG_E(TAG, "unsupported aliased Metal image descriptor");
+            return false;
+        }
+        if (@available(macOS 10.15, iOS 13.0, *)) {
+            auto *textureDesc             = [[MTLTextureDescriptor alloc] init];
+            textureDesc.textureType       = ToMetalTextureType(desc);
+            textureDesc.pixelFormat       = mtlFmt;
+            textureDesc.width             = desc.extent.width;
+            textureDesc.height            = desc.extent.height;
+            textureDesc.depth             = desc.extent.depth;
+            textureDesc.mipmapLevelCount  = desc.mipLevels;
+            textureDesc.arrayLength       = desc.arrayLayers;
+            textureDesc.sampleCount       = ToMetalSampleCount(desc.samples);
+            textureDesc.storageMode       = MTLStorageModePrivate;
+            textureDesc.hazardTrackingMode = MTLHazardTrackingModeTracked;
+            textureDesc.usage             = ToMetalTextureUsage(desc.usage);
+
+            auto *mtlHeap       = (__bridge id<MTLHeap>)mtlHeapPtr;
+            auto *nativeTexture = [mtlHeap newTextureWithDescriptor:textureDesc offset:offset];
+            if (nativeTexture == nil) {
+                LOG_E(TAG, "MTLHeap newTextureWithDescriptor failed at offset=%llu", offset);
+                return false;
+            }
+            texture    = (__bridge_retained void *)nativeTexture;
+            owningHeap = &heap;
+            owned      = true;
+            return true;
+        }
+        return false;
     }
 
 } // namespace sky::aurora

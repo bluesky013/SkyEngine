@@ -29,6 +29,7 @@
 #include <editor/widgets/UiSkin.h>
 
 #include <editor/shell/panels/AssetBrowserPanel.h>
+#include <editor/shell/panels/FrameGraphProfilerPanel.h>
 #include <editor/shell/panels/ServicePanels.h>
 #include <editor/shell/widgets/DockWidgets.h>
 #include <editor/widgets/ActionBarBuilder.h>
@@ -145,6 +146,10 @@ namespace sky::editor {
     void EditorShell::SetCommandController(CommandController *value)
     {
         commandController = value;
+    }
+    void EditorShell::SetProfilerModel(FrameProfilerModel *value)
+    {
+        profilerModel = value;
     }
     void EditorShell::SetInspectorModel(PropertyModel *model)
     {
@@ -273,6 +278,9 @@ namespace sky::editor {
             panel->SetRenameHandler(assetRenameHandler);
             assetPanel = panel.get();
             return std::unique_ptr<sky::ui::UIElement>(std::move(panel));
+        });
+        RegisterPanelView("profiler", [this, t = titleOf("profiler", "FrameGraph Profiler")]() {
+            return std::unique_ptr<sky::ui::UIElement>(new FrameGraphProfilerPanel(profilerModel, textSystem, t));
         });
     }
 

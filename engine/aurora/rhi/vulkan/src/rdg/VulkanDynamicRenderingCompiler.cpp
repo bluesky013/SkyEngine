@@ -16,12 +16,12 @@ namespace sky::aurora {
             uint32_t                             logicalPass = UINT32_MAX;
             VulkanBarriers                       before;
             std::vector<DynamicClearSubresource> clears;
-            void                                 Encode(const VulkanDeviceFunctions &fn, VkCommandBuffer command, VkQueryPool pool) const noexcept
+            void                                 Encode(const VulkanDeviceFunctions &fn, VkCommandBuffer command, VkQueryPool pool, uint32_t querySlot) const noexcept
             {
                 before.Encode(fn, command);
-                const bool profiled = pool && logicalPass != UINT32_MAX;
+                const bool profiled = pool && querySlot != UINT32_MAX;
                 if (profiled)
-                    fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, 2 + 2 * logicalPass);
+                    fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, querySlot);
                 for (const auto &sub : clears) {
                     VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};
                     info.renderArea.extent    = sub.extent;
@@ -33,7 +33,7 @@ namespace sky::aurora {
                     fn.vkCmdEndRendering(command);
                 }
                 if (profiled)
-                    fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, 3 + 2 * logicalPass);
+                    fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, querySlot + 1);
             }
         };
         struct DynamicRasterStep {
@@ -55,29 +55,31 @@ namespace sky::aurora {
             {
                 for (const auto &step : steps) {
                     if (const auto *copy = std::get_if<VulkanTransferStep>(&step)) {
-                        copy->Encode(fn, command, profilePool);
+                        copy->Encode(fn, command, profilePool, QuerySlot(copy->profilePass));
                         continue;
                     }
                     if (const auto *compute = std::get_if<VulkanComputeStep>(&step)) {
-                        compute->Encode(fn, command);
+                        compute->Encode(fn, command, profilePool, QuerySlot(compute->profilePass));
                         continue;
                     }
                     if (const auto *custom = std::get_if<VulkanCustomStep>(&step)) {
-                        if (auto result = custom->Encode(fn, command, rhi); auto *error = std::get_if<FrameError>(&result)) {
+                        if (auto result = custom->Encode(fn, command, rhi, profilePool, QuerySlot(custom->profilePass));
+                            auto *error = std::get_if<FrameError>(&result)) {
                             encodeError = std::move(*error);
                             return;
                         }
                         continue;
                     }
                     if (const auto *clear = std::get_if<DynamicClearStep>(&step)) {
-                        clear->Encode(fn, command, profilePool);
+                        clear->Encode(fn, command, profilePool, QuerySlot(clear->logicalPass));
                         continue;
                     }
                     const auto &raster         = std::get<DynamicRasterStep>(step);
                     const bool  inlineCommands = fragments.empty() || !raster.fragments.count;
                     raster.before.Encode(fn, command);
-                    if (profilePool)
-                        fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profilePool, 2 + 2 * raster.logicalPass);
+                    const uint32_t querySlot = QuerySlot(raster.logicalPass);
+                    if (profilePool && querySlot != UINT32_MAX)
+                        fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profilePool, querySlot);
                     VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};
                     info.flags                = inlineCommands ? 0 : VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
                     info.renderArea.extent    = raster.extent;
@@ -91,8 +93,8 @@ namespace sky::aurora {
                     else
                         fn.vkCmdExecuteCommands(command, raster.fragments.count, fragments.data() + raster.fragments.first);
                     fn.vkCmdEndRendering(command);
-                    if (profilePool)
-                        fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profilePool, 3 + 2 * raster.logicalPass);
+                    if (profilePool && querySlot != UINT32_MAX)
+                        fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profilePool, querySlot + 1);
                 }
                 finalBarriers.Encode(fn, command);
             }
@@ -276,7 +278,11 @@ namespace sky::aurora {
         for (size_t i = 0; i < plan->rasterPasses.size(); ++i)
             std::get<DynamicRasterStep>(encoder->steps[plan->rasterPasses[i].nativeScope]).fragments = ranges[i];
         resources.Finish(semantic, encoder->finalBarriers);
-        plan->resources = std::move(resources.bindings);
+        uint32_t barriers = encoder->finalBarriers.Count();
+        for (const auto &step : encoder->steps)
+            barriers += std::visit([](const auto &s) { return s.before.Count(); }, step);
+        encoder->totalBarrierCount = barriers;
+        plan->resources            = std::move(resources.bindings);
         plan->graph     = std::move(graph);
         plan->encoder   = std::move(encoder);
         return plan;

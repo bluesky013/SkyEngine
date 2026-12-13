@@ -23,6 +23,24 @@ namespace sky::aurora {
         // Nonblocking/idempotent, including FAILED; accepted packets must drain or report failure.
         // Pump platform events until RendererStopped; destroy renderer/unload provider only after STOPPED.
         virtual void RequestShutdown() = 0;
+
+        // Runtime observability and aliasing toggles applied on the next submitted frame.
+        virtual bool SetGpuProfilingEnabled(bool)
+        {
+            return false;
+        }
+        virtual bool IsGpuProfilingEnabled() const
+        {
+            return false;
+        }
+        virtual bool SetTransientAliasingMode(TransientAliasingMode)
+        {
+            return false;
+        }
+        virtual TransientAliasingMode GetTransientAliasingMode() const
+        {
+            return GetInfo().transientAliasingMode;
+        }
     };
 
     using RendererCreateResult = std::variant<RendererError, std::unique_ptr<IRenderer>>;

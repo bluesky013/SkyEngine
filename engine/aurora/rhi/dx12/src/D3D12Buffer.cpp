@@ -26,6 +26,7 @@ namespace sky::aurora {
     {
         resource.Reset();
         allocation.Reset();
+        owningHeap = {};
     }
 
     bool D3D12Buffer::Init(const Descriptor &desc)
@@ -81,6 +82,40 @@ namespace sky::aurora {
         }
 #endif
 
+        return true;
+    }
+
+    bool D3D12Buffer::InitAliased(TransientMemoryHeap &heap, D3D12MA::Allocation *heapAllocation, uint64_t offset, const Descriptor &desc)
+    {
+        descriptor = desc;
+#if SKY_ENABLE_RESOURCE_NAME
+        descriptor.name = nullptr;
+#endif
+        size = desc.size;
+        if (size == 0 || !heapAllocation) {
+            LOG_E(TAG, "invalid aliased buffer size or heap allocation");
+            return false;
+        }
+
+        D3D12_RESOURCE_DESC resDesc = {};
+        resDesc.Dimension           = D3D12_RESOURCE_DIMENSION_BUFFER;
+        resDesc.Alignment           = 0;
+        resDesc.Width               = size;
+        resDesc.Height              = 1;
+        resDesc.DepthOrArraySize    = 1;
+        resDesc.MipLevels           = 1;
+        resDesc.Format              = DXGI_FORMAT_UNKNOWN;
+        resDesc.SampleDesc          = {1, 0};
+        resDesc.Layout              = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        resDesc.Flags               = FromBufferUsageFlags(desc.usage);
+
+        const HRESULT hr = createResult = device.GetAllocator()->CreateAliasingResource(
+            heapAllocation, offset, &resDesc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(resource.GetAddressOf()));
+        if (FAILED(hr)) {
+            LOG_E(TAG, "D3D12MA CreateAliasingResource (buffer) failed: 0x%08x", hr);
+            return false;
+        }
+        owningHeap = &heap;
         return true;
     }
 

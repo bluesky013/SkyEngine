@@ -27,6 +27,8 @@ namespace sky::aurora {
         FrameDispatchResult  Dispatch(std::unique_ptr<BackendCompiledFrame> &) override;
         FrameCollectResult   TryCollect(const EncodingTicket &) override;
         FrameOperationResult Cancel(const EncodingTicket &) override;
+        bool                 SetGpuProfilingEnabled(bool enabled) override;
+        bool                 IsGpuProfilingEnabled() const override;
 
         AURORA_DX12_FRAME_API D3D12DescriptorAllocation AllocateDescriptors(const DeviceFrameLease &, D3D12_DESCRIPTOR_HEAP_TYPE, uint32_t count);
         FrameBufferAllocation                           AllocateCopyScratch(const DeviceFrameLease &lease, uint64_t size);

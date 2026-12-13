@@ -64,8 +64,17 @@ namespace sky::aurora {
                     } else if (const auto *copy = std::get_if<BufferCopyPass>(&passes[pass]); copy && !copy->profileLabel.empty()) {
                         profile.intervals.push_back({pass, copy->profileLabel, 0});
                         plan.encoder->profilePasses.push_back(pass);
+                    } else if (const auto *imgCopy = std::get_if<BufferImageCopyPass>(&passes[pass]); imgCopy && !imgCopy->profileLabel.empty()) {
+                        profile.intervals.push_back({pass, imgCopy->profileLabel, 0});
+                        plan.encoder->profilePasses.push_back(pass);
                     } else if (const auto *clear = std::get_if<ClearImagePass>(&passes[pass]); clear && !clear->profileLabel.empty()) {
                         profile.intervals.push_back({pass, clear->profileLabel, 0});
+                        plan.encoder->profilePasses.push_back(pass);
+                    } else if (const auto *compute = std::get_if<FrameComputePass>(&passes[pass]); compute && !compute->profileLabel.empty()) {
+                        profile.intervals.push_back({pass, compute->profileLabel, 0});
+                        plan.encoder->profilePasses.push_back(pass);
+                    } else if (const auto *custom = std::get_if<FrameCustomPass>(&passes[pass]); custom && !custom->profileLabel.empty()) {
+                        profile.intervals.push_back({pass, custom->profileLabel, 0});
                         plan.encoder->profilePasses.push_back(pass);
                     }
                 }
@@ -156,7 +165,8 @@ namespace sky::aurora {
                 return fail(D3D12Error(begun));
             std::optional<FrameError> customError;
             if (serial)
-                customError = encoder.EncodeSerial(device.GetFunctions(), *command, command->GetNativeHandle(), command->GetNativeHandle1());
+                customError = encoder.EncodeCoordinatorBatch(device.GetFunctions(), *command, command->GetNativeHandle(),
+                                                             command->GetNativeHandle1(), encoder.batches[batchIndex]);
             else
                 encoder.EncodeParallelBatch(device.GetFunctions(), command->GetNativeHandle(), command->GetNativeHandle1(),
                                             encoder.batches[batchIndex]);
@@ -194,8 +204,7 @@ namespace sky::aurora {
             info.allocations.resourceDescriptors > D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_1)
             return false;
         state->descriptors.resize(info.inflightNum);
-        if (info.gpuProfiling)
-            state->querySlots.resize(info.inflightNum);
+        state->querySlots.resize(info.inflightNum);
         state->maxRecordings = info.maxRecordingsPerSlot;
         state->coordinatorPartitions.resize(info.inflightNum);
         for (auto &partition : state->coordinatorPartitions) {
@@ -224,6 +233,15 @@ namespace sky::aurora {
     uint32_t D3D12DeviceFrameContext::GetMaxRecordings() const noexcept
     {
         return state->maxRecordings;
+    }
+    bool D3D12DeviceFrameContext::SetGpuProfilingEnabled(bool enabled)
+    {
+        state->gpuProfiling = enabled;
+        return true;
+    }
+    bool D3D12DeviceFrameContext::IsGpuProfilingEnabled() const
+    {
+        return state->gpuProfiling;
     }
     FrameBufferStorageResult D3D12DeviceFrameContext::CreateFrameBuffer(const Buffer::Descriptor &desc)
     {
@@ -317,6 +335,29 @@ namespace sky::aurora {
     FrameRecordResult D3D12DeviceFrameContext::Finish(EncodingSession &batch)
     {
         FrameRecordingInputs inputs;
+        {
+            const auto poolStats = device->GetTransientPool().GetStats();
+            const auto gfxPso    = device->GetFramePipelineCache().GetStats();
+            const auto cmpPso    = device->GetFrameComputePipelineCache().GetStats();
+            const auto slot      = batch.plan->reservation.identity.lease.slot;
+            PopulateCommonFrameGraphTelemetry(*batch.plan->graph, batch.plan->livePasses, batch.plan->resources, poolStats, inputs.telemetry);
+            uint32_t barriers = 0;
+            for (const auto &task : batch.plan->encoder->tasks)
+                barriers += static_cast<uint32_t>(task.beforeAliasing.size() + task.before.size() + task.after.size() + task.initializeImages.size());
+            uint32_t parallelBatches = 0;
+            for (const auto &b : batch.plan->encoder->batches)
+                if (!b.coordinatorOnly)
+                    ++parallelBatches;
+            inputs.telemetry.barriers                = barriers;
+            inputs.telemetry.encodeWorkers           = GetParallelWorkerCount();
+            inputs.telemetry.encodeTasks             = static_cast<uint32_t>(batch.plan->encoder->tasks.size());
+            inputs.telemetry.encodeBatches           = static_cast<uint32_t>(batch.plan->encoder->batches.size());
+            inputs.telemetry.encodeSerialFallback    = inputs.telemetry.encodeWorkers > 1u && parallelBatches <= 1u;
+            inputs.telemetry.psoHits                 = gfxPso.hits + cmpPso.hits;
+            inputs.telemetry.psoMisses               = gfxPso.misses + cmpPso.misses;
+            inputs.telemetry.resourceDescriptorsUsed = state->descriptors[slot][D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV].cursor;
+            inputs.telemetry.samplerDescriptorsUsed  = state->descriptors[slot][D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER].cursor;
+        }
         auto payload    = std::make_shared<FrameGpuPayload<D3D12FrameEncoder>>(std::move(batch.plan->resources), std::move(batch.plan->encoder));
         inputs.profile  = std::move(batch.profile);
         inputs.commands = std::move(batch.fragments);
@@ -346,24 +387,48 @@ namespace sky::aurora {
                 return ticket;
             }
         }
-        const bool serial = !state->pool || plan->coordinatorOnly || plan->encoder->batches.size() <= 1;
+        const auto &batches     = batch->plan->encoder->batches;
+        uint32_t    parallelCnt = 0;
+        for (const auto &b : batches)
+            if (!b.coordinatorOnly)
+                ++parallelCnt;
+        const bool serial = !state->pool || plan->coordinatorOnly || parallelCnt <= 1;
         if (serial) {
-            if (1 > state->maxRecordings) {
+            if (batches.size() > state->maxRecordings) {
                 PublishEncoding(ticket, FrameError{FrameErrorCode::OUT_OF_MEMORY, "DX12 encode task/recording budget exceeded"});
                 return ticket;
             }
-            batch->fragments.resize(1);
-            batch->errors.resize(1);
-            if (!state->Encode(*device, *batch, 0, 0, true))
-                PublishEncoding(ticket, std::move(*batch->errors[0]));
-            else
-                PublishEncoding(ticket, Finish(*batch));
+            batch->fragments.resize(batches.size());
+            batch->errors.resize(batches.size());
+            for (uint32_t i = 0; i < batches.size(); ++i) {
+                if (!state->Encode(*device, *batch, i, 0, true)) {
+                    PublishEncoding(ticket, std::move(*batch->errors[i]));
+                    return ticket;
+                }
+            }
+            PublishEncoding(ticket, Finish(*batch));
             return ticket;
         }
-        if (auto error = DispatchParallelBatch(*state->pool, state->maxRecordings, batch, plan->encoder->batches.size(), GetEncodingWakeup(),
+        if (batches.size() > state->maxRecordings) {
+            PublishEncoding(ticket, FrameError{FrameErrorCode::OUT_OF_MEMORY, "DX12 encode task/recording budget exceeded"});
+            return ticket;
+        }
+        batch->fragments.resize(batches.size());
+        batch->errors.resize(batches.size());
+        for (uint32_t i = 0; i < batches.size(); ++i) {
+            if (batches[i].coordinatorOnly) {
+                if (!state->Encode(*device, *batch, i, 0, true)) {
+                    PublishEncoding(ticket, std::move(*batch->errors[i]));
+                    return ticket;
+                }
+            }
+        }
+        if (auto error = DispatchParallelBatch(*state->pool, state->maxRecordings, batch, batches.size(), GetEncodingWakeup(),
                                                "DX12 encode task/recording budget exceeded", "DX12 dispatcher rejected the batch",
                                                [this](EncodingSession &session, uint32_t batchIndex, uint32_t worker) {
-                                                   return state->Encode(*device, session, batchIndex, worker);
+                                                   if (session.plan->encoder->batches[batchIndex].coordinatorOnly)
+                                                       return true;
+                                                   return state->Encode(*device, session, batchIndex, worker, false);
                                                })) {
             PublishEncoding(ticket, std::move(*error));
             return ticket;

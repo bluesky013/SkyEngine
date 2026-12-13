@@ -22,8 +22,10 @@
 #include <editor/shell/EditorShell.h>
 #include <editor/shell/FileBrowserDialog.h>
 #include <editor/shell/ReflectionDemoPanel.h>
+#include <editor/shell/SceneViewport.h>
 #include <content/editor/WorldConfigPanel.h>
 #include <editor/shell/panels/AssetBrowserPanel.h>
+#include <editor/shell/panels/FrameGraphProfilerPanel.h>
 #include <editor/ui/AssetViewProvider.h>
 #include <editor/ui/UiTheme.h>
 #include <editor/widgets/ActionBarBuilder.h>
@@ -2062,4 +2064,123 @@ TEST(EditorShellTest, TwoTimesAssetBrowserUsesThemeTextAndMatchingTreeAndTileHit
     EXPECT_EQ(panel.OnPointerEvent(tileClick), sky::ui::UIEventResult::HANDLED);
     ASSERT_EQ(selection.GetSelection().size(), 1u);
     EXPECT_EQ(selection.GetSelection().front().id, two.items.front().uuid);
+}
+
+TEST(EditorShellTest, FrameGraphProfilerPanelTogglesAndViewportProfilerHudPaintCleanly)
+{
+    SetDefaultUiTheme(MakeDarkTheme(1.0f));
+    sky::ui::UIBuiltinFontProvider font;
+    sky::ui::UITextSystem          text(&font, nullptr);
+
+    FrameProfilerModel model;
+    bool               gpuEnabled = false;
+    FrameAliasingMode  aliasMode  = FrameAliasingMode::OBJECT;
+    model.SetGpuProfilingToggle([&]() { return gpuEnabled; },
+                                [&](bool v) {
+                                    gpuEnabled = v;
+                                    return true;
+                                });
+    model.SetAliasingModeToggle([&]() { return aliasMode; },
+                                [&](FrameAliasingMode m) {
+                                    aliasMode = m;
+                                    return true;
+                                });
+
+    FrameProfilerSample sample;
+    sample.sequence               = 12;
+    sample.frameIntervalMs        = 16.6;
+    sample.gpuProfileAvailable    = true;
+    sample.gpuTotalMs             = 4.25;
+    sample.gpuPasses              = {{"scene.opaque", 2.5}, {"scene.post", 1.75}};
+    sample.totalPasses            = 6;
+    sample.livePasses             = 5;
+    sample.culledPasses           = 1;
+    sample.rasterPasses           = 3;
+    sample.computePasses          = 1;
+    sample.copyPasses             = 1;
+    sample.drawCalls              = 48;
+    sample.barriers               = 9;
+    sample.prepareWorkers         = 2;
+    sample.encodeWorkers          = 2;
+    sample.prepareChunks          = 4;
+    sample.encodeTasks            = 2;
+    sample.encodeBatches          = 2;
+    sample.applyMs                = 0.3;
+    sample.prepareMs              = 0.9;
+    sample.buildGraphMs           = 0.5;
+    sample.compileMs              = 0.4;
+    sample.encodeWaitMs           = 0.6;
+    sample.submitMs               = 0.2;
+    sample.totalCpuMs             = 2.9;
+    sample.aliasingMode           = FrameAliasingMode::HEAP;
+    sample.transientLogicalBytes  = 32ull * 1024 * 1024;
+    sample.transientPhysicalBytes = 16ull * 1024 * 1024;
+    sample.transientHeapBlocks    = 2;
+    sample.transientHeapAliases   = 3;
+    sample.psoHits                = 20;
+    sample.psoMisses              = 2;
+    model.PushSample(sample);
+
+    // 1. FrameGraphProfilerPanel paints cleanly and toggles GPU timestamps + aliasing mode on click.
+    FrameGraphProfilerPanel panel(&model, &text, "FrameGraph Profiler");
+    panel.Arrange({0.f, 0.f, 420.f, 520.f});
+    sky::ui::UIPaintContext paint;
+    paint.Begin({0.f, 0.f, 420.f, 520.f});
+    panel.OnPaint(paint);
+    EXPECT_FALSE(paint.GetDrawData().vertices.empty());
+
+    const auto gpuRect   = panel.GetGpuToggleRect();
+    const auto aliasRect = panel.GetAliasingToggleRect();
+    EXPECT_GT(gpuRect.Width(), 0.f);
+    EXPECT_GT(aliasRect.Width(), 0.f);
+    EXPECT_EQ(panel.OnPointerEvent(Pointer(sky::ui::UIPointerAction::DOWN, (gpuRect.left + gpuRect.right) * 0.5f,
+                                           (gpuRect.top + gpuRect.bottom) * 0.5f)),
+              sky::ui::UIEventResult::HANDLED);
+    EXPECT_TRUE(gpuEnabled);
+    EXPECT_EQ(panel.OnPointerEvent(Pointer(sky::ui::UIPointerAction::DOWN, (aliasRect.left + aliasRect.right) * 0.5f,
+                                           (aliasRect.top + aliasRect.bottom) * 0.5f)),
+              sky::ui::UIEventResult::HANDLED);
+    EXPECT_EQ(aliasMode, FrameAliasingMode::HEAP);
+
+    // 2. SceneViewport paints extra HUD vertices only when ViewportOverlayFlagBit::PROFILER is enabled.
+    SelectionService       selection;
+    CommandService         commands;
+    PropertyChangeNotifier changes;
+    auto                   controller = std::make_shared<ViewportController>(selection, commands, changes);
+    SceneViewport          viewport(controller);
+    viewport.SetProfilerModel(&model);
+    viewport.SetTextSystem(&text);
+    viewport.Arrange({0.f, 0.f, 640.f, 480.f});
+
+    sky::ui::UIPaintContext paintOff;
+    paintOff.Begin({0.f, 0.f, 640.f, 480.f});
+    viewport.OnPaint(paintOff);
+    const size_t vertsOff = paintOff.GetDrawData().vertices.size();
+
+    controller->ToggleOverlay(ViewportOverlayFlagBit::PROFILER);
+    sky::ui::UIPaintContext paintOn;
+    paintOn.Begin({0.f, 0.f, 640.f, 480.f});
+    viewport.OnPaint(paintOn);
+    const size_t vertsOn = paintOn.GetDrawData().vertices.size();
+    EXPECT_GT(vertsOn, vertsOff);
+
+    // 3. EditorShell registers builtin "profiler" panel and accepts SetFrameStats(fps).
+    PanelRegistry registry;
+    RegisterDefaultEditorPanels(registry);
+    LayoutModel layout;
+    layout.SetDefault({"profiler"});
+    EditorShell shell;
+    shell.SetTextSystem(&text);
+    shell.SetPanelRegistry(&registry);
+    shell.SetLayout(&layout);
+    shell.SetProfilerModel(&model);
+    shell.SetFrameStats(model.SmoothedFps());
+    shell.RegisterBuiltinPanelViews();
+    shell.Rebuild();
+    shell.Layout(800.f, 600.f);
+    EXPECT_TRUE(shell.HasPanel("profiler"));
+    sky::ui::UIPaintContext shellPaint;
+    shellPaint.Begin({0.f, 0.f, 800.f, 600.f});
+    shell.Paint(shellPaint);
+    EXPECT_FALSE(shellPaint.GetDrawData().vertices.empty());
 }

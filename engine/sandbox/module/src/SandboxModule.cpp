@@ -133,6 +133,9 @@ namespace sky::editor {
             bool        quitAfterGpuProfile  = false;
             bool        gpuProfileValidation = false;
             bool        valid                = true;
+            std::optional<uint32_t>                     prepareWorkers;
+            std::optional<uint32_t>                     encodeWorkers;
+            std::optional<aurora::TransientAliasingMode> aliasingMode;
         };
 
         StartupOptions ParseStartupOptions(const sky::StartArguments &args)
@@ -189,6 +192,40 @@ namespace sky::editor {
             if ((startup.quitAfterGpuProfile || startup.gpuProfileValidation || result.count("gpu-profile-warmup") != 0u) &&
                 !startup.gpuProfileFrames)
                 startup.valid = false;
+            for (size_t i = 1; i < args.args.size() && startup.valid; ++i) {
+                if (!args.args[i])
+                    continue;
+                const std::string_view arg(args.args[i]);
+                if (arg == "--aurora-prepare-workers" || arg == "--aurora-encode-workers") {
+                    if (i + 1 >= args.args.size() || !args.args[i + 1]) {
+                        startup.valid = false;
+                        break;
+                    }
+                    const std::string_view val(args.args[++i]);
+                    uint32_t               count  = 0;
+                    const auto             parsed = std::from_chars(val.data(), val.data() + val.size(), count);
+                    if (parsed.ec != std::errc{} || parsed.ptr != val.data() + val.size() || !count || count > 64u) {
+                        startup.valid = false;
+                        break;
+                    }
+                    if (arg == "--aurora-prepare-workers")
+                        startup.prepareWorkers = count;
+                    else
+                        startup.encodeWorkers = count;
+                } else if (arg == "--aurora-transient-aliasing") {
+                    if (i + 1 >= args.args.size() || !args.args[i + 1]) {
+                        startup.valid = false;
+                        break;
+                    }
+                    const std::string_view mode(args.args[++i]);
+                    if (mode == "object")
+                        startup.aliasingMode = aurora::TransientAliasingMode::OBJECT;
+                    else if (mode == "heap")
+                        startup.aliasingMode = aurora::TransientAliasingMode::HEAP;
+                    else
+                        startup.valid = false;
+                }
+            }
             return startup;
         }
 
@@ -341,6 +378,7 @@ namespace sky::editor {
         aurora::ShaderCacheHostConfig shaderCacheConfig;
         aurora::ParseShaderCacheHostArgs(args, shaderCacheConfig);
         renderer.ConfigureShaderCache(std::move(shaderCacheConfig));
+        renderer.ConfigureExecution(startup.prepareWorkers, startup.encodeWorkers, startup.aliasingMode);
         quitAfterGpuProfile = startup.quitAfterGpuProfile;
         if (!renderer.Init("SandboxEditor", 1280, 720, api, false, vulkanConfig, std::move(shaderBundle))) {
             return false;
@@ -399,8 +437,77 @@ namespace sky::editor {
         }
         renderer.SetReadbackCallback([this](const sky::aurora::ViewportReadback &pixels) { SaveScreenshot(pixels); });
         renderer.SetRendererEventObserver([this](const sky::aurora::RendererEvent &event) {
-            if (const auto *completed = std::get_if<sky::aurora::FrameCompleted>(&event); completed && completed->submissionSerial != 0)
-                ++completedRenderFrames;
+            const auto *completed = std::get_if<sky::aurora::FrameCompleted>(&event);
+            if (!completed || completed->submissionSerial == 0)
+                return;
+            ++completedRenderFrames;
+
+            const auto now = std::chrono::steady_clock::now();
+            FrameProfilerSample sample;
+            sample.sequence = completed->sequence;
+            if (hasFrameCompletedTime) {
+                sample.frameIntervalMs = std::chrono::duration<double, std::milli>(now - lastFrameCompletedTime).count();
+            }
+            lastFrameCompletedTime = now;
+            hasFrameCompletedTime  = true;
+
+            const auto &t                  = completed->telemetry;
+            sample.totalPasses             = t.totalPasses;
+            sample.livePasses              = t.livePasses;
+            sample.culledPasses            = t.culledPasses;
+            sample.rasterPasses            = t.rasterPasses;
+            sample.computePasses           = t.computePasses;
+            sample.copyPasses              = t.copyPasses;
+            sample.customPasses            = t.customPasses;
+            sample.drawCalls               = t.drawCalls;
+            sample.computeDispatches       = t.computeDispatches;
+            sample.barriers                = t.barriers;
+            sample.prepareWorkers          = t.prepareWorkers;
+            sample.encodeWorkers           = t.encodeWorkers;
+            sample.prepareChunks           = t.prepareChunks;
+            sample.prepareSerialFallback   = t.prepareSerialFallback;
+            sample.encodeTasks             = t.encodeTasks;
+            sample.encodeBatches           = t.encodeBatches;
+            sample.encodeSerialFallback    = t.encodeSerialFallback;
+            sample.applyMs                 = t.applyMs;
+            sample.prepareMs               = t.prepareMs;
+            sample.buildGraphMs            = t.buildGraphMs;
+            sample.compileMs               = t.compileMs;
+            sample.encodeWaitMs            = t.encodeWaitMs;
+            sample.submitMs                = t.submitMs;
+            sample.totalCpuMs              = t.totalCpuMs;
+            sample.aliasingMode            = t.aliasingMode == sky::aurora::TransientAliasingMode::HEAP ? FrameAliasingMode::HEAP
+                                                                                                        : FrameAliasingMode::OBJECT;
+            sample.transientLogicalBytes   = t.transientLogicalBytes;
+            sample.transientPhysicalBytes  = t.transientPhysicalBytes;
+            sample.transientHeapBlocks     = t.transientHeapBlocks;
+            sample.transientObjectAliases  = t.transientObjectAliases;
+            sample.transientHeapAliases    = t.transientHeapAliases;
+            sample.transientEvictions      = t.transientEvictions;
+            sample.uploadPages             = t.uploadPages;
+            sample.uploadCopyPasses        = t.uploadCopyPasses;
+            sample.uploadBytes             = t.uploadBytes;
+            sample.psoHits                 = t.psoHits;
+            sample.psoMisses               = t.psoMisses;
+            sample.renderPassHits          = t.renderPassHits;
+            sample.renderPassMisses        = t.renderPassMisses;
+            sample.framebufferHits         = t.framebufferHits;
+            sample.framebufferMisses       = t.framebufferMisses;
+            sample.framebufferEntries      = t.framebufferEntries;
+            sample.resourceDescriptorsUsed = t.resourceDescriptorsUsed;
+            sample.samplerDescriptorsUsed  = t.samplerDescriptorsUsed;
+            sample.descriptorSetsUsed      = t.descriptorSetsUsed;
+
+            if (const auto *profile = std::get_if<sky::aurora::FrameGpuProfile>(&completed->gpuProfile)) {
+                sample.gpuProfileAvailable = true;
+                sample.gpuTotalMs          = profile->totalMilliseconds;
+                sample.gpuPasses.reserve(profile->intervals.size());
+                for (const auto &interval : profile->intervals) {
+                    sample.gpuPasses.push_back({interval.label, interval.milliseconds});
+                }
+            }
+            profilerModel.PushSample(sample);
+            shell.SetFrameStats(profilerModel.SmoothedFps());
         });
 
         renderer.SetGuiSource(

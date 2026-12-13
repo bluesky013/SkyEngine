@@ -134,10 +134,15 @@ namespace sky::aurora {
         // push constants
         PFN_vkCmdPushConstants vkCmdPushConstants = nullptr;
 
-        // image (for non-VMA paths, e.g. swapchain image cleanup)
-        PFN_vkCreateImageView  vkCreateImageView  = nullptr;
-        PFN_vkDestroyImageView vkDestroyImageView = nullptr;
-        PFN_vkDestroyImage     vkDestroyImage     = nullptr;
+        // image & buffer (for non-VMA / aliasing paths, e.g. swapchain or placed transient cleanup)
+        PFN_vkCreateImage                  vkCreateImage                  = nullptr;
+        PFN_vkCreateImageView              vkCreateImageView              = nullptr;
+        PFN_vkDestroyImageView             vkDestroyImageView             = nullptr;
+        PFN_vkDestroyImage                 vkDestroyImage                 = nullptr;
+        PFN_vkGetImageMemoryRequirements   vkGetImageMemoryRequirements   = nullptr;
+        PFN_vkCreateBuffer                 vkCreateBuffer                 = nullptr;
+        PFN_vkDestroyBuffer                vkDestroyBuffer                = nullptr;
+        PFN_vkGetBufferMemoryRequirements  vkGetBufferMemoryRequirements  = nullptr;
 
         // queue
         PFN_vkQueueSubmit     vkQueueSubmit     = nullptr;

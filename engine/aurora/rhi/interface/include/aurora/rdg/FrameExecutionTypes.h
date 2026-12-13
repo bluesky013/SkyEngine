@@ -65,6 +65,17 @@ namespace sky::aurora {
         GpuError       cause;
     };
 
+    enum class TransientAliasingMode : uint8_t {
+        OBJECT = 0,
+        HEAP,
+        END
+    };
+
+    inline bool IsValidTransientAliasingMode(TransientAliasingMode mode) noexcept
+    {
+        return static_cast<uint8_t>(mode) < static_cast<uint8_t>(TransientAliasingMode::END);
+    }
+
     struct FrameGpuInterval {
         uint32_t    pass = 0;
         std::string label;
@@ -77,6 +88,54 @@ namespace sky::aurora {
         std::vector<FrameGpuInterval> intervals;
     };
     using FrameGpuProfileResult = std::variant<std::monostate, FrameError, FrameGpuProfile>;
+
+    struct FrameGraphTelemetry {
+        uint32_t              totalPasses             = 0;
+        uint32_t              livePasses              = 0;
+        uint32_t              culledPasses            = 0;
+        uint32_t              rasterPasses            = 0;
+        uint32_t              computePasses           = 0;
+        uint32_t              copyPasses              = 0;
+        uint32_t              clearPasses             = 0;
+        uint32_t              customPasses            = 0;
+        uint32_t              drawCalls               = 0;
+        uint32_t              computeDispatches       = 0;
+        uint32_t              barriers                = 0;
+        uint32_t              prepareWorkers          = 1;
+        uint32_t              encodeWorkers           = 1;
+        uint32_t              prepareChunks           = 0;
+        bool                  prepareSerialFallback   = false;
+        uint32_t              encodeTasks             = 0;
+        uint32_t              encodeBatches           = 0;
+        bool                  encodeSerialFallback    = false;
+        double                applyMs                 = 0;
+        double                prepareMs               = 0;
+        double                buildGraphMs            = 0;
+        double                compileMs               = 0;
+        double                encodeWaitMs            = 0;
+        double                submitMs                = 0;
+        double                totalCpuMs              = 0;
+        TransientAliasingMode aliasingMode            = TransientAliasingMode::OBJECT;
+        uint64_t              transientLogicalBytes   = 0;
+        uint64_t              transientPhysicalBytes  = 0;
+        uint32_t              transientHeapBlocks     = 0;
+        uint32_t              transientObjectAliases  = 0;
+        uint32_t              transientHeapAliases    = 0;
+        uint64_t              transientEvictions      = 0;
+        uint32_t              uploadPages             = 0;
+        uint32_t              uploadCopyPasses        = 0;
+        uint64_t              uploadBytes             = 0;
+        uint64_t              psoHits                 = 0;
+        uint64_t              psoMisses               = 0;
+        uint64_t              renderPassHits          = 0;
+        uint64_t              renderPassMisses        = 0;
+        uint64_t              framebufferHits         = 0;
+        uint64_t              framebufferMisses       = 0;
+        uint32_t              framebufferEntries      = 0;
+        uint32_t              resourceDescriptorsUsed = 0;
+        uint32_t              samplerDescriptorsUsed  = 0;
+        uint32_t              descriptorSetsUsed      = 0;
+    };
 
     struct FrameBusy {};
     struct FramePending {};
@@ -134,6 +193,7 @@ namespace sky::aurora {
         FrameCompletionStatus status = FrameCompletionStatus::FAILED;
         FrameError            error; // meaningful unless COMPLETE
         FrameGpuProfileResult gpuProfile;
+        FrameGraphTelemetry   telemetry;
     };
 
 } // namespace sky::aurora

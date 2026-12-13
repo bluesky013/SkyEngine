@@ -24,13 +24,16 @@ namespace sky::aurora {
 
     VulkanBuffer::~VulkanBuffer()
     {
-        if (mappedPtr != nullptr) {
+        if (mappedPtr != nullptr && allocation != VK_NULL_HANDLE) {
             vmaUnmapMemory(device.GetAllocator(), allocation);
             mappedPtr = nullptr;
         }
         if (buffer != VK_NULL_HANDLE && allocation != VK_NULL_HANDLE) {
             vmaDestroyBuffer(device.GetAllocator(), buffer, allocation);
+        } else if (buffer != VK_NULL_HANDLE && owningHeap) {
+            device.GetDeviceFn().vkDestroyBuffer(device.GetNativeHandle(), buffer, nullptr);
         }
+        owningHeap = {};
     }
 
     bool VulkanBuffer::Init(const Descriptor &desc)
@@ -76,8 +79,38 @@ namespace sky::aurora {
         return true;
     }
 
+    bool VulkanBuffer::InitAliased(TransientMemoryHeap &heap, VmaAllocation heapAllocation, uint64_t offset, const Descriptor &desc)
+    {
+        descriptor = desc;
+#if SKY_ENABLE_RESOURCE_NAME
+        descriptor.name = nullptr;
+#endif
+        if (desc.size == 0 || heapAllocation == VK_NULL_HANDLE) {
+            LOG_E(TAG, "invalid aliased buffer size or heap allocation");
+            return false;
+        }
+
+        VkBufferCreateInfo bufferCI = {};
+        bufferCI.sType              = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bufferCI.size               = desc.size;
+        bufferCI.usage              = FromBufferUsageFlags(desc.usage);
+        bufferCI.sharingMode        = VK_SHARING_MODE_EXCLUSIVE;
+
+        const VkResult res = createResult = vmaCreateAliasingBuffer2(device.GetAllocator(), heapAllocation, offset, &bufferCI, &buffer);
+        if (res != VK_SUCCESS) {
+            LOG_E(TAG, "vmaCreateAliasingBuffer2 failed: %d", res);
+            return false;
+        }
+
+        owningHeap = &heap;
+        allocation = VK_NULL_HANDLE;
+        return true;
+    }
+
     bool VulkanBuffer::IsHostCoherent() const noexcept
     {
+        if (allocation == VK_NULL_HANDLE)
+            return false;
         VkMemoryPropertyFlags properties = 0;
         vmaGetAllocationMemoryProperties(device.GetAllocator(), allocation, &properties);
         const auto required = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;

@@ -75,6 +75,17 @@ namespace sky::aurora {
             }
 
             FrameRecordingInputs inputs;
+            {
+                const auto poolStats = device->GetTransientPool().GetStats();
+                const auto gfxPso    = device->GetFramePipelineCache().GetStats();
+                const auto cmpPso    = device->GetFrameComputePipelineCache().GetStats();
+                PopulateCommonFrameGraphTelemetry(*plan->graph, plan->livePasses, plan->resources, poolStats, inputs.telemetry);
+                inputs.telemetry.encodeWorkers = 1;
+                inputs.telemetry.encodeTasks   = static_cast<uint32_t>(plan->encoder->steps.size());
+                inputs.telemetry.encodeBatches = 1;
+                inputs.telemetry.psoHits       = gfxPso.hits + cmpPso.hits;
+                inputs.telemetry.psoMisses     = gfxPso.misses + cmpPso.misses;
+            }
             inputs.receipt = {plan->graph, plan->livePasses};
             inputs.payload =
                 std::make_shared<FrameGpuPayload<MetalFrameEncoder>>(FrameGpuPayload<MetalFrameEncoder>{std::move(plan->resources), std::move(plan->encoder)});

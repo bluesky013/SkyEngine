@@ -23,6 +23,7 @@ namespace sky::aurora {
     {
         resource.Reset();
         allocation.Reset();
+        owningHeap = {};
     }
 
     bool D3D12Image::Init(const Descriptor &desc)
@@ -97,6 +98,47 @@ namespace sky::aurora {
         }
 #endif
 
+        return true;
+    }
+
+    bool D3D12Image::InitAliased(TransientMemoryHeap &heap, D3D12MA::Allocation *heapAllocation, uint64_t offset, const Descriptor &desc)
+    {
+        descriptor = desc;
+#if SKY_ENABLE_RESOURCE_NAME
+        descriptor.name = nullptr;
+#endif
+        pixelFormat = desc.format;
+        mipLevels   = desc.mipLevels;
+        imageType   = desc.imageType;
+        arrayLayers = desc.arrayLayers;
+        depth       = desc.extent.depth;
+        samples     = desc.samples;
+        dxgiFormat  = FromPixelFormat(desc.format);
+        if (dxgiFormat == DXGI_FORMAT_UNKNOWN || !heapAllocation) {
+            LOG_E(TAG, "invalid aliased image format or heap allocation");
+            return false;
+        }
+
+        D3D12_RESOURCE_DESC resDesc = {};
+        resDesc.Dimension           = FromImageType(desc.imageType);
+        resDesc.Alignment           = 0;
+        resDesc.Width               = desc.extent.width;
+        resDesc.Height              = desc.extent.height;
+        resDesc.DepthOrArraySize    = static_cast<UINT16>(desc.imageType == ImageType::IMAGE_3D ? desc.extent.depth : desc.arrayLayers);
+        resDesc.MipLevels           = static_cast<UINT16>(desc.mipLevels);
+        resDesc.Format = desc.format == PixelFormat::D32 && desc.usage.TestBit(ImageUsageFlagBit::SAMPLED) ? DXGI_FORMAT_R32_TYPELESS : dxgiFormat;
+        resDesc.SampleDesc          = {static_cast<UINT>(desc.samples), 0};
+        resDesc.Layout              = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        resDesc.Flags               = FromImageUsageFlags(desc.usage);
+
+        // Pass nullptr optimized clear value so placed transient RT/DS handles can be reused across any clear color/depth without warnings.
+        const HRESULT hr = device.GetAllocator()->CreateAliasingResource(heapAllocation, offset, &resDesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                                         IID_PPV_ARGS(resource.GetAddressOf()));
+        if (FAILED(hr)) {
+            LOG_E(TAG, "D3D12MA CreateAliasingResource (image) failed: 0x%08x", hr);
+            return false;
+        }
+        owningHeap = &heap;
         return true;
     }
 

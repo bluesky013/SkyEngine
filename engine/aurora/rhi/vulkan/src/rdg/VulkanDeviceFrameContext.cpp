@@ -3,7 +3,9 @@
 
 #include "VulkanDeviceCapabilities.h"
 #include "VulkanFrameCompiler.h"
+#include "VulkanFramebufferCache.h"
 #include "VulkanGraphResources.h"
+#include "VulkanRenderPassCache.h"
 #include <VulkanCommandPool.h>
 #include <VulkanDevice.h>
 #include <VulkanInstance.h>
@@ -37,7 +39,28 @@ namespace sky::aurora {
                 const auto &passes = plan.graph->GetData().passes;
                 if (passes.size() > 4096)
                     return FrameError{FrameErrorCode::UNSUPPORTED, "Profiling supports at most 4096 graph passes"};
-                queryCount = 2 + 2 * static_cast<uint32_t>(passes.size());
+                querySlots.assign(passes.size(), UINT32_MAX);
+                for (const auto pass : plan.livePasses) {
+                    std::string label;
+                    if (const auto *raster = std::get_if<FrameRasterPass>(&passes[pass]))
+                        label = raster->profileLabel.empty() ? "raster" : raster->profileLabel;
+                    else if (const auto *copy = std::get_if<BufferCopyPass>(&passes[pass]); copy && !copy->profileLabel.empty())
+                        label = copy->profileLabel;
+                    else if (const auto *imgCopy = std::get_if<BufferImageCopyPass>(&passes[pass]); imgCopy && !imgCopy->profileLabel.empty())
+                        label = imgCopy->profileLabel;
+                    else if (const auto *clear = std::get_if<ClearImagePass>(&passes[pass]); clear && !clear->profileLabel.empty())
+                        label = clear->profileLabel;
+                    else if (const auto *compute = std::get_if<FrameComputePass>(&passes[pass]); compute && !compute->profileLabel.empty())
+                        label = compute->profileLabel;
+                    else if (const auto *custom = std::get_if<FrameCustomPass>(&passes[pass]); custom && !custom->profileLabel.empty())
+                        label = custom->profileLabel;
+                    else
+                        continue;
+                    const uint32_t denseSlot = 2 + 2 * static_cast<uint32_t>(profile.intervals.size());
+                    querySlots[pass]         = denseSlot;
+                    profile.intervals.push_back({pass, std::move(label), 0});
+                }
+                queryCount = 2 + 2 * static_cast<uint32_t>(profile.intervals.size());
                 if (!slot.pool || slot.capacity < queryCount) {
                     if (slot.pool) {
                         fn.vkDestroyQueryPool(device.GetNativeHandle(), slot.pool, nullptr);
@@ -53,41 +76,31 @@ namespace sky::aurora {
                         return VulkanFrameError(created, FrameErrorCode::OUT_OF_MEMORY);
                     slot.capacity = allocated;
                 }
-                pool = slot.pool;
-                for (const auto pass : plan.livePasses) {
-                    if (const auto *raster = std::get_if<FrameRasterPass>(&passes[pass]))
-                        profile.intervals.push_back({pass, raster->profileLabel.empty() ? "raster" : raster->profileLabel, 0});
-                    else if (const auto *copy = std::get_if<BufferCopyPass>(&passes[pass]); copy && !copy->profileLabel.empty())
-                        profile.intervals.push_back({pass, copy->profileLabel, 0});
-                    else if (const auto *clear = std::get_if<ClearImagePass>(&passes[pass]); clear && !clear->profileLabel.empty())
-                        profile.intervals.push_back({pass, clear->profileLabel, 0});
-                }
+                pool                       = slot.pool;
                 profile.transientPoolBytes = device.GetTransientPool().GetStats().bytes;
                 profile.queryBytes         = uint64_t(slot.capacity) * sizeof(uint64_t);
                 return {};
             }
             FrameGpuProfileResult Read() const override
             {
-                auto       result = profile;
-                const auto read   = [&](uint32_t first, double &milliseconds) -> std::optional<FrameError> {
-                    uint64_t   timestamps[2]{};
-                    const auto status = device.GetDeviceFn().vkGetQueryPoolResults(
-                        device.GetNativeHandle(), pool, first, 2, sizeof(timestamps), timestamps, sizeof(uint64_t),
-                        VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
-                    if (status != VK_SUCCESS)
-                        return VulkanFrameError(status, FrameErrorCode::INVALID_STATE);
-                    milliseconds = double((timestamps[1] - timestamps[0]) & mask) * period * 1.e-6;
-                    return {};
-                };
-                if (auto error = read(0, result.totalMilliseconds))
-                    return *error;
-                for (auto &interval : result.intervals)
-                    if (auto error = read(2 + 2 * interval.pass, interval.milliseconds))
-                        return *error;
+                auto                  result = profile;
+                std::vector<uint64_t> timestamps(queryCount, 0);
+                // Dense [0, queryCount) slots are all written on the GPU, allowing a single batched readback call.
+                const auto status = device.GetDeviceFn().vkGetQueryPoolResults(
+                    device.GetNativeHandle(), pool, 0, queryCount, timestamps.size() * sizeof(uint64_t), timestamps.data(), sizeof(uint64_t),
+                    VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+                if (status != VK_SUCCESS)
+                    return VulkanFrameError(status, FrameErrorCode::INVALID_STATE);
+                result.totalMilliseconds = double((timestamps[1] - timestamps[0]) & mask) * period * 1.e-6;
+                for (size_t i = 0; i < result.intervals.size(); ++i) {
+                    const size_t base          = 2 + 2 * i;
+                    result.intervals[i].milliseconds = double((timestamps[base + 1] - timestamps[base]) & mask) * period * 1.e-6;
+                }
                 return result;
             }
-            VkQueryPool pool       = VK_NULL_HANDLE;
-            uint32_t    queryCount = 0;
+            VkQueryPool           pool       = VK_NULL_HANDLE;
+            uint32_t              queryCount = 0;
+            std::vector<uint32_t> querySlots;
 
         private:
             VulkanDevice   &device;
@@ -204,8 +217,8 @@ namespace sky::aurora {
         state->gpuProfiling = info.gpuProfiling;
         state->limits       = info.allocations;
         state->descriptors.resize(info.inflightNum);
-        if (info.gpuProfiling) {
-            state->querySlots.resize(info.inflightNum);
+        state->querySlots.resize(info.inflightNum);
+        {
             const auto &instFn = device->GetVulkanInstance().GetInstanceFn();
             uint32_t    count  = 0;
             instFn.vkGetPhysicalDeviceQueueFamilyProperties(device->GetGpuHandle(), &count, nullptr);
@@ -254,6 +267,17 @@ namespace sky::aurora {
     uint32_t VulkanDeviceFrameContext::GetMaxRecordings() const noexcept
     {
         return state->maxRecordings;
+    }
+    bool VulkanDeviceFrameContext::SetGpuProfilingEnabled(bool enabled)
+    {
+        if (enabled && !state->timestampMask)
+            return false;
+        state->gpuProfiling = enabled;
+        return true;
+    }
+    bool VulkanDeviceFrameContext::IsGpuProfilingEnabled() const
+    {
+        return state->gpuProfiling;
     }
     FrameBufferStorageResult VulkanDeviceFrameContext::CreateFrameBuffer(const Buffer::Descriptor &desc)
     {
@@ -412,6 +436,30 @@ namespace sky::aurora {
             return VulkanFrameError(ended, FrameErrorCode::ENCODE_FAILED);
         FrameRecordingInputs inputs;
         inputs.profile = std::move(profile);
+        {
+            const auto  poolStats = device->GetTransientPool().GetStats();
+            const auto  gfxPso    = device->GetFramePipelineCache().GetStats();
+            const auto  cmpPso    = device->GetFrameComputePipelineCache().GetStats();
+            const auto  rpStats   = device->GetRenderPassCache().GetStats();
+            const auto  fbStats   = device->GetFramebufferCache().GetStats();
+            const auto &descSlot  = state->descriptors[plan.reservation.identity.lease.slot];
+            PopulateCommonFrameGraphTelemetry(*plan.graph, plan.livePasses, plan.resources, poolStats, inputs.telemetry);
+            inputs.telemetry.barriers                = plan.encoder->totalBarrierCount;
+            inputs.telemetry.encodeWorkers           = GetParallelWorkerCount();
+            inputs.telemetry.encodeTasks             = static_cast<uint32_t>(plan.encodeTasks.size());
+            inputs.telemetry.encodeBatches           = std::max<uint32_t>(1u, static_cast<uint32_t>(plan.encodeTasks.size()));
+            inputs.telemetry.encodeSerialFallback    = inputs.telemetry.encodeWorkers > 1u && plan.encodeTasks.size() <= 1u;
+            inputs.telemetry.psoHits                 = gfxPso.hits + cmpPso.hits;
+            inputs.telemetry.psoMisses               = gfxPso.misses + cmpPso.misses;
+            inputs.telemetry.renderPassHits          = rpStats.hits;
+            inputs.telemetry.renderPassMisses        = rpStats.misses;
+            inputs.telemetry.framebufferHits         = fbStats.hits;
+            inputs.telemetry.framebufferMisses       = fbStats.misses;
+            inputs.telemetry.framebufferEntries      = static_cast<uint32_t>(fbStats.entries);
+            inputs.telemetry.resourceDescriptorsUsed = descSlot.resources;
+            inputs.telemetry.samplerDescriptorsUsed  = descSlot.samplers;
+            inputs.telemetry.descriptorSetsUsed      = descSlot.sets;
+        }
         inputs.payload = std::make_shared<FrameGpuPayload<VulkanFrameEncoder>>(
             FrameGpuPayload<VulkanFrameEncoder>{std::move(plan.resources), std::move(plan.encoder)});
         inputs.receipt = {std::move(plan.graph), std::move(plan.livePasses)};
@@ -436,7 +484,8 @@ namespace sky::aurora {
                 PublishEncoding(ticket, *error);
                 return ticket;
             }
-            plan->encoder->profilePool = batch->profile->pool;
+            plan->encoder->profilePool       = batch->profile->pool;
+            plan->encoder->profileQuerySlots = batch->profile->querySlots;
         }
         if (!state->pool || plan->encodeTasks.size() <= 1) {
             PublishEncoding(ticket, RecordPrimary(*batch));

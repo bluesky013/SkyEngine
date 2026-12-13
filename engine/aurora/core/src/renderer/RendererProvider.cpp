@@ -19,7 +19,7 @@ namespace sky::aurora {
                 info.maxUploadBytesPerFrame > UINT64_MAX / info.inflightFrames || !validBackend ||
                 info.resourceDescriptors > RendererInitInfo::MAX_DESCRIPTOR_COUNT ||
                 info.samplerDescriptors > RendererInitInfo::MAX_DESCRIPTOR_COUNT || info.descriptorSets > RendererInitInfo::MAX_DESCRIPTOR_COUNT ||
-                info.transientPoolBytes > DeviceInit::MAX_TRANSIENT_POOL_BYTES)
+                info.transientPoolBytes > DeviceInit::MAX_TRANSIENT_POOL_BYTES || !IsValidTransientAliasingMode(info.transientAliasingMode))
                 return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Renderer configuration exceeds supported ranges"};
             return CreateRuntimeRenderer(info);
         }

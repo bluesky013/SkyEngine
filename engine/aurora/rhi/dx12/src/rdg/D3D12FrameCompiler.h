@@ -133,8 +133,9 @@ namespace sky::aurora {
         std::vector<D3D12_RESOURCE_BARRIER> initializeImages;
     };
     struct D3D12RecordBatch {
-        uint32_t firstTask = 0;
-        uint32_t taskCount = 0;
+        uint32_t firstTask       = 0;
+        uint32_t taskCount       = 0;
+        bool     coordinatorOnly = false;
     };
     class D3D12FrameEncoder final {
     public:
@@ -142,6 +143,11 @@ namespace sky::aurora {
                                  ID3D12GraphicsCommandList *,
                                  ID3D12GraphicsCommandList1 *,
                                  const D3D12RecordBatch &) const noexcept;
+        std::optional<FrameError> EncodeCoordinatorBatch(const D3D12Functions &,
+                                                         D3D12CommandBuffer &,
+                                                         ID3D12GraphicsCommandList *,
+                                                         ID3D12GraphicsCommandList1 *,
+                                                         const D3D12RecordBatch &) const noexcept;
         std::optional<FrameError> EncodeSerial(const D3D12Functions &,
                                                D3D12CommandBuffer &,
                                                ID3D12GraphicsCommandList *,

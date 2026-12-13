@@ -16,12 +16,14 @@ namespace sky::aurora {
         };
         struct RenderPassClearStep {
             uint32_t                                logicalPass = UINT32_MAX;
+            VulkanBarriers                          before;
             std::vector<RenderPassClearSubresource> clears;
-            void                                    Encode(const VulkanDeviceFunctions &fn, VkCommandBuffer command, VkQueryPool pool) const noexcept
+            void                                    Encode(const VulkanDeviceFunctions &fn, VkCommandBuffer command, VkQueryPool pool, uint32_t querySlot) const noexcept
             {
-                const bool profiled = pool && logicalPass != UINT32_MAX;
+                before.Encode(fn, command);
+                const bool profiled = pool && querySlot != UINT32_MAX;
                 if (profiled)
-                    fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, 2 + 2 * logicalPass);
+                    fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, querySlot);
                 for (const auto &sub : clears) {
                     VkRenderPassBeginInfo info{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
                     info.renderPass        = sub.framebuffer->renderPass->handle;
@@ -36,7 +38,7 @@ namespace sky::aurora {
                     fn.vkCmdEndRenderPass2(command, &end);
                 }
                 if (profiled)
-                    fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, 3 + 2 * logicalPass);
+                    fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, querySlot + 1);
             }
         };
         struct RenderPassStep {
@@ -58,22 +60,23 @@ namespace sky::aurora {
             {
                 for (const auto &step : steps) {
                     if (const auto *copy = std::get_if<VulkanTransferStep>(&step)) {
-                        copy->Encode(fn, command, profilePool);
+                        copy->Encode(fn, command, profilePool, QuerySlot(copy->profilePass));
                         continue;
                     }
                     if (const auto *compute = std::get_if<VulkanComputeStep>(&step)) {
-                        compute->Encode(fn, command);
+                        compute->Encode(fn, command, profilePool, QuerySlot(compute->profilePass));
                         continue;
                     }
                     if (const auto *custom = std::get_if<VulkanCustomStep>(&step)) {
-                        if (auto result = custom->Encode(fn, command, rhi); auto *error = std::get_if<FrameError>(&result)) {
+                        if (auto result = custom->Encode(fn, command, rhi, profilePool, QuerySlot(custom->profilePass));
+                            auto *error = std::get_if<FrameError>(&result)) {
                             encodeError = std::move(*error);
                             return;
                         }
                         continue;
                     }
                     if (const auto *clear = std::get_if<RenderPassClearStep>(&step)) {
-                        clear->Encode(fn, command, profilePool);
+                        clear->Encode(fn, command, profilePool, QuerySlot(clear->logicalPass));
                         continue;
                     }
                     const auto &raster = std::get<RenderPassStep>(step);
@@ -90,18 +93,19 @@ namespace sky::aurora {
                     fn.vkCmdBeginRenderPass2(command, &info, &begin);
                     VkSubpassEndInfo end{VK_STRUCTURE_TYPE_SUBPASS_END_INFO};
                     for (size_t subpass = 0; subpass < raster.subpasses.size(); ++subpass) {
-                        const bool inlineCommands = fragments.empty() || !raster.fragments[subpass].count;
-                        begin.contents            = inlineCommands ? VK_SUBPASS_CONTENTS_INLINE : VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS;
+                        const bool     inlineCommands = fragments.empty() || !raster.fragments[subpass].count;
+                        const uint32_t querySlot      = QuerySlot(raster.logicalPasses[subpass]);
+                        begin.contents                = inlineCommands ? VK_SUBPASS_CONTENTS_INLINE : VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS;
                         if (subpass)
                             fn.vkCmdNextSubpass2(command, &begin, &end);
-                        if (profilePool && inlineCommands)
-                            fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profilePool, 2 + 2 * raster.logicalPasses[subpass]);
+                        if (profilePool && inlineCommands && querySlot != UINT32_MAX)
+                            fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profilePool, querySlot);
                         if (inlineCommands)
                             EncodeVulkanDraws(fn, command, raster.extent, raster.subpasses[subpass]);
                         else
                             fn.vkCmdExecuteCommands(command, raster.fragments[subpass].count, fragments.data() + raster.fragments[subpass].first);
-                        if (profilePool && inlineCommands)
-                            fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profilePool, 3 + 2 * raster.logicalPasses[subpass]);
+                        if (profilePool && inlineCommands && querySlot != UINT32_MAX)
+                            fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profilePool, querySlot + 1);
                     }
                     fn.vkCmdEndRenderPass2(command, &end);
                 }
@@ -112,14 +116,15 @@ namespace sky::aurora {
                                 const VulkanRasterPassPlan  &pass,
                                 const VulkanEncodeTask      &task) const noexcept override
             {
-                const auto &raster  = std::get<RenderPassStep>(steps[pass.nativeScope]);
-                const auto  subpass = std::get<VulkanRenderPassInheritance>(pass.inheritance).subpass;
-                if (profilePool && task.firstDraw == 0)
-                    fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profilePool, 2 + 2 * pass.logicalPass);
+                const auto    &raster    = std::get<RenderPassStep>(steps[pass.nativeScope]);
+                const auto     subpass   = std::get<VulkanRenderPassInheritance>(pass.inheritance).subpass;
+                const uint32_t querySlot = QuerySlot(pass.logicalPass);
+                if (profilePool && querySlot != UINT32_MAX && task.firstDraw == 0)
+                    fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profilePool, querySlot);
                 EncodeVulkanDraws(fn, command, raster.extent,
                                   std::span<const VulkanDraw>(raster.subpasses[subpass]).subspan(task.firstDraw, task.drawCount));
-                if (profilePool && task.firstDraw + task.drawCount == raster.subpasses[subpass].size())
-                    fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profilePool, 3 + 2 * pass.logicalPass);
+                if (profilePool && querySlot != UINT32_MAX && task.firstDraw + task.drawCount == raster.subpasses[subpass].size())
+                    fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profilePool, querySlot + 1);
             }
             std::vector<std::variant<VulkanTransferStep, RenderPassStep, VulkanComputeStep, VulkanCustomStep, RenderPassClearStep>> steps;
             VulkanBarriers                                                                                                          finalBarriers;
@@ -165,6 +170,7 @@ namespace sky::aurora {
                 const bool  isDepth = desc.format == PixelFormat::D32;
                 RenderPassClearStep step;
                 step.logicalPass = clear->profileLabel.empty() ? UINT32_MAX : index;
+                resources.ActivateAliasedImage(clear->image.index, step.before);
                 step.clears.reserve(static_cast<size_t>(clear->range.layers) * clear->range.levels);
                 const ImageLayout   finalState  = isDepth ? ImageLayout::DEPTH_STENCIL_ATTACHMENT : ImageLayout::COLOR_ATTACHMENT;
                 const VkImageLayout finalLayout = isDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
@@ -354,6 +360,7 @@ namespace sky::aurora {
                 if (auto *error = std::get_if<FrameError>(&vkView))
                     return std::move(*error);
                 colorSubresources[i]       = view.subresource;
+                resources.ActivateAliasedImage(att.image.index, step.before);
                 views[attIndex]            = std::get<VkImageView>(vkView);
                 fbKey.attachments[attIndex] = {image->GetId(), viewKey};
                 for (uint32_t c = 0; c < 4; ++c)
@@ -393,6 +400,7 @@ namespace sky::aurora {
                 if (auto *error = std::get_if<FrameError>(&depthView))
                     return std::move(*error);
                 depthSubresource               = raster.depth->view.layer * depth->GetDescriptor().mipLevels + raster.depth->view.mip;
+                resources.ActivateAliasedImage(raster.depth->image.index, step.before);
                 views[depthIndex]              = std::get<VkImageView>(depthView);
                 fbKey.attachments[depthIndex]  = {depth->GetId(), viewKey};
                 step.clear[depthIndex].depthStencil = {raster.depth->clear, 0};
@@ -422,6 +430,7 @@ namespace sky::aurora {
                 auto       *resolveImg       = resources.images[resolve.image.index];
                 const auto &resolveDesc      = resolveImg->GetDescriptor();
                 resolveSubresources[i]       = resolve.view.layer * resolveDesc.mipLevels + resolve.view.mip;
+                resources.ActivateAliasedImage(resolve.image.index, step.before);
                 const auto attachmentIndex   = step.attachmentCount++;
                 views[attachmentIndex]       = std::get<VkImageView>(resolvedView);
                 fbKey.attachments[attachmentIndex] = {resolveImg->GetId(), viewKey};
@@ -451,6 +460,7 @@ namespace sky::aurora {
                 auto       *resolveImg           = resources.images[resolve.image.index];
                 const auto &resolveDesc          = resolveImg->GetDescriptor();
                 depthResolveSubresource          = resolve.view.layer * resolveDesc.mipLevels + resolve.view.mip;
+                resources.ActivateAliasedImage(resolve.image.index, step.before);
                 const auto attachmentIndex       = step.attachmentCount++;
                 views[attachmentIndex]           = std::get<VkImageView>(resolvedView);
                 fbKey.attachments[attachmentIndex] = {resolveImg->GetId(), viewKey};
@@ -571,7 +581,11 @@ namespace sky::aurora {
             step.fragments[subpass] = ranges[i];
         }
         resources.Finish(semantic, encoder->finalBarriers);
-        plan->resources = std::move(resources.bindings);
+        uint32_t barriers = encoder->finalBarriers.Count();
+        for (const auto &step : encoder->steps)
+            barriers += std::visit([](const auto &s) { return s.before.Count(); }, step);
+        encoder->totalBarrierCount = barriers;
+        plan->resources            = std::move(resources.bindings);
         plan->graph     = std::move(graph);
         plan->encoder   = std::move(encoder);
         return plan;

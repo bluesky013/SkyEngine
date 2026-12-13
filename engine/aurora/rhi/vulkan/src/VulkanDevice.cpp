@@ -63,7 +63,8 @@ namespace sky::aurora {
 
     bool VulkanDevice::OnInit(const DeviceInit &init)
     {
-        transientPool             = std::make_unique<FrameTransientPool>(*this, FrameTransientPoolLimits{.bytes = init.transientPoolBytes});
+        transientPool = std::make_unique<FrameTransientPool>(
+            *this, FrameTransientPoolLimits{.bytes = init.transientPoolBytes, .aliasingMode = init.transientAliasingMode});
         dynamicRenderingRequested = instance.GetConfig().dynamicRendering;
         gpu                       = instance.GetActiveGpu();
         if (gpu == VK_NULL_HANDLE) {
@@ -114,7 +115,10 @@ namespace sky::aurora {
         capability.minStorageBufferOffsetAlignment = gpuProperties.properties.limits.minStorageBufferOffsetAlignment;
 
         // Vulkan NDC has +Y pointing down.
-        capability.clipSpaceYDown = true;
+        capability.clipSpaceYDown              = true;
+        capability.supportsTransientHeapAliasing = allocator != VK_NULL_HANDLE && deviceFn.vkCreateImage != nullptr &&
+                                                   deviceFn.vkGetImageMemoryRequirements != nullptr && deviceFn.vkCreateBuffer != nullptr &&
+                                                   deviceFn.vkDestroyBuffer != nullptr && deviceFn.vkGetBufferMemoryRequirements != nullptr;
 
         capability.isUMA = false;
         for (uint32_t i = 0; i < memoryProperties.memoryTypeCount; ++i) {
@@ -415,6 +419,175 @@ namespace sky::aurora {
             return nullptr;
         }
         return img;
+    }
+
+    namespace {
+        class VulkanTransientHeap final : public TransientMemoryHeap {
+        public:
+            VulkanTransientHeap(VulkanDevice      &dev,
+                                TransientHeapClass cls,
+                                VmaAllocation      alloc,
+                                uint64_t           sz,
+                                uint64_t           align,
+                                uint32_t           memTypeBit)
+                : device(dev), heapClass(cls), allocation(alloc), size(sz), alignment(align), memoryTypeBit(memTypeBit)
+            {
+            }
+            ~VulkanTransientHeap() override
+            {
+                if (allocation != VK_NULL_HANDLE)
+                    vmaFreeMemory(device.GetAllocator(), allocation);
+            }
+            Device *GetDevice() const noexcept override
+            {
+                return &device;
+            }
+            TransientHeapClass GetHeapClass() const noexcept override
+            {
+                return heapClass;
+            }
+            uint64_t GetSize() const noexcept override
+            {
+                return size;
+            }
+            uint64_t GetAlignment() const noexcept override
+            {
+                return alignment;
+            }
+            uint32_t GetMemoryTypeBits() const noexcept override
+            {
+                return memoryTypeBit;
+            }
+            VmaAllocation GetAllocation() const noexcept
+            {
+                return allocation;
+            }
+
+        private:
+            VulkanDevice      &device;
+            TransientHeapClass heapClass;
+            VmaAllocation      allocation    = VK_NULL_HANDLE;
+            uint64_t           size          = 0;
+            uint64_t           alignment     = 0;
+            uint32_t           memoryTypeBit = 0;
+        };
+    } // namespace
+
+    TransientMemoryRequirements VulkanDevice::GetTransientBufferMemoryRequirements(const Buffer::Descriptor &desc) const
+    {
+        if (!capability.supportsTransientHeapAliasing || desc.memory != MemoryType::GPU_ONLY || !desc.size)
+            return {};
+        VkBufferCreateInfo bufferCI{};
+        bufferCI.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bufferCI.size        = desc.size;
+        bufferCI.usage       = FromBufferUsageFlags(desc.usage);
+        bufferCI.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VkBuffer temp        = VK_NULL_HANDLE;
+        if (deviceFn.vkCreateBuffer(device, &bufferCI, nullptr, &temp) != VK_SUCCESS)
+            return {};
+        VkMemoryRequirements req{};
+        deviceFn.vkGetBufferMemoryRequirements(device, temp, &req);
+        deviceFn.vkDestroyBuffer(device, temp, nullptr);
+        uint32_t deviceLocalMask = 0;
+        for (uint32_t i = 0; i < memoryProperties.memoryTypeCount; ++i)
+            if (memoryProperties.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+                deviceLocalMask |= (1u << i);
+        const uint32_t bits = (req.memoryTypeBits & deviceLocalMask) ? (req.memoryTypeBits & deviceLocalMask) : req.memoryTypeBits;
+        return {req.size, std::max<uint64_t>(1, req.alignment), bits, req.size != 0 && bits != 0};
+    }
+
+    TransientMemoryRequirements VulkanDevice::GetTransientImageMemoryRequirements(const Image::Descriptor &desc) const
+    {
+        if (!capability.supportsTransientHeapAliasing || desc.memory != MemoryType::GPU_ONLY ||
+            desc.usage.TestBit(ImageUsageFlagBit::TRANSIENT))
+            return {};
+        const VkFormat vkFormat = FromPixelFormat(desc.format);
+        if (vkFormat == VK_FORMAT_UNDEFINED)
+            return {};
+        VkImageCreateInfo imageCI{};
+        imageCI.sType         = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        imageCI.flags         = VK_IMAGE_CREATE_ALIAS_BIT;
+        imageCI.imageType     = FromImageType(desc.imageType);
+        imageCI.format        = vkFormat;
+        imageCI.extent        = {desc.extent.width, desc.extent.height, desc.extent.depth};
+        imageCI.mipLevels     = desc.mipLevels;
+        imageCI.arrayLayers   = desc.arrayLayers;
+        imageCI.samples       = FromSampleCount(desc.samples);
+        imageCI.tiling        = VK_IMAGE_TILING_OPTIMAL;
+        imageCI.usage         = FromImageUsageFlags(desc.usage);
+        imageCI.sharingMode   = VK_SHARING_MODE_EXCLUSIVE;
+        imageCI.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (desc.viewUsage & ImageViewUsageFlagBit::CUBE_MAP_COMPATIBLE)
+            imageCI.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+        VkImage temp = VK_NULL_HANDLE;
+        if (deviceFn.vkCreateImage(device, &imageCI, nullptr, &temp) != VK_SUCCESS)
+            return {};
+        VkMemoryRequirements req{};
+        deviceFn.vkGetImageMemoryRequirements(device, temp, &req);
+        deviceFn.vkDestroyImage(device, temp, nullptr);
+        uint32_t deviceLocalMask = 0;
+        for (uint32_t i = 0; i < memoryProperties.memoryTypeCount; ++i)
+            if (memoryProperties.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+                deviceLocalMask |= (1u << i);
+        const uint32_t bits = (req.memoryTypeBits & deviceLocalMask) ? (req.memoryTypeBits & deviceLocalMask) : req.memoryTypeBits;
+        return {req.size, std::max<uint64_t>(1, req.alignment), bits, req.size != 0 && bits != 0};
+    }
+
+    TransientMemoryHeap *
+    VulkanDevice::CreateTransientHeap(TransientHeapClass heapClass, uint64_t size, uint64_t alignment, uint32_t memoryTypeBits)
+    {
+        if (!capability.supportsTransientHeapAliasing || !size || !memoryTypeBits)
+            return nullptr;
+        const uint64_t       align = std::max<uint64_t>(alignment, 64 * 1024);
+        VkMemoryRequirements req{size, align, memoryTypeBits};
+        VmaAllocationCreateInfo allocCI{};
+        allocCI.flags          = VMA_ALLOCATION_CREATE_CAN_ALIAS_BIT;
+        allocCI.usage          = VMA_MEMORY_USAGE_GPU_ONLY;
+        allocCI.memoryTypeBits = memoryTypeBits;
+        VmaAllocation     alloc = VK_NULL_HANDLE;
+        VmaAllocationInfo info{};
+        const VkResult    res = vmaAllocateMemory(allocator, &req, &allocCI, &alloc, &info);
+        if (res != VK_SUCCESS || alloc == VK_NULL_HANDLE) {
+            LOG_E(TAG, "vmaAllocateMemory for transient heap failed: %d", res);
+            return nullptr;
+        }
+        return new VulkanTransientHeap(*this, heapClass, alloc, size, align, 1u << info.memoryType);
+    }
+
+    Buffer *VulkanDevice::CreateAliasingBuffer(TransientMemoryHeap &heap, uint64_t offset, const Buffer::Descriptor &desc)
+    {
+        if (heap.GetDevice() != this)
+            return nullptr;
+        auto &vkHeap = static_cast<VulkanTransientHeap &>(heap);
+        auto *buf    = new VulkanBuffer(*this);
+        if (!buf->InitAliased(heap, vkHeap.GetAllocation(), offset, desc)) {
+            delete buf;
+            return nullptr;
+        }
+        return buf;
+    }
+
+    Image *VulkanDevice::CreateAliasingImage(TransientMemoryHeap &heap, uint64_t offset, const Image::Descriptor &desc)
+    {
+        if (heap.GetDevice() != this)
+            return nullptr;
+        auto &vkHeap = static_cast<VulkanTransientHeap &>(heap);
+        auto *img    = new VulkanImage(*this);
+        if (!img->InitAliased(heap, vkHeap.GetAllocation(), offset, desc)) {
+            delete img;
+            return nullptr;
+        }
+        return img;
+    }
+
+    bool VulkanDevice::SetTransientAliasingMode(TransientAliasingMode mode)
+    {
+        return transientPool && transientPool->SetAliasingMode(mode);
+    }
+
+    TransientAliasingMode VulkanDevice::GetTransientAliasingMode() const
+    {
+        return transientPool ? transientPool->GetAliasingMode() : TransientAliasingMode::OBJECT;
     }
 
     Sampler *VulkanDevice::CreateSampler(const Sampler::Descriptor &desc)

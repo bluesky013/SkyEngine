@@ -5,6 +5,7 @@
 #pragma once
 
 #include <aurora/rhi/Buffer.h>
+#include <aurora/rhi/Device.h>
 
 namespace sky::aurora {
 
@@ -16,6 +17,7 @@ namespace sky::aurora {
         ~MetalBuffer() override;
 
         bool Init(const Descriptor &desc);
+        bool InitAliased(TransientMemoryHeap &heap, void *mtlHeap, uint64_t offset, const Descriptor &desc);
 
         void *GetNativeHandle() const
         {
@@ -38,9 +40,10 @@ namespace sky::aurora {
         }
 
     private:
-        MetalDevice &device;
-        void        *buffer = nullptr;
-        Descriptor   descriptor;
+        MetalDevice           &device;
+        void                  *buffer = nullptr;
+        TransientMemoryHeapPtr owningHeap;
+        Descriptor             descriptor;
     };
 
 } // namespace sky::aurora

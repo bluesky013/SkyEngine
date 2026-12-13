@@ -143,21 +143,48 @@ namespace sky::aurora {
         providerOnly      = false;
         vulkanConfig      = {};
         rendererConfig    = {};
+        const auto [defaultPrepare, defaultEncode] = ResolveDefaultRendererWorkers();
+        rendererConfig.prepareWorkers              = defaultPrepare;
+        rendererConfig.encodeWorkers               = defaultEncode;
         shaderUsagePath   = {};
         shaderCacheConfig = {};
         ParseShaderCacheHostArgs(args, shaderCacheConfig);
-        constexpr std::array<std::pair<std::string_view, uint32_t RendererInitInfo::*>, 3> budgets{
-            {{"--aurora-resource-descriptors", &RendererInitInfo::resourceDescriptors},
-             {"--aurora-sampler-descriptors", &RendererInitInfo::samplerDescriptors},
-             {"--aurora-descriptor-sets", &RendererInitInfo::descriptorSets}}};
+        struct IntArgSpec {
+            std::string_view              flag;
+            uint32_t RendererInitInfo::*  member;
+            uint32_t                      maxValue;
+            const char                   *rangeText;
+        };
+        constexpr std::array<IntArgSpec, 5> budgets{{
+            {"--aurora-resource-descriptors", &RendererInitInfo::resourceDescriptors, RendererInitInfo::MAX_DESCRIPTOR_COUNT, "[1, 65536]"},
+            {"--aurora-sampler-descriptors", &RendererInitInfo::samplerDescriptors, RendererInitInfo::MAX_DESCRIPTOR_COUNT, "[1, 65536]"},
+            {"--aurora-descriptor-sets", &RendererInitInfo::descriptorSets, RendererInitInfo::MAX_DESCRIPTOR_COUNT, "[1, 65536]"},
+            {"--aurora-prepare-workers", &RendererInitInfo::prepareWorkers, 64u, "[1, 64]"},
+            {"--aurora-encode-workers", &RendererInitInfo::encodeWorkers, 64u, "[1, 64]"},
+        }};
         std::array<bool, budgets.size()> seen{};
+        bool                             seenAliasing = false;
         for (size_t i = 1; i < args.args.size(); ++i) {
             if (!args.args[i])
                 return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Renderer argument is null"};
             const std::string_view argument(args.args[i]);
             const auto             name = argument.substr(0, argument.find('='));
+            if (name == "--aurora-transient-aliasing") {
+                if (seenAliasing || name != argument || i + 1 == args.args.size() || !args.args[i + 1])
+                    return RendererError{RendererErrorCode::INVALID_ARGUMENT,
+                                         "--aurora-transient-aliasing requires one separate argument (object|heap) without duplicates"};
+                seenAliasing = true;
+                const std::string_view mode(args.args[++i]);
+                if (mode == "object")
+                    rendererConfig.transientAliasingMode = TransientAliasingMode::OBJECT;
+                else if (mode == "heap")
+                    rendererConfig.transientAliasingMode = TransientAliasingMode::HEAP;
+                else
+                    return RendererError{RendererErrorCode::INVALID_ARGUMENT, "--aurora-transient-aliasing must be 'object' or 'heap'"};
+                continue;
+            }
             for (size_t index = 0; index < budgets.size(); ++index) {
-                if (name != budgets[index].first)
+                if (name != budgets[index].flag)
                     continue;
                 if (seen[index] || name != argument || i + 1 == args.args.size() || !args.args[i + 1])
                     return RendererError{RendererErrorCode::INVALID_ARGUMENT,
@@ -166,9 +193,10 @@ namespace sky::aurora {
                 const std::string_view value(args.args[++i]);
                 uint32_t               count  = 0;
                 const auto             parsed = std::from_chars(value.data(), value.data() + value.size(), count);
-                if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() || !count || count > RendererInitInfo::MAX_DESCRIPTOR_COUNT)
-                    return RendererError{RendererErrorCode::INVALID_ARGUMENT, std::string(name) + " must be a decimal integer in [1, 65536]"};
-                rendererConfig.*budgets[index].second = count;
+                if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() || !count || count > budgets[index].maxValue)
+                    return RendererError{RendererErrorCode::INVALID_ARGUMENT,
+                                         std::string(name) + " must be a decimal integer in " + budgets[index].rangeText};
+                rendererConfig.*budgets[index].member = count;
                 break;
             }
         }
@@ -283,8 +311,9 @@ namespace sky::aurora {
             return false;
         }
         const auto active = host.Get()->GetInfo();
-        LOG_I(TAG, "Renderer host ready: backend=%u epoch=%llu", static_cast<unsigned>(active.backend),
-              static_cast<unsigned long long>(active.deviceEpoch));
+        LOG_I(TAG, "Renderer host ready: backend=%u epoch=%llu workers=%u/%u aliasing=%s", static_cast<unsigned>(active.backend),
+              static_cast<unsigned long long>(active.deviceEpoch), active.prepareWorkers, active.encodeWorkers,
+              active.transientAliasingMode == TransientAliasingMode::HEAP ? "heap" : "object");
         service->Register(*provider);
         sceneThread = std::this_thread::get_id();
         sceneService->Register(*this);

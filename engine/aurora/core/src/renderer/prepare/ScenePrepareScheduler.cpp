@@ -260,9 +260,12 @@ namespace sky::aurora {
             std::min<uint64_t>(state->info.maxParallelNodes, uint64_t{state->pool.GetThreadCount()} * ThreadPool::GetLocalQueueCapacity());
         auto  group = std::shared_ptr<PrepareJobGroup>(new PrepareJobGroup(std::move(data)));
         auto &batch = *group->state;
+        uint32_t totalChunks = 0;
+        for (const auto &work : batch.systems)
+            totalChunks += static_cast<uint32_t>(work.contexts.size());
         if (state->info.maxTaskNodes - remainingNodes > budget) {
             batch.serialFallback = true;
-            batch.dispatcher.CreateCheckedTask([ptr = &batch, plan, indices = std::move(indices)](ThreadContext &) {
+            batch.dispatcher.CreateCheckedTask([ptr = &batch, plan, indices = std::move(indices), totalChunks](ThreadContext &) {
                 ptr->result = ExecuteSerialPrepareChecked(plan, [&](SystemId id) {
                     const auto index = indices.at(id);
                     auto      &work  = ptr->systems[index];
@@ -272,9 +275,13 @@ namespace sky::aurora {
                         ptr->Join(index);
                     return std::move(ptr->result.nodes[index]);
                 });
+                ptr->result.parallelChunks = totalChunks;
+                ptr->result.serialFallback = true;
                 return ptr->result.Succeeded();
             });
         } else {
+            batch.result.parallelChunks = totalChunks;
+            batch.result.serialFallback = false;
             for (size_t i = 0; i < plan.systems.size(); ++i) {
                 auto &work = batch.systems[i];
                 for (size_t j = 0; j < work.contexts.size(); ++j) {

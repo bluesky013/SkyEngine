@@ -19,7 +19,9 @@ namespace sky::aurora {
         std::vector<PrepareNodeResult>         nodes;
         std::string                            error;
         std::shared_ptr<const PrepareProducts> products;
-        bool                                   cancelled = false;
+        bool                                   cancelled      = false;
+        uint32_t                               parallelChunks = 0;
+        bool                                   serialFallback = false;
         bool                                   Succeeded() const;
     };
 

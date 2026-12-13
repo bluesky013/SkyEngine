@@ -26,6 +26,12 @@ namespace sky::aurora {
     template <class Key, class Value, class Hash = std::hash<Key>>
     class FrameObjectCache final {
     public:
+        struct Stats {
+            uint64_t hits      = 0;
+            uint64_t misses    = 0;
+            uint64_t evictions = 0;
+            size_t   entries   = 0;
+        };
         explicit FrameObjectCache(size_t capacity = 2048) : capacity(capacity)
         {
         }
@@ -36,31 +42,49 @@ namespace sky::aurora {
                 std::lock_guard lock(mutex);
                 if (const auto found = index.find(&key); found != index.end()) {
                     entries.splice(entries.begin(), entries, found->second);
+                    ++hits;
                     return entries.front().value;
                 }
             }
             // Compile outside the map lock so slow native PSO/render-pass builds never stall unrelated lookups.
             auto result = factory();
             if (auto *value = std::get_if<Value>(&result); value && capacity) {
-                std::lock_guard lock(mutex);
-                if (const auto found = index.find(&key); found != index.end()) {
-                    entries.splice(entries.begin(), entries, found->second);
-                    return entries.front().value;
+                std::optional<Value> evicted;
+                {
+                    std::lock_guard lock(mutex);
+                    if (const auto found = index.find(&key); found != index.end()) {
+                        entries.splice(entries.begin(), entries, found->second);
+                        ++hits;
+                        return entries.front().value;
+                    }
+                    ++misses;
+                    entries.push_front({std::move(key), *value});
+                    index.emplace(&entries.front().key, entries.begin());
+                    if (entries.size() > capacity) {
+                        index.erase(&entries.back().key);
+                        evicted.emplace(std::move(entries.back().value));
+                        entries.pop_back();
+                        ++evictions;
+                    }
                 }
-                entries.push_front({std::move(key), *value});
-                index.emplace(&entries.front().key, entries.begin());
-                if (entries.size() > capacity) {
-                    index.erase(&entries.back().key);
-                    entries.pop_back();
-                }
+                evicted.reset();
             }
             return result;
         }
         void Clear()
         {
+            EntryList removed;
+            {
+                std::lock_guard lock(mutex);
+                index.clear();
+                removed.swap(entries);
+            }
+            removed.clear();
+        }
+        Stats GetStats() const noexcept
+        {
             std::lock_guard lock(mutex);
-            index.clear();
-            entries.clear();
+            return {hits, misses, evictions, entries.size()};
         }
 
     private:
@@ -82,9 +106,12 @@ namespace sky::aurora {
         };
         using EntryList = std::list<Entry>;
         const size_t                                                                 capacity;
-        std::mutex                                                                   mutex;
+        mutable std::mutex                                                           mutex;
         EntryList                                                                    entries;
         std::unordered_map<const Key *, typename EntryList::iterator, KeyPtrHash, KeyPtrEqual> index;
+        uint64_t                                                                     hits      = 0;
+        uint64_t                                                                     misses    = 0;
+        uint64_t                                                                     evictions = 0;
     };
 
     struct FramePipelineKey {

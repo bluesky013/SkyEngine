@@ -29,6 +29,7 @@ namespace sky::aurora {
         std::vector<CounterPtr<RefObject>>           resources;
         std::shared_ptr<const void>                  payload;
         std::shared_ptr<const FrameGpuProfileReader> profile;
+        FrameGraphTelemetry                          telemetry;
         std::function<void()>                        onAccepted;
         std::function<void()>                        onIndeterminate;
     };
@@ -44,7 +45,13 @@ namespace sky::aurora {
     std::optional<uint64_t> FrameRangeOffset(uint64_t cursor, uint64_t capacity, uint64_t size, uint64_t alignment) noexcept;
 
     struct FrameResourceBindings;
+    struct FrameTransientPoolStats;
     struct FrameStateChanges;
+    void PopulateCommonFrameGraphTelemetry(const FrozenFrameGraph        &graph,
+                                           std::span<const uint32_t>      livePasses,
+                                           const FrameResourceBindings   &bindings,
+                                           const FrameTransientPoolStats &poolStats,
+                                           FrameGraphTelemetry           &out) noexcept;
     struct FramePlanLease {
         CompiledFrameIdentity                    identity;
         std::shared_ptr<const uint8_t>           borrower;

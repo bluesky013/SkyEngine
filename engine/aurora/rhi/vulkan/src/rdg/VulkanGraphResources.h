@@ -18,8 +18,13 @@ namespace sky::aurora {
         VkAccessFlags2        access = 0;
     };
     struct VulkanBarriers {
+        std::vector<VkMemoryBarrier2>       memory;
         std::vector<VkBufferMemoryBarrier2> buffers;
         std::vector<VkImageMemoryBarrier2>  images;
+        uint32_t                            Count() const noexcept
+        {
+            return static_cast<uint32_t>(memory.size() + buffers.size() + images.size());
+        }
         void                                Encode(const VulkanDeviceFunctions &, VkCommandBuffer) const noexcept;
     };
     struct VulkanTransferStep {
@@ -30,7 +35,7 @@ namespace sky::aurora {
         VkBufferCopy      bufferRegion{};
         VkBufferImageCopy imageRegion{};
         uint32_t          profilePass = UINT32_MAX;
-        void              Encode(const VulkanDeviceFunctions &, VkCommandBuffer, VkQueryPool = VK_NULL_HANDLE) const noexcept;
+        void              Encode(const VulkanDeviceFunctions &, VkCommandBuffer, VkQueryPool = VK_NULL_HANDLE, uint32_t querySlot = UINT32_MAX) const noexcept;
     };
     struct VulkanDescriptorSet {
         uint32_t              set        = 0;
@@ -65,14 +70,16 @@ namespace sky::aurora {
         uint32_t                          groupsX = 1, groupsY = 1, groupsZ = 1;
         VkBuffer                          indirect       = VK_NULL_HANDLE;
         VkDeviceSize                      indirectOffset = 0;
-        void                              Encode(const VulkanDeviceFunctions &, VkCommandBuffer) const noexcept;
+        uint32_t                          profilePass    = UINT32_MAX;
+        void                              Encode(const VulkanDeviceFunctions &, VkCommandBuffer, VkQueryPool = VK_NULL_HANDLE, uint32_t querySlot = UINT32_MAX) const noexcept;
     };
     struct VulkanCustomStep {
         VulkanBarriers                                before;
         std::shared_ptr<const FrameCustomPassEncoder> encoder;
         std::vector<Image *>                          images;
         std::vector<Buffer *>                         buffers;
-        FrameOperationResult                          Encode(const VulkanDeviceFunctions &, VkCommandBuffer, CommandBuffer &) const noexcept;
+        uint32_t                                      profilePass = UINT32_MAX;
+        FrameOperationResult Encode(const VulkanDeviceFunctions &, VkCommandBuffer, CommandBuffer &, VkQueryPool = VK_NULL_HANDLE, uint32_t querySlot = UINT32_MAX) const noexcept;
     };
     class VulkanGraphResources;
     void EncodeVulkanDraws(const VulkanDeviceFunctions &, VkCommandBuffer, VkExtent2D, std::span<const VulkanDraw>) noexcept;
@@ -119,6 +126,8 @@ namespace sky::aurora {
         std::variant<FrameError, VkImageView> AttachmentView(GraphImageHandle, const RasterAttachmentView &, VulkanImageViewKey *outKey = nullptr);
         void        ImageBarrier(uint32_t, ImageLayout target, VulkanBarriers &, const ImageSubRange &range = {});
         void        BufferBarrier(uint32_t, CopyBufferState target, VulkanBarriers &, VkPipelineStageFlags2 stages = 0, VkAccessFlags2 access = 0);
+        VulkanResourceAccess ActivateAliasedBuffer(uint32_t index, VulkanBarriers &out);
+        VulkanResourceAccess ActivateAliasedImage(uint32_t index, VulkanBarriers &out);
         void        Finish(const FrameGraphAnalysis &, VulkanBarriers &);
         ImageLayout GetImageState(uint32_t index, uint32_t subresource) const
         {
@@ -138,6 +147,12 @@ namespace sky::aurora {
         const FrameGraphData                 &data;
         std::vector<VulkanResourceAccess>     bufferStates;
         std::vector<std::vector<ImageLayout>> imageStates;
+        struct AliasPred {
+            bool     isImage  = false;
+            uint32_t physical = 0;
+        };
+        std::vector<std::vector<AliasPred>> aliasBufferPreds, aliasImagePreds;
+        std::vector<uint8_t>                aliasBufferActivated, aliasImageActivated;
         struct BindingGroupKey {
             const FrameBindingGroup *group         = nullptr;
             uint32_t                 depthOverride = UINT32_MAX;
@@ -176,21 +191,27 @@ namespace sky::aurora {
             auto step = resources.Copy(*copy, uses);
             if (auto *error = std::get_if<FrameError>(&step))
                 return std::move(*error);
-            steps.emplace_back(std::move(std::get<VulkanTransferStep>(step)));
+            auto transfer        = std::move(std::get<VulkanTransferStep>(step));
+            transfer.profilePass = copy->profileLabel.empty() ? UINT32_MAX : passIndex;
+            steps.emplace_back(std::move(transfer));
             return {};
         }
         if (const auto *compute = std::get_if<FrameComputePass>(&pass)) {
             auto step = ResolveVulkanCompute(device, context, lease, resources, *compute, uses);
             if (auto *error = std::get_if<FrameError>(&step))
                 return std::move(*error);
-            steps.emplace_back(std::move(std::get<VulkanComputeStep>(step)));
+            auto comp        = std::move(std::get<VulkanComputeStep>(step));
+            comp.profilePass = compute->profileLabel.empty() ? UINT32_MAX : passIndex;
+            steps.emplace_back(std::move(comp));
             return {};
         }
         if (const auto *custom = std::get_if<FrameCustomPass>(&pass)) {
             auto step = resources.Custom(*custom, uses);
             if (auto *error = std::get_if<FrameError>(&step))
                 return std::move(*error);
-            steps.emplace_back(std::move(std::get<VulkanCustomStep>(step)));
+            auto cust        = std::move(std::get<VulkanCustomStep>(step));
+            cust.profilePass = custom->profileLabel.empty() ? UINT32_MAX : passIndex;
+            steps.emplace_back(std::move(cust));
             return {};
         }
         return FrameError{FrameErrorCode::INVALID_STATE, "Expected non-raster pass"};
@@ -205,11 +226,23 @@ namespace sky::aurora {
         if (workerCount <= 1 || maxRecordings <= 1 || rasterDrawCounts.empty())
             return ranges;
 
-        // Only offload heavy passes to secondary CBs; small passes execute inline in the primary CB.
+        // Offload heavy passes (>= 32 draws) and, when multiple moderate passes accumulate >= 64 draws,
+        // distribute those moderate passes (>= 16 draws each) across workers; tiny frames stay inline.
         std::vector<uint32_t> heavyPasses;
-        uint64_t              heavyDraws = 0;
+        uint64_t              heavyDraws        = 0;
+        uint32_t              moderatePassCount = 0;
+        uint64_t              moderateDraws     = 0;
+        constexpr uint32_t    kModeratePassMin  = kMinDrawsPerParallelChunk / 2;
         for (uint32_t i = 0; i < rasterDrawCounts.size(); ++i) {
-            if (rasterDrawCounts[i] >= kMinDrawsPerParallelChunk) {
+            if (rasterDrawCounts[i] >= kModeratePassMin) {
+                ++moderatePassCount;
+                moderateDraws += rasterDrawCounts[i];
+            }
+        }
+        const bool     useMultiPass = moderatePassCount >= 2 && moderateDraws >= kMinDrawsPerParallelChunk * 2;
+        const uint32_t minPassDraws = useMultiPass ? kModeratePassMin : kMinDrawsPerParallelChunk;
+        for (uint32_t i = 0; i < rasterDrawCounts.size(); ++i) {
+            if (rasterDrawCounts[i] >= minPassDraws) {
                 heavyPasses.push_back(i);
                 heavyDraws += rasterDrawCounts[i];
             }

@@ -19,6 +19,11 @@ TEST(DefaultPanelsTest, RegistersCorePanelIds)
     EXPECT_TRUE(registry.Contains("outputlog"));
     EXPECT_TRUE(registry.Contains("console"));
     EXPECT_TRUE(registry.Contains("assets"));
+    EXPECT_TRUE(registry.Contains("profiler"));
+
+    const PanelInfo *profiler = registry.Find("profiler");
+    ASSERT_NE(profiler, nullptr);
+    EXPECT_EQ(profiler->title, "FrameGraph Profiler");
 
     const PanelInfo *console = registry.Find("console");
     ASSERT_NE(console, nullptr);

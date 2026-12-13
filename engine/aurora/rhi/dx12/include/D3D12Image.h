@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <aurora/rhi/Device.h>
 #include <aurora/rhi/Image.h>
 
 #include <D3D12MemAlloc.h>
@@ -23,6 +24,7 @@ namespace sky::aurora {
         ~D3D12Image() override;
 
         bool     Init(const Descriptor &desc);
+        bool     InitAliased(TransientMemoryHeap &heap, D3D12MA::Allocation *heapAllocation, uint64_t offset, const Descriptor &desc);
         uint64_t GetMipLayerCount() const noexcept override
         {
             return uint64_t(descriptor.mipLevels) * descriptor.arrayLayers;
@@ -65,6 +67,7 @@ namespace sky::aurora {
         D3D12Device                &device;
         ComPtr<ID3D12Resource>      resource;
         ComPtr<D3D12MA::Allocation> allocation;
+        TransientMemoryHeapPtr      owningHeap;
         DXGI_FORMAT                 dxgiFormat  = DXGI_FORMAT_UNKNOWN;
         PixelFormat                 pixelFormat = PixelFormat::UNDEFINED;
         uint32_t                    mipLevels   = 1;

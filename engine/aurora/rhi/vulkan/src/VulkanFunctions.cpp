@@ -184,9 +184,14 @@ namespace sky::aurora {
 
         LOAD_DEVICE(vkCmdPushConstants);
 
+        LOAD_DEVICE(vkCreateImage);
         LOAD_DEVICE(vkCreateImageView);
         LOAD_DEVICE(vkDestroyImageView);
         LOAD_DEVICE(vkDestroyImage);
+        LOAD_DEVICE(vkGetImageMemoryRequirements);
+        LOAD_DEVICE(vkCreateBuffer);
+        LOAD_DEVICE(vkDestroyBuffer);
+        LOAD_DEVICE(vkGetBufferMemoryRequirements);
 
         LOAD_DEVICE(vkQueueSubmit);
         LOAD_DEVICE(vkQueueWaitIdle);

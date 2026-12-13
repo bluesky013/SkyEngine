@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <aurora/rhi/Device.h>
 #include <aurora/rhi/Image.h>
 
 namespace sky::aurora {
@@ -16,6 +17,7 @@ namespace sky::aurora {
         ~MetalImage() override;
 
         bool Init(const Descriptor &desc, bool forceArray = false);
+        bool InitAliased(TransientMemoryHeap &heap, void *mtlHeap, uint64_t offset, const Descriptor &desc);
 
         // Wrap an externally-owned MTLTexture (e.g. from a CAMetalDrawable).
         // Caller is responsible for keeping it alive until Reset() / destruction.
@@ -47,10 +49,11 @@ namespace sky::aurora {
         }
 
     private:
-        Descriptor   descriptor;
-        MetalDevice &device;
-        void        *texture     = nullptr;
-        bool         owned       = true;
+        Descriptor             descriptor;
+        MetalDevice           &device;
+        void                  *texture     = nullptr;
+        TransientMemoryHeapPtr owningHeap;
+        bool                   owned       = true;
         PixelFormat  pixelFormat = PixelFormat::UNDEFINED;
         uint32_t     mipLevels   = 1;
         uint32_t     arrayLayers = 1;

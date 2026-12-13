@@ -167,7 +167,7 @@ namespace {
         {
             auto  result = ctx.Compile(lease, graph);
             auto *plan   = std::get_if<std::unique_ptr<BackendCompiledFrame>>(&result);
-            EXPECT_TRUE(plan);
+            EXPECT_TRUE(plan) << (std::holds_alternative<FrameError>(result) ? std::get<FrameError>(result).message : "no-work");
             return plan ? std::move(*plan) : nullptr;
         }
         FrameCollectResult Collect(EncodingTicket ticket)
@@ -915,6 +915,261 @@ TEST_P(FrameTransient, BufferExportsAndIncompatibleStoragePreventAliasing)
         EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
     }
     EXPECT_EQ(Pool().GetStats().aliases, 0u);
+}
+
+TEST_P(FrameTransient, CrossFormatHeapAliasingSavesMemoryAndPassesValidationSerialAndParallel)
+{
+    ASSERT_TRUE(device->GetCapability().supportsTransientHeapAliasing);
+    const auto computeFn = CompileGpuFunction(*device, kGpuComputeImageSource, ShaderStageFlagBit::CS, "CSMain");
+    ASSERT_TRUE(computeFn);
+    Shader::Descriptor csDesc{};
+    csDesc.cs = computeFn.Get();
+    ShaderPtr computeShader(device->CreateShader(csDesc));
+    ASSERT_TRUE(computeShader);
+
+    const auto sampleVs = CompileGpuFunction(*device, kGpuSampleSource, ShaderStageFlagBit::VS, "VSMain");
+    const auto sampleFs = CompileGpuFunction(*device, kGpuSampleSource, ShaderStageFlagBit::FS, "PSMain");
+    ASSERT_TRUE(sampleVs && sampleFs);
+    Shader::Descriptor sampleDesc{};
+    sampleDesc.vs = sampleVs.Get();
+    sampleDesc.ps = sampleFs.Get();
+    ShaderPtr  sampleShader(device->CreateShader(sampleDesc));
+    SamplerPtr sampler(device->CreateSampler({}));
+    ASSERT_TRUE(sampleShader && sampler);
+
+    const auto pollOne = [&]() -> FrameCompletion {
+        std::array<FrameCompletion, 1> completed;
+        const auto                     deadline = std::chrono::steady_clock::now() + 5s;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (context->PollCompleted(completed))
+                return completed[0];
+            std::this_thread::sleep_for(1ms);
+        }
+        ADD_FAILURE() << "Completion timed out";
+        return {};
+    };
+
+    const auto buildGraph = [&](const BufferPtr &readback) {
+        FrameGraphBuilder builder;
+        const auto        rb = Import(builder, readback, false);
+
+        // 4 disjoint-lifetime different-format/extent RT_DS images (logical sum = 10 MiB, peak = 4 MiB).
+        // Image A: RGBA16_SFLOAT 512x512 (2 MiB) -> Raster clear (1,0,0,1) -> sampled into tiny output (WAR shader read!).
+        Image::Descriptor descA;
+        descA.format = PixelFormat::RGBA16_SFLOAT;
+        descA.extent = {512, 512, 1};
+        descA.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::SAMPLED;
+        const auto imgA = std::get<GraphImageHandle>(builder.CreateTransient(descA));
+
+        Image::Descriptor descSmall;
+        descSmall.format = PixelFormat::RGBA8_UNORM;
+        descSmall.extent = {8, 8, 1};
+        descSmall.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
+        const auto imgSmall = std::get<GraphImageHandle>(builder.CreateTransient(descSmall));
+
+        FrameRasterPass passA;
+        passA.color = imgA;
+        passA.load  = LoadOp::CLEAR;
+        passA.clear = ClearValue{1.f, 0.f, 0.f, 1.f};
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(passA))));
+
+        FrameRasterPass passSampleA;
+        passSampleA.color = imgSmall;
+        passSampleA.load  = LoadOp::CLEAR;
+        RasterDraw sampleDraw;
+        sampleDraw.shader  = sampleShader;
+        sampleDraw.command = {3, 1, 0, 0};
+        RasterBindingDraft sampleBindings;
+        sampleBindings.images.push_back({0, 0, imgA, {}});
+        sampleBindings.samplers.push_back({0, 1, sampler});
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(sampleDraw, std::move(sampleBindings))));
+        passSampleA.draws.push_back(std::move(sampleDraw));
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(passSampleA))));
+
+        BufferImageCopy copyA{};
+        copyA.bufferOffset    = 0;
+        copyA.imageExtent     = {1, 1, 1};
+        copyA.subRange.layers = 1;
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(
+            builder.Copy(BufferImageCopyPass{rb, imgSmall, copyA, ImageCopyDirection::IMAGE_TO_BUFFER})));
+
+        // Image B: RGBA8_UNORM 1024x1024 (4 MiB) with RENDER_TARGET | STORAGE | TRANSFER_SRC, first-written by Compute UAV!
+        // Exercises WAR (shader-read on A -> aliased UAV write on B) and DX12 RT/DS DiscardResource before UAV write.
+        Image::Descriptor descB;
+        descB.format = PixelFormat::RGBA8_UNORM;
+        descB.extent = {1024, 1024, 1};
+        descB.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::STORAGE | ImageUsageFlagBit::TRANSFER_SRC;
+        const auto imgB = std::get<GraphImageHandle>(builder.CreateTransient(descB));
+
+        FrameComputePass passB;
+        passB.shader   = computeShader;
+        passB.dispatch = CmdDispatch{4, 4, 1};
+        ComputeBindingDraft cb;
+        cb.images.push_back({0, 0, imgB, {}, FrameAccessMode::WRITE});
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(SetComputeBindings(passB, std::move(cb))));
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Compute(std::move(passB))));
+
+        BufferImageCopy copyB{};
+        copyB.bufferOffset    = 512;
+        copyB.imageExtent     = {1, 1, 1};
+        copyB.subRange.layers = 1;
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(
+            builder.Copy(BufferImageCopyPass{rb, imgB, copyB, ImageCopyDirection::IMAGE_TO_BUFFER})));
+
+        // Image C: RG16_SFLOAT 1024x512 (2 MiB) -> Raster clear (0.5, 0.25, 0, 1) -> copy to readback.
+        Image::Descriptor descC;
+        descC.format = PixelFormat::RG16_SFLOAT;
+        descC.extent = {1024, 512, 1};
+        descC.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
+        const auto imgC = std::get<GraphImageHandle>(builder.CreateTransient(descC));
+
+        FrameRasterPass passC;
+        passC.color = imgC;
+        passC.load  = LoadOp::CLEAR;
+        passC.clear = ClearValue{0.5f, 0.25f, 0.f, 1.f};
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(passC))));
+
+        BufferImageCopy copyC{};
+        copyC.bufferOffset    = 1024;
+        copyC.imageExtent     = {1, 1, 1};
+        copyC.subRange.layers = 1;
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(
+            builder.Copy(BufferImageCopyPass{rb, imgC, copyC, ImageCopyDirection::IMAGE_TO_BUFFER})));
+
+        // Image D: RGBA8_UNORM 512x1024 (2 MiB) with D32 depth -> Raster clear blue (0,0,1,1) -> copy to readback.
+        Image::Descriptor descD;
+        descD.format = PixelFormat::RGBA8_UNORM;
+        descD.extent = {512, 1024, 1};
+        descD.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
+        const auto imgD = std::get<GraphImageHandle>(builder.CreateTransient(descD));
+
+        Image::Descriptor descDepth;
+        descDepth.format = PixelFormat::D32;
+        descDepth.extent = {512, 1024, 1};
+        descDepth.usage  = ImageUsageFlagBit::DEPTH_STENCIL;
+        const auto imgDepth = std::get<GraphImageHandle>(builder.CreateTransient(descDepth));
+
+        FrameRasterPass passD;
+        passD.color = imgD;
+        passD.load  = LoadOp::CLEAR;
+        passD.clear = ClearValue{0.f, 0.f, 1.f, 1.f};
+        passD.depth = RasterDepthAttachment{imgDepth};
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(passD))));
+
+        BufferImageCopy copyD{};
+        copyD.bufferOffset    = 1536;
+        copyD.imageExtent     = {1, 1, 1};
+        copyD.subRange.layers = 1;
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(
+            builder.Copy(BufferImageCopyPass{rb, imgD, copyD, ImageCopyDirection::IMAGE_TO_BUFFER})));
+
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export({rb, 0, 4})));
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export({rb, 512, 4})));
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export({rb, 1024, 4})));
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export({rb, 1536, 4})));
+        return Freeze(builder);
+    };
+
+    const auto checkReadback = [](const BufferPtr &rb) {
+        const auto *px = rb->Map();
+        ASSERT_TRUE(px);
+        // imgSmall sampled imgA (red)
+        EXPECT_EQ(px[0], 255u);
+        EXPECT_EQ(px[1], 0u);
+        EXPECT_EQ(px[2], 0u);
+        EXPECT_EQ(px[3], 255u);
+        // imgB written by compute (green)
+        EXPECT_EQ(px[512], 0u);
+        EXPECT_EQ(px[513], 255u);
+        EXPECT_EQ(px[514], 0u);
+        EXPECT_EQ(px[515], 255u);
+        // imgD cleared blue
+        EXPECT_EQ(px[1536], 0u);
+        EXPECT_EQ(px[1537], 0u);
+        EXPECT_EQ(px[1538], 255u);
+        EXPECT_EQ(px[1539], 255u);
+        rb->UnMap();
+    };
+
+    // 1. OBJECT mode baseline: zero heap blocks/aliases.
+    ASSERT_TRUE(device->SetTransientAliasingMode(TransientAliasingMode::OBJECT));
+    EXPECT_EQ(device->GetTransientAliasingMode(), TransientAliasingMode::OBJECT);
+    {
+        auto rb        = Host(false, 2048);
+        auto graph     = buildGraph(rb);
+        auto recording = Record(Compile(*context, Begin(*context), graph));
+        ASSERT_TRUE(recording);
+        ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recording)));
+        const auto done = pollOne();
+        ASSERT_EQ(done.status, FrameCompletionStatus::COMPLETE);
+        EXPECT_EQ(done.telemetry.aliasingMode, TransientAliasingMode::OBJECT);
+        EXPECT_EQ(done.telemetry.transientHeapBlocks, 0u);
+        EXPECT_EQ(done.telemetry.transientHeapAliases, 0u);
+        EXPECT_GE(done.telemetry.transientLogicalBytes, 10ull * 1024 * 1024);
+        EXPECT_EQ(done.telemetry.transientPhysicalBytes, done.telemetry.transientLogicalBytes);
+        checkReadback(rb);
+    }
+
+    // 2. HEAP mode under serial (workers=1) and parallel (workers=3), plus steady-state reuse & in-flight isolation.
+    ASSERT_TRUE(device->SetTransientAliasingMode(TransientAliasingMode::HEAP));
+    EXPECT_EQ(device->GetTransientAliasingMode(), TransientAliasingMode::HEAP);
+    for (const uint32_t workers : {1u, 3u}) {
+        SCOPED_TRACE(workers);
+        info.parallelNum = workers;
+        info.inflightNum = 2;
+        context.reset(device->CreateFrameContext(info));
+        ASSERT_TRUE(context);
+
+        auto rb0   = Host(false, 2048);
+        auto rb1   = Host(false, 2048);
+        auto g0    = buildGraph(rb0);
+        auto g1    = buildGraph(rb1);
+
+        // Two consecutive frames in flight simultaneously -> distinct heap blocks while in flight, both valid.
+        auto rec0 = Record(Compile(*context, Begin(*context), g0));
+        ASSERT_TRUE(rec0);
+        ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(rec0)));
+        auto rec1 = Record(Compile(*context, Begin(*context), g1));
+        ASSERT_TRUE(rec1);
+        ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(rec1)));
+        const auto done0 = pollOne();
+        const auto done1 = pollOne();
+        ASSERT_EQ(done0.status, FrameCompletionStatus::COMPLETE);
+        ASSERT_EQ(done1.status, FrameCompletionStatus::COMPLETE);
+        EXPECT_EQ(done0.telemetry.aliasingMode, TransientAliasingMode::HEAP);
+        EXPECT_GE(done0.telemetry.transientHeapBlocks, 1u);
+        EXPECT_GE(done0.telemetry.transientHeapAliases, 2u);
+        EXPECT_LT(done0.telemetry.transientPhysicalBytes, done0.telemetry.transientLogicalBytes);
+        checkReadback(rb0);
+        checkReadback(rb1);
+
+        // 3rd steady-state frame reuses pooled heap blocks and placed resources (framebufferHits > 0 on RenderPass2).
+        const uint64_t heapAllocsBefore = Pool().GetStats().heapAllocations;
+        auto           rec2             = Record(Compile(*context, Begin(*context), g0));
+        ASSERT_TRUE(rec2);
+        ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(rec2)));
+        const auto done2 = pollOne();
+        ASSERT_EQ(done2.status, FrameCompletionStatus::COMPLETE);
+        EXPECT_EQ(Pool().GetStats().heapAllocations, heapAllocsBefore);
+        if (GetParam() == 1) {
+            EXPECT_GT(done2.telemetry.framebufferHits, 0u);
+        }
+        checkReadback(rb0);
+    }
+
+    // 3. Hot-switch back to OBJECT mode at runtime and verify clean execution.
+    ASSERT_TRUE(device->SetTransientAliasingMode(TransientAliasingMode::OBJECT));
+    {
+        auto rb        = Host(false, 2048);
+        auto recording = Record(Compile(*context, Begin(*context), buildGraph(rb)));
+        ASSERT_TRUE(recording);
+        ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recording)));
+        const auto done = pollOne();
+        ASSERT_EQ(done.status, FrameCompletionStatus::COMPLETE);
+        EXPECT_EQ(done.telemetry.aliasingMode, TransientAliasingMode::OBJECT);
+        EXPECT_EQ(done.telemetry.transientHeapBlocks, 0u);
+        checkReadback(rb);
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(NativeCompilers, FrameTransient, testing::Values(0u, 1u, 2u));

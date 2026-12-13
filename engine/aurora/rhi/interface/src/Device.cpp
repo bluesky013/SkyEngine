@@ -13,7 +13,8 @@ namespace sky::aurora {
 
     bool Device::Init(const DeviceInit &init)
     {
-        if (!init.transientPoolBytes || init.transientPoolBytes > DeviceInit::MAX_TRANSIENT_POOL_BYTES)
+        if (!init.transientPoolBytes || init.transientPoolBytes > DeviceInit::MAX_TRANSIENT_POOL_BYTES ||
+            !IsValidTransientAliasingMode(init.transientAliasingMode))
             return false;
         if (!OnInit(init)) {
             return false;

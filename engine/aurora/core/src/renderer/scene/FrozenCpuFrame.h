@@ -13,6 +13,13 @@
 #include <utility>
 #include <vector>
 
+#ifdef OPTIONAL
+#undef OPTIONAL
+#endif
+#ifdef REGISTERED
+#undef REGISTERED
+#endif
+
 namespace sky::aurora {
 
     inline AccessOwner SceneAccessOwner(SceneId scene)
@@ -407,6 +414,7 @@ namespace sky::aurora {
         {
             return selection.scenes;
         }
+        size_t SceneEntityCount(SceneId id) const;
         std::span<const FrozenViewInput> Views() const
         {
             return views;

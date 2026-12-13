@@ -58,6 +58,30 @@ namespace sky::editor {
 
         // Configure before Init; sampling counts only completed GPU frames that render the bound World.
         bool ConfigureGpuProfiling(uint32_t warmupFrames, uint32_t sampleFrames, bool enableValidation = false);
+        void ConfigureExecution(std::optional<uint32_t>                     prepareWorkers,
+                                std::optional<uint32_t>                     encodeWorkers,
+                                std::optional<aurora::TransientAliasingMode> aliasingMode)
+        {
+            prepareWorkersOverride = prepareWorkers;
+            encodeWorkersOverride  = encodeWorkers;
+            aliasingModeOverride   = aliasingMode;
+        }
+        bool SetGpuProfilingEnabled(bool enabled)
+        {
+            return host.Get() ? host.Get()->SetGpuProfilingEnabled(enabled) : false;
+        }
+        bool IsGpuProfilingEnabled() const
+        {
+            return host.Get() ? host.Get()->IsGpuProfilingEnabled() : false;
+        }
+        bool SetTransientAliasingMode(aurora::TransientAliasingMode mode)
+        {
+            return host.Get() ? host.Get()->SetTransientAliasingMode(mode) : false;
+        }
+        aurora::TransientAliasingMode GetTransientAliasingMode() const
+        {
+            return host.Get() ? host.Get()->GetTransientAliasingMode() : aurora::TransientAliasingMode::OBJECT;
+        }
         void ConfigureShaderCache(aurora::ShaderCacheHostConfig config)
         {
             shaderCacheConfig = std::move(config);
@@ -247,6 +271,9 @@ namespace sky::editor {
         aurora::ShaderResources                       shaderResources;
         aurora::ShaderCacheHostConfig                 shaderCacheConfig;
         bool                                          ownsLocalShaderCache = false;
+        std::optional<uint32_t>                       prepareWorkersOverride;
+        std::optional<uint32_t>                       encodeWorkersOverride;
+        std::optional<aurora::TransientAliasingMode>  aliasingModeOverride;
         aurora::Extent2D                              sceneExtent{640, 360}, submittedSceneExtent{640, 360};
         uint64_t                                      sceneRevision = 0, viewRevision = 0;
         uint64_t                                      extensionEpoch = 1;
