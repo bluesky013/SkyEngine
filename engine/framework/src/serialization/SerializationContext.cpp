@@ -43,15 +43,31 @@ namespace sky {
         RegisterExportPresetReflection(this);
     }
 
+    bool SerializationContext::Unregister(const Uuid &id)
+    {
+        std::unique_lock<std::shared_mutex> lock(contextMutex);
+        auto                                iter = types.find(id);
+        if (iter == types.end()) {
+            return false;
+        }
+        if (iter->second.info != nullptr) {
+            lookupTable.erase(iter->second.info->name);
+        }
+        types.erase(iter);
+        return true;
+    }
+
     TypeNode *SerializationContext::FindType(const std::string_view &key)
     {
-        auto iter = lookupTable.find(key);
+        std::shared_lock<std::shared_mutex> lock(contextMutex);
+        auto                                iter = lookupTable.find(key);
         return iter == lookupTable.end() ? nullptr : iter->second;
     }
 
     TypeNode *SerializationContext::FindTypeById(const Uuid &id)
     {
-        auto iter = types.find(id);
+        std::shared_lock<std::shared_mutex> lock(contextMutex);
+        auto                                iter = types.find(id);
         return iter == types.end() ? nullptr : &iter->second;
     }
 

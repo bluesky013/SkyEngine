@@ -19,12 +19,10 @@ namespace sky {
 
     namespace {
 
-        // A member is a sequence only when it is a real container: `std::string` also
-        // reports a containerInfo, with a `char` value type, so exclude that.
         const ContainerInfo *SequenceInfo(const serialize::TypeMemberNode &member)
         {
-            const ContainerInfo *container = member.info->containerInfo;
-            if (container != nullptr && container->valueType != TypeInfo<char>::RegisteredId()) {
+            const ContainerInfo *container = member.info != nullptr ? member.info->containerInfo : nullptr;
+            if (container != nullptr && container->sequenceView != nullptr) {
                 return container;
             }
             return nullptr;

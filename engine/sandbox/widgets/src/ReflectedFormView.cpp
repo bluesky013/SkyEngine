@@ -66,63 +66,6 @@ namespace sky::editor {
             std::shared_ptr<ReflectedWidget>  previous;
         };
 
-        int64_t EnumRaw(const Any &value)
-        {
-            int64_t           out  = 0;
-            const TypeInfoRT *info = value.Info();
-            if (info == nullptr || info->staticInfo == nullptr || value.Data() == nullptr) {
-                return 0;
-            }
-            const size_t size = std::min<size_t>(info->staticInfo->size, sizeof(out));
-            std::memcpy(&out, value.Data(), size);
-            return out;
-        }
-
-        std::string FormatValueText(const PropertyDescriptor &descriptor, const EditorControl &control)
-        {
-            const Any         value = descriptor.GetValue();
-            const TypeInfoRT *info  = value.Info();
-            if (info == nullptr || info->staticInfo == nullptr || value.Data() == nullptr) {
-                return {};
-            }
-            if (info->staticInfo->isEnum) {
-                const int64_t raw = EnumRaw(value);
-                if (const TypeNode *node = GetTypeNode(info)) {
-                    const auto iter = node->enums.find(static_cast<uint64_t>(raw));
-                    if (iter != node->enums.end()) {
-                        return std::string(iter->second);
-                    }
-                }
-                return std::to_string(raw);
-            }
-            if (info->registeredId == TypeInfo<bool>::RegisteredId()) {
-                return (value.GetAsConst<bool>() != nullptr && *value.GetAsConst<bool>()) ? "true" : "false";
-            }
-            if (info->registeredId == TypeInfo<std::string>::RegisteredId()) {
-                const std::string *s = value.GetAsConst<std::string>();
-                return s != nullptr ? *s : std::string();
-            }
-
-            char      buffer[64] = {0};
-            const int decimals   = DecimalsForControl(control);
-            if (const float *v = value.GetAsConst<float>()) {
-                std::snprintf(buffer, sizeof(buffer), "%.*f", decimals, static_cast<double>(*v));
-            } else if (const double *v = value.GetAsConst<double>()) {
-                std::snprintf(buffer, sizeof(buffer), "%.*f", decimals, *v);
-            } else if (const int32_t *v = value.GetAsConst<int32_t>()) {
-                std::snprintf(buffer, sizeof(buffer), "%d", *v);
-            } else if (const uint32_t *v = value.GetAsConst<uint32_t>()) {
-                std::snprintf(buffer, sizeof(buffer), "%u", *v);
-            } else if (const int64_t *v = value.GetAsConst<int64_t>()) {
-                std::snprintf(buffer, sizeof(buffer), "%lld", static_cast<long long>(*v));
-            } else if (const uint64_t *v = value.GetAsConst<uint64_t>()) {
-                std::snprintf(buffer, sizeof(buffer), "%llu", static_cast<unsigned long long>(*v));
-            } else {
-                return info->name.empty() ? std::string("<value>") : std::string(info->name);
-            }
-            return buffer;
-        }
-
     } // namespace
 
     ReflectedFormView::ReflectedFormView(sky::ui::UITextSystem *text, std::string inTitle)
@@ -989,7 +932,7 @@ namespace sky::editor {
             context.AddRect(sky::ui::UIRect{caretX, box.top + 3.0f, caretX + 1.0f, box.bottom - 3.0f}, th.colors.text);
         } else {
             const uint32_t textColor = field.control.readOnly ? th.colors.textDisabled : th.colors.text;
-            uc::Text(context, FormatValueText(field.descriptor, field.control), th.fonts.value,
+            uc::Text(context, FormatPropertyValue(field.descriptor, field.control), th.fonts.value,
                      sky::ui::UIRect{textLeft, box.top, textRight, box.bottom}, textColor, textSystem);
             if (field.kind == PropertyEditorKind::Enum && !field.control.enumNames.empty()) {
                 skin.DrawTriangle(context, box.right - 13.0f, (box.top + box.bottom) * 0.5f, true, th.colors.textMuted);

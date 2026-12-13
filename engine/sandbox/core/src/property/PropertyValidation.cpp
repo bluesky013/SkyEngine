@@ -12,7 +12,6 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <limits>
 #include <string>
 
@@ -81,13 +80,7 @@ namespace sky::editor {
 
         Any MakeEnumRaw(const TypeInfoRT *info, int64_t raw)
         {
-            if (info == nullptr || info->staticInfo == nullptr) {
-                return {};
-            }
-            uint8_t      buffer[8] = {0};
-            const size_t size      = std::min<size_t>(info->staticInfo->size, sizeof(buffer));
-            std::memcpy(buffer, &raw, size);
-            return Any::Create(info, buffer);
+            return Any::CreateEnum(info, raw);
         }
 
         template <typename T>
@@ -106,43 +99,30 @@ namespace sky::editor {
 
         Any MakeNumber(const TypeInfoRT *info, double value)
         {
-            if (!std::isfinite(value)) {
+            if (info == nullptr || info->staticInfo == nullptr || !std::isfinite(value)) {
                 return {};
             }
-            if (info->registeredId == TypeInfo<float>::RegisteredId()) {
+            switch (info->staticInfo->primitiveKind) {
+            case PrimitiveKind::FLOAT:
                 if (value < -std::numeric_limits<float>::max() || value > std::numeric_limits<float>::max()) {
                     return {};
                 }
                 return Any(static_cast<float>(value));
+            case PrimitiveKind::DOUBLE: return Any(value);
+            case PrimitiveKind::INT8: return MakeInteger<int8_t>(value);
+            case PrimitiveKind::UINT8: return MakeInteger<uint8_t>(value);
+            case PrimitiveKind::INT16: return MakeInteger<int16_t>(value);
+            case PrimitiveKind::UINT16: return MakeInteger<uint16_t>(value);
+            case PrimitiveKind::INT32: return MakeInteger<int32_t>(value);
+            case PrimitiveKind::UINT32: return MakeInteger<uint32_t>(value);
+            case PrimitiveKind::INT64: return MakeInteger<int64_t>(value);
+            case PrimitiveKind::UINT64: return MakeInteger<uint64_t>(value);
+            case PrimitiveKind::NONE:
+            case PrimitiveKind::BOOL:
+            case PrimitiveKind::CHAR:
+            case PrimitiveKind::END:
+            default: return {};
             }
-            if (info->registeredId == TypeInfo<double>::RegisteredId()) {
-                return Any(value);
-            }
-            if (info->registeredId == TypeInfo<int8_t>::RegisteredId()) {
-                return MakeInteger<int8_t>(value);
-            }
-            if (info->registeredId == TypeInfo<uint8_t>::RegisteredId()) {
-                return MakeInteger<uint8_t>(value);
-            }
-            if (info->registeredId == TypeInfo<int16_t>::RegisteredId()) {
-                return MakeInteger<int16_t>(value);
-            }
-            if (info->registeredId == TypeInfo<uint16_t>::RegisteredId()) {
-                return MakeInteger<uint16_t>(value);
-            }
-            if (info->registeredId == TypeInfo<int32_t>::RegisteredId()) {
-                return MakeInteger<int32_t>(value);
-            }
-            if (info->registeredId == TypeInfo<uint32_t>::RegisteredId()) {
-                return MakeInteger<uint32_t>(value);
-            }
-            if (info->registeredId == TypeInfo<int64_t>::RegisteredId()) {
-                return MakeInteger<int64_t>(value);
-            }
-            if (info->registeredId == TypeInfo<uint64_t>::RegisteredId()) {
-                return MakeInteger<uint64_t>(value);
-            }
-            return {};
         }
 
     } // namespace
@@ -273,43 +253,70 @@ namespace sky::editor {
             return {};
         }
         if (info->staticInfo->isEnum) {
-            int64_t      raw  = 0;
-            const size_t size = std::min<size_t>(info->staticInfo->size, sizeof(raw));
-            std::memcpy(&raw, value.Data(), size);
-            if (const TypeNode *node = GetTypeNode(info)) {
-                const auto iter = node->enums.find(static_cast<uint64_t>(raw));
-                if (iter != node->enums.end()) {
-                    return std::string(iter->second);
+            int64_t  rawSigned   = 0;
+            uint64_t rawUnsigned = 0;
+            if (value.TryReadEnumInt64(rawSigned) && value.TryReadEnumUint64(rawUnsigned)) {
+                if (const TypeNode *node = GetTypeNode(info)) {
+                    if (const auto iter = node->enums.find(rawUnsigned); iter != node->enums.end()) {
+                        return std::string(iter->second);
+                    }
+                    if (const auto iter = node->enums.find(static_cast<uint64_t>(rawSigned)); iter != node->enums.end()) {
+                        return std::string(iter->second);
+                    }
                 }
+                return std::to_string(rawSigned);
             }
-            return std::to_string(raw);
+            return {};
         }
-        if (info->registeredId == TypeInfo<bool>::RegisteredId()) {
+        if (info->staticInfo->primitiveKind == PrimitiveKind::BOOL) {
             const bool *b = value.GetAsConst<bool>();
             return (b != nullptr && *b) ? "true" : "false";
         }
-        if (info->registeredId == TypeInfo<std::string>::RegisteredId()) {
+        if (detail::SameTypeInfo(info, TypeInfo<std::string>::RtInfo())) {
             const std::string *s = value.GetAsConst<std::string>();
             return s != nullptr ? *s : std::string();
         }
         char       buffer[64] = {0};
         const int  decimals   = DecimalsForControl(control);
         const bool scientific = control.editorHint == "scientific";
-        if (const float *v = value.GetAsConst<float>()) {
+        switch (info->staticInfo->primitiveKind) {
+        case PrimitiveKind::FLOAT:
             std::snprintf(buffer, sizeof(buffer), scientific ? "%.*e" : "%.*f", scientific ? std::numeric_limits<float>::max_digits10 - 1 : decimals,
-                          static_cast<double>(*v));
-        } else if (const double *v = value.GetAsConst<double>()) {
+                          static_cast<double>(*static_cast<const float *>(value.Data())));
+            break;
+        case PrimitiveKind::DOUBLE:
             std::snprintf(buffer, sizeof(buffer), scientific ? "%.*e" : "%.*f", scientific ? std::numeric_limits<double>::max_digits10 - 1 : decimals,
-                          *v);
-        } else if (const int32_t *v = value.GetAsConst<int32_t>()) {
-            std::snprintf(buffer, sizeof(buffer), "%d", *v);
-        } else if (const uint32_t *v = value.GetAsConst<uint32_t>()) {
-            std::snprintf(buffer, sizeof(buffer), "%u", *v);
-        } else if (const int64_t *v = value.GetAsConst<int64_t>()) {
-            std::snprintf(buffer, sizeof(buffer), "%lld", static_cast<long long>(*v));
-        } else if (const uint64_t *v = value.GetAsConst<uint64_t>()) {
-            std::snprintf(buffer, sizeof(buffer), "%llu", static_cast<unsigned long long>(*v));
-        } else {
+                          *static_cast<const double *>(value.Data()));
+            break;
+        case PrimitiveKind::INT8:
+            std::snprintf(buffer, sizeof(buffer), "%d", static_cast<int>(*static_cast<const int8_t *>(value.Data())));
+            break;
+        case PrimitiveKind::UINT8:
+            std::snprintf(buffer, sizeof(buffer), "%u", static_cast<unsigned>(*static_cast<const uint8_t *>(value.Data())));
+            break;
+        case PrimitiveKind::INT16:
+            std::snprintf(buffer, sizeof(buffer), "%d", static_cast<int>(*static_cast<const int16_t *>(value.Data())));
+            break;
+        case PrimitiveKind::UINT16:
+            std::snprintf(buffer, sizeof(buffer), "%u", static_cast<unsigned>(*static_cast<const uint16_t *>(value.Data())));
+            break;
+        case PrimitiveKind::INT32:
+            std::snprintf(buffer, sizeof(buffer), "%d", *static_cast<const int32_t *>(value.Data()));
+            break;
+        case PrimitiveKind::UINT32:
+            std::snprintf(buffer, sizeof(buffer), "%u", *static_cast<const uint32_t *>(value.Data()));
+            break;
+        case PrimitiveKind::INT64:
+            std::snprintf(buffer, sizeof(buffer), "%lld", static_cast<long long>(*static_cast<const int64_t *>(value.Data())));
+            break;
+        case PrimitiveKind::UINT64:
+            std::snprintf(buffer, sizeof(buffer), "%llu", static_cast<unsigned long long>(*static_cast<const uint64_t *>(value.Data())));
+            break;
+        case PrimitiveKind::NONE:
+        case PrimitiveKind::BOOL:
+        case PrimitiveKind::CHAR:
+        case PrimitiveKind::END:
+        default:
             return info->name.empty() ? std::string("<value>") : std::string(info->name);
         }
         return buffer;

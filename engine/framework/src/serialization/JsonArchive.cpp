@@ -12,86 +12,270 @@
 
 namespace sky {
 
+    namespace {
+        constexpr uint32_t MAX_JSON_DEPTH = 32;
+
+        bool SaveJsonPrimitive(JsonOutputArchive &archive, const void *ptr, PrimitiveKind kind)
+        {
+            switch (kind) {
+            case PrimitiveKind::BOOL: archive.SaveValue(*static_cast<const bool *>(ptr)); return true;
+            case PrimitiveKind::CHAR: archive.SaveValue(static_cast<int32_t>(*static_cast<const char *>(ptr))); return true;
+            case PrimitiveKind::INT8: archive.SaveValue(static_cast<int32_t>(*static_cast<const int8_t *>(ptr))); return true;
+            case PrimitiveKind::UINT8: archive.SaveValue(static_cast<uint32_t>(*static_cast<const uint8_t *>(ptr))); return true;
+            case PrimitiveKind::INT16: archive.SaveValue(static_cast<int32_t>(*static_cast<const int16_t *>(ptr))); return true;
+            case PrimitiveKind::UINT16: archive.SaveValue(static_cast<uint32_t>(*static_cast<const uint16_t *>(ptr))); return true;
+            case PrimitiveKind::INT32: archive.SaveValue(*static_cast<const int32_t *>(ptr)); return true;
+            case PrimitiveKind::UINT32: archive.SaveValue(*static_cast<const uint32_t *>(ptr)); return true;
+            case PrimitiveKind::INT64: archive.SaveValue(*static_cast<const int64_t *>(ptr)); return true;
+            case PrimitiveKind::UINT64: archive.SaveValue(*static_cast<const uint64_t *>(ptr)); return true;
+            case PrimitiveKind::FLOAT: archive.SaveValue(static_cast<double>(*static_cast<const float *>(ptr))); return true;
+            case PrimitiveKind::DOUBLE: archive.SaveValue(*static_cast<const double *>(ptr)); return true;
+            case PrimitiveKind::NONE:
+            case PrimitiveKind::END:
+            default: return false;
+            }
+        }
+        bool HasCompositeContainer(const ContainerInfo *containerInfo)
+        {
+            return containerInfo != nullptr &&
+                   (containerInfo->sequenceView != nullptr || containerInfo->fixedArrayView != nullptr ||
+                    containerInfo->optionalView != nullptr || containerInfo->associativeView != nullptr);
+        }
+
+        const TypeInfoRT *ResolveTypeInfo(const TypeInfoRT *direct, const Uuid &id)
+        {
+            if (direct != nullptr) {
+                return direct;
+            }
+            const auto *node = static_cast<bool>(id) ? GetTypeNode(id) : nullptr;
+            return node != nullptr ? node->info : nullptr;
+        }
+
+        Any MakeDefaultAny(const TypeInfoRT *info)
+        {
+            if (info == nullptr) {
+                return {};
+            }
+            if (static_cast<bool>(info->registeredId)) {
+                if (Any created = MakeAny(info->registeredId); created) {
+                    return created;
+                }
+            }
+            if (info->newFunc != nullptr && info->deleteFunc != nullptr) {
+                void *raw = info->newFunc();
+                if (raw == nullptr) {
+                    return {};
+                }
+                Any res = Any::Create(info, raw);
+                info->deleteFunc(raw);
+                return res;
+            }
+            return {};
+        }
+    } // namespace
+
+    void JsonOutputArchive::SaveCompositeContainer(const void *storage, const ContainerInfo *containerInfo, uint32_t depth)
+    {
+        if (storage == nullptr || containerInfo == nullptr || depth > MAX_JSON_DEPTH) {
+            SaveValue(nullptr);
+            return;
+        }
+        if (containerInfo->sequenceView != nullptr) {
+            const auto *elemInfo = ResolveTypeInfo(containerInfo->valueTypeInfo, containerInfo->GetValueTypeId());
+            struct SaveSeqCtx {
+                JsonOutputArchive *archive;
+                const TypeInfoRT  *elemInfo;
+                uint32_t           depth;
+            };
+            StartArray();
+            if (elemInfo != nullptr) {
+                SaveSeqCtx ctx{this, elemInfo, depth + 1};
+                containerInfo->sequenceView->ForEachConst(
+                    storage,
+                    [](const void *elem, void *user) {
+                        auto *c = static_cast<SaveSeqCtx *>(user);
+                        c->archive->SaveValueByInfo(elem, c->elemInfo, c->depth);
+                    },
+                    &ctx);
+            }
+            EndArray();
+        } else if (containerInfo->fixedArrayView != nullptr) {
+            const auto *elemInfo = ResolveTypeInfo(containerInfo->valueTypeInfo, containerInfo->GetValueTypeId());
+            struct SaveArrCtx {
+                JsonOutputArchive *archive;
+                const TypeInfoRT  *elemInfo;
+                uint32_t           depth;
+            };
+            StartArray();
+            if (elemInfo != nullptr) {
+                SaveArrCtx ctx{this, elemInfo, depth + 1};
+                containerInfo->fixedArrayView->ForEachConst(
+                    storage,
+                    [](const void *elem, void *user) {
+                        auto *c = static_cast<SaveArrCtx *>(user);
+                        c->archive->SaveValueByInfo(elem, c->elemInfo, c->depth);
+                    },
+                    &ctx);
+            }
+            EndArray();
+        } else if (containerInfo->optionalView != nullptr) {
+            if (!containerInfo->optionalView->HasValue(storage)) {
+                SaveValue(nullptr);
+            } else {
+                const auto *elemInfo = ResolveTypeInfo(containerInfo->valueTypeInfo, containerInfo->GetValueTypeId());
+                SaveValueByInfo(containerInfo->optionalView->GetConstValue(storage), elemInfo, depth + 1);
+            }
+        } else if (containerInfo->associativeView != nullptr) {
+            auto       *view    = containerInfo->associativeView;
+            const auto *keyInfo = ResolveTypeInfo(containerInfo->keyTypeInfo, containerInfo->GetKeyTypeId());
+            const auto *valInfo = view->IsMap() ? ResolveTypeInfo(containerInfo->valueTypeInfo, containerInfo->GetValueTypeId()) : nullptr;
+            if (view->IsMap() && detail::SameTypeInfo(keyInfo, TypeInfo<std::string>::RtInfo())) {
+                struct SaveStrMapCtx {
+                    JsonOutputArchive *archive;
+                    const TypeInfoRT  *valInfo;
+                    uint32_t           depth;
+                };
+                StartObject();
+                if (valInfo != nullptr) {
+                    SaveStrMapCtx ctx{this, valInfo, depth + 1};
+                    view->ForEachConst(
+                        storage,
+                        [](const void *key, const void *val, void *user) {
+                            auto *c = static_cast<SaveStrMapCtx *>(user);
+                            c->archive->Key(static_cast<const std::string *>(key)->c_str());
+                            c->archive->SaveValueByInfo(val, c->valInfo, c->depth);
+                        },
+                        &ctx);
+                }
+                EndObject();
+            } else if (view->IsMap()) {
+                struct SaveMapCtx {
+                    JsonOutputArchive *archive;
+                    const TypeInfoRT  *keyInfo;
+                    const TypeInfoRT  *valInfo;
+                    uint32_t           depth;
+                };
+                StartArray();
+                if (keyInfo != nullptr && valInfo != nullptr) {
+                    SaveMapCtx ctx{this, keyInfo, valInfo, depth + 1};
+                    view->ForEachConst(
+                        storage,
+                        [](const void *key, const void *val, void *user) {
+                            auto *c = static_cast<SaveMapCtx *>(user);
+                            c->archive->StartObject();
+                            c->archive->Key("key");
+                            c->archive->SaveValueByInfo(key, c->keyInfo, c->depth);
+                            c->archive->Key("value");
+                            c->archive->SaveValueByInfo(val, c->valInfo, c->depth);
+                            c->archive->EndObject();
+                        },
+                        &ctx);
+                }
+                EndArray();
+            } else {
+                struct SaveSetCtx {
+                    JsonOutputArchive *archive;
+                    const TypeInfoRT  *keyInfo;
+                    uint32_t           depth;
+                };
+                StartArray();
+                if (keyInfo != nullptr) {
+                    SaveSetCtx ctx{this, keyInfo, depth + 1};
+                    view->ForEachConst(
+                        storage,
+                        [](const void *key, const void *, void *user) {
+                            auto *c = static_cast<SaveSetCtx *>(user);
+                            c->archive->SaveValueByInfo(key, c->keyInfo, c->depth);
+                        },
+                        &ctx);
+                }
+                EndArray();
+            }
+        }
+    }
+
     void JsonOutputArchive::SaveValueObject(const Any &any)
     {
-        SaveValueObject(any.Data(), any.Info()->registeredId);
+        if (!any || any.Info() == nullptr) {
+            return;
+        }
+        SaveValueByInfo(any.Data(), any.Info(), 0);
     }
 
     void JsonOutputArchive::SaveValueObject(const void *ptr, const Uuid &typeId)
     {
-        if (typeId == TypeInfo<bool>::RegisteredId()) {
-            SaveValue(*static_cast<const bool *>(ptr));
-        } else if (typeId == TypeInfo<uint64_t>::RegisteredId()) {
-            SaveValue(*static_cast<const uint64_t *>(ptr));
-        } else if (typeId == TypeInfo<uint32_t>::RegisteredId()) {
-            SaveValue(*static_cast<const uint32_t *>(ptr));
-        } else if (typeId == TypeInfo<uint16_t>::RegisteredId()) {
-            SaveValue(*static_cast<const uint16_t *>(ptr));
-        } else if (typeId == TypeInfo<uint8_t>::RegisteredId()) {
-            SaveValue(*static_cast<const uint8_t *>(ptr));
-        } else if (typeId == TypeInfo<int64_t>::RegisteredId()) {
-            SaveValue(*static_cast<const int64_t *>(ptr));
-        } else if (typeId == TypeInfo<int32_t>::RegisteredId()) {
-            SaveValue(*static_cast<const int32_t *>(ptr));
-        } else if (typeId == TypeInfo<int16_t>::RegisteredId()) {
-            SaveValue(*static_cast<const int16_t *>(ptr));
-        } else if (typeId == TypeInfo<int8_t>::RegisteredId()) {
-            SaveValue(*static_cast<const int8_t *>(ptr));
-        } else if (typeId == TypeInfo<char>::RegisteredId()) {
-            SaveValue(*static_cast<const char *>(ptr));
-        } else if (typeId == TypeInfo<float>::RegisteredId()) {
-            SaveValue(*static_cast<const float *>(ptr));
-        } else if (typeId == TypeInfo<double>::RegisteredId()) {
-            SaveValue(*static_cast<const double *>(ptr));
-        } else if (typeId == TypeInfo<std::string>::RegisteredId()) {
-            SaveValue(*static_cast<const std::string *>(ptr));
-        } else {
-            auto *context = SerializationContext::Get();
-            auto *node    = context->FindTypeById(typeId);
-            SKY_ASSERT(node != nullptr && "type not registered");
-            if (node == nullptr) {
-                return;
-            }
-            if (node->serialization.jsonSave != nullptr) {
-                node->serialization.jsonSave(ptr, *this);
-                return;
-            }
-
-            if (node->info->staticInfo->isEnum) {
-                SaveValueObject(ptr, node->info->underlyingTypeId);
-            } else {
-                StartObject();
-                Key("classId");
-                SaveValue(typeId.ToString());
-
-                Key("elements");
-                StartObject();
-                for (auto &member : node->members) {
-                    std::string memberName = member.first.data();
-                    Key(memberName.c_str());
-                    Any value = GetValueRawConst(ptr, typeId, memberName);
-
-                    if (member.second.info->containerInfo != nullptr &&
-                        member.second.info->containerInfo->valueType != TypeInfo<char>::RegisteredId()) {
-
-                        auto *containerInfo = member.second.info->containerInfo;
-                        if (containerInfo->sequenceView != nullptr) {
-                            SequenceVisitor visitor(containerInfo, value.Data());
-                            StartArray();
-                            auto count = visitor.Count();
-                            for (size_t i = 0; i < count; ++i) {
-                                SaveValueObject(visitor.GetByIndex(i), visitor.GetValueType());
-                            }
-                            EndArray();
-                        }
-                    } else {
-                        SaveValueObject(value.Data(), member.second.info->registeredId);
-                    }
-                }
-                EndObject();
-                EndObject();
-            }
+        if (ptr == nullptr) {
+            return;
         }
+        const auto *node = GetTypeNode(typeId);
+        SKY_ASSERT(node != nullptr && "type not registered");
+        if (node == nullptr || node->info == nullptr || node->info->staticInfo == nullptr) {
+            return;
+        }
+        SaveValueByInfo(ptr, node->info, 0);
+    }
+
+    void JsonOutputArchive::SaveValueByInfo(const void *ptr, const TypeInfoRT *info, uint32_t depth)
+    {
+        if (ptr == nullptr || info == nullptr || info->staticInfo == nullptr || depth > MAX_JSON_DEPTH) {
+            SaveValue(nullptr);
+            return;
+        }
+        if (HasCompositeContainer(info->containerInfo)) {
+            SaveCompositeContainer(ptr, info->containerInfo, depth + 1);
+            return;
+        }
+        if (SaveJsonPrimitive(*this, ptr, info->staticInfo->primitiveKind)) {
+            return;
+        }
+        if (detail::SameTypeInfo(info, TypeInfo<std::string>::RtInfo())) {
+            SaveValue(*static_cast<const std::string *>(ptr));
+            return;
+        }
+
+        const auto *node = GetTypeNode(info->registeredId);
+        SKY_ASSERT(node != nullptr && "type not registered");
+        if (node == nullptr) {
+            SaveValue(nullptr);
+            return;
+        }
+        if (node->serialization.jsonSave != nullptr) {
+            node->serialization.jsonSave(ptr, *this);
+            return;
+        }
+
+        if (info->staticInfo->isEnum) {
+            SaveValueObject(ptr, info->underlyingTypeId);
+            return;
+        }
+
+        StartObject();
+        Key("classId");
+        SaveValue(info->registeredId.ToString());
+
+        Key("elements");
+        StartObject();
+        const auto *seqVisitorInfo = TypeInfo<SequenceVisitor>::RtInfo();
+        for (const auto &[memberName, member] : node->members) {
+            if (member.isStatic || member.info == nullptr || detail::SameTypeInfo(member.info, seqVisitorInfo)) {
+                continue;
+            }
+            const void *memberPtr = nullptr;
+            Any         owned;
+            if (member.addressFn != nullptr) {
+                memberPtr = member.addressFn(const_cast<void *>(ptr));
+            } else if (member.getterConstFn != nullptr) {
+                owned     = member.getterConstFn(ptr);
+                memberPtr = owned.Data();
+            }
+            if (memberPtr == nullptr) {
+                continue;
+            }
+            Key(memberName.data());
+            SaveValueByInfo(memberPtr, member.info, depth + 1);
+        }
+        EndObject();
+        EndObject();
     }
 
     const JsonInputArchive::Value *JsonInputArchive::ScalarValue()
@@ -152,122 +336,334 @@ namespace sky {
         return true;
     }
 
+    void JsonInputArchive::LoadCompositeContainer(void *storage, const ContainerInfo *containerInfo, uint32_t depth)
+    {
+        if (!error.empty() || storage == nullptr || containerInfo == nullptr) {
+            return;
+        }
+        if (depth > MAX_JSON_DEPTH) {
+            SetError("JSON container nesting exceeds depth limit");
+            return;
+        }
+        if (containerInfo->sequenceView != nullptr) {
+            const auto *elemInfo = ResolveTypeInfo(containerInfo->valueTypeInfo, containerInfo->GetValueTypeId());
+            if (elemInfo == nullptr) {
+                SetError("Sequence element type is not registered");
+                return;
+            }
+            uint32_t size = 0;
+            if (!EnterCurrentArray(size)) {
+                SetError("Expected a JSON array for sequence member");
+                return;
+            }
+            SequenceVisitor visitor(containerInfo, storage);
+            visitor.Clear();
+            visitor.Reserve(size);
+            for (uint32_t i = 0; i < size; ++i) {
+                auto *arrayInst = visitor.Emplace();
+                if (arrayInst == nullptr) {
+                    SetError("Failed to emplace sequence element");
+                    break;
+                }
+                LoadValueByInfo(arrayInst, elemInfo, depth + 1);
+                if (!error.empty()) {
+                    break;
+                }
+                NextArrayElement();
+            }
+            End();
+        } else if (containerInfo->fixedArrayView != nullptr) {
+            const auto *elemInfo = ResolveTypeInfo(containerInfo->valueTypeInfo, containerInfo->GetValueTypeId());
+            if (elemInfo == nullptr) {
+                SetError("Fixed array element type is not registered");
+                return;
+            }
+            uint32_t size = 0;
+            if (!EnterCurrentArray(size)) {
+                SetError("Expected a JSON array for fixed array member");
+                return;
+            }
+            if (size != containerInfo->fixedArrayView->Count()) {
+                SetError("JSON fixed array length does not match destination size");
+                End();
+                return;
+            }
+            for (uint32_t i = 0; i < size; ++i) {
+                LoadValueByInfo(containerInfo->fixedArrayView->GetByIndex(storage, i), elemInfo, depth + 1);
+                if (!error.empty()) {
+                    break;
+                }
+                NextArrayElement();
+            }
+            End();
+        } else if (containerInfo->optionalView != nullptr) {
+            if (IsCurrentNull()) {
+                containerInfo->optionalView->Reset(storage);
+            } else {
+                const auto *elemInfo = ResolveTypeInfo(containerInfo->valueTypeInfo, containerInfo->GetValueTypeId());
+                void       *slot     = containerInfo->optionalView->EmplaceDefault(storage);
+                if (slot == nullptr || elemInfo == nullptr) {
+                    SetError("Failed to emplace optional value");
+                } else {
+                    LoadValueByInfo(slot, elemInfo, depth + 1);
+                }
+            }
+        } else if (containerInfo->associativeView != nullptr) {
+            auto       *view    = containerInfo->associativeView;
+            const auto *keyInfo = ResolveTypeInfo(containerInfo->keyTypeInfo, containerInfo->GetKeyTypeId());
+            const auto *valInfo = view->IsMap() ? ResolveTypeInfo(containerInfo->valueTypeInfo, containerInfo->GetValueTypeId()) : nullptr;
+            if (keyInfo == nullptr || (view->IsMap() && valInfo == nullptr)) {
+                SetError("Associative container element type is not registered");
+                return;
+            }
+            if (view->IsMap() && detail::SameTypeInfo(keyInfo, TypeInfo<std::string>::RtInfo())) {
+                const auto *mapObj = CurrentValue();
+                if (mapObj == nullptr || arrays.back().named || !mapObj->IsObject()) {
+                    SetError("Expected a JSON object for string-keyed map member");
+                    return;
+                }
+                view->Clear(storage);
+                std::vector<std::string> keys;
+                ForEachMember([&](const std::string &k) { keys.push_back(k); });
+                for (const auto &k : keys) {
+                    if (!Start(k)) {
+                        continue;
+                    }
+                    void *slot = view->EmplaceDefault(storage, &k);
+                    if (slot == nullptr) {
+                        SetError("Failed to emplace map entry");
+                    } else {
+                        LoadValueByInfo(slot, valInfo, depth + 1);
+                    }
+                    End();
+                    if (!error.empty()) {
+                        break;
+                    }
+                }
+            } else if (view->IsMap()) {
+                uint32_t size = 0;
+                if (!EnterCurrentArray(size)) {
+                    SetError("Expected a JSON array for associative map member");
+                    return;
+                }
+                view->Clear(storage);
+                for (uint32_t i = 0; i < size; ++i) {
+                    Any keyVal = MakeDefaultAny(keyInfo);
+                    if (!keyVal) {
+                        SetError("Associative map key type is not default constructible");
+                        break;
+                    }
+                    if (!Start("key")) {
+                        SetError("Missing 'key' in associative map entry");
+                        break;
+                    }
+                    LoadValueByInfo(keyVal.Data(), keyInfo, depth + 1);
+                    End();
+                    if (!error.empty()) {
+                        break;
+                    }
+                    if (!Start("value")) {
+                        SetError("Missing 'value' in associative map entry");
+                        break;
+                    }
+                    void *slot = view->EmplaceDefault(storage, keyVal.Data());
+                    if (slot == nullptr) {
+                        SetError("Failed to emplace associative map entry");
+                    } else {
+                        LoadValueByInfo(slot, valInfo, depth + 1);
+                    }
+                    End();
+                    if (!error.empty()) {
+                        break;
+                    }
+                    NextArrayElement();
+                }
+                End();
+            } else {
+                uint32_t size = 0;
+                if (!EnterCurrentArray(size)) {
+                    SetError("Expected a JSON array for associative set member");
+                    return;
+                }
+                view->Clear(storage);
+                for (uint32_t i = 0; i < size; ++i) {
+                    Any keyVal = MakeDefaultAny(keyInfo);
+                    if (!keyVal) {
+                        SetError("Associative set key type is not default constructible");
+                        break;
+                    }
+                    LoadValueByInfo(keyVal.Data(), keyInfo, depth + 1);
+                    if (!error.empty()) {
+                        break;
+                    }
+                    if (!view->InsertKey(storage, keyVal.Data())) {
+                        SetError("Failed to insert associative set entry");
+                        break;
+                    }
+                    NextArrayElement();
+                }
+                End();
+            }
+        }
+    }
+
     void JsonInputArchive::LoadValueById(void *ptr, const Uuid &typeId)
     {
-        if (!error.empty())
+        if (!error.empty() || ptr == nullptr) {
             return;
-        const auto *value = CurrentValue();
-        if (!value) {
+        }
+        const auto *node = GetTypeNode(typeId);
+        SKY_ASSERT(node != nullptr && "type not registered");
+        if (node == nullptr || node->info == nullptr || node->info->staticInfo == nullptr) {
+            SetError("Reflected JSON type is not registered");
+            return;
+        }
+        LoadValueByInfo(ptr, node->info, 0);
+    }
+
+    void JsonInputArchive::LoadValueByInfo(void *ptr, const TypeInfoRT *info, uint32_t depth)
+    {
+        if (!error.empty() || ptr == nullptr) {
+            return;
+        }
+        if (info == nullptr || info->staticInfo == nullptr) {
+            SetError("Reflected JSON type is not registered");
+            return;
+        }
+        if (depth > MAX_JSON_DEPTH) {
+            SetError("JSON object nesting exceeds depth limit");
+            return;
+        }
+        if (HasCompositeContainer(info->containerInfo)) {
+            LoadCompositeContainer(ptr, info->containerInfo, depth + 1);
+            return;
+        }
+
+        const auto *value        = CurrentValue();
+        const bool  inNamedArray = !arrays.empty() && arrays.back().named;
+        if (!value && !inNamedArray) {
             SetError("JSON input has no current value");
             return;
         }
 
-        if (typeId == TypeInfo<bool>::RegisteredId()) {
-            LoadScalarValue(*static_cast<bool *>(ptr));
-        } else if (typeId == TypeInfo<uint64_t>::RegisteredId()) {
-            LoadScalarValue(*static_cast<uint64_t *>(ptr));
-        } else if (typeId == TypeInfo<uint32_t>::RegisteredId()) {
-            LoadScalarValue(*static_cast<uint32_t *>(ptr));
-        } else if (typeId == TypeInfo<uint16_t>::RegisteredId()) {
-            LoadScalarValue(*static_cast<uint16_t *>(ptr));
-        } else if (typeId == TypeInfo<uint8_t>::RegisteredId()) {
-            LoadScalarValue(*static_cast<uint8_t *>(ptr));
-        } else if (typeId == TypeInfo<int64_t>::RegisteredId()) {
-            LoadScalarValue(*static_cast<int64_t *>(ptr));
-        } else if (typeId == TypeInfo<int32_t>::RegisteredId()) {
-            LoadScalarValue(*static_cast<int32_t *>(ptr));
-        } else if (typeId == TypeInfo<int16_t>::RegisteredId()) {
-            LoadScalarValue(*static_cast<int16_t *>(ptr));
-        } else if (typeId == TypeInfo<int8_t>::RegisteredId()) {
-            LoadScalarValue(*static_cast<int8_t *>(ptr));
-        } else if (typeId == TypeInfo<char>::RegisteredId()) {
-            LoadScalarValue(*static_cast<char *>(ptr));
-        } else if (typeId == TypeInfo<float>::RegisteredId()) {
-            LoadScalarValue(*static_cast<float *>(ptr));
-        } else if (typeId == TypeInfo<double>::RegisteredId()) {
-            LoadScalarValue(*static_cast<double *>(ptr));
-        } else if (typeId == TypeInfo<std::string>::RegisteredId()) {
+        switch (info->staticInfo->primitiveKind) {
+        case PrimitiveKind::BOOL: LoadScalarValue(*static_cast<bool *>(ptr)); return;
+        case PrimitiveKind::CHAR: LoadScalarValue(*static_cast<char *>(ptr)); return;
+        case PrimitiveKind::INT8: LoadScalarValue(*static_cast<int8_t *>(ptr)); return;
+        case PrimitiveKind::UINT8: LoadScalarValue(*static_cast<uint8_t *>(ptr)); return;
+        case PrimitiveKind::INT16: LoadScalarValue(*static_cast<int16_t *>(ptr)); return;
+        case PrimitiveKind::UINT16: LoadScalarValue(*static_cast<uint16_t *>(ptr)); return;
+        case PrimitiveKind::INT32: LoadScalarValue(*static_cast<int32_t *>(ptr)); return;
+        case PrimitiveKind::UINT32: LoadScalarValue(*static_cast<uint32_t *>(ptr)); return;
+        case PrimitiveKind::INT64: LoadScalarValue(*static_cast<int64_t *>(ptr)); return;
+        case PrimitiveKind::UINT64: LoadScalarValue(*static_cast<uint64_t *>(ptr)); return;
+        case PrimitiveKind::FLOAT: LoadScalarValue(*static_cast<float *>(ptr)); return;
+        case PrimitiveKind::DOUBLE: LoadScalarValue(*static_cast<double *>(ptr)); return;
+        case PrimitiveKind::NONE:
+        case PrimitiveKind::END:
+        default: break;
+        }
+
+        if (detail::SameTypeInfo(info, TypeInfo<std::string>::RtInfo())) {
             LoadScalarValue(*static_cast<std::string *>(ptr));
-        } else {
-            const auto *node = GetTypeNode(typeId);
-            SKY_ASSERT(node != nullptr && "type not registered");
-            if (node == nullptr) {
+            return;
+        }
+
+        const auto *node = GetTypeNode(info->registeredId);
+        SKY_ASSERT(node != nullptr && "type not registered");
+        if (node == nullptr) {
+            SetError("Reflected JSON type is not registered");
+            return;
+        }
+
+        if (node->serialization.jsonLoad != nullptr) {
+            node->serialization.jsonLoad(ptr, *this);
+            return;
+        }
+
+        if (info->staticInfo->isEnum) {
+            if (node->enumRange.has_value() && info->readEnum != nullptr && info->writeEnum != nullptr) {
+                alignas(uint64_t) uint8_t temp[8] = {0};
+                if (info->staticInfo->size > sizeof(temp)) {
+                    SetError("Unsupported enum size");
+                    return;
+                }
+                LoadValueById(temp, info->underlyingTypeId);
+                if (!error.empty()) {
+                    return;
+                }
+                int64_t  signedVal   = 0;
+                uint64_t unsignedVal = 0;
+                if (!info->readEnum(temp, signedVal, unsignedVal) || unsignedVal < node->enumRange->first ||
+                    unsignedVal >= node->enumRange->end) {
+                    SetError("JSON enum value is outside the valid range");
+                    return;
+                }
+                info->writeEnum(ptr, signedVal);
                 return;
             }
+            LoadValueById(ptr, info->underlyingTypeId);
+            return;
+        }
 
-            if (node->serialization.jsonLoad != nullptr) {
-                node->serialization.jsonLoad(ptr, *this);
-                return;
+        if (!value || inNamedArray || !value->IsObject()) {
+            SetError("Expected a reflected JSON object");
+            return;
+        }
+        if (!Start("classId")) {
+            SetError("Missing reflected JSON classId");
+            return;
+        }
+        const auto classId = LoadString();
+        End();
+        if (!error.empty()) {
+            return;
+        }
+        if (Uuid::CreateFromString(classId) != info->registeredId) {
+            SetError("Reflected JSON classId does not match the destination type");
+            return;
+        }
+
+        if (!Start("elements")) {
+            SetError("Missing reflected JSON elements");
+            return;
+        }
+        const auto *elements = CurrentValue();
+        if (!elements || arrays.back().named || !elements->IsObject()) {
+            SetError("Expected a reflected JSON elements object");
+            End();
+            return;
+        }
+        const auto *seqVisitorInfo = TypeInfo<SequenceVisitor>::RtInfo();
+        for (const auto &[memberName, member] : node->members) {
+            if (member.isStatic || member.info == nullptr || detail::SameTypeInfo(member.info, seqVisitorInfo)) {
+                continue;
             }
-
-            if (node->info->staticInfo->isEnum) {
-                LoadValueById(ptr, node->info->underlyingTypeId);
-            } else {
-                if (arrays.back().named || !value->IsObject()) {
-                    SetError("Expected a reflected JSON object");
-                    return;
-                }
-                if (!Start("classId")) {
-                    SetError("Missing reflected JSON classId");
-                    return;
-                }
-                const auto classId = LoadString();
-                End();
-                if (!error.empty())
-                    return;
-                if (Uuid::CreateFromString(classId) != typeId) {
-                    SetError("Reflected JSON classId does not match the destination type");
-                    return;
-                }
-
-                if (!Start("elements")) {
-                    SetError("Missing reflected JSON elements");
-                    return;
-                }
-                const auto *elements = CurrentValue();
-                if (!elements || arrays.back().named || !elements->IsObject()) {
-                    SetError("Expected a reflected JSON elements object");
-                    End();
-                    return;
-                }
-                for (const auto &member : node->members) {
-                    std::string memberName = member.first.data();
-                    auto       *memberNode = GetTypeMember(memberName, typeId);
-                    if (memberNode == nullptr) {
-                        continue;
-                    }
-
-                    Any any = GetValueRawConst(ptr, typeId, memberName);
-                    if (member.second.info->containerInfo != nullptr &&
-                        member.second.info->containerInfo->valueType != TypeInfo<char>::RegisteredId()) {
-
-                        auto *containerInfo = member.second.info->containerInfo;
-                        auto  size          = StartArray(memberName);
-                        if (containerInfo->sequenceView != nullptr) {
-                            SequenceVisitor visitor(containerInfo, any.Data());
-                            for (uint32_t i = 0; i < size; ++i) {
-                                auto *arrayInst = visitor.Emplace();
-                                LoadValueById(arrayInst, visitor.GetValueType());
-                                if (!error.empty())
-                                    break;
-                                NextArrayElement();
-                            }
+            const std::string keyName(memberName);
+            if (!HasMember(keyName)) {
+                continue;
+            }
+            if (Start(keyName)) {
+                if (member.addressFn != nullptr) {
+                    LoadValueByInfo(member.addressFn(ptr), member.info, depth + 1);
+                } else if (member.getterConstFn != nullptr && member.setterFn != nullptr) {
+                    Any any = member.getterConstFn(ptr);
+                    if (!any) {
+                        SetError("Failed to read reflected member storage");
+                    } else {
+                        LoadValueByInfo(any.Data(), member.info, depth + 1);
+                        if (error.empty()) {
+                            member.setterFn(ptr, any.Data());
                         }
-                        if (error.empty())
-                            SetValueRaw(ptr, typeId, memberName, any.Data());
-                        End();
-                    } else if (Start(memberName)) {
-                        LoadValueById(any.Data(), member.second.info->registeredId);
-                        if (error.empty())
-                            SetValueRaw(ptr, typeId, memberName, any.Data());
-                        End();
                     }
-                    if (!error.empty())
-                        break;
                 }
                 End();
+            }
+            if (!error.empty()) {
+                break;
             }
         }
+        End();
     }
 
     Any JsonInputArchive::LoadValueById(const Uuid &typeId)

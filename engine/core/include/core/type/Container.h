@@ -4,9 +4,31 @@
 
 #pragma once
 
+#include <array>
+#include <cstdint>
+#include <optional>
+#include <string>
 #include <type_traits>
 
 namespace sky {
+
+    template <typename T>
+    struct IsBasicString : std::false_type {};
+
+    template <typename CharT, typename Traits, typename Alloc>
+    struct IsBasicString<std::basic_string<CharT, Traits, Alloc>> : std::true_type {};
+
+    template <typename T>
+    struct IsStdArray : std::false_type {};
+
+    template <typename T, size_t N>
+    struct IsStdArray<std::array<T, N>> : std::true_type {};
+
+    template <typename T>
+    struct IsStdOptional : std::false_type {};
+
+    template <typename T>
+    struct IsStdOptional<std::optional<T>> : std::true_type {};
 
     template <typename T, typename Enable = void>
     struct CheckViewType : std::false_type {};
@@ -16,59 +38,74 @@ namespace sky {
         : std::true_type {};
 
     struct ContainerTraitsBase {
-        using YES = uint16_t;
-        using NO  = uint8_t;
+        using YesType = uint16_t;
+        using NoType  = uint8_t;
 
         template <class U>
-        static constexpr YES CheckKeyType(typename U::key_type*);
+        static constexpr YesType CheckKeyType(typename U::key_type *);
 
         template <class U>
-        static constexpr NO CheckKeyType(...);
+        static constexpr NoType CheckKeyType(...);
 
         template <class U>
-        static constexpr YES CheckValueType(typename U::value_type*);
+        static constexpr YesType CheckValueType(typename U::value_type *);
 
         template <class U>
-        static constexpr NO CheckValueType(...);
+        static constexpr NoType CheckValueType(...);
 
         template <class U>
-        static constexpr YES CheckIterator(typename U::iterator*);
+        static constexpr YesType CheckIterator(typename U::iterator *);
 
         template <class U>
-        static constexpr NO CheckIterator(...);
+        static constexpr NoType CheckIterator(...);
 
         template <class U>
-        static constexpr YES CheckConstIterator(typename U::const_iterator*);
+        static constexpr YesType CheckConstIterator(typename U::const_iterator *);
 
         template <class U>
-        static constexpr NO CheckConstIterator(...);
-
-//        template <class U, typename = void>
-//        static constexpr NO CheckViewType();
-//
-//        template <class U, typename std::enable_if_t<std::is_same_v<U::iterator, U::const_iterator>>>
-//        static constexpr YES CheckViewType();
+        static constexpr NoType CheckConstIterator(...);
     };
 
     template <class T>
-    struct ContainerTraits : ContainerTraitsBase
-    {
-        static constexpr bool IS_ASSOCIATIVE = sizeof(CheckValueType<T>(nullptr)) == sizeof(YES) &&
-            sizeof(CheckIterator<T>(nullptr)) == sizeof(YES) &&
-            sizeof(CheckConstIterator<T>(nullptr)) == sizeof(YES) &&
-            sizeof(CheckKeyType<T>(nullptr)) == sizeof(YES) &&
-            !CheckViewType<T>::value;
+    struct ContainerTraits : ContainerTraitsBase {
+        using Decayed = std::remove_cv_t<T>;
 
-        static constexpr bool IS_SEQUENCE = sizeof(CheckValueType<T>(nullptr)) == sizeof(YES) &&
-            sizeof(CheckIterator<T>(nullptr)) == sizeof(YES) &&
-            sizeof(CheckConstIterator<T>(nullptr)) == sizeof(YES) &&
-            sizeof(CheckKeyType<T>(nullptr)) == sizeof(NO) &&
-            !CheckViewType<T>::value;
+        static constexpr bool IS_FIXED_ARRAY = IsStdArray<Decayed>::value;
+        static constexpr bool IS_OPTIONAL    = IsStdOptional<Decayed>::value;
+
+        static constexpr bool IS_ASSOCIATIVE =
+            sizeof(CheckValueType<Decayed>(nullptr)) == sizeof(YesType) &&
+            sizeof(CheckIterator<Decayed>(nullptr)) == sizeof(YesType) &&
+            sizeof(CheckConstIterator<Decayed>(nullptr)) == sizeof(YesType) &&
+            sizeof(CheckKeyType<Decayed>(nullptr)) == sizeof(YesType);
+
+        static constexpr bool IS_SEQUENCE =
+            sizeof(CheckValueType<Decayed>(nullptr)) == sizeof(YesType) &&
+            sizeof(CheckIterator<Decayed>(nullptr)) == sizeof(YesType) &&
+            sizeof(CheckConstIterator<Decayed>(nullptr)) == sizeof(YesType) &&
+            sizeof(CheckKeyType<Decayed>(nullptr)) == sizeof(NoType) &&
+            !CheckViewType<Decayed>::value &&
+            !IsBasicString<Decayed>::value &&
+            !IS_FIXED_ARRAY;
     };
 
     template <class T>
     struct SequenceContainerMap {
         using ValueType = typename T::value_type;
+    };
+
+    template <typename T, typename Enable = void>
+    struct AssociativeContainerMap {
+        static constexpr bool IS_MAP = false;
+        using KeyType                = typename T::key_type;
+        using ValueType              = typename T::value_type;
+    };
+
+    template <typename T>
+    struct AssociativeContainerMap<T, std::void_t<typename T::mapped_type>> {
+        static constexpr bool IS_MAP = true;
+        using KeyType                = typename T::key_type;
+        using ValueType              = typename T::mapped_type;
     };
 
 } // namespace sky

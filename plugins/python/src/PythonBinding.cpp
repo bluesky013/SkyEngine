@@ -173,7 +173,12 @@ namespace {
             return PyFloat_FromDouble(*static_cast<const double *>(value.Data()));
         }
         if (info->staticInfo->isEnum) {
-            return PyLong_FromUnsignedLongLong(ReadUnsigned(value.Data(), info->staticInfo->size));
+            if (info->staticInfo->isSigned) {
+                int64_t raw = 0;
+                return value.TryReadEnumInt64(raw) ? PyLong_FromLongLong(raw) : PyLong_FromLongLong(0);
+            }
+            uint64_t raw = 0;
+            return value.TryReadEnumUint64(raw) ? PyLong_FromUnsignedLongLong(raw) : PyLong_FromUnsignedLongLong(0);
         }
         if (info->staticInfo->isInteger) {
             if (IsUnsignedId(info->registeredId)) {
@@ -234,14 +239,20 @@ namespace {
             return true;
         }
         if (info->staticInfo->isEnum) {
+            if (!info->staticInfo->isSigned) {
+                unsigned long long value = PyLong_AsUnsignedLongLong(obj);
+                if (value == static_cast<unsigned long long>(-1) && PyErr_Occurred() != nullptr) {
+                    return false;
+                }
+                out = Any::CreateEnum(info, static_cast<int64_t>(value));
+                return static_cast<bool>(out);
+            }
             long long value = PyLong_AsLongLong(obj);
             if (value == -1 && PyErr_Occurred() != nullptr) {
                 return false;
             }
-            unsigned char buffer[sizeof(long long)] = {0};
-            std::memcpy(buffer, &value, info->staticInfo->size > sizeof(buffer) ? sizeof(buffer) : info->staticInfo->size);
-            out = Any::Create(info, buffer);
-            return true;
+            out = Any::CreateEnum(info, static_cast<int64_t>(value));
+            return static_cast<bool>(out);
         }
         if (info->staticInfo->isInteger) {
             if (IsUnsignedId(info->registeredId)) {
@@ -301,7 +312,7 @@ namespace {
             PyErr_SetString(PyExc_IndexError, "sequence index out of range");
             return nullptr;
         }
-        const TypeInfoRT *elementInfo = FindTypeInfo(containerInfo->valueType);
+        const TypeInfoRT *elementInfo = containerInfo->valueTypeInfo != nullptr ? containerInfo->valueTypeInfo : FindTypeInfo(containerInfo->GetValueTypeId());
         if (elementInfo == nullptr) {
             PyErr_SetString(PyExc_TypeError, "unknown sequence element type");
             return nullptr;
@@ -327,7 +338,7 @@ namespace {
             return nullptr;
         }
         auto *containerInfo = self->member->info->containerInfo;
-        const TypeInfoRT *elementInfo = FindTypeInfo(containerInfo->valueType);
+        const TypeInfoRT *elementInfo = containerInfo->valueTypeInfo != nullptr ? containerInfo->valueTypeInfo : FindTypeInfo(containerInfo->GetValueTypeId());
         if (elementInfo == nullptr) {
             PyErr_SetString(PyExc_TypeError, "unknown sequence element type");
             return nullptr;
@@ -337,8 +348,15 @@ namespace {
             return nullptr;
         }
         void *slot = containerInfo->sequenceView->Emplace(self->container.Data());
-        if (elementInfo->copy != nullptr) {
-            elementInfo->copy(value.Data(), slot);
+        if (slot != nullptr) {
+            if (elementInfo->copyAssign != nullptr) {
+                elementInfo->copyAssign(value.Data(), slot);
+            } else if (elementInfo->copy != nullptr) {
+                if (elementInfo->destructor != nullptr) {
+                    elementInfo->destructor(slot);
+                }
+                elementInfo->copy(value.Data(), slot);
+            }
         }
         SequenceWriteBack(self);
         Py_RETURN_NONE;

@@ -12,7 +12,6 @@
 #include <ui/text/UITextSystem.h>
 
 #include <algorithm>
-#include <cstring>
 
 namespace sky::editor {
 
@@ -22,25 +21,13 @@ namespace sky::editor {
 
         int64_t EnumRaw(const Any &value)
         {
-            int64_t           out  = 0;
-            const TypeInfoRT *info = value.Info();
-            if (info == nullptr || info->staticInfo == nullptr || value.Data() == nullptr) {
-                return 0;
-            }
-            const size_t size = std::min<size_t>(info->staticInfo->size, sizeof(out));
-            std::memcpy(&out, value.Data(), size);
-            return out;
+            int64_t out = 0;
+            return value.TryReadEnumInt64(out) ? out : 0;
         }
 
         Any MakeEnumValue(const TypeInfoRT *info, int64_t raw)
         {
-            if (info == nullptr || info->staticInfo == nullptr) {
-                return {};
-            }
-            uint8_t      buffer[8] = {0};
-            const size_t size      = std::min<size_t>(info->staticInfo->size, sizeof(buffer));
-            std::memcpy(buffer, &raw, size);
-            return Any::Create(info, buffer);
+            return Any::CreateEnum(info, raw);
         }
 
     } // namespace

@@ -143,20 +143,26 @@ namespace sky::usd {
 
         uint64_t ReadEnumRaw(const TypeInfoRT *info, const void *ptr)
         {
-            uint64_t raw = 0;
-            if (!info || !info->staticInfo || !ptr)
+            if (info == nullptr || ptr == nullptr) {
                 return 0;
-            std::memcpy(&raw, ptr, std::min<size_t>(info->staticInfo->size, sizeof(raw)));
+            }
+            if (info->readEnum != nullptr) {
+                int64_t  signedVal   = 0;
+                uint64_t unsignedVal = 0;
+                if (info->readEnum(ptr, signedVal, unsignedVal)) {
+                    return unsignedVal;
+                }
+            }
+            uint64_t raw = 0;
+            if (info->staticInfo != nullptr) {
+                std::memcpy(&raw, ptr, std::min<size_t>(info->staticInfo->size, sizeof(raw)));
+            }
             return raw;
         }
 
         Any MakeEnumAny(const TypeInfoRT *info, uint64_t raw)
         {
-            if (!info || !info->staticInfo)
-                return {};
-            uint8_t buf[8] = {0};
-            std::memcpy(buf, &raw, std::min<size_t>(info->staticInfo->size, sizeof(buf)));
-            return Any::Create(info, buf);
+            return Any::CreateEnum(info, static_cast<int64_t>(raw));
         }
 
         template <typename T>
@@ -217,12 +223,12 @@ namespace sky::usd {
 
         bool IsSequenceType(const TypeInfoRT *info)
         {
-            return info && !IsScalarLeafType(info) && info->containerInfo && info->containerInfo->sequenceView && info->containerInfo->valueType;
+            return info && !IsScalarLeafType(info) && info->containerInfo && info->containerInfo->sequenceView && info->containerInfo->GetValueTypeId();
         }
 
         bool IsPackedSequenceType(const TypeInfoRT *info)
         {
-            return IsSequenceType(info) && IsScalarLeafType(FindRegisteredTypeInfo(info->containerInfo->valueType));
+            return IsSequenceType(info) && IsScalarLeafType(FindRegisteredTypeInfo(info->containerInfo->GetValueTypeId()));
         }
 
         bool IsNestedStructType(const TypeInfoRT *info)
@@ -416,7 +422,7 @@ namespace sky::usd {
             const auto *info = value.Info();
             if (!IsPackedSequenceType(info) || !value.Data())
                 return false;
-            const auto     *elemInfo = FindRegisteredTypeInfo(info->containerInfo->valueType);
+            const auto     *elemInfo = FindRegisteredTypeInfo(info->containerInfo->GetValueTypeId());
             SequenceVisitor visitor(info->containerInfo, const_cast<void *>(value.Data()));
             if (visitor.Count() > MAX_SEQUENCE_ELEMENTS)
                 return false;
@@ -477,7 +483,7 @@ namespace sky::usd {
         {
             if (!IsPackedSequenceType(seqType) || !targetStorage)
                 return false;
-            const auto *elemInfo = FindRegisteredTypeInfo(seqType->containerInfo->valueType);
+            const auto *elemInfo = FindRegisteredTypeInfo(seqType->containerInfo->GetValueTypeId());
             if (!elemInfo || (!elemInfo->copy && !(elemInfo->staticInfo && elemInfo->staticInfo->isTrivial)))
                 return false;
 
@@ -520,7 +526,7 @@ namespace sky::usd {
             if (IsScalarLeafType(type) || IsPackedSequenceType(type))
                 return true;
             if (IsSequenceType(type))
-                return CanRepresentTypeRecursive(FindRegisteredTypeInfo(type->containerInfo->valueType), visiting, depth + 1);
+                return CanRepresentTypeRecursive(FindRegisteredTypeInfo(type->containerInfo->GetValueTypeId()), visiting, depth + 1);
             if (IsNestedStructType(type)) {
                 if (!visiting.insert(type->registeredId).second)
                     return false;
@@ -608,7 +614,7 @@ namespace sky::usd {
 
             const auto *info = value.Info();
             if (IsSequenceType(info)) {
-                const auto *elemInfo = FindRegisteredTypeInfo(info->containerInfo->valueType);
+                const auto *elemInfo = FindRegisteredTypeInfo(info->containerInfo->GetValueTypeId());
                 if (!elemInfo)
                     return {Error::UNSUPPORTED, primPath + "." + attrPath, "Sequence element type is not registered"};
                 SequenceVisitor visitor(info->containerInfo, const_cast<void *>(value.Data()));
@@ -689,7 +695,7 @@ namespace sky::usd {
             }
 
             if (IsSequenceType(type)) {
-                const auto *elemInfo = FindRegisteredTypeInfo(type->containerInfo->valueType);
+                const auto *elemInfo = FindRegisteredTypeInfo(type->containerInfo->GetValueTypeId());
                 if (!elemInfo)
                     return {Error::UNSUPPORTED, primPath + "." + attrPath, "Sequence element type is not registered"};
                 const std::string elemPrefix = attrPath + ":";

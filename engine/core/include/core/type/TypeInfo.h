@@ -10,9 +10,14 @@ namespace sky {
 
     template <typename T>
     struct TypeInfo {
+        static const TypeInfoRT *RtInfo()
+        {
+            return TypeInfoObj<std::remove_cv_t<T>>::Get()->RtInfo();
+        }
+
         static const Uuid &RegisteredId()
         {
-            return TypeInfoObj<T>::Get()->RtInfo()->registeredId;
+            return RtInfo()->registeredId;
         }
     };
 

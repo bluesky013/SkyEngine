@@ -2,9 +2,12 @@
 // Created by Zach Lee on 2021/12/9.
 //
 
+#include <array>
 #include <core/archive/FileArchive.h>
 #include <core/logger/Logger.h>
 #include <core/math/Color.h>
+#include <core/math/Matrix4.h>
+#include <core/name/Name.h>
 #include <core/type/Container.h>
 #include <filesystem>
 #include <framework/serialization/BinaryArchive.h>
@@ -13,6 +16,11 @@
 #include <framework/serialization/SerializationUtil.h>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <map>
+#include <optional>
+#include <set>
+#include <sstream>
+#include <unordered_map>
 
 using namespace sky;
 
@@ -1088,5 +1096,732 @@ TEST(ArchiveTest, MemberFunctionArgMismatchTest)
     {
         auto res = InvokeMemberFunctionResult(obj, "Foo");
         ASSERT_FALSE(static_cast<bool>(res));
+    }
+}
+
+namespace {
+    struct LateSeqElem {
+        int32_t     id   = 0;
+        std::string tag;
+    };
+
+    struct OuterRegisteredFirst {
+        std::vector<LateSeqElem> items;
+        std::vector<char>        bytes;
+    };
+
+    struct RegistrationOrderStruct {
+        int32_t zeta  = 1;
+        int32_t alpha = 2;
+        int32_t mid   = 3;
+    };
+
+    struct StaticAndOnChangedStruct {
+        static inline uint32_t sharedValue = 10;
+        int32_t                direct      = 0;
+        int32_t                changedHits = 0;
+
+        void NotifyChanged()
+        {
+            ++changedHits;
+        }
+    };
+
+    struct RefAndVoidMethodStruct {
+        std::string label;
+        int32_t     count = 0;
+
+        void SetLabelAndAdd(const std::string &text, int32_t delta)
+        {
+            label = text;
+            count += delta;
+        }
+
+        std::string ReadLabel() const
+        {
+            return label;
+        }
+    };
+
+    struct MultiCtorMoveStruct {
+        std::string text;
+        double      number = 0.0;
+
+        MultiCtorMoveStruct(std::string s, int32_t i) : text(std::move(s)), number(static_cast<double>(i)) {}
+        MultiCtorMoveStruct(std::string s, double d) : text(std::move(s)), number(d) {}
+    };
+
+    enum class BoundedTestEnum : uint32_t {
+        FIRST = 0,
+        MID   = 1,
+        LAST  = 2,
+        END
+    };
+
+    struct BoundedTestEnumHolder {
+        BoundedTestEnum mode = BoundedTestEnum::FIRST;
+    };
+
+    enum class LateTouchedEnum : uint16_t {
+        ZERO = 0,
+        ONE  = 1,
+        END
+    };
+
+    struct LateTouchedEnumHolder {
+        LateTouchedEnum value = LateTouchedEnum::ZERO;
+    };
+
+    struct PaddedNoOpEqStruct {
+        uint8_t              flag = 1;
+        int32_t              num  = 42;
+        std::string          name = "abc";
+        std::vector<int32_t> list{1, 2, 3};
+    };
+
+    struct VerifiedAggregate {
+        int32_t           a             = 0;
+        float             b             = 0.f;
+        std::string       c;
+        static inline int ignoredStatic = 1;
+    };
+
+    struct CompositeContainersHolder {
+        std::array<int32_t, 3>                   coords{0, 0, 0};
+        std::optional<int32_t>                   optInt;
+        std::optional<LateSeqElem>               optElem;
+        std::map<std::string, LateSeqElem>       namedElems;
+        std::unordered_map<int32_t, std::string> idLabels;
+        std::set<std::string>                    tags;
+    };
+
+    struct NestedCompositeHolder {
+        std::map<std::string, std::vector<int32_t>> groupedIds;
+        std::optional<std::vector<int32_t>>         optNumbers;
+        std::optional<Vector3>                      optVec;
+        std::vector<std::optional<int32_t>>         sparseInts;
+        std::vector<std::array<int32_t, 2>>         pairs;
+    };
+
+    enum class Bounded64Enum : uint64_t {
+        LOW  = 0,
+        HIGH = 2,
+        END
+    };
+
+    struct Bounded64EnumHolder {
+        Bounded64Enum value = Bounded64Enum::LOW;
+    };
+
+    struct JsonSkipVisitorHolder {
+        SequenceVisitor visitor;
+        int32_t         kept = 0;
+    };
+
+    bool g_lateTouchedHadEmptyUnderlying = false;
+
+    class ReflectionUpgradeTestEnvironment : public ::testing::Environment {
+    public:
+        void SetUp() override
+        {
+            auto *context = SerializationContext::Get();
+            // Register container owner BEFORE its element type to cover dynamic valueType resolution.
+            context->Register<OuterRegisteredFirst>("OuterRegisteredFirst")
+                .Member<&OuterRegisteredFirst::items>("items")
+                .Member<&OuterRegisteredFirst::bytes>("bytes");
+            context->Register<LateSeqElem>("LateSeqElem")
+                .Member<&LateSeqElem::id>("id")
+                .Member<&LateSeqElem::tag>("tag");
+
+            {
+                std::string typeName = "RegistrationOrderStruct";
+                std::string k1       = "zeta";
+                std::string k2       = "alpha";
+                std::string k3       = "mid";
+                context->Register<RegistrationOrderStruct>(typeName)
+                    .Member<&RegistrationOrderStruct::zeta>(k1)
+                    .Member<&RegistrationOrderStruct::alpha>(k2)
+                    .Member<&RegistrationOrderStruct::mid>(k3);
+                typeName = "corrupted";
+                k1       = "bad1";
+                k2       = "bad2";
+                k3       = "bad3";
+            }
+
+            context->Register<StaticAndOnChangedStruct>("StaticAndOnChangedStruct")
+                .Member<&StaticAndOnChangedStruct::sharedValue>("sharedValue")
+                .Member<&StaticAndOnChangedStruct::direct>("direct")
+                .OnChanged<&StaticAndOnChangedStruct::NotifyChanged>();
+
+            context->Register<RefAndVoidMethodStruct>("RefAndVoidMethodStruct")
+                .MemberFunction<&RefAndVoidMethodStruct::SetLabelAndAdd>("SetLabelAndAdd")
+                .MemberFunction<&RefAndVoidMethodStruct::ReadLabel>("ReadLabel");
+
+            context->Register<MultiCtorMoveStruct>("MultiCtorMoveStruct")
+                .Constructor<std::string, int32_t>()
+                .Constructor<std::string, double>();
+
+            const auto *touchedBefore       = TypeInfo<LateTouchedEnum>::RtInfo();
+            g_lateTouchedHadEmptyUnderlying = touchedBefore != nullptr && !static_cast<bool>(touchedBefore->underlyingTypeId);
+            context->Register<LateTouchedEnum>("LateTouchedEnum")
+                .EnumRange(LateTouchedEnum::ZERO, LateTouchedEnum::END)
+                .Enum(LateTouchedEnum::ZERO, "Zero")
+                .Enum(LateTouchedEnum::ONE, "One");
+            context->Register<LateTouchedEnumHolder>("LateTouchedEnumHolder")
+                .Member<&LateTouchedEnumHolder::value>("value");
+
+            context->Register<BoundedTestEnum>("BoundedTestEnum")
+                .EnumRange(BoundedTestEnum::FIRST, BoundedTestEnum::END)
+                .Enum(BoundedTestEnum::FIRST, "First")
+                .Enum(BoundedTestEnum::MID, "Mid")
+                .Enum(BoundedTestEnum::LAST, "Last");
+            context->Register<BoundedTestEnumHolder>("BoundedTestEnumHolder")
+                .Member<&BoundedTestEnumHolder::mode>("mode");
+
+            context->Register<PaddedNoOpEqStruct>("PaddedNoOpEqStruct")
+                .Member<&PaddedNoOpEqStruct::flag>("flag")
+                .Member<&PaddedNoOpEqStruct::num>("num")
+                .Member<&PaddedNoOpEqStruct::name>("name")
+                .Member<&PaddedNoOpEqStruct::list>("list");
+
+            context->Register<CompositeContainersHolder>("CompositeContainersHolder")
+                .Member<&CompositeContainersHolder::coords>("coords")
+                .Member<&CompositeContainersHolder::optInt>("optInt")
+                .Member<&CompositeContainersHolder::optElem>("optElem")
+                .Member<&CompositeContainersHolder::namedElems>("namedElems")
+                .Member<&CompositeContainersHolder::idLabels>("idLabels")
+                .Member<&CompositeContainersHolder::tags>("tags");
+
+            context->Register<NestedCompositeHolder>("NestedCompositeHolder")
+                .Member<&NestedCompositeHolder::groupedIds>("groupedIds")
+                .Member<&NestedCompositeHolder::optNumbers>("optNumbers")
+                .Member<&NestedCompositeHolder::optVec>("optVec")
+                .Member<&NestedCompositeHolder::sparseInts>("sparseInts")
+                .Member<&NestedCompositeHolder::pairs>("pairs");
+
+            context->Register<Bounded64Enum>("Bounded64Enum")
+                .EnumRange(Bounded64Enum::LOW, Bounded64Enum::END)
+                .Enum(Bounded64Enum::LOW, "Low")
+                .Enum(Bounded64Enum::HIGH, "High");
+            context->Register<Bounded64EnumHolder>("Bounded64EnumHolder")
+                .Member<&Bounded64EnumHolder::value>("value");
+
+            context->Register<JsonSkipVisitorHolder>("JsonSkipVisitorHolder")
+                .Member<&JsonSkipVisitorHolder::visitor>("visitor")
+                .Member<&JsonSkipVisitorHolder::kept>("kept");
+        }
+    };
+
+    const auto *g_reflectionUpgradeEnv = ::testing::AddGlobalTestEnvironment(new ReflectionUpgradeTestEnvironment());
+} // namespace
+
+TEST(SerializationTest, ContainerRegisteredBeforeElementAndVectorOfCharRoundTrip)
+{
+    auto       *context   = SerializationContext::Get();
+    const auto *outerNode = context->FindType("OuterRegisteredFirst");
+    ASSERT_NE(outerNode, nullptr);
+    EXPECT_EQ(outerNode->members.at("items").info->containerInfo->GetValueTypeId(), TypeInfo<LateSeqElem>::RegisteredId());
+    EXPECT_EQ(outerNode->members.at("bytes").info->containerInfo->GetValueTypeId(), TypeInfo<char>::RegisteredId());
+
+    OuterRegisteredFirst src;
+    src.items = {{1, "one"}, {2, "two"}};
+    src.bytes = {'A', 'B', 'C'};
+
+    // JSON round-trip (also verifies pre-populated destination is cleared, not appended).
+    std::stringstream jsonStream;
+    {
+        OStreamArchive    outArc(jsonStream);
+        JsonOutputArchive outJson(outArc);
+        outJson.SaveValueObject(src);
+    }
+    {
+        OuterRegisteredFirst dst;
+        dst.items = {{99, "stale"}, {100, "stale2"}, {101, "stale3"}};
+        dst.bytes = {'Z', 'Z', 'Z', 'Z'};
+        IStreamArchive   inArc(jsonStream);
+        JsonInputArchive inJson(inArc);
+        inJson.LoadValueObject(dst);
+        ASSERT_TRUE(inJson.GetError().empty()) << inJson.GetError();
+        ASSERT_EQ(dst.items.size(), 2u);
+        EXPECT_EQ(dst.items[0].id, 1);
+        EXPECT_EQ(dst.items[0].tag, "one");
+        EXPECT_EQ(dst.items[1].id, 2);
+        EXPECT_EQ(dst.items[1].tag, "two");
+        EXPECT_EQ(dst.bytes, (std::vector<char>{'A', 'B', 'C'}));
+    }
+
+    // Binary round-trip (also verifies pre-populated destination is cleared, not appended).
+    std::stringstream binStream(std::ios::in | std::ios::out | std::ios::binary);
+    {
+        OStreamArchive      outArc(binStream);
+        BinaryOutputArchive outBin(outArc);
+        outBin.SaveObject(&src, TypeInfo<OuterRegisteredFirst>::RegisteredId());
+        ASSERT_TRUE(outBin.IsValid());
+    }
+    {
+        OuterRegisteredFirst dst;
+        dst.items = {{77, "old"}};
+        dst.bytes = {'X', 'Y'};
+        IStreamArchive     inArc(binStream);
+        BinaryInputArchive inBin(inArc);
+        inBin.LoadObject(&dst, TypeInfo<OuterRegisteredFirst>::RegisteredId());
+        ASSERT_TRUE(inBin.IsValid());
+        ASSERT_EQ(dst.items.size(), 2u);
+        EXPECT_EQ(dst.items[0].id, 1);
+        EXPECT_EQ(dst.items[0].tag, "one");
+        EXPECT_EQ(dst.items[1].id, 2);
+        EXPECT_EQ(dst.items[1].tag, "two");
+        EXPECT_EQ(dst.bytes, (std::vector<char>{'A', 'B', 'C'}));
+    }
+}
+
+TEST(SerializationTest, MemberRegistrationOrderAndOwnedTemporaryKeys)
+{
+    const auto *node = SerializationContext::Get()->FindType("RegistrationOrderStruct");
+    ASSERT_NE(node, nullptr);
+    EXPECT_EQ(node->info->name, "RegistrationOrderStruct");
+
+    std::vector<std::string> names;
+    for (const auto &[name, member] : node->members) {
+        (void)member;
+        names.emplace_back(name);
+    }
+    EXPECT_EQ(names, (std::vector<std::string>{"zeta", "alpha", "mid"}));
+}
+
+TEST(SerializationTest, StaticMemberOnChangedAndTypeCheckedSetValue)
+{
+    StaticAndOnChangedStruct obj;
+    StaticAndOnChangedStruct::sharedValue = 10;
+
+    EXPECT_TRUE(SetValue(obj, "sharedValue", uint32_t{42}));
+    EXPECT_EQ(StaticAndOnChangedStruct::sharedValue, 42u);
+    EXPECT_EQ(*GetValueConst(obj, "sharedValue").GetAsConst<uint32_t>(), 42u);
+
+    // Mismatched type must be rejected without corrupting memory.
+    EXPECT_FALSE(SetValue(obj, "direct", 3.14));
+    EXPECT_EQ(obj.direct, 0);
+    EXPECT_TRUE(SetValue(obj, "direct", int32_t{99}));
+    EXPECT_EQ(obj.direct, 99);
+
+    const auto ref = GetMemberRef(obj, "direct");
+    ASSERT_TRUE(static_cast<bool>(ref));
+    EXPECT_EQ(ref.GetAs<int32_t>(), &obj.direct);
+
+    const auto *member = GetTypeMember("direct", TypeInfo<StaticAndOnChangedStruct>::RegisteredId());
+    ASSERT_NE(member, nullptr);
+    ASSERT_NE(member->valueChangedFn, nullptr);
+    member->valueChangedFn(&obj);
+    EXPECT_EQ(obj.changedHits, 1);
+}
+
+TEST(SerializationTest, MemberFunctionConstRefArgsVoidReturnAndConstCheck)
+{
+    RefAndVoidMethodStruct obj;
+    Any                    voidResult;
+    EXPECT_TRUE(InvokeMemberFunction(obj, "SetLabelAndAdd", &voidResult, std::string("hello"), int32_t{5}));
+    EXPECT_FALSE(static_cast<bool>(voidResult));
+    EXPECT_EQ(obj.label, "hello");
+    EXPECT_EQ(obj.count, 5);
+
+    const RefAndVoidMethodStruct &constObj = obj;
+    EXPECT_FALSE(InvokeMemberFunction(constObj, "SetLabelAndAdd", nullptr, std::string("blocked"), int32_t{1}));
+    Any readResult;
+    EXPECT_TRUE(InvokeMemberFunction(constObj, "ReadLabel", &readResult));
+    ASSERT_NE(readResult.GetAsConst<std::string>(), nullptr);
+    EXPECT_EQ(*readResult.GetAsConst<std::string>(), "hello");
+}
+
+TEST(SerializationTest, MakeAnyMultipleConstructorsPreservesRvalueArguments)
+{
+    Any matchedSecond = MakeAny<MultiCtorMoveStruct>(std::string("payload"), 2.5);
+    ASSERT_NE(matchedSecond.GetAsConst<MultiCtorMoveStruct>(), nullptr);
+    EXPECT_EQ(matchedSecond.GetAsConst<MultiCtorMoveStruct>()->text, "payload");
+    EXPECT_DOUBLE_EQ(matchedSecond.GetAsConst<MultiCtorMoveStruct>()->number, 2.5);
+}
+
+TEST(SerializationTest, NameAndMatrix4BinaryRoundTrip)
+{
+    const Name srcName("SkyEngine.Reflection.Name");
+    Matrix4    srcMat = Matrix4::Identity();
+    srcMat[0][3]      = 1.5f;
+    srcMat[2][1]      = -4.25f;
+    srcMat[3][3]      = 7.0f;
+
+    std::stringstream stream(std::ios::in | std::ios::out | std::ios::binary);
+    {
+        OStreamArchive      outArc(stream);
+        BinaryOutputArchive outBin(outArc);
+        outBin.SaveObject(&srcName, TypeInfo<Name>::RegisteredId());
+        outBin.SaveObject(&srcMat, TypeInfo<Matrix4>::RegisteredId());
+        ASSERT_TRUE(outBin.IsValid());
+    }
+    {
+        Name               dstName;
+        Matrix4            dstMat{};
+        IStreamArchive     inArc(stream);
+        BinaryInputArchive inBin(inArc);
+        inBin.LoadObject(&dstName, TypeInfo<Name>::RegisteredId());
+        inBin.LoadObject(&dstMat, TypeInfo<Matrix4>::RegisteredId());
+        ASSERT_TRUE(inBin.IsValid());
+        EXPECT_EQ(dstName, srcName);
+        for (uint32_t i = 0; i < 16; ++i) {
+            EXPECT_FLOAT_EQ(dstMat.v[i], srcMat.v[i]);
+        }
+    }
+}
+
+TEST(SerializationTest, EnumRangeValidationAndLateTouchedEnumUnderlyingId)
+{
+    EXPECT_TRUE(g_lateTouchedHadEmptyUnderlying);
+    EXPECT_EQ(TypeInfo<LateTouchedEnum>::RtInfo()->underlyingTypeId, TypeInfo<uint16_t>::RegisteredId());
+
+    {
+        LateTouchedEnumHolder src{LateTouchedEnum::ONE};
+        std::stringstream     stream(std::ios::in | std::ios::out | std::ios::binary);
+        {
+            OStreamArchive      outArc(stream);
+            BinaryOutputArchive outBin(outArc);
+            outBin.SaveObject(&src, TypeInfo<LateTouchedEnumHolder>::RegisteredId());
+            ASSERT_TRUE(outBin.IsValid());
+        }
+        LateTouchedEnumHolder dst{LateTouchedEnum::ZERO};
+        IStreamArchive        inArc(stream);
+        BinaryInputArchive    inBin(inArc);
+        inBin.LoadObject(&dst, TypeInfo<LateTouchedEnumHolder>::RegisteredId());
+        ASSERT_TRUE(inBin.IsValid());
+        EXPECT_EQ(dst.value, LateTouchedEnum::ONE);
+    }
+
+    // Binary: END value must fail and not overwrite existing valid output.
+    {
+        std::stringstream stream(std::ios::in | std::ios::out | std::ios::binary);
+        {
+            OStreamArchive      outArc(stream);
+            BinaryOutputArchive outBin(outArc);
+            const uint32_t      badRaw = static_cast<uint32_t>(BoundedTestEnum::END);
+            outBin.SaveValue(badRaw);
+        }
+        BoundedTestEnumHolder dst{BoundedTestEnum::MID};
+        IStreamArchive        inArc(stream);
+        BinaryInputArchive    inBin(inArc);
+        inBin.LoadObject(&dst, TypeInfo<BoundedTestEnumHolder>::RegisteredId());
+        EXPECT_FALSE(inBin.IsValid());
+        EXPECT_EQ(dst.mode, BoundedTestEnum::MID);
+    }
+
+    // JSON: LAST succeeds, END fails without overwriting destination.
+    {
+        const std::string validJson =
+            std::string(R"({"classId":")") + TypeInfo<BoundedTestEnumHolder>::RegisteredId().ToString() + R"(","elements":{"mode":2}})";
+        std::istringstream    inStream(validJson);
+        IStreamArchive        inArc(inStream);
+        JsonInputArchive      inJson(inArc);
+        BoundedTestEnumHolder dst{BoundedTestEnum::FIRST};
+        inJson.LoadValueObject(dst);
+        EXPECT_TRUE(inJson.GetError().empty()) << inJson.GetError();
+        EXPECT_EQ(dst.mode, BoundedTestEnum::LAST);
+    }
+    {
+        const std::string invalidJson =
+            std::string(R"({"classId":")") + TypeInfo<BoundedTestEnumHolder>::RegisteredId().ToString() + R"(","elements":{"mode":3}})";
+        std::istringstream    inStream(invalidJson);
+        IStreamArchive        inArc(inStream);
+        JsonInputArchive      inJson(inArc);
+        BoundedTestEnumHolder dst{BoundedTestEnum::MID};
+        inJson.LoadValueObject(dst);
+        EXPECT_FALSE(inJson.GetError().empty());
+        EXPECT_EQ(dst.mode, BoundedTestEnum::MID);
+    }
+}
+
+TEST(SerializationTest, AnyEqualsOnReflectedStructWithPaddingAndContainers)
+{
+    // Fill backing storage with different padding bytes before placement constructing identical values.
+    alignas(PaddedNoOpEqStruct) uint8_t bufA[sizeof(PaddedNoOpEqStruct)];
+    alignas(PaddedNoOpEqStruct) uint8_t bufB[sizeof(PaddedNoOpEqStruct)];
+    std::memset(bufA, 0xAA, sizeof(bufA));
+    std::memset(bufB, 0x55, sizeof(bufB));
+    auto *a = new (bufA) PaddedNoOpEqStruct{};
+    auto *b = new (bufB) PaddedNoOpEqStruct{};
+
+    Any anyA = Any::Create(TypeInfo<PaddedNoOpEqStruct>::RtInfo(), a);
+    Any anyB = Any::Create(TypeInfo<PaddedNoOpEqStruct>::RtInfo(), b);
+    EXPECT_TRUE(anyA.Equals(anyB));
+
+    b->list.push_back(4);
+    Any anyC = Any::Create(TypeInfo<PaddedNoOpEqStruct>::RtInfo(), b);
+    EXPECT_FALSE(anyA.Equals(anyC));
+
+    a->~PaddedNoOpEqStruct();
+    b->~PaddedNoOpEqStruct();
+}
+
+TEST(SerializationTest, UnregisterAndDuplicateEnumFunctionErrors)
+{
+    struct TempUnregType {
+        int v = 0;
+    };
+    auto *context = SerializationContext::Get();
+    context->Register<TempUnregType>("TempUnregType").Member<&TempUnregType::v>("v");
+    const Uuid id = TypeInfo<TempUnregType>::RegisteredId();
+    ASSERT_NE(context->FindTypeById(id), nullptr);
+    ASSERT_NE(context->FindType("TempUnregType"), nullptr);
+
+    EXPECT_TRUE(context->Unregister(id));
+    EXPECT_EQ(context->FindTypeById(id), nullptr);
+    EXPECT_EQ(context->FindType("TempUnregType"), nullptr);
+    EXPECT_FALSE(context->Unregister(id));
+
+    TypeNode                     enumNode;
+    TypeFactory<BoundedTestEnum> enumFactory(enumNode);
+    enumFactory.Enum(BoundedTestEnum::FIRST, "First");
+    EXPECT_TRUE(enumFactory.GetStatus());
+    enumFactory.Enum(BoundedTestEnum::FIRST, "FirstDup");
+    EXPECT_EQ(enumFactory.GetStatus().code, serialize::RegistrationError::DUPLICATE_ENUM);
+
+    TypeNode                            fnNode;
+    TypeFactory<RefAndVoidMethodStruct> fnFactory(fnNode);
+    fnFactory.MemberFunction<&RefAndVoidMethodStruct::ReadLabel>("Read");
+    EXPECT_TRUE(fnFactory.GetStatus());
+    fnFactory.MemberFunction<&RefAndVoidMethodStruct::ReadLabel>("Read");
+    EXPECT_EQ(fnFactory.GetStatus().code, serialize::RegistrationError::DUPLICATE_FUNCTION);
+}
+
+TEST(SerializationTest, VerifyAllMembersRegisteredDetectsMissingFields)
+{
+    TypeNode                       completeNode;
+    TypeFactory<VerifiedAggregate> complete(completeNode);
+    complete.Member<&VerifiedAggregate::a>("a")
+        .Member<&VerifiedAggregate::b>("b")
+        .Member<&VerifiedAggregate::c>("c")
+        .Member<&VerifiedAggregate::ignoredStatic>("ignoredStatic")
+        .VerifyAllMembersRegistered();
+    EXPECT_TRUE(complete.GetStatus());
+
+    TypeNode                       incompleteNode;
+    TypeFactory<VerifiedAggregate> incomplete(incompleteNode);
+    incomplete.Member<&VerifiedAggregate::a>("a")
+        .Member<&VerifiedAggregate::b>("b")
+        .VerifyAllMembersRegistered();
+    EXPECT_FALSE(incomplete.GetStatus());
+    EXPECT_EQ(incomplete.GetStatus().code, serialize::RegistrationError::INCOMPLETE_MEMBERS);
+
+    EXPECT_EQ(MakeTypeId("LateSeqElem"), TypeInfo<LateSeqElem>::RegisteredId());
+}
+
+TEST(SerializationTest, FixedArrayOptionalAndAssociativeRoundTripAndEquals)
+{
+    CompositeContainersHolder src;
+    src.coords     = {10, 20, 30};
+    src.optInt     = 77;
+    src.optElem    = std::nullopt;
+    src.namedElems = {{"first", LateSeqElem{1, "alpha"}}, {"second", LateSeqElem{2, "beta"}}};
+    src.idLabels   = {{7, "seven"}, {9, "nine"}};
+    src.tags       = {"render", "weather"};
+
+    // JSON round-trip
+    std::stringstream jsonStream;
+    {
+        OStreamArchive    outArc(jsonStream);
+        JsonOutputArchive outJson(outArc);
+        outJson.SaveValueObject(src);
+    }
+    const std::string jsonText = jsonStream.str();
+    EXPECT_NE(jsonText.find("\"optElem\": null"), std::string::npos);
+    EXPECT_NE(jsonText.find("\"first\""), std::string::npos);
+
+    CompositeContainersHolder jsonDst;
+    jsonDst.optElem    = LateSeqElem{999, "stale"};
+    jsonDst.namedElems = {{"stale", LateSeqElem{0, "x"}}};
+    jsonDst.tags       = {"stale"};
+    {
+        std::istringstream inStream(jsonText);
+        IStreamArchive     inArc(inStream);
+        JsonInputArchive   inJson(inArc);
+        inJson.LoadValueObject(jsonDst);
+        ASSERT_TRUE(inJson.GetError().empty()) << inJson.GetError();
+    }
+    EXPECT_EQ(jsonDst.coords, src.coords);
+    EXPECT_EQ(jsonDst.optInt, src.optInt);
+    EXPECT_FALSE(jsonDst.optElem.has_value());
+    ASSERT_EQ(jsonDst.namedElems.size(), 2u);
+    EXPECT_EQ(jsonDst.namedElems.at("first").tag, "alpha");
+    EXPECT_EQ(jsonDst.namedElems.at("second").id, 2);
+    EXPECT_EQ(jsonDst.idLabels, src.idLabels);
+    EXPECT_EQ(jsonDst.tags, src.tags);
+
+    // Binary round-trip with engaged optElem and disengaged optInt
+    CompositeContainersHolder src2 = src;
+    src2.optInt                    = std::nullopt;
+    src2.optElem                   = LateSeqElem{55, "engaged"};
+    std::stringstream binStream(std::ios::in | std::ios::out | std::ios::binary);
+    {
+        OStreamArchive      outArc(binStream);
+        BinaryOutputArchive outBin(outArc);
+        outBin.SaveObject(&src2, TypeInfo<CompositeContainersHolder>::RegisteredId());
+        ASSERT_TRUE(outBin.IsValid());
+    }
+    CompositeContainersHolder binDst;
+    binDst.optInt = 123;
+    {
+        IStreamArchive     inArc(binStream);
+        BinaryInputArchive inBin(inArc);
+        inBin.LoadObject(&binDst, TypeInfo<CompositeContainersHolder>::RegisteredId());
+        ASSERT_TRUE(inBin.IsValid());
+    }
+    EXPECT_EQ(binDst.coords, src2.coords);
+    EXPECT_FALSE(binDst.optInt.has_value());
+    ASSERT_TRUE(binDst.optElem.has_value());
+    EXPECT_EQ(binDst.optElem->id, 55);
+    EXPECT_EQ(binDst.optElem->tag, "engaged");
+    EXPECT_EQ(binDst.namedElems.size(), 2u);
+    EXPECT_EQ(binDst.idLabels, src2.idLabels);
+    EXPECT_EQ(binDst.tags, src2.tags);
+
+    // Any::Equals across composite containers
+    const Any anyA(src2);
+    const Any anyB(binDst);
+    EXPECT_TRUE(anyA.Equals(anyB));
+
+    binDst.tags.insert("extra");
+    EXPECT_FALSE(anyA.Equals(Any(binDst)));
+
+    // Fixed array length mismatch in JSON must fail
+    const std::string badArrayJson = std::string(R"({"classId":")") +
+                                     TypeInfo<CompositeContainersHolder>::RegisteredId().ToString() +
+                                     R"(","elements":{"coords":[1,2]}})";
+    {
+        std::istringstream        inStream(badArrayJson);
+        IStreamArchive            inArc(inStream);
+        JsonInputArchive          inJson(inArc);
+        CompositeContainersHolder badDst;
+        inJson.LoadValueObject(badDst);
+        EXPECT_FALSE(inJson.GetError().empty());
+    }
+}
+
+TEST(SerializationTest, NestedCompositeContainersAndOptionalEdgeCases)
+{
+    NestedCompositeHolder src;
+    src.groupedIds = {{"a", {1, 2, 3}}, {"empty", {}}};
+    src.optNumbers = std::vector<int32_t>{};
+    src.optVec     = Vector3{1.f, 2.f, 3.f};
+    src.sparseInts = {std::nullopt, 42, std::nullopt, -7};
+    src.pairs      = {{{10, 20}, {30, 40}}};
+
+    // JSON round-trip
+    std::stringstream jsonStream;
+    {
+        OStreamArchive    outArc(jsonStream);
+        JsonOutputArchive outJson(outArc);
+        outJson.SaveValueObject(src);
+    }
+    NestedCompositeHolder jsonDst;
+    {
+        std::istringstream inStream(jsonStream.str());
+        IStreamArchive     inArc(inStream);
+        JsonInputArchive   inJson(inArc);
+        inJson.LoadValueObject(jsonDst);
+        ASSERT_TRUE(inJson.GetError().empty()) << inJson.GetError();
+    }
+    EXPECT_EQ(jsonDst.groupedIds, src.groupedIds);
+    ASSERT_TRUE(jsonDst.optNumbers.has_value());
+    EXPECT_TRUE(jsonDst.optNumbers->empty());
+    ASSERT_TRUE(jsonDst.optVec.has_value());
+    EXPECT_FLOAT_EQ(jsonDst.optVec->x, 1.f);
+    EXPECT_FLOAT_EQ(jsonDst.optVec->y, 2.f);
+    EXPECT_FLOAT_EQ(jsonDst.optVec->z, 3.f);
+    EXPECT_EQ(jsonDst.sparseInts, src.sparseInts);
+    EXPECT_EQ(jsonDst.pairs, src.pairs);
+
+    // Binary round-trip
+    std::stringstream binStream(std::ios::in | std::ios::out | std::ios::binary);
+    {
+        OStreamArchive      outArc(binStream);
+        BinaryOutputArchive outBin(outArc);
+        outBin.SaveObject(&src, TypeInfo<NestedCompositeHolder>::RegisteredId());
+        ASSERT_TRUE(outBin.IsValid());
+    }
+    NestedCompositeHolder binDst;
+    {
+        IStreamArchive     inArc(binStream);
+        BinaryInputArchive inBin(inArc);
+        inBin.LoadObject(&binDst, TypeInfo<NestedCompositeHolder>::RegisteredId());
+        ASSERT_TRUE(inBin.IsValid());
+    }
+    EXPECT_TRUE(Any(src).Equals(Any(binDst)));
+
+    // Empty JSON array for std::optional<Vector3> must error, never silently reset to nullopt.
+    const std::string badOptVecJson = std::string(R"({"classId":")") + TypeInfo<NestedCompositeHolder>::RegisteredId().ToString() +
+                                      R"(","elements":{"optVec":[]}})";
+    {
+        std::istringstream    inStream(badOptVecJson);
+        IStreamArchive        inArc(inStream);
+        JsonInputArchive      inJson(inArc);
+        NestedCompositeHolder badDst;
+        badDst.optVec = Vector3{9.f, 9.f, 9.f};
+        inJson.LoadValueObject(badDst);
+        EXPECT_FALSE(inJson.GetError().empty());
+    }
+}
+
+TEST(SerializationTest, BinaryRejectsOversizedCountAndValidates64BitEnumAndJsonSkipsVisitor)
+{
+    // Corrupt binary stream with huge sequence count must fail without allocating.
+    {
+        std::stringstream stream(std::ios::in | std::ios::out | std::ios::binary);
+        {
+            OStreamArchive      outArc(stream);
+            BinaryOutputArchive outBin(outArc);
+            const uint32_t      hugeCount = 0xFFFFFFFFu;
+            outBin.SaveValue(hugeCount);
+        }
+        OuterRegisteredFirst dst;
+        IStreamArchive       inArc(stream);
+        BinaryInputArchive   inBin(inArc);
+        inBin.LoadObject(&dst, TypeInfo<OuterRegisteredFirst>::RegisteredId());
+        EXPECT_FALSE(inBin.IsValid());
+        EXPECT_TRUE(dst.items.empty());
+    }
+
+    // 64-bit enum range validation (aligned temp storage).
+    {
+        std::stringstream stream(std::ios::in | std::ios::out | std::ios::binary);
+        {
+            OStreamArchive      outArc(stream);
+            BinaryOutputArchive outBin(outArc);
+            outBin.SaveValue(static_cast<uint64_t>(Bounded64Enum::HIGH));
+            outBin.SaveValue(static_cast<uint64_t>(Bounded64Enum::END));
+        }
+        IStreamArchive      inArc(stream);
+        BinaryInputArchive  inBin(inArc);
+        Bounded64EnumHolder dst{Bounded64Enum::LOW};
+        inBin.LoadObject(&dst, TypeInfo<Bounded64EnumHolder>::RegisteredId());
+        ASSERT_TRUE(inBin.IsValid());
+        EXPECT_EQ(dst.value, Bounded64Enum::HIGH);
+        inBin.LoadObject(&dst, TypeInfo<Bounded64EnumHolder>::RegisteredId());
+        EXPECT_FALSE(inBin.IsValid());
+        EXPECT_EQ(dst.value, Bounded64Enum::HIGH);
+    }
+
+    // JsonOutputArchive skips non-serializable SequenceVisitor without emitting an orphan key.
+    {
+        JsonSkipVisitorHolder src;
+        src.kept = 321;
+        std::stringstream jsonStream;
+        {
+            OStreamArchive    outArc(jsonStream);
+            JsonOutputArchive outJson(outArc);
+            outJson.SaveValueObject(src);
+        }
+        EXPECT_EQ(jsonStream.str().find("\"visitor\""), std::string::npos);
+        JsonSkipVisitorHolder dst;
+        std::istringstream    inStream(jsonStream.str());
+        IStreamArchive        inArc(inStream);
+        JsonInputArchive      inJson(inArc);
+        inJson.LoadValueObject(dst);
+        ASSERT_TRUE(inJson.GetError().empty()) << inJson.GetError();
+        EXPECT_EQ(dst.kept, 321);
     }
 }

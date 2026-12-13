@@ -190,3 +190,141 @@ TEST(AnyTest, AnyRefTest)
     ASSERT_EQ(t2.a, 99);
     ASSERT_EQ(t2.d, 101);
 }
+
+namespace {
+    struct UnregisteredA {
+        int a = 1;
+    };
+
+    struct UnregisteredB {
+        int b = 2;
+    };
+
+    enum class AnySignedEnum : int8_t {
+        NEG = -7,
+        POS = 12
+    };
+
+    struct alignas(32) OverAlignedAnyValue {
+        float data[4] = {1.f, 2.f, 3.f, 4.f};
+    };
+
+    struct MoveOnlyAnyValue {
+        static inline int alive = 0;
+        int               value = 0;
+
+        explicit MoveOnlyAnyValue(int v) : value(v) { ++alive; }
+        ~MoveOnlyAnyValue() { --alive; }
+        MoveOnlyAnyValue(const MoveOnlyAnyValue &)            = delete;
+        MoveOnlyAnyValue &operator=(const MoveOnlyAnyValue &) = delete;
+        MoveOnlyAnyValue(MoveOnlyAnyValue &&other) noexcept : value(other.value) { ++alive; }
+        MoveOnlyAnyValue &operator=(MoveOnlyAnyValue &&other) noexcept
+        {
+            value = other.value;
+            return *this;
+        }
+    };
+
+    struct ForwardCounter {
+        static inline int copies = 0;
+        static inline int moves  = 0;
+        int               value  = 0;
+
+        explicit ForwardCounter(int v) : value(v) {}
+        ForwardCounter(const ForwardCounter &other) : value(other.value) { ++copies; }
+        ForwardCounter(ForwardCounter &&other) noexcept : value(other.value) { ++moves; }
+    };
+} // namespace
+
+TEST(AnyTest, TypeSafetyForUnregisteredAndEnumTypes)
+{
+    Any a(UnregisteredA{42});
+    ASSERT_NE(a.GetAsConst<UnregisteredA>(), nullptr);
+    EXPECT_EQ(a.GetAsConst<UnregisteredA>()->a, 42);
+    EXPECT_EQ(a.GetAsConst<UnregisteredB>(), nullptr);
+    EXPECT_EQ(a.GetAsConst<std::string_view>(), nullptr);
+    EXPECT_EQ(a.GetAsConst<int *>(), nullptr);
+
+    Any sv(std::string_view("hello"));
+    ASSERT_NE(sv.GetAsConst<std::string_view>(), nullptr);
+    EXPECT_EQ(*sv.GetAsConst<std::string_view>(), "hello");
+    EXPECT_EQ(sv.GetAsConst<UnregisteredA>(), nullptr);
+
+    Any e(AnySignedEnum::NEG);
+    ASSERT_NE(e.GetAsConst<AnySignedEnum>(), nullptr);
+    EXPECT_EQ(*e.GetAsConst<AnySignedEnum>(), AnySignedEnum::NEG);
+    EXPECT_EQ(e.GetAsConst<float>(), nullptr);
+    EXPECT_EQ(e.GetAsConst<int8_t>(), nullptr);
+    EXPECT_EQ(e.GetAsConst<uint32_t>(), nullptr);
+    EXPECT_EQ(e.GetAsConst<std::string>(), nullptr);
+
+    int64_t signedRaw = 0;
+    ASSERT_TRUE(e.TryReadEnumInt64(signedRaw));
+    EXPECT_EQ(signedRaw, -7);
+
+    Any created = Any::CreateEnum(TypeInfo<AnySignedEnum>::RtInfo(), 12);
+    ASSERT_NE(created.GetAsConst<AnySignedEnum>(), nullptr);
+    EXPECT_EQ(*created.GetAsConst<AnySignedEnum>(), AnySignedEnum::POS);
+}
+
+TEST(AnyTest, OverAlignedAndLifetimeEdgeCases)
+{
+    Any aligned(OverAlignedAnyValue{});
+    ASSERT_NE(aligned.Data(), nullptr);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(aligned.Data()) % 32u, 0u);
+    Any alignedCopy = aligned;
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(alignedCopy.Data()) % 32u, 0u);
+    ASSERT_NE(alignedCopy.GetAsConst<OverAlignedAnyValue>(), nullptr);
+    EXPECT_FLOAT_EQ(alignedCopy.GetAsConst<OverAlignedAnyValue>()->data[2], 3.f);
+
+    Any large(std::in_place_type<AnyCopy2>, 99u);
+    Any moved(std::move(large));
+    EXPECT_EQ(large.Info(), nullptr);
+    EXPECT_EQ(large.Data(), nullptr);
+    Any copyOfMoved(large);
+    EXPECT_FALSE(static_cast<bool>(copyOfMoved));
+    EXPECT_EQ(copyOfMoved.Info(), nullptr);
+    ASSERT_NE(moved.GetAsConst<AnyCopy2>(), nullptr);
+    EXPECT_EQ(moved.GetAsConst<AnyCopy2>()->a, 99u);
+
+    MoveOnlyAnyValue::alive = 0;
+    {
+        Any moveOnly(std::in_place_type<MoveOnlyAnyValue>, 11);
+        EXPECT_EQ(MoveOnlyAnyValue::alive, 1);
+        Any copyAttempt(moveOnly);
+        EXPECT_FALSE(static_cast<bool>(copyAttempt));
+        EXPECT_EQ(copyAttempt.Info(), nullptr);
+        EXPECT_EQ(MoveOnlyAnyValue::alive, 1);
+    }
+    EXPECT_EQ(MoveOnlyAnyValue::alive, 0);
+
+    Any nullCreate = Any::Create(TypeInfo<std::string>::RtInfo(), nullptr);
+    EXPECT_FALSE(static_cast<bool>(nullCreate));
+    EXPECT_EQ(nullCreate.Info(), nullptr);
+
+    ForwardCounter::copies = 0;
+    ForwardCounter::moves  = 0;
+    Any forwarded(ForwardCounter(5));
+    EXPECT_EQ(ForwardCounter::copies, 0);
+    EXPECT_GE(ForwardCounter::moves, 1);
+    ASSERT_NE(forwarded.GetAsConst<ForwardCounter>(), nullptr);
+    EXPECT_EQ(forwarded.GetAsConst<ForwardCounter>()->value, 5);
+}
+
+TEST(AnyTest, AnyRefAndAnyConstRefViews)
+{
+    Test1      t1{1, 2, 3, 4, 5, 6};
+    AnyRef     ref  = AnyRef::From(t1);
+    AnyConstRef cref = ref.AsConst();
+    ASSERT_TRUE(static_cast<bool>(ref));
+    ASSERT_TRUE(static_cast<bool>(cref));
+    ASSERT_EQ(ref.GetAs<Test1>(), &t1);
+    EXPECT_EQ(ref.GetAs<Test2>(), nullptr);
+    EXPECT_EQ(cref.GetAsConst<Test2>(), nullptr);
+
+    ref.GetAs<Test1>()->c = 77;
+    EXPECT_EQ(t1.c, 77u);
+    Any copied = cref.ToAny();
+    ASSERT_NE(copied.GetAsConst<Test1>(), nullptr);
+    EXPECT_EQ(copied.GetAsConst<Test1>()->c, 77u);
+}

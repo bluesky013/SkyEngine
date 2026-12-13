@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <mutex>
+#include <string_view>
 #include <unordered_map>
 
 namespace sky {
@@ -22,12 +23,12 @@ namespace sky {
 
         static bool IsAttached();
 
-        void Register(uint32_t key, void *ptr);
+        void Register(uint64_t key, void *ptr, std::string_view debugTag = {});
 
-        void *UnRegister(uint32_t key);
+        void *UnRegister(uint64_t key);
 
-        void *Find(uint32_t key);
-        void *FindOrCreate(uint32_t key, void *(*create)());
+        void *Find(uint64_t key);
+        void *FindOrCreate(uint64_t key, void *(*create)(), std::string_view debugTag = {});
 
     protected:
         static Environment *instance;
@@ -37,7 +38,9 @@ namespace sky {
         Environment()  = default;
         ~Environment() = default;
         mutable std::recursive_mutex         mutex;
-        std::unordered_map<uint32_t, void *> envMap;
+        std::unordered_map<uint64_t, void *>           envMap;
+        // Kept unconditional so Debug/Release modules share identical Environment ABI layout.
+        std::unordered_map<uint64_t, std::string_view> envTags;
     };
 
 } // namespace sky

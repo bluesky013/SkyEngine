@@ -10,6 +10,8 @@
 #include <iostream>
 
 namespace sky {
+    struct ContainerInfo;
+    struct TypeInfoRT;
 
     class BinaryInputArchive {
     public:
@@ -40,6 +42,23 @@ namespace sky {
             LoadValue(reinterpret_cast<char *>(std::addressof(v)), sizeof(T));
         }
 
+        uint64_t GetRemainingBytes()
+        {
+            if (!valid) {
+                return 0;
+            }
+            auto      &stream   = archive.GetStream();
+            const auto position = stream.tellg();
+            stream.seekg(0, std::ios::end);
+            const auto end = stream.tellg();
+            stream.seekg(position);
+            if (!stream || position < 0 || end < position) {
+                valid = false;
+                return 0;
+            }
+            return static_cast<uint64_t>(end - position);
+        }
+
         void LoadValue(std::string &v)
         {
             uint32_t length = 0;
@@ -47,12 +66,7 @@ namespace sky {
             if (!valid) {
                 return;
             }
-            auto &stream = archive.GetStream();
-            const auto position = stream.tellg();
-            stream.seekg(0, std::ios::end);
-            const auto end = stream.tellg();
-            stream.seekg(position);
-            if (!stream || position < 0 || end < position || static_cast<uint64_t>(end - position) < length) {
+            if (GetRemainingBytes() < length) {
                 valid = false;
                 return;
             }
@@ -70,6 +84,9 @@ namespace sky {
         }
 
     protected:
+        void LoadObjectByInfo(void *ptr, const TypeInfoRT *info, uint32_t depth);
+        void LoadCompositeContainer(void *storage, const ContainerInfo *containerInfo, uint32_t depth);
+
         IStreamArchive &archive;
         bool            valid = true;
     };
@@ -122,6 +139,9 @@ namespace sky {
         }
 
     protected:
+        void SaveObjectByInfo(const void *ptr, const TypeInfoRT *info, uint32_t depth);
+        void SaveCompositeContainer(const void *storage, const ContainerInfo *containerInfo, uint32_t depth);
+
         OStreamArchive &archive;
         bool            valid = true;
     };

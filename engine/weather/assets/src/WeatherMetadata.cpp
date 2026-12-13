@@ -2,7 +2,6 @@
 // Created on 2026/11/10.
 //
 
-#include <framework/serialization/JsonArchive.h>
 #include <framework/serialization/PropertyCommon.h>
 #include <framework/serialization/SerializationContext.h>
 #include <weather/EnvironmentSettings.h>
@@ -12,19 +11,6 @@
 #include <string>
 
 namespace sky::weather {
-    namespace {
-        void LoadCelestialLightUnit(CelestialLightUnit &value, JsonInputArchive &archive)
-        {
-            uint64_t raw = 0;
-            if (!archive.TryLoadUint64(raw))
-                return;
-            if (raw >= static_cast<uint64_t>(CelestialLightUnit::END)) {
-                archive.SetError("Invalid celestial light unit");
-                return;
-            }
-            value = static_cast<CelestialLightUnit>(raw);
-        }
-    } // namespace
     void RegisterWeatherMetadata(SerializationContext *context)
     {
         constexpr auto label = static_cast<uint32_t>(CommonPropertyKey::LABEL);
@@ -152,7 +138,6 @@ namespace sky::weather {
             .Property(label, Any(std::string_view("Require Weather Source (Otherwise Use Authored Values)")));
         context->Register<CelestialLightUnit>("CelestialLightUnit")
             .EnumRange(CelestialLightUnit::LEGACY_RELATIVE, CelestialLightUnit::END)
-            .JsonLoad<&LoadCelestialLightUnit>()
             .Enum(CelestialLightUnit::LEGACY_RELATIVE, "Legacy Relative")
             .Enum(CelestialLightUnit::LUX, "Lux");
         context->Register<CelestialSettings>("CelestialSettings")

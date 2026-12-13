@@ -47,7 +47,7 @@ namespace sky {
 
     inline Uuid MakeComponentTypeId(std::string_view name)
     {
-        return Uuid::CreateWithSeed(Fnv1a32(name));
+        return MakeTypeId(name);
     }
 
     struct ComponentAssetReference {

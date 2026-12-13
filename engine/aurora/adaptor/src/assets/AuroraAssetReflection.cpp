@@ -13,10 +13,8 @@
 #include <aurora/adaptor/assets/SkeletonAsset.h>
 #include <aurora/adaptor/assets/SkinAsset.h>
 #include <aurora/adaptor/components/AuroraComponentData.h>
-#include <core/hash/Fnv1a.h>
 #include <core/shapes/Bounds.h>
 #include <framework/asset/AssetManager.h>
-#include <framework/serialization/JsonArchive.h>
 #include <framework/serialization/PropertyCommon.h>
 #include <framework/serialization/SerializationContext.h>
 #include <framework/world/ComponentFactory.h>
@@ -27,19 +25,6 @@
 
 namespace sky::aurora {
     namespace {
-        template <typename T>
-        void LoadLightingEnum(T &value, JsonInputArchive &archive)
-        {
-            uint64_t raw = 0;
-            if (!archive.TryLoadUint64(raw))
-                return;
-            if (raw >= static_cast<uint64_t>(T::END)) {
-                archive.SetError("Invalid physical lighting unit, exposure mode or tone map mode");
-                return;
-            }
-            value = static_cast<T>(raw);
-        }
-
         template <class Data>
         void RegisterPersistentComponent(const char *name, ComponentFactory::PersistentReferenceCollector collect = nullptr)
         {
@@ -88,29 +73,24 @@ namespace sky::aurora {
 
         context->Register<RenderLightUnit>("RenderLightUnit")
             .EnumRange(RenderLightUnit::LEGACY_RELATIVE, RenderLightUnit::END)
-            .JsonLoad<&LoadLightingEnum<RenderLightUnit>>()
             .Enum(RenderLightUnit::LEGACY_RELATIVE, "Legacy Relative")
             .Enum(RenderLightUnit::PHOTOMETRIC, "Photometric (Directional Lux / Punctual Candela)");
         context->Register<RenderExposureMode>("RenderExposureMode")
             .EnumRange(RenderExposureMode::RELATIVE_STOPS, RenderExposureMode::END)
-            .JsonLoad<&LoadLightingEnum<RenderExposureMode>>()
             .Enum(RenderExposureMode::RELATIVE_STOPS, "Relative")
             .Enum(RenderExposureMode::EV100, "EV100");
         context->Register<RenderToneMapMode>("RenderToneMapMode")
             .EnumRange(RenderToneMapMode::REINHARD, RenderToneMapMode::END)
-            .JsonLoad<&LoadLightingEnum<RenderToneMapMode>>()
             .Enum(RenderToneMapMode::REINHARD, "Reinhard")
             .Enum(RenderToneMapMode::ACES_FITTED, "Filmic (ACES fit)")
             .Enum(RenderToneMapMode::FILMIC_CALIBRATED, "Filmic (calibrated gray)");
 
         context->Register<SceneTsaaMode>("SceneTsaaMode")
             .EnumRange(SceneTsaaMode::NONE, SceneTsaaMode::END)
-            .JsonLoad<&LoadLightingEnum<SceneTsaaMode>>()
             .Enum(SceneTsaaMode::NONE, "None")
             .Enum(SceneTsaaMode::TSAA, "TSAA");
         context->Register<SceneTsaaDebug>("SceneTsaaDebug")
             .EnumRange(SceneTsaaDebug::COMPOSITE, SceneTsaaDebug::END)
-            .JsonLoad<&LoadLightingEnum<SceneTsaaDebug>>()
             .Enum(SceneTsaaDebug::COMPOSITE, "Composite")
             .Enum(SceneTsaaDebug::MOTION, "Motion")
             .Enum(SceneTsaaDebug::VALIDITY, "Motion Validity")
@@ -135,12 +115,10 @@ namespace sky::aurora {
 
         context->Register<SceneGiDebug>("SceneGiDebug")
             .EnumRange(SceneGiDebug::COMPOSITE, SceneGiDebug::END)
-            .JsonLoad<&LoadLightingEnum<SceneGiDebug>>()
             .Enum(SceneGiDebug::COMPOSITE, "Composite")
             .Enum(SceneGiDebug::INDIRECT_ONLY, "Indirect Only");
         context->Register<SceneGiMethod>("SceneGiMethod")
             .EnumRange(SceneGiMethod::PROBES, SceneGiMethod::END)
-            .JsonLoad<&LoadLightingEnum<SceneGiMethod>>()
             .Enum(SceneGiMethod::PROBES, "Probes")
             .Enum(SceneGiMethod::VCT, "VCT Prototype")
             .Enum(SceneGiMethod::VCT_PROBES, "VCT Probe Cache Prototype");

@@ -617,9 +617,9 @@ TEST(ReflectedFormTest, MetadataOrderUsesStableReflectionTiesAndDistinguishesExp
     ReflectedForm          form;
     const auto            *type = sky::GetTypeNode(sky::TypeInfo<MetadataOrderFields>::RegisteredId());
     form.Build({&object, type}, registry);
-    EXPECT_EQ(FieldPaths(form.GetSections().front().fields), (std::vector<std::string>{"zeta", "fallback", "invalid", "zero", "alpha", "middle"}));
-    // Registration deliberately puts middle before alpha and invalid before
-    // fallback; equal orders preserve MemberMap iteration, not those calls.
+    EXPECT_EQ(FieldPaths(form.GetSections().front().fields), (std::vector<std::string>{"zeta", "zero", "invalid", "fallback", "middle", "alpha"}));
+    // Registration puts zero, invalid, fallback at order 0 and middle before alpha at order 5;
+    // equal orders preserve MemberMap registration order.
     EXPECT_TRUE(FindField(form, "zero")->hasOrder);
     EXPECT_EQ(FindField(form, "zero")->order, 0);
     EXPECT_FALSE(FindField(form, "fallback")->hasOrder);
@@ -639,7 +639,7 @@ TEST(ReflectedFormTest, ExplicitAppearanceOrderOverridesMetadataWhileLabelOnlyKe
     registry.RegisterMemberAppearance(typeId, "middle", {"First middle", -10, true});
     ReflectedForm form;
     form.Build({&object, sky::GetTypeNode(typeId)}, registry);
-    EXPECT_EQ(FieldPaths(form.GetSections().front().fields), (std::vector<std::string>{"middle", "fallback", "invalid", "zero", "alpha", "zeta"}));
+    EXPECT_EQ(FieldPaths(form.GetSections().front().fields), (std::vector<std::string>{"middle", "zero", "invalid", "fallback", "alpha", "zeta"}));
     EXPECT_EQ(FindField(form, "alpha")->label, "Renamed alpha");
     EXPECT_EQ(FindField(form, "alpha")->order, 5);
     EXPECT_TRUE(FindField(form, "alpha")->hasOrder);
@@ -811,4 +811,59 @@ TEST(ReflectedFormTest, NonCopyablePolymorphicRootsCaptureDefaultsWithoutCopying
         EXPECT_EQ(object.value, 23);
     }
     EXPECT_EQ(NonCopyableRoot::alive, 0);
+}
+
+namespace {
+    struct PaddedNestedPayload {
+        uint8_t              flag = 1;
+        int32_t              num  = 10;
+        std::string          tag  = "default";
+        std::vector<int32_t> vals{1, 2};
+    };
+
+    struct PaddedRootObject {
+        PaddedNestedPayload payload;
+    };
+
+    const auto *paddedEqualsEnv = sky::editor::test::AddReflectionEnvironment([] {
+        auto *context = sky::SerializationContext::Get();
+        context->Register<PaddedNestedPayload>("PaddedNestedPayload")
+            .Member<&PaddedNestedPayload::flag>("flag")
+            .Member<&PaddedNestedPayload::num>("num")
+            .Member<&PaddedNestedPayload::tag>("tag")
+            .Member<&PaddedNestedPayload::vals>("vals");
+        context->Register<PaddedRootObject>("PaddedRootObject")
+            .Member<&PaddedRootObject::payload>("payload");
+    });
+} // namespace
+
+TEST(ReflectedFormTest, PaddedStructWithContainersTracksIsModifiedWithoutMemcmpArtifacts)
+{
+    alignas(PaddedRootObject) uint8_t rawStorage[sizeof(PaddedRootObject)];
+    std::memset(rawStorage, 0xCC, sizeof(rawStorage));
+    auto *object = new (rawStorage) PaddedRootObject{};
+
+    PropertyEditorRegistry registry;
+    ReflectedForm          form;
+    form.Build({object, sky::GetTypeNode(sky::TypeInfo<PaddedRootObject>::RegisteredId())}, registry);
+
+    auto *payloadField = FindField(form, "payload");
+    ASSERT_NE(payloadField, nullptr);
+    EXPECT_FALSE(form.IsModified(*payloadField));
+
+    object->payload.vals.push_back(99);
+    form.Rebuild();
+    payloadField = FindField(form, "payload");
+    ASSERT_NE(payloadField, nullptr);
+    EXPECT_TRUE(form.IsModified(*payloadField));
+
+    CommandService commands;
+    ASSERT_TRUE(form.ResetToDefault(*payloadField, commands));
+    EXPECT_EQ(object->payload.vals, (std::vector<int32_t>{1, 2}));
+    form.Rebuild();
+    payloadField = FindField(form, "payload");
+    ASSERT_NE(payloadField, nullptr);
+    EXPECT_FALSE(form.IsModified(*payloadField));
+
+    object->~PaddedRootObject();
 }

@@ -12,7 +12,7 @@ namespace sky {
     template <typename T>
     class Singleton {
     public:
-        static constexpr uint32_t ID = RuntimeTypeId<T>();
+        static constexpr uint64_t ID = RuntimeTypeId<T>();
 
         static T *Get()
         {
@@ -29,7 +29,8 @@ namespace sky {
         {
             auto *environment = Environment::Get();
             // Resident DLLs must not keep private pointers to instances destroyed by another DLL.
-            return static_cast<T *>(create ? environment->FindOrCreate(ID, []() -> void * { return new T(); }) : environment->Find(ID));
+            return static_cast<T *>(create ? environment->FindOrCreate(ID, []() -> void * { return new T(); }, PrettyFunc<T>())
+                                           : environment->Find(ID));
         }
 
         Singleton()          = default;

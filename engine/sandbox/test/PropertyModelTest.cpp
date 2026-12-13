@@ -2,6 +2,7 @@
 // Created on 2026/09/21.
 //
 
+#include "ReflectionTestEnvironment.h"
 #include "TestTypes.h"
 #include <core/type/TypeInfo.h>
 #include <editor/core/property/PropertyModel.h>
@@ -273,6 +274,74 @@ namespace sky::editor {
             EXPECT_FALSE(ParseValueText(value.Info(), integer, text, ok)) << text;
             EXPECT_FALSE(ok);
         }
+    }
+
+    namespace {
+        enum class SignedPropEnum : int8_t {
+            MINUS_TWO = -2,
+            ZERO      = 0,
+            PLUS_FOUR = 4
+        };
+
+        struct SmallIntAndSignedEnumHolder {
+            SignedPropEnum mode  = SignedPropEnum::MINUS_TWO;
+            int8_t         tiny  = -12;
+            uint16_t       small = 512;
+        };
+
+        const auto *propertyModelExtraEnv = test::AddReflectionEnvironment([] {
+            auto *context = SerializationContext::Get();
+            context->Register<SignedPropEnum>("SignedPropEnum")
+                .Enum(SignedPropEnum::MINUS_TWO, "MinusTwo")
+                .Enum(SignedPropEnum::ZERO, "Zero")
+                .Enum(SignedPropEnum::PLUS_FOUR, "PlusFour");
+            context->Register<SmallIntAndSignedEnumHolder>("SmallIntAndSignedEnumHolder")
+                .Member<&SmallIntAndSignedEnumHolder::mode>("mode")
+                .Member<&SmallIntAndSignedEnumHolder::tiny>("tiny")
+                .Member<&SmallIntAndSignedEnumHolder::small>("small");
+        });
+    } // namespace
+
+    TEST(PropertyValidationTest, SignedEnumAndSmallIntegersFormatAndParse)
+    {
+        SmallIntAndSignedEnumHolder holder;
+        const TypeNode             *node = GetTypeNode(TypeInfo<SmallIntAndSignedEnumHolder>::RegisteredId());
+        ASSERT_NE(node, nullptr);
+
+        PropertyModel          model(&holder, node);
+        PropertyEditorRegistry registry;
+
+        const PropertyDescriptor *modeDesc  = Find(model, "mode");
+        const PropertyDescriptor *tinyDesc  = Find(model, "tiny");
+        const PropertyDescriptor *smallDesc = Find(model, "small");
+        ASSERT_NE(modeDesc, nullptr);
+        ASSERT_NE(tinyDesc, nullptr);
+        ASSERT_NE(smallDesc, nullptr);
+
+        const EditorControl modeCtrl  = registry.Resolve(*modeDesc);
+        const EditorControl tinyCtrl  = registry.Resolve(*tinyDesc);
+        const EditorControl smallCtrl = registry.Resolve(*smallDesc);
+
+        EXPECT_EQ(FormatPropertyValue(*modeDesc, modeCtrl), "MinusTwo");
+        EXPECT_EQ(FormatPropertyValue(*tinyDesc, tinyCtrl), "-12");
+        EXPECT_EQ(FormatPropertyValue(*smallDesc, smallCtrl), "512");
+
+        bool ok = false;
+        const Any parsed = ParseValueText(modeDesc->GetType(), modeCtrl, "-2", ok);
+        ASSERT_TRUE(ok);
+        ASSERT_NE(parsed.GetAsConst<SignedPropEnum>(), nullptr);
+        EXPECT_EQ(*parsed.GetAsConst<SignedPropEnum>(), SignedPropEnum::MINUS_TWO);
+
+        const Any parsedByName = ParseValueText(modeDesc->GetType(), modeCtrl, "PlusFour", ok);
+        ASSERT_TRUE(ok);
+        ASSERT_NE(parsedByName.GetAsConst<SignedPropEnum>(), nullptr);
+        EXPECT_EQ(*parsedByName.GetAsConst<SignedPropEnum>(), SignedPropEnum::PLUS_FOUR);
+
+        // ConstrainValue must not misinterpret enum Any as a float.
+        const Any enumAny(SignedPropEnum::MINUS_TWO);
+        const Any constrained = ConstrainValue(modeDesc->GetType(), modeCtrl, enumAny);
+        ASSERT_NE(constrained.GetAsConst<SignedPropEnum>(), nullptr);
+        EXPECT_EQ(*constrained.GetAsConst<SignedPropEnum>(), SignedPropEnum::MINUS_TWO);
     }
 
 } // namespace sky::editor

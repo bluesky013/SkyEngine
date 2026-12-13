@@ -238,7 +238,7 @@ namespace sky {
                 return Kind::MATH;
             if (type->staticInfo->isArithmetic && id)
                 return Kind::SCALAR;
-            if (type->containerInfo && type->containerInfo->sequenceView && type->containerInfo->valueType)
+            if (type->containerInfo && type->containerInfo->sequenceView && type->containerInfo->GetValueTypeId())
                 return Kind::SEQUENCE;
             const auto *node = id ? GetTypeNode(id) : nullptr;
             if (node && type->staticInfo->isEnum)
@@ -499,11 +499,12 @@ namespace sky {
                 uint32_t count = 0;
                 if (!value.Count(count, WorldAssetData::MAX_ELEMENTS, VALUE_HEADER))
                     return false;
-                const auto     *elementType = FindType(type->containerInfo->valueType);
+                const auto     *elementType = FindType(type->containerInfo->GetValueTypeId());
                 SequenceVisitor visitor(type->containerInfo, object);
-                if (object)
-                    while (visitor.Count())
-                        visitor.Erase(visitor.Count() - 1);
+                if (object) {
+                    visitor.Clear();
+                    visitor.Reserve(count);
+                }
                 for (uint32_t i = 0; i < count; ++i)
                     if (!ReadValue(value, elementType, object ? visitor.Emplace() : nullptr, budget, depth + 1))
                         return false;
@@ -620,7 +621,7 @@ namespace sky {
                 const auto      count = visitor.Count();
                 if (count > WorldAssetData::MAX_ELEMENTS || !writer.Integer(count, 4))
                     return Fail(writer.error, "World sequence is too large");
-                const auto *elementType = FindType(type->containerInfo->valueType);
+                const auto *elementType = FindType(type->containerInfo->GetValueTypeId());
                 for (size_t i = 0; i < count; ++i)
                     if (!CaptureValue(writer, elementType, visitor.GetByIndex(i), budget, depth + 1))
                         return false;
@@ -702,7 +703,7 @@ namespace sky {
                 if (!json.IsArray() || json.Size() > WorldAssetData::MAX_ELEMENTS || !writer.Integer(json.Size(), 4))
                     return Fail(writer.error, "Invalid World sequence");
                 for (const auto &element : json.GetArray())
-                    if (!JsonValue(writer, FindType(type->containerInfo->valueType), element, budget, depth + 1))
+                    if (!JsonValue(writer, FindType(type->containerInfo->GetValueTypeId()), element, budget, depth + 1))
                         return false;
                 break;
             case Kind::ANY: {

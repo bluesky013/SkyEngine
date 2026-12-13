@@ -290,6 +290,29 @@ namespace sky {
         const Value *ScalarValue();
         template <typename T>
         bool LoadScalarValue(T &value);
+        bool EnterCurrentArray(uint32_t &outSize)
+        {
+            if (!error.empty()) {
+                return false;
+            }
+            if (!arrays.empty() && arrays.back().value != nullptr && arrays.back().named && arrays.back().index == 0) {
+                PushArray(*arrays.back().value, false);
+                outSize = arrays.back().value->Size();
+                return true;
+            }
+            if (IsRootArray()) {
+                outSize = StartRootArray();
+                return true;
+            }
+            return false;
+        }
+        bool IsCurrentNull() const
+        {
+            const auto *val = CurrentValue();
+            return !arrays.empty() && !arrays.back().named && val != nullptr && val->IsNull();
+        }
+        void LoadValueByInfo(void *ptr, const TypeInfoRT *info, uint32_t depth);
+        void LoadCompositeContainer(void *storage, const ContainerInfo *containerInfo, uint32_t depth);
 
         struct ArrayCursor {
             const Value *value = nullptr;
@@ -434,6 +457,9 @@ namespace sky {
         }
 
     protected:
+        void SaveValueByInfo(const void *ptr, const TypeInfoRT *info, uint32_t depth);
+        void SaveCompositeContainer(const void *storage, const ContainerInfo *containerInfo, uint32_t depth);
+
         Stream  stream;
         Writter writer;
     };

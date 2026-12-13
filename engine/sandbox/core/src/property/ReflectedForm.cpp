@@ -6,7 +6,6 @@
 
 #include <algorithm>
 #include <core/type/TypeInfo.h>
-#include <cstring>
 #include <editor/core/property/PropertyDefaults.h>
 #include <utility>
 
@@ -27,10 +26,17 @@ namespace sky::editor {
                 // Preserve backing addresses: child descriptors borrow inline and heap Any storage.
                 for (auto &[target, original] : snapshots) {
                     const auto *type = original.Info();
-                    if (type->destructor != nullptr) {
-                        type->destructor(target->Data());
+                    if (type == nullptr) {
+                        continue;
                     }
-                    type->copy(original.Data(), target->Data());
+                    if (type->copyAssign != nullptr) {
+                        type->copyAssign(original.Data(), target->Data());
+                    } else if (type->copy != nullptr) {
+                        if (type->destructor != nullptr) {
+                            type->destructor(target->Data());
+                        }
+                        type->copy(original.Data(), target->Data());
+                    }
                 }
             }
         };
@@ -57,8 +63,7 @@ namespace sky::editor {
                 const int32_t order    = (appearance != nullptr && appearance->hasOrder) ? appearance->order : attributes.order;
                 ranked.push_back({&entry, order});
             }
-            // Equal/default order retains reflection iteration order (currently
-            // MemberMap's lexical order), not registration call order.
+            // Equal/default order preserves MemberMap registration order.
             std::stable_sort(ranked.begin(), ranked.end(), [](const OrderedEntry &a, const OrderedEntry &b) { return a.order < b.order; });
             std::vector<const serialize::MemberMap::value_type *> members;
             members.reserve(ranked.size());
@@ -70,24 +75,7 @@ namespace sky::editor {
 
         bool AnyBytesEqual(const Any &a, const Any &b)
         {
-            const TypeInfoRT *ia = a.Info();
-            const TypeInfoRT *ib = b.Info();
-            if (ia == nullptr || ib == nullptr || ia->staticInfo == nullptr || ib->staticInfo == nullptr) {
-                return false;
-            }
-            if (a.Data() == nullptr || b.Data() == nullptr) {
-                return a.Data() == b.Data();
-            }
-            if (ia->registeredId != ib->registeredId) {
-                return false;
-            }
-            if (ia->registeredId == TypeInfo<std::string>::RegisteredId()) {
-                const std::string *sa = a.GetAsConst<std::string>();
-                const std::string *sb = b.GetAsConst<std::string>();
-                return sa != nullptr && sb != nullptr && *sa == *sb;
-            }
-            const size_t size = ia->staticInfo->size;
-            return size > 0 && std::memcmp(a.Data(), b.Data(), size) == 0;
+            return a.Equals(b);
         }
 
     } // namespace

@@ -98,10 +98,23 @@ namespace sky::editor {
         }
         if (IsSequenceElement()) {
             auto *element = GetSequenceElementPtr(*sequenceStorage, static_cast<uint32_t>(elementIndex));
-            if (!element || !value.Info() || value.Info()->registeredId != type->registeredId) return false;
-            type->destructor(element);
-            type->copy(value.Data(), element);
+            if (!element || !value.Info() || !detail::SameTypeInfo(value.Info(), type)) {
+                return false;
+            }
+            if (type->copyAssign != nullptr) {
+                type->copyAssign(value.Data(), element);
+            } else if (type->copy != nullptr) {
+                if (type->destructor != nullptr) {
+                    type->destructor(element);
+                }
+                type->copy(value.Data(), element);
+            } else {
+                return false;
+            }
             return true;
+        }
+        if (!value || !detail::SameTypeInfo(value.Info(), member->info)) {
+            return false;
         }
         if (!member->setterFn(object, value.Data())) {
             return false;
@@ -117,13 +130,16 @@ namespace sky::editor {
         if (IsSequenceElement() || member == nullptr || member->info == nullptr || member->info->containerInfo == nullptr) {
             return false;
         }
-        return member->info->containerInfo->sequenceView != nullptr && member->info->containerInfo->valueType != TypeInfo<char>::RegisteredId();
+        return member->info->containerInfo->sequenceView != nullptr;
     }
 
     uint32_t PropertyDescriptor::GetSequenceCount() const
     {
         if (IsSequenceElement() || !IsSequence()) {
             return 0;
+        }
+        if (member->addressFn != nullptr) {
+            return static_cast<uint32_t>(member->info->containerInfo->sequenceView->Count(member->addressFn(object)));
         }
         Any container = GetRawValue();
         return static_cast<uint32_t>(member->info->containerInfo->sequenceView->Count(container.Data()));
@@ -134,7 +150,7 @@ namespace sky::editor {
         if (member == nullptr || member->info == nullptr || member->info->containerInfo == nullptr) {
             return nullptr;
         }
-        return GetTypeNode(member->info->containerInfo->valueType);
+        return GetTypeNode(member->info->containerInfo->GetValueTypeId());
     }
 
     void PropertyDescriptor::BuildSequenceChildren(std::vector<PropertyDescriptor> &out, Any *storage) const

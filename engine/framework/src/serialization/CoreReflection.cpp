@@ -98,9 +98,43 @@ namespace sky {
         name = Name(archive.LoadString().c_str());
     }
 
+    void BinarySaveName(const Name &name, BinaryOutputArchive &archive)
+    {
+        archive.SaveValue(name.GetStr());
+    }
+    void BinaryLoadName(Name &name, BinaryInputArchive &archive)
+    {
+        std::string str;
+        archive.LoadValue(str);
+        if (archive.IsValid()) {
+            name = Name(str.c_str());
+        }
+    }
+
+    void BinarySaveMat4(const Matrix4 &val, BinaryOutputArchive &archive)
+    {
+        for (float v : val.v) {
+            archive.SaveValue(v);
+        }
+    }
+    void BinaryLoadMat4(Matrix4 &val, BinaryInputArchive &archive)
+    {
+        Matrix4 loaded{};
+        for (float &v : loaded.v) {
+            archive.LoadValue(v);
+        }
+        if (archive.IsValid()) {
+            val = loaded;
+        }
+    }
+
     void CoreReflection(SerializationContext *context)
     {
-        context->Register<Name>("Name").JsonSave<&JsonSaveName>().JsonLoad<&JsonLoadName>();
+        context->Register<Name>("Name")
+            .JsonSave<&JsonSaveName>()
+            .JsonLoad<&JsonLoadName>()
+            .BinSave<&BinarySaveName>()
+            .BinLoad<&BinaryLoadName>();
         context->Register<Any>("Any");
         context->Register<Vector2>("Vector2").Member<&Vector2::x>("x").Member<&Vector2::y>("y").JsonSave<&JsonSaveVec2>().JsonLoad<&JsonLoadVec2>();
 
@@ -126,10 +160,12 @@ namespace sky {
             .Member<&Quaternion::w>("w")
             .JsonSave<&JsonSaveQuat>()
             .JsonLoad<&JsonLoadQuat>();
-        
+
         context->Register<Matrix4>("Matrix4")
             .JsonSave<&JsonSaveMat4>()
-            .JsonLoad<&JsonLoadMat4>();
+            .JsonLoad<&JsonLoadMat4>()
+            .BinSave<&BinarySaveMat4>()
+            .BinLoad<&BinaryLoadMat4>();
 
         context->Register<Transform>("Transform")
             .Member<&Transform::translation>("translation")
