@@ -18,11 +18,14 @@ using namespace sky;
 using namespace sky::py;
 
 enum class BindColor : uint32_t { Red = 1, Green = 2, Blue = 3 };
+enum class BindSignedOffset : int8_t { Neg = -5, Zero = 0, Pos = 3 };
 
 struct BindObject {
     float x = 0.f;
     BindColor color = BindColor::Red;
+    BindSignedOffset offset = BindSignedOffset::Neg;
     std::vector<int32_t> items;
+    std::vector<std::string> labels;
     int32_t Add(int32_t value) const { return static_cast<int32_t>(x) + value; } // NOLINT
 };
 
@@ -33,10 +36,16 @@ static void RegisterBindTestTypes()
         .Enum(BindColor::Red, "Red")
         .Enum(BindColor::Green, "Green")
         .Enum(BindColor::Blue, "Blue");
+    context->Register<BindSignedOffset>("BindSignedOffset")
+        .Enum(BindSignedOffset::Neg, "Neg")
+        .Enum(BindSignedOffset::Zero, "Zero")
+        .Enum(BindSignedOffset::Pos, "Pos");
     context->Register<BindObject>("BindObject")
         .Member<&BindObject::x>("x")
         .Member<&BindObject::color>("color")
+        .Member<&BindObject::offset>("offset")
         .Member<&BindObject::items>("items")
+        .Member<&BindObject::labels>("labels")
         .MemberFunction<&BindObject::Add>("Add");
 }
 
@@ -129,6 +138,13 @@ TEST(PythonRuntimeTest, EnumBindings)
         "assert o.color == 1\n"
         "o.color = 2\n"
         "assert o.color == 2\n"
+        "assert o.offset == -5\n"
+        "o.offset = 3\n"
+        "assert o.offset == 3\n"
+        "signed_enum = sky.type('BindSignedOffset')\n"
+        "assert signed_enum.Neg == -5\n"
+        "o.offset = signed_enum.Neg\n"
+        "assert o.offset == -5\n"
         "enum_type = sky.type('BindColor')\n"
         "assert enum_type.Blue == 3\n"));
 
@@ -174,7 +190,12 @@ TEST(PythonRuntimeTest, SequenceBindings)
         "assert list(o.items) == [10, 20]\n"
         "o.items.erase(0)\n"
         "assert len(o.items) == 1\n"
-        "assert o.items[0] == 20\n"));
+        "assert o.items[0] == 20\n"
+        "o.labels.append('alpha')\n"
+        "o.labels.append('beta')\n"
+        "assert list(o.labels) == ['alpha', 'beta']\n"
+        "o.labels.erase(0)\n"
+        "assert list(o.labels) == ['beta']\n"));
 
     PythonShutdown();
 }

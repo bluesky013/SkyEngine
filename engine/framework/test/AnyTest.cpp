@@ -209,6 +209,48 @@ namespace {
         float data[4] = {1.f, 2.f, 3.f, 4.f};
     };
 
+    struct alignas(32) TrackedOverAlignedValue {
+        static inline int alive = 0;
+        int               tag   = 0;
+
+        explicit TrackedOverAlignedValue(int t = 0) : tag(t) { ++alive; }
+        ~TrackedOverAlignedValue() { --alive; }
+        TrackedOverAlignedValue(const TrackedOverAlignedValue &other) : tag(other.tag) { ++alive; }
+        TrackedOverAlignedValue(TrackedOverAlignedValue &&other) noexcept : tag(other.tag)
+        {
+            other.tag = -1;
+            ++alive;
+        }
+        TrackedOverAlignedValue &operator=(const TrackedOverAlignedValue &other) = default;
+        TrackedOverAlignedValue &operator=(TrackedOverAlignedValue &&other) noexcept
+        {
+            tag       = other.tag;
+            other.tag = -1;
+            return *this;
+        }
+    };
+
+    struct SmallTrackedValue {
+        static inline int alive = 0;
+        int               tag   = 0;
+
+        explicit SmallTrackedValue(int t = 0) : tag(t) { ++alive; }
+        ~SmallTrackedValue() { --alive; }
+        SmallTrackedValue(const SmallTrackedValue &other) : tag(other.tag) { ++alive; }
+        SmallTrackedValue(SmallTrackedValue &&other) noexcept : tag(other.tag)
+        {
+            other.tag = -1;
+            ++alive;
+        }
+        SmallTrackedValue &operator=(const SmallTrackedValue &other) = default;
+        SmallTrackedValue &operator=(SmallTrackedValue &&other) noexcept
+        {
+            tag       = other.tag;
+            other.tag = -1;
+            return *this;
+        }
+    };
+
     struct MoveOnlyAnyValue {
         static inline int alive = 0;
         int               value = 0;
@@ -327,4 +369,63 @@ TEST(AnyTest, AnyRefAndAnyConstRefViews)
     Any copied = cref.ToAny();
     ASSERT_NE(copied.GetAsConst<Test1>(), nullptr);
     EXPECT_EQ(copied.GetAsConst<Test1>()->c, 77u);
+}
+
+TEST(AnyTest, OverAlignedAndSmallMoveAssignLifetimeAndNestedAnyEquals)
+{
+    TrackedOverAlignedValue::alive = 0;
+    {
+        Any a(std::in_place_type<TrackedOverAlignedValue>, 10);
+        EXPECT_EQ(reinterpret_cast<uintptr_t>(a.Data()) % 32u, 0u);
+        EXPECT_EQ(TrackedOverAlignedValue::alive, 1);
+
+        Any b(std::in_place_type<TrackedOverAlignedValue>, 20);
+        b = a;
+        EXPECT_EQ(reinterpret_cast<uintptr_t>(b.Data()) % 32u, 0u);
+        EXPECT_EQ(b.GetAsConst<TrackedOverAlignedValue>()->tag, 10);
+        EXPECT_EQ(TrackedOverAlignedValue::alive, 2);
+
+        Any c(std::move(b));
+        EXPECT_EQ(b.Info(), nullptr);
+        EXPECT_EQ(reinterpret_cast<uintptr_t>(c.Data()) % 32u, 0u);
+        EXPECT_EQ(c.GetAsConst<TrackedOverAlignedValue>()->tag, 10);
+        EXPECT_EQ(TrackedOverAlignedValue::alive, 2);
+
+        a = std::move(c);
+        EXPECT_EQ(c.Info(), nullptr);
+        EXPECT_EQ(a.GetAsConst<TrackedOverAlignedValue>()->tag, 10);
+        EXPECT_EQ(TrackedOverAlignedValue::alive, 1);
+    }
+    EXPECT_EQ(TrackedOverAlignedValue::alive, 0);
+
+    SmallTrackedValue::alive = 0;
+    {
+        Any a(std::in_place_type<SmallTrackedValue>, 3);
+        Any b(std::in_place_type<SmallTrackedValue>, 4);
+        b = std::move(a);
+        EXPECT_EQ(a.Info(), nullptr);
+        EXPECT_EQ(b.GetAsConst<SmallTrackedValue>()->tag, 3);
+        EXPECT_EQ(SmallTrackedValue::alive, 1);
+        b = std::move(b);
+        EXPECT_EQ(b.GetAsConst<SmallTrackedValue>()->tag, 3);
+        EXPECT_EQ(SmallTrackedValue::alive, 1);
+    }
+    EXPECT_EQ(SmallTrackedValue::alive, 0);
+
+    // Any::Equals on empty, mismatched types, and nested Any.
+    Any emptyA;
+    Any emptyB;
+    Any intA(int32_t{5});
+    Any intB(int32_t{5});
+    Any floatA(5.f);
+    EXPECT_TRUE(emptyA.Equals(emptyB));
+    EXPECT_FALSE(emptyA.Equals(intA));
+    EXPECT_FALSE(intA.Equals(floatA));
+    EXPECT_TRUE(intA.Equals(intB));
+
+    Any nested1(std::in_place_type<Any>, int32_t{7});
+    Any nested2(std::in_place_type<Any>, int32_t{7});
+    Any nested3(std::in_place_type<Any>, int32_t{8});
+    EXPECT_TRUE(nested1.Equals(nested2));
+    EXPECT_FALSE(nested1.Equals(nested3));
 }

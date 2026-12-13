@@ -3,23 +3,21 @@
 //
 
 #include <array>
-#include <core/archive/FileArchive.h>
 #include <core/logger/Logger.h>
 #include <core/math/Color.h>
 #include <core/math/Matrix4.h>
 #include <core/name/Name.h>
 #include <core/type/Container.h>
-#include <filesystem>
 #include <framework/serialization/BinaryArchive.h>
 #include <framework/serialization/JsonArchive.h>
 #include <framework/serialization/SerializationContext.h>
 #include <framework/serialization/SerializationUtil.h>
-#include <fstream>
 #include <gtest/gtest.h>
 #include <map>
 #include <optional>
 #include <set>
 #include <sstream>
+#include <thread>
 #include <unordered_map>
 
 using namespace sky;
@@ -46,18 +44,6 @@ uint32_t TestReflect::f = 0;
 TEST(SerializationTest, TypeTest)
 {
     auto context = SerializationContext::Get();
-
-    context->Register<TestReflect>("TestReflect")
-        .Member<&TestReflect::a>("a")
-        .Member<&TestReflect::b>("b")
-        .Member<&TestReflect::c>("c")
-        .Member<&TestReflect::d>("d")
-        .Member<&TestReflect::e>("e")
-        .Member<&TestReflect::f>("f")
-        .Member<&TestReflect::t>("t");
-
-    context->Register<TestMember>("TestMember").Member<&TestMember::a>("a").Member<&TestMember::b>("b");
-
     auto testReflect = context->FindType("TestReflect");
     ASSERT_NE(testReflect, nullptr);
     ASSERT_EQ(testReflect->members.size(), 7);
@@ -320,22 +306,6 @@ struct Ctor2 {
 
 TEST(SerializationTest, ConstructorTest)
 {
-    auto *context = SerializationContext::Get();
-
-    context->Register<Ctor1>("Ctor1")
-        .Member<&Ctor1::a>("a")
-        .Member<&Ctor1::b>("b")
-        .Member<&Ctor1::c>("c")
-        .Member<&Ctor1::d>("d")
-        .Constructor<int, float, double, bool>();
-
-    context->Register<Ctor2>("Ctor2")
-        .Member<&Ctor2::a>("a")
-        .Member<&Ctor2::b>("b")
-        .Member<&Ctor2::c>("c")
-        .Member<&Ctor2::d>("d")
-        .Constructor<double, uint64_t, int64_t, Ctor1>();
-
     {
         Any    any1 = MakeAny<Ctor1>(1, 2.f, 3.0, true);
         Ctor1 *ptr  = any1.GetAs<Ctor1>();
@@ -417,7 +387,6 @@ private:
 TEST(SerializationTest, GetterSetterTest)
 {
     auto *context = SerializationContext::Get();
-    GetterSetterTestController::Reflect(context);
     const auto *controllerType = context->FindType("GetterSetterTestController");
     ASSERT_NE(controllerType, nullptr);
     for (const auto &[name, member] : controllerType->members) {
@@ -444,28 +413,49 @@ TEST(SerializationTest, GetterSetterTest)
         ASSERT_EQ(a, 2);
         ASSERT_EQ(b, 3.f);
 
+        std::stringstream jsonStream;
         {
-            std::ofstream stream((std::filesystem::temp_directory_path() / "GetterSetterTest.json").string());
-            OStreamArchive streamArchive(stream);
+            OStreamArchive streamArchive(jsonStream);
             JsonOutputArchive archive(streamArchive);
 
             archive.SaveValueObject(controller);
         }
 
         {
-            std::ifstream stream((std::filesystem::temp_directory_path() / "GetterSetterTest.json").string());
-            IStreamArchive streamArchive(stream);
+            IStreamArchive streamArchive(jsonStream);
             JsonInputArchive archive(streamArchive);
 
             GetterSetterTestData data2 {};
             GetterSetterTestController controller2(data2);
 
             archive.LoadValueObject(controller2);
+            ASSERT_TRUE(archive.GetError().empty()) << archive.GetError();
 
             ASSERT_EQ(data2.a, 2);
             ASSERT_EQ(data2.b, 3.f);
             ASSERT_EQ(data2.c, "test");
             ASSERT_EQ(data2.d, 4.0);
+        }
+
+        // Binary round-trip covering const T& getter/setter members.
+        std::stringstream binStream(std::ios::in | std::ios::out | std::ios::binary);
+        {
+            OStreamArchive      streamArchive(binStream);
+            BinaryOutputArchive archive(streamArchive);
+            archive.SaveObject(&controller, TypeInfo<GetterSetterTestController>::RegisteredId());
+            ASSERT_TRUE(archive.IsValid());
+        }
+        {
+            IStreamArchive             streamArchive(binStream);
+            BinaryInputArchive         archive(streamArchive);
+            GetterSetterTestData       data3{};
+            GetterSetterTestController controller3(data3);
+            archive.LoadObject(&controller3, TypeInfo<GetterSetterTestController>::RegisteredId());
+            ASSERT_TRUE(archive.IsValid());
+            EXPECT_EQ(data3.a, 2);
+            EXPECT_FLOAT_EQ(data3.b, 3.f);
+            EXPECT_EQ(data3.c, "test");
+            EXPECT_DOUBLE_EQ(data3.d, 4.0);
         }
     }
 }
@@ -483,9 +473,6 @@ TEST(SerializationTest, ContainerVecTest)
     TestContainerVec value;
     value.vec.emplace_back(TestMember{1.f, 2.f});
     value.vec.emplace_back(TestMember{3.f, 4.f});
-
-    SerializationContext::Get()->Register<TestContainerVec>("TestContainerVec")
-        .Member<&TestContainerVec::vec>("data");
 
     const auto *info = TypeInfoObj<TestContainerVec>::Get()->RtInfo();
     const auto *typeNode = GetTypeNode(info);
@@ -521,9 +508,6 @@ TEST(SerializationTest, ContainerListTest)
     TestContainerLst value;
     value.lst.emplace_back(TestMember{1.f, 2.f});
     value.lst.emplace_back(TestMember{3.f, 4.f});
-
-    SerializationContext::Get()->Register<TestContainerLst>("TestContainerLst")
-            .Member<&TestContainerLst::lst>("data");
 
     const auto *info = TypeInfoObj<TestContainerLst>::Get()->RtInfo();
     const auto *typeNode = GetTypeNode(info);
@@ -570,11 +554,6 @@ public:
 
 TEST(SerializationTest, MemberFunctionTest)
 {
-    {
-        SerializationContext::Get()->Register<TestMemberFunction>("TestMemberFunction")
-            .MemberFunction<&TestMemberFunction::Foo>("Foo");
-    }
-
     {
         auto *type = SerializationContext::Get()->FindType("TestMemberFunction");
         ASSERT_NE(type, nullptr);
@@ -624,26 +603,8 @@ struct TestStruct {
 
 TEST(ArchiveTest, JsonArchiveTest)
 {
-    SerializationContext::Get()->Register<TestObject>("TestObject")
-        .Member<&TestObject::uv1>("uv1")
-        .Member<&TestObject::uv2>("uv2")
-        .Member<&TestObject::uv3>("uv3")
-        .Member<&TestObject::uv4>("uv4")
-        .Member<&TestObject::iv1>("iv1")
-        .Member<&TestObject::iv2>("iv2")
-        .Member<&TestObject::iv3>("iv3")
-        .Member<&TestObject::iv4>("iv4")
-        .Member<&TestObject::fv1>("fv1")
-        .Member<&TestObject::dv1>("dv1")
-        .Member<&TestObject::bv1>("bv1")
-        .Member<&TestObject::bv2>("bv2");
-
-    SerializationContext::Get()->Register<TestStruct>("Test")
-        .Member<&TestStruct::t1>("t1")
-        .Member<&TestStruct::t2>("t2");
-
+    std::stringstream stream;
     {
-        std::ofstream stream((std::filesystem::temp_directory_path() / "test.json").string());
         OStreamArchive streamArchive(stream);
         JsonOutputArchive archive(streamArchive);
 
@@ -666,12 +627,12 @@ TEST(ArchiveTest, JsonArchiveTest)
     }
 
     {
-        std::ifstream stream((std::filesystem::temp_directory_path() / "test.json").string());
         IStreamArchive streamArchive(stream);
         JsonInputArchive archive(streamArchive);
 
         TestStruct obj;
         archive.LoadValueObject(obj);
+        ASSERT_TRUE(archive.GetError().empty()) << archive.GetError();
 
         TestStruct dft{};
 
@@ -715,8 +676,9 @@ struct TestSerFuncDerv : public TestSerFunc {
         b = static_cast<float>(archive.LoadDouble());
         archive.End();
 
-        archive.StartArray("c");
-        for (uint32_t i = 0; i < c.size(); ++i) {
+        const uint32_t count = archive.StartArray("c");
+        c.resize(count);
+        for (uint32_t i = 0; i < count; ++i) {
             archive.LoadArrayElement(c[i]);
         }
         archive.End();
@@ -745,26 +707,7 @@ struct TestSerFuncDerv : public TestSerFunc {
 
 TEST(ArchiveTest, JsonArchiveRegisterTest)
 {
-
-    SerializationContext::Get()
-        ->Register<TestSerAE>("TestSerAE")
-        .Member<&TestSerAE::v1>("v1")
-        .Member<&TestSerAE::v2>("v2")
-        .Member<&TestSerAE::v3>("v3");
-
-    SerializationContext::Get()
-        ->Register<TestSerFunc>("TestSerFunc")
-        .JsonLoad<&TestSerFunc::Load>()
-        .JsonSave<&TestSerFunc::Save>();
-
-    SerializationContext::Get()
-        ->Register<TestSerFuncDerv>("TestSerFuncDerv")
-        .Member<&TestSerFuncDerv::a>("a")
-        .Member<&TestSerFuncDerv::b>("b")
-        .Member<&TestSerFuncDerv::c>("c")
-        .JsonLoad<&TestSerFunc::Load>()
-        .JsonSave<&TestSerFunc::Save>();
-
+    std::stringstream stream;
     {
         TestSerFuncDerv test;
         test.a = 1;
@@ -775,8 +718,7 @@ TEST(ArchiveTest, JsonArchiveRegisterTest)
             test.c[i].v2 = i * 3 + 1;
             test.c[i].v3 = i * 3 + 2;
         }
-        std::ofstream     file((std::filesystem::temp_directory_path() / "json-serialization-test.json").string(), std::ios::binary);
-        OStreamArchive streamArchive(file);
+        OStreamArchive streamArchive(stream);
         JsonOutputArchive archive(streamArchive);
 
         TestSerFunc &f = test;
@@ -784,20 +726,29 @@ TEST(ArchiveTest, JsonArchiveRegisterTest)
     }
 
     {
-        TestSerFuncDerv  test;
-        std::ifstream    file((std::filesystem::temp_directory_path() / "json-serialization-test.json").string(), std::ios::binary);
-        IStreamArchive streamArchive(file);
+        TestSerFuncDerv test{};
+        IStreamArchive streamArchive(stream);
         JsonInputArchive archive(streamArchive);
 
         TestSerFunc &f = test;
         archive.LoadValueById(&f, TypeInfo<TestSerFunc>::RegisteredId());
+        ASSERT_TRUE(archive.GetError().empty()) << archive.GetError();
+        EXPECT_EQ(test.a, 1);
+        EXPECT_FLOAT_EQ(test.b, 2.f);
+        ASSERT_EQ(test.c.size(), 5u);
+        for (uint32_t i = 0; i < 5; ++i) {
+            EXPECT_EQ(test.c[i].v1, static_cast<int>(i * 3));
+            EXPECT_EQ(test.c[i].v2, static_cast<int>(i * 3 + 1));
+            EXPECT_EQ(test.c[i].v3, static_cast<int>(i * 3 + 2));
+        }
     }
 }
 
 TEST(ArchiveTest, BinaryArchiveRegister_FundamentalTest)
 {
+    std::stringstream stream(std::ios::in | std::ios::out | std::ios::binary);
     {
-        OFileArchive file((std::filesystem::temp_directory_path() / "binary-fundamental-test.bin").string(), std::ios::binary);
+        OStreamArchive file(stream);
         BinaryOutputArchive archive(file);
         archive.SaveValue(-1);
         archive.SaveValue(2U);
@@ -805,10 +756,11 @@ TEST(ArchiveTest, BinaryArchiveRegister_FundamentalTest)
         archive.SaveValue(std::string("abcd"));
         archive.SaveValue(5LLU);
         archive.SaveValue(true);
+        ASSERT_TRUE(archive.IsValid());
     }
 
     {
-        IFileArchive file((std::filesystem::temp_directory_path() / "binary-fundamental-test.bin").string(), std::ios::binary);
+        IStreamArchive file(stream);
         BinaryInputArchive archive(file);
         {
             int value = 0;
@@ -840,6 +792,7 @@ TEST(ArchiveTest, BinaryArchiveRegister_FundamentalTest)
             archive.LoadValue(value);
             ASSERT_EQ(value, true);
         }
+        ASSERT_TRUE(archive.IsValid());
     }
 }
 
@@ -860,33 +813,22 @@ struct TestBinArchive {
 
 TEST(ArchiveTest, BinaryArchiveRegister_ClassTest)
 {
-    auto *context = SerializationContext::Get();
-
-    context->Register<TestBinArchive_B1>("TestBinArchive_B1")
-        .Member<&TestBinArchive_B1::a>("a")
-        .Member<&TestBinArchive_B1::b>("b");
-
-    context->Register<TestBinArchive_B2>("TestBinArchive_B2")
-        .Member<&TestBinArchive_B2::c>("c")
-        .Member<&TestBinArchive_B2::d>("d");
-
-    context->Register<TestBinArchive>("TestBinArchive")
-        .Member<&TestBinArchive::b1>("b1")
-        .Member<&TestBinArchive::b2>("b2");
-
+    std::stringstream stream(std::ios::in | std::ios::out | std::ios::binary);
     {
         TestBinArchive test = {{1, 2.f}, {3, 4.0}};
-        OFileArchive file((std::filesystem::temp_directory_path() / "binary-class-test.bin").string(), std::ios::binary);
+        OStreamArchive file(stream);
         BinaryOutputArchive archive(file);
         archive.SaveObject(&test, TypeInfo<TestBinArchive>::RegisteredId());
+        ASSERT_TRUE(archive.IsValid());
     }
 
     {
-        IFileArchive file((std::filesystem::temp_directory_path() / "binary-class-test.bin").string(), std::ios::binary);
+        IStreamArchive file(stream);
         BinaryInputArchive archive(file);
 
         TestBinArchive test = {};
         archive.LoadObject(&test, TypeInfo<TestBinArchive>::RegisteredId());
+        ASSERT_TRUE(archive.IsValid());
 
         ASSERT_EQ(test.b1.a, 1);
         ASSERT_EQ(test.b1.b, 2.f);
@@ -989,80 +931,65 @@ struct BinSeqLst {
 
 TEST(ArchiveTest, BinaryArchiveReflection_EnumTest)
 {
-    auto *context = SerializationContext::Get();
-    context->Register<BinTestEnum>("BinTestEnum")
-        .Enum(BinTestEnum::A, "A")
-        .Enum(BinTestEnum::B, "B")
-        .Enum(BinTestEnum::C, "C");
-    context->Register<BinTestEnumHolder>("BinTestEnumHolder")
-        .Member<&BinTestEnumHolder::e>("e");
-
-    const auto path = std::filesystem::temp_directory_path() / "binary-enum-test.bin";
+    std::stringstream stream(std::ios::in | std::ios::out | std::ios::binary);
     {
         BinTestEnumHolder holder;
         holder.e = BinTestEnum::C;
-        OFileArchive file(path.string(), std::ios::binary);
+        OStreamArchive file(stream);
         BinaryOutputArchive archive(file);
         archive.SaveObject(&holder, TypeInfo<BinTestEnumHolder>::RegisteredId());
+        ASSERT_TRUE(archive.IsValid());
     }
     {
-        IFileArchive file(path.string(), std::ios::binary);
+        IStreamArchive file(stream);
         BinaryInputArchive archive(file);
         BinTestEnumHolder holder;
         archive.LoadObject(&holder, TypeInfo<BinTestEnumHolder>::RegisteredId());
+        ASSERT_TRUE(archive.IsValid());
         ASSERT_EQ(holder.e, BinTestEnum::C);
     }
 }
 
 TEST(ArchiveTest, BinaryArchiveReflection_SequenceTest)
 {
-    auto *context = SerializationContext::Get();
-    context->Register<BinSeqElem>("BinSeqElem")
-        .Member<&BinSeqElem::a>("a")
-        .Member<&BinSeqElem::b>("b");
-    context->Register<BinSeqVec>("BinSeqVec")
-        .Member<&BinSeqVec::items>("items");
-    context->Register<BinSeqLst>("BinSeqLst")
-        .Member<&BinSeqLst::items>("items");
-
     {
-        const auto path = std::filesystem::temp_directory_path() / "binary-seq-vec-test.bin";
+        std::stringstream stream(std::ios::in | std::ios::out | std::ios::binary);
         BinSeqVec value;
         value.items.push_back(BinSeqElem{1, 1.5f});
         value.items.push_back(BinSeqElem{2, 2.5f});
-        OFileArchive file(path.string(), std::ios::binary);
-        BinaryOutputArchive archive(file);
-        archive.SaveObject(&value, TypeInfo<BinSeqVec>::RegisteredId());
+        OStreamArchive outFile(stream);
+        BinaryOutputArchive outArchive(outFile);
+        outArchive.SaveObject(&value, TypeInfo<BinSeqVec>::RegisteredId());
+        ASSERT_TRUE(outArchive.IsValid());
+
+        IStreamArchive inFile(stream);
+        BinaryInputArchive inArchive(inFile);
+        BinSeqVec loaded;
+        inArchive.LoadObject(&loaded, TypeInfo<BinSeqVec>::RegisteredId());
+        ASSERT_TRUE(inArchive.IsValid());
+        ASSERT_EQ(loaded.items.size(), 2u);
+        ASSERT_EQ(loaded.items[0].a, 1u);
+        ASSERT_FLOAT_EQ(loaded.items[0].b, 1.5f);
+        ASSERT_EQ(loaded.items[1].a, 2u);
+        ASSERT_FLOAT_EQ(loaded.items[1].b, 2.5f);
     }
     {
-        const auto path = std::filesystem::temp_directory_path() / "binary-seq-vec-test.bin";
-        IFileArchive file(path.string(), std::ios::binary);
-        BinaryInputArchive archive(file);
-        BinSeqVec value;
-        archive.LoadObject(&value, TypeInfo<BinSeqVec>::RegisteredId());
-        ASSERT_EQ(value.items.size(), 2u);
-        ASSERT_EQ(value.items[0].a, 1u);
-        ASSERT_FLOAT_EQ(value.items[0].b, 1.5f);
-        ASSERT_EQ(value.items[1].a, 2u);
-        ASSERT_FLOAT_EQ(value.items[1].b, 2.5f);
-    }
-    {
-        const auto path = std::filesystem::temp_directory_path() / "binary-seq-lst-test.bin";
+        std::stringstream stream(std::ios::in | std::ios::out | std::ios::binary);
         BinSeqLst value;
         value.items.push_back(BinSeqElem{3, 3.5f});
         value.items.push_back(BinSeqElem{4, 4.5f});
-        OFileArchive file(path.string(), std::ios::binary);
-        BinaryOutputArchive archive(file);
-        archive.SaveObject(&value, TypeInfo<BinSeqLst>::RegisteredId());
-    }
-    {
-        const auto path = std::filesystem::temp_directory_path() / "binary-seq-lst-test.bin";
-        IFileArchive file(path.string(), std::ios::binary);
-        BinaryInputArchive archive(file);
-        BinSeqLst value;
-        archive.LoadObject(&value, TypeInfo<BinSeqLst>::RegisteredId());
-        ASSERT_EQ(value.items.size(), 2u);
-        auto iter = value.items.begin();
+        OStreamArchive outFile(stream);
+        BinaryOutputArchive outArchive(outFile);
+        outArchive.SaveObject(&value, TypeInfo<BinSeqLst>::RegisteredId());
+        ASSERT_TRUE(outArchive.IsValid());
+
+        IStreamArchive inFile(stream);
+        BinaryInputArchive inArchive(inFile);
+        BinSeqLst loaded;
+        inArchive.LoadObject(&loaded, TypeInfo<BinSeqLst>::RegisteredId());
+        ASSERT_TRUE(inArchive.IsValid());
+        ASSERT_EQ(loaded.items.size(), 2u);
+        auto iter = loaded.items.begin();
         ASSERT_EQ(iter->a, 3u);
         ASSERT_FLOAT_EQ(iter->b, 3.5f);
         ++iter;
@@ -1078,9 +1005,6 @@ public:
 
 TEST(ArchiveTest, MemberFunctionArgMismatchTest)
 {
-    SerializationContext::Get()->Register<TestMemberFunctionArgs>("TestMemberFunctionArgs")
-        .MemberFunction<&TestMemberFunctionArgs::Foo>("Foo");
-
     TestMemberFunctionArgs obj;
 
     {
@@ -1205,8 +1129,8 @@ namespace {
 
     enum class Bounded64Enum : uint64_t {
         LOW  = 0,
-        HIGH = 2,
-        END
+        HIGH = (1ULL << 40) + 7ULL,
+        END  = (1ULL << 40) + 8ULL
     };
 
     struct Bounded64EnumHolder {
@@ -1218,6 +1142,60 @@ namespace {
         int32_t         kept = 0;
     };
 
+    class AccessorContainersHolder {
+    public:
+        const std::vector<int32_t> &GetVec() const { return vec; }
+        void                        SetVec(const std::vector<int32_t> &v) { vec = v; }
+
+        const std::array<int32_t, 2> &GetArr() const { return arr; }
+        void                          SetArr(const std::array<int32_t, 2> &v) { arr = v; }
+
+        const std::optional<int32_t> &GetOpt() const { return opt; }
+        void                          SetOpt(const std::optional<int32_t> &v) { opt = v; }
+
+        const std::map<std::string, int32_t> &GetMap() const { return map; }
+        void                                  SetMap(const std::map<std::string, int32_t> &v) { map = v; }
+
+    private:
+        std::vector<int32_t>         vec;
+        std::array<int32_t, 2>       arr{0, 0};
+        std::optional<int32_t>       opt;
+        std::map<std::string, int32_t> map;
+    };
+
+    struct NonEqContainerEqualsHolder {
+        std::vector<PaddedNoOpEqStruct>         vec;
+        std::array<PaddedNoOpEqStruct, 2>       arr;
+        std::optional<PaddedNoOpEqStruct>       opt;
+        std::map<std::string, PaddedNoOpEqStruct> map;
+    };
+
+    class GetterOnlyEqualsStruct {
+    public:
+        explicit GetterOnlyEqualsStruct(int32_t v = 0, std::string t = {}) : value(v), tag(std::move(t)) {}
+        const int32_t     &GetValue() const { return value; }
+        const std::string &GetTag() const { return tag; }
+        void               OnChanged() {}
+
+    private:
+        int32_t     value = 0;
+        std::string tag;
+    };
+
+    class NonAggregateFluentClass {
+    public:
+        NonAggregateFluentClass() = default;
+        virtual ~NonAggregateFluentClass() = default;
+
+        int32_t     replicatedId = 0;
+        Uuid        assetRef;
+        float       weight       = 1.f;
+        int32_t     notifyCount  = 0;
+
+        int32_t &GetWeightTrigger() { return replicatedId; }
+        void     OnWeightTrigger() { ++notifyCount; }
+    };
+
     bool g_lateTouchedHadEmptyUnderlying = false;
 
     class ReflectionUpgradeTestEnvironment : public ::testing::Environment {
@@ -1225,6 +1203,101 @@ namespace {
         void SetUp() override
         {
             auto *context = SerializationContext::Get();
+
+            // Legacy SerializationTest types registered once for shuffle/repeat independence.
+            context->Register<TestReflect>("TestReflect")
+                .Member<&TestReflect::a>("a")
+                .Member<&TestReflect::b>("b")
+                .Member<&TestReflect::c>("c")
+                .Member<&TestReflect::d>("d")
+                .Member<&TestReflect::e>("e")
+                .Member<&TestReflect::f>("f")
+                .Member<&TestReflect::t>("t");
+            context->Register<TestMember>("TestMember")
+                .Member<&TestMember::a>("a")
+                .Member<&TestMember::b>("b");
+
+            context->Register<Ctor1>("Ctor1")
+                .Member<&Ctor1::a>("a")
+                .Member<&Ctor1::b>("b")
+                .Member<&Ctor1::c>("c")
+                .Member<&Ctor1::d>("d")
+                .Constructor<int, float, double, bool>();
+            context->Register<Ctor2>("Ctor2")
+                .Member<&Ctor2::a>("a")
+                .Member<&Ctor2::b>("b")
+                .Member<&Ctor2::c>("c")
+                .Member<&Ctor2::d>("d")
+                .Constructor<double, uint64_t, int64_t, Ctor1>();
+
+            GetterSetterTestController::Reflect(context);
+
+            context->Register<TestContainerVec>("TestContainerVec")
+                .Member<&TestContainerVec::vec>("data");
+            context->Register<TestContainerLst>("TestContainerLst")
+                .Member<&TestContainerLst::lst>("data");
+            context->Register<TestMemberFunction>("TestMemberFunction")
+                .MemberFunction<&TestMemberFunction::Foo>("Foo");
+
+            context->Register<TestObject>("TestObject")
+                .Member<&TestObject::uv1>("uv1")
+                .Member<&TestObject::uv2>("uv2")
+                .Member<&TestObject::uv3>("uv3")
+                .Member<&TestObject::uv4>("uv4")
+                .Member<&TestObject::iv1>("iv1")
+                .Member<&TestObject::iv2>("iv2")
+                .Member<&TestObject::iv3>("iv3")
+                .Member<&TestObject::iv4>("iv4")
+                .Member<&TestObject::fv1>("fv1")
+                .Member<&TestObject::dv1>("dv1")
+                .Member<&TestObject::bv1>("bv1")
+                .Member<&TestObject::bv2>("bv2");
+            context->Register<TestStruct>("Test")
+                .Member<&TestStruct::t1>("t1")
+                .Member<&TestStruct::t2>("t2");
+
+            context->Register<TestSerAE>("TestSerAE")
+                .Member<&TestSerAE::v1>("v1")
+                .Member<&TestSerAE::v2>("v2")
+                .Member<&TestSerAE::v3>("v3");
+            context->Register<TestSerFunc>("TestSerFunc")
+                .JsonLoad<&TestSerFunc::Load>()
+                .JsonSave<&TestSerFunc::Save>();
+            context->Register<TestSerFuncDerv>("TestSerFuncDerv")
+                .Member<&TestSerFuncDerv::a>("a")
+                .Member<&TestSerFuncDerv::b>("b")
+                .Member<&TestSerFuncDerv::c>("c")
+                .JsonLoad<&TestSerFunc::Load>()
+                .JsonSave<&TestSerFunc::Save>();
+
+            context->Register<TestBinArchive_B1>("TestBinArchive_B1")
+                .Member<&TestBinArchive_B1::a>("a")
+                .Member<&TestBinArchive_B1::b>("b");
+            context->Register<TestBinArchive_B2>("TestBinArchive_B2")
+                .Member<&TestBinArchive_B2::c>("c")
+                .Member<&TestBinArchive_B2::d>("d");
+            context->Register<TestBinArchive>("TestBinArchive")
+                .Member<&TestBinArchive::b1>("b1")
+                .Member<&TestBinArchive::b2>("b2");
+
+            context->Register<BinTestEnum>("BinTestEnum")
+                .Enum(BinTestEnum::A, "A")
+                .Enum(BinTestEnum::B, "B")
+                .Enum(BinTestEnum::C, "C");
+            context->Register<BinTestEnumHolder>("BinTestEnumHolder")
+                .Member<&BinTestEnumHolder::e>("e");
+
+            context->Register<BinSeqElem>("BinSeqElem")
+                .Member<&BinSeqElem::a>("a")
+                .Member<&BinSeqElem::b>("b");
+            context->Register<BinSeqVec>("BinSeqVec")
+                .Member<&BinSeqVec::items>("items");
+            context->Register<BinSeqLst>("BinSeqLst")
+                .Member<&BinSeqLst::items>("items");
+
+            context->Register<TestMemberFunctionArgs>("TestMemberFunctionArgs")
+                .MemberFunction<&TestMemberFunctionArgs::Foo>("Foo");
+
             // Register container owner BEFORE its element type to cover dynamic valueType resolution.
             context->Register<OuterRegisteredFirst>("OuterRegisteredFirst")
                 .Member<&OuterRegisteredFirst::items>("items")
@@ -1309,6 +1382,32 @@ namespace {
             context->Register<JsonSkipVisitorHolder>("JsonSkipVisitorHolder")
                 .Member<&JsonSkipVisitorHolder::visitor>("visitor")
                 .Member<&JsonSkipVisitorHolder::kept>("kept");
+
+            context->Register<AccessorContainersHolder>("AccessorContainersHolder")
+                .Member<&AccessorContainersHolder::SetVec, &AccessorContainersHolder::GetVec>("vec")
+                .Member<&AccessorContainersHolder::SetArr, &AccessorContainersHolder::GetArr>("arr")
+                .Member<&AccessorContainersHolder::SetOpt, &AccessorContainersHolder::GetOpt>("opt")
+                .Member<&AccessorContainersHolder::SetMap, &AccessorContainersHolder::GetMap>("map");
+
+            context->Register<NonEqContainerEqualsHolder>("NonEqContainerEqualsHolder")
+                .Member<&NonEqContainerEqualsHolder::vec>("vec")
+                .Member<&NonEqContainerEqualsHolder::arr>("arr")
+                .Member<&NonEqContainerEqualsHolder::opt>("opt")
+                .Member<&NonEqContainerEqualsHolder::map>("map");
+
+            context->Register<GetterOnlyEqualsStruct>("GetterOnlyEqualsStruct")
+                .MemberNoSetter<&GetterOnlyEqualsStruct::GetValue, &GetterOnlyEqualsStruct::OnChanged>("value")
+                .MemberNoSetter<&GetterOnlyEqualsStruct::GetTag, &GetterOnlyEqualsStruct::OnChanged>("tag");
+
+            context->Register<NonAggregateFluentClass>("NonAggregateFluentClass")
+                .Member<&NonAggregateFluentClass::replicatedId>("replicatedId")
+                .Replicated()
+                .Member<&NonAggregateFluentClass::assetRef>("assetRef")
+                .AssetType("Texture")
+                .Member<&NonAggregateFluentClass::weight>("weight")
+                .PersistenceDefault(2.5f)
+                .MemberNoSetter<&NonAggregateFluentClass::GetWeightTrigger, &NonAggregateFluentClass::OnWeightTrigger>("trigger")
+                .ExpectMemberCount(4);
         }
     };
 
@@ -1752,7 +1851,7 @@ TEST(SerializationTest, NestedCompositeContainersAndOptionalEdgeCases)
     }
     EXPECT_TRUE(Any(src).Equals(Any(binDst)));
 
-    // Empty JSON array for std::optional<Vector3> must error, never silently reset to nullopt.
+    // Empty JSON array for std::optional<Vector3> must error AND preserve prior value.
     const std::string badOptVecJson = std::string(R"({"classId":")") + TypeInfo<NestedCompositeHolder>::RegisteredId().ToString() +
                                       R"(","elements":{"optVec":[]}})";
     {
@@ -1763,6 +1862,10 @@ TEST(SerializationTest, NestedCompositeContainersAndOptionalEdgeCases)
         badDst.optVec = Vector3{9.f, 9.f, 9.f};
         inJson.LoadValueObject(badDst);
         EXPECT_FALSE(inJson.GetError().empty());
+        ASSERT_TRUE(badDst.optVec.has_value());
+        EXPECT_FLOAT_EQ(badDst.optVec->x, 9.f);
+        EXPECT_FLOAT_EQ(badDst.optVec->y, 9.f);
+        EXPECT_FLOAT_EQ(badDst.optVec->z, 9.f);
     }
 }
 
@@ -1785,7 +1888,7 @@ TEST(SerializationTest, BinaryRejectsOversizedCountAndValidates64BitEnumAndJsonS
         EXPECT_TRUE(dst.items.empty());
     }
 
-    // 64-bit enum range validation (aligned temp storage).
+    // 64-bit enum (>32-bit value) range validation in both Binary and JSON.
     {
         std::stringstream stream(std::ios::in | std::ios::out | std::ios::binary);
         {
@@ -1802,6 +1905,26 @@ TEST(SerializationTest, BinaryRejectsOversizedCountAndValidates64BitEnumAndJsonS
         EXPECT_EQ(dst.value, Bounded64Enum::HIGH);
         inBin.LoadObject(&dst, TypeInfo<Bounded64EnumHolder>::RegisteredId());
         EXPECT_FALSE(inBin.IsValid());
+        EXPECT_EQ(dst.value, Bounded64Enum::HIGH);
+    }
+    {
+        const std::string validJson = std::string(R"({"classId":")") + TypeInfo<Bounded64EnumHolder>::RegisteredId().ToString() +
+                                      R"(","elements":{"value":)" + std::to_string(static_cast<uint64_t>(Bounded64Enum::HIGH)) + R"(}})";
+        std::istringstream  inStream(validJson);
+        IStreamArchive      inArc(inStream);
+        JsonInputArchive    inJson(inArc);
+        Bounded64EnumHolder dst{Bounded64Enum::LOW};
+        inJson.LoadValueObject(dst);
+        ASSERT_TRUE(inJson.GetError().empty()) << inJson.GetError();
+        EXPECT_EQ(dst.value, Bounded64Enum::HIGH);
+
+        const std::string badJson = std::string(R"({"classId":")") + TypeInfo<Bounded64EnumHolder>::RegisteredId().ToString() +
+                                    R"(","elements":{"value":)" + std::to_string(static_cast<uint64_t>(Bounded64Enum::END)) + R"(}})";
+        std::istringstream inBadStream(badJson);
+        IStreamArchive     inBadArc(inBadStream);
+        JsonInputArchive   inBadJson(inBadArc);
+        inBadJson.LoadValueObject(dst);
+        EXPECT_FALSE(inBadJson.GetError().empty());
         EXPECT_EQ(dst.value, Bounded64Enum::HIGH);
     }
 
@@ -1823,5 +1946,344 @@ TEST(SerializationTest, BinaryRejectsOversizedCountAndValidates64BitEnumAndJsonS
         inJson.LoadValueObject(dst);
         ASSERT_TRUE(inJson.GetError().empty()) << inJson.GetError();
         EXPECT_EQ(dst.kept, 321);
+    }
+}
+
+TEST(SerializationTest, GetterSetterCompositeContainersJsonAndBinaryRoundTrip)
+{
+    AccessorContainersHolder src;
+    src.SetVec({10, 20, 30});
+    src.SetArr({4, 5});
+    src.SetOpt(99);
+    src.SetMap({{"alpha", 1}, {"beta", 2}});
+
+    std::stringstream jsonStream;
+    {
+        OStreamArchive    outArc(jsonStream);
+        JsonOutputArchive outJson(outArc);
+        outJson.SaveValueObject(src);
+    }
+    AccessorContainersHolder jsonDst;
+    {
+        IStreamArchive   inArc(jsonStream);
+        JsonInputArchive inJson(inArc);
+        inJson.LoadValueObject(jsonDst);
+        ASSERT_TRUE(inJson.GetError().empty()) << inJson.GetError();
+    }
+    EXPECT_EQ(jsonDst.GetVec(), src.GetVec());
+    EXPECT_EQ(jsonDst.GetArr(), src.GetArr());
+    EXPECT_EQ(jsonDst.GetOpt(), src.GetOpt());
+    EXPECT_EQ(jsonDst.GetMap(), src.GetMap());
+
+    std::stringstream binStream(std::ios::in | std::ios::out | std::ios::binary);
+    {
+        OStreamArchive      outArc(binStream);
+        BinaryOutputArchive outBin(outArc);
+        outBin.SaveObject(&src, TypeInfo<AccessorContainersHolder>::RegisteredId());
+        ASSERT_TRUE(outBin.IsValid());
+    }
+    AccessorContainersHolder binDst;
+    {
+        IStreamArchive     inArc(binStream);
+        BinaryInputArchive inBin(inArc);
+        inBin.LoadObject(&binDst, TypeInfo<AccessorContainersHolder>::RegisteredId());
+        ASSERT_TRUE(inBin.IsValid());
+    }
+    EXPECT_EQ(binDst.GetVec(), src.GetVec());
+    EXPECT_EQ(binDst.GetArr(), src.GetArr());
+    EXPECT_EQ(binDst.GetOpt(), src.GetOpt());
+    EXPECT_EQ(binDst.GetMap(), src.GetMap());
+}
+
+TEST(SerializationTest, ArchiveMalformedCompositeContainersAndScopeBalance)
+{
+    // Binary: fixed array count mismatch, invalid optional tag, truncated optional payload, oversized map count.
+    {
+        std::stringstream stream(std::ios::in | std::ios::out | std::ios::binary);
+        OStreamArchive      outArc(stream);
+        BinaryOutputArchive outBin(outArc);
+        outBin.SaveValue(uint32_t{2}); // coords expects 3
+        IStreamArchive            inArc(stream);
+        BinaryInputArchive        inBin(inArc);
+        CompositeContainersHolder dst;
+        inBin.LoadObject(&dst, TypeInfo<CompositeContainersHolder>::RegisteredId());
+        EXPECT_FALSE(inBin.IsValid());
+    }
+    {
+        // Valid coords (3 ints) followed by invalid optional hasValue=2 -> optInt must stay intact.
+        std::stringstream stream(std::ios::in | std::ios::out | std::ios::binary);
+        OStreamArchive      outArc(stream);
+        BinaryOutputArchive outBin(outArc);
+        outBin.SaveValue(uint32_t{3});
+        outBin.SaveValue(int32_t{1});
+        outBin.SaveValue(int32_t{2});
+        outBin.SaveValue(int32_t{3});
+        outBin.SaveValue(uint8_t{2});
+        IStreamArchive            inArc(stream);
+        BinaryInputArchive        inBin(inArc);
+        CompositeContainersHolder dst;
+        dst.optInt = 55;
+        inBin.LoadObject(&dst, TypeInfo<CompositeContainersHolder>::RegisteredId());
+        EXPECT_FALSE(inBin.IsValid());
+        EXPECT_EQ(dst.optInt, 55);
+    }
+    {
+        // Valid coords + hasValue=1 but truncated int32 payload -> optInt must stay intact.
+        std::stringstream stream(std::ios::in | std::ios::out | std::ios::binary);
+        OStreamArchive      outArc(stream);
+        BinaryOutputArchive outBin(outArc);
+        outBin.SaveValue(uint32_t{3});
+        outBin.SaveValue(int32_t{1});
+        outBin.SaveValue(int32_t{2});
+        outBin.SaveValue(int32_t{3});
+        outBin.SaveValue(uint8_t{1});
+        outBin.SaveValue(uint8_t{0xAB}); // truncated 1 byte instead of 4
+        IStreamArchive            inArc(stream);
+        BinaryInputArchive        inBin(inArc);
+        CompositeContainersHolder dst;
+        dst.optInt = 88;
+        inBin.LoadObject(&dst, TypeInfo<CompositeContainersHolder>::RegisteredId());
+        EXPECT_FALSE(inBin.IsValid());
+        EXPECT_EQ(dst.optInt, 88);
+    }
+    {
+        // Oversized associative map count in binary stream must invalidate without OOM.
+        std::stringstream stream(std::ios::in | std::ios::out | std::ios::binary);
+        OStreamArchive      outArc(stream);
+        BinaryOutputArchive outBin(outArc);
+        outBin.SaveValue(uint32_t{3});
+        outBin.SaveValue(int32_t{0});
+        outBin.SaveValue(int32_t{0});
+        outBin.SaveValue(int32_t{0});
+        outBin.SaveValue(uint8_t{0}); // optInt nullopt
+        outBin.SaveValue(uint8_t{0}); // optElem nullopt
+        outBin.SaveValue(uint32_t{0xFFFFFFFFu}); // namedElems huge count
+        IStreamArchive            inArc(stream);
+        BinaryInputArchive        inBin(inArc);
+        CompositeContainersHolder dst;
+        inBin.LoadObject(&dst, TypeInfo<CompositeContainersHolder>::RegisteredId());
+        EXPECT_FALSE(inBin.IsValid());
+        EXPECT_TRUE(dst.namedElems.empty());
+    }
+
+    // JSON malformed containers must set error AND keep parent scope balanced.
+    const std::string holderId = TypeInfo<CompositeContainersHolder>::RegisteredId().ToString();
+    const std::string seqId    = TypeInfo<OuterRegisteredFirst>::RegisteredId().ToString();
+    const std::vector<std::pair<std::string, bool>> malformedCases = {
+        {R"({"classId":")" + seqId + R"(","elements":{"items":123}})", true},
+        {R"({"classId":")" + holderId + R"(","elements":{"coords":"bad"}})", false},
+        {R"({"classId":")" + holderId + R"(","elements":{"namedElems":[1,2]}})", false},
+        {R"({"classId":")" + holderId + R"(","elements":{"idLabels":123}})", false},
+        {R"({"classId":")" + holderId + R"(","elements":{"idLabels":[123]}})", false},
+        {R"({"classId":")" + holderId + R"(","elements":{"idLabels":[{"value":"x"}]}})", false},
+        {R"({"classId":")" + holderId + R"(","elements":{"idLabels":[{"key":1}]}})", false},
+        {R"({"classId":")" + holderId + R"(","elements":{"tags":123}})", false},
+        {R"({"classId":")" + holderId + R"(","elements":{"tags":[123]}})", false},
+    };
+    for (const auto &[payload, isSeqHolder] : malformedCases) {
+        SCOPED_TRACE(payload);
+        std::istringstream inStream(std::string(R"({"value":)") + payload + R"(,"tail":7})");
+        IStreamArchive     inArc(inStream);
+        JsonInputArchive   inJson(inArc);
+        ASSERT_TRUE(inJson.Start("value"));
+        if (isSeqHolder) {
+            OuterRegisteredFirst dst;
+            inJson.LoadValueObject(dst);
+        } else {
+            CompositeContainersHolder dst;
+            inJson.LoadValueObject(dst);
+        }
+        EXPECT_FALSE(inJson.GetError().empty());
+        inJson.End();
+        EXPECT_TRUE(inJson.HasMember("tail"));
+    }
+
+    // JsonInputArchive::LoadValueById(const Uuid&) returning Any.
+    {
+        LateSeqElem src{42, "loaded-any"};
+        std::stringstream stream;
+        {
+            OStreamArchive    outArc(stream);
+            JsonOutputArchive outJson(outArc);
+            outJson.SaveValueObject(src);
+        }
+        IStreamArchive   inArc(stream);
+        JsonInputArchive inJson(inArc);
+        const Any        loaded = inJson.LoadValueById(TypeInfo<LateSeqElem>::RegisteredId());
+        ASSERT_TRUE(inJson.GetError().empty()) << inJson.GetError();
+        ASSERT_NE(loaded.GetAsConst<LateSeqElem>(), nullptr);
+        EXPECT_EQ(loaded.GetAsConst<LateSeqElem>()->id, 42);
+        EXPECT_EQ(loaded.GetAsConst<LateSeqElem>()->tag, "loaded-any");
+    }
+}
+
+TEST(SerializationTest, AnyEqualsCompositeContainerViewsAndGetterOnlyMembers)
+{
+    // PaddedNoOpEqStruct has no operator==, so container EqualsRawImpl view branches execute directly.
+    NonEqContainerEqualsHolder a;
+    a.vec        = {PaddedNoOpEqStruct{1, 10, "a", {1}}, PaddedNoOpEqStruct{2, 20, "b", {2}}};
+    a.arr        = {PaddedNoOpEqStruct{3, 30, "c", {3}}, PaddedNoOpEqStruct{4, 40, "d", {4}}};
+    a.opt        = PaddedNoOpEqStruct{5, 50, "e", {5}};
+    a.map["k1"]  = PaddedNoOpEqStruct{6, 60, "f", {6}};
+    NonEqContainerEqualsHolder b = a;
+
+    EXPECT_TRUE(Any(a).Equals(Any(b)));
+
+    b.vec[1].num = 99;
+    EXPECT_FALSE(Any(a).Equals(Any(b)));
+    b.vec.pop_back();
+    EXPECT_FALSE(Any(a).Equals(Any(b)));
+    b = a;
+
+    b.arr[0].name = "changed";
+    EXPECT_FALSE(Any(a).Equals(Any(b)));
+    b = a;
+
+    b.opt.reset();
+    EXPECT_FALSE(Any(a).Equals(Any(b)));
+    a.opt.reset();
+    EXPECT_TRUE(Any(a).Equals(Any(b)));
+    a.opt = PaddedNoOpEqStruct{5, 50, "e", {5}};
+    b.opt = PaddedNoOpEqStruct{5, 51, "e", {5}};
+    EXPECT_FALSE(Any(a).Equals(Any(b)));
+    b = a;
+
+    b.map["k1"].flag = 9;
+    EXPECT_FALSE(Any(a).Equals(Any(b)));
+    b = a;
+    b.map.erase("k1");
+    b.map["k2"] = PaddedNoOpEqStruct{6, 60, "f", {6}};
+    EXPECT_FALSE(Any(a).Equals(Any(b)));
+    b.map["k1"] = PaddedNoOpEqStruct{6, 60, "f", {6}};
+    EXPECT_FALSE(Any(a).Equals(Any(b)));
+
+    // Getter-only reflected struct (addressFn == nullptr) uses getterConstFn path in EqualsRawImpl.
+    EXPECT_TRUE(Any(GetterOnlyEqualsStruct{7, "ok"}).Equals(Any(GetterOnlyEqualsStruct{7, "ok"})));
+    EXPECT_FALSE(Any(GetterOnlyEqualsStruct{7, "ok"}).Equals(Any(GetterOnlyEqualsStruct{8, "ok"})));
+    EXPECT_FALSE(Any(GetterOnlyEqualsStruct{7, "ok"}).Equals(Any(GetterOnlyEqualsStruct{7, "diff"})));
+}
+
+TEST(SerializationTest, OrderedMapsCopyMovePointerStabilityAndFluentMetadataHelpers)
+{
+    // OrderedMemberMap / OrderedEnumMap / OrderedFunctionMap copy & move (ctor + assign) keep owned SSO & heap keys valid.
+    const std::string longKey = "member_key_exceeding_small_string_optimization_threshold_0123456789";
+    const std::string longVal = "enum_label_exceeding_small_string_optimization_threshold_0123456789";
+    const std::string longFn  = "func_name_exceeding_small_string_optimization_threshold_0123456789";
+
+    serialize::OrderedMemberMap   copiedMembers;
+    serialize::OrderedMemberMap   movedMembers;
+    serialize::OrderedEnumMap     copiedEnums;
+    serialize::OrderedFunctionMap copiedFuncs;
+    std::optional<serialize::OrderedMemberMap> copyCtorMembers;
+    std::optional<serialize::OrderedMemberMap> moveCtorMembers;
+    {
+        std::string                 tmpKey = longKey;
+        std::string                 tmpVal = longVal;
+        std::string                 tmpFn  = longFn;
+        serialize::OrderedMemberMap srcMembers;
+        srcMembers.emplace(tmpKey, serialize::TypeMemberNode{TypeInfo<int32_t>::RtInfo(), false, false});
+        srcMembers.emplace("alpha", serialize::TypeMemberNode{TypeInfo<float>::RtInfo(), false, false});
+        tmpKey.assign(tmpKey.size(), 'X');
+
+        copyCtorMembers.emplace(srcMembers);
+        copiedMembers = srcMembers;
+        serialize::OrderedMemberMap moveSrc(srcMembers);
+        moveCtorMembers.emplace(std::move(moveSrc));
+        movedMembers = std::move(srcMembers);
+
+        serialize::OrderedEnumMap srcEnums;
+        srcEnums.emplace(2u, tmpVal);
+        srcEnums.emplace(1u, "One");
+        tmpVal.assign(tmpVal.size(), 'Y');
+        copiedEnums = srcEnums;
+
+        serialize::OrderedFunctionMap srcFuncs;
+        srcFuncs.emplace(tmpFn, serialize::MemberFunctionNode{0});
+        srcFuncs.emplace("First", serialize::MemberFunctionNode{1});
+        tmpFn.assign(tmpFn.size(), 'Z');
+        copiedFuncs = srcFuncs;
+    }
+    EXPECT_TRUE(copiedMembers.contains(longKey));
+    EXPECT_TRUE(copiedMembers.contains("alpha"));
+    EXPECT_EQ(copiedMembers.begin()->first, longKey);
+    EXPECT_EQ(copyCtorMembers->begin()->first, longKey);
+    EXPECT_EQ(moveCtorMembers->begin()->first, longKey);
+    EXPECT_EQ(movedMembers.begin()->first, longKey);
+    EXPECT_EQ(copiedEnums.at(2u), longVal);
+    EXPECT_EQ(copiedEnums.begin()->second, longVal);
+    EXPECT_TRUE(copiedFuncs.contains(longFn));
+    EXPECT_EQ(copiedFuncs.begin()->first, longFn);
+
+    // Fluent MemberFactory shortcuts + ExpectMemberCount + MemberNoSetter + SetValueAny + GetMemberConstRef.
+    const auto *node = SerializationContext::Get()->FindType("NonAggregateFluentClass");
+    ASSERT_NE(node, nullptr);
+    EXPECT_TRUE(node->registrationStatus);
+    EXPECT_TRUE(IsReplicated(node->members.at("replicatedId")));
+
+    const auto &assetProps = node->members.at("assetRef").properties;
+    const auto  assetIt    = assetProps.find(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE));
+    ASSERT_NE(assetIt, assetProps.end());
+    ASSERT_NE(assetIt->second.GetAsConst<std::string>(), nullptr);
+    EXPECT_EQ(*assetIt->second.GetAsConst<std::string>(), "Texture");
+
+    const auto &weightProps = node->members.at("weight").properties;
+    const auto  defIt       = weightProps.find(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT));
+    ASSERT_NE(defIt, weightProps.end());
+    ASSERT_NE(defIt->second.GetAsConst<float>(), nullptr);
+    EXPECT_FLOAT_EQ(*defIt->second.GetAsConst<float>(), 2.5f);
+
+    NonAggregateFluentClass obj;
+    const Uuid              typeId = TypeInfo<NonAggregateFluentClass>::RegisteredId();
+    EXPECT_FALSE(SetValueAny(&obj, typeId, "weight", Any{}));
+    EXPECT_FALSE(SetValueAny(&obj, typeId, "weight", Any(int32_t{3})));
+    EXPECT_TRUE(SetValueAny(&obj, typeId, "weight", Any(4.25f)));
+    EXPECT_FLOAT_EQ(obj.weight, 4.25f);
+
+    const AnyConstRef cref = GetMemberConstRef(obj, "weight");
+    ASSERT_TRUE(static_cast<bool>(cref));
+    ASSERT_NE(cref.GetAsConst<float>(), nullptr);
+    EXPECT_FLOAT_EQ(*cref.GetAsConst<float>(), 4.25f);
+
+    const auto &triggerMember = node->members.at("trigger");
+    ASSERT_NE(triggerMember.valueChangedFn, nullptr);
+    triggerMember.valueChangedFn(&obj);
+    EXPECT_EQ(obj.notifyCount, 1);
+
+    // ExpectMemberCount detects mismatch on non-aggregate types.
+    TypeNode                             badNode;
+    TypeFactory<NonAggregateFluentClass> badFactory(badNode);
+    badFactory.Member<&NonAggregateFluentClass::weight>("weight").ExpectMemberCount(2);
+    EXPECT_EQ(badFactory.GetStatus().code, serialize::RegistrationError::INCOMPLETE_MEMBERS);
+}
+
+TEST(SerializationTest, SerializationContextConcurrentReads)
+{
+    auto      *context = SerializationContext::Get();
+    const Uuid idA     = TypeInfo<CompositeContainersHolder>::RegisteredId();
+    const Uuid idB     = TypeInfo<NestedCompositeHolder>::RegisteredId();
+
+    std::vector<std::thread> threads;
+    std::vector<bool>        ok(8, false);
+    for (size_t i = 0; i < ok.size(); ++i) {
+        threads.emplace_back([&, i]() {
+            bool allGood = true;
+            for (int iter = 0; iter < 500; ++iter) {
+                const auto *byNameA = context->FindType("CompositeContainersHolder");
+                const auto *byIdA   = context->FindTypeById(idA);
+                const auto *byNameB = context->FindType("NestedCompositeHolder");
+                const auto *byIdB   = context->FindTypeById(idB);
+                if (byNameA == nullptr || byNameA != byIdA || byNameB == nullptr || byNameB != byIdB) {
+                    allGood = false;
+                    break;
+                }
+            }
+            ok[i] = allGood;
+        });
+    }
+    for (auto &t : threads) {
+        t.join();
+    }
+    for (bool result : ok) {
+        EXPECT_TRUE(result);
     }
 }

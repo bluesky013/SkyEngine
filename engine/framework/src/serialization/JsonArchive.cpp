@@ -5,6 +5,7 @@
 #include <framework/serialization/JsonArchive.h>
 
 #include <cmath>
+#include <cstring>
 #include <framework/serialization/SerializationContext.h>
 #include <framework/serialization/SerializationUtil.h>
 #include <limits>
@@ -71,6 +72,46 @@ namespace sky {
                 return res;
             }
             return {};
+        }
+        bool CanMoveOrCopyAssign(const TypeInfoRT *info)
+        {
+            return info != nullptr &&
+                   (info->moveAssign != nullptr || info->copyAssign != nullptr || info->move != nullptr || info->copy != nullptr ||
+                    (info->staticInfo != nullptr && info->staticInfo->isTrivial && info->staticInfo->size > 0));
+        }
+
+        bool MoveOrCopyAssign(const TypeInfoRT *info, void *src, void *dst)
+        {
+            if (info == nullptr || src == nullptr || dst == nullptr) {
+                return false;
+            }
+            if (info->moveAssign != nullptr) {
+                info->moveAssign(src, dst);
+                return true;
+            }
+            if (info->copyAssign != nullptr) {
+                info->copyAssign(src, dst);
+                return true;
+            }
+            if (info->move != nullptr) {
+                if (info->destructor != nullptr) {
+                    info->destructor(dst);
+                }
+                info->move(src, dst);
+                return true;
+            }
+            if (info->copy != nullptr) {
+                if (info->destructor != nullptr) {
+                    info->destructor(dst);
+                }
+                info->copy(src, dst);
+                return true;
+            }
+            if (info->staticInfo != nullptr && info->staticInfo->isTrivial && info->staticInfo->size > 0) {
+                std::memcpy(dst, src, info->staticInfo->size);
+                return true;
+            }
+            return false;
         }
     } // namespace
 
@@ -400,12 +441,22 @@ namespace sky {
             if (IsCurrentNull()) {
                 containerInfo->optionalView->Reset(storage);
             } else {
-                const auto *elemInfo = ResolveTypeInfo(containerInfo->valueTypeInfo, containerInfo->GetValueTypeId());
-                void       *slot     = containerInfo->optionalView->EmplaceDefault(storage);
-                if (slot == nullptr || elemInfo == nullptr) {
-                    SetError("Failed to emplace optional value");
+                const auto *elemInfo  = ResolveTypeInfo(containerInfo->valueTypeInfo, containerInfo->GetValueTypeId());
+                Any         candidate = MakeDefaultAny(elemInfo);
+                if (!candidate) {
+                    SetError("Failed to construct optional value");
                 } else {
-                    LoadValueByInfo(slot, elemInfo, depth + 1);
+                    LoadValueByInfo(candidate.Data(), elemInfo, depth + 1);
+                    if (error.empty()) {
+                        if (!CanMoveOrCopyAssign(elemInfo)) {
+                            SetError("Failed to assign optional value");
+                        } else {
+                            void *slot = containerInfo->optionalView->EmplaceDefault(storage);
+                            if (slot == nullptr || !MoveOrCopyAssign(elemInfo, candidate.Data(), slot)) {
+                                SetError("Failed to assign optional value");
+                            }
+                        }
+                    }
                 }
             }
         } else if (containerInfo->associativeView != nullptr) {
@@ -646,8 +697,8 @@ namespace sky {
             if (Start(keyName)) {
                 if (member.addressFn != nullptr) {
                     LoadValueByInfo(member.addressFn(ptr), member.info, depth + 1);
-                } else if (member.getterConstFn != nullptr && member.setterFn != nullptr) {
-                    Any any = member.getterConstFn(ptr);
+                } else if ((member.getterFn != nullptr || member.getterConstFn != nullptr) && member.setterFn != nullptr) {
+                    Any any = member.getterFn != nullptr ? member.getterFn(ptr) : member.getterConstFn(ptr);
                     if (!any) {
                         SetError("Failed to read reflected member storage");
                     } else {

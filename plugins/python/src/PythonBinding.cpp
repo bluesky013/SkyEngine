@@ -665,8 +665,10 @@ namespace {
         g_typeCache[node->info->registeredId] = type;
         g_typeNodes[type] = node;
 
+        const bool isSignedEnum = node->info->staticInfo != nullptr && node->info->staticInfo->isSigned;
         for (const auto &entry : node->enums) {
-            PyRef value(PyLong_FromUnsignedLongLong(entry.first));
+            PyRef value(isSignedEnum ? PyLong_FromLongLong(static_cast<long long>(entry.first))
+                                     : PyLong_FromUnsignedLongLong(entry.first));
             if (value) {
                 PyObject_SetAttrString(reinterpret_cast<PyObject *>(type), entry.second.data(), value.Get());
             }

@@ -3,6 +3,7 @@
 //
 
 #include <array>
+#include <core/environment/Environment.h>
 #include <core/logger/Logger.h>
 #include <core/type/Container.h>
 #include <core/type/Type.h>
@@ -98,30 +99,36 @@ TEST(TypeTest, StaticInfoAlignmentPrimitiveAndTypeOps)
     TypeAllocate<EqTypeTest>::CopyAssign(&c, &a);
     EXPECT_EQ(a.x, 9);
 
-    SignedTestEnum e = SignedTestEnum::NEG;
+    SignedTestEnum e           = SignedTestEnum::NEG;
     int64_t        signedVal   = 0;
     uint64_t       unsignedVal = 0;
     ASSERT_TRUE(TypeAllocate<SignedTestEnum>::ReadEnum(&e, signedVal, unsignedVal));
     EXPECT_EQ(signedVal, -3);
+    EXPECT_EQ(unsignedVal, static_cast<uint64_t>(static_cast<int8_t>(-3)));
 
     ASSERT_TRUE(TypeAllocate<SignedTestEnum>::WriteEnum(&e, 5));
     EXPECT_EQ(e, SignedTestEnum::POS);
+    ASSERT_TRUE(TypeAllocate<SignedTestEnum>::WriteEnum(&e, -3));
+    EXPECT_EQ(e, SignedTestEnum::NEG);
 }
 
 TEST(TypeTest, TypeInfoObjPreservesUnderlyingIdAndIsThreadSafe)
 {
+    TypeInfoObj<LateRegisteredTypeTestEnum>::Destroy();
     const auto *before = TypeInfoObj<LateRegisteredTypeTestEnum>::Get()->RtInfo();
     ASSERT_NE(before, nullptr);
     EXPECT_FALSE(static_cast<bool>(before->underlyingTypeId));
 
-    const Uuid id         = Uuid::CreateWithSeed(1001u);
-    const Uuid underlying = Uuid::CreateWithSeed(1002u);
-    const auto *after     = TypeInfoObj<LateRegisteredTypeTestEnum>::Get()->Register("LateRegisteredTypeTestEnum", id, underlying);
+    const Uuid  id         = Uuid::CreateWithSeed(1001u);
+    const Uuid  underlying = Uuid::CreateWithSeed(1002u);
+    const auto *after      = TypeInfoObj<LateRegisteredTypeTestEnum>::Get()->Register("LateRegisteredTypeTestEnum", id, underlying);
     EXPECT_EQ(after, before);
     EXPECT_EQ(after->registeredId, id);
     EXPECT_EQ(after->underlyingTypeId, underlying);
     EXPECT_EQ(after->name, "LateRegisteredTypeTestEnum");
+    TypeInfoObj<LateRegisteredTypeTestEnum>::Destroy();
 
+    TypeInfoObj<AlignedTypeTest>::Destroy();
     std::vector<const TypeInfoRT *> results(8, nullptr);
     std::vector<std::thread>        threads;
     threads.reserve(results.size());
@@ -246,4 +253,41 @@ TEST(TypeTest, FixedArrayOptionalAndAssociativeViews)
     EXPECT_EQ(setInfo->containerInfo->associativeView->Count(&tags), 1u);
     EXPECT_EQ(setInfo->containerInfo->associativeView->Find(&tags, &k), nullptr);
     EXPECT_NE(setInfo->containerInfo->associativeView->FindConst(&tags, &k), nullptr);
+}
+
+TEST(TypeTest, Environment64BitKeysAndReentrantFindOrCreate)
+{
+    auto *env = Environment::Get();
+    ASSERT_NE(env, nullptr);
+
+    constexpr uint64_t keyLow  = 0x0000000012345678ULL;
+    constexpr uint64_t keyHigh = 0x0000000112345678ULL;
+    int                valLow  = 11;
+    int                valHigh = 22;
+
+    env->Register(keyLow, &valLow, "TestKeyLow");
+    env->Register(keyHigh, &valHigh, "TestKeyHigh");
+    EXPECT_EQ(env->Find(keyLow), &valLow);
+    EXPECT_EQ(env->Find(keyHigh), &valHigh);
+    EXPECT_EQ(env->UnRegister(keyLow), &valLow);
+    EXPECT_EQ(env->UnRegister(keyHigh), &valHigh);
+    EXPECT_EQ(env->Find(keyLow), nullptr);
+
+    // Reentrant FindOrCreate: outer factory resolves inner singleton through the same Environment.
+    static constexpr uint64_t keyInner = 0xA5A5A5A500000001ULL;
+    static constexpr uint64_t keyOuter = 0xA5A5A5A500000002ULL;
+    static int                innerObj = 7;
+    static int                outerObj = 9;
+    void                     *outer    = env->FindOrCreate(
+        keyOuter,
+        []() -> void * {
+            void *inner = Environment::Get()->FindOrCreate(
+                keyInner, []() -> void * { return &innerObj; }, "ReentrantInner");
+            return inner == &innerObj ? &outerObj : nullptr;
+        },
+        "ReentrantOuter");
+    EXPECT_EQ(outer, &outerObj);
+    EXPECT_EQ(env->Find(keyInner), &innerObj);
+    EXPECT_EQ(env->UnRegister(keyOuter), &outerObj);
+    EXPECT_EQ(env->UnRegister(keyInner), &innerObj);
 }

@@ -748,15 +748,20 @@ namespace {
         std::vector<SequenceEntry> entries{SequenceEntry{}};
         std::vector<SequenceEntry> locked{SequenceEntry{}};
     };
+
+    const auto *sequenceDocEnv = sky::editor::test::AddReflectionEnvironment([] {
+        auto *context = sky::SerializationContext::Get();
+        context->Register<SequenceEntry>("SequenceEntryTest")
+            .Member<&SequenceEntry::label>("label")
+            .Member<&SequenceEntry::numbers>("numbers");
+        context->Register<SequenceDocument>("SequenceDocumentTest")
+            .Member<&SequenceDocument::entries>("entries")
+            .Member<&SequenceDocument::locked>("locked")
+            .Property(sky::CommonPropertyKey::READONLY, sky::Any(true));
+    });
 }
 TEST(ReflectedFormTest, StructSequenceMembersAndNestedListsCommitWholeRootWithoutBorrowingElementHistory)
 {
-    auto *context = sky::SerializationContext::Get();
-    context->Register<SequenceEntry>("SequenceEntryTest")
-        .Member<&SequenceEntry::label>("label").Member<&SequenceEntry::numbers>("numbers");
-    context->Register<SequenceDocument>("SequenceDocumentTest")
-        .Member<&SequenceDocument::entries>("entries")
-        .Member<&SequenceDocument::locked>("locked").Property(sky::CommonPropertyKey::READONLY, sky::Any(true));
     SequenceDocument document;
     ReflectedForm form;
     PropertyEditorRegistry registry;

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <core/logger/Logger.h>
+#include <cstring>
 #include <framework/serialization/ArrayVisitor.h>
 #include <framework/serialization/BinaryArchive.h>
 #include <framework/serialization/SerializationContext.h>
@@ -96,6 +97,47 @@ namespace sky {
             return {};
         }
 
+        bool CanMoveOrCopyAssign(const TypeInfoRT *info)
+        {
+            return info != nullptr &&
+                   (info->moveAssign != nullptr || info->copyAssign != nullptr || info->move != nullptr || info->copy != nullptr ||
+                    (info->staticInfo != nullptr && info->staticInfo->isTrivial && info->staticInfo->size > 0));
+        }
+
+        bool MoveOrCopyAssign(const TypeInfoRT *info, void *src, void *dst)
+        {
+            if (info == nullptr || src == nullptr || dst == nullptr) {
+                return false;
+            }
+            if (info->moveAssign != nullptr) {
+                info->moveAssign(src, dst);
+                return true;
+            }
+            if (info->copyAssign != nullptr) {
+                info->copyAssign(src, dst);
+                return true;
+            }
+            if (info->move != nullptr) {
+                if (info->destructor != nullptr) {
+                    info->destructor(dst);
+                }
+                info->move(src, dst);
+                return true;
+            }
+            if (info->copy != nullptr) {
+                if (info->destructor != nullptr) {
+                    info->destructor(dst);
+                }
+                info->copy(src, dst);
+                return true;
+            }
+            if (info->staticInfo != nullptr && info->staticInfo->isTrivial && info->staticInfo->size > 0) {
+                std::memcpy(dst, src, info->staticInfo->size);
+                return true;
+            }
+            return false;
+        }
+
         size_t MinSerializedBytes(const TypeInfoRT *info)
         {
             if (info == nullptr || info->staticInfo == nullptr) {
@@ -185,13 +227,22 @@ namespace sky {
             if (hasValue == 0) {
                 containerInfo->optionalView->Reset(storage);
             } else {
-                const auto *elemInfo = ResolveTypeInfo(containerInfo->valueTypeInfo, containerInfo->GetValueTypeId());
-                void       *slot     = containerInfo->optionalView->EmplaceDefault(storage);
-                if (slot == nullptr || elemInfo == nullptr) {
+                const auto *elemInfo  = ResolveTypeInfo(containerInfo->valueTypeInfo, containerInfo->GetValueTypeId());
+                Any         candidate = MakeDefaultAny(elemInfo);
+                if (!candidate) {
                     Invalidate();
                     return;
                 }
-                LoadObjectByInfo(slot, elemInfo, depth + 1);
+                LoadObjectByInfo(candidate.Data(), elemInfo, depth + 1);
+                if (!valid || !CanMoveOrCopyAssign(elemInfo)) {
+                    Invalidate();
+                    return;
+                }
+                void *slot = containerInfo->optionalView->EmplaceDefault(storage);
+                if (slot == nullptr || !MoveOrCopyAssign(elemInfo, candidate.Data(), slot)) {
+                    Invalidate();
+                    return;
+                }
             }
         } else if (containerInfo->associativeView != nullptr) {
             auto    *view  = containerInfo->associativeView;
@@ -425,8 +476,8 @@ namespace sky {
 
             if (member.addressFn != nullptr) {
                 LoadObjectByInfo(member.addressFn(ptr), member.info, depth + 1);
-            } else if (member.getterFn != nullptr && member.setterFn != nullptr) {
-                Any value = member.getterFn(ptr);
+            } else if ((member.getterFn != nullptr || member.getterConstFn != nullptr) && member.setterFn != nullptr) {
+                Any value = member.getterFn != nullptr ? member.getterFn(ptr) : member.getterConstFn(ptr);
                 if (!value) {
                     Invalidate();
                     return;
