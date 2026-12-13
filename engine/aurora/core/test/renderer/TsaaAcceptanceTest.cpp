@@ -1190,7 +1190,7 @@ TEST_P(TsaaAcceptance, Performance)
                     record(label, value);
                 }
                 if (temporal)
-                    for (const auto *label : {"scene.tsaa.motion", "scene.tsaa.resolve", "scene.tsaa.depth", "scene.tsaa.reactive.clear"})
+                    for (const auto *label : {"scene.tsaa.motion", "scene.tsaa.resolve", "scene.tsaa.reactive.clear"})
                         EXPECT_TRUE(sums.contains(label)) << label;
                 if (!temporal)
                     EXPECT_TRUE(std::none_of(sums.begin(), sums.end(), [](const auto &item) { return item.first.starts_with("scene.tsaa."); }));

@@ -70,7 +70,7 @@ namespace {
         {
             return Unsupported();
         }
-        std::variant<FrameError, RasterBufferRange> Upload(std::span<const std::byte>, BufferUsageFlags) override
+        std::variant<FrameError, RasterBufferRange> Upload(std::span<const std::byte>, BufferUsageFlags, uint64_t = 0) override
         {
             return Unsupported();
         }
@@ -398,4 +398,74 @@ TEST(PassResourceBindings, InactiveDeclaredBlocksAcceptExplicitDynamicUniforms)
     ParameterFrameContext       context;
     const PassResourceBindings *groups[]{&bindings};
     EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(PassResourceBindings::Apply(context, draw, groups)));
+}
+
+TEST(PassResourceBindings, DirectWholeBlockFastPathMatchesTransactionAndApplySetsHoisting)
+{
+    ShaderReflection reflection;
+    for (const auto *schema :
+         {&shared::GetGlobalBlockReflection(), &shared::GetTextureToScreenPassReflection(), &shared::GetSceneBatchReflection()}) {
+        reflection.resources.insert(reflection.resources.end(), schema->resources.begin(), schema->resources.end());
+        reflection.blocks.insert(reflection.blocks.end(), schema->blocks.begin(), schema->blocks.end());
+    }
+    CounterPtr<ReflectedShader> shader(new ReflectedShader(std::move(reflection)));
+    ASSERT_TRUE(shader->EnableNames()) << shader->error;
+
+    shared::GlobalParams globalValue{{1.5f, 0.016f, 0.f, 0.f}};
+    shared::TextureToScreenParams passValue{};
+    passValue.Misc = {0.25f, 0.5f, 0.75f, 1.f};
+    shared::SceneBatchParams batchValue{.world = RenderIdentityMatrix()};
+
+    // Compare direct whole-block fast path bytes against ShaderParameterTransaction::WriteBlock.
+    ShaderParameterTransaction tx(*shader, 1);
+    ASSERT_TRUE(tx.WriteBlock(Name("gTextureToScreen"), shared::TextureToScreenParams::Schema(), std::as_bytes(std::span{&passValue, 1})));
+    ASSERT_TRUE(tx.WriteResource(Name("gSourceTexture"), ShaderResourceType::SAMPLED_IMAGE, 0));
+    ASSERT_TRUE(tx.WriteResource(Name("gSourceSampler"), ShaderResourceType::SAMPLER, 1));
+    std::shared_ptr<const ShaderParameterPacket> packet;
+    ASSERT_TRUE(tx.Finalize(packet)) << tx.GetError();
+    ASSERT_EQ(packet->uniforms.size(), 1u);
+
+    PassResourceBindings global(shared::GetGlobalBlockReflection());
+    PassResourceBindings pass(shared::GetTextureToScreenPassReflection());
+    PassResourceBindings batch(shared::GetSceneBatchReflection());
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(global.UniformData(shared::GlobalBlockBindings::gGlobal, globalValue)));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(pass.UniformData(Slots::gTextureToScreen, passValue)));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(pass.Image(Slots::gSourceTexture, {1, 1})));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(pass.Sampler(Slots::gSourceSampler, SamplerPtr(new Sampler))));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(batch.UniformData(shared::SceneBatchBindings::gSceneBatch, batchValue)));
+
+    // Full Apply vs hoisted ApplySets(0|1) + ApplySets(2|3) must produce matching bindings and exact encoded uniform bytes.
+    ParameterFrameContext fullCtx;
+    RasterDraw            fullDraw;
+    fullDraw.shader = shader;
+    const PassResourceBindings *allGroups[]{&global, &pass, &batch};
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(PassResourceBindings::Apply(fullCtx, fullDraw, allGroups)));
+    ASSERT_EQ(fullCtx.uploads.size(), 3u);
+    EXPECT_EQ(fullCtx.uploads[1], packet->uniforms.front().bytes);
+
+    ParameterFrameContext hoistedCtx;
+    RasterDraw            hoistedDraw;
+    hoistedDraw.shader = shader;
+    const PassResourceBindings *invariantGroups[]{&global, &pass};
+    const PassResourceBindings *perDrawGroups[]{&batch};
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(
+        PassResourceBindings::ApplySets(hoistedCtx, hoistedDraw.shader, (1u << 0) | (1u << 1), invariantGroups, hoistedDraw.groups)));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(
+        PassResourceBindings::ApplySets(hoistedCtx, hoistedDraw.shader, (1u << 2) | (1u << 3), perDrawGroups, hoistedDraw.groups)));
+    EXPECT_EQ(hoistedCtx.uploads, fullCtx.uploads);
+    EXPECT_EQ(ResolveRasterBindings(hoistedDraw).uniforms.size(), 3u);
+    EXPECT_EQ(ResolveRasterBindings(hoistedDraw).images.size(), 1u);
+    EXPECT_EQ(ResolveRasterBindings(hoistedDraw).samplers.size(), 1u);
+    EXPECT_FALSE(ValidateRasterBindings(hoistedDraw, shader->GetReflection()).has_value());
+
+    // Failure in set 1 (missing sampler) must fail BEFORE uploading set 0 uniform data.
+    PassResourceBindings incompletePass(shared::GetTextureToScreenPassReflection());
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(incompletePass.UniformData(Slots::gTextureToScreen, passValue)));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(incompletePass.Image(Slots::gSourceTexture, {1, 1})));
+    ParameterFrameContext       failCtx;
+    RasterDraw                  failDraw;
+    failDraw.shader = shader;
+    const PassResourceBindings *badGroups[]{&global, &incompletePass, &batch};
+    EXPECT_TRUE(std::holds_alternative<FrameError>(PassResourceBindings::Apply(failCtx, failDraw, badGroups)));
+    EXPECT_TRUE(failCtx.uploads.empty());
 }

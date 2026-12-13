@@ -298,7 +298,12 @@ namespace sky::aurora {
         std::optional<RasterIndirectDraw>  indirect;
         FrameBindingGroups                 groups;
         RasterDepthState                   depth;
+        std::vector<BlendState>            blendStates;
     };
+    inline const BlendState &ResolveDrawBlendState(const RasterDraw &draw, uint32_t colorIndex) noexcept
+    {
+        return colorIndex < draw.blendStates.size() ? draw.blendStates[colorIndex] : draw.blend;
+    }
     // One mip and one array layer; attachment views do not span subresources.
     struct RasterAttachmentView {
         uint32_t mip = 0, layer = 0;
@@ -322,26 +327,49 @@ namespace sky::aurora {
         float                             clear = 1.f;
         RasterAttachmentView              view;
         std::optional<RasterDepthResolve> resolve;
+        bool                              readOnly = false;
     };
     struct RasterColorResolve {
         GraphImageHandle     image;
         RasterAttachmentView view;
     };
+    struct RasterColorAttachment {
+        GraphImageHandle                  image;
+        LoadOp                            load  = LoadOp::CLEAR;
+        StoreOp                           store = StoreOp::STORE;
+        ClearValue                        clear{0.f, 0.f, 0.f, 1.f};
+        RasterAttachmentView              view;
+        std::optional<RasterColorResolve> resolve;
+    };
     struct FrameRasterPass {
-        // A default color handle declares a depth-only pass; depth is then required.
-        GraphImageHandle        color;
-        LoadOp                  load  = LoadOp::CLEAR;
-        StoreOp                 store = StoreOp::STORE;
-        ClearValue              clear{0.f, 0.f, 0.f, 1.f};
-        std::vector<RasterDraw> draws;
-        bool                    sideEffect = false;
+        // Default color + empty colors declares a depth-only pass; colors and legacy color are mutually exclusive.
+        GraphImageHandle                   color;
+        LoadOp                             load  = LoadOp::CLEAR;
+        StoreOp                            store = StoreOp::STORE;
+        ClearValue                         clear{0.f, 0.f, 0.f, 1.f};
+        std::vector<RasterDraw>            draws;
+        bool                               sideEffect = false;
         // Shader reads the loaded color attachment; ordinary LOAD/blending does not request local read.
         bool                                 colorLocalRead = false;
         std::optional<RasterDepthAttachment> depth;
         RasterAttachmentView                 colorView;
         // Resolve preserves its result even when the multisampled color is discarded.
-        std::optional<RasterColorResolve> colorResolve;
-        std::string                       profileLabel;
+        std::optional<RasterColorResolve>  colorResolve;
+        std::string                        profileLabel;
+        std::vector<RasterColorAttachment> colors;
+    };
+    struct ResolvedRasterColors {
+        std::array<RasterColorAttachment, MAX_COLOR_ATTACHMENTS> attachments{};
+        uint32_t                                                 count = 0;
+    };
+    std::variant<FrameError, ResolvedRasterColors> ResolveColorAttachments(const FrameRasterPass &pass) noexcept;
+    struct ClearImagePass {
+        GraphImageHandle image;
+        ImageSubRange    range{0, 1, 0, 1};
+        ClearValue       color{};
+        float            depth      = 1.f;
+        bool             sideEffect = false;
+        std::string      profileLabel;
     };
     struct FrameBufferBinding {
         uint32_t               set = 0, binding = 0;
@@ -392,7 +420,7 @@ namespace sky::aurora {
         std::vector<FrameImageBinding>                images;
         bool                                          sideEffect = false;
     };
-    using FrameGraphPass = std::variant<BufferCopyPass, BufferImageCopyPass, FrameRasterPass, FrameComputePass, FrameCustomPass>;
+    using FrameGraphPass = std::variant<BufferCopyPass, BufferImageCopyPass, FrameRasterPass, FrameComputePass, FrameCustomPass, ClearImagePass>;
 
     struct FrameGraphData {
         std::vector<FrameGraphBuffer>  buffers;
@@ -495,6 +523,11 @@ namespace sky::aurora {
     constexpr uint32_t                                        MAX_BUFFER_INITIAL_RANGES = 256;
     std::variant<FrameError, std::vector<BufferContentRange>> ResolveInitializedBufferContents(const FrameGraphBuffer &) noexcept;
 
+    constexpr uint32_t MAX_GRAPH_BUFFERS = 1024;
+    constexpr uint32_t MAX_GRAPH_IMAGES  = 512;
+    constexpr uint32_t MAX_GRAPH_PASSES  = 2048;
+    constexpr uint32_t MAX_GRAPH_EXPORTS = 512;
+
     // Raw declarations and expanded accesses are charged before culling or content-range merging.
     constexpr uint32_t MAX_FRAME_RESOURCE_DECLARATIONS = 65536;
     constexpr uint32_t MAX_FRAME_ACCESS_WORK           = 65536;
@@ -519,6 +552,6 @@ namespace sky::aurora {
     bool                                                   IsRasterResourceSupported(const ShaderResource &) noexcept;
     std::optional<FrameError>                              ValidateRasterBindings(const RasterDraw &, const ShaderReflection &) noexcept;
     bool                                                   RasterPipelineLess(const RasterDraw &, const RasterDraw &) noexcept;
-    PipelineState                                          RasterPipelineState(const RasterDraw &);
+    PipelineState                                          RasterPipelineState(const RasterDraw &, uint32_t colorAttachmentCount = 1);
 
 } // namespace sky::aurora

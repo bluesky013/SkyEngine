@@ -52,18 +52,23 @@ namespace sky::aurora {
         uint32_t                     indirectDrawCount = 0;
         uint32_t                     indirectStride    = 0;
     };
+    struct MetalColorAttachment {
+        MetalImage *image = nullptr;
+        LoadOp      load  = LoadOp::CLEAR;
+        StoreOp     store = StoreOp::STORE;
+        ClearValue  clear{};
+    };
     struct MetalRasterStep {
-        MetalImage            *color      = nullptr;
-        MetalImage            *depth      = nullptr;
-        LoadOp                 load       = LoadOp::CLEAR;
-        StoreOp                store      = StoreOp::STORE;
-        LoadOp                 depthLoad  = LoadOp::DONT_CARE;
-        StoreOp                depthStore = StoreOp::DONT_CARE;
-        ClearValue             clear;
-        ClearValue             depthClear;
-        Extent2D               extent;
-        MetalRenderingResolves resolves;
-        std::vector<MetalDraw> draws;
+        std::array<MetalColorAttachment, MAX_COLOR_ATTACHMENTS> colors{};
+        uint32_t                                                colorCount    = 0;
+        MetalImage                                             *depth         = nullptr;
+        LoadOp                                                  depthLoad     = LoadOp::DONT_CARE;
+        StoreOp                                                 depthStore    = StoreOp::DONT_CARE;
+        bool                                                    depthReadOnly = false;
+        ClearValue                                              depthClear{};
+        Extent2D                                                extent{};
+        MetalRenderingResolves                                  resolves;
+        std::vector<MetalDraw>                                  draws;
     };
     struct MetalComputeStep {
         CounterPtr<ComputePipeline> pipeline;

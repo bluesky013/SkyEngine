@@ -60,7 +60,7 @@ TEST(ShaderDistribution, RelocatedProductsResolveWithoutSourcesOrCompiler)
     EXPECT_TRUE(owners.contains("second"));
     for (const auto target : targets) {
         EXPECT_EQ(motionVariants[target], (std::set<uint32_t>{0, 1}));
-        for (const char *entry : {"VSMain", "FSResolve", "FSDepth", "FSSharpen", "FSDebug", "FSStatistics"})
+        for (const char *entry : {"VSMain", "FSResolve", "FSSharpen", "FSDebug", "FSStatistics"})
             EXPECT_TRUE(temporalEntries[target].contains(std::string("aurora/pipeline/Tsaa.slang:") + entry));
         for (const char *entry : {"VSMain", "FSMain"})
             EXPECT_TRUE(temporalEntries[target].contains(std::string("aurora/materials/Motion.slang:") + entry));

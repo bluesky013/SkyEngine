@@ -39,7 +39,7 @@ namespace sky::aurora {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT};
         if (descriptor.memory != MemoryType::GPU_ONLY)
             return FrameError{FrameErrorCode::UNSUPPORTED};
-        if (data.buffers.size() >= 256)
+        if (data.buffers.size() >= MAX_GRAPH_BUFFERS)
             return FrameError{FrameErrorCode::OUT_OF_MEMORY};
         if (!id)
             id = FrameGraphIds::Get()->Next();
@@ -63,7 +63,7 @@ namespace sky::aurora {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT};
         if (descriptor.memory != MemoryType::GPU_ONLY || descriptor.usage.TestBit(ImageUsageFlagBit::TRANSIENT))
             return FrameError{FrameErrorCode::UNSUPPORTED};
-        if (data.images.size() >= 256)
+        if (data.images.size() >= MAX_GRAPH_IMAGES)
             return FrameError{FrameErrorCode::OUT_OF_MEMORY};
         if (!id)
             id = FrameGraphIds::Get()->Next();
@@ -122,7 +122,7 @@ namespace sky::aurora {
             }
             return GraphBufferHandle{id, i};
         }
-        if (data.buffers.size() >= 256)
+        if (data.buffers.size() >= MAX_GRAPH_BUFFERS)
             return FrameError{FrameErrorCode::OUT_OF_MEMORY};
         data.buffers.push_back(std::move(buffer));
         return GraphBufferHandle{id, static_cast<uint32_t>(data.buffers.size() - 1)};
@@ -151,7 +151,7 @@ namespace sky::aurora {
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT};
             return GraphImageHandle{id, i};
         }
-        if (data.images.size() >= 256)
+        if (data.images.size() >= MAX_GRAPH_IMAGES)
             return FrameError{FrameErrorCode::OUT_OF_MEMORY};
 #if SKY_ENABLE_RESOURCE_NAME
         image.descriptor.name = InternName(image.descriptor.name);
@@ -162,6 +162,29 @@ namespace sky::aurora {
     FrameOperationResult FrameGraphBuilder::Copy(BufferCopyPass pass) noexcept
     {
         return Add(pass);
+    }
+    bool FrameGraphBuilder::CanExtendTailBufferCopy(GraphBufferHandle source,
+                                                    GraphBufferHandle destination,
+                                                    uint64_t          sourceEnd,
+                                                    uint64_t          destinationEnd) const noexcept
+    {
+        if (sealed || data.passes.empty())
+            return false;
+        const auto *copy = std::get_if<BufferCopyPass>(&data.passes.back());
+        return copy && !copy->sideEffect && copy->source == source && copy->destination == destination &&
+               copy->sourceOffset + copy->size == sourceEnd && copy->destinationOffset + copy->size == destinationEnd;
+    }
+    bool FrameGraphBuilder::TryExtendTailBufferCopy(GraphBufferHandle source,
+                                                    GraphBufferHandle destination,
+                                                    uint64_t          sourceEnd,
+                                                    uint64_t          destinationEnd,
+                                                    uint64_t          deltaSize) noexcept
+    {
+        if (!deltaSize || !CanExtendTailBufferCopy(source, destination, sourceEnd, destinationEnd))
+            return false;
+        auto &copy = std::get<BufferCopyPass>(data.passes.back());
+        copy.size += deltaSize;
+        return true;
     }
     FrameOperationResult FrameGraphBuilder::Copy(BufferImageCopyPass pass) noexcept
     {
@@ -185,6 +208,10 @@ namespace sky::aurora {
     {
         return Add(std::move(pass));
     }
+    FrameOperationResult FrameGraphBuilder::ClearImage(ClearImagePass pass) noexcept
+    {
+        return Add(std::move(pass));
+    }
     FrameOperationResult FrameGraphBuilder::Reset() noexcept
     {
         if (!retired.expired())
@@ -203,7 +230,7 @@ namespace sky::aurora {
     {
         if (sealed)
             return FrameError{FrameErrorCode::INVALID_STATE};
-        if (data.passes.size() >= 1024)
+        if (data.passes.size() >= MAX_GRAPH_PASSES)
             return FrameError{FrameErrorCode::OUT_OF_MEMORY};
         return {};
     }
@@ -218,7 +245,7 @@ namespace sky::aurora {
     {
         if (sealed)
             return FrameError{FrameErrorCode::INVALID_STATE};
-        if (data.exports.size() >= 256)
+        if (data.exports.size() >= MAX_GRAPH_EXPORTS)
             return FrameError{FrameErrorCode::OUT_OF_MEMORY};
 
         data.exports.push_back(output);
@@ -238,7 +265,7 @@ namespace sky::aurora {
             return FrameError{FrameErrorCode::INVALID_STATE};
         if (std::ranges::find(data.imageExports, output) != data.imageExports.end())
             return FrameOperationComplete{};
-        if (data.imageExports.size() >= 256)
+        if (data.imageExports.size() >= MAX_GRAPH_EXPORTS)
             return FrameError{FrameErrorCode::OUT_OF_MEMORY};
 
         data.imageExports.push_back(output);

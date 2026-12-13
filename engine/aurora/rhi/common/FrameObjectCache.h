@@ -92,7 +92,6 @@ namespace sky::aurora {
             : format(format), epoch(epoch), scope(scope), subpass(subpass)
         {
             draw.shader     = source.shader;
-            draw.blend      = source.blend;
             draw.depth      = source.depth;
             draw.attributes = source.attributes;
             for (const auto &stream : source.vertices)
@@ -103,16 +102,22 @@ namespace sky::aurora {
             h          = detail::MixHash64(h, subpass);
             h          = detail::MixHash64(h, reinterpret_cast<uintptr_t>(draw.shader.Get()));
             const uint32_t clampedColors = std::min<uint32_t>(format.numColors, MAX_COLOR_ATTACHMENTS);
-            h                            = detail::MixHash64(h, clampedColors);
-            h                            = detail::MixHash64(h, static_cast<uint64_t>(format.depthStencil));
-            h                            = detail::MixHash64(h, static_cast<uint64_t>(format.sampleCount));
-            h                            = detail::MixHash64(h, format.viewMask);
+            draw.blendStates.reserve(clampedColors);
             for (uint32_t i = 0; i < clampedColors; ++i)
-                h = detail::MixHash64(h, static_cast<uint64_t>(format.colors[i]));
-            h = detail::MixHash64(h, (uint64_t(draw.blend.blendEn) << 0) | (uint64_t(draw.blend.srcColor) << 1) |
-                                         (uint64_t(draw.blend.dstColor) << 9) | (uint64_t(draw.blend.colorBlendOp) << 17) |
-                                         (uint64_t(draw.blend.srcAlpha) << 25) | (uint64_t(draw.blend.dstAlpha) << 33) |
-                                         (uint64_t(draw.blend.alphaBlendOp) << 41) | (uint64_t(draw.blend.writeMask) << 49));
+                draw.blendStates.push_back(ResolveDrawBlendState(source, i));
+            draw.blend = clampedColors ? draw.blendStates[0] : BlendState{};
+            h          = detail::MixHash64(h, clampedColors);
+            h          = detail::MixHash64(h, static_cast<uint64_t>(format.depthStencil));
+            h          = detail::MixHash64(h, static_cast<uint64_t>(format.sampleCount));
+            h          = detail::MixHash64(h, format.viewMask);
+            for (uint32_t i = 0; i < clampedColors; ++i) {
+                h               = detail::MixHash64(h, static_cast<uint64_t>(format.colors[i]));
+                const auto &b   = draw.blendStates[i];
+                h               = detail::MixHash64(h, (uint64_t(b.blendEn) << 0) | (uint64_t(b.srcColor) << 1) |
+                                                           (uint64_t(b.dstColor) << 9) | (uint64_t(b.colorBlendOp) << 17) |
+                                                           (uint64_t(b.srcAlpha) << 25) | (uint64_t(b.dstAlpha) << 33) |
+                                                           (uint64_t(b.alphaBlendOp) << 41) | (uint64_t(b.writeMask) << 49));
+            }
             h = detail::MixHash64(h, (uint64_t(draw.depth.test) << 0) | (uint64_t(draw.depth.write) << 1) |
                                          (uint64_t(draw.depth.compare) << 2));
             h = detail::MixHash64(h, draw.vertices.size());

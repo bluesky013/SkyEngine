@@ -236,14 +236,44 @@ namespace sky::weather {
             return physical ? context.Raster(std::move(pass)) : context.Fullscreen(std::move(pass));
         };
         if (reduced) {
-            for (uint32_t i = 0; i < static_cast<uint32_t>(Composite::END); ++i) {
-                const auto composite = static_cast<Composite>(i);
-                const auto result =
-                    render(Program::INTEGRATE, composite, volumes[i], lowExtent,
-                           composite == Composite::TRANSMITTANCE ? "weather.volume.transmittance" : "weather.volume.scattering", false);
-                if (std::holds_alternative<aurora::FrameError>(result))
-                    return result;
-            }
+            aurora::FrameRasterPass pass;
+            pass.colors       = {aurora::RasterColorAttachment{.image = volumes[static_cast<uint32_t>(Composite::TRANSMITTANCE)],
+                                                               .load  = aurora::LoadOp::CLEAR,
+                                                               .store = aurora::StoreOp::STORE},
+                                 aurora::RasterColorAttachment{.image = volumes[static_cast<uint32_t>(Composite::SCATTERING)],
+                                                               .load  = aurora::LoadOp::CLEAR,
+                                                               .store = aurora::StoreOp::STORE}};
+            pass.profileLabel = "weather.volume.integrate";
+            params.ground.w   = 0.f;
+            aurora::RasterDraw draw;
+            draw.shader  = shaders[static_cast<uint32_t>(Program::INTEGRATE)];
+            draw.command = {3, 1, 0, 0};
+            draw.scissor = {{0, 0}, lowExtent};
+            aurora::PassResourceBindings bindings(shared::GetEnvironmentPassReflection());
+            if (auto result = bindings.UniformData(shared::EnvironmentPassBindings::gEnvironment, params);
+                std::holds_alternative<aurora::FrameError>(result))
+                return result;
+            if (auto result = bindings.Image(shared::EnvironmentPassBindings::gSceneDepth, stage.depth);
+                std::holds_alternative<aurora::FrameError>(result))
+                return result;
+            if (auto result = bindings.Image(shared::EnvironmentPassBindings::gAtmosphereTransmittance, stage.mediumLighting.transmittance);
+                std::holds_alternative<aurora::FrameError>(result))
+                return result;
+            if (auto result = bindings.Image(shared::EnvironmentPassBindings::gEnvironmentCloudOpticalDepth, stage.mediumLighting.cloudOpticalDepth);
+                std::holds_alternative<aurora::FrameError>(result))
+                return result;
+            if (auto result = bindings.Image(shared::EnvironmentPassBindings::gAtmosphereMultipleScattering, stage.mediumLighting.atmosphereIncident);
+                std::holds_alternative<aurora::FrameError>(result))
+                return result;
+            if (auto result = bindings.Image(shared::EnvironmentPassBindings::gCloudScattering, stage.mediumLighting.cloudScattering);
+                std::holds_alternative<aurora::FrameError>(result))
+                return result;
+            const aurora::PassResourceBindings *groups[] = {&bindings};
+            if (auto result = aurora::PassResourceBindings::Apply(context, draw, groups); std::holds_alternative<aurora::FrameError>(result))
+                return result;
+            pass.draws.push_back(std::move(draw));
+            if (auto result = context.Raster(std::move(pass)); std::holds_alternative<aurora::FrameError>(result))
+                return result;
         }
         for (uint32_t i = 0; i < (physical ? static_cast<uint32_t>(Composite::END) : 1u); ++i) {
             const auto composite = static_cast<Composite>(i);

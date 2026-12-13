@@ -1095,3 +1095,84 @@ TEST(FrameFeatureRegistryHardening, ReclaimsRetiredEntriesPastCapacityAndGuardsC
     freshExt.featureCommands.push_back(RegisterSceneExtension{{5000, 11}, {4999, 1}, ext});
     EXPECT_FALSE(registry.Validate(freshExt).has_value());
 }
+
+TEST_F(FrameGraphComposition, SharedLinearUploadCoalescesOver300UploadsAndPreservesStorageAlignment)
+{
+    FrameGraphBuilder builder;
+    FrameComposer     composer(*device, *context, builder, inputs);
+    const uint64_t    storageAlign = std::max<uint64_t>(64u, device->GetCapability().minStorageBufferOffsetAlignment);
+    std::array<std::byte, 48> smallPayload{};
+    std::vector<RasterBufferRange> ranges;
+    ranges.reserve(320);
+    for (uint32_t i = 0; i < 320; ++i) {
+        const BufferUsageFlags usage = (i % 4 == 0)   ? BufferUsageFlagBit::STORAGE
+                                       : (i % 4 == 1) ? BufferUsageFlagBit::VERTEX
+                                       : (i % 4 == 2) ? BufferUsageFlagBit::INDEX
+                                                      : (BufferUsageFlagBit::STORAGE | BufferUsageFlagBit::TRANSFER_SRC);
+        const uint64_t         reqAlign = (i % 8 == 0) ? 128u : 0u;
+        auto                   uploaded = composer.Upload(smallPayload, usage, reqAlign);
+        ASSERT_TRUE(std::holds_alternative<RasterBufferRange>(uploaded)) << i;
+        const auto range = std::get<RasterBufferRange>(uploaded);
+        EXPECT_EQ(range.size, smallPayload.size());
+        if (usage.TestBit(BufferUsageFlagBit::STORAGE))
+            EXPECT_EQ(range.offset % storageAlign, 0u) << i;
+        else
+            EXPECT_EQ(range.offset % 16u, 0u) << i;
+        if (reqAlign)
+            EXPECT_EQ(range.offset % reqAlign, 0u) << i;
+        ranges.push_back(range);
+        if (i == 160) {
+            // Interleaved non-copy pass breaks tail copy coalescing cleanly without corrupting subsequent slices.
+            Image::Descriptor desc;
+            desc.format = PixelFormat::RGBA8_UNORM;
+            desc.extent = {4, 4, 1};
+            desc.usage  = ImageUsageFlagBit::RENDER_TARGET;
+            auto img    = composer.CreateImage(desc);
+            ASSERT_TRUE(std::holds_alternative<GraphImageHandle>(img));
+            ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(
+                composer.ClearImage(ClearImagePass{.image = std::get<GraphImageHandle>(img), .sideEffect = true})));
+        }
+    }
+    // Verify copy-from-upload (TRANSFER_SRC) works and exports cleanly.
+    Buffer::Descriptor dstDesc{smallPayload.size(), BufferUsageFlagBit::TRANSFER_DST | BufferUsageFlagBit::TRANSFER_SRC, MemoryType::GPU_ONLY};
+    auto               dst = composer.CreateBuffer(dstDesc);
+    ASSERT_TRUE(std::holds_alternative<GraphBufferHandle>(dst));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(
+        composer.Copy(BufferCopyPass{ranges.back().buffer, std::get<GraphBufferHandle>(dst), ranges.back().offset, 0, smallPayload.size()})));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(composer.Export(GraphBufferExport{std::get<GraphBufferHandle>(dst), 0, smallPayload.size()})));
+
+    const auto frozen = builder.Freeze();
+    ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const FrozenFrameGraph>>(frozen));
+    const auto &graph = *std::get<std::shared_ptr<const FrozenFrameGraph>>(frozen);
+    // 320 uploads must share very few transient buffers and coalesced copies instead of 320 buffers / 320 copies.
+    EXPECT_LE(graph.GetData().buffers.size(), 8u);
+    EXPECT_LE(graph.GetData().passes.size(), 16u);
+    EXPECT_TRUE(std::holds_alternative<FrameGraphAnalysis>(AnalyzeFrameGraph(graph)));
+}
+
+TEST_F(FrameGraphComposition, ImportPersistentImageHonorsCustomFinalLayoutAndRejectsInvalid)
+{
+    FrameGraphBuilder builder;
+    FrameComposer     composer(*device, *context, builder, inputs);
+    Image::Descriptor desc;
+    desc.format = PixelFormat::RGBA8_UNORM;
+    desc.extent = {4, 4, 1};
+    desc.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::SAMPLED | ImageUsageFlagBit::TRANSFER_SRC;
+    auto created = composer.CreatePersistentImage(desc);
+    ASSERT_TRUE(std::holds_alternative<FramePersistentImage>(created));
+    const auto &persistent = std::get<FramePersistentImage>(created);
+    auto        rejected   = composer.ImportPersistentImage(persistent, ImageLayout::END);
+    ASSERT_TRUE(std::holds_alternative<FrameError>(rejected));
+    EXPECT_EQ(std::get<FrameError>(rejected).code, FrameErrorCode::INVALID_ARGUMENT);
+    auto imported = composer.ImportPersistentImage(persistent, ImageLayout::TRANSFER_SRC);
+    ASSERT_TRUE(std::holds_alternative<FrameImportedImage>(imported));
+    const auto handle = std::get<FrameImportedImage>(imported).image;
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(composer.ClearImage(ClearImagePass{.image = handle})));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(composer.Export(handle)));
+    const auto frozen = builder.Freeze();
+    ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const FrozenFrameGraph>>(frozen));
+    const auto &graph = *std::get<std::shared_ptr<const FrozenFrameGraph>>(frozen);
+    ASSERT_EQ(graph.GetData().images.size(), 1u);
+    EXPECT_EQ(graph.GetData().images[0].final.At(0), ImageLayout::TRANSFER_SRC);
+    EXPECT_TRUE(std::holds_alternative<FrameGraphAnalysis>(AnalyzeFrameGraph(graph)));
+}

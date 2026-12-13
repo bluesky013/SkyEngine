@@ -133,7 +133,8 @@ namespace sky::particle {
         pass.color        = stage.color;
         pass.load         = aurora::LoadOp::LOAD;
         pass.store        = aurora::StoreOp::STORE;
-        pass.depth        = aurora::RasterDepthAttachment{stage.depth, aurora::LoadOp::LOAD, aurora::StoreOp::STORE, 1.f};
+        pass.depth        = aurora::RasterDepthAttachment{
+            .image = stage.depth, .load = aurora::LoadOp::LOAD, .store = aurora::StoreOp::STORE, .clear = 1.f, .readOnly = true};
 
         aurora::FrameRasterPass response;
         response.color        = stage.temporalResponse;

@@ -38,7 +38,7 @@ namespace sky::aurora {
         uint32_t resourceDescriptors = 1024;
         uint32_t samplerDescriptors  = 128;
         uint32_t descriptorSets      = 256;
-        uint32_t renderTargets       = 128;
+        uint32_t renderTargets       = 256;
         uint64_t storageBytes        = 4 * 1024 * 1024;
     };
     enum class FrameBufferKind : uint8_t { STAGING, UNIFORM, STORAGE, END };
@@ -57,7 +57,7 @@ namespace sky::aurora {
         uint64_t              deviceEpoch          = 1;
         uint32_t              maxRecordingsPerSlot = 256;
         FrameAllocationLimits allocations;
-        uint32_t              trackedResources         = 1024;
+        uint32_t              trackedResources         = 2048;
         uint32_t              trackedImageSubresources = MAX_FRAME_IMAGE_SUBRESOURCES;
         bool                  gpuProfiling             = false;
     };

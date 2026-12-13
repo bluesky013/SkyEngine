@@ -36,10 +36,17 @@ namespace sky::aurora {
     std::shared_ptr<const UniformUploadPlan>
     Shader::GetUniformPlan(uint32_t set, uint32_t binding, const ShaderCpuSchema &cpu, std::string &error) const
     {
+        return GetUniformPlan(set, binding, cpu, 0, error);
+    }
+
+    std::shared_ptr<const UniformUploadPlan>
+    Shader::GetUniformPlan(uint32_t set, uint32_t binding, const ShaderCpuSchema &cpu, uint64_t cpuFingerprint, std::string &error) const
+    {
+        const uint64_t  fingerprint = cpuFingerprint ? cpuFingerprint : ShaderCpuSchemaFingerprint(cpu);
         std::lock_guard lock(uniformPlanMutex);
-        const auto      key = std::tuple{set, binding, ShaderCpuSchemaFingerprint(cpu)};
-        if (const auto found = uniformPlans.find(key); found != uniformPlans.end())
-            return found->second;
+        for (const auto &entry : uniformPlans)
+            if (entry.set == set && entry.binding == binding && entry.fingerprint == fingerprint)
+                return entry.plan;
         const auto &blocks = GetReflection().blocks;
         const auto  block  = std::find_if(blocks.begin(), blocks.end(), [&](const auto &item) { return item.set == set && item.binding == binding; });
         if (block == blocks.end()) {
@@ -50,7 +57,7 @@ namespace sky::aurora {
         if (!BuildUniformUploadPlan(cpu, *block, parameters.generation, plan, error))
             return {};
         auto result = std::make_shared<const UniformUploadPlan>(std::move(plan));
-        uniformPlans.emplace(key, result);
+        uniformPlans.push_back({set, binding, fingerprint, result});
         return result;
     }
 

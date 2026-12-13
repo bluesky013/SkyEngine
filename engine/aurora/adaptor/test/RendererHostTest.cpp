@@ -1166,7 +1166,7 @@ namespace {
         {
             return SamplerPtr(new Sampler);
         }
-        std::variant<FrameError, RasterBufferRange> Upload(std::span<const std::byte> bytes, BufferUsageFlags usage) override
+        std::variant<FrameError, RasterBufferRange> Upload(std::span<const std::byte> bytes, BufferUsageFlags usage, uint64_t = 0) override
         {
             if (usage.TestBit(BufferUsageFlagBit::VERTEX)) {
                 vertices.resize(bytes.size() / sizeof(RenderUiVertex));
@@ -1197,6 +1197,10 @@ namespace {
             return FrameError{FrameErrorCode::UNSUPPORTED};
         }
         FrameOperationResult Custom(FrameCustomPass) override
+        {
+            return FrameError{FrameErrorCode::UNSUPPORTED};
+        }
+        FrameOperationResult ClearImage(ClearImagePass) override
         {
             return FrameError{FrameErrorCode::UNSUPPORTED};
         }

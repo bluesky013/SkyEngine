@@ -22,26 +22,6 @@ float LinearDepthFromRaw(int2 p, float d, float4 zRow, float4 wRow)
     float z = abs(dot(zRow, clip)/w);
     return isfinite(z) && z > 0 ? z : -1;
 }
-int2 SurfaceRaw(int2 base, out float chosenRaw)
-{
-    bool reverse = gTsaa.temporal.x > .5;
-    int2 chosen = Limit(base);
-    chosenRaw = gDepth.Load(int3(chosen,0));
-    bool hasGeometry = false;
-    float best = reverse ? -1.0 : 2.0;
-    for (int y=-1; y<=1; ++y) for (int x=-1; x<=1; ++x) {
-        int2 p = Limit(base+int2(x,y));
-        float d = gDepth.Load(int3(p,0));
-        if (!IsValidRawDepth(d) || IsBackgroundDepth(d)) continue;
-        if (!hasGeometry || (reverse ? d > best : d < best)) {
-            hasGeometry = true;
-            best = d;
-            chosen = p;
-            chosenRaw = d;
-        }
-    }
-    return chosen;
-}
 float4 MotionAt(int2 p, float z, float2 outputUv)
 {
     if (z < 0) return 0;
@@ -78,7 +58,7 @@ float3 ReasonColor(uint reason)
     if (reason==TSAA_REASON_REACTIVE) return float3(1,.5,0);
     return 1;
 }
-float4 Resolve(float4 position, uint outputMode)
+float4 Resolve(float4 position, uint outputMode, out float outDepth)
 {
     float2 extent = gTsaa.extentJitter.xy;
     int2 maxPixel = int2(extent) - 1;
@@ -134,6 +114,7 @@ float4 Resolve(float4 position, uint outputMode)
     float4 zRow = mul(gTsaa.view[2], gTsaa.inverseViewProjection);
     float4 wRow = gTsaa.inverseViewProjection[3];
     float surfaceZ = LinearDepthFromRaw(surface, surfaceRaw, zRow, wRow);
+    outDepth = validCurrent ? surfaceZ : -1.0;
     float2 uv = position.xy / extent;
     float4 motion = MotionAt(surface, surfaceZ, uv);
     // Compute pixel-space history position directly to avoid non-POT uv*extent rounding drift.
@@ -238,23 +219,18 @@ float4 Resolve(float4 position, uint outputMode)
     }
     return float4(color,1);
 }
-float4 FSResolve(float4 p : SV_Position) : SV_Target { return Resolve(p,0); }
-float4 FSDebug(float4 p : SV_Position) : SV_Target { return Resolve(p,1); }
-float4 FSStatistics(float4 p : SV_Position) : SV_Target { return Resolve(p,2); }
-float FSDepth(float4 p : SV_Position) : SV_Target
+struct FSResolveOut {
+    float4 color : SV_Target0;
+    float  depth : SV_Target1;
+};
+FSResolveOut FSResolve(float4 p : SV_Position)
 {
-    float2 center=p.xy+gTsaa.extentJitter.zw;
-    int2 base=int2(floor(center));
-    for (int y=-1;y<=1;++y) for (int x=-1;x<=1;++x) {
-        int2 sample=Limit(base+int2(x,y));
-        if (!all(isfinite(gCurrent.Load(int3(sample,0)).rgb)) || !isfinite(gReactive.Load(int3(sample,0)).r)) return -1;
-    }
-    float chosenRaw = 0;
-    int2 surface = SurfaceRaw(base, chosenRaw);
-    float4 zRow = mul(gTsaa.view[2], gTsaa.inverseViewProjection);
-    float4 wRow = gTsaa.inverseViewProjection[3];
-    return LinearDepthFromRaw(surface, chosenRaw, zRow, wRow);
+    FSResolveOut result;
+    result.color = Resolve(p, 0, result.depth);
+    return result;
 }
+float4 FSDebug(float4 p : SV_Position) : SV_Target { float d; return Resolve(p, 1, d); }
+float4 FSStatistics(float4 p : SV_Position) : SV_Target { float d; return Resolve(p, 2, d); }
 float4 FSSharpen(float4 p : SV_Position) : SV_Target
 {
     int2 q=int2(p.xy);

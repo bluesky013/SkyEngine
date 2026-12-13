@@ -483,7 +483,7 @@ namespace {
         {
             return Unsupported();
         }
-        std::variant<FrameError, RasterBufferRange> Upload(std::span<const std::byte>, BufferUsageFlags) override
+        std::variant<FrameError, RasterBufferRange> Upload(std::span<const std::byte>, BufferUsageFlags, uint64_t = 0) override
         {
             return Unsupported();
         }
@@ -517,6 +517,11 @@ namespace {
         {
             return Unsupported();
         }
+        FrameOperationResult ClearImage(ClearImagePass pass) override
+        {
+            clears.push_back(std::move(pass));
+            return FrameOperationComplete{};
+        }
         FrameOperationResult Export(GraphBufferExport) override
         {
             return Unsupported();
@@ -546,6 +551,7 @@ namespace {
         FrameRenderTarget              target;
         std::vector<Image::Descriptor> images;
         std::vector<FrameRasterPass>   passes;
+        std::vector<ClearImagePass>    clears;
         std::vector<std::string>       shaderRequests;
         ShaderVariant                  pipelineValues;
     };
@@ -700,49 +706,54 @@ TEST(SceneViewSettingsTest, StageConsumesOnlyItsOutputPayloadAndSharesOpaqueAtta
     PreparedViewData view;
     view.view.output = {0, 1};
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(feature->BuildView(context, view)));
-    ASSERT_EQ(context.passes.size(), 6u);
-    ASSERT_TRUE(context.passes[4].depth);
+    ASSERT_EQ(context.clears.size(), 4u);
+    ASSERT_EQ(context.passes.size(), 2u);
+    ASSERT_TRUE(context.passes.front().depth);
     EXPECT_TRUE(context.target.exportRequested);
     EXPECT_EQ(extension->calls, 1u);
     EXPECT_EQ(extension->bytes, std::vector<uint8_t>{2});
-    EXPECT_EQ(extension->color, context.passes[4].color);
-    EXPECT_EQ(extension->depth, context.passes[4].depth->image);
-    EXPECT_EQ(extension->lighting.transmittance, context.passes.front().color);
-    EXPECT_EQ(extension->lighting.cloudOpticalDepth, context.passes[2].color);
-    EXPECT_EQ(extension->lighting.atmosphereIncident, context.passes[1].color);
-    EXPECT_EQ(extension->lighting.cloudScattering, context.passes[3].color);
+    EXPECT_EQ(extension->color, context.passes.front().color);
+    EXPECT_EQ(extension->depth, context.passes.front().depth->image);
+    EXPECT_EQ(extension->lighting.transmittance, context.clears[0].image);
+    EXPECT_EQ(extension->lighting.cloudOpticalDepth, context.clears[2].image);
+    EXPECT_EQ(extension->lighting.atmosphereIncident, context.clears[1].image);
+    EXPECT_EQ(extension->lighting.cloudScattering, context.clears[3].image);
     ASSERT_EQ(context.images.size(), 5u);
     EXPECT_EQ(context.images.front().format, PixelFormat::RGBA16_SFLOAT);
     EXPECT_EQ(context.images.front().extent.width, 1u);
     EXPECT_EQ(context.images.front().extent.height, 1u);
-    for (float value : context.passes.front().clear.color.float32)
+    for (float value : context.clears[0].color.color.float32)
         EXPECT_FLOAT_EQ(value, 0.f);
     EXPECT_EQ(context.images[1].format, PixelFormat::RGBA16_SFLOAT);
     EXPECT_EQ(context.images[1].extent.width, 1u);
     EXPECT_EQ(context.images[1].extent.height, 1u);
-    for (float value : context.passes[1].clear.color.float32)
+    for (float value : context.clears[1].color.color.float32)
         EXPECT_FLOAT_EQ(value, 0.f);
     EXPECT_EQ(context.images[2].format, PixelFormat::RGBA16_SFLOAT);
     EXPECT_EQ(context.images[2].extent.width, 1u);
     EXPECT_EQ(context.images[2].extent.height, 1u);
     for (size_t i = 0; i < 4; ++i)
-        EXPECT_FLOAT_EQ(context.passes[2].clear.color.float32[i], i % 2 ? -1.f : 0.f);
+        EXPECT_FLOAT_EQ(context.clears[2].color.color.float32[i], i % 2 ? -1.f : 0.f);
     EXPECT_EQ(context.images[3].format, PixelFormat::RGBA16_SFLOAT);
     EXPECT_EQ(context.images[3].extent.width, 1u);
     EXPECT_EQ(context.images[3].extent.height, 1u);
-    for (float value : context.passes[3].clear.color.float32)
+    for (float value : context.clears[3].color.color.float32)
         EXPECT_FLOAT_EQ(value, 0.f);
     EXPECT_EQ(context.passes.back().load, LoadOp::LOAD);
     EXPECT_EQ(context.passes.back().depth->load, LoadOp::LOAD);
     extension->clearColor = true;
     context.passes.clear();
+    context.clears.clear();
     EXPECT_TRUE(std::holds_alternative<FrameError>(feature->BuildView(context, view)));
-    EXPECT_EQ(context.passes.size(), 5u);
+    EXPECT_EQ(context.clears.size(), 4u);
+    EXPECT_EQ(context.passes.size(), 1u);
     extension->clearColor = false;
     extension->fail       = true;
     context.passes.clear();
+    context.clears.clear();
     EXPECT_TRUE(std::holds_alternative<FrameError>(feature->BuildView(context, view)));
-    EXPECT_EQ(context.passes.size(), 5u);
+    EXPECT_EQ(context.clears.size(), 4u);
+    EXPECT_EQ(context.passes.size(), 1u);
 }
 
 TEST(SceneViewSettingsTest, MediumIsPerOutputAndSampledDepthIsExplicit)

@@ -64,6 +64,9 @@ namespace sky::aurora {
                     } else if (const auto *copy = std::get_if<BufferCopyPass>(&passes[pass]); copy && !copy->profileLabel.empty()) {
                         profile.intervals.push_back({pass, copy->profileLabel, 0});
                         plan.encoder->profilePasses.push_back(pass);
+                    } else if (const auto *clear = std::get_if<ClearImagePass>(&passes[pass]); clear && !clear->profileLabel.empty()) {
+                        profile.intervals.push_back({pass, clear->profileLabel, 0});
+                        plan.encoder->profilePasses.push_back(pass);
                     }
                 }
                 const uint64_t bufferWidth    = uint64_t(slot.capacity) * sizeof(uint64_t);

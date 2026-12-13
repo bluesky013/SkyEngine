@@ -17,7 +17,8 @@ namespace sky::aurora {
         FrameOperationResult UniformData(ShaderUniformSlot<T> slot, const T &value, ShaderResourceType type = ShaderResourceType::UNIFORM_BUFFER)
         {
             static_assert(std::is_standard_layout_v<T> && std::is_trivially_copyable_v<T>);
-            return UniformData(slot, T::Schema(), std::as_bytes(std::span{&value, 1}), type);
+            static const uint64_t kFingerprint = ShaderCpuSchemaFingerprint(T::Schema());
+            return UniformDataStatic(slot, T::Schema(), kFingerprint, std::as_bytes(std::span{&value, 1}), type);
         }
         FrameOperationResult Data(Name name, const ShaderDataValue &value);
         FrameOperationResult Image(Name name, GraphImageHandle image, RasterImageView view = {});
@@ -31,6 +32,12 @@ namespace sky::aurora {
         FrameOperationResult Storage(ShaderResourceSlot<ShaderResourceType::STORAGE_BUFFER> slot, RasterBufferRange range);
         // Validate all groups before replacing the draw's bindings; unused declarations need no value.
         static FrameOperationResult Apply(FrameGraphServices &context, RasterDraw &draw, std::span<const PassResourceBindings *const> groups);
+        // Materializes only descriptor sets selected by setMask; unselected slots in out remain unchanged.
+        static FrameOperationResult ApplySets(FrameGraphServices                          &context,
+                                              const ShaderPtr                             &shader,
+                                              uint32_t                                     setMask,
+                                              std::span<const PassResourceBindings *const> groups,
+                                              FrameBindingGroups                          &out);
 
     private:
         struct UniformValue {
@@ -38,10 +45,16 @@ namespace sky::aurora {
             ShaderResourceType   type;
         };
         struct CpuUniformValue {
-            uint32_t               set = 0, binding = 0;
-            ShaderResourceType     type = ShaderResourceType::UNIFORM_BUFFER;
-            ShaderCpuSchema        schema;
-            std::vector<std::byte> bytes;
+            uint32_t                set = 0, binding = 0;
+            ShaderResourceType      type              = ShaderResourceType::UNIFORM_BUFFER;
+            const ShaderCpuSchema  *borrowedSchema    = nullptr;
+            uint64_t                schemaFingerprint = 0;
+            ShaderCpuSchema         ownedSchema;
+            std::vector<std::byte>  bytes;
+            const ShaderCpuSchema &Schema() const noexcept
+            {
+                return borrowedSchema ? *borrowedSchema : ownedSchema;
+            }
         };
         struct NamedImageValue {
             Name             name;
@@ -52,7 +65,16 @@ namespace sky::aurora {
             Name       name;
             SamplerPtr sampler;
         };
-        static FrameOperationResult       ApplyTransaction(FrameGraphServices &, RasterDraw &, std::span<const PassResourceBindings *const>);
+        FrameOperationResult UniformDataStatic(ShaderResourceSlot<ShaderResourceType::UNIFORM_BUFFER> slot,
+                                               const ShaderCpuSchema                                 &cpu,
+                                               uint64_t                                               fingerprint,
+                                               std::span<const std::byte>                             bytes,
+                                               ShaderResourceType                                     type);
+        static FrameOperationResult ApplyTransaction(FrameGraphServices &,
+                                                     const ShaderPtr &,
+                                                     uint32_t,
+                                                     std::span<const PassResourceBindings *const>,
+                                                     FrameBindingGroups &);
         FrameOperationResult              Fail(FrameError error) const;
         std::optional<FrameError>         Check(uint32_t set, uint32_t binding, ShaderResourceType type) const;
         const ShaderReflection           &schema;

@@ -165,16 +165,16 @@ namespace sky::aurora {
     inline MTLColorWriteMask ToMetalWriteMask(uint8_t writeMask)
     {
         MTLColorWriteMask mask = MTLColorWriteMaskNone;
-        if (writeMask & 0x08) {
+        if (writeMask & 0x01) {
             mask |= MTLColorWriteMaskRed;
         }
-        if (writeMask & 0x04) {
+        if (writeMask & 0x02) {
             mask |= MTLColorWriteMaskGreen;
         }
-        if (writeMask & 0x02) {
+        if (writeMask & 0x04) {
             mask |= MTLColorWriteMaskBlue;
         }
-        if (writeMask & 0x01) {
+        if (writeMask & 0x08) {
             mask |= MTLColorWriteMaskAlpha;
         }
         return mask;

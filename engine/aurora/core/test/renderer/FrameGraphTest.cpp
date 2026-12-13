@@ -742,7 +742,7 @@ TEST(FrameBuildLifetime, ImageExportDeduplicatesFullHandlesBeforeBudgetButAfterS
     descriptor.format = PixelFormat::RGBA8_UNORM;
     descriptor.usage  = ImageUsageFlagBit::RENDER_TARGET;
     GraphImageHandle first;
-    for (uint32_t i = 0; i < 256; ++i) {
+    for (uint32_t i = 0; i < MAX_GRAPH_EXPORTS; ++i) {
         const auto created = builder.CreateTransient(descriptor);
         ASSERT_TRUE(std::holds_alternative<GraphImageHandle>(created));
         const auto handle = std::get<GraphImageHandle>(created);
@@ -759,7 +759,7 @@ TEST(FrameBuildLifetime, ImageExportDeduplicatesFullHandlesBeforeBudgetButAfterS
     const auto frozen = builder.Freeze();
     ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const FrozenFrameGraph>>(frozen));
     const auto &graph = std::get<std::shared_ptr<const FrozenFrameGraph>>(frozen);
-    EXPECT_EQ(graph->GetData().imageExports.size(), 256u);
+    EXPECT_EQ(graph->GetData().imageExports.size(), MAX_GRAPH_EXPORTS);
     const auto sealed = builder.Export(first);
     ASSERT_TRUE(std::holds_alternative<FrameError>(sealed));
     EXPECT_EQ(std::get<FrameError>(sealed).code, FrameErrorCode::INVALID_STATE);

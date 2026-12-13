@@ -25,18 +25,19 @@ namespace sky::aurora {
         }
     };
     struct VulkanRenderingInheritance {
-        VkFormat              colorFormat = VK_FORMAT_UNDEFINED;
-        VkSampleCountFlagBits samples     = VK_SAMPLE_COUNT_1_BIT;
-        uint32_t              viewMask    = 0;
-        VkFormat              depthFormat = VK_FORMAT_UNDEFINED;
+        std::array<VkFormat, MAX_COLOR_ATTACHMENTS> colorFormats{};
+        uint32_t                                    colorAttachmentCount = 0;
+        VkSampleCountFlagBits                       samples              = VK_SAMPLE_COUNT_1_BIT;
+        uint32_t                                    viewMask             = 0;
+        VkFormat                                    depthFormat          = VK_FORMAT_UNDEFINED;
 
         // The native view borrows this immutable plan's format storage.
         VkCommandBufferInheritanceRenderingInfo GetInfo() const & noexcept
         {
             VkCommandBufferInheritanceRenderingInfo info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO};
             info.viewMask                = viewMask;
-            info.colorAttachmentCount    = colorFormat == VK_FORMAT_UNDEFINED ? 0 : 1;
-            info.pColorAttachmentFormats = info.colorAttachmentCount ? &colorFormat : nullptr;
+            info.colorAttachmentCount    = colorAttachmentCount;
+            info.pColorAttachmentFormats = colorAttachmentCount ? colorFormats.data() : nullptr;
             info.rasterizationSamples    = samples;
             info.depthAttachmentFormat   = depthFormat;
             return info;

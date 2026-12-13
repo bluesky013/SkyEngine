@@ -92,4 +92,32 @@ namespace sky::aurora {
             return *error;
         return std::move(staged.groups[set]);
     }
+
+    std::variant<FrameError, FrameBindingGroupUse>
+    FrameGraphServices::InternBindingGroup(ShaderPtr shader, uint32_t set, RasterBindingDraft resources)
+    {
+        const auto invalid = [](const char *message) { return FrameError{FrameErrorCode::INVALID_ARGUMENT, message}; };
+        if (!shader || set >= MAX_SHADER_SETS)
+            return invalid("Binding group requires a shader and valid set");
+        if (resources.uniforms.size() > 32 || resources.storage.size() > 32 || resources.images.size() > 32 || resources.samplers.size() > 32)
+            return invalid("Parameter resource count exceeds the group binding limit");
+        const auto wrongSet = [&](const auto &values) { return std::ranges::any_of(values, [&](const auto &value) { return value.set != set; }); };
+        if (wrongSet(resources.uniforms) || wrongSet(resources.storage) || wrongSet(resources.images) || wrongSet(resources.samplers))
+            return invalid("Parameter resources contain another logical set");
+        const auto validBuffer = [](const RasterUniformBinding &value) {
+            return value.range.buffer.graph && value.range.buffer.index != UINT32_MAX && value.range.size &&
+                   value.range.offset <= UINT64_MAX - value.range.size && value.dynamicOffset <= UINT64_MAX - value.range.offset - value.range.size;
+        };
+        const auto *device = shader->GetDevice();
+        if (!std::ranges::all_of(resources.uniforms, validBuffer) || !std::ranges::all_of(resources.storage, validBuffer) ||
+            std::ranges::any_of(resources.images, [](const auto &value) { return !value.image.graph || value.image.index == UINT32_MAX; }) ||
+            std::ranges::any_of(resources.samplers, [&](const auto &value) { return !value.sampler || (device && value.sampler->GetDevice() != device); }))
+            return invalid("Parameter resources contain an invalid range, handle or sampler owner");
+        RasterDraw staged;
+        staged.shader = std::move(shader);
+        auto bound    = SetRasterBindings(staged, std::move(resources));
+        if (const auto *error = std::get_if<FrameError>(&bound))
+            return *error;
+        return std::move(staged.groups[set]);
+    }
 } // namespace sky::aurora

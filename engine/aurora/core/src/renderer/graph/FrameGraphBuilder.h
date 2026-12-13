@@ -32,12 +32,22 @@ namespace sky::aurora {
         std::variant<FrameError, GraphBufferHandle> CreateTransient(Buffer::Descriptor descriptor) noexcept;
         std::variant<FrameError, GraphImageHandle>  CreateTransient(Image::Descriptor descriptor) noexcept;
         FrameOperationResult                        Copy(BufferCopyPass pass) noexcept;
+        bool                                        CanExtendTailBufferCopy(GraphBufferHandle source,
+                                                                            GraphBufferHandle destination,
+                                                                            uint64_t          sourceEnd,
+                                                                            uint64_t          destinationEnd) const noexcept;
+        bool                                        TryExtendTailBufferCopy(GraphBufferHandle source,
+                                                                            GraphBufferHandle destination,
+                                                                            uint64_t          sourceEnd,
+                                                                            uint64_t          destinationEnd,
+                                                                            uint64_t          deltaSize) noexcept;
         FrameOperationResult                        Copy(BufferImageCopyPass pass) noexcept;
         FrameOperationResult                        Raster(FrameRasterPass pass) noexcept;
         FrameOperationResult                        Fullscreen(FrameRasterPass pass) noexcept;
         // Compute/Custom declarations are validated by Compile; keep buffer/image order stable.
         FrameOperationResult                                              Compute(FrameComputePass pass) noexcept;
         FrameOperationResult                                              Custom(FrameCustomPass pass) noexcept;
+        FrameOperationResult                                              ClearImage(ClearImagePass pass) noexcept;
         FrameOperationResult                                              Reset() noexcept;
         FrameOperationResult                                              Export(GraphBufferExport output) noexcept;
         FrameOperationResult                                              Export(GraphImageHandle output) noexcept;

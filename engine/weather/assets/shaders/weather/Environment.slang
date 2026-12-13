@@ -140,14 +140,21 @@ float EnvironmentDepthGuide(EnvironmentRay ray, MediumParameters medium)
     // Negative guides distinguish unobstructed sky and planet; geometry retains world-space distance.
     return ray.background ? (EnvironmentHitsPlanet(ray, medium) ? -2.0 : -1.0) : length(ray.endpoint - ray.origin);
 }
-float4 FSIntegrate(float4 position : SV_Position) : SV_Target
+struct FSIntegrateOut {
+    float4 transmittance : SV_Target0;
+    float4 scattering    : SV_Target1;
+};
+FSIntegrateOut FSIntegrate(float4 position : SV_Position)
 {
     MediumParameters medium         = DecodeMediumParameters(gEnvironment.volume);
     float2           samplePosition = floor(position.xy / gEnvironment.reconstruction.xy) + 0.5;
     EnvironmentRay   ray            = EnvironmentViewRay(samplePosition, medium);
-    bool             scattering     = gEnvironment.ground.w >= 0.5;
-    MediumTransport  transport      = IntegrateMedium(medium, ray.origin, ray.endpoint, scattering);
-    return float4(scattering ? transport.scattering : transport.transmittance, EnvironmentDepthGuide(ray, medium));
+    MediumTransport  transport      = IntegrateMedium(medium, ray.origin, ray.endpoint, true);
+    float            guide          = EnvironmentDepthGuide(ray, medium);
+    FSIntegrateOut   result;
+    result.transmittance = float4(transport.transmittance, guide);
+    result.scattering    = float4(transport.scattering, guide);
+    return result;
 }
 float EnvironmentGuideAtDepth(float2 position, float depth, float3 origin)
 {

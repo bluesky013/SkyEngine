@@ -6,6 +6,7 @@
 #include <common/FrameTransientPool.h>
 
 #include "VulkanDeviceCapabilities.h"
+#include "rdg/VulkanFramebufferCache.h"
 #include "rdg/VulkanRenderPassCache.h"
 #include <VulkanCommandPool.h>
 #include <VulkanConversion.h>
@@ -25,8 +26,17 @@ static const char *PORTABILITY_SUBSET_EXTENSION = "VK_KHR_portability_subset";
 
 namespace sky::aurora {
 
-    VulkanDevice::VulkanDevice(VulkanInstance &inst) : renderPassCache(std::make_unique<VulkanRenderPassCache>(*this)), instance(inst)
+    VulkanDevice::VulkanDevice(VulkanInstance &inst)
+        : renderPassCache(std::make_unique<VulkanRenderPassCache>(*this)),
+          framebufferCache(std::make_unique<VulkanFramebufferCache>(*this)),
+          instance(inst)
     {
+    }
+
+    void VulkanDevice::InvalidateImageFramebuffers(uint64_t imageId) noexcept
+    {
+        if (framebufferCache)
+            framebufferCache->InvalidateImage(imageId);
     }
 
     VulkanDevice::~VulkanDevice()
@@ -34,8 +44,11 @@ namespace sky::aurora {
         WaitIdle();
         pipelineCache.Clear();
         computePipelineCache.Clear();
-        renderPassCache.reset();
+        if (framebufferCache)
+            framebufferCache->Clear();
         transientPool.reset();
+        framebufferCache.reset();
+        renderPassCache.reset();
         for (auto &q : queues) {
             q.reset();
         }

@@ -188,7 +188,7 @@ namespace sky::aurora {
                                                const FrameGraphData                &data,
                                                const FrameResourceBindings         &bindings,
                                                const FrameRasterPass               &raster,
-                                               PixelFormat                          colorFormat,
+                                               const ResolvedRasterColors          &colors,
                                                SampleCount                          samples,
                                                bool                                 hasDepth,
                                                PixelFormat                          depthFormat,
@@ -232,12 +232,13 @@ namespace sky::aurora {
                     draw.indirectStride    = std::get<IndirectArgumentLayout>(layout).stride;
                 }
 
-                PipelineState    state = RasterPipelineState(source);
+                PipelineState    state = RasterPipelineState(source, colors.count);
+                if (raster.depth && raster.depth->readOnly)
+                    state.depthStencil.depthWrite = false;
                 AttachmentFormat format;
-                format.colors[0] = colorFormat;
-                format.numColors = colorFormat == PixelFormat::UNDEFINED ? 0 : 1;
-                if (!format.numColors)
-                    state.blendStates.clear();
+                format.numColors = colors.count;
+                for (uint32_t i = 0; i < colors.count; ++i)
+                    format.colors[i] = data.images[colors.attachments[i].image.index].descriptor.format;
                 format.sampleCount  = samples;
                 format.depthStencil = hasDepth ? depthFormat : PixelFormat::UNDEFINED;
                 GraphicsPipeline::Descriptor pipelineDesc{&state, source.shader.Get(), format};
@@ -331,31 +332,74 @@ namespace sky::aurora {
 
                 return {};
             }
+            std::optional<FrameError> Compile(const ClearImagePass &clear)
+            {
+                auto       *image   = static_cast<MetalImage *>(bindings.images[clear.image.index].Get());
+                const auto &desc    = data.images[clear.image.index].descriptor;
+                const bool  isDepth = desc.format == PixelFormat::D32;
+                if (isDepth ? !desc.usage.TestBit(ImageUsageFlagBit::DEPTH_STENCIL) : !desc.usage.TestBit(ImageUsageFlagBit::RENDER_TARGET))
+                    return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal clear target lacks required attachment usage");
+                for (uint32_t layer = clear.range.baseLayer; layer < clear.range.baseLayer + clear.range.layers; ++layer) {
+                    for (uint32_t mip = clear.range.baseLevel; mip < clear.range.baseLevel + clear.range.levels; ++mip) {
+                        auto *view = (mip || layer || desc.mipLevels > 1 || desc.arrayLayers > 1)
+                                         ? MakeView(image, mip, 1, layer, 1, plan.views)
+                                         : image;
+                        if (!view)
+                            return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal clear view creation failed");
+                        MetalRasterStep step;
+                        step.extent = {std::max(1u, desc.extent.width >> mip), std::max(1u, desc.extent.height >> mip)};
+                        if (isDepth) {
+                            step.depth                         = view;
+                            step.depthLoad                     = LoadOp::CLEAR;
+                            step.depthStore                    = StoreOp::STORE;
+                            step.depthClear                    = ClearValue(0.f, 0.f, 0.f, 0.f);
+                            step.depthClear.depthStencil.depth = clear.depth;
+                        } else {
+                            step.colorCount = 1;
+                            step.colors[0]  = {view, LoadOp::CLEAR, StoreOp::STORE, clear.color};
+                        }
+                        plan.steps.emplace_back(std::move(step));
+                    }
+                }
+                return {};
+            }
             std::optional<FrameError> Compile(const FrameRasterPass &raster)
             {
                 if (raster.colorLocalRead)
                     return MakeError(FrameErrorCode::UNSUPPORTED, "Metal raster color local read is not implemented yet");
-                const bool  hasColor       = raster.color != GraphImageHandle{};
-                const auto  attachment     = hasColor ? raster.color : raster.depth->image;
-                const auto  attachmentView = hasColor ? raster.colorView : raster.depth->view;
-                auto       *image          = static_cast<MetalImage *>(bindings.images[attachment.index].Get());
-                const auto &desc           = data.images[attachment.index].descriptor;
-                if (hasColor && !desc.usage.TestBit(ImageUsageFlagBit::RENDER_TARGET))
-                    return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal color target lacks RENDER_TARGET usage");
+                const auto resolvedColors = ResolveColorAttachments(raster);
+                if (const auto *error = std::get_if<FrameError>(&resolvedColors))
+                    return *error;
+                const auto &colors   = std::get<ResolvedRasterColors>(resolvedColors);
+                const bool  hasColor = colors.count > 0;
+                const auto  refAtt   = hasColor ? colors.attachments[0].image : raster.depth->image;
+                const auto  refView  = hasColor ? colors.attachments[0].view : raster.depth->view;
+                const auto &refDesc  = data.images[refAtt.index].descriptor;
                 if (raster.depth && !data.images[raster.depth->image.index].descriptor.usage.TestBit(ImageUsageFlagBit::DEPTH_STENCIL))
                     return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal depth target lacks DEPTH_STENCIL usage");
-                auto       *colorView      = !hasColor ? nullptr
-                                             : (raster.colorView.mip || raster.colorView.layer)
-                                                 ? MakeView(image, raster.colorView.mip, 1, raster.colorView.layer, 1, plan.views)
-                                                 : image;
-                if (hasColor && !colorView)
-                    return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal color view creation failed");
                 MetalRasterStep step;
-                step.color  = colorView;
-                step.load   = raster.load;
-                step.store  = raster.store;
-                step.clear  = raster.clear;
-                step.extent = {std::max(1u, desc.extent.width >> attachmentView.mip), std::max(1u, desc.extent.height >> attachmentView.mip)};
+                step.colorCount = colors.count;
+                step.extent     = {std::max(1u, refDesc.extent.width >> refView.mip), std::max(1u, refDesc.extent.height >> refView.mip)};
+                for (uint32_t i = 0; i < colors.count; ++i) {
+                    const auto &att   = colors.attachments[i];
+                    const auto &desc  = data.images[att.image.index].descriptor;
+                    if (!desc.usage.TestBit(ImageUsageFlagBit::RENDER_TARGET))
+                        return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal color target lacks RENDER_TARGET usage");
+                    auto *base = static_cast<MetalImage *>(bindings.images[att.image.index].Get());
+                    auto *view = (att.view.mip || att.view.layer) ? MakeView(base, att.view.mip, 1, att.view.layer, 1, plan.views) : base;
+                    if (!view)
+                        return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal color view creation failed");
+                    step.colors[i] = {view, att.load, att.store, att.clear};
+                    if (att.resolve) {
+                        auto *resolveBase = static_cast<MetalImage *>(bindings.images[att.resolve->image.index].Get());
+                        step.resolves.colors[i] =
+                            (att.resolve->view.mip || att.resolve->view.layer)
+                                ? MakeView(resolveBase, att.resolve->view.mip, 1, att.resolve->view.layer, 1, plan.views)
+                                : resolveBase;
+                        if (!step.resolves.colors[i])
+                            return MakeError(FrameErrorCode::OUT_OF_MEMORY, "Metal color resolve view creation failed");
+                    }
+                }
                 if (raster.depth) {
                     auto *depthBase = static_cast<MetalImage *>(bindings.images[raster.depth->image.index].Get());
                     step.depth      = (raster.depth->view.mip || raster.depth->view.layer)
@@ -363,25 +407,16 @@ namespace sky::aurora {
                                           : depthBase;
                     if (!step.depth)
                         return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal depth view creation failed");
-                    step.depthLoad                     = raster.depth->load;
-                    step.depthStore                    = raster.depth->store;
+                    step.depthReadOnly                 = raster.depth->readOnly;
+                    step.depthLoad                     = raster.depth->readOnly ? LoadOp::LOAD : raster.depth->load;
+                    step.depthStore                    = raster.depth->readOnly ? StoreOp::STORE : raster.depth->store;
                     step.depthClear                    = ClearValue(0.f, 0.f, 0.f, 0.f);
                     step.depthClear.depthStencil.depth = raster.depth->clear;
                 }
-                if (auto error = ResolveDraws(*device, data, bindings, raster, hasColor ? desc.format : PixelFormat::UNDEFINED, desc.samples,
-                                              raster.depth.has_value(),
+                if (auto error = ResolveDraws(*device, data, bindings, raster, colors, refDesc.samples, raster.depth.has_value(),
                                               raster.depth ? data.images[raster.depth->image.index].descriptor.format : PixelFormat::UNDEFINED,
                                               plan.views, plan.steps, step.draws, device->GetFramePipelineCache(), groupCache, epoch))
                     return error;
-                if (raster.colorResolve) {
-                    auto *resolveBase = static_cast<MetalImage *>(bindings.images[raster.colorResolve->image.index].Get());
-                    step.resolves.colors[0] =
-                        (raster.colorResolve->view.mip || raster.colorResolve->view.layer)
-                            ? MakeView(resolveBase, raster.colorResolve->view.mip, 1, raster.colorResolve->view.layer, 1, plan.views)
-                            : resolveBase;
-                    if (!step.resolves.colors[0])
-                        return MakeError(FrameErrorCode::OUT_OF_MEMORY, "Metal color resolve view creation failed");
-                }
                 if (raster.depth && raster.depth->resolve) {
                     step.resolves.depthMaximum = raster.depth->resolve->mode == DepthResolveMode::MAXIMUM;
                     auto *resolveBase          = static_cast<MetalImage *>(bindings.images[raster.depth->resolve->image.index].Get());
@@ -578,12 +613,13 @@ namespace sky::aurora {
             if (desc.usage.TestBit(ImageUsageFlagBit::TRANSIENT))
                 return MakeError(FrameErrorCode::UNSUPPORTED, "Transient image usage flag is unsupported");
             auto validUsage = [&](ImageLayout state) {
-                return state == ImageLayout::SHADER_READ_ONLY           ? desc.usage.TestBit(ImageUsageFlagBit::SAMPLED)
-                       : state == ImageLayout::COLOR_ATTACHMENT         ? desc.usage.TestBit(ImageUsageFlagBit::RENDER_TARGET)
-                       : state == ImageLayout::DEPTH_STENCIL_ATTACHMENT ? desc.usage.TestBit(ImageUsageFlagBit::DEPTH_STENCIL)
-                       : state == ImageLayout::TRANSFER_SRC             ? desc.usage.TestBit(ImageUsageFlagBit::TRANSFER_SRC)
-                       : state == ImageLayout::TRANSFER_DST             ? desc.usage.TestBit(ImageUsageFlagBit::TRANSFER_DST)
-                                                                        : true;
+                return state == ImageLayout::SHADER_READ_ONLY  ? desc.usage.TestBit(ImageUsageFlagBit::SAMPLED)
+                       : state == ImageLayout::COLOR_ATTACHMENT ? desc.usage.TestBit(ImageUsageFlagBit::RENDER_TARGET)
+                       : (state == ImageLayout::DEPTH_STENCIL_ATTACHMENT || state == ImageLayout::DEPTH_STENCIL_READ_ONLY)
+                           ? desc.usage.TestBit(ImageUsageFlagBit::DEPTH_STENCIL)
+                       : state == ImageLayout::TRANSFER_SRC ? desc.usage.TestBit(ImageUsageFlagBit::TRANSFER_SRC)
+                       : state == ImageLayout::TRANSFER_DST ? desc.usage.TestBit(ImageUsageFlagBit::TRANSFER_DST)
+                                                            : true;
             };
             const auto subresourceCount = desc.mipLevels * desc.arrayLayers;
             for (uint32_t s = 0; s < subresourceCount; ++s) {
@@ -660,12 +696,14 @@ namespace sky::aurora {
                 const auto   &raster  = *rasterPtr;
                 auto          encoder = std::make_unique<MetalGraphicsEncoder>(device, command);
                 RenderingInfo info;
-                info.renderArea           = {{0, 0}, raster.extent};
-                info.numColors            = raster.color ? 1 : 0;
-                info.colors[0].image      = raster.color;
-                info.colors[0].loadOp     = raster.load;
-                info.colors[0].storeOp    = raster.store;
-                info.colors[0].clearValue = raster.clear;
+                info.renderArea = {{0, 0}, raster.extent};
+                info.numColors  = raster.colorCount;
+                for (uint32_t i = 0; i < raster.colorCount; ++i) {
+                    info.colors[i].image      = raster.colors[i].image;
+                    info.colors[i].loadOp     = raster.colors[i].load;
+                    info.colors[i].storeOp    = raster.colors[i].store;
+                    info.colors[i].clearValue = raster.colors[i].clear;
+                }
                 if (raster.depth) {
                     info.depthStencil.image        = raster.depth;
                     info.depthStencil.depthLoadOp  = raster.depthLoad;

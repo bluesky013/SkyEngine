@@ -225,7 +225,7 @@ TEST(FrameGraphImports, ImagesUseOnePhysicalIdentityAndRejectConflictingDeclarat
         ASSERT_TRUE(std::holds_alternative<FrameError>(rejected));
         EXPECT_EQ(std::get<FrameError>(rejected).code, FrameErrorCode::INVALID_ARGUMENT);
     }
-    for (uint32_t i = 1; i < 256; ++i) {
+    for (uint32_t i = 1; i < MAX_GRAPH_IMAGES; ++i) {
         auto other  = image;
         other.image = ImagePtr(new Image());
         ASSERT_TRUE(std::holds_alternative<GraphImageHandle>(builder.Import(other)));
@@ -239,7 +239,7 @@ TEST(FrameGraphImports, ImagesUseOnePhysicalIdentityAndRejectConflictingDeclarat
     auto frozen = builder.Freeze();
     ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const FrozenFrameGraph>>(frozen));
     const auto &graph = std::get<std::shared_ptr<const FrozenFrameGraph>>(frozen);
-    EXPECT_EQ(graph->GetData().images.size(), 256u);
+    EXPECT_EQ(graph->GetData().images.size(), MAX_GRAPH_IMAGES);
     EXPECT_TRUE(std::holds_alternative<FrameError>(builder.Import(image)));
     auto data      = graph->GetData();
     data.images[1] = data.images[0];
@@ -1762,28 +1762,31 @@ TEST_P(VulkanAttachmentViews, ViewsRollbackShareAndStayAliveUntilDrainOrRetireme
 {
     for (uint32_t outcome = 0; outcome < 3; ++outcome) {
         ResetContext();
-        FrameGraphBuilder builder;
-        const auto        color = Import(builder, ImageOf());
-        FrameGraphImage   depth;
-        depth.descriptor.format      = PixelFormat::D32;
-        depth.descriptor.extent      = {9, 5, 1};
-        depth.descriptor.mipLevels   = 4;
-        depth.descriptor.arrayLayers = 2;
-        depth.descriptor.usage       = ImageUsageFlagBit::DEPTH_STENCIL;
-        depth.final                  = ImageLayout::DEPTH_STENCIL_ATTACHMENT;
-        depth.image                  = ImagePtr(device->CreateImage(depth.descriptor));
-        ASSERT_TRUE(depth.image);
-        FrameRasterPass pass;
-        pass.color       = color;
-        pass.colorView   = {1, 1};
-        pass.depth       = RasterDepthAttachment{Import(builder, depth)};
-        pass.depth->view = {1, 1};
-        pass.sideEffect  = true;
-        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(pass)));
-        pass.load        = LoadOp::LOAD;
-        pass.depth->load = LoadOp::LOAD;
-        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(pass)));
-        const auto          graph = Freeze(builder);
+        auto graph = [&]() {
+            FrameGraphBuilder builder;
+            const auto        color = Import(builder, ImageOf());
+            FrameGraphImage   depth;
+            depth.descriptor.format      = PixelFormat::D32;
+            depth.descriptor.extent      = {9, 5, 1};
+            depth.descriptor.mipLevels   = 4;
+            depth.descriptor.arrayLayers = 2;
+            depth.descriptor.usage       = ImageUsageFlagBit::DEPTH_STENCIL;
+            depth.final                  = ImageLayout::DEPTH_STENCIL_ATTACHMENT;
+            depth.image                  = ImagePtr(device->CreateImage(depth.descriptor));
+            EXPECT_TRUE(depth.image);
+            FrameRasterPass pass;
+            pass.color       = color;
+            pass.colorView   = {1, 1};
+            pass.depth       = RasterDepthAttachment{Import(builder, depth)};
+            pass.depth->view = {1, 1};
+            pass.sideEffect  = true;
+            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(pass)));
+            pass.load        = LoadOp::LOAD;
+            pass.depth->load = LoadOp::LOAD;
+            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(pass)));
+            return Freeze(builder);
+        }();
+        ASSERT_TRUE(graph);
         const auto          lease = Begin();
         AttachmentViewProbe views(*static_cast<VulkanDevice *>(device));
         views.failAt = 2;
@@ -1791,14 +1794,14 @@ TEST_P(VulkanAttachmentViews, ViewsRollbackShareAndStayAliveUntilDrainOrRetireme
         ASSERT_TRUE(std::holds_alternative<FrameError>(failed));
         EXPECT_EQ(std::get<FrameError>(failed).code, FrameErrorCode::COMPILE_FAILED);
         EXPECT_EQ(views.attempts, 2u);
-        EXPECT_EQ(views.destroyed, 1u);
-        EXPECT_TRUE(views.live.empty());
+        EXPECT_EQ(views.destroyed, 0u);
+        EXPECT_EQ(views.live.size(), 1u);
         views.failAt   = 0;
         auto  compiled = context->Compile(lease, graph);
         auto *plan     = std::get_if<std::unique_ptr<BackendCompiledFrame>>(&compiled);
         ASSERT_TRUE(plan);
         EXPECT_EQ(views.live.size(), 2u);
-        EXPECT_EQ(views.attempts, 4u);
+        EXPECT_EQ(views.attempts, 3u);
         views.frozen = true;
         if (outcome == 0) {
             plan->reset();
@@ -1829,9 +1832,12 @@ TEST_P(VulkanAttachmentViews, ViewsRollbackShareAndStayAliveUntilDrainOrRetireme
                 EXPECT_EQ(completed[0].status, FrameCompletionStatus::COMPLETE);
             }
         }
-        EXPECT_TRUE(views.live.empty());
-        EXPECT_EQ(views.destroyed, 3u);
+        EXPECT_EQ(views.live.size(), 2u);
+        EXPECT_EQ(views.destroyed, 0u);
         EXPECT_EQ(views.lateCreates, 0u);
+        graph.reset();
+        EXPECT_TRUE(views.live.empty());
+        EXPECT_EQ(views.destroyed, 2u);
     }
 }
 
@@ -2133,7 +2139,7 @@ namespace {
 
 TEST_P(VulkanMultisampleResolve, ResolveViewFailureRollsBackAndSuccessfulViewRetiresWithGpu)
 {
-    const auto          graph  = ResolveGraph();
+    auto                graph  = ResolveGraph();
     const auto          lease  = Begin();
     const auto         *target = static_cast<VulkanImage *>(graph->GetData().images[1].image.Get());
     AttachmentViewProbe views(*static_cast<VulkanDevice *>(device), target->GetNativeHandle());
@@ -2167,10 +2173,13 @@ TEST_P(VulkanMultisampleResolve, ResolveViewFailureRollsBackAndSuccessfulViewRet
     std::array<FrameCompletion, 1> completed;
     ASSERT_EQ(context->PollCompleted(completed), 1u);
     EXPECT_EQ(completed[0].status, FrameCompletionStatus::COMPLETE);
-    EXPECT_TRUE(views.live.empty());
-    EXPECT_EQ(views.destroyed, 1u);
+    EXPECT_EQ(views.live.size(), 1u);
+    EXPECT_EQ(views.destroyed, 0u);
     EXPECT_EQ(views.lateCreates, 0u);
     EXPECT_EQ(Pool().GetStats().borrowed, 0u);
+    graph.reset();
+    EXPECT_TRUE(views.live.empty());
+    EXPECT_EQ(views.destroyed, 1u);
 }
 
 INSTANTIATE_TEST_SUITE_P(VulkanModes, VulkanMultisampleResolve, testing::Values(0u, 1u));
@@ -2382,10 +2391,13 @@ TEST_P(VulkanMultisampleDepth, DepthViewFailureRollsBackAndSuccessfulViewRetires
     std::array<FrameCompletion, 1> completed;
     ASSERT_EQ(context->PollCompleted(completed), 1u);
     EXPECT_EQ(completed[0].status, FrameCompletionStatus::COMPLETE);
-    EXPECT_TRUE(views.live.empty());
-    EXPECT_EQ(views.destroyed, 1u);
+    EXPECT_EQ(views.live.size(), 1u);
+    EXPECT_EQ(views.destroyed, 0u);
     EXPECT_EQ(views.lateCreates, 0u);
     EXPECT_EQ(Pool().GetStats().borrowed, 0u);
+    graph.reset();
+    EXPECT_TRUE(views.live.empty());
+    EXPECT_EQ(views.destroyed, 1u);
 }
 
 INSTANTIATE_TEST_SUITE_P(VulkanModes, VulkanMultisampleDepth, testing::Values(0u, 1u));

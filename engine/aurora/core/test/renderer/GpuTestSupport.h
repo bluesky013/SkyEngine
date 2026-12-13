@@ -131,6 +131,71 @@ Varying VSMain(Vertex input) {
 }
 float4 FSMain(Varying input) : SV_Target { return input.color * material.tint; }
 )";
+    constexpr const char *kGpuMrt4Source           = R"(
+float4 VSMain(uint i : SV_VertexID) : SV_Position {
+    float2 positions[3] = {float2(-1,-1), float2(-1,3), float2(3,-1)};
+    return float4(positions[i], 0, 1);
+}
+struct Mrt4Out {
+    float4 rt0 : SV_Target0;
+    float  rt1 : SV_Target1;
+    float2 rt2 : SV_Target2;
+    float  rt3 : SV_Target3;
+};
+Mrt4Out FSMrt4() {
+    Mrt4Out o;
+    o.rt0 = float4(0.02, 0.5, 0.25, 1.0);
+    o.rt1 = 0.625;
+    o.rt2 = float2(0.25, 0.75);
+    o.rt3 = 0.5;
+    return o;
+}
+struct Mrt2Out {
+    float4 rt0 : SV_Target0;
+    float4 rt1 : SV_Target1;
+};
+Mrt2Out FSMrt2() {
+    Mrt2Out o;
+    o.rt0 = float4(1.0, 0.0, 0.0, 1.0);
+    o.rt1 = float4(0.0, 1.0, 0.0, 1.0);
+    return o;
+}
+)";
+    constexpr const char *kGpuReadOnlyDepthSource  = R"(
+[AuroraResource(0,0,"fixture/ro-depth")] [[vk::binding(0,0)]] Texture2D<float> depthTex : register(t0);
+float4 VSMain(uint i : SV_VertexID) : SV_Position {
+    float2 positions[3] = {float2(-1,-1), float2(-1,3), float2(3,-1)};
+    return float4(positions[i], 0.5, 1);
+}
+float4 VSFar(uint i : SV_VertexID) : SV_Position {
+    float2 positions[3] = {float2(-1,-1), float2(-1,3), float2(3,-1)};
+    return float4(positions[i], 0.9, 1);
+}
+float4 PSMain(float4 pos : SV_Position) : SV_Target {
+    float d = depthTex.Load(int3(int2(pos.xy), 0));
+    return float4(d, 0.0, 1.0 - d, 1.0);
+}
+)";
+    inline float HalfToFloat(uint16_t h) noexcept
+    {
+        const uint32_t sign = (uint32_t(h) & 0x8000u) << 16;
+        const uint32_t exp  = (h >> 10) & 0x1Fu;
+        const uint32_t mant = h & 0x3FFu;
+        uint32_t       bits = sign;
+        if (exp == 0) {
+            if (mant != 0) {
+                float v = float(mant) / 1024.f * (1.f / 16384.f);
+                return sign ? -v : v;
+            }
+        } else if (exp == 31) {
+            bits |= 0x7F800000u | (mant << 13);
+        } else {
+            bits |= ((exp + 112u) << 23) | (mant << 13);
+        }
+        float out = 0.f;
+        std::memcpy(&out, &bits, sizeof(out));
+        return out;
+    }
     ShaderFunctionPtr     CompileGpuFunction(Device &device, const std::string &source, ShaderStageFlagBit stage, const char *entry)
     {
         ShaderCompilerSlang compiler;

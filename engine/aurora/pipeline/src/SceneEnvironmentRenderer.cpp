@@ -277,10 +277,10 @@ namespace sky::aurora {
                 return *error;
             image = std::get<GraphImageHandle>(created);
         }
-        FrameRasterPass pass;
-        pass.color = image;
-        pass.clear = {0.f, cloud ? -1.f : 0.f, 0.f, cloud ? -1.f : 0.f};
         if (active) {
+            FrameRasterPass pass;
+            pass.color = image;
+            pass.clear = {0.f, cloud ? -1.f : 0.f, 0.f, cloud ? -1.f : 0.f};
             const auto &shader = skyProbeShaders[static_cast<uint32_t>(program)];
             if (!shader)
                 return FrameError{FrameErrorCode::INVALID_STATE, std::string(label) + " program was not prepared"};
@@ -311,10 +311,17 @@ namespace sky::aurora {
                 return *error;
             pass.profileLabel = label;
             pass.draws.push_back(std::move(draw));
+            const auto rendered = context.Fullscreen(std::move(pass));
+            if (const auto *error = std::get_if<FrameError>(&rendered))
+                return *error;
+        } else {
+            ClearImagePass clear;
+            clear.image        = image;
+            clear.color        = {0.f, cloud ? -1.f : 0.f, 0.f, cloud ? -1.f : 0.f};
+            const auto cleared = context.ClearImage(std::move(clear));
+            if (const auto *error = std::get_if<FrameError>(&cleared))
+                return *error;
         }
-        const auto rendered = active ? context.Fullscreen(std::move(pass)) : context.Raster(std::move(pass));
-        if (const auto *error = std::get_if<FrameError>(&rendered))
-            return *error;
         if (cached) {
             const auto published = PublishCachedImage(context, *cached);
             if (const auto *error = std::get_if<FrameError>(&published))
@@ -370,11 +377,11 @@ namespace sky::aurora {
                     return *error;
                 }
                 image = std::get<GraphImageHandle>(created);
-                FrameRasterPass clear;
-                clear.color       = *image;
+                ClearImagePass clear;
+                clear.image       = *image;
                 const float value = i == 0 && (!medium || !medium->volume.steps) ? .03f : 0.f;
-                clear.clear       = {i == 2 ? 1.f : value, value, value, 1.f};
-                const auto result = context.Raster(std::move(clear));
+                clear.color       = {i == 2 ? 1.f : value, value, value, 1.f};
+                const auto result = context.ClearImage(std::move(clear));
                 if (std::holds_alternative<FrameError>(result)) {
                     return result;
                 }

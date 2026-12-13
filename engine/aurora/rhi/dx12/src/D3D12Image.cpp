@@ -206,11 +206,11 @@ namespace sky::aurora {
         device.GetNativeHandle()->CreateRenderTargetView(resource.Get(), &rtv, handle);
     }
 
-    void D3D12Image::CreateDSV(D3D12_CPU_DESCRIPTOR_HANDLE handle, const ImageSubRange &range) const
+    void D3D12Image::CreateDSV(D3D12_CPU_DESCRIPTOR_HANDLE handle, const ImageSubRange &range, bool readOnly) const
     {
         D3D12_DEPTH_STENCIL_VIEW_DESC dsv = {};
         dsv.Format                        = dxgiFormat;
-        dsv.Flags                         = D3D12_DSV_FLAG_NONE;
+        dsv.Flags                         = readOnly ? D3D12_DSV_FLAG_READ_ONLY_DEPTH : D3D12_DSV_FLAG_NONE;
 
         const uint32_t firstLayer = range.baseLayer;
         const uint32_t arraySize  = range.layers;

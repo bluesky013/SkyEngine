@@ -1079,3 +1079,235 @@ TEST(FrameFormatFeatures, MixedNearestAndLinearSamplersInSameStageDoNotFalseReje
     const auto noFilter = [](PixelFormat) { return PixelFormatFeatureFlagBit::COLOR | PixelFormatFeatureFlagBit::SAMPLE; };
     EXPECT_FALSE(ValidateFrameFormatFeatures(data, std::get<FrameGraphAnalysis>(analyzed), noFilter));
 }
+
+TEST(FrameGraphExpressiveness, MrtValidationSubresourceAliasingAndBlendStates)
+{
+    const auto makeImage = [](PixelFormat fmt, Extent3D ext = {8, 8, 1}, SampleCount samples = SampleCount::X1) {
+        auto img               = ColorTarget();
+        img.descriptor.format  = fmt;
+        img.descriptor.extent  = ext;
+        img.descriptor.samples = samples;
+        img.descriptor.usage   = samples == SampleCount::X1 ? (ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::SAMPLED)
+                                                            : ImageUsageFlags(ImageUsageFlagBit::RENDER_TARGET);
+        return img;
+    };
+
+    // Valid 4-RT mixed formats with per-RT independent blend states.
+    FrameGraphData valid;
+    valid.images.push_back(makeImage(PixelFormat::RGBA16_SFLOAT));
+    valid.images.push_back(makeImage(PixelFormat::R32_SFLOAT));
+    valid.images.push_back(makeImage(PixelFormat::RG16_SFLOAT));
+    valid.images.push_back(makeImage(PixelFormat::R8_UNORM));
+    FrameRasterPass mrt;
+    mrt.colors = {
+        RasterColorAttachment{.image = {1, 0}, .load = LoadOp::CLEAR, .store = StoreOp::STORE, .clear = {0.1f, 0.2f, 0.3f, 1.f}},
+        RasterColorAttachment{.image = {1, 1}, .load = LoadOp::CLEAR, .store = StoreOp::STORE, .clear = {0.5f, 0.f, 0.f, 0.f}},
+        RasterColorAttachment{.image = {1, 2}, .load = LoadOp::CLEAR, .store = StoreOp::STORE, .clear = {0.25f, 0.75f, 0.f, 0.f}},
+        RasterColorAttachment{.image = {1, 3}, .load = LoadOp::CLEAR, .store = StoreOp::STORE, .clear = {0.5f, 0.f, 0.f, 0.f}},
+    };
+    mrt.sideEffect = true;
+    RasterDraw draw;
+    draw.shader      = ShaderPtr(new AnalysisShader({}));
+    draw.command     = {3, 1, 0, 0};
+    draw.blendStates = {BlendState{.blendEn = true}, BlendState{.blendEn = false}, BlendState{.blendEn = false, .writeMask = 0x3},
+                        BlendState{.blendEn = false, .writeMask = 0x1}};
+    mrt.draws.push_back(draw);
+    valid.passes.push_back(mrt);
+    const auto analyzed = AnalyzeFrameGraph(FrozenFrameGraph(1, valid));
+    ASSERT_TRUE(std::holds_alternative<FrameGraphAnalysis>(analyzed));
+    // Verify ValidateFrameFormatFeatures checks BLEND across MRT attachments.
+    const auto noBlendForRt0 = [](PixelFormat fmt) {
+        return fmt == PixelFormat::RGBA16_SFLOAT ? PixelFormatFeatureFlags(PixelFormatFeatureFlagBit::COLOR)
+                                                 : PixelFormatFeatureFlags(PixelFormatFeatureFlagBit::COLOR | PixelFormatFeatureFlagBit::BLEND);
+    };
+    EXPECT_TRUE(ValidateFrameFormatFeatures(valid, std::get<FrameGraphAnalysis>(analyzed), noBlendForRt0).has_value());
+
+    // Reject mixing legacy color with colors.
+    {
+        auto bad                                    = valid;
+        std::get<FrameRasterPass>(bad.passes[0]).color = {1, 0};
+        const auto err                              = AnalyzeFrameGraph(FrozenFrameGraph(1, bad));
+        ASSERT_TRUE(std::holds_alternative<FrameError>(err));
+        EXPECT_EQ(std::get<FrameError>(err).code, FrameErrorCode::INVALID_ARGUMENT);
+    }
+    // Reject >8 color attachments.
+    {
+        auto bad = valid;
+        while (bad.images.size() < 9)
+            bad.images.push_back(makeImage(PixelFormat::RGBA8_UNORM));
+        auto &pass = std::get<FrameRasterPass>(bad.passes[0]);
+        pass.colors.clear();
+        for (uint32_t i = 0; i < 9; ++i)
+            pass.colors.push_back(RasterColorAttachment{.image = {1, i}});
+        pass.draws[0].blendStates.clear();
+        const auto err = AnalyzeFrameGraph(FrozenFrameGraph(1, bad));
+        ASSERT_TRUE(std::holds_alternative<FrameError>(err));
+        EXPECT_EQ(std::get<FrameError>(err).code, FrameErrorCode::INVALID_ARGUMENT);
+    }
+    // Reject subresource aliasing across two MRT slots.
+    {
+        auto bad                                                = valid;
+        std::get<FrameRasterPass>(bad.passes[0]).colors[2].image = {1, 0};
+        const auto err                                          = AnalyzeFrameGraph(FrozenFrameGraph(1, bad));
+        ASSERT_TRUE(std::holds_alternative<FrameError>(err));
+        EXPECT_EQ(std::get<FrameError>(err).code, FrameErrorCode::INVALID_ARGUMENT);
+    }
+    // Reject extent mismatch across MRT attachments.
+    {
+        auto bad                        = valid;
+        bad.images[1].descriptor.extent = {4, 4, 1};
+        const auto err                  = AnalyzeFrameGraph(FrozenFrameGraph(1, bad));
+        ASSERT_TRUE(std::holds_alternative<FrameError>(err));
+        EXPECT_EQ(std::get<FrameError>(err).code, FrameErrorCode::INVALID_ARGUMENT);
+    }
+    // Reject sample count mismatch across MRT attachments (valid 4x MSAA RGBA8 vs 1x RT0).
+    {
+        auto bad       = valid;
+        bad.images[1]  = makeImage(PixelFormat::RGBA8_UNORM, {8, 8, 1}, SampleCount::X4);
+        const auto err = AnalyzeFrameGraph(FrozenFrameGraph(1, bad));
+        ASSERT_TRUE(std::holds_alternative<FrameError>(err));
+        EXPECT_EQ(std::get<FrameError>(err).code, FrameErrorCode::INVALID_ARGUMENT);
+    }
+    // Reject mismatched blendStates count.
+    {
+        auto bad = valid;
+        std::get<FrameRasterPass>(bad.passes[0]).draws[0].blendStates.pop_back();
+        const auto err = AnalyzeFrameGraph(FrozenFrameGraph(1, bad));
+        ASSERT_TRUE(std::holds_alternative<FrameError>(err));
+        EXPECT_EQ(std::get<FrameError>(err).code, FrameErrorCode::INVALID_ARGUMENT);
+    }
+}
+
+TEST(FrameGraphExpressiveness, ReadOnlyDepthAllowsSimultaneousSamplingAndRejectsWrites)
+{
+    FrameGraphData data;
+    data.images.push_back(ColorTarget());
+    auto depth              = ColorTarget();
+    depth.descriptor.format = PixelFormat::D32;
+    depth.descriptor.extent = {8, 8, 1};
+    depth.descriptor.usage  = ImageUsageFlagBit::DEPTH_STENCIL | ImageUsageFlagBit::SAMPLED;
+    data.images.push_back(depth);
+
+    // Initialize depth via ClearImagePass.
+    ClearImagePass clearDepth;
+    clearDepth.image = {1, 1};
+    clearDepth.depth = 0.5f;
+    data.passes.push_back(clearDepth);
+
+    ShaderReflection refl;
+    ShaderResource   depthTex{"DepthTex", ShaderResourceType::SAMPLED_IMAGE, 0, 0, 1};
+    depthTex.stages  = ShaderStageFlagBit::FS;
+    depthTex.texture = {ShaderTextureDimension::D2, ShaderScalarType::FLOAT, 1u};
+    refl.resources   = {depthTex};
+
+    FrameRasterPass readPass;
+    readPass.color      = {1, 0};
+    readPass.depth      = RasterDepthAttachment{.image = {1, 1}, .load = LoadOp::LOAD, .store = StoreOp::STORE, .readOnly = true};
+    readPass.sideEffect = true;
+    RasterDraw draw;
+    draw.shader  = ShaderPtr(new AnalysisShader(refl));
+    draw.command = {3, 1, 0, 0};
+    draw.depth   = {.test = true, .write = false, .compare = CompareOp::LESS_OR_EQUAL};
+    RasterBindingDraft draft;
+    draft.images.push_back({0, 0, {1, 1}, {}});
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, std::move(draft))));
+    readPass.draws.push_back(std::move(draw));
+    data.passes.push_back(readPass);
+
+    // Simultaneous read-only depth attachment + sampled image must succeed.
+    const auto analyzed = AnalyzeFrameGraph(FrozenFrameGraph(1, data));
+    ASSERT_TRUE(std::holds_alternative<FrameGraphAnalysis>(analyzed));
+    EXPECT_EQ(std::get<FrameGraphAnalysis>(analyzed).livePasses, (std::vector<uint32_t>{0, 1}));
+
+    // Same co-sampling with readOnly=false must be rejected as an attachment hazard.
+    {
+        auto hazard                                           = data;
+        std::get<FrameRasterPass>(hazard.passes[1]).depth->readOnly = false;
+        EXPECT_TRUE(std::holds_alternative<FrameError>(AnalyzeFrameGraph(FrozenFrameGraph(1, hazard))));
+    }
+    // readOnly=true with draw.depth.write=true must be rejected.
+    {
+        auto bad                                                      = data;
+        std::get<FrameRasterPass>(bad.passes[1]).draws[0].depth.write = true;
+        const auto err                                                = AnalyzeFrameGraph(FrozenFrameGraph(1, bad));
+        ASSERT_TRUE(std::holds_alternative<FrameError>(err));
+        EXPECT_EQ(std::get<FrameError>(err).code, FrameErrorCode::INVALID_ARGUMENT);
+    }
+    // readOnly=true with LoadOp::CLEAR must be rejected.
+    {
+        auto bad                                             = data;
+        std::get<FrameRasterPass>(bad.passes[1]).depth->load = LoadOp::CLEAR;
+        const auto err                                       = AnalyzeFrameGraph(FrozenFrameGraph(1, bad));
+        ASSERT_TRUE(std::holds_alternative<FrameError>(err));
+        EXPECT_EQ(std::get<FrameError>(err).code, FrameErrorCode::INVALID_ARGUMENT);
+    }
+    // readOnly=true with StoreOp::DONT_CARE must be rejected.
+    {
+        auto bad                                              = data;
+        std::get<FrameRasterPass>(bad.passes[1]).depth->store = StoreOp::DONT_CARE;
+        const auto err                                        = AnalyzeFrameGraph(FrozenFrameGraph(1, bad));
+        ASSERT_TRUE(std::holds_alternative<FrameError>(err));
+        EXPECT_EQ(std::get<FrameError>(err).code, FrameErrorCode::INVALID_ARGUMENT);
+    }
+}
+
+TEST(FrameGraphExpressiveness, ClearImagePassCullingAndExpandedFormats)
+{
+    FrameGraphData data;
+    auto           unused = ColorTarget();
+    data.images.push_back(unused);
+    auto rg16              = ColorTarget();
+    rg16.descriptor.format = PixelFormat::RG16_SFLOAT;
+    rg16.descriptor.extent = {8, 8, 1};
+    rg16.descriptor.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::SAMPLED;
+    data.images.push_back(rg16);
+    FrameGraphImage rg32 = rg16;
+    rg32.descriptor.format = PixelFormat::RG32_SFLOAT;
+    data.images.push_back(rg32);
+    data.images.push_back(ColorTarget());
+
+    // Dead clear (not read/exported) should be culled; live clears kept.
+    data.passes.push_back(ClearImagePass{.image = {1, 0}, .color = {1.f, 0.f, 0.f, 1.f}});
+    data.passes.push_back(ClearImagePass{.image = {1, 1}, .color = {0.25f, 0.75f, 0.f, 1.f}});
+    data.passes.push_back(ClearImagePass{.image = {1, 2}, .color = {0.5f, 0.5f, 0.f, 1.f}});
+
+    ShaderReflection refl;
+    ShaderResource   rgTex{"RgTex", ShaderResourceType::SAMPLED_IMAGE, 0, 0, 1};
+    rgTex.stages  = ShaderStageFlagBit::FS;
+    rgTex.texture = {ShaderTextureDimension::D2, ShaderScalarType::FLOAT, 2u};
+    ShaderResource rg32Tex = rgTex;
+    rg32Tex.name           = "Rg32Tex";
+    rg32Tex.binding        = 1;
+    ShaderResource smp{"LinearSmp", ShaderResourceType::SAMPLER, 0, 2, 1};
+    smp.stages  = ShaderStageFlagBit::FS;
+    smp.sampler = ShaderSamplerType::REGULAR;
+    refl.resources = {rgTex, rg32Tex, smp};
+
+    FrameRasterPass samplePass;
+    samplePass.color      = {1, 3};
+    samplePass.sideEffect = true;
+    RasterDraw draw;
+    draw.shader  = ShaderPtr(new AnalysisShader(refl));
+    draw.command = {3, 1, 0, 0};
+    Sampler::Descriptor linearDesc{};
+    linearDesc.minFilter = linearDesc.magFilter = Filter::LINEAR;
+    RasterBindingDraft draft;
+    draft.images.push_back({0, 0, {1, 1}, {}});
+    draft.images.push_back({0, 1, {1, 2}, {}});
+    draft.samplers.push_back({0, 2, SamplerPtr(new AnalysisSampler(linearDesc))});
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, std::move(draft))));
+    samplePass.draws.push_back(std::move(draw));
+    data.passes.push_back(std::move(samplePass));
+
+    const auto analyzed = AnalyzeFrameGraph(FrozenFrameGraph(1, data));
+    ASSERT_TRUE(std::holds_alternative<FrameGraphAnalysis>(analyzed));
+    // Pass 0 (unconsumed ClearImagePass) is culled; passes 1, 2, 3 remain live.
+    EXPECT_EQ(std::get<FrameGraphAnalysis>(analyzed).livePasses, (std::vector<uint32_t>{1, 2, 3}));
+    // RG32_SFLOAT linear sampling requires FILTER feature.
+    const auto noFilter = [](PixelFormat) { return PixelFormatFeatureFlagBit::COLOR | PixelFormatFeatureFlagBit::SAMPLE; };
+    EXPECT_TRUE(ValidateFrameFormatFeatures(data, std::get<FrameGraphAnalysis>(analyzed), noFilter).has_value());
+    // RG32_SFLOAT MSAA must be rejected.
+    auto msaaRg32                         = data;
+    msaaRg32.images[2].descriptor.samples = SampleCount::X4;
+    EXPECT_TRUE(std::holds_alternative<FrameError>(AnalyzeFrameGraph(FrozenFrameGraph(1, msaaRg32))));
+}

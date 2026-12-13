@@ -31,7 +31,7 @@ namespace sky::aurora {
         std::unique_ptr<Encoder> encoder;
     };
     struct FrameTransientPoolLimits {
-        uint32_t objects = 512;
+        uint32_t objects = 1024;
         uint64_t bytes   = 256ull * 1024 * 1024;
     };
     struct FrameTransientPoolStats {

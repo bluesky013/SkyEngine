@@ -65,7 +65,7 @@ namespace sky::aurora {
 
     bool SceneGiRenderer::Programs::IsReady(SceneGiMethod method) const
     {
-        const bool probesReady = irradiance && visibility;
+        const bool probesReady = bool(integrate);
         const bool vctReady    = vct.voxelize && vct.relight && vct.filter;
         switch (method) {
         case SceneGiMethod::PROBES: return probesReady && trace;
@@ -130,8 +130,7 @@ namespace sky::aurora {
                 return result;
         }
         if (requirements.probes || requirements.cachedVct) {
-            if (const auto result =
-                    prepare("aurora/pipeline/SceneGi.slang", {{"FSIrradiance", programs.irradiance}, {"FSDistance", programs.visibility}});
+            if (const auto result = prepare("aurora/pipeline/SceneGi.slang", {{"FSIntegrate", programs.integrate}});
                 std::holds_alternative<FrameError>(result))
                 return result;
         }
@@ -521,12 +520,21 @@ namespace sky::aurora {
             return result;
         images.irradiance = irr[destination].image;
         images.distance   = dist[destination].image;
-        if (const auto result = raster(programs.irradiance, images.irradiance, extent, "scene.gi.irradiance", resources);
-            std::holds_alternative<FrameError>(result))
-            return result;
-        if (const auto result = raster(programs.visibility, images.distance, extent, "scene.gi.visibility", resources);
-            std::holds_alternative<FrameError>(result))
-            return result;
+        {
+            RasterDraw draw;
+            draw.shader              = programs.integrate;
+            draw.command.vertexCount = 3;
+            draw.scissor.extent      = extent;
+            const PassResourceBindings *groups[]{&resources};
+            if (const auto result = PassResourceBindings::Apply(context, draw, groups); std::holds_alternative<FrameError>(result))
+                return result;
+            FrameRasterPass pass;
+            pass.colors       = {RasterColorAttachment{.image = images.irradiance}, RasterColorAttachment{.image = images.distance}};
+            pass.profileLabel = "scene.gi.integrate";
+            pass.draws.push_back(std::move(draw));
+            if (const auto result = context.Fullscreen(std::move(pass)); std::holds_alternative<FrameError>(result))
+                return result;
+        }
         if (const auto result = context.Export(images.irradiance); std::holds_alternative<FrameError>(result))
             return result;
         if (const auto result = context.Export(images.distance); std::holds_alternative<FrameError>(result))

@@ -1078,7 +1078,7 @@ TEST_P(ImageUploads, AdmissionFailureRollsBackEarlierItemsAndCanRetryWithFreshLe
     const auto        image = Supply(1, 2);
     const auto        lease = Begin();
     FrameGraphBuilder full;
-    for (uint32_t i = 0; i < 1023; ++i)
+    for (uint32_t i = 0; i < MAX_GRAPH_PASSES - 1; ++i)
         ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(full.Copy(BufferCopyPass{})));
     const std::array tickets{request.ticket, image};
     EXPECT_TRUE(std::holds_alternative<FrameError>(uploader->Prepare(lease, full, tickets)));
@@ -1496,7 +1496,7 @@ TEST_P(ImageUploads, CopyPassBudgetSplitsContinuationAtRectangleBoundary)
     auto destination = builder.Import(unused, CopyBufferState::COMMON, CopyBufferState::COMMON, false);
     ASSERT_TRUE(std::holds_alternative<GraphBufferHandle>(source));
     ASSERT_TRUE(std::holds_alternative<GraphBufferHandle>(destination));
-    for (uint32_t i = 0; i < 1023; ++i)
+    for (uint32_t i = 0; i < MAX_GRAPH_PASSES - 1; ++i)
         ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(
             builder.Copy({std::get<GraphBufferHandle>(source), std::get<GraphBufferHandle>(destination), 0, 0, 4})));
     const auto batch = Prepare(lease, builder, {ticket});
@@ -1508,7 +1508,7 @@ TEST_P(ImageUploads, CopyPassBudgetSplitsContinuationAtRectangleBoundary)
     EXPECT_EQ(copy.region.imageExtent.width, 3u);
     auto recording = Record(lease, graph);
     ASSERT_TRUE(recording);
-    EXPECT_EQ(recording->GetGraphReceipt()->passes, (std::vector<uint32_t>{1023}));
+    EXPECT_EQ(recording->GetGraphReceipt()->passes, (std::vector<uint32_t>{MAX_GRAPH_PASSES - 1}));
     ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(uploader->Submit(batch.id, recording)));
     Complete();
     EXPECT_EQ(Status(ticket).upload.completedBytes, 32u);
@@ -2221,34 +2221,48 @@ TEST_P(VulkanSampledViews, ViewsShareWithinPlanAndRetireAfterFailureDrainOrCompl
         context.reset();
         context.reset(device->CreateFrameContext(info));
         ResetUploader();
-        const auto        lease = Begin();
-        FrameGraphBuilder builder;
-        const auto        texture = Texture(builder);
-        UploadMip(lease, builder, texture, 1, 0, 4);
-        UploadMip(lease, builder, texture, 2, 0, 7);
-        std::vector<RasterDraw> draws;
-        for (uint32_t i = 0; i < 70; ++i) {
-            auto draw = DrawOf(lease, builder, texture, shader, sampler);
-            ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(
-                EditBindings(draw, [&](auto &bindings) { bindings.images.front().view = {ImageViewType::VIEW_2D, i % 2 + 1, 1, 0, 1}; })));
-            draws.push_back(std::move(draw));
+        const auto                              lease = Begin();
+        BufferPtr                               readback;
+        std::shared_ptr<const FrozenFrameGraph> graph;
+        {
+            FrameGraphBuilder builder;
+            FrameGraphImage   image;
+            image.descriptor.format      = PixelFormat::RGBA8_UNORM;
+            image.descriptor.extent      = {4, 4, 1};
+            image.descriptor.mipLevels   = 3;
+            image.descriptor.arrayLayers = 1;
+            image.descriptor.usage       = ImageUsageFlagBit::SAMPLED | ImageUsageFlagBit::TRANSFER_DST;
+            image.image                  = ImagePtr(device->CreateImage(image.descriptor));
+            ASSERT_TRUE(image.image);
+            image.final        = ImageLayout::GENERAL;
+            const auto texture = std::get<GraphImageHandle>(builder.Import(image));
+            UploadMip(lease, builder, texture, 1, 0, 4);
+            UploadMip(lease, builder, texture, 2, 0, 7);
+            std::vector<RasterDraw> draws;
+            for (uint32_t i = 0; i < 70; ++i) {
+                auto draw = DrawOf(lease, builder, texture, shader, sampler);
+                ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(
+                    EditBindings(draw, [&](auto &bindings) { bindings.images.front().view = {ImageViewType::VIEW_2D, i % 2 + 1, 1, 0, 1}; })));
+                draws.push_back(std::move(draw));
+            }
+            readback = Raster(builder, Target(builder), std::move(draws));
+            graph    = Freeze(builder);
         }
-        auto             readback = Raster(builder, Target(builder), std::move(draws));
-        auto             graph    = Freeze(builder);
         SampledViewProbe views(*static_cast<VulkanDevice *>(device));
         views.failAt = 2;
         auto failed  = context->Compile(lease, graph);
         ASSERT_TRUE(std::holds_alternative<FrameError>(failed));
         EXPECT_EQ(std::get<FrameError>(failed).code, FrameErrorCode::COMPILE_FAILED);
         EXPECT_EQ(views.attempts, 2u);
-        EXPECT_EQ(views.destroyed, 1u);
-        EXPECT_TRUE(views.live.empty());
+        // The first subrange view succeeded and stays cached on VulkanImage; retry only creates the second view.
+        EXPECT_EQ(views.destroyed, 0u);
+        EXPECT_EQ(views.live.size(), 1u);
         views.failAt   = 0;
         auto  compiled = context->Compile(lease, graph);
         auto *plan     = std::get_if<std::unique_ptr<BackendCompiledFrame>>(&compiled);
         ASSERT_TRUE(plan);
         EXPECT_EQ(views.live.size(), 2u);
-        EXPECT_EQ(views.attempts, 4u);
+        EXPECT_EQ(views.attempts, 3u);
         views.frozen          = true;
         const auto dispatched = context->Dispatch(*plan);
         ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
@@ -2259,7 +2273,7 @@ TEST_P(VulkanSampledViews, ViewsShareWithinPlanAndRetireAfterFailureDrainOrCompl
         if (outcome == 1) {
             EXPECT_TRUE(std::holds_alternative<EncodingCancelled>(collected));
             plan->reset();
-            EXPECT_TRUE(views.live.empty());
+            EXPECT_EQ(views.live.size(), 2u);
             EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
         } else {
             auto *recording = std::get_if<std::unique_ptr<RecordedFrame>>(&collected);
@@ -2286,14 +2300,15 @@ TEST_P(VulkanSampledViews, ViewsShareWithinPlanAndRetireAfterFailureDrainOrCompl
                 } else {
                     Complete();
                     ExpectBytes(*readback, 7);
-                    EXPECT_TRUE(views.live.empty());
+                    EXPECT_EQ(views.live.size(), 2u);
                 }
             }
         }
         uploader.reset();
         context.reset();
+        graph.reset();
         EXPECT_TRUE(views.live.empty());
-        EXPECT_EQ(views.destroyed, 3u);
+        EXPECT_EQ(views.destroyed, 2u);
         EXPECT_EQ(views.lateCreates, 0u);
     }
 }
@@ -2489,13 +2504,13 @@ TEST_P(TrackedUploads, PrepareRollbackReleasesNewTrackingAndPreservesCpuRetry)
     const auto        a = Supply(), b = Supply(1, 2);
     const auto        lease = Begin();
     FrameGraphBuilder builder;
-    for (uint32_t pass = 0; pass < 1023; ++pass)
+    for (uint32_t pass = 0; pass < MAX_GRAPH_PASSES - 1; ++pass)
         ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy(BufferCopyPass{})));
     const std::array<ResourceTicket, 2> requests{a, b};
     const auto                          result = uploader->Prepare(lease, builder, requests);
     ASSERT_TRUE(std::holds_alternative<FrameError>(result));
     const auto graph  = Freeze(builder);
-    const auto target = Target(*graph, 1023);
+    const auto target = Target(*graph, MAX_GRAPH_PASSES - 1);
     EXPECT_EQ(Status(a).state, RenderResourceState::CPU_READY);
     EXPECT_EQ(Status(b).state, RenderResourceState::CPU_READY);
     EXPECT_EQ(uploader->PendingResourceBytes(), 0u);

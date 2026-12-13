@@ -83,6 +83,7 @@ namespace sky::aurora {
         result.synchronization.pNext = queryRendering ? &result.rendering : nullptr;
         query(gpu, &result.core);
         result.enabledCore.samplerAnisotropy         = result.core.features.samplerAnisotropy;
+        result.enabledCore.independentBlend          = result.core.features.independentBlend;
         result.enabledCore.multiDrawIndirect         = result.core.features.multiDrawIndirect;
         result.enabledCore.drawIndirectFirstInstance = result.core.features.drawIndirectFirstInstance;
         if (!result.timeline.timelineSemaphore)

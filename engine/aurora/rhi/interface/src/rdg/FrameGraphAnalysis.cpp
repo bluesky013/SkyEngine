@@ -9,14 +9,40 @@
 #include <tuple>
 
 namespace sky::aurora {
+    std::variant<FrameError, ResolvedRasterColors> ResolveColorAttachments(const FrameRasterPass &pass) noexcept
+    {
+        const bool hasLegacy    = pass.color != GraphImageHandle{};
+        const bool hasLegacyAux = pass.colorResolve.has_value() || pass.colorView != RasterAttachmentView{};
+        ResolvedRasterColors result;
+        if (!pass.colors.empty()) {
+            if (hasLegacy || hasLegacyAux)
+                return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Raster pass cannot mix colors with legacy color fields"};
+            if (pass.colors.size() > MAX_COLOR_ATTACHMENTS)
+                return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Raster pass exceeds MAX_COLOR_ATTACHMENTS"};
+            result.count = static_cast<uint32_t>(pass.colors.size());
+            for (uint32_t i = 0; i < result.count; ++i)
+                result.attachments[i] = pass.colors[i];
+            return result;
+        }
+        if (hasLegacy) {
+            result.count          = 1;
+            result.attachments[0] = RasterColorAttachment{pass.color, pass.load, pass.store, pass.clear, pass.colorView, pass.colorResolve};
+            return result;
+        }
+        if (hasLegacyAux)
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Depth-only raster pass cannot declare color view or resolve"};
+        return result;
+    }
+
     namespace {
         std::optional<FrameError> ValidateRasterBindingsImpl(const RasterDraw &, const ShaderReflection &, const RasterBindingDraft &);
         using Range = ImageContentSpan;
         bool ColorFormat(PixelFormat format)
         {
-            return format == PixelFormat::RGBA8_UNORM || format == PixelFormat::RGBA8_SRGB || format == PixelFormat::BGRA8_UNORM ||
-                   format == PixelFormat::BGRA8_SRGB || format == PixelFormat::RGBA16_SFLOAT || format == PixelFormat::RGBA32_SFLOAT ||
-                   format == PixelFormat::R32_SFLOAT;
+            return format == PixelFormat::R8_UNORM || format == PixelFormat::R16_SFLOAT || format == PixelFormat::RG16_SFLOAT ||
+                   format == PixelFormat::RG32_SFLOAT || format == PixelFormat::RGBA8_UNORM || format == PixelFormat::RGBA8_SRGB ||
+                   format == PixelFormat::BGRA8_UNORM || format == PixelFormat::BGRA8_SRGB || format == PixelFormat::RGBA16_SFLOAT ||
+                   format == PixelFormat::RGBA32_SFLOAT || format == PixelFormat::R32_SFLOAT;
         }
         bool Overlaps(const std::vector<Range> &ranges, Range requested)
         {
@@ -131,7 +157,7 @@ namespace sky::aurora {
     {
         if (!count || count > MAX_FRAME_IMAGE_SUBRESOURCES)
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Image boundary subresource budget exceeded"};
-        const auto valid = [&](ImageLayout layout) { return layout <= ImageLayout::FEEDBACK_LOOP && (!final || layout != ImageLayout::UNDEFINED); };
+        const auto valid = [&](ImageLayout layout) { return layout < ImageLayout::END && (!final || layout != ImageLayout::UNDEFINED); };
         if (const auto *uniform = std::get_if<ImageLayout>(&state.layouts)) {
             if (!valid(*uniform))
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Invalid image boundary layout"};
@@ -554,15 +580,27 @@ namespace sky::aurora {
             {
                 return CountGroups(pass.groups) && ChargeDeclarations(std::holds_alternative<ComputeIndirectDispatch>(pass.dispatch) ? 1 : 0);
             }
+            bool CountDeclarations(const ClearImagePass &)
+            {
+                return ChargeDeclarations(1);
+            }
             bool CountDeclarations(const FrameRasterPass &pass)
             {
-                if (!ChargeDeclarations((pass.color != GraphImageHandle{} ? 1 : 0) + (pass.depth ? 1 : 0) + (pass.colorResolve ? 1 : 0) +
-                                        (pass.depth && pass.depth->resolve ? 1 : 0)) ||
-                    !ChargeDeclarations(pass.draws.size()))
+                uint64_t attachments = (pass.depth ? 1 : 0) + (pass.depth && pass.depth->resolve ? 1 : 0);
+                if (!pass.colors.empty()) {
+                    attachments += pass.colors.size();
+                    for (const auto &att : pass.colors)
+                        if (att.resolve)
+                            ++attachments;
+                } else {
+                    attachments += (pass.color != GraphImageHandle{} ? 1 : 0) + (pass.colorResolve ? 1 : 0);
+                }
+                if (!ChargeDeclarations(attachments) || !ChargeDeclarations(pass.draws.size()))
                     return false;
                 for (const auto &draw : pass.draws)
                     if (!ChargeDeclarations(draw.vertices.size()) || !ChargeDeclarations(draw.attributes.size()) ||
-                        !ChargeDeclarations((draw.indexed ? 1 : 0) + (draw.indirect ? 1 : 0)) || !CountGroups(draw.groups))
+                        !ChargeDeclarations(draw.blendStates.size()) || !ChargeDeclarations((draw.indexed ? 1 : 0) + (draw.indirect ? 1 : 0)) ||
+                        !CountGroups(draw.groups))
                         return false;
                 return true;
             }
@@ -586,8 +624,8 @@ namespace sky::aurora {
 
             std::optional<FrameError> ValidateResources()
             {
-                if (!graph.GetId() || data.buffers.size() > 256 || data.images.size() > 256 || data.passes.size() > 1024 ||
-                    data.exports.size() > 256 || data.imageExports.size() > 256)
+                if (!graph.GetId() || data.buffers.size() > MAX_GRAPH_BUFFERS || data.images.size() > MAX_GRAPH_IMAGES ||
+                    data.passes.size() > MAX_GRAPH_PASSES || data.exports.size() > MAX_GRAPH_EXPORTS || data.imageExports.size() > MAX_GRAPH_EXPORTS)
                     return Invalid("Invalid graph identity or graph budget exceeded");
                 initialBuffers.resize(data.buffers.size());
                 for (size_t i = 0; i < data.buffers.size(); ++i) {
@@ -674,8 +712,9 @@ namespace sky::aurora {
                             {graph.GetId(), static_cast<uint32_t>(i)});
                     if (desc.samples != SampleCount::X1 &&
                         ((desc.samples != SampleCount::X2 && desc.samples != SampleCount::X4 && desc.samples != SampleCount::X8) ||
-                         (desc.format == PixelFormat::RGBA32_SFLOAT || desc.format == PixelFormat::R32_SFLOAT) || desc.mipLevels != 1 ||
-                         desc.memory != MemoryType::GPU_ONLY || desc.viewUsage ||
+                         (desc.format == PixelFormat::RGBA32_SFLOAT || desc.format == PixelFormat::RG32_SFLOAT ||
+                          desc.format == PixelFormat::R32_SFLOAT) ||
+                         desc.mipLevels != 1 || desc.memory != MemoryType::GPU_ONLY || desc.viewUsage ||
                          desc.usage !=
                              ImageUsageFlags(desc.format == PixelFormat::D32 ? ImageUsageFlagBit::DEPTH_STENCIL : ImageUsageFlagBit::RENDER_TARGET)))
                         return WithImage(FrameError{FrameErrorCode::UNSUPPORTED,
@@ -766,7 +805,11 @@ namespace sky::aurora {
                 return {};
             }
 
-            std::optional<FrameError> CollectDraw(const RasterDraw &draw, const FrameRasterPass &raster, Extent2D extent, Accesses &access)
+            std::optional<FrameError> CollectDraw(const RasterDraw           &draw,
+                                                  const FrameRasterPass      &raster,
+                                                  const ResolvedRasterColors &colors,
+                                                  Extent2D                    extent,
+                                                  Accesses                   &access)
             {
                 if (const auto error = ValidateBindingGroups(draw.shader.Get(), draw.groups))
                     return *error;
@@ -803,6 +846,10 @@ namespace sky::aurora {
                     return Invalid("Invalid raster input budget or depth state");
                 if (draw.depth.test && raster.depth->load == LoadOp::DONT_CARE)
                     return Invalid("Depth test reads undefined depth");
+                if (raster.depth && raster.depth->readOnly && draw.depth.write)
+                    return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Read-only depth attachment rejects depth writes"};
+                if (!draw.blendStates.empty() && draw.blendStates.size() != colors.count)
+                    return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Raster draw blendStates count must match color attachment count"};
                 if (indirect) {
                     const auto &value = *draw.indirect;
                     if (!value.drawCount || !value.arguments.size || value.arguments.offset % 4)
@@ -886,19 +933,25 @@ namespace sky::aurora {
                     }
                 }
                 for (const auto &binding : bindings.images) {
-                    if (!bind(binding.set, binding.binding) || !ValidImage(binding.image) || binding.image == raster.color ||
-                        (raster.depth && binding.image == raster.depth->image) ||
-                        (raster.colorResolve && binding.image == raster.colorResolve->image) ||
-                        (raster.depth && raster.depth->resolve && binding.image == raster.depth->resolve->image))
+                    bool attachmentFeedback = !bind(binding.set, binding.binding) || !ValidImage(binding.image) ||
+                                              (raster.depth && !raster.depth->readOnly && binding.image == raster.depth->image) ||
+                                              (raster.depth && raster.depth->resolve && binding.image == raster.depth->resolve->image);
+                    for (uint32_t i = 0; !attachmentFeedback && i < colors.count; ++i)
+                        attachmentFeedback = binding.image == colors.attachments[i].image ||
+                                             (colors.attachments[i].resolve && binding.image == colors.attachments[i].resolve->image);
+                    if (attachmentFeedback)
                         return WithImage(Invalid("Invalid sampled image binding or attachment feedback"), binding.image, binding.view);
-                    const auto &sampled  = data.images[binding.image.index].descriptor;
-                    const auto *resource = reflection.Find(binding.set, binding.binding);
-                    const bool  scalar   = sampled.format == PixelFormat::D32 || sampled.format == PixelFormat::R32_SFLOAT;
-                    if (scalar && (!resource || resource->type != ShaderResourceType::SAMPLED_IMAGE ||
-                                   resource->texture.scalarType != ShaderScalarType::FLOAT || resource->texture.components != 1))
-                        return Invalid("Depth sampling requires a float scalar texture binding");
-                    if (resource && !scalar && resource->texture.components != 4)
-                        return Invalid("Color sampling requires a float4 texture binding");
+                    const auto    &sampled            = data.images[binding.image.index].descriptor;
+                    const auto    *resource           = reflection.Find(binding.set, binding.binding);
+                    const uint32_t expectedComponents = GetImageFormatInfo(sampled.format).components;
+                    if (sampled.format == PixelFormat::D32) {
+                        if (!resource || resource->type != ShaderResourceType::SAMPLED_IMAGE ||
+                            resource->texture.scalarType != ShaderScalarType::FLOAT || resource->texture.components != 1)
+                            return Invalid("Depth sampling requires a float scalar texture binding");
+                    } else if (resource && (resource->texture.scalarType != ShaderScalarType::FLOAT ||
+                                            resource->texture.components != expectedComponents)) {
+                        return Invalid("Sampled image format component count does not match shader texture binding");
+                    }
                     auto resolved = ResolveRasterImageView(binding.view, sampled);
                     if (const auto *error = std::get_if<FrameError>(&resolved))
                         return *error;
@@ -921,12 +974,17 @@ namespace sky::aurora {
                         return Invalid("Invalid sampler binding");
                 if (auto error = ValidateRasterBindingsImpl(draw, draw.shader->GetReflection(), bindings))
                     return error;
-                const auto &blend = draw.blend;
-                if (blend.writeMask > 0xF || blend.srcColor > BlendFactor::ONE_MINUS_SRC1_ALPHA ||
-                    blend.dstColor > BlendFactor::ONE_MINUS_SRC1_ALPHA || blend.srcAlpha > BlendFactor::ONE_MINUS_SRC1_ALPHA ||
-                    blend.dstAlpha > BlendFactor::ONE_MINUS_SRC1_ALPHA || blend.colorBlendOp > BlendOp::SUBTRACT ||
-                    blend.alphaBlendOp > BlendOp::SUBTRACT)
+                const auto validBlend = [](const BlendState &blend) {
+                    return blend.writeMask <= 0xF && blend.srcColor <= BlendFactor::ONE_MINUS_SRC1_ALPHA &&
+                           blend.dstColor <= BlendFactor::ONE_MINUS_SRC1_ALPHA && blend.srcAlpha <= BlendFactor::ONE_MINUS_SRC1_ALPHA &&
+                           blend.dstAlpha <= BlendFactor::ONE_MINUS_SRC1_ALPHA && blend.colorBlendOp <= BlendOp::SUBTRACT &&
+                           blend.alphaBlendOp <= BlendOp::SUBTRACT;
+                };
+                if (!validBlend(draw.blend))
                     return Invalid("Invalid raster blend state");
+                for (const auto &blend : draw.blendStates)
+                    if (!validBlend(blend))
+                        return Invalid("Invalid raster blend state");
                 if (r.offset.x < 0 || r.offset.y < 0 || uint32_t(r.offset.x) >= extent.width || uint32_t(r.offset.y) >= extent.height ||
                     r.extent.width > extent.width - r.offset.x || r.extent.height > extent.height - r.offset.y ||
                     ((!r.extent.width || !r.extent.height) && (r.extent.width || r.extent.height || r.offset.x || r.offset.y)))
@@ -1061,10 +1119,12 @@ namespace sky::aurora {
                         return Invalid("Missing compute image reflection");
                     if (!ValidImage(binding.image))
                         return WithImage(Invalid("Invalid compute image binding"), binding.image, binding.view);
-                    const auto format = data.images[binding.image.index].descriptor.format;
-                    if ((format == PixelFormat::R32_SFLOAT || format == PixelFormat::D32) &&
-                        (resource->texture.scalarType != ShaderScalarType::FLOAT || resource->texture.components != 1))
-                        return WithImage(Invalid("Scalar float images require a float scalar texture binding"), binding.image, binding.view);
+                    const auto     format             = data.images[binding.image.index].descriptor.format;
+                    const uint32_t expectedComponents = GetImageFormatInfo(format).components;
+                    if (expectedComponents != 4 &&
+                        (resource->texture.scalarType != ShaderScalarType::FLOAT || resource->texture.components != expectedComponents))
+                        return WithImage(Invalid("Sampled/storage image format component count does not match shader texture binding"),
+                                         binding.image, binding.view);
                     if (auto error = AddDeclaredImage(access, binding, true, resource->type == ShaderResourceType::STORAGE_IMAGE, resource->stages))
                         return *error;
                 }
@@ -1112,109 +1172,200 @@ namespace sky::aurora {
 
                 return {};
             }
-            std::optional<FrameError> CollectAccess(const FrameRasterPass &raster, Accesses &access)
+            std::optional<FrameError> CollectAccess(const ClearImagePass &clear, Accesses &access)
             {
-                const bool hasColor = raster.color != GraphImageHandle{};
-                if ((hasColor && !ValidImage(raster.color)) || (!hasColor && !raster.depth) || (raster.depth && !ValidImage(raster.depth->image)) ||
-                    raster.load > LoadOp::CLEAR || raster.store > StoreOp::STORE || raster.draws.size() > 4096)
-                    return Invalid("Invalid raster attachment or draw budget");
-                if ((!hasColor && (raster.colorResolve || raster.colorLocalRead || raster.colorView != RasterAttachmentView{})) ||
-                    (raster.colorLocalRead && raster.load != LoadOp::LOAD))
-                    return Invalid("Color local read requires loaded contents");
-                if (const auto error = ChargeAccessWork((hasColor ? 1 : 0) + (raster.depth ? 1 : 0) + (raster.colorResolve ? 1 : 0) +
-                                                        (raster.depth && raster.depth->resolve ? 1 : 0)))
-                    return *error;
-                const auto  attachment    = hasColor ? raster.color : raster.depth->image;
-                const auto &color         = data.images[attachment.index].descriptor;
-                auto        colorResolved = ResolveRasterAttachmentView(hasColor ? raster.colorView : raster.depth->view, color);
-                if (const auto *error = std::get_if<FrameError>(&colorResolved))
-                    return *error;
-                const auto &colorView    = std::get<ResolvedRasterAttachmentView>(colorResolved);
-                const auto &colorOffsets = imageOffsets[attachment.index];
-                const Use   image{imageBase + attachment.index, {colorOffsets[colorView.subresource], colorOffsets[colorView.subresource + 1]}};
-                const auto &extent = colorView.extent;
-                if (hasColor && (!ColorFormat(color.format) || !color.usage.TestBit(ImageUsageFlagBit::RENDER_TARGET)))
-                    return Invalid("Raster color requires a color render target");
-                if (raster.colorResolve) {
-                    const auto &resolve = *raster.colorResolve;
-                    if (!ValidImage(resolve.image) || resolve.image == raster.color || color.samples == SampleCount::X1 ||
-                        raster.load == LoadOp::DONT_CARE)
-                        return Invalid("Invalid color resolve source/target or undefined source contents");
-                    const auto &desc     = data.images[resolve.image.index].descriptor;
-                    auto        resolved = ResolveRasterAttachmentView(resolve.view, desc);
-                    if (const auto *error = std::get_if<FrameError>(&resolved))
-                        return *error;
-                    const auto &view = std::get<ResolvedRasterAttachmentView>(resolved);
-                    if (desc.samples != SampleCount::X1 || desc.format != color.format || view.extent.width != extent.width ||
-                        view.extent.height != extent.height || !desc.usage.TestBit(ImageUsageFlagBit::RENDER_TARGET))
-                        return Invalid("Color resolve target must match format/extent and have one sample");
-                    const auto &offsets = imageOffsets[resolve.image.index];
-                    const Use   use{imageBase + resolve.image.index, {offsets[view.subresource], offsets[view.subresource + 1]}};
+                if (!ValidImage(clear.image))
+                    return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Invalid clear image handle"};
+                const auto &desc    = data.images[clear.image.index].descriptor;
+                const bool  isDepth = desc.format == PixelFormat::D32;
+                const bool  isColor = ColorFormat(desc.format);
+                if (!isColor && !isDepth)
+                    return FrameError{FrameErrorCode::UNSUPPORTED, "ClearImagePass requires a supported color or D32 image"};
+                if (isColor && !desc.usage.TestBit(ImageUsageFlagBit::RENDER_TARGET))
+                    return FrameError{FrameErrorCode::INVALID_ARGUMENT, "ClearImagePass color target requires RENDER_TARGET usage"};
+                if (isDepth &&
+                    (!desc.usage.TestBit(ImageUsageFlagBit::DEPTH_STENCIL) || !std::isfinite(clear.depth) || clear.depth < 0.f || clear.depth > 1.f))
+                    return FrameError{FrameErrorCode::INVALID_ARGUMENT, "ClearImagePass depth target requires DEPTH_STENCIL usage and valid depth"};
+                const auto        &range          = clear.range;
+                const AspectFlags  expectedAspect = isDepth ? AspectFlagBit::DEPTH_BIT : AspectFlagBit::COLOR_BIT;
+                if (!range.levels || !range.layers || range.baseLevel >= desc.mipLevels || range.levels > desc.mipLevels - range.baseLevel ||
+                    range.baseLayer >= desc.arrayLayers || range.layers > desc.arrayLayers - range.baseLayer ||
+                    (range.aspectMask && range.aspectMask != expectedAspect))
+                    return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Invalid ClearImagePass subresource range"};
+                if (const auto error = ChargeAccessWork(uint64_t(range.levels) * range.layers))
+                    return WithImage(*error, clear.image);
+                const auto &offsets = imageOffsets[clear.image.index];
+                for (uint32_t layer = range.baseLayer; layer < range.baseLayer + range.layers; ++layer) {
+                    const auto first = uint64_t(layer) * desc.mipLevels + range.baseLevel;
+                    const Use  use{imageBase + clear.image.index, {offsets[first], offsets[first + range.levels]}};
                     access.writes.push_back(use);
                     access.defines.push_back(use);
-                    access.resources.images.push_back({resolve.image, view.range, FrameImageUseKind::COLOR_RESOLVE, FrameAccessMode::WRITE});
+                }
+                access.resources.images.push_back({clear.image,
+                                                   {range.baseLevel, range.levels, range.baseLayer, range.layers, expectedAspect},
+                                                   isDepth ? FrameImageUseKind::DEPTH_ATTACHMENT : FrameImageUseKind::COLOR_ATTACHMENT,
+                                                   FrameAccessMode::WRITE});
+                return {};
+            }
+            std::optional<FrameError> CollectAccess(const FrameRasterPass &raster, Accesses &access)
+            {
+                const auto resolvedColors = ResolveColorAttachments(raster);
+                if (const auto *error = std::get_if<FrameError>(&resolvedColors))
+                    return *error;
+                const auto &colors   = std::get<ResolvedRasterColors>(resolvedColors);
+                const bool  hasColor = colors.count > 0;
+                if ((!hasColor && !raster.depth) || (raster.depth && !ValidImage(raster.depth->image)) || raster.draws.size() > 4096)
+                    return Invalid("Invalid raster attachment or draw budget");
+                if (!hasColor && raster.colorLocalRead)
+                    return Invalid("Color local read requires loaded contents");
+                if (raster.colorLocalRead) {
+                    for (uint32_t i = 0; i < colors.count; ++i)
+                        if (colors.attachments[i].load != LoadOp::LOAD)
+                            return Invalid("Color local read requires loaded contents");
+                }
+                uint64_t attachmentWork = colors.count + (raster.depth ? 1u : 0u) + (raster.depth && raster.depth->resolve ? 1u : 0u);
+                for (uint32_t i = 0; i < colors.count; ++i)
+                    if (colors.attachments[i].resolve)
+                        ++attachmentWork;
+                if (const auto error = ChargeAccessWork(attachmentWork))
+                    return *error;
+
+                std::vector<std::pair<uint32_t, uint32_t>> attachmentSubresources;
+                const auto                                 claimSubresource = [&](uint32_t imageIndex, uint32_t subresource) {
+                    for (const auto &[existingImg, existingSub] : attachmentSubresources)
+                        if (existingImg == imageIndex && existingSub == subresource)
+                            return false;
+                    attachmentSubresources.emplace_back(imageIndex, subresource);
+                    return true;
+                };
+
+                Extent2D    extent{};
+                SampleCount samples = SampleCount::X1;
+                bool        hasRef  = false;
+                std::array<ResolvedRasterAttachmentView, MAX_COLOR_ATTACHMENTS> colorViews{};
+                for (uint32_t i = 0; i < colors.count; ++i) {
+                    const auto &att = colors.attachments[i];
+                    if (!ValidImage(att.image) || att.load > LoadOp::CLEAR || att.store > StoreOp::STORE)
+                        return Invalid("Invalid raster attachment or draw budget");
+                    const auto &desc = data.images[att.image.index].descriptor;
+                    if (!ColorFormat(desc.format) || !desc.usage.TestBit(ImageUsageFlagBit::RENDER_TARGET))
+                        return Invalid("Raster color requires a color render target");
+                    auto resolved = ResolveRasterAttachmentView(att.view, desc);
+                    if (const auto *error = std::get_if<FrameError>(&resolved))
+                        return *error;
+                    colorViews[i] = std::get<ResolvedRasterAttachmentView>(resolved);
+                    if (!hasRef) {
+                        extent  = colorViews[i].extent;
+                        samples = desc.samples;
+                        hasRef  = true;
+                    } else if (colorViews[i].extent.width != extent.width || colorViews[i].extent.height != extent.height ||
+                               desc.samples != samples) {
+                        return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Raster color attachments must match extent and sample count"};
+                    }
+                    if (!claimSubresource(att.image.index, colorViews[i].subresource))
+                        return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Raster attachments cannot alias the same image subresource"};
+                    if (att.resolve) {
+                        const auto &resolve = *att.resolve;
+                        if (!ValidImage(resolve.image) || desc.samples == SampleCount::X1 || att.load == LoadOp::DONT_CARE)
+                            return Invalid("Invalid color resolve source/target or undefined source contents");
+                        const auto &resolveDesc = data.images[resolve.image.index].descriptor;
+                        auto        resView     = ResolveRasterAttachmentView(resolve.view, resolveDesc);
+                        if (const auto *error = std::get_if<FrameError>(&resView))
+                            return *error;
+                        const auto &view = std::get<ResolvedRasterAttachmentView>(resView);
+                        if (!claimSubresource(resolve.image.index, view.subresource))
+                            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Raster attachments cannot alias the same image subresource"};
+                        if (resolveDesc.samples != SampleCount::X1 || resolveDesc.format != desc.format || view.extent.width != extent.width ||
+                            view.extent.height != extent.height || !resolveDesc.usage.TestBit(ImageUsageFlagBit::RENDER_TARGET))
+                            return Invalid("Color resolve target must match format/extent and have one sample");
+                        const auto &offsets = imageOffsets[resolve.image.index];
+                        const Use   use{imageBase + resolve.image.index, {offsets[view.subresource], offsets[view.subresource + 1]}};
+                        access.writes.push_back(use);
+                        access.defines.push_back(use);
+                        access.resources.images.push_back({resolve.image, view.range, FrameImageUseKind::COLOR_RESOLVE, FrameAccessMode::WRITE});
+                    }
                 }
                 if (raster.depth) {
                     const auto &depth = *raster.depth;
                     if (!ValidImage(depth.image) || depth.load > LoadOp::CLEAR || depth.store > StoreOp::STORE || !std::isfinite(depth.clear) ||
                         depth.clear < 0.f || depth.clear > 1.f)
                         return Invalid("Invalid depth attachment");
+                    if (depth.readOnly && (depth.load != LoadOp::LOAD || depth.store != StoreOp::STORE || depth.resolve.has_value()))
+                        return FrameError{FrameErrorCode::INVALID_ARGUMENT,
+                                          "Read-only depth attachment requires LoadOp::LOAD, StoreOp::STORE, and no resolve"};
                     const auto &desc          = data.images[depth.image.index].descriptor;
                     auto        depthResolved = ResolveRasterAttachmentView(depth.view, desc);
                     if (const auto *error = std::get_if<FrameError>(&depthResolved))
                         return *error;
                     const auto &view = std::get<ResolvedRasterAttachmentView>(depthResolved);
-                    if (desc.format != PixelFormat::D32 || !desc.usage.TestBit(ImageUsageFlagBit::DEPTH_STENCIL) || desc.samples != color.samples ||
-                        view.extent.width != extent.width || view.extent.height != extent.height)
+                    if (!hasRef) {
+                        extent  = view.extent;
+                        samples = desc.samples;
+                        hasRef  = true;
+                    }
+                    if (desc.format != PixelFormat::D32 || !desc.usage.TestBit(ImageUsageFlagBit::DEPTH_STENCIL))
                         return Invalid("Depth view does not match raster extent/format/sample count");
+                    if (desc.samples != samples || view.extent.width != extent.width || view.extent.height != extent.height)
+                        return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Depth view does not match raster extent/format/sample count"};
+                    if (!claimSubresource(depth.image.index, view.subresource))
+                        return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Raster attachments cannot alias the same image subresource"};
                     const auto &offsets = imageOffsets[depth.image.index];
                     const Use   use{imageBase + depth.image.index, {offsets[view.subresource], offsets[view.subresource + 1]}};
-                    if (depth.load == LoadOp::LOAD)
+                    if (depth.readOnly) {
                         access.reads.push_back(use);
-                    access.writes.push_back(use);
-                    if (depth.store == StoreOp::STORE && depth.load != LoadOp::DONT_CARE)
-                        access.defines.push_back(use);
-                    access.resources.images.push_back({depth.image, view.range, FrameImageUseKind::DEPTH_ATTACHMENT,
-                                                       depth.load == LoadOp::LOAD ? FrameAccessMode::READ_WRITE : FrameAccessMode::WRITE});
-                    if (depth.resolve) {
-                        const auto &resolve = *depth.resolve;
-                        if (!ValidImage(resolve.image) || resolve.image == depth.image || resolve.image == raster.color ||
-                            (raster.colorResolve && resolve.image == raster.colorResolve->image) || desc.samples == SampleCount::X1 ||
-                            depth.load == LoadOp::DONT_CARE ||
-                            (resolve.mode != DepthResolveMode::MINIMUM && resolve.mode != DepthResolveMode::MAXIMUM))
-                            return Invalid("Invalid depth resolve source, target or mode");
-                        const auto &target   = data.images[resolve.image.index].descriptor;
-                        auto        resolved = ResolveRasterAttachmentView(resolve.view, target);
-                        if (const auto *error = std::get_if<FrameError>(&resolved))
-                            return *error;
-                        const auto &targetView = std::get<ResolvedRasterAttachmentView>(resolved);
-                        if (target.format != PixelFormat::D32 || target.samples != SampleCount::X1 || target.memory != MemoryType::GPU_ONLY ||
-                            !target.usage.TestBit(ImageUsageFlagBit::DEPTH_STENCIL) || targetView.extent.width != extent.width ||
-                            targetView.extent.height != extent.height)
-                            return Invalid("Depth resolve target must match D32 extent and have one sample");
-                        const auto &targetOffsets = imageOffsets[resolve.image.index];
-                        const Use   targetUse{imageBase + resolve.image.index,
-                                              {targetOffsets[targetView.subresource], targetOffsets[targetView.subresource + 1]}};
-                        access.writes.push_back(targetUse);
-                        access.defines.push_back(targetUse);
-                        access.resources.images.push_back(
-                            {resolve.image, targetView.range, FrameImageUseKind::DEPTH_RESOLVE, FrameAccessMode::WRITE});
+                        access.resources.images.push_back({depth.image, view.range, FrameImageUseKind::DEPTH_ATTACHMENT, FrameAccessMode::READ});
+                    } else {
+                        if (depth.load == LoadOp::LOAD)
+                            access.reads.push_back(use);
+                        access.writes.push_back(use);
+                        if (depth.store == StoreOp::STORE && depth.load != LoadOp::DONT_CARE)
+                            access.defines.push_back(use);
+                        access.resources.images.push_back({depth.image, view.range, FrameImageUseKind::DEPTH_ATTACHMENT,
+                                                           depth.load == LoadOp::LOAD ? FrameAccessMode::READ_WRITE : FrameAccessMode::WRITE});
+                        if (depth.resolve) {
+                            const auto &resolve = *depth.resolve;
+                            if (!ValidImage(resolve.image) || desc.samples == SampleCount::X1 || depth.load == LoadOp::DONT_CARE ||
+                                (resolve.mode != DepthResolveMode::MINIMUM && resolve.mode != DepthResolveMode::MAXIMUM))
+                                return Invalid("Invalid depth resolve source, target or mode");
+                            const auto &target   = data.images[resolve.image.index].descriptor;
+                            auto        resolved = ResolveRasterAttachmentView(resolve.view, target);
+                            if (const auto *error = std::get_if<FrameError>(&resolved))
+                                return *error;
+                            const auto &targetView = std::get<ResolvedRasterAttachmentView>(resolved);
+                            if (!claimSubresource(resolve.image.index, targetView.subresource))
+                                return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Raster attachments cannot alias the same image subresource"};
+                            if (target.format != PixelFormat::D32 || target.samples != SampleCount::X1 || target.memory != MemoryType::GPU_ONLY ||
+                                !target.usage.TestBit(ImageUsageFlagBit::DEPTH_STENCIL) || targetView.extent.width != extent.width ||
+                                targetView.extent.height != extent.height)
+                                return Invalid("Depth resolve target must match D32 extent and have one sample");
+                            const auto &targetOffsets = imageOffsets[resolve.image.index];
+                            const Use   targetUse{imageBase + resolve.image.index,
+                                                  {targetOffsets[targetView.subresource], targetOffsets[targetView.subresource + 1]}};
+                            access.writes.push_back(targetUse);
+                            access.defines.push_back(targetUse);
+                            access.resources.images.push_back(
+                                {resolve.image, targetView.range, FrameImageUseKind::DEPTH_RESOLVE, FrameAccessMode::WRITE});
+                        }
                     }
                 }
 
                 for (const auto &draw : raster.draws) {
-                    if (auto error = CollectDraw(draw, raster, extent, access))
+                    if (auto error = CollectDraw(draw, raster, colors, extent, access))
                         return error;
                 }
 
-                if (hasColor) {
-                    if (raster.load == LoadOp::LOAD)
+                for (uint32_t i = 0; i < colors.count; ++i) {
+                    const auto &att          = colors.attachments[i];
+                    const auto &colorOffsets = imageOffsets[att.image.index];
+                    const Use   image{imageBase + att.image.index,
+                                      {colorOffsets[colorViews[i].subresource], colorOffsets[colorViews[i].subresource + 1]}};
+                    if (att.load == LoadOp::LOAD)
                         access.reads.push_back(image);
                     access.writes.push_back(image);
-                    if (raster.store == StoreOp::STORE && raster.load != LoadOp::DONT_CARE)
+                    if (att.store == StoreOp::STORE && att.load != LoadOp::DONT_CARE)
                         access.defines.push_back(image);
-                    access.resources.images.push_back({raster.color, colorView.range, FrameImageUseKind::COLOR_ATTACHMENT,
-                                                       raster.load == LoadOp::LOAD ? FrameAccessMode::READ_WRITE : FrameAccessMode::WRITE});
+                    access.resources.images.push_back({att.image, colorViews[i].range, FrameImageUseKind::COLOR_ATTACHMENT,
+                                                       att.load == LoadOp::LOAD ? FrameAccessMode::READ_WRITE : FrameAccessMode::WRITE});
                 }
 
                 return {};
@@ -1395,7 +1546,8 @@ namespace sky::aurora {
     {
         if (image.imageType != ImageType::IMAGE_2D || (!ColorFormat(image.format) && image.format != PixelFormat::D32) ||
             (image.samples != SampleCount::X1 &&
-             ((image.format == PixelFormat::RGBA32_SFLOAT || image.format == PixelFormat::R32_SFLOAT) || image.mipLevels != 1 ||
+             ((image.format == PixelFormat::RGBA32_SFLOAT || image.format == PixelFormat::RG32_SFLOAT || image.format == PixelFormat::R32_SFLOAT) ||
+              image.mipLevels != 1 ||
               (image.samples != SampleCount::X2 && image.samples != SampleCount::X4 && image.samples != SampleCount::X8))))
             return FrameError{FrameErrorCode::UNSUPPORTED,
                               "Raster attachments require supported RGBA8/RGBA16_FLOAT/RGBA32_FLOAT/R32_FLOAT/D32 2D samples"};
@@ -1428,7 +1580,8 @@ namespace sky::aurora {
         case ShaderResourceType::SAMPLER: return resource.sampler == ShaderSamplerType::REGULAR;
         case ShaderResourceType::SAMPLED_IMAGE:
             return resource.texture.dimension == ShaderTextureDimension::D2 && !resource.texture.multisampled &&
-                   resource.texture.scalarType == ShaderScalarType::FLOAT && (resource.texture.components == 4 || resource.texture.components == 1);
+                   resource.texture.scalarType == ShaderScalarType::FLOAT &&
+                   (resource.texture.components == 4 || resource.texture.components == 2 || resource.texture.components == 1);
         default: return false;
         }
     }
@@ -1519,6 +1672,11 @@ namespace sky::aurora {
             return std::less<const Shader *>{}(a.shader.Get(), b.shader.Get());
         if (blend(a.blend) != blend(b.blend))
             return blend(a.blend) < blend(b.blend);
+        if (a.blendStates.size() != b.blendStates.size())
+            return a.blendStates.size() < b.blendStates.size();
+        for (size_t i = 0; i < a.blendStates.size(); ++i)
+            if (blend(a.blendStates[i]) != blend(b.blendStates[i]))
+                return blend(a.blendStates[i]) < blend(b.blendStates[i]);
         if (a.depth != b.depth)
             return std::tie(a.depth.test, a.depth.write, a.depth.compare) < std::tie(b.depth.test, b.depth.write, b.depth.compare);
         if (a.attributes != b.attributes)
@@ -1534,10 +1692,13 @@ namespace sky::aurora {
                 return std::tie(a.vertices[i].stride, a.vertices[i].rate) < std::tie(b.vertices[i].stride, b.vertices[i].rate);
         return false;
     }
-    PipelineState RasterPipelineState(const RasterDraw &draw)
+    PipelineState RasterPipelineState(const RasterDraw &draw, uint32_t colorAttachmentCount)
     {
         PipelineState result;
-        result.blendStates                 = {draw.blend};
+        const uint32_t count = std::min<uint32_t>(colorAttachmentCount, MAX_COLOR_ATTACHMENTS);
+        result.blendStates.reserve(count);
+        for (uint32_t i = 0; i < count; ++i)
+            result.blendStates.push_back(ResolveDrawBlendState(draw, i));
         result.rasterState.depthClipEnable = true;
         result.depthStencil.depthTest      = draw.depth.test;
         result.depthStencil.depthWrite     = draw.depth.write;

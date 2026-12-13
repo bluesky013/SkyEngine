@@ -2,6 +2,7 @@
 
 #include "GpuTestSupport.h"
 #include "graph/FrameGraphBuilder.h"
+#include "rdg/VulkanFramebufferCache.h"
 #include "rdg/VulkanRenderPassCache.h"
 #include <algorithm>
 #include <atomic>
@@ -18,6 +19,7 @@ namespace {
     {
         device.GetFramePipelineCache().Clear();
         device.GetFrameComputePipelineCache().Clear();
+        device.GetFramebufferCache().Clear();
         device.GetRenderPassCache().Clear();
     }
     struct NativeProbe {
@@ -1898,10 +1900,10 @@ TEST_P(VulkanFrameCompilerFixture, CompatiblePassesFuseAndMatchSplitReference)
                 if (renderPass) {
                     ASSERT_TRUE(std::holds_alternative<VulkanRenderPassInheritance>(pass.inheritance));
                     auto       info  = std::get<VulkanRenderPassInheritance>(pass.inheritance).GetInfo();
-                    const auto scope = split ? i : 0;
-                    ASSERT_LT(scope, probe.framebuffers.size());
-                    EXPECT_EQ(info.renderPass, probe.framebuffers[scope].first);
-                    EXPECT_EQ(info.framebuffer, probe.framebuffers[scope].second);
+                    const auto fbIndex = split ? std::min<uint32_t>(i, 1u) : 0u;
+                    ASSERT_LT(fbIndex, probe.framebuffers.size());
+                    EXPECT_EQ(info.renderPass, probe.framebuffers[fbIndex].first);
+                    EXPECT_EQ(info.framebuffer, probe.framebuffers[fbIndex].second);
                     EXPECT_EQ(info.subpass, split ? 0 : i);
                     EXPECT_EQ(info.subpass, probe.pipelineSubpasses[i]);
                     EXPECT_EQ(info.pNext, nullptr);
@@ -2239,6 +2241,318 @@ TEST_P(VulkanFrameCompilerFixture, SameLeaseCancelAndRetryAndRenderPassEvictionR
         EXPECT_EQ(probe.renderPassPipelines, 0u);
         std::get<std::unique_ptr<BackendCompiledFrame>>(recompiled).reset();
         EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(nextLease)));
+    }
+}
+
+TEST_P(VulkanFrameCompilerFixture, MrtMixedFormatsIndependentBlendsAndResolveSerialAndParallel)
+{
+    const auto vs   = CompileGpuFunction(*device, kGpuMrt4Source, ShaderStageFlagBit::VS, "VSMain");
+    const auto fs4  = CompileGpuFunction(*device, kGpuMrt4Source, ShaderStageFlagBit::FS, "FSMrt4");
+    const auto fs2  = CompileGpuFunction(*device, kGpuMrt4Source, ShaderStageFlagBit::FS, "FSMrt2");
+    ASSERT_TRUE(vs && fs4 && fs2);
+    Shader::Descriptor desc4{};
+    desc4.vs = vs.Get();
+    desc4.ps = fs4.Get();
+    ShaderPtr mrt4Shader(device->CreateShader(desc4));
+    Shader::Descriptor desc2{};
+    desc2.vs = vs.Get();
+    desc2.ps = fs2.Get();
+    ShaderPtr mrt2Shader(device->CreateShader(desc2));
+    ASSERT_TRUE(mrt4Shader && mrt2Shader);
+
+    for (const uint32_t workers : {1u, 3u}) {
+        SCOPED_TRACE(workers);
+        context.reset(device->CreateFrameContext({2, workers, 120 + workers, 8}));
+        ASSERT_TRUE(context);
+
+        FrameGraphBuilder builder;
+        const auto makeRt = [&](PixelFormat fmt, SampleCount samples = SampleCount::X1) {
+            Image::Descriptor d;
+            d.format  = fmt;
+            d.extent  = {8, 8, 1};
+            d.samples = samples;
+            d.usage   = samples == SampleCount::X1 ? (ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC)
+                                                   : ImageUsageFlags(ImageUsageFlagBit::RENDER_TARGET);
+            return std::get<GraphImageHandle>(builder.CreateTransient(d));
+        };
+        const auto rt0 = makeRt(PixelFormat::RGBA16_SFLOAT);
+        const auto rt1 = makeRt(PixelFormat::R32_SFLOAT);
+        const auto rt2 = makeRt(PixelFormat::RG16_SFLOAT);
+        const auto rt3 = makeRt(PixelFormat::R8_UNORM);
+
+        FrameRasterPass mrtPass;
+        mrtPass.colors = {
+            RasterColorAttachment{.image = rt0, .load = LoadOp::CLEAR, .store = StoreOp::STORE, .clear = {0.f, 0.f, 0.f, 0.f}},
+            RasterColorAttachment{.image = rt1, .load = LoadOp::CLEAR, .store = StoreOp::STORE, .clear = {0.f, 0.f, 0.f, 0.f}},
+            RasterColorAttachment{.image = rt2, .load = LoadOp::CLEAR, .store = StoreOp::STORE, .clear = {0.f, 0.f, 0.f, 0.f}},
+            RasterColorAttachment{.image = rt3, .load = LoadOp::CLEAR, .store = StoreOp::STORE, .clear = {0.f, 0.f, 0.f, 0.f}},
+        };
+        BlendState additiveRed{};
+        additiveRed.blendEn      = true;
+        additiveRed.writeMask    = 0x1;
+        additiveRed.srcColor     = BlendFactor::ONE;
+        additiveRed.dstColor     = BlendFactor::ONE;
+        additiveRed.colorBlendOp = BlendOp::ADD;
+        BlendState replace{};
+        for (uint32_t i = 0; i < 40; ++i) {
+            RasterDraw draw;
+            draw.shader      = mrt4Shader;
+            draw.command     = {3, 1, 0, i};
+            draw.blendStates = {additiveRed, replace, replace, replace};
+            mrtPass.draws.push_back(std::move(draw));
+        }
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(mrtPass))));
+
+        // Multi-RT 4x MSAA resolve into two resolved color targets.
+        const auto msaa0 = makeRt(PixelFormat::RGBA8_UNORM, SampleCount::X4);
+        const auto msaa1 = makeRt(PixelFormat::RGBA8_UNORM, SampleCount::X4);
+        const auto res0  = makeRt(PixelFormat::RGBA8_UNORM, SampleCount::X1);
+        const auto res1  = makeRt(PixelFormat::RGBA8_UNORM, SampleCount::X1);
+        FrameRasterPass msaaPass;
+        msaaPass.colors = {
+            RasterColorAttachment{.image = msaa0, .load = LoadOp::CLEAR, .store = StoreOp::DONT_CARE, .resolve = RasterColorResolve{res0}},
+            RasterColorAttachment{.image = msaa1, .load = LoadOp::CLEAR, .store = StoreOp::DONT_CARE, .resolve = RasterColorResolve{res1}},
+        };
+        msaaPass.draws.push_back({mrt2Shader, {}, {3, 1, 0, 0}, {}});
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(msaaPass))));
+
+        const auto readOnePixel = [&](GraphImageHandle img, uint64_t bytes) {
+            Buffer::Descriptor bd{512, BufferUsageFlagBit::TRANSFER_DST, MemoryType::CPU_ONLY};
+            BufferPtr          buf(device->CreateBuffer(bd));
+            const auto         h = std::get<GraphBufferHandle>(builder.Import(buf, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
+            BufferImageCopy    region{};
+            region.imageOffset     = {2, 2, 0};
+            region.imageExtent     = {1, 1, 1};
+            region.subRange.layers = 1;
+            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy(BufferImageCopyPass{h, img, region, ImageCopyDirection::IMAGE_TO_BUFFER})));
+            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export(GraphBufferExport{h, 0, bytes})));
+            return buf;
+        };
+        auto rb0   = readOnePixel(rt0, 8);
+        auto rb1   = readOnePixel(rt1, 4);
+        auto rb2   = readOnePixel(rt2, 4);
+        auto rb3   = readOnePixel(rt3, 1);
+        auto rbMs0 = readOnePixel(res0, 4);
+        auto rbMs1 = readOnePixel(res1, 4);
+
+        auto graph    = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
+        const auto l  = Begin();
+        auto compiled = context->Compile(l, graph);
+        ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled))
+            << (std::holds_alternative<FrameError>(compiled) ? std::get<FrameError>(compiled).message : "");
+        auto plan       = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
+        auto dispatched = context->Dispatch(plan);
+        ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
+        auto collected = AwaitEncoding(*context, std::get<EncodingTicket>(dispatched));
+        ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
+        auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
+        ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
+        AwaitCompletions(1);
+
+        // Verify RT0 (RGBA16F): additive red across 40 draws = 0.80, writeMask=0x1 leaves G/B/A = 0.0.
+        const auto *p0 = rb0->Map();
+        ASSERT_TRUE(p0);
+        uint16_t h0[4]{};
+        std::memcpy(h0, p0, sizeof(h0));
+        rb0->UnMap();
+        EXPECT_NEAR(HalfToFloat(h0[0]), 0.80f, 0.02f);
+        EXPECT_NEAR(HalfToFloat(h0[1]), 0.0f, 0.001f);
+        EXPECT_NEAR(HalfToFloat(h0[2]), 0.0f, 0.001f);
+        EXPECT_NEAR(HalfToFloat(h0[3]), 0.0f, 0.001f);
+
+        // Verify RT1 (R32F) = 0.625.
+        const auto *p1 = rb1->Map();
+        ASSERT_TRUE(p1);
+        float v1 = 0.f;
+        std::memcpy(&v1, p1, sizeof(v1));
+        rb1->UnMap();
+        EXPECT_NEAR(v1, 0.625f, 1e-4f);
+
+        // Verify RT2 (RG16F) = (0.25, 0.75).
+        const auto *p2 = rb2->Map();
+        ASSERT_TRUE(p2);
+        uint16_t h2[2]{};
+        std::memcpy(h2, p2, sizeof(h2));
+        rb2->UnMap();
+        EXPECT_NEAR(HalfToFloat(h2[0]), 0.25f, 0.01f);
+        EXPECT_NEAR(HalfToFloat(h2[1]), 0.75f, 0.01f);
+
+        // Verify RT3 (R8_UNORM) ~= 128.
+        const auto *p3 = rb3->Map();
+        ASSERT_TRUE(p3);
+        EXPECT_NEAR(float(p3[0]), 128.f, 2.f);
+        rb3->UnMap();
+
+        // Verify multi-RT MSAA resolves (red and green).
+        const auto *pm0 = rbMs0->Map();
+        ASSERT_TRUE(pm0);
+        EXPECT_EQ(pm0[0], 255u);
+        EXPECT_EQ(pm0[1], 0u);
+        EXPECT_EQ(pm0[2], 0u);
+        rbMs0->UnMap();
+        const auto *pm1 = rbMs1->Map();
+        ASSERT_TRUE(pm1);
+        EXPECT_EQ(pm1[0], 0u);
+        EXPECT_EQ(pm1[1], 255u);
+        EXPECT_EQ(pm1[2], 0u);
+        rbMs1->UnMap();
+    }
+}
+
+TEST_P(VulkanFrameCompilerFixture, ReadOnlyDepthCoSamplingAndClearImageSerialAndParallel)
+{
+    const auto vsEq  = CompileGpuFunction(*device, kGpuReadOnlyDepthSource, ShaderStageFlagBit::VS, "VSMain");
+    const auto vsFar = CompileGpuFunction(*device, kGpuReadOnlyDepthSource, ShaderStageFlagBit::VS, "VSFar");
+    const auto fs    = CompileGpuFunction(*device, kGpuReadOnlyDepthSource, ShaderStageFlagBit::FS, "PSMain");
+    ASSERT_TRUE(vsEq && vsFar && fs);
+    Shader::Descriptor dEq{};
+    dEq.vs = vsEq.Get();
+    dEq.ps = fs.Get();
+    ShaderPtr eqShader(device->CreateShader(dEq));
+    Shader::Descriptor dFar{};
+    dFar.vs = vsFar.Get();
+    dFar.ps = fs.Get();
+    ShaderPtr farShader(device->CreateShader(dFar));
+    ASSERT_TRUE(eqShader && farShader);
+
+    for (const uint32_t workers : {1u, 3u}) {
+        SCOPED_TRACE(workers);
+        context.reset(device->CreateFrameContext({2, workers, 130 + workers, 8}));
+        ASSERT_TRUE(context);
+
+        FrameGraphBuilder builder;
+        Image::Descriptor depthDesc;
+        depthDesc.format = PixelFormat::D32;
+        depthDesc.extent = {8, 8, 1};
+        depthDesc.usage  = ImageUsageFlagBit::DEPTH_STENCIL | ImageUsageFlagBit::SAMPLED;
+        const auto depthImg = std::get<GraphImageHandle>(builder.CreateTransient(depthDesc));
+
+        Image::Descriptor colorDesc;
+        colorDesc.format = PixelFormat::RGBA8_UNORM;
+        colorDesc.extent = {8, 8, 1};
+        colorDesc.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
+        const auto colorImg = std::get<GraphImageHandle>(builder.CreateTransient(colorDesc));
+        const auto deadImg  = std::get<GraphImageHandle>(builder.CreateTransient(colorDesc));
+
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(
+            builder.ClearImage(ClearImagePass{.image = depthImg, .depth = 0.5f, .profileLabel = "test.clear.depth"})));
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(
+            builder.ClearImage(ClearImagePass{.image = colorImg, .color = {0.f, 1.f, 0.f, 1.f}, .profileLabel = "test.clear.color"})));
+        // Unconsumed clear must be culled cleanly.
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(
+            builder.ClearImage(ClearImagePass{.image = deadImg, .color = {1.f, 1.f, 0.f, 1.f}})));
+
+        FrameRasterPass pass;
+        pass.color = colorImg;
+        pass.load  = LoadOp::LOAD;
+        pass.depth = RasterDepthAttachment{.image = depthImg, .load = LoadOp::LOAD, .store = StoreOp::STORE, .readOnly = true};
+        for (uint32_t i = 0; i < 40; ++i) {
+            RasterDraw draw;
+            draw.shader  = eqShader;
+            draw.command = {3, 1, 0, i};
+            draw.depth   = {.test = true, .write = false, .compare = CompareOp::EQUAL};
+            RasterBindingDraft bindings;
+            bindings.images.push_back({0, 0, depthImg, {}});
+            ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, std::move(bindings))));
+            pass.draws.push_back(std::move(draw));
+        }
+        // Far draw (z=0.9) fails LESS against cleared depth 0.5, proving hardware depth test is active.
+        {
+            RasterDraw farDraw;
+            farDraw.shader  = farShader;
+            farDraw.command = {3, 1, 0, 40};
+            farDraw.depth   = {.test = true, .write = false, .compare = CompareOp::LESS};
+            RasterBindingDraft bindings;
+            bindings.images.push_back({0, 0, depthImg, {}});
+            ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(farDraw, std::move(bindings))));
+            pass.draws.push_back(std::move(farDraw));
+        }
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(pass))));
+
+        Buffer::Descriptor bd{512, BufferUsageFlagBit::TRANSFER_DST, MemoryType::CPU_ONLY};
+        BufferPtr          readback(device->CreateBuffer(bd));
+        const auto         rbH = std::get<GraphBufferHandle>(builder.Import(readback, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
+        BufferImageCopy    region{};
+        region.imageOffset     = {2, 2, 0};
+        region.imageExtent     = {1, 1, 1};
+        region.subRange.layers = 1;
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(
+            builder.Copy(BufferImageCopyPass{rbH, colorImg, region, ImageCopyDirection::IMAGE_TO_BUFFER})));
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export(GraphBufferExport{rbH, 0, 4})));
+
+        auto       graph    = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
+        const auto lease    = Begin();
+        auto       compiled = context->Compile(lease, graph);
+        ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled))
+            << (std::holds_alternative<FrameError>(compiled) ? std::get<FrameError>(compiled).message : "");
+        auto plan       = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
+        auto dispatched = context->Dispatch(plan);
+        ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
+        auto collected = AwaitEncoding(*context, std::get<EncodingTicket>(dispatched));
+        ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
+        auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
+        ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
+        AwaitCompletions(1);
+
+        const auto *px = readback->Map();
+        ASSERT_TRUE(px);
+        EXPECT_NEAR(float(px[0]), 128.f, 2.f);
+        EXPECT_EQ(px[1], 0u);
+        EXPECT_NEAR(float(px[2]), 128.f, 2.f);
+        EXPECT_EQ(px[3], 255u);
+        readback->UnMap();
+    }
+}
+
+TEST_P(VulkanFrameCompilerFixture, ImageViewAndFramebufferCacheReuseAndInvalidateOnDestruction)
+{
+    NativeProbe probe(*device);
+    auto        img = ImageOf();
+    auto       *vkImg = static_cast<VulkanImage *>(img.image.Get());
+    ASSERT_TRUE(vkImg);
+    const auto shader = ShaderOf();
+    ASSERT_TRUE(shader);
+
+    const auto build = [&](const FrameGraphImage &target) {
+        FrameGraphBuilder builder;
+        const auto        h = std::get<GraphImageHandle>(builder.Import(target));
+        FrameRasterPass   pass;
+        pass.color = h;
+        pass.draws.push_back({shader, {}, {3, 1, 0, 0}, {}});
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(pass))));
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export(h)));
+        return std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
+    };
+    const auto runOnce = [&](std::shared_ptr<const FrozenFrameGraph> graph) {
+        const auto lease    = Begin();
+        auto       compiled = context->Compile(lease, std::move(graph));
+        ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
+        auto plan       = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
+        auto dispatched = context->Dispatch(plan);
+        ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
+        auto collected = AwaitEncoding(*context, std::get<EncodingTicket>(dispatched));
+        ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
+        auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
+        ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
+        AwaitCompletions(1);
+    };
+
+    runOnce(build(img));
+    const size_t viewsAfterFirst = vkImg->GetCachedViewCount();
+    const size_t fbAfterFirst    = probe.framebuffers.size();
+    runOnce(build(img));
+    // Second frame reuses both cached image views and cached framebuffer.
+    EXPECT_EQ(vkImg->GetCachedViewCount(), viewsAfterFirst);
+    EXPECT_EQ(probe.framebuffers.size(), fbAfterFirst);
+    if (!device->IsDynamicRenderingEnabled()) {
+        EXPECT_EQ(fbAfterFirst, 1u);
+        const uint32_t destroyedBefore = probe.framebuffersDestroyed;
+        // Destroying the image must synchronously invalidate and destroy its cached VkFramebuffer.
+        img.image = {};
+        EXPECT_GT(probe.framebuffersDestroyed, destroyedBefore);
+        // Subsequent frame with a replacement image compiles and runs cleanly with validation active.
+        auto replacement = ImageOf();
+        runOnce(build(replacement));
     }
 }
 

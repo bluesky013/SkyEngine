@@ -83,7 +83,7 @@ namespace sky::aurora {
         };
         struct Programs {
             bool                       IsReady(SceneGiMethod method) const;
-            ShaderPtr                  trace, irradiance, visibility, cacheVisibility, cacheTrace;
+            ShaderPtr                  trace, integrate, cacheVisibility, cacheTrace;
             SceneVctRenderer::Programs vct;
         };
         struct ProbeImages {

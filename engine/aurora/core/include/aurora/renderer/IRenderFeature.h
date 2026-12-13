@@ -79,6 +79,7 @@ namespace sky::aurora {
         }
         virtual FrameOperationResult Compute(FrameComputePass) = 0;
         virtual FrameOperationResult Custom(FrameCustomPass)   = 0;
+        virtual FrameOperationResult ClearImage(ClearImagePass) = 0;
         virtual FrameOperationResult Export(GraphBufferExport) = 0;
         virtual FrameOperationResult Export(GraphImageHandle)  = 0;
         // Imports a caller-owned persistent buffer; the graph retains it until submission completes.
@@ -106,12 +107,15 @@ namespace sky::aurora {
         virtual std::optional<GraphImageHandle>             ResolveImage(const RenderResourceKey &) const        = 0;
         virtual std::variant<FrameError, ShaderPtr>         CreateShader(const RenderTechniqueData &)            = 0;
         virtual std::variant<FrameError, SamplerPtr>        CreateSampler(const Sampler::Descriptor &)           = 0;
-        virtual std::variant<FrameError, RasterBufferRange> Upload(std::span<const std::byte>, BufferUsageFlags) = 0;
+        virtual std::variant<FrameError, RasterBufferRange> Upload(std::span<const std::byte>, BufferUsageFlags, uint64_t alignment = 0) = 0;
         virtual std::variant<FrameError, RasterUniformBinding>
         WriteUniform(uint32_t set, uint32_t binding, std::span<const std::byte>, ShaderResourceType type = ShaderResourceType::UNIFORM_BUFFER) = 0;
         // Completes one raster parameter set; graph ranges still require Compile validation.
         virtual std::variant<FrameError, FrameBindingGroupUse>
         MaterializeParameters(ShaderPtr, uint32_t set, const ShaderParameterTransactionState &, RasterBindingDraft resources);
+        // Builds and interns one raster binding group whose uniform bytes are already uploaded.
+        virtual std::variant<FrameError, FrameBindingGroupUse>
+        InternBindingGroup(ShaderPtr, uint32_t set, RasterBindingDraft resources);
         // Resolves only the current BuildView snapshot, retaining its exact resource versions.
         virtual std::variant<FrameError, std::vector<ResolvedRasterDraw>>
         ResolveDraws(Name tag, Rect2D scissor, PreparedDrawList list = PreparedDrawList::VISIBLE, const ShaderVariant *pipelineValues = nullptr) = 0;
@@ -139,8 +143,10 @@ namespace sky::aurora {
         }
         // Import anew in each graph; initialized reports whole-image readiness, while partial contents remain range-checked.
         // Contents follow accepted submission; imported ownership survives until the graph retires.
-        virtual std::variant<FrameError, FrameImportedImage> ImportPersistentImage(const FramePersistentImage &)
+        virtual std::variant<FrameError, FrameImportedImage>
+        ImportPersistentImage(const FramePersistentImage &, ImageLayout finalLayout = ImageLayout::SHADER_READ_ONLY)
         {
+            (void)finalLayout;
             return FrameError{FrameErrorCode::UNSUPPORTED, "Persistent feature image import is unavailable"};
         }
     };
@@ -175,9 +181,9 @@ namespace sky::aurora {
         {
             return target.CreateSampler(desc);
         }
-        std::variant<FrameError, RasterBufferRange> Upload(std::span<const std::byte> bytes, BufferUsageFlags usage) override
+        std::variant<FrameError, RasterBufferRange> Upload(std::span<const std::byte> bytes, BufferUsageFlags usage, uint64_t alignment = 0) override
         {
-            return target.Upload(bytes, usage);
+            return target.Upload(bytes, usage, alignment);
         }
         std::variant<FrameError, RasterUniformBinding>
         WriteUniform(uint32_t set, uint32_t binding, std::span<const std::byte> bytes, ShaderResourceType type = ShaderResourceType::UNIFORM_BUFFER) override
@@ -188,6 +194,11 @@ namespace sky::aurora {
         MaterializeParameters(ShaderPtr shader, uint32_t set, const ShaderParameterTransactionState &state, RasterBindingDraft resources) override
         {
             return target.MaterializeParameters(std::move(shader), set, state, std::move(resources));
+        }
+        std::variant<FrameError, FrameBindingGroupUse>
+        InternBindingGroup(ShaderPtr shader, uint32_t set, RasterBindingDraft resources) override
+        {
+            return target.InternBindingGroup(std::move(shader), set, std::move(resources));
         }
         std::variant<FrameError, std::vector<ResolvedRasterDraw>>
         ResolveDraws(Name name, Rect2D scissor, PreparedDrawList list = PreparedDrawList::VISIBLE, const ShaderVariant *values = nullptr) override
@@ -206,9 +217,10 @@ namespace sky::aurora {
         {
             return target.CreatePersistentImage(desc);
         }
-        std::variant<FrameError, FrameImportedImage> ImportPersistentImage(const FramePersistentImage &image) override
+        std::variant<FrameError, FrameImportedImage>
+        ImportPersistentImage(const FramePersistentImage &image, ImageLayout finalLayout = ImageLayout::SHADER_READ_ONLY) override
         {
-            return target.ImportPersistentImage(image);
+            return target.ImportPersistentImage(image, finalLayout);
         }
         FrameOperationResult CollectImageStatistics(FrameImageStatisticsRequest request) override
         {
@@ -238,6 +250,10 @@ namespace sky::aurora {
         FrameOperationResult Custom(FrameCustomPass pass) override
         {
             return target.Custom(std::move(pass));
+        }
+        FrameOperationResult ClearImage(ClearImagePass pass) override
+        {
+            return target.ClearImage(std::move(pass));
         }
         FrameOperationResult Export(GraphBufferExport value) override
         {

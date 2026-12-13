@@ -570,9 +570,9 @@ namespace {
             {
                 return source.CreateSampler(value);
             }
-            std::variant<FrameError, RasterBufferRange> Upload(std::span<const std::byte> value, BufferUsageFlags usage) override
+            std::variant<FrameError, RasterBufferRange> Upload(std::span<const std::byte> value, BufferUsageFlags usage, uint64_t alignment = 0) override
             {
-                return source.Upload(value, usage);
+                return source.Upload(value, usage, alignment);
             }
             std::variant<FrameError, RasterUniformBinding>
             WriteUniform(uint32_t set, uint32_t binding, std::span<const std::byte> value, ShaderResourceType type) override
@@ -612,6 +612,10 @@ namespace {
             {
                 return source.Custom(std::move(value));
             }
+            FrameOperationResult ClearImage(ClearImagePass value) override
+            {
+                return source.ClearImage(std::move(value));
+            }
             FrameOperationResult Export(GraphBufferExport value) override
             {
                 return source.Export(value);
@@ -629,9 +633,10 @@ namespace {
             {
                 return source.CreatePersistentImage(value);
             }
-            std::variant<FrameError, FrameImportedImage> ImportPersistentImage(const FramePersistentImage &value) override
+            std::variant<FrameError, FrameImportedImage> ImportPersistentImage(const FramePersistentImage &value,
+                                                                               ImageLayout finalLayout = ImageLayout::SHADER_READ_ONLY) override
             {
-                return source.ImportPersistentImage(value);
+                return source.ImportPersistentImage(value, finalLayout);
             }
             FrameOperationResult CollectImageStatistics(FrameImageStatisticsRequest request) override
             {
@@ -790,9 +795,9 @@ namespace {
             {
                 return source.CreateSampler(value);
             }
-            std::variant<FrameError, RasterBufferRange> Upload(std::span<const std::byte> value, BufferUsageFlags usage) override
+            std::variant<FrameError, RasterBufferRange> Upload(std::span<const std::byte> value, BufferUsageFlags usage, uint64_t alignment = 0) override
             {
-                return source.Upload(value, usage);
+                return source.Upload(value, usage, alignment);
             }
             std::variant<FrameError, RasterUniformBinding>
             WriteUniform(uint32_t set, uint32_t binding, std::span<const std::byte> value, ShaderResourceType type) override
@@ -890,6 +895,10 @@ namespace {
             {
                 return source.Custom(std::move(value));
             }
+            FrameOperationResult ClearImage(ClearImagePass value) override
+            {
+                return source.ClearImage(std::move(value));
+            }
             FrameOperationResult Export(GraphBufferExport value) override
             {
                 return source.Export(value);
@@ -907,9 +916,10 @@ namespace {
             {
                 return source.CreatePersistentImage(value);
             }
-            std::variant<FrameError, FrameImportedImage> ImportPersistentImage(const FramePersistentImage &value) override
+            std::variant<FrameError, FrameImportedImage> ImportPersistentImage(const FramePersistentImage &value,
+                                                                               ImageLayout finalLayout = ImageLayout::SHADER_READ_ONLY) override
             {
-                return source.ImportPersistentImage(value);
+                return source.ImportPersistentImage(value, finalLayout);
             }
             FrameOperationResult CollectImageStatistics(FrameImageStatisticsRequest request) override
             {
@@ -920,6 +930,11 @@ namespace {
             MaterializeParameters(ShaderPtr shader, uint32_t set, const ShaderParameterTransactionState &state, RasterBindingDraft resources) override
             {
                 return source.MaterializeParameters(std::move(shader), set, state, std::move(resources));
+            }
+            std::variant<FrameError, FrameBindingGroupUse>
+            InternBindingGroup(ShaderPtr shader, uint32_t set, RasterBindingDraft resources) override
+            {
+                return source.InternBindingGroup(std::move(shader), set, std::move(resources));
             }
 
         private:
@@ -2038,13 +2053,12 @@ TEST_P(RendererRuntimeTest, DynamicGiOffscreenBounceLightAndOccluderChanges)
                         const auto *profile = std::get_if<FrameGpuProfile>(&complete->gpuProfile);
                         ASSERT_TRUE(profile);
                         for (const auto &interval : profile->intervals)
-                            if (interval.label == "scene.gi.trace" || interval.label == "scene.gi.irradiance" ||
-                                interval.label == "scene.gi.visibility") {
+                            if (interval.label == "scene.gi.trace" || interval.label == "scene.gi.integrate") {
                                 total += interval.milliseconds;
                                 ++intervals;
                             }
                     }
-                ASSERT_EQ(intervals, 3u);
+                ASSERT_EQ(intervals, 2u);
                 gpu.push_back(total);
                 wall.push_back(elapsed);
             }
@@ -3037,10 +3051,8 @@ TEST_P(RendererRuntimeTest, SponzaVctComparisonBenchmark)
                             result.trace += interval.milliseconds;
                         if (interval.label == "scene.gi.cache")
                             result.cache += interval.milliseconds;
-                        if (interval.label == "scene.gi.irradiance")
+                        if (interval.label == "scene.gi.integrate")
                             result.irradiance += interval.milliseconds;
-                        if (interval.label == "scene.gi.visibility")
-                            result.visibility += interval.milliseconds;
                         if (interval.label == "scene.gi.upload") {
                             result.upload += interval.milliseconds;
                             ++result.uploadCopies;
@@ -4742,7 +4754,8 @@ TEST_P(RendererRuntimeTest, PersistentImageAndPoseBorrowersOutliveWriterUntilRea
 TEST_P(RendererRuntimeTest, TerminalCompletionFailureCancelsEncodingBeforeDiscardAndRetirement)
 {
     auto initial = Scene();
-    AddMesh(*initial);
+    // Provide enough draws to exceed the small-frame inline fast-path threshold and exercise worker encoding.
+    AddStaticBatches(*initial, 40);
     Submit(std::move(initial));
     Complete(sequence);
     events.clear();

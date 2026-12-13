@@ -51,6 +51,16 @@ namespace sky::aurora {
 
     VulkanImage::~VulkanImage()
     {
+        // Invalidate framebuffers synchronously before destroying any VkImageView or VkImage.
+        device.InvalidateImageFramebuffers(mId);
+        {
+            std::lock_guard lock(viewCacheMutex);
+            for (const auto &[key, view] : cachedViews) {
+                if (view != VK_NULL_HANDLE)
+                    device.GetDeviceFn().vkDestroyImageView(device.GetNativeHandle(), view, nullptr);
+            }
+            cachedViews.clear();
+        }
         if (defaultView != VK_NULL_HANDLE) {
             device.GetDeviceFn().vkDestroyImageView(device.GetNativeHandle(), defaultView, nullptr);
         }
@@ -59,6 +69,38 @@ namespace sky::aurora {
         } else if (owned && image != VK_NULL_HANDLE) {
             device.GetDeviceFn().vkDestroyImage(device.GetNativeHandle(), image, nullptr);
         }
+    }
+
+    VkResult VulkanImage::GetOrCreateView(const VulkanImageViewKey &key, VkImageView &outView)
+    {
+        if (defaultView != VK_NULL_HANDLE && key == defaultViewKey) {
+            outView = defaultView;
+            return VK_SUCCESS;
+        }
+        std::lock_guard lock(viewCacheMutex);
+        for (const auto &[existingKey, view] : cachedViews) {
+            if (existingKey == key) {
+                outView = view;
+                return VK_SUCCESS;
+            }
+        }
+        VkImageViewCreateInfo viewCI           = {};
+        viewCI.sType                           = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        viewCI.image                           = image;
+        viewCI.viewType                        = key.viewType;
+        viewCI.format                          = vkFormat;
+        viewCI.subresourceRange.aspectMask     = key.aspectMask;
+        viewCI.subresourceRange.baseMipLevel   = key.baseMip;
+        viewCI.subresourceRange.levelCount     = key.mipCount;
+        viewCI.subresourceRange.baseArrayLayer = key.baseLayer;
+        viewCI.subresourceRange.layerCount     = key.layerCount;
+        VkImageView created                    = VK_NULL_HANDLE;
+        const auto  status                     = device.GetDeviceFn().vkCreateImageView(device.GetNativeHandle(), &viewCI, nullptr, &created);
+        if (status != VK_SUCCESS)
+            return status;
+        cachedViews.emplace_back(key, created);
+        outView = created;
+        return VK_SUCCESS;
     }
 
     bool VulkanImage::Init(const Descriptor &desc)
@@ -165,6 +207,7 @@ namespace sky::aurora {
             LOG_E(TAG, "failed to create default VkImageView, error: %d", result);
             return false;
         }
+        defaultViewKey = {viewCI.viewType, viewCI.subresourceRange.aspectMask, 0, desc.mipLevels, 0, desc.arrayLayers};
         return true;
     }
 
@@ -186,6 +229,7 @@ namespace sky::aurora {
             LOG_E(TAG, "failed to create swapchain VkImageView, error: %d", result);
             return false;
         }
+        defaultViewKey = {VK_IMAGE_VIEW_TYPE_2D, viewCI.subresourceRange.aspectMask, 0, 1, 0, 1};
         return true;
     }
 

@@ -40,14 +40,25 @@ namespace sky::aurora {
         std::vector<UniformAddress>  uniforms;
     };
     struct D3D12RasterScope {
-        D3D12_CPU_DESCRIPTOR_HANDLE target{};
-        D3D12_VIEWPORT              viewport{};
-        LoadOp                      load = LoadOp::CLEAR;
-        ClearValue                  clear;
-        std::vector<D3D12GraphDraw> draws;
-        D3D12_CPU_DESCRIPTOR_HANDLE depth{};
-        LoadOp                      depthLoad  = LoadOp::DONT_CARE;
-        float                       depthClear = 1.f;
+        uint32_t                                                       targetCount = 0;
+        std::array<D3D12_CPU_DESCRIPTOR_HANDLE, MAX_COLOR_ATTACHMENTS> targets{};
+        std::array<LoadOp, MAX_COLOR_ATTACHMENTS>                      loads{};
+        std::array<ClearValue, MAX_COLOR_ATTACHMENTS>                  clears{};
+        D3D12_VIEWPORT                                                 viewport{};
+        std::vector<D3D12GraphDraw>                                    draws;
+        D3D12_CPU_DESCRIPTOR_HANDLE                                    depth{};
+        LoadOp                                                         depthLoad     = LoadOp::DONT_CARE;
+        float                                                          depthClear    = 1.f;
+        bool                                                           depthReadOnly = false;
+    };
+    struct D3D12ClearSubresource {
+        D3D12_CPU_DESCRIPTOR_HANDLE handle{};
+        bool                        isDepth = false;
+        ClearValue                  color{};
+        float                       depth = 1.f;
+    };
+    struct D3D12ClearStep {
+        std::vector<D3D12ClearSubresource> clears;
     };
     struct D3D12BufferCopyStep {
         ID3D12Resource *source       = nullptr;
@@ -111,6 +122,7 @@ namespace sky::aurora {
         std::variant<std::monostate,
                      D3D12BufferCopyStep,
                      D3D12ImageCopyStep,
+                     D3D12ClearStep,
                      D3D12RasterFragment,
                      D3D12ColorResolveStep,
                      D3D12DepthResolveStep,

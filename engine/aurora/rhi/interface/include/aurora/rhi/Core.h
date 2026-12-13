@@ -250,7 +250,8 @@ namespace sky::aurora {
         TRANSFER_DST,
         PRESENT,
         FRAGMENT_SHADING_RATE_ATTACHMENT,
-        FEEDBACK_LOOP
+        FEEDBACK_LOOP,
+        END
     };
 
     enum class QueryType : uint32_t {

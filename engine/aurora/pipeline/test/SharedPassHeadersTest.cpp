@@ -255,7 +255,7 @@ TEST_P(SharedPassHeaders, DynamicGiProgramsCompileFromPackagedSources)
     ShaderFileSystem files;
     ASSERT_TRUE(LoadTestShaderSources(files));
     ShaderCompilerSlang compiler;
-    for (const char *entry : {"VSMain", "FSTrace", "FSIrradiance", "FSDistance", "FSVctVisibility", "FSVctTrace"}) {
+    for (const char *entry : {"VSMain", "FSTrace", "FSIntegrate", "FSVctVisibility", "FSVctTrace"}) {
         SCOPED_TRACE(entry);
         ShaderCompileDesc desc;
         desc.sourcePath = "aurora/pipeline/SceneGi.slang";
@@ -422,7 +422,7 @@ TEST_P(SharedPassHeaders, TsaaProgramsCompileForEachTargetWithExplicitEntries)
     ShaderFileSystem files;
     ASSERT_TRUE(LoadTestShaderSources(files));
     ShaderCompilerSlang compiler;
-    for (const char *entry : {"VSMain", "FSResolve", "FSDepth", "FSSharpen", "FSDebug", "FSStatistics"}) {
+    for (const char *entry : {"VSMain", "FSResolve", "FSSharpen", "FSDebug", "FSStatistics"}) {
         SCOPED_TRACE(entry);
         ShaderCompileDesc desc;
         ASSERT_TRUE(files.ReadFile("aurora/pipeline/Tsaa.slang", desc.source));

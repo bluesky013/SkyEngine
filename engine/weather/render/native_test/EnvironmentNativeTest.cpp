@@ -3509,22 +3509,20 @@ TEST_F(EnvironmentLookupQualityNativeTest, UncachedLightingRetainsReducedIntegra
     ASSERT_NO_FATAL_FAILURE(Render(settings, false));
     ASSERT_NO_FATAL_FAILURE(ExpectStageQuality(false, 3));
     ASSERT_NO_FATAL_FAILURE(ExpectLookupFrame({.transmittance = 1, .incident = 1, .cloudScattering = 1, .brdf = 1, .cloudOpticalDepth = 0}));
-    ASSERT_NO_FATAL_FAILURE(ExpectProfilePasses("weather.volume.transmittance", 1));
-    ASSERT_NO_FATAL_FAILURE(ExpectProfilePasses("weather.volume.scattering", 1));
+    ASSERT_NO_FATAL_FAILURE(ExpectProfilePasses("weather.volume.integrate", 1));
 
     double elapsed  = 0;
     referenceMedium = 1;
     ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
     ASSERT_NO_FATAL_FAILURE(ExpectStageQuality(false, 1));
     ASSERT_NO_FATAL_FAILURE(ExpectLookupFrame({.cloudOpticalDepth = 0}));
-    ASSERT_NO_FATAL_FAILURE(ExpectProfilePasses("weather.volume.transmittance", 0));
-    ASSERT_NO_FATAL_FAILURE(ExpectProfilePasses("weather.volume.scattering", 0));
+    ASSERT_NO_FATAL_FAILURE(ExpectProfilePasses("weather.volume.integrate", 0));
 
     referenceMedium = 0;
     ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
     ASSERT_NO_FATAL_FAILURE(ExpectStageQuality(false, 3));
     ASSERT_NO_FATAL_FAILURE(ExpectLookupFrame({.cloudOpticalDepth = 0}));
-    ASSERT_NO_FATAL_FAILURE(ExpectProfilePasses("weather.volume.transmittance", 1));
+    ASSERT_NO_FATAL_FAILURE(ExpectProfilePasses("weather.volume.integrate", 1));
 }
 
 TEST_F(EnvironmentLookupQualityNativeTest, CustomQualityUsesRequestedLookupsAndCacheBudgetWithFiniteLighting)
@@ -3551,8 +3549,7 @@ TEST_F(EnvironmentLookupQualityNativeTest, CustomQualityUsesRequestedLookupsAndC
     ASSERT_NO_FATAL_FAILURE(Render(original, false));
     ASSERT_NO_FATAL_FAILURE(ExpectLookupFrame({.transmittance = 1, .incident = 1, .cloudScattering = 1, .brdf = 1}));
     ASSERT_NO_FATAL_FAILURE(ExpectProfilePasses("scene.sky.specular", quality.specularMipLevels));
-    ASSERT_NO_FATAL_FAILURE(ExpectProfilePasses("weather.volume.transmittance", 0));
-    ASSERT_NO_FATAL_FAILURE(ExpectProfilePasses("weather.volume.scattering", 0));
+    ASSERT_NO_FATAL_FAILURE(ExpectProfilePasses("weather.volume.integrate", 0));
     const auto       reference = Pixels({0, 1})->bytes;
     const std::array expected{quality.transmittanceExtent, quality.atmosphereIncidentExtent, quality.cloudOpticalDepthExtent,
                               quality.cloudScatteringExtent};

@@ -2307,3 +2307,237 @@ TEST_F(D3D12FrameCompilerTest, SmallFrameUsesInlineFastPathAndEncodingWakeupFire
     ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
     Complete();
 }
+
+TEST_F(D3D12FrameCompilerTest, MrtMixedFormatsIndependentBlendsAndResolveSerialAndParallel)
+{
+    const auto vs  = CompileGpuFunction(*device, kGpuMrt4Source, ShaderStageFlagBit::VS, "VSMain");
+    const auto fs4 = CompileGpuFunction(*device, kGpuMrt4Source, ShaderStageFlagBit::FS, "FSMrt4");
+    const auto fs2 = CompileGpuFunction(*device, kGpuMrt4Source, ShaderStageFlagBit::FS, "FSMrt2");
+    ASSERT_TRUE(vs && fs4 && fs2);
+    Shader::Descriptor desc4{};
+    desc4.vs = vs.Get();
+    desc4.ps = fs4.Get();
+    ShaderPtr mrt4Shader(device->CreateShader(desc4));
+    Shader::Descriptor desc2{};
+    desc2.vs = vs.Get();
+    desc2.ps = fs2.Get();
+    ShaderPtr mrt2Shader(device->CreateShader(desc2));
+    ASSERT_TRUE(mrt4Shader && mrt2Shader);
+
+    for (const uint32_t workers : {1u, 3u}) {
+        SCOPED_TRACE(workers);
+        ResetContext(2, workers, 8);
+
+        FrameGraphBuilder builder;
+        const auto makeRt = [&](PixelFormat fmt, SampleCount samples = SampleCount::X1) {
+            Image::Descriptor d;
+            d.format  = fmt;
+            d.extent  = {8, 8, 1};
+            d.samples = samples;
+            d.usage   = samples == SampleCount::X1 ? (ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC)
+                                                   : ImageUsageFlags(ImageUsageFlagBit::RENDER_TARGET);
+            return std::get<GraphImageHandle>(builder.CreateTransient(d));
+        };
+        const auto rt0 = makeRt(PixelFormat::RGBA16_SFLOAT);
+        const auto rt1 = makeRt(PixelFormat::R32_SFLOAT);
+        const auto rt2 = makeRt(PixelFormat::RG16_SFLOAT);
+        const auto rt3 = makeRt(PixelFormat::R8_UNORM);
+
+        FrameRasterPass mrtPass;
+        mrtPass.colors = {
+            RasterColorAttachment{.image = rt0, .load = LoadOp::CLEAR, .store = StoreOp::STORE, .clear = {0.f, 0.f, 0.f, 0.f}},
+            RasterColorAttachment{.image = rt1, .load = LoadOp::CLEAR, .store = StoreOp::STORE, .clear = {0.f, 0.f, 0.f, 0.f}},
+            RasterColorAttachment{.image = rt2, .load = LoadOp::CLEAR, .store = StoreOp::STORE, .clear = {0.f, 0.f, 0.f, 0.f}},
+            RasterColorAttachment{.image = rt3, .load = LoadOp::CLEAR, .store = StoreOp::STORE, .clear = {0.f, 0.f, 0.f, 0.f}},
+        };
+        BlendState additiveRed{};
+        additiveRed.blendEn      = true;
+        additiveRed.writeMask    = 0x1;
+        additiveRed.srcColor     = BlendFactor::ONE;
+        additiveRed.dstColor     = BlendFactor::ONE;
+        additiveRed.colorBlendOp = BlendOp::ADD;
+        BlendState replace{};
+        for (uint32_t i = 0; i < 40; ++i) {
+            RasterDraw draw;
+            draw.shader      = mrt4Shader;
+            draw.command     = {3, 1, 0, i};
+            draw.blendStates = {additiveRed, replace, replace, replace};
+            mrtPass.draws.push_back(std::move(draw));
+        }
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(mrtPass))));
+
+        const auto msaa0 = makeRt(PixelFormat::RGBA8_UNORM, SampleCount::X4);
+        const auto msaa1 = makeRt(PixelFormat::RGBA8_UNORM, SampleCount::X4);
+        const auto res0  = makeRt(PixelFormat::RGBA8_UNORM, SampleCount::X1);
+        const auto res1  = makeRt(PixelFormat::RGBA8_UNORM, SampleCount::X1);
+        FrameRasterPass msaaPass;
+        msaaPass.colors = {
+            RasterColorAttachment{.image = msaa0, .load = LoadOp::CLEAR, .store = StoreOp::DONT_CARE, .resolve = RasterColorResolve{res0}},
+            RasterColorAttachment{.image = msaa1, .load = LoadOp::CLEAR, .store = StoreOp::DONT_CARE, .resolve = RasterColorResolve{res1}},
+        };
+        msaaPass.draws.push_back({mrt2Shader, {}, {3, 1, 0, 0}, {}});
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(msaaPass))));
+
+        const auto readOnePixel = [&](GraphImageHandle img, uint64_t bytes) {
+            auto       buf = BufferOf(false, 512);
+            const auto h   = std::get<GraphBufferHandle>(builder.Import(buf, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
+            BufferImageCopy region{};
+            region.imageOffset     = {2, 2, 0};
+            region.imageExtent     = {1, 1, 1};
+            region.subRange.layers = 1;
+            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy(BufferImageCopyPass{h, img, region, ImageCopyDirection::IMAGE_TO_BUFFER})));
+            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export(GraphBufferExport{h, 0, bytes})));
+            return buf;
+        };
+        auto rb0   = readOnePixel(rt0, 8);
+        auto rb1   = readOnePixel(rt1, 4);
+        auto rb2   = readOnePixel(rt2, 4);
+        auto rb3   = readOnePixel(rt3, 1);
+        auto rbMs0 = readOnePixel(res0, 4);
+        auto rbMs1 = readOnePixel(res1, 4);
+
+        auto graph = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
+        Execute(std::move(graph), [&](const D3D12CompiledFrame &plan) {
+            EXPECT_FALSE(plan.coordinatorOnly);
+            if (workers > 1)
+                EXPECT_GE(plan.encoder->batches.size(), 2u);
+        });
+
+        const auto *p0 = rb0->Map();
+        ASSERT_TRUE(p0);
+        uint16_t h0[4]{};
+        std::memcpy(h0, p0, sizeof(h0));
+        rb0->UnMap();
+        EXPECT_NEAR(HalfToFloat(h0[0]), 0.80f, 0.02f);
+        EXPECT_NEAR(HalfToFloat(h0[1]), 0.0f, 0.001f);
+        EXPECT_NEAR(HalfToFloat(h0[2]), 0.0f, 0.001f);
+        EXPECT_NEAR(HalfToFloat(h0[3]), 0.0f, 0.001f);
+
+        const auto *p1 = rb1->Map();
+        ASSERT_TRUE(p1);
+        float v1 = 0.f;
+        std::memcpy(&v1, p1, sizeof(v1));
+        rb1->UnMap();
+        EXPECT_NEAR(v1, 0.625f, 1e-4f);
+
+        const auto *p2 = rb2->Map();
+        ASSERT_TRUE(p2);
+        uint16_t h2[2]{};
+        std::memcpy(h2, p2, sizeof(h2));
+        rb2->UnMap();
+        EXPECT_NEAR(HalfToFloat(h2[0]), 0.25f, 0.01f);
+        EXPECT_NEAR(HalfToFloat(h2[1]), 0.75f, 0.01f);
+
+        const auto *p3 = rb3->Map();
+        ASSERT_TRUE(p3);
+        EXPECT_NEAR(float(p3[0]), 128.f, 2.f);
+        rb3->UnMap();
+
+        const auto *pm0 = rbMs0->Map();
+        ASSERT_TRUE(pm0);
+        EXPECT_EQ(pm0[0], 255u);
+        EXPECT_EQ(pm0[1], 0u);
+        EXPECT_EQ(pm0[2], 0u);
+        rbMs0->UnMap();
+        const auto *pm1 = rbMs1->Map();
+        ASSERT_TRUE(pm1);
+        EXPECT_EQ(pm1[0], 0u);
+        EXPECT_EQ(pm1[1], 255u);
+        EXPECT_EQ(pm1[2], 0u);
+        rbMs1->UnMap();
+    }
+}
+
+TEST_F(D3D12FrameCompilerTest, ReadOnlyDepthCoSamplingAndClearImageSerialAndParallel)
+{
+    const auto vsEq  = CompileGpuFunction(*device, kGpuReadOnlyDepthSource, ShaderStageFlagBit::VS, "VSMain");
+    const auto vsFar = CompileGpuFunction(*device, kGpuReadOnlyDepthSource, ShaderStageFlagBit::VS, "VSFar");
+    const auto fs    = CompileGpuFunction(*device, kGpuReadOnlyDepthSource, ShaderStageFlagBit::FS, "PSMain");
+    ASSERT_TRUE(vsEq && vsFar && fs);
+    Shader::Descriptor dEq{};
+    dEq.vs = vsEq.Get();
+    dEq.ps = fs.Get();
+    ShaderPtr eqShader(device->CreateShader(dEq));
+    Shader::Descriptor dFar{};
+    dFar.vs = vsFar.Get();
+    dFar.ps = fs.Get();
+    ShaderPtr farShader(device->CreateShader(dFar));
+    ASSERT_TRUE(eqShader && farShader);
+
+    for (const uint32_t workers : {1u, 3u}) {
+        SCOPED_TRACE(workers);
+        ResetContext(2, workers, 8);
+
+        FrameGraphBuilder builder;
+        Image::Descriptor depthDesc;
+        depthDesc.format = PixelFormat::D32;
+        depthDesc.extent = {8, 8, 1};
+        depthDesc.usage  = ImageUsageFlagBit::DEPTH_STENCIL | ImageUsageFlagBit::SAMPLED;
+        const auto depthImg = std::get<GraphImageHandle>(builder.CreateTransient(depthDesc));
+
+        Image::Descriptor colorDesc;
+        colorDesc.format = PixelFormat::RGBA8_UNORM;
+        colorDesc.extent = {8, 8, 1};
+        colorDesc.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
+        const auto colorImg = std::get<GraphImageHandle>(builder.CreateTransient(colorDesc));
+        const auto deadImg  = std::get<GraphImageHandle>(builder.CreateTransient(colorDesc));
+
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(
+            builder.ClearImage(ClearImagePass{.image = depthImg, .depth = 0.5f, .profileLabel = "test.clear.depth"})));
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(
+            builder.ClearImage(ClearImagePass{.image = colorImg, .color = {0.f, 1.f, 0.f, 1.f}, .profileLabel = "test.clear.color"})));
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(
+            builder.ClearImage(ClearImagePass{.image = deadImg, .color = {1.f, 1.f, 0.f, 1.f}})));
+
+        FrameRasterPass pass;
+        pass.color = colorImg;
+        pass.load  = LoadOp::LOAD;
+        pass.depth = RasterDepthAttachment{.image = depthImg, .load = LoadOp::LOAD, .store = StoreOp::STORE, .readOnly = true};
+        for (uint32_t i = 0; i < 40; ++i) {
+            RasterDraw draw;
+            draw.shader  = eqShader;
+            draw.command = {3, 1, 0, i};
+            draw.depth   = {.test = true, .write = false, .compare = CompareOp::EQUAL};
+            RasterBindingDraft bindings;
+            bindings.images.push_back({0, 0, depthImg, {}});
+            ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, std::move(bindings))));
+            pass.draws.push_back(std::move(draw));
+        }
+        {
+            RasterDraw farDraw;
+            farDraw.shader  = farShader;
+            farDraw.command = {3, 1, 0, 40};
+            farDraw.depth   = {.test = true, .write = false, .compare = CompareOp::LESS};
+            RasterBindingDraft bindings;
+            bindings.images.push_back({0, 0, depthImg, {}});
+            ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(farDraw, std::move(bindings))));
+            pass.draws.push_back(std::move(farDraw));
+        }
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(pass))));
+
+        auto            readback = BufferOf(false, 512);
+        const auto      rbH      = std::get<GraphBufferHandle>(builder.Import(readback, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
+        BufferImageCopy region{};
+        region.imageOffset     = {2, 2, 0};
+        region.imageExtent     = {1, 1, 1};
+        region.subRange.layers = 1;
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(
+            builder.Copy(BufferImageCopyPass{rbH, colorImg, region, ImageCopyDirection::IMAGE_TO_BUFFER})));
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export(GraphBufferExport{rbH, 0, 4})));
+
+        auto graph = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
+        Execute(std::move(graph), [&](const D3D12CompiledFrame &plan) {
+            EXPECT_FALSE(plan.coordinatorOnly);
+            if (workers > 1)
+                EXPECT_GE(plan.encoder->batches.size(), 2u);
+        });
+
+        const auto *px = readback->Map();
+        ASSERT_TRUE(px);
+        EXPECT_NEAR(float(px[0]), 128.f, 2.f);
+        EXPECT_EQ(px[1], 0u);
+        EXPECT_NEAR(float(px[2]), 128.f, 2.f);
+        EXPECT_EQ(px[3], 255u);
+        readback->UnMap();
+    }
+}

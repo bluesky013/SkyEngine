@@ -94,7 +94,7 @@ namespace {
         {
             return Unexpected();
         }
-        std::variant<FrameError, RasterBufferRange> Upload(std::span<const std::byte> bytes, BufferUsageFlags) override
+        std::variant<FrameError, RasterBufferRange> Upload(std::span<const std::byte> bytes, BufferUsageFlags, uint64_t = 0) override
         {
             if (observeMotion) {
                 uploads.emplace_back(bytes.begin(), bytes.end());
@@ -133,7 +133,8 @@ namespace {
                 return GraphImageHandle{1, nextHandle++};
             return Unexpected();
         }
-        std::variant<FrameError, FrameImportedImage> ImportPersistentImage(const FramePersistentImage &) override
+        std::variant<FrameError, FrameImportedImage> ImportPersistentImage(const FramePersistentImage &,
+                                                                           ImageLayout = ImageLayout::SHADER_READ_ONLY) override
         {
             if (observeStatistics)
                 return FrameImportedImage{{1, nextHandle++}, true};
@@ -163,6 +164,10 @@ namespace {
             return Unexpected();
         }
         FrameOperationResult Custom(FrameCustomPass) override
+        {
+            return Unexpected();
+        }
+        FrameOperationResult ClearImage(ClearImagePass) override
         {
             return Unexpected();
         }
@@ -269,7 +274,9 @@ namespace {
             EXPECT_EQ(context.statistics.front().feature, Name("scene.tsaa"));
             EXPECT_EQ(context.statistics.front().view, session.current->id);
             EXPECT_EQ(context.statistics.front().values.size(), 10u);
-            ASSERT_EQ(context.passes.size(), 3u);
+            ASSERT_EQ(context.passes.size(), 2u);
+            EXPECT_EQ(context.passes.front().profileLabel, "scene.tsaa.resolve");
+            EXPECT_EQ(context.passes.front().colors.size(), 2u);
             EXPECT_EQ(context.passes.back().profileLabel, "scene.tsaa.statistics");
             EXPECT_EQ(context.statistics.front().image, context.passes.back().color);
         }
@@ -521,6 +528,8 @@ TEST_F(SceneTsaaLifecycleTest, MotionMatchesReorderedEntitiesAndOverwritesAllMet
         << (std::holds_alternative<FrameError>(result) ? std::get<FrameError>(result).message : "");
     EXPECT_FALSE(session.unknownMotion);
     ASSERT_EQ(context.passes.size(), 1u);
+    ASSERT_TRUE(context.passes.front().depth);
+    EXPECT_TRUE(context.passes.front().depth->readOnly);
     ASSERT_EQ(context.passes.front().draws.size(), 3u);
     ASSERT_EQ(context.motionBatches.size(), 3u);
     for (uint32_t index = 0; index < 3; ++index) {
@@ -623,13 +632,61 @@ TEST_F(SceneTsaaLifecycleTest, MotionRejectsChangedObjectCompatibilityAndUsesThe
         const bool compatible = std::string_view(name) == "unchanged";
         EXPECT_FLOAT_EQ(context.motionBatches.front().valid.x, compatible ? 1.f : 0.f);
         if (view.draws.front().skinning != UINT32_MAX) {
-            ASSERT_EQ(context.uploads.size(), 2u);
+            ASSERT_EQ(context.uploads.size(), compatible ? 2u : 1u);
             const auto &previous = compatible ? oldPose : view.skinning->front();
             EXPECT_EQ(context.uploads.back().size(), previous->matrices.size() * sizeof(Matrix4));
             EXPECT_EQ(std::memcmp(context.uploads.back().data(), previous->matrices.data(), context.uploads.back().size()), 0);
         }
         renderer.OnFrameDiscarded(3);
     }
+}
+
+TEST_F(SceneTsaaLifecycleTest, MotionReusesSkinningUploadCacheAcrossDrawsAndPasses)
+{
+    Objects(3);
+    auto oldPose = std::make_shared<RenderSkinningData>();
+    oldPose->matrices.resize(2, RenderIdentityMatrix());
+    oldPose->matrices.front().v[12] = 3.f;
+    view.skinning                   = std::make_shared<std::vector<std::shared_ptr<const RenderSkinningData>>>(1, oldPose);
+    for (auto &draw : view.draws)
+        draw.skinning = 0;
+    Accept(1);
+
+    auto currentPose                    = std::make_shared<RenderSkinningData>(*oldPose);
+    currentPose->matrices.front().v[12] = 7.f;
+    ++currentPose->poseRevision;
+    view.skinning         = std::make_shared<std::vector<std::shared_ptr<const RenderSkinningData>>>(1, currentPose);
+    context.observeMotion = true;
+    const auto shader     = MotionShader(true);
+    ASSERT_TRUE(shader);
+    std::vector<ResolvedRasterDraw> draws;
+    for (uint32_t i = 0; i < 3; ++i)
+        draws.push_back(MotionDraw(i, shader));
+    context.motionDraws = draws;
+
+    SceneTsaaRenderer::SkinningUploadCache cache;
+    const RasterBufferRange                preUploaded{{1, 77}, 64, currentPose->matrices.size() * sizeof(Matrix4)};
+    cache.emplace(currentPose.get(), preUploaded);
+    auto       session = Begin(2);
+    const auto result  = renderer.Motion(context, view, session, {1, 99}, draws, &cache);
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(result));
+    // Current pose hits pre-populated cache; previous pose is uploaded once and reused across all 3 draws.
+    EXPECT_EQ(context.uploads.size(), 1u);
+    EXPECT_EQ(cache.size(), 2u);
+    ASSERT_EQ(context.passes.size(), 1u);
+    ASSERT_EQ(context.passes.front().draws.size(), 3u);
+    EXPECT_TRUE(context.passes.front().depth.has_value());
+    EXPECT_TRUE(context.passes.front().depth->readOnly);
+    const auto cachedPrev = cache.at(oldPose.get());
+    for (const auto &boundDraw : context.passes.front().draws) {
+        const auto &resolved = ResolveRasterBindings(boundDraw);
+        ASSERT_EQ(resolved.storage.size(), 2u);
+        EXPECT_EQ(resolved.storage[0].range.buffer, preUploaded.buffer);
+        EXPECT_EQ(resolved.storage[0].range.offset, preUploaded.offset);
+        EXPECT_EQ(resolved.storage[1].range.buffer, cachedPrev.buffer);
+        EXPECT_EQ(resolved.storage[1].range.offset, cachedPrev.offset);
+    }
+    renderer.OnFrameDiscarded(2);
 }
 
 TEST_F(SceneTsaaLifecycleTest, CompatibilityChangesSeedThenRecover)

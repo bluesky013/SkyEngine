@@ -245,7 +245,8 @@ namespace sky::aurora {
                 if (!bound || bound->image.index >= data.images.size())
                     return InvalidBindingGroup("Missing or out-of-range sampled image binding");
                 const auto format = data.images[bound->image.index].descriptor.format;
-                if ((format != PixelFormat::RGBA32_SFLOAT && format != PixelFormat::R32_SFLOAT && format != PixelFormat::D32) ||
+                if ((format != PixelFormat::RGBA32_SFLOAT && format != PixelFormat::RG32_SFLOAT && format != PixelFormat::R32_SFLOAT &&
+                     format != PixelFormat::D32) ||
                     features(format).TestBit(PixelFormatFeatureFlagBit::SAMPLE_FILTER))
                     continue;
                 bool hasStageSampler  = false;
@@ -280,14 +281,22 @@ namespace sky::aurora {
             if (index >= data.passes.size())
                 return InvalidBindingGroup("Live pass index exceeds graph passes");
             if (const auto *raster = std::get_if<FrameRasterPass>(&data.passes[index])) {
-                if (raster->color != GraphImageHandle{} && raster->color.index >= data.images.size())
-                    return InvalidBindingGroup("Raster color image handle is out of range");
+                const auto resolvedColors = ResolveColorAttachments(*raster);
+                if (const auto *error = std::get_if<FrameError>(&resolvedColors))
+                    return *error;
+                const auto &colors = std::get<ResolvedRasterColors>(resolvedColors);
+                for (uint32_t i = 0; i < colors.count; ++i)
+                    if (colors.attachments[i].image.index >= data.images.size())
+                        return InvalidBindingGroup("Raster color image handle is out of range");
                 for (const auto &draw : raster->draws) {
                     if (!draw.shader)
                         return InvalidBindingGroup("Raster draw is missing a shader");
-                    if (raster->color != GraphImageHandle{} && draw.blend.blendEn &&
-                        !features(data.images[raster->color.index].descriptor.format).TestBit(PixelFormatFeatureFlagBit::BLEND))
-                        return FrameError{FrameErrorCode::UNSUPPORTED, "Color attachment blending is unavailable for this draw"};
+                    for (uint32_t i = 0; i < colors.count; ++i) {
+                        const auto &blend = ResolveDrawBlendState(draw, i);
+                        if (blend.blendEn &&
+                            !features(data.images[colors.attachments[i].image.index].descriptor.format).TestBit(PixelFormatFeatureFlagBit::BLEND))
+                            return FrameError{FrameErrorCode::UNSUPPORTED, "Color attachment blending is unavailable for this draw"};
+                    }
                     if (auto error = sampling(*draw.shader, draw.groups))
                         return error;
                 }

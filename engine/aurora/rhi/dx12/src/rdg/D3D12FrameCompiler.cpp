@@ -55,6 +55,7 @@ namespace sky::aurora {
             case ImageLayout::SHADER_READ_ONLY: return D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
             case ImageLayout::COLOR_ATTACHMENT: return D3D12_RESOURCE_STATE_RENDER_TARGET;
             case ImageLayout::DEPTH_STENCIL_ATTACHMENT: return D3D12_RESOURCE_STATE_DEPTH_WRITE;
+            case ImageLayout::DEPTH_STENCIL_READ_ONLY: return D3D12_RESOURCE_STATE_DEPTH_READ;
             case ImageLayout::TRANSFER_SRC: return D3D12_RESOURCE_STATE_COPY_SOURCE;
             case ImageLayout::TRANSFER_DST: return D3D12_RESOURCE_STATE_COPY_DEST;
             default: return D3D12_RESOURCE_STATE_COMMON;
@@ -78,7 +79,8 @@ namespace sky::aurora {
         {
             return layout == ImageLayout::SHADER_READ_ONLY || layout == ImageLayout::GENERAL || layout == ImageLayout::UNDEFINED ||
                    layout == ImageLayout::COLOR_ATTACHMENT || layout == ImageLayout::TRANSFER_SRC || layout == ImageLayout::TRANSFER_DST ||
-                   layout == ImageLayout::DEPTH_STENCIL_ATTACHMENT || layout == ImageLayout::PRESENT;
+                   layout == ImageLayout::DEPTH_STENCIL_ATTACHMENT || layout == ImageLayout::DEPTH_STENCIL_READ_ONLY ||
+                   layout == ImageLayout::PRESENT;
         }
         FrameError CompileError(HRESULT result)
         {
@@ -375,12 +377,13 @@ namespace sky::aurora {
                 }
                 for (auto index : analysis.usedImages) {
                     const auto &desc = data.images[index].descriptor;
-                    if (desc.format == PixelFormat::RGBA16_SFLOAT || desc.format == PixelFormat::RGBA32_SFLOAT ||
-                        desc.format == PixelFormat::R32_SFLOAT) {
+                    if (desc.format == PixelFormat::R8_UNORM || desc.format == PixelFormat::R16_SFLOAT || desc.format == PixelFormat::RG16_SFLOAT ||
+                        desc.format == PixelFormat::RG32_SFLOAT || desc.format == PixelFormat::RGBA16_SFLOAT ||
+                        desc.format == PixelFormat::RGBA32_SFLOAT || desc.format == PixelFormat::R32_SFLOAT) {
                         const auto features = device.GetFormatFeatureFlags(desc.format);
                         if ((desc.usage.TestBit(ImageUsageFlagBit::RENDER_TARGET) && !features.TestBit(PixelFormatFeatureFlagBit::COLOR)) ||
                             (desc.usage.TestBit(ImageUsageFlagBit::SAMPLED) && !features.TestBit(PixelFormatFeatureFlagBit::SAMPLE)))
-                            return FrameError{FrameErrorCode::UNSUPPORTED, "Float color render/sample usage is unavailable"};
+                            return FrameError{FrameErrorCode::UNSUPPORTED, "Color render/sample usage is unavailable"};
                     }
                     if (desc.format == PixelFormat::D32 && desc.usage.TestBit(ImageUsageFlagBit::SAMPLED) &&
                         !device.GetFormatFeatureFlags(PixelFormat::R32_SFLOAT).TestBit(PixelFormatFeatureFlagBit::SAMPLE))
@@ -430,12 +433,22 @@ namespace sky::aurora {
                     bufferStates[i] = BufferState(input.initial);
                 }
                 uint32_t targets = 0, depthTargets = 0;
-                for (auto index : analysis.livePasses)
+                for (auto index : analysis.livePasses) {
                     if (const auto *raster = std::get_if<FrameRasterPass>(&data.passes[index])) {
-                        ++targets;
+                        const auto resolvedColors = ResolveColorAttachments(*raster);
+                        if (const auto *error = std::get_if<FrameError>(&resolvedColors))
+                            return *error;
+                        targets += std::get<ResolvedRasterColors>(resolvedColors).count;
                         if (raster->depth)
                             ++depthTargets;
+                    } else if (const auto *clear = std::get_if<ClearImagePass>(&data.passes[index])) {
+                        const uint32_t count = clear->range.layers * clear->range.levels;
+                        if (data.images[clear->image.index].descriptor.format == PixelFormat::D32)
+                            depthTargets += count;
+                        else
+                            targets += count;
                     }
+                }
 
                 if (targets) {
                     auto allocation = context.AllocateDescriptors(lease, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, targets);
@@ -443,7 +456,7 @@ namespace sky::aurora {
                         return std::move(*error);
                     auto &range            = std::get<D3D12FrameDescriptors>(allocation);
                     encoder->renderTargets = std::move(range.heap);
-                    firstTarget            = range.cpu;
+                    nextTarget             = range.cpu;
                 }
 
                 if (depthTargets) {
@@ -469,12 +482,13 @@ namespace sky::aurora {
                     if (b.memory != MemoryType::GPU_ONLY || b.usage.TestBit(ImageUsageFlagBit::TRANSIENT))
                         return FrameError{FrameErrorCode::UNSUPPORTED};
                     auto validUsage = [&](ImageLayout state) {
-                        return state == ImageLayout::SHADER_READ_ONLY           ? b.usage.TestBit(ImageUsageFlagBit::SAMPLED)
-                               : state == ImageLayout::COLOR_ATTACHMENT         ? b.usage.TestBit(ImageUsageFlagBit::RENDER_TARGET)
-                               : state == ImageLayout::DEPTH_STENCIL_ATTACHMENT ? b.usage.TestBit(ImageUsageFlagBit::DEPTH_STENCIL)
-                               : state == ImageLayout::TRANSFER_SRC             ? b.usage.TestBit(ImageUsageFlagBit::TRANSFER_SRC)
-                               : state == ImageLayout::TRANSFER_DST             ? b.usage.TestBit(ImageUsageFlagBit::TRANSFER_DST)
-                                                                                : true;
+                        return state == ImageLayout::SHADER_READ_ONLY  ? b.usage.TestBit(ImageUsageFlagBit::SAMPLED)
+                               : state == ImageLayout::COLOR_ATTACHMENT ? b.usage.TestBit(ImageUsageFlagBit::RENDER_TARGET)
+                               : (state == ImageLayout::DEPTH_STENCIL_ATTACHMENT || state == ImageLayout::DEPTH_STENCIL_READ_ONLY)
+                                   ? b.usage.TestBit(ImageUsageFlagBit::DEPTH_STENCIL)
+                               : state == ImageLayout::TRANSFER_SRC ? b.usage.TestBit(ImageUsageFlagBit::TRANSFER_SRC)
+                               : state == ImageLayout::TRANSFER_DST ? b.usage.TestBit(ImageUsageFlagBit::TRANSFER_DST)
+                                                                    : true;
                     };
                     const auto count = b.mipLevels * b.arrayLayers;
                     for (uint32_t subresource = 0; subresource < count; ++subresource) {
@@ -731,45 +745,78 @@ namespace sky::aurora {
 
                 return {};
             }
-            std::optional<FrameError> PrepareRasterScope(const FrameRasterPass              &pass,
-                                                         D3D12Image                         *image,
-                                                         const ResolvedRasterAttachmentView &view,
-                                                         D3D12EncodeTask                    &task,
-                                                         D3D12RasterScope                   &scope)
+            std::optional<FrameError> CompilePass(uint32_t index, const ClearImagePass &clear)
             {
-                const bool hasColor = pass.color != GraphImageHandle{};
-
-                if (hasColor) {
-                    const auto physical = plan->resources.imageBacking[pass.color.index];
-                    ImageBarrier(pass.color.index, D3D12_RESOURCE_STATE_RENDER_TARGET, task.before, view.range, &task.beforeAliasing);
-                    if (pass.load == LoadOp::DONT_CARE && !imageReady[physical][view.subresource])
+                D3D12EncodeTask task;
+                task.logicalPass = index;
+                task.profileCopy = !clear.profileLabel.empty();
+                auto       *image   = images[clear.image.index];
+                const auto &desc    = image->GetDescriptor();
+                const bool  isDepth = desc.format == PixelFormat::D32;
+                if (isDepth ? !desc.usage.TestBit(ImageUsageFlagBit::DEPTH_STENCIL) : !desc.usage.TestBit(ImageUsageFlagBit::RENDER_TARGET))
+                    return FrameError{FrameErrorCode::INVALID_ARGUMENT};
+                const auto                  physical  = plan->resources.imageBacking[clear.image.index];
+                const D3D12_RESOURCE_STATES targetSt  = isDepth ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_RENDER_TARGET;
+                const auto                  increment = device.GetNativeHandle()->GetDescriptorHandleIncrementSize(
+                    isDepth ? D3D12_DESCRIPTOR_HEAP_TYPE_DSV : D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+                D3D12ClearStep step;
+                step.clears.reserve(static_cast<size_t>(clear.range.layers) * clear.range.levels);
+                for (uint32_t layer = clear.range.baseLayer; layer < clear.range.baseLayer + clear.range.layers; ++layer) {
+                    for (uint32_t mip = clear.range.baseLevel; mip < clear.range.baseLevel + clear.range.levels; ++mip) {
+                        const uint32_t      subresource = layer * desc.mipLevels + mip;
+                        const ImageSubRange subRange{mip, 1, layer, 1, isDepth ? AspectFlagBit::DEPTH_BIT : AspectFlagBit::COLOR_BIT};
+                        ImageBarrier(clear.image.index, targetSt, task.before, subRange, &task.beforeAliasing);
+                        imageReady[physical][subresource] = true;
+                        D3D12_CPU_DESCRIPTOR_HANDLE handle{};
+                        if (isDepth) {
+                            handle = nextDepth;
+                            nextDepth.ptr += increment;
+                            image->CreateDSV(handle, subRange, false);
+                        } else {
+                            handle = nextTarget;
+                            nextTarget.ptr += increment;
+                            image->CreateRTV(handle, subRange);
+                        }
+                        step.clears.push_back({handle, isDepth, clear.color, clear.depth});
+                    }
+                }
+                task.operation = std::move(step);
+                encoder->tasks.push_back(std::move(task));
+                return {};
+            }
+            struct ReadOnlyDepthTarget {
+                uint32_t logical     = UINT32_MAX;
+                uint32_t physical    = UINT32_MAX;
+                uint32_t subresource = 0;
+            };
+            std::optional<FrameError> PrepareRasterScope(const FrameRasterPass              &pass,
+                                                         const ResolvedRasterColors         &colors,
+                                                         Extent2D                            extent,
+                                                         D3D12EncodeTask                    &task,
+                                                         D3D12RasterScope                   &scope,
+                                                         std::optional<ReadOnlyDepthTarget> &outReadOnlyDepth)
+            {
+                const auto rtvIncrement = device.GetNativeHandle()->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+                scope.targetCount       = colors.count;
+                for (uint32_t i = 0; i < colors.count; ++i) {
+                    const auto &att   = colors.attachments[i];
+                    auto       *image = images[att.image.index];
+                    if (!image->GetDescriptor().usage.TestBit(ImageUsageFlagBit::RENDER_TARGET))
+                        return FrameError{FrameErrorCode::INVALID_ARGUMENT};
+                    const auto view     = std::get<ResolvedRasterAttachmentView>(ResolveRasterAttachmentView(att.view, image->GetDescriptor()));
+                    const auto physical = plan->resources.imageBacking[att.image.index];
+                    ImageBarrier(att.image.index, D3D12_RESOURCE_STATE_RENDER_TARGET, task.before, view.range, &task.beforeAliasing);
+                    if (att.load == LoadOp::DONT_CARE && !imageReady[physical][view.subresource])
                         task.initializeImages.push_back(Transition(image->GetNativeHandle(), D3D12_RESOURCE_STATE_RENDER_TARGET,
                                                                    D3D12_RESOURCE_STATE_RENDER_TARGET, view.subresource));
                     imageReady[physical][view.subresource] = true;
-                    scope.target = firstTarget;
-                    scope.target.ptr +=
-                        encoder->scopes.size() * device.GetNativeHandle()->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-                    D3D12_RENDER_TARGET_VIEW_DESC target{};
-                    target.Format = FromPixelFormat(data.images[pass.color.index].descriptor.format);
-                    if (image->GetDescriptor().samples != SampleCount::X1) {
-                        if (image->GetDescriptor().arrayLayers > 1) {
-                            target.ViewDimension    = D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY;
-                            target.Texture2DMSArray = {pass.colorView.layer, 1};
-                        } else {
-                            target.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMS;
-                        }
-                    } else if (image->GetDescriptor().arrayLayers > 1) {
-                        target.ViewDimension  = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
-                        target.Texture2DArray = {pass.colorView.mip, pass.colorView.layer, 1, 0};
-                    } else {
-                        target.ViewDimension      = D3D12_RTV_DIMENSION_TEXTURE2D;
-                        target.Texture2D.MipSlice = pass.colorView.mip;
-                    }
-                    device.GetNativeHandle()->CreateRenderTargetView(image->GetNativeHandle(), &target, scope.target);
+                    scope.targets[i]                       = nextTarget;
+                    nextTarget.ptr += rtvIncrement;
+                    image->CreateRTV(scope.targets[i], {att.view.mip, 1, att.view.layer, 1, AspectFlagBit::COLOR_BIT});
+                    scope.loads[i]  = att.load;
+                    scope.clears[i] = att.clear;
                 }
-                scope.viewport = {0.f, 0.f, static_cast<float>(view.extent.width), static_cast<float>(view.extent.height), 0.f, 1.f};
-                scope.load     = pass.load;
-                scope.clear    = pass.clear;
+                scope.viewport = {0.f, 0.f, static_cast<float>(extent.width), static_cast<float>(extent.height), 0.f, 1.f};
                 if (pass.depth) {
                     auto *depth = images[pass.depth->image.index];
                     if (!depth->GetDescriptor().usage.TestBit(ImageUsageFlagBit::DEPTH_STENCIL))
@@ -777,37 +824,28 @@ namespace sky::aurora {
                     const auto depthView =
                         std::get<ResolvedRasterAttachmentView>(ResolveRasterAttachmentView(pass.depth->view, depth->GetDescriptor()));
                     const auto depthPhysical = plan->resources.imageBacking[pass.depth->image.index];
-                    ImageBarrier(pass.depth->image.index, D3D12_RESOURCE_STATE_DEPTH_WRITE, task.before, depthView.range, &task.beforeAliasing);
-                    if (pass.depth->load == LoadOp::DONT_CARE && !imageReady[depthPhysical][depthView.subresource])
-                        task.initializeImages.push_back(Transition(depth->GetNativeHandle(), D3D12_RESOURCE_STATE_DEPTH_WRITE,
-                                                                   D3D12_RESOURCE_STATE_DEPTH_WRITE, depthView.subresource));
-                    imageReady[depthPhysical][depthView.subresource] = true;
+                    scope.depthReadOnly      = pass.depth->readOnly;
+                    if (pass.depth->readOnly) {
+                        outReadOnlyDepth = ReadOnlyDepthTarget{pass.depth->image.index, depthPhysical, depthView.subresource};
+                    } else {
+                        ImageBarrier(pass.depth->image.index, D3D12_RESOURCE_STATE_DEPTH_WRITE, task.before, depthView.range, &task.beforeAliasing);
+                        if (pass.depth->load == LoadOp::DONT_CARE && !imageReady[depthPhysical][depthView.subresource])
+                            task.initializeImages.push_back(Transition(depth->GetNativeHandle(), D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                                                                       D3D12_RESOURCE_STATE_DEPTH_WRITE, depthView.subresource));
+                        imageReady[depthPhysical][depthView.subresource] = true;
+                    }
                     scope.depth = nextDepth;
                     nextDepth.ptr += device.GetNativeHandle()->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
-                    D3D12_DEPTH_STENCIL_VIEW_DESC depthTarget{};
-                    depthTarget.Format = DXGI_FORMAT_D32_FLOAT;
-                    if (depth->GetDescriptor().samples != SampleCount::X1) {
-                        if (depth->GetDescriptor().arrayLayers > 1) {
-                            depthTarget.ViewDimension    = D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY;
-                            depthTarget.Texture2DMSArray = {pass.depth->view.layer, 1};
-                        } else {
-                            depthTarget.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMS;
-                        }
-                    } else if (depth->GetDescriptor().arrayLayers > 1) {
-                        depthTarget.ViewDimension  = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
-                        depthTarget.Texture2DArray = {pass.depth->view.mip, pass.depth->view.layer, 1};
-                    } else {
-                        depthTarget.ViewDimension      = D3D12_DSV_DIMENSION_TEXTURE2D;
-                        depthTarget.Texture2D.MipSlice = pass.depth->view.mip;
-                    }
-                    device.GetNativeHandle()->CreateDepthStencilView(depth->GetNativeHandle(), &depthTarget, scope.depth);
+                    depth->CreateDSV(scope.depth, {pass.depth->view.mip, 1, pass.depth->view.layer, 1, AspectFlagBit::DEPTH_BIT},
+                                     pass.depth->readOnly);
                     scope.depthLoad  = pass.depth->load;
                     scope.depthClear = pass.depth->clear;
                 }
 
                 return {};
             }
-            std::optional<FrameError> PrepareInputs(uint32_t index, D3D12EncodeTask &task)
+            std::optional<FrameError>
+            PrepareInputs(uint32_t index, D3D12EncodeTask &task, std::optional<ReadOnlyDepthTarget> readOnlyDepth = {})
             {
                 struct Read {
                     uint32_t              logical = UINT32_MAX;
@@ -852,6 +890,11 @@ namespace sky::aurora {
                 for (const auto &[physical, read] : reads)
                     BufferBarrier(read.logical, read.state, task.before, &task.beforeAliasing);
                 std::map<std::pair<uint32_t, uint32_t>, Read> imageReads;
+                if (readOnlyDepth) {
+                    auto &entry   = imageReads[{readOnlyDepth->physical, readOnlyDepth->subresource}];
+                    entry.logical = readOnlyDepth->logical;
+                    entry.state |= D3D12_RESOURCE_STATE_DEPTH_READ;
+                }
                 for (const auto &use : uses.images) {
                     if (use.kind != FrameImageUseKind::SAMPLED && use.kind != FrameImageUseKind::STORAGE)
                         continue;
@@ -893,11 +936,15 @@ namespace sky::aurora {
                 }
                 return {};
             }
-            std::optional<FrameError>
-            CompileRasterDraws(uint32_t index, const FrameRasterPass &pass, D3D12Image *image, D3D12EncodeTask &task, D3D12RasterScope &scope)
+            std::optional<FrameError> CompileRasterDraws(uint32_t                           index,
+                                                         const FrameRasterPass             &pass,
+                                                         const ResolvedRasterColors        &colors,
+                                                         SampleCount                        sampleCount,
+                                                         std::optional<ReadOnlyDepthTarget> readOnlyDepth,
+                                                         D3D12EncodeTask                   &task,
+                                                         D3D12RasterScope                  &scope)
             {
-                const bool hasColor = pass.color != GraphImageHandle{};
-                if (auto error = PrepareInputs(index, task))
+                if (auto error = PrepareInputs(index, task, readOnlyDepth))
                     return error;
 
                 auto less = [](const RasterDraw *a, const RasterDraw *b) { return RasterPipelineLess(*a, *b); };
@@ -908,20 +955,21 @@ namespace sky::aurora {
                     auto *shader = static_cast<D3D12Shader *>(draw.shader.Get());
                     if (!shader->IsGraphics())
                         return FrameError{FrameErrorCode::INVALID_ARGUMENT};
-                    const auto &blend = draw.blend;
-                    if (blend.srcColor >= BlendFactor::SRC1_COLOR || blend.dstColor >= BlendFactor::SRC1_COLOR ||
-                        blend.srcAlpha >= BlendFactor::SRC1_COLOR || blend.dstAlpha >= BlendFactor::SRC1_COLOR)
-                        return FrameError{FrameErrorCode::UNSUPPORTED};
-                    auto                         state = RasterPipelineState(draw);
+                    for (uint32_t i = 0; i < colors.count; ++i) {
+                        const auto &blend = ResolveDrawBlendState(draw, i);
+                        if (blend.srcColor >= BlendFactor::SRC1_COLOR || blend.dstColor >= BlendFactor::SRC1_COLOR ||
+                            blend.srcAlpha >= BlendFactor::SRC1_COLOR || blend.dstAlpha >= BlendFactor::SRC1_COLOR)
+                            return FrameError{FrameErrorCode::UNSUPPORTED};
+                    }
+                    auto                         state = RasterPipelineState(draw, colors.count);
                     GraphicsPipeline::Descriptor desc;
                     desc.state                    = &state;
                     desc.shader                   = shader;
-                    desc.format.sampleCount       = image->GetDescriptor().samples;
-                    state.multiSample.sampleCount = desc.format.sampleCount;
-                    desc.format.numColors         = hasColor ? 1 : 0;
-                    desc.format.colors[0]         = hasColor ? image->GetPixelFormat() : PixelFormat::UNDEFINED;
-                    if (!hasColor)
-                        state.blendStates.clear();
+                    desc.format.sampleCount       = sampleCount;
+                    state.multiSample.sampleCount = sampleCount;
+                    desc.format.numColors         = colors.count;
+                    for (uint32_t i = 0; i < colors.count; ++i)
+                        desc.format.colors[i] = images[colors.attachments[i].image.index]->GetPixelFormat();
                     desc.format.depthStencil = pass.depth ? PixelFormat::D32 : PixelFormat::UNDEFINED;
                     auto &pipeline           = pipelines[&draw];
                     if (!pipeline) {
@@ -990,17 +1038,20 @@ namespace sky::aurora {
                 task.logicalPass = index;
                 if (pass.colorLocalRead)
                     return FrameError{FrameErrorCode::UNSUPPORTED, "Shader color local read is not implemented"};
-                const bool hasColor = pass.color != GraphImageHandle{};
-                auto      *image    = images[hasColor ? pass.color.index : pass.depth->image.index];
-                if (hasColor && !image->GetDescriptor().usage.TestBit(ImageUsageFlagBit::RENDER_TARGET))
-                    return FrameError{FrameErrorCode::INVALID_ARGUMENT};
-                const auto view = std::get<ResolvedRasterAttachmentView>(
-                    ResolveRasterAttachmentView(hasColor ? pass.colorView : pass.depth->view, image->GetDescriptor()));
-                D3D12RasterScope scope;
-                if (auto error = PrepareRasterScope(pass, image, view, task, scope)) {
+                const auto resolvedColors = ResolveColorAttachments(pass);
+                if (const auto *error = std::get_if<FrameError>(&resolvedColors))
+                    return *error;
+                const auto &colors   = std::get<ResolvedRasterColors>(resolvedColors);
+                const bool  hasColor = colors.count > 0;
+                auto       *refImage = images[hasColor ? colors.attachments[0].image.index : pass.depth->image.index];
+                const auto  refView  = std::get<ResolvedRasterAttachmentView>(
+                    ResolveRasterAttachmentView(hasColor ? colors.attachments[0].view : pass.depth->view, refImage->GetDescriptor()));
+                D3D12RasterScope                   scope;
+                std::optional<ReadOnlyDepthTarget> readOnlyDepth;
+                if (auto error = PrepareRasterScope(pass, colors, refView.extent, task, scope, readOnlyDepth)) {
                     return error;
                 }
-                if (auto error = CompileRasterDraws(index, pass, image, task, scope)) {
+                if (auto error = CompileRasterDraws(index, pass, colors, refImage->GetDescriptor().samples, readOnlyDepth, task, scope)) {
                     return error;
                 }
                 const auto scopeIndex    = static_cast<uint32_t>(encoder->scopes.size());
@@ -1022,17 +1073,23 @@ namespace sky::aurora {
                     task             = {};
                     task.logicalPass = index;
                 }
-                if (pass.colorResolve) {
-                    const auto &resolve    = *pass.colorResolve;
+                for (uint32_t i = 0; i < colors.count; ++i) {
+                    const auto &att = colors.attachments[i];
+                    if (!att.resolve)
+                        continue;
+                    const auto &resolve   = *att.resolve;
+                    auto       *srcImage  = images[att.image.index];
+                    const auto  srcView   = std::get<ResolvedRasterAttachmentView>(ResolveRasterAttachmentView(att.view, srcImage->GetDescriptor()));
                     const auto  targetView = std::get<ResolvedRasterAttachmentView>(
                         ResolveRasterAttachmentView(resolve.view, images[resolve.image.index]->GetDescriptor()));
                     D3D12EncodeTask resolveTask;
                     resolveTask.logicalPass = index;
-                    ImageBarrier(pass.color.index, D3D12_RESOURCE_STATE_RESOLVE_SOURCE, resolveTask.before, view.range, &resolveTask.beforeAliasing);
+                    ImageBarrier(att.image.index, D3D12_RESOURCE_STATE_RESOLVE_SOURCE, resolveTask.before, srcView.range,
+                                 &resolveTask.beforeAliasing);
                     ImageWriteBarrier(resolve.image.index, D3D12_RESOURCE_STATE_RESOLVE_DEST, resolveTask, targetView.range, true);
-                    resolveTask.operation = D3D12ColorResolveStep{image->GetNativeHandle(), images[resolve.image.index]->GetNativeHandle(),
-                                                                  view.subresource, targetView.subresource,
-                                                                  FromPixelFormat(data.images[pass.color.index].descriptor.format)};
+                    resolveTask.operation = D3D12ColorResolveStep{srcImage->GetNativeHandle(), images[resolve.image.index]->GetNativeHandle(),
+                                                                  srcView.subresource, targetView.subresource,
+                                                                  FromPixelFormat(data.images[att.image.index].descriptor.format)};
                     encoder->tasks.push_back(std::move(resolveTask));
                 }
                 if (pass.depth && pass.depth->resolve) {
@@ -1145,7 +1202,7 @@ namespace sky::aurora {
             D3D12FrameEncoder                              *encoder      = nullptr;
             bool                                            depthResolve = false;
             bool                                            scratchUsed  = false;
-            D3D12_CPU_DESCRIPTOR_HANDLE                     firstTarget{};
+            D3D12_CPU_DESCRIPTOR_HANDLE                     nextTarget{};
             D3D12_CPU_DESCRIPTOR_HANDLE                     nextDepth{};
             std::vector<D3D12Buffer *>                      buffers;
             std::vector<D3D12Image *>                       images;
@@ -1250,6 +1307,13 @@ namespace sky::aurora {
                     for (uint32_t row = 0; row < copy->rows; ++row)
                         command->CopyBufferRegion(copy->buffer, copy->bufferOffset + row * copy->bufferRowPitch, scratch,
                                                   copy->footprint.Offset + uint64_t{row} * copy->footprint.Footprint.RowPitch, copy->rowBytes);
+            } else if (const auto *clear = std::get_if<D3D12ClearStep>(&task.operation)) {
+                for (const auto &sub : clear->clears) {
+                    if (sub.isDepth)
+                        command->ClearDepthStencilView(sub.handle, D3D12_CLEAR_FLAG_DEPTH, sub.depth, 0, 0, nullptr);
+                    else
+                        command->ClearRenderTargetView(sub.handle, sub.color.color.float32, 0, nullptr);
+                }
             } else if (const auto *resolve = std::get_if<D3D12ColorResolveStep>(&task.operation)) {
                 command->ResolveSubresource(resolve->destination, resolve->destinationSubresource, resolve->source, resolve->sourceSubresource,
                                             resolve->format);
@@ -1296,15 +1360,18 @@ namespace sky::aurora {
                 if (encoder.profileHeap && !fragment.firstDraw)
                     command->EndQuery(encoder.profileHeap, D3D12_QUERY_TYPE_TIMESTAMP, 2 + 2 * task.logicalPass);
                 if (listState.rasterScope != fragment.scope) {
-                    command->OMSetRenderTargets(scope.target.ptr ? 1 : 0, scope.target.ptr ? &scope.target : nullptr, FALSE,
+                    command->OMSetRenderTargets(scope.targetCount, scope.targetCount ? scope.targets.data() : nullptr, FALSE,
                                                 scope.depth.ptr ? &scope.depth : nullptr);
                     command->RSSetViewports(1, &scope.viewport);
                     listState.rasterScope = fragment.scope;
                 }
-                if (!fragment.firstDraw && scope.target.ptr && scope.load == LoadOp::CLEAR)
-                    command->ClearRenderTargetView(scope.target, scope.clear.color.float32, 0, nullptr);
-                if (!fragment.firstDraw && scope.depth.ptr && scope.depthLoad == LoadOp::CLEAR)
-                    command->ClearDepthStencilView(scope.depth, D3D12_CLEAR_FLAG_DEPTH, scope.depthClear, 0, 0, nullptr);
+                if (!fragment.firstDraw) {
+                    for (uint32_t i = 0; i < scope.targetCount; ++i)
+                        if (scope.loads[i] == LoadOp::CLEAR)
+                            command->ClearRenderTargetView(scope.targets[i], scope.clears[i].color.float32, 0, nullptr);
+                    if (scope.depth.ptr && !scope.depthReadOnly && scope.depthLoad == LoadOp::CLEAR)
+                        command->ClearDepthStencilView(scope.depth, D3D12_CLEAR_FLAG_DEPTH, scope.depthClear, 0, 0, nullptr);
+                }
                 bindHeaps();
                 if (!listState.topologySet) {
                     command->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);

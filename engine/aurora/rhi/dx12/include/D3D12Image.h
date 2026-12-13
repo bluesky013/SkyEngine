@@ -58,7 +58,7 @@ namespace sky::aurora {
 
         // Render-target / depth-stencil views for a subresource range.
         void CreateRTV(D3D12_CPU_DESCRIPTOR_HANDLE handle, const ImageSubRange &range) const;
-        void CreateDSV(D3D12_CPU_DESCRIPTOR_HANDLE handle, const ImageSubRange &range) const;
+        void CreateDSV(D3D12_CPU_DESCRIPTOR_HANDLE handle, const ImageSubRange &range, bool readOnly = false) const;
 
     private:
         Descriptor                  descriptor;

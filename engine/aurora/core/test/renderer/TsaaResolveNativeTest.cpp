@@ -202,8 +202,7 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
             ShaderFileSystem files;
             if (!LoadTestShaderSources(files))
                 return FrameError{FrameErrorCode::COMPILE_FAILED, "TSAA sources unavailable"};
-            for (const auto &[destination, entry] :
-                 {std::pair{&resolve, "FSResolve"}, std::pair{&statistics, "FSStatistics"}, std::pair{&depthProduct, "FSDepth"}}) {
+            for (const auto &[destination, entry] : {std::pair{&resolve, "FSResolve"}, std::pair{&statistics, "FSStatistics"}}) {
                 if (reconstruction && destination != &resolve)
                     continue;
                 if (*destination)
@@ -294,8 +293,8 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
             params.options      = {input.hasHistory, input.unknown, 0, 0};
             params.temporal     = {0, 0, 0, input.skySilhouette ? 1.f : 0.f};
             params.exposure     = input.exposure;
-            const auto execute  = [&](ShaderPtr shader, GraphImageHandle destination, const std::array<GraphImageHandle, 8> &sources,
-                                     const char *label) -> FrameOperationResult {
+            const auto execute = [&](ShaderPtr shader, std::initializer_list<RasterColorAttachment> destinations,
+                                     const std::array<GraphImageHandle, 8> &sources, const char *label) -> FrameOperationResult {
                 PassResourceBindings bindings(shared::GetTsaaPassReflection());
                 auto                 result = bindings.UniformData(shared::TsaaPassBindings::gTsaa, params);
                 if (std::holds_alternative<FrameError>(result))
@@ -317,12 +316,21 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
                 if (std::holds_alternative<FrameError>(result))
                     return result;
                 FrameRasterPass pass;
-                pass.color        = destination;
+                if (destinations.size() == 1) {
+                    const auto &single = *destinations.begin();
+                    pass.color         = single.image;
+                    pass.clear         = single.clear;
+                } else {
+                    pass.colors.assign(destinations.begin(), destinations.end());
+                }
                 pass.profileLabel = label;
                 pass.draws.push_back(std::move(draw));
                 return context.Fullscreen(std::move(pass));
             };
             if (input.produceHistoryDepth) {
+                const auto scratchColor = NewImage(context, PixelFormat::RGBA32_SFLOAT, size);
+                if (const auto *error = std::get_if<FrameError>(&scratchColor))
+                    return *error;
                 const auto depth = NewImage(context, PixelFormat::R32_SFLOAT, size);
                 if (const auto *error = std::get_if<FrameError>(&depth))
                     return *error;
@@ -335,16 +343,25 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
                 if (std::holds_alternative<FrameError>(result))
                     return result;
                 const auto produced = std::get<GraphImageHandle>(depth);
-                result              = execute(depthProduct, produced, previousInputs, "test.tsaa.history-depth");
+                result              = execute(resolve,
+                                              {RasterColorAttachment{.image = std::get<GraphImageHandle>(scratchColor)},
+                                               RasterColorAttachment{.image = produced, .clear = {-1.f, 0.f, 0.f, 0.f}}},
+                                              previousInputs, "test.tsaa.history-depth");
                 if (std::holds_alternative<FrameError>(result))
                     return result;
                 images[4] = produced;
             }
-            auto result = execute(resolve, images[6], images, "test.tsaa.resolve");
+            const auto resolveDepth = NewImage(context, PixelFormat::R32_SFLOAT, size);
+            if (const auto *error = std::get_if<FrameError>(&resolveDepth))
+                return *error;
+            auto result = execute(resolve,
+                                  {RasterColorAttachment{.image = images[6]},
+                                   RasterColorAttachment{.image = std::get<GraphImageHandle>(resolveDepth), .clear = {-1.f, 0.f, 0.f, 0.f}}},
+                                  images, "test.tsaa.resolve");
             if (std::holds_alternative<FrameError>(result))
                 return result;
             if (!reconstruction) {
-                result = execute(statistics, images[7], images, "test.tsaa.statistics");
+                result = execute(statistics, {RasterColorAttachment{.image = images[7]}}, images, "test.tsaa.statistics");
                 if (std::holds_alternative<FrameError>(result))
                     return result;
                 result = context.CollectImageStatistics(
@@ -361,7 +378,7 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
 
     private:
         ProbeShaders shaders;
-        ShaderPtr    resolve, statistics, depthProduct;
+        ShaderPtr    resolve, statistics;
         ShaderPtr    pattern, floatBytes;
         bool         reconstruction;
     };

@@ -25,6 +25,7 @@
 
 namespace sky::aurora {
     class FrameTransientPool;
+    class VulkanFramebufferCache;
     class VulkanRenderPassCache;
 
     class VulkanDevice;
@@ -121,6 +122,15 @@ namespace sky::aurora {
         {
             return *renderPassCache;
         }
+        VulkanFramebufferCache &GetFramebufferCache() noexcept
+        {
+            return *framebufferCache;
+        }
+        void InvalidateImageFramebuffers(uint64_t imageId) noexcept;
+        bool HasIndependentBlend() const noexcept
+        {
+            return gpuFeatures.independentBlend == VK_TRUE;
+        }
 
         bool HasSwapchainMaintenance() const noexcept
         {
@@ -148,10 +158,11 @@ namespace sky::aurora {
         bool                                   dynamicRenderingEnabled   = false;
         bool                                   swapchainMaintenance      = false;
         bool                                   renderPass2               = false;
-        std::unique_ptr<FrameTransientPool>    transientPool;
-        FramePipelineCache                     pipelineCache;
-        FrameComputePipelineCache              computePipelineCache;
-        std::unique_ptr<VulkanRenderPassCache> renderPassCache;
+        std::unique_ptr<FrameTransientPool>     transientPool;
+        FramePipelineCache                      pipelineCache;
+        FrameComputePipelineCache               computePipelineCache;
+        std::unique_ptr<VulkanRenderPassCache>  renderPassCache;
+        std::unique_ptr<VulkanFramebufferCache> framebufferCache;
         bool                                   OnInit(const DeviceInit &init) override;
         void                                   UpdateDeviceCaps() override;
         std::string                            GetDeviceInfo() const override;

@@ -100,11 +100,14 @@ namespace sky::aurora {
             return parameters;
         }
         std::shared_ptr<const UniformUploadPlan> GetUniformPlan(uint32_t set, uint32_t binding, const ShaderCpuSchema &cpu, std::string &error) const;
-        bool                                     PackUniformData(uint32_t                                                 set,
-                                                                 uint32_t                                                 binding,
-                                                                 std::span<const std::pair<std::string, ShaderDataValue>> values,
-                                                                 std::vector<std::byte>                                  &bytes,
-                                                                 std::string                                             &error) const;
+        // cpuFingerprint must equal ShaderCpuSchemaFingerprint(cpu) when nonzero (immutable static schemas).
+        std::shared_ptr<const UniformUploadPlan>
+             GetUniformPlan(uint32_t set, uint32_t binding, const ShaderCpuSchema &cpu, uint64_t cpuFingerprint, std::string &error) const;
+        bool PackUniformData(uint32_t                                                 set,
+                             uint32_t                                                 binding,
+                             std::span<const std::pair<std::string, ShaderDataValue>> values,
+                             std::vector<std::byte>                                  &bytes,
+                             std::string                                             &error) const;
 
         struct Descriptor {
             union {
@@ -126,11 +129,16 @@ namespace sky::aurora {
         ~Shader() override = default;
 
     protected:
-        bool                 InitParameterTable(const Descriptor &desc, std::string &error);
-        ShaderSpecialization specialization;
-        ShaderParameterTable parameters;
-        mutable std::mutex   uniformPlanMutex;
-        mutable std::map<std::tuple<uint32_t, uint32_t, uint64_t>, std::shared_ptr<const UniformUploadPlan>> uniformPlans;
+        struct CachedUniformPlan {
+            uint32_t                                 set = 0, binding = 0;
+            uint64_t                                 fingerprint = 0;
+            std::shared_ptr<const UniformUploadPlan> plan;
+        };
+        bool                           InitParameterTable(const Descriptor &desc, std::string &error);
+        ShaderSpecialization           specialization;
+        ShaderParameterTable           parameters;
+        mutable std::mutex             uniformPlanMutex;
+        mutable std::vector<CachedUniformPlan> uniformPlans;
     };
     using ShaderPtr = CounterPtr<Shader>;
 

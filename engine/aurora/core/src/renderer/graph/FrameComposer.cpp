@@ -10,6 +10,7 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <numeric>
 #include <set>
 
 namespace sky::aurora {
@@ -235,11 +236,11 @@ namespace sky::aurora {
     }
     void FrameComposer::AddImage(RenderResourceKey key, GraphImageHandle image)
     {
-        images.emplace_back(key, image);
+        images.emplace(key, image);
     }
     std::optional<GraphImageHandle> FrameComposer::ResolveImage(const RenderResourceKey &key) const
     {
-        const auto found = std::find_if(images.begin(), images.end(), [&](const auto &entry) { return entry.first == key; });
+        const auto found = images.find(key);
         return found == images.end() ? std::optional<GraphImageHandle>{} : found->second;
     }
     void FrameComposer::AddOutput(FrameRenderTarget target, bool sampleable)
@@ -277,29 +278,129 @@ namespace sky::aurora {
         auto &cache = externalSamplers ? *externalSamplers : localSamplers;
         return cache.Acquire(device, inputs.lease.context.deviceEpoch, desc);
     }
-    std::variant<FrameError, RasterBufferRange> FrameComposer::Upload(std::span<const std::byte> bytes, BufferUsageFlags usage)
+    std::variant<FrameError, RasterBufferRange>
+    FrameComposer::Upload(std::span<const std::byte> bytes, BufferUsageFlags usage, uint64_t requestedAlignment)
     {
-        if (bytes.empty() || bytes.size() % 4 || !(usage & (BufferUsageFlagBit::VERTEX | BufferUsageFlagBit::INDEX | BufferUsageFlagBit::STORAGE)))
+        if (bytes.empty() || bytes.size() % 4 ||
+            !(usage & (BufferUsageFlagBit::VERTEX | BufferUsageFlagBit::INDEX | BufferUsageFlagBit::STORAGE)) || requestedAlignment > 65536u)
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Feature uploads require aligned vertex/index/storage bytes"};
-        auto written = context.WriteFrameBuffer(inputs.lease, FrameBufferKind::STAGING, bytes, 4);
+
+        const uint64_t deviceStorageAlign = std::max<uint64_t>(4u, device.GetCapability().minStorageBufferOffsetAlignment);
+        const uint64_t baseAlign          = usage.TestBit(BufferUsageFlagBit::STORAGE) ? std::max<uint64_t>(64u, deviceStorageAlign) : 16u;
+        uint64_t       align              = baseAlign;
+        if (requestedAlignment > 1) {
+            const uint64_t g = std::gcd(baseAlign, requestedAlignment);
+            if (baseAlign / g > 65536u / requestedAlignment)
+                return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Feature upload alignment exceeds supported page alignment"};
+            align = (baseAlign / g) * requestedAlignment;
+        }
+        const auto alignUp = [](uint64_t value, uint64_t step) -> std::optional<uint64_t> {
+            if (step <= 1)
+                return value;
+            const uint64_t rem = value % step;
+            if (!rem)
+                return value;
+            const uint64_t add = step - rem;
+            if (value > UINT64_MAX - add)
+                return {};
+            return value + add;
+        };
+
+        constexpr uint64_t         kDefaultUploadPageSize = 512ull * 1024;
+        constexpr uint64_t         kLargePageGranularity  = 64ull * 1024;
+        constexpr BufferUsageFlags kUploadPageUsage       = BufferUsageFlagBit::VERTEX | BufferUsageFlagBit::INDEX | BufferUsageFlagBit::STORAGE |
+                                                            BufferUsageFlagBit::TRANSFER_DST | BufferUsageFlagBit::TRANSFER_SRC;
+
+        bool     reusePage        = false;
+        uint64_t alignedGpuOffset = 0;
+        if (activeUploadPage) {
+            const auto aligned = alignUp(activeUploadPage->gpuOffset, align);
+            if (aligned && *aligned <= activeUploadPage->capacity && bytes.size() <= activeUploadPage->capacity - *aligned) {
+                reusePage        = true;
+                alignedGpuOffset = *aligned;
+            }
+        }
+
+        const bool canExtendTail =
+            reusePage && builder.CanExtendTailBufferCopy(activeUploadPage->stagingBuffer, activeUploadPage->gpuBuffer,
+                                                         activeUploadPage->lastStagingEnd, activeUploadPage->gpuOffset);
+        uint64_t coalescePad = 0;
+        if (canExtendTail && activeUploadPage->gpuOffset < alignedGpuOffset) {
+            const uint64_t pad       = alignedGpuOffset - activeUploadPage->gpuOffset;
+            const auto     available = context.AvailableFrameBufferBytes(inputs.lease, FrameBufferKind::STAGING, 1);
+            if (const auto *availBytes = std::get_if<uint64_t>(&available); availBytes && pad <= 4096 && *availBytes >= pad + bytes.size()) {
+                constexpr std::array<std::byte, 256> kZeros{};
+                uint64_t                             remaining  = pad;
+                uint64_t                             expected   = activeUploadPage->lastStagingEnd;
+                bool                                 contiguous = true;
+                while (remaining > 0) {
+                    const uint64_t chunk  = std::min<uint64_t>(remaining, kZeros.size());
+                    auto           padded = context.WriteFrameBuffer(inputs.lease, FrameBufferKind::STAGING, std::span{kZeros}.first(chunk), 1);
+                    if (const auto *error = std::get_if<FrameError>(&padded))
+                        return *error;
+                    const auto &padSlice = std::get<FrameBufferSlice>(padded);
+                    if (padSlice.buffer.Get() != activeUploadPage->stagingRaw || padSlice.offset != expected) {
+                        contiguous = false;
+                        break;
+                    }
+                    expected += padSlice.size;
+                    remaining -= chunk;
+                }
+                if (contiguous)
+                    coalescePad = pad;
+            }
+        }
+
+        auto written = context.WriteFrameBuffer(inputs.lease, FrameBufferKind::STAGING, bytes, canExtendTail ? 1u : 4u);
         if (const auto *error = std::get_if<FrameError>(&written))
             return *error;
         const auto &slice   = std::get<FrameBufferSlice>(written);
         auto        staging = builder.Import(slice.buffer, CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, true);
         if (const auto *error = std::get_if<FrameError>(&staging))
             return *error;
-        Buffer::Descriptor desc;
-        desc.size   = bytes.size();
-        desc.usage  = usage | BufferUsageFlagBit::TRANSFER_DST;
-        desc.memory = MemoryType::GPU_ONLY;
-        auto target = builder.CreateTransient(desc);
-        if (const auto *error = std::get_if<FrameError>(&target))
-            return *error;
-        const auto handle = std::get<GraphBufferHandle>(target);
-        auto       copied = builder.Copy(BufferCopyPass{std::get<GraphBufferHandle>(staging), handle, slice.offset, 0, slice.size});
-        if (const auto *error = std::get_if<FrameError>(&copied))
-            return *error;
-        return RasterBufferRange{handle, 0, slice.size};
+        const auto stagingHandle = std::get<GraphBufferHandle>(staging);
+
+        if (!reusePage) {
+            uint64_t pageSize = kDefaultUploadPageSize;
+            if (bytes.size() > pageSize) {
+                const auto rounded = alignUp(bytes.size(), kLargePageGranularity);
+                if (!rounded)
+                    return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Feature upload page size overflow"};
+                pageSize = *rounded;
+            }
+            Buffer::Descriptor desc;
+            desc.size   = pageSize;
+            desc.usage  = kUploadPageUsage;
+            desc.memory = MemoryType::GPU_ONLY;
+            auto target = builder.CreateTransient(desc);
+            if (const auto *error = std::get_if<FrameError>(&target))
+                return *error;
+            const auto handle = std::get<GraphBufferHandle>(target);
+            auto       copied = builder.Copy(BufferCopyPass{stagingHandle, handle, slice.offset, 0, slice.size});
+            if (const auto *error = std::get_if<FrameError>(&copied))
+                return *error;
+            const uint64_t newRemaining = pageSize - slice.size;
+            const uint64_t oldRemaining = activeUploadPage ? (activeUploadPage->capacity - activeUploadPage->gpuOffset) : 0;
+            if (!activeUploadPage || newRemaining >= oldRemaining)
+                activeUploadPage = UploadPage{handle, stagingHandle, slice.buffer.Get(), pageSize, slice.size, slice.offset + slice.size};
+            return RasterBufferRange{handle, 0, slice.size};
+        }
+
+        const bool coalesced = canExtendTail && stagingHandle == activeUploadPage->stagingBuffer &&
+                               slice.offset == activeUploadPage->lastStagingEnd + coalescePad &&
+                               builder.TryExtendTailBufferCopy(activeUploadPage->stagingBuffer, activeUploadPage->gpuBuffer,
+                                                               activeUploadPage->lastStagingEnd, activeUploadPage->gpuOffset,
+                                                               coalescePad + slice.size);
+        if (!coalesced) {
+            auto copied = builder.Copy(BufferCopyPass{stagingHandle, activeUploadPage->gpuBuffer, slice.offset, alignedGpuOffset, slice.size});
+            if (const auto *error = std::get_if<FrameError>(&copied))
+                return *error;
+        }
+        activeUploadPage->stagingBuffer  = stagingHandle;
+        activeUploadPage->stagingRaw     = slice.buffer.Get();
+        activeUploadPage->gpuOffset      = alignedGpuOffset + slice.size;
+        activeUploadPage->lastStagingEnd = slice.offset + slice.size;
+        return RasterBufferRange{activeUploadPage->gpuBuffer, alignedGpuOffset, slice.size};
     }
     std::variant<FrameError, RasterUniformBinding>
     FrameComposer::WriteUniform(uint32_t set, uint32_t binding, std::span<const std::byte> bytes, ShaderResourceType type)
@@ -385,9 +486,32 @@ namespace sky::aurora {
         if (const auto *error = std::get_if<FrameError>(&stagedBound))
             return *error;
         auto result = std::move(staged.groups[set]);
+        if (result.group) {
+            if (const auto found = internedGroups.find(result.group); found != internedGroups.end())
+                result.group = found->second;
+            else if (internedGroups.size() < 2048)
+                internedGroups.emplace(result.group, result.group);
+        }
         if (parameterGroups.size() < 1024)
             parameterGroups.emplace(std::move(cacheKey), result);
         return result;
+    }
+    std::variant<FrameError, FrameBindingGroupUse>
+    FrameComposer::InternBindingGroup(ShaderPtr shader, uint32_t set, RasterBindingDraft resources)
+    {
+        if (!shader || shader->GetDevice() != &device || set >= MAX_SHADER_SETS)
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Invalid binding group shader/set"};
+        auto built = FrameGraphServices::InternBindingGroup(std::move(shader), set, std::move(resources));
+        if (const auto *error = std::get_if<FrameError>(&built))
+            return *error;
+        auto &result = std::get<FrameBindingGroupUse>(built);
+        if (result.group) {
+            if (const auto found = internedGroups.find(result.group); found != internedGroups.end())
+                result.group = found->second;
+            else if (internedGroups.size() < 2048)
+                internedGroups.emplace(result.group, result.group);
+        }
+        return std::move(result);
     }
     void FrameComposer::SetPreparedView(const PreparedViewData *prepared, const PreparedRasterIndex *index)
     {
@@ -442,8 +566,10 @@ namespace sky::aurora {
         return FramePersistentImage{std::move(image), std::move(std::get<std::shared_ptr<const FrameResourceTracking>>(tracked)),
                                     context.GetIdentity()};
     }
-    std::variant<FrameError, FrameImportedImage> FrameComposer::ImportPersistentImage(const FramePersistentImage &persistent)
+    std::variant<FrameError, FrameImportedImage> FrameComposer::ImportPersistentImage(const FramePersistentImage &persistent, ImageLayout finalLayout)
     {
+        if (const auto error = ValidateImageBoundaryState(ImageBoundaryState{finalLayout}, 1, true))
+            return *error;
         if (!persistent.image || !persistent.tracking || persistent.image->GetDevice() != &device)
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Persistent image requires its original device and tracking owner"};
         if (persistent.context != context.GetIdentity())
@@ -459,7 +585,7 @@ namespace sky::aurora {
         image.image      = persistent.image;
         image.descriptor = persistent.image->GetDescriptor();
         image.initial    = *initial;
-        image.final      = ImageLayout::SHADER_READ_ONLY;
+        image.final      = finalLayout;
         if (!accepted.imageContents)
             return FrameError{FrameErrorCode::INVALID_STATE, "Persistent image has no tracked content state"};
         image.initializedContents = accepted.imageContents;
@@ -496,6 +622,10 @@ namespace sky::aurora {
     FrameOperationResult FrameComposer::Custom(FrameCustomPass pass)
     {
         return builder.Custom(std::move(pass));
+    }
+    FrameOperationResult FrameComposer::ClearImage(ClearImagePass pass)
+    {
+        return builder.ClearImage(std::move(pass));
     }
     FrameOperationResult FrameComposer::Export(GraphBufferExport value)
     {

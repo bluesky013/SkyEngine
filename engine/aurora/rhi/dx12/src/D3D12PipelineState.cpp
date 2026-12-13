@@ -103,7 +103,7 @@ namespace sky::aurora {
         // blend state
         auto &bs                  = psoDesc.BlendState;
         bs.AlphaToCoverageEnable  = state.multiSample.alphaToCoverage ? TRUE : FALSE;
-        bs.IndependentBlendEnable = FALSE;
+        bs.IndependentBlendEnable = TRUE;
 
         const auto &fmt          = desc.format;
         psoDesc.NumRenderTargets = fmt.numColors;

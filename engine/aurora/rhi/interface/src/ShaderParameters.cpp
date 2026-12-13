@@ -5,9 +5,11 @@
 #include <aurora/rhi/ShaderParameters.h>
 
 #include <algorithm>
+#include <array>
 #include <aurora/rhi/Shader.h>
 #include <aurora/rhi/ShaderArtifact.h>
 #include <map>
+#include <numeric>
 #include <set>
 
 namespace sky::aurora {
@@ -83,23 +85,34 @@ namespace sky::aurora {
         Mix(hash, UniformUploadPlan::kProtocolVersion);
         Mix(hash, schema.size);
         Mix(hash, schema.alignment);
-        Mix(hash, schema.fields.size());
-        auto fields = schema.fields;
-        std::ranges::sort(fields, {}, &ShaderBlockMember::name);
-        for (const auto &field : fields) {
-            Mix(hash, field.name);
-            Mix(hash, field.offset);
-            Mix(hash, field.size);
-            Mix(hash, static_cast<uint32_t>(field.scalarType));
-            Mix(hash, static_cast<uint32_t>(field.kind));
-            Mix(hash, field.rows);
-            Mix(hash, field.cols);
-            Mix(hash, field.arrayCount);
-            Mix(hash, field.arrayStride);
-            Mix(hash, field.alignment);
-            Mix(hash, field.scalarBytes);
-            Mix(hash, field.matrixStride);
-            Mix(hash, static_cast<uint32_t>(field.matrixLayout));
+        const size_t count = schema.fields.size();
+        Mix(hash, count);
+        const auto hashOrdered = [&](std::span<uint32_t> indices) {
+            std::iota(indices.begin(), indices.end(), 0u);
+            std::ranges::sort(indices, [&](uint32_t a, uint32_t b) { return schema.fields[a].name < schema.fields[b].name; });
+            for (const uint32_t idx : indices) {
+                const auto &field = schema.fields[idx];
+                Mix(hash, field.name);
+                Mix(hash, field.offset);
+                Mix(hash, field.size);
+                Mix(hash, static_cast<uint32_t>(field.scalarType));
+                Mix(hash, static_cast<uint32_t>(field.kind));
+                Mix(hash, field.rows);
+                Mix(hash, field.cols);
+                Mix(hash, field.arrayCount);
+                Mix(hash, field.arrayStride);
+                Mix(hash, field.alignment);
+                Mix(hash, field.scalarBytes);
+                Mix(hash, field.matrixStride);
+                Mix(hash, static_cast<uint32_t>(field.matrixLayout));
+            }
+        };
+        if (count <= 64) {
+            std::array<uint32_t, 64> stackIndices{};
+            hashOrdered(std::span<uint32_t>{stackIndices.data(), count});
+        } else {
+            std::vector<uint32_t> heapIndices(count);
+            hashOrdered(heapIndices);
         }
         return hash;
     }

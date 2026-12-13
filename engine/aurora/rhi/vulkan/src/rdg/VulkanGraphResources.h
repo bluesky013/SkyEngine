@@ -37,46 +37,35 @@ namespace sky::aurora {
         VkDescriptorSet       descriptor = VK_NULL_HANDLE;
         std::vector<uint32_t> offsets;
     };
-    struct VulkanGraphImageView {
-        explicit VulkanGraphImageView(VulkanDevice &device) : device(device)
-        {
-        }
-        ~VulkanGraphImageView();
-        VulkanDevice &device;
-        VkImageView   view = VK_NULL_HANDLE;
-    };
     struct VulkanFrameBindings {
-        std::vector<VulkanDescriptorSet>                   sets;
-        std::vector<std::shared_ptr<VulkanGraphImageView>> views;
+        std::vector<VulkanDescriptorSet> sets;
     };
     struct VulkanDraw {
-        CounterPtr<VulkanGraphicsPipeline>                 pipeline;
-        CmdDrawLinear                                      command;
-        VkRect2D                                           scissor{};
-        std::vector<VkBuffer>                              vertices;
-        std::vector<VkDeviceSize>                          vertexOffsets;
-        VkBuffer                                           index       = VK_NULL_HANDLE;
-        VkDeviceSize                                       indexOffset = 0;
-        VkIndexType                                        indexType   = VK_INDEX_TYPE_UINT32;
-        CmdDrawIndexed                                     indexed;
-        VkBuffer                                           indirect          = VK_NULL_HANDLE;
-        VkDeviceSize                                       indirectOffset    = 0;
-        uint32_t                                           indirectDrawCount = 0;
-        uint32_t                                           indirectStride    = 0;
-        VkPipelineLayout                                   layout            = VK_NULL_HANDLE;
-        std::vector<VulkanDescriptorSet>                   sets;
-        std::vector<std::shared_ptr<VulkanGraphImageView>> views;
+        CounterPtr<VulkanGraphicsPipeline> pipeline;
+        CmdDrawLinear                      command;
+        VkRect2D                           scissor{};
+        std::vector<VkBuffer>              vertices;
+        std::vector<VkDeviceSize>          vertexOffsets;
+        VkBuffer                           index       = VK_NULL_HANDLE;
+        VkDeviceSize                       indexOffset = 0;
+        VkIndexType                        indexType   = VK_INDEX_TYPE_UINT32;
+        CmdDrawIndexed                     indexed;
+        VkBuffer                           indirect          = VK_NULL_HANDLE;
+        VkDeviceSize                       indirectOffset    = 0;
+        uint32_t                           indirectDrawCount = 0;
+        uint32_t                           indirectStride    = 0;
+        VkPipelineLayout                   layout            = VK_NULL_HANDLE;
+        std::vector<VulkanDescriptorSet>   sets;
     };
     struct VulkanComputeStep {
-        VulkanBarriers                                     before;
-        CounterPtr<VulkanComputePipeline>                  pipeline;
-        VkPipelineLayout                                   layout = VK_NULL_HANDLE;
-        std::vector<VulkanDescriptorSet>                   sets;
-        std::vector<std::shared_ptr<VulkanGraphImageView>> views;
-        uint32_t                                           groupsX = 1, groupsY = 1, groupsZ = 1;
-        VkBuffer                                           indirect       = VK_NULL_HANDLE;
-        VkDeviceSize                                       indirectOffset = 0;
-        void                                               Encode(const VulkanDeviceFunctions &, VkCommandBuffer) const noexcept;
+        VulkanBarriers                    before;
+        CounterPtr<VulkanComputePipeline> pipeline;
+        VkPipelineLayout                  layout = VK_NULL_HANDLE;
+        std::vector<VulkanDescriptorSet>  sets;
+        uint32_t                          groupsX = 1, groupsY = 1, groupsZ = 1;
+        VkBuffer                          indirect       = VK_NULL_HANDLE;
+        VkDeviceSize                      indirectOffset = 0;
+        void                              Encode(const VulkanDeviceFunctions &, VkCommandBuffer) const noexcept;
     };
     struct VulkanCustomStep {
         VulkanBarriers                                before;
@@ -92,8 +81,8 @@ namespace sky::aurora {
                                                                          const DeviceFrameLease &,
                                                                          VulkanGraphResources &,
                                                                          const FrameRasterPass &,
+                                                                         const ResolvedRasterColors &,
                                                                          VkExtent2D,
-                                                                         PixelFormat,
                                                                          const SubpassInfo *);
     std::variant<FrameError, VulkanComputeStep>       ResolveVulkanCompute(VulkanDevice &,
                                                                            VulkanDeviceFrameContext &,
@@ -113,15 +102,21 @@ namespace sky::aurora {
         std::variant<FrameError, VulkanTransferStep> Copy(const BufferCopyPass &, const FramePassResourceUses &);
         std::variant<FrameError, VulkanTransferStep> Copy(const BufferImageCopyPass &, const FramePassResourceUses &);
         std::variant<FrameError, VulkanCustomStep>   Custom(const FrameCustomPass &, const FramePassResourceUses &);
-        std::optional<FrameError>                    RasterInputs(const FramePassResourceUses &, VulkanBarriers &);
+        std::optional<FrameError>                    RasterInputs(const FramePassResourceUses &,
+                                                                  VulkanBarriers &,
+                                                                  std::optional<uint32_t> readOnlyDepthPhysical = {});
         std::optional<FrameError>                    ShaderInputs(const FramePassResourceUses &, VulkanBarriers &);
         void                                         TransferInputs(const FramePassResourceUses &, VulkanBarriers &);
         std::variant<FrameError, VulkanFrameBindings>
-        ResolveBindings(VulkanDeviceFrameContext &, const DeviceFrameLease &, VulkanShader &, const FrameBindingGroups &);
+        ResolveBindings(VulkanDeviceFrameContext &,
+                        const DeviceFrameLease &,
+                        VulkanShader &,
+                        const FrameBindingGroups &,
+                        std::optional<uint32_t> readOnlyDepthPhysical = {});
         std::variant<FrameError, RasterImageView> ResolveDeclaredView(const FrameImageBinding &, bool storage = false) const;
-        // The range must already be normalized and validated against this image.
-        std::variant<FrameError, std::shared_ptr<VulkanGraphImageView>> ImageView(uint32_t, const RasterImageView &);
-        std::variant<FrameError, std::shared_ptr<VulkanGraphImageView>> AttachmentView(GraphImageHandle, const RasterAttachmentView &);
+        // Views are cached inside VulkanImage and kept alive by FrameResourceBindings through GPU retirement.
+        std::variant<FrameError, VkImageView> ImageView(uint32_t, const RasterImageView &, VulkanImageViewKey *outKey = nullptr);
+        std::variant<FrameError, VkImageView> AttachmentView(GraphImageHandle, const RasterAttachmentView &, VulkanImageViewKey *outKey = nullptr);
         void        ImageBarrier(uint32_t, ImageLayout target, VulkanBarriers &, const ImageSubRange &range = {});
         void        BufferBarrier(uint32_t, CopyBufferState target, VulkanBarriers &, VkPipelineStageFlags2 stages = 0, VkAccessFlags2 access = 0);
         void        Finish(const FrameGraphAnalysis &, VulkanBarriers &);
@@ -143,9 +138,19 @@ namespace sky::aurora {
         const FrameGraphData                 &data;
         std::vector<VulkanResourceAccess>     bufferStates;
         std::vector<std::vector<ImageLayout>> imageStates;
-        using ViewKey = std::tuple<uint32_t, ImageViewType, uint32_t, uint32_t, uint32_t, uint32_t>;
-        std::map<ViewKey, std::shared_ptr<VulkanGraphImageView>>                        imageViews;
-        std::map<const FrameBindingGroup *, VulkanFrameBindings, FrameBindingGroupLess> bindingGroups;
+        struct BindingGroupKey {
+            const FrameBindingGroup *group         = nullptr;
+            uint32_t                 depthOverride = UINT32_MAX;
+        };
+        struct BindingGroupKeyLess {
+            bool operator()(const BindingGroupKey &a, const BindingGroupKey &b) const noexcept
+            {
+                if (a.depthOverride != b.depthOverride)
+                    return a.depthOverride < b.depthOverride;
+                return FrameBindingGroupLess{}(a.group, b.group);
+            }
+        };
+        std::map<BindingGroupKey, VulkanFrameBindings, BindingGroupKeyLess> bindingGroups;
     };
 
     template <class StepVariant>

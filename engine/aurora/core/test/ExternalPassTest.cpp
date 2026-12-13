@@ -45,7 +45,7 @@ namespace {
         std::optional<GraphImageHandle> ResolveImage(const RenderResourceKey &) const override { return {}; }
         std::variant<FrameError, ShaderPtr> CreateShader(const RenderTechniqueData &) override { return FrameError{FrameErrorCode::UNSUPPORTED}; }
         std::variant<FrameError, SamplerPtr> CreateSampler(const Sampler::Descriptor &) override { return FrameError{FrameErrorCode::UNSUPPORTED}; }
-        std::variant<FrameError, RasterBufferRange> Upload(std::span<const std::byte>, BufferUsageFlags) override { return FrameError{FrameErrorCode::UNSUPPORTED}; }
+        std::variant<FrameError, RasterBufferRange> Upload(std::span<const std::byte>, BufferUsageFlags, uint64_t = 0) override { return FrameError{FrameErrorCode::UNSUPPORTED}; }
         std::variant<FrameError, RasterUniformBinding> WriteUniform(uint32_t, uint32_t, std::span<const std::byte>, ShaderResourceType) override
         {
             return FrameError{FrameErrorCode::UNSUPPORTED};

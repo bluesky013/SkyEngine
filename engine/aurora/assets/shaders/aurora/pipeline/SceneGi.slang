@@ -39,35 +39,53 @@ float4 FSVctTrace(float4 position : SV_Position) : SV_Target
     float3 radiance = distance < 0 ? float3(0) : VctCone(GiPosition(probe), GiRayDirection((uint)position.x));
     return float4(radiance, distance);
 }
-float4 GiIntegrate(float4 position, bool moments)
+struct FSIntegrateOut {
+    float4 irradiance : SV_Target0;
+    float4 distance   : SV_Target1;
+};
+FSIntegrateOut FSIntegrate(float4 position : SV_Position)
 {
     uint2 pixel = (uint2)position.xy;
     uint3 counts = GiCounts();
     uint probe = pixel.x / GI_TILE + counts.x * (pixel.y / GI_TILE);
     uint relative = (probe + GiCount() - (uint)gSceneGi.update.x) % GiCount();
     float2 uv = position.xy / float2(counts.x * GI_TILE, counts.y * counts.z * GI_TILE);
-    float4 previous = 0;
-    if (gSceneGi.update.z > 0.5)
-        previous = moments ? gGiDistance.SampleLevel(gGiSampler, uv, 0) : gGiIrradiance.SampleLevel(gGiSampler, uv, 0);
-    if (relative >= (uint)gSceneGi.update.y) return previous;
+    float4 prevIrr = 0, prevDist = 0;
+    if (gSceneGi.update.z > 0.5) {
+        prevIrr = gGiIrradiance.SampleLevel(gGiSampler, uv, 0);
+        prevDist = gGiDistance.SampleLevel(gGiSampler, uv, 0);
+    }
+    FSIntegrateOut result;
+    if (relative >= (uint)gSceneGi.update.y) {
+        result.irradiance = prevIrr;
+        result.distance = prevDist;
+        return result;
+    }
     int2 local = int2(pixel % GI_TILE) - 1;
     // Mirrored edge texels make hardware bilinear filtering continuous across octahedral seams.
     if (local.x < 0 || local.x >= (int)GI_INTERIOR) { local.x = clamp(local.x, 0, (int)GI_INTERIOR - 1); local.y = (int)GI_INTERIOR - 1 - local.y; }
     if (local.y < 0 || local.y >= (int)GI_INTERIOR) { local.y = clamp(local.y, 0, (int)GI_INTERIOR - 1); local.x = (int)GI_INTERIOR - 1 - local.x; }
     float3 direction = GiOctDecode((float2(local) + 0.5) / GI_INTERIOR * 2 - 1);
-    float3 sum = 0; float weight = 0; uint backfaces = 0;
+    float3 sumIrr = 0, sumDist = 0;
+    float weightIrr = 0, weightDist = 0;
+    uint backfaces = 0;
     for (uint ray = 0; ray < (uint)gSceneGi.trace.x; ++ray) {
         float4 sample = gGiRays.Load(int3(ray, relative, 0));
         backfaces += sample.a < 0 ? 1 : 0;
-        float w = max(0, dot(direction, GiRayDirection(ray)));
-        if (moments) w = pow(w, 16);
+        float wIrr = max(0, dot(direction, GiRayDirection(ray)));
+        float wDist = pow(wIrr, 16);
         float distance = abs(sample.a);
-        sum += (moments ? float3(distance, distance * distance, 0) : sample.rgb) * w;
-        weight += w;
+        sumIrr += sample.rgb * wIrr;
+        weightIrr += wIrr;
+        sumDist += float3(distance, distance * distance, 0) * wDist;
+        weightDist += wDist;
     }
-    float4 current = float4(sum / max(weight, 1e-6), backfaces * 4 < (uint)gSceneGi.trace.x ? 1 : 0);
-    float history = gSceneGi.update.z > 0.5 && gSceneGi.update.w < 0.5 && current.a == previous.a ? gSceneGi.controls.z : 0;
-    return lerp(current, previous, history);
+    float valid = backfaces * 4 < (uint)gSceneGi.trace.x ? 1 : 0;
+    float4 curIrr = float4(sumIrr / max(weightIrr, 1e-6), valid);
+    float4 curDist = float4(sumDist / max(weightDist, 1e-6), valid);
+    float histIrr = gSceneGi.update.z > 0.5 && gSceneGi.update.w < 0.5 && curIrr.a == prevIrr.a ? gSceneGi.controls.z : 0;
+    float histDist = gSceneGi.update.z > 0.5 && gSceneGi.update.w < 0.5 && curDist.a == prevDist.a ? gSceneGi.controls.z : 0;
+    result.irradiance = lerp(curIrr, prevIrr, histIrr);
+    result.distance = lerp(curDist, prevDist, histDist);
+    return result;
 }
-float4 FSIrradiance(float4 position : SV_Position) : SV_Target { return GiIntegrate(position, false); }
-float4 FSDistance(float4 position : SV_Position) : SV_Target { return GiIntegrate(position, true); }

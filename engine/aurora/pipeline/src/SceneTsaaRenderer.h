@@ -9,12 +9,14 @@
 #include <aurora/renderer/IRenderFeature.h>
 #include <map>
 #include <memory>
+#include <unordered_map>
 
 namespace sky {
     class IFileSystem;
 }
 namespace sky::aurora {
     struct ShaderResources;
+    class SceneMaterialReflectionCache;
     class SceneTsaaRenderer {
         struct Storage;
         struct Version;
@@ -37,8 +39,14 @@ namespace sky::aurora {
                                                 const SceneTsaaSettings &,
                                                 PixelFormat,
                                                 RenderExposureMode);
-        FrameOperationResult
-        Motion(FrameGraphBuildContext &, const PreparedViewData &, Session &, GraphImageHandle depth, std::span<const ResolvedRasterDraw> opaque);
+        using SkinningUploadCache = std::unordered_map<const RenderSkinningData *, RasterBufferRange>;
+        FrameOperationResult Motion(FrameGraphBuildContext &,
+                                    const PreparedViewData &,
+                                    Session &,
+                                    GraphImageHandle                    depth,
+                                    std::span<const ResolvedRasterDraw> opaque,
+                                    SkinningUploadCache                *skinningCache       = nullptr,
+                                    SceneMaterialReflectionCache       *materialSchemaCache = nullptr);
         std::variant<FrameError, GraphImageHandle>
         Resolve(FrameGraphBuildContext &, Session &, GraphImageHandle color, GraphImageHandle depth, GraphImageHandle reactive, bool unknownResponse);
         void Disable(uint64_t sequence, ViewId);
@@ -87,7 +95,7 @@ namespace sky::aurora {
         std::map<std::pair<uint64_t, ViewKey>, std::shared_ptr<Version>> pending;
         std::map<ViewKey, uint64_t>                                      published;
         std::vector<std::shared_ptr<Storage>>                            pool;
-        ShaderPtr                                                        resolve, depthShader, sharpen, debug, statistics;
+        ShaderPtr                                                        resolve, sharpen, debug, statistics;
         RendererInfo                                                     info;
         std::optional<FrameContextIdentity>                              activeContext;
         uint64_t                                                         poolBytes = 0;

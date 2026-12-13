@@ -389,7 +389,7 @@ namespace sky::aurora {
             auto                             size = std::min({total - first, frameRemaining, inflightRemaining, available}) & ~(minimum - 1);
             std::vector<BufferImageCopyPass> imageCopies;
             if (image) {
-                imageCopies = PlanImageChunk(*payload->metadata.image, first, size, 1024 - builder.GetPassCount());
+                imageCopies = PlanImageChunk(*payload->metadata.image, first, size, MAX_GRAPH_PASSES - builder.GetPassCount());
                 if (!size) {
                     rollback();
                     return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Upload graph has no copy pass capacity"};

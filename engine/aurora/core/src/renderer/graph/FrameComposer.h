@@ -9,7 +9,9 @@
 #include <algorithm>
 #include <aurora/renderer/IRenderFeature.h>
 #include <list>
+#include <optional>
 #include <tuple>
+#include <unordered_map>
 
 namespace sky::aurora {
     class Device;
@@ -58,11 +60,12 @@ namespace sky::aurora {
         std::optional<GraphImageHandle>             ResolveViewOutput(ViewOutputRef) const override;
         std::variant<FrameError, ShaderPtr>         CreateShader(const RenderTechniqueData &) override;
         std::variant<FrameError, SamplerPtr>        CreateSampler(const Sampler::Descriptor &) override;
-        std::variant<FrameError, RasterBufferRange> Upload(std::span<const std::byte>, BufferUsageFlags) override;
+        std::variant<FrameError, RasterBufferRange> Upload(std::span<const std::byte>, BufferUsageFlags, uint64_t alignment = 0) override;
         std::variant<FrameError, RasterUniformBinding>
             WriteUniform(uint32_t, uint32_t, std::span<const std::byte>, ShaderResourceType = ShaderResourceType::UNIFORM_BUFFER) override;
         std::variant<FrameError, FrameBindingGroupUse>
         MaterializeParameters(ShaderPtr, uint32_t, const ShaderParameterTransactionState &, RasterBindingDraft) override;
+        std::variant<FrameError, FrameBindingGroupUse> InternBindingGroup(ShaderPtr, uint32_t, RasterBindingDraft) override;
         // The coordinator retains the catalog in the frozen graph; this view borrow ends before BuildFrame.
         void SetPreparedView(const PreparedViewData *, const PreparedRasterIndex *);
         std::variant<FrameError, std::vector<ResolvedRasterDraw>>
@@ -71,12 +74,14 @@ namespace sky::aurora {
         std::variant<FrameError, GraphBufferHandle>    ImportBuffer(BufferPtr, CopyBufferState, CopyBufferState, bool) override;
         std::variant<FrameError, GraphImageHandle>     CreateImage(const Image::Descriptor &) override;
         std::variant<FrameError, FramePersistentImage> CreatePersistentImage(const Image::Descriptor &) override;
-        std::variant<FrameError, FrameImportedImage>   ImportPersistentImage(const FramePersistentImage &) override;
+        std::variant<FrameError, FrameImportedImage>
+        ImportPersistentImage(const FramePersistentImage &, ImageLayout finalLayout = ImageLayout::SHADER_READ_ONLY) override;
         FrameOperationResult                           Copy(BufferCopyPass) override;
         FrameOperationResult                           Copy(BufferImageCopyPass) override;
         FrameOperationResult                           Raster(FrameRasterPass) override;
         FrameOperationResult                           Compute(FrameComputePass) override;
         FrameOperationResult                           Custom(FrameCustomPass) override;
+        FrameOperationResult                           ClearImage(ClearImagePass) override;
         FrameOperationResult                           Export(GraphBufferExport) override;
         FrameOperationResult                           Export(GraphImageHandle) override;
         FrameOperationResult                           CollectImageStatistics(FrameImageStatisticsRequest) override;
@@ -124,6 +129,24 @@ namespace sky::aurora {
             FrameRenderTarget target;
             bool              sampleable = false;
         };
+        struct RenderResourceKeyHash {
+            size_t operator()(const RenderResourceKey &key) const noexcept
+            {
+                uint64_t h = key.product.word[0] ^ (key.product.word[1] * 0x9e3779b97f4a7c15ull);
+                h ^= key.revision + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+                h ^= key.usageVariant + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+                h ^= key.deviceEpoch + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+                return static_cast<size_t>(h);
+            }
+        };
+        struct UploadPage {
+            GraphBufferHandle gpuBuffer;
+            GraphBufferHandle stagingBuffer;
+            const Buffer     *stagingRaw     = nullptr;
+            uint64_t          capacity       = 0;
+            uint64_t          gpuOffset      = 0;
+            uint64_t          lastStagingEnd = 0;
+        };
         Device                                                               &device;
         DeviceFrameContext                                                   &context;
         FrameGraphBuilder                                                    &builder;
@@ -131,10 +154,18 @@ namespace sky::aurora {
         FrameSamplerCache                                                    *externalSamplers = nullptr;
         FrameSamplerCache                                                     localSamplers;
         std::vector<Output>                                                   outputs;
-        std::vector<std::pair<RenderResourceKey, GraphImageHandle>>           images;
+        std::unordered_map<RenderResourceKey, GraphImageHandle, RenderResourceKeyHash> images;
+        std::optional<UploadPage>                                             activeUploadPage;
         const PreparedViewData                                               *view      = nullptr;
         const PreparedRasterIndex                                            *rasterIndex = nullptr;
-        std::map<ParameterGroupKey, FrameBindingGroupUse, ParameterGroupLess> parameterGroups;
+        struct InternedGroupLess {
+            bool operator()(const std::shared_ptr<const FrameBindingGroup> &a, const std::shared_ptr<const FrameBindingGroup> &b) const noexcept
+            {
+                return FrameBindingGroupLess{}(a.get(), b.get());
+            }
+        };
+        std::map<ParameterGroupKey, FrameBindingGroupUse, ParameterGroupLess>                   parameterGroups;
+        std::map<std::shared_ptr<const FrameBindingGroup>, std::shared_ptr<const FrameBindingGroup>, InternedGroupLess> internedGroups;
         std::map<UniformUploadKey, RasterUniformBinding, UniformUploadLess>   uniformUploads;
         std::vector<PendingImageStatistics>                                   imageStatistics;
         uint64_t                                                              statisticsBytes = 0;

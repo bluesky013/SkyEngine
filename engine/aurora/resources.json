@@ -86,7 +86,7 @@
                     }
                 ],
                 "programs": [
-                    {"path": "aurora/pipeline/Tsaa.slang", "entries": [{"stage": "vertex", "name": "VSMain"}, {"stage": "fragment", "name": "FSResolve"}, {"stage": "fragment", "name": "FSDepth"}, {"stage": "fragment", "name": "FSSharpen"}, {"stage": "fragment", "name": "FSDebug"}, {"stage": "fragment", "name": "FSStatistics"}]},
+                    {"path": "aurora/pipeline/Tsaa.slang", "entries": [{"stage": "vertex", "name": "VSMain"}, {"stage": "fragment", "name": "FSResolve"}, {"stage": "fragment", "name": "FSSharpen"}, {"stage": "fragment", "name": "FSDebug"}, {"stage": "fragment", "name": "FSStatistics"}]},
                     {
                         "path": "aurora/materials/Motion.slang",
                         "entries": [
@@ -148,8 +148,7 @@
                         "entries": [
                             {"stage": "vertex", "name": "VSMain"},
                             {"stage": "fragment", "name": "FSTrace"},
-                            {"stage": "fragment", "name": "FSIrradiance"},
-                            {"stage": "fragment", "name": "FSDistance"},
+                            {"stage": "fragment", "name": "FSIntegrate"},
                             {"stage": "fragment", "name": "FSVctVisibility"},
                             {"stage": "fragment", "name": "FSVctTrace"}
                         ]

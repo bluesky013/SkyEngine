@@ -5,11 +5,25 @@
 #pragma once
 
 #include <aurora/rhi/Image.h>
+#include <mutex>
+#include <utility>
+#include <vector>
 #include <vk_mem_alloc.h>
 
 namespace sky::aurora {
 
     class VulkanDevice;
+
+    struct VulkanImageViewKey {
+        VkImageViewType    viewType   = VK_IMAGE_VIEW_TYPE_2D;
+        VkImageAspectFlags aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        uint32_t           baseMip    = 0;
+        uint32_t           mipCount   = 1;
+        uint32_t           baseLayer  = 0;
+        uint32_t           layerCount = 1;
+
+        bool operator==(const VulkanImageViewKey &) const noexcept = default;
+    };
 
     class VulkanImage : public Image {
     public:
@@ -28,6 +42,12 @@ namespace sky::aurora {
         VkImageView GetDefaultView() const
         {
             return defaultView;
+        }
+        VkResult GetOrCreateView(const VulkanImageViewKey &key, VkImageView &outView);
+        size_t   GetCachedViewCount() const noexcept
+        {
+            std::lock_guard lock(viewCacheMutex);
+            return cachedViews.size();
         }
         VkFormat GetVkFormat() const
         {
@@ -62,9 +82,12 @@ namespace sky::aurora {
 
         VulkanDevice &device;
         Descriptor    descriptor;
-        VkImage       image       = VK_NULL_HANDLE;
-        VkImageView   defaultView = VK_NULL_HANDLE;
-        VmaAllocation allocation  = VK_NULL_HANDLE;
+        VkImage                                              image       = VK_NULL_HANDLE;
+        VkImageView                                          defaultView = VK_NULL_HANDLE;
+        VulkanImageViewKey                                   defaultViewKey{};
+        mutable std::mutex                                   viewCacheMutex;
+        std::vector<std::pair<VulkanImageViewKey, VkImageView>> cachedViews;
+        VmaAllocation                                        allocation = VK_NULL_HANDLE;
         VkFormat      vkFormat    = VK_FORMAT_UNDEFINED;
         PixelFormat   pixelFormat = PixelFormat::UNDEFINED;
         bool          owned       = true;
