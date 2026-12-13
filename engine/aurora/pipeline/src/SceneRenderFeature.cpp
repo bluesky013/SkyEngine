@@ -976,7 +976,8 @@ namespace sky::aurora {
                     return FrameError{FrameErrorCode::INVALID_ARGUMENT, "ToneMap program was not prepared before graph construction"};
                 if (!toneMapSampler) {
                     Sampler::Descriptor desc;
-                    desc.minFilter = desc.magFilter = Filter::NEAREST;
+                    desc.minFilter    = desc.magFilter = Filter::NEAREST;
+                    desc.mipmapMode   = MipFilter::NEAREST;
                     desc.addressModeU = desc.addressModeV = desc.addressModeW = WrapMode::CLAMP_TO_EDGE;
                     const auto created                                        = context.CreateSampler(desc);
                     if (const auto *error = std::get_if<FrameError>(&created)) {

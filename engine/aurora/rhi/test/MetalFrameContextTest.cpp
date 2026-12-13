@@ -3,6 +3,7 @@
 
 #include <array>
 #include <aurora/rdg/DeviceFrameContext.h>
+#include <aurora/rdg/DirectFrameContext.h>
 #include <aurora/rdg/FrameBindings.h>
 #include <aurora/rdg/FrozenFrameGraph.h>
 #include <aurora/rhi/Encoder.h>
@@ -1632,7 +1633,8 @@ fragment float4 FSMain(float4 p [[position]], depth2d<float> depth [[texture(0)]
                                                      &reflection);
     ASSERT_TRUE(shader);
     Sampler::Descriptor samplerDesc;
-    samplerDesc.minFilter = samplerDesc.magFilter = Filter::NEAREST;
+    samplerDesc.minFilter  = samplerDesc.magFilter = Filter::NEAREST;
+    samplerDesc.mipmapMode = MipFilter::NEAREST;
     const SamplerPtr sampler(device->CreateSampler(samplerDesc));
     ASSERT_TRUE(sampler);
     constexpr uint64_t imageBytes = kSize * kSize * 4;
@@ -2628,5 +2630,308 @@ fragment float4 FSMain(float4 p [[position]], depth2d_array<float> depth [[textu
         EXPECT_EQ(pixels[pixel * 4 + 3], 255u);
     }
     rewrittenReadback->UnMap();
+}
+
+TEST_F(AuroraMetalTest, Bgra8BufferImageCopyRoundTrip)
+{
+    auto *device = GetDevice();
+    ASSERT_TRUE(device);
+
+    constexpr uint64_t imageBytes = kSize * kSize * 4;
+    Image::Descriptor  imageDesc;
+    imageDesc.format = PixelFormat::BGRA8_UNORM;
+    imageDesc.extent = {kSize, kSize, 1};
+    imageDesc.usage  = ImageUsageFlagBit::TRANSFER_DST | ImageUsageFlagBit::TRANSFER_SRC;
+    const ImagePtr image(device->CreateImage(imageDesc));
+    ASSERT_TRUE(image);
+
+    const BufferPtr staging(device->CreateBuffer({imageBytes, BufferUsageFlagBit::TRANSFER_SRC, MemoryType::CPU_TO_GPU}));
+    const BufferPtr readback(device->CreateBuffer({imageBytes, BufferUsageFlagBit::TRANSFER_DST, MemoryType::CPU_TO_GPU}));
+    ASSERT_TRUE(staging);
+    ASSERT_TRUE(readback);
+
+    auto *src = staging->Map();
+    ASSERT_NE(src, nullptr);
+    for (uint32_t i = 0; i < kSize * kSize; ++i) {
+        src[i * 4 + 0] = static_cast<uint8_t>((i * 3 + 17) & 0xffu);
+        src[i * 4 + 1] = static_cast<uint8_t>((i * 5 + 41) & 0xffu);
+        src[i * 4 + 2] = static_cast<uint8_t>((i * 7 + 89) & 0xffu);
+        src[i * 4 + 3] = 255u;
+    }
+    staging->UnMap();
+
+    FrameGraphData data;
+    data.buffers.push_back({staging, imageBytes, CopyBufferState::HOST_WRITE, CopyBufferState::COMMON, true});
+    data.buffers.push_back({readback, imageBytes, CopyBufferState::COMMON, CopyBufferState::HOST_READ, false});
+    FrameGraphImage target;
+    target.image      = FrameImageReference(image);
+    target.descriptor = imageDesc;
+    target.initial    = ImageLayout::UNDEFINED;
+    target.final      = ImageLayout::TRANSFER_SRC;
+    data.images.push_back(target);
+
+    BufferImageCopyPass upload;
+    upload.buffer                 = GraphBufferHandle{kGraphId, 0};
+    upload.image                  = GraphImageHandle{kGraphId, 0};
+    upload.direction              = ImageCopyDirection::BUFFER_TO_IMAGE;
+    upload.region.imageExtent     = {kSize, kSize, 1};
+    upload.region.subRange.layers = 1;
+    data.passes.push_back(upload);
+
+    BufferImageCopyPass download;
+    download.buffer                 = GraphBufferHandle{kGraphId, 1};
+    download.image                  = GraphImageHandle{kGraphId, 0};
+    download.direction              = ImageCopyDirection::IMAGE_TO_BUFFER;
+    download.region.imageExtent     = {kSize, kSize, 1};
+    download.region.subRange.layers = 1;
+    data.passes.push_back(download);
+
+    data.exports.push_back(GraphBufferExport{GraphBufferHandle{kGraphId, 1}, 0, imageBytes});
+
+    std::unique_ptr<DeviceFrameContext> context(device->CreateFrameContext({1, 1, 1}));
+    ASSERT_TRUE(context);
+    auto begun = context->TryBeginSlot();
+    ASSERT_TRUE(std::holds_alternative<DeviceFrameLease>(begun));
+    auto compiled = context->Compile(std::get<DeviceFrameLease>(begun), std::make_shared<const FrozenFrameGraph>(kGraphId, std::move(data)));
+    if (const auto *error = std::get_if<FrameError>(&compiled))
+        FAIL() << error->message;
+    auto plan       = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
+    auto dispatched = context->Dispatch(plan);
+    ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
+    auto collected = context->TryCollect(std::get<EncodingTicket>(dispatched));
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
+    auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
+    ASSERT_TRUE(WaitForCompletion(*context));
+
+    auto *dst = readback->Map();
+    ASSERT_NE(dst, nullptr);
+    for (uint32_t i = 0; i < kSize * kSize; ++i) {
+        EXPECT_EQ(dst[i * 4 + 0], static_cast<uint8_t>((i * 3 + 17) & 0xffu));
+        EXPECT_EQ(dst[i * 4 + 1], static_cast<uint8_t>((i * 5 + 41) & 0xffu));
+        EXPECT_EQ(dst[i * 4 + 2], static_cast<uint8_t>((i * 7 + 89) & 0xffu));
+        EXPECT_EQ(dst[i * 4 + 3], 255u);
+    }
+    readback->UnMap();
+}
+
+TEST_F(AuroraMetalTest, ImportedDescriptorMismatchAndTransientUsageRejected)
+{
+    auto *device = GetDevice();
+    ASSERT_TRUE(device);
+
+    constexpr uint64_t imageBytes = kSize * kSize * 4;
+    Image::Descriptor  imageDesc;
+    imageDesc.format = PixelFormat::RGBA8_UNORM;
+    imageDesc.extent = {kSize, kSize, 1};
+    imageDesc.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
+    const ImagePtr  image(device->CreateImage(imageDesc));
+    const BufferPtr readback(device->CreateBuffer({imageBytes, BufferUsageFlagBit::TRANSFER_DST, MemoryType::CPU_TO_GPU}));
+    ASSERT_TRUE(image);
+    ASSERT_TRUE(readback);
+
+    std::unique_ptr<DeviceFrameContext> context(device->CreateFrameContext({1, 1, 1}));
+    ASSERT_TRUE(context);
+    auto begun = context->TryBeginSlot();
+    ASSERT_TRUE(std::holds_alternative<DeviceFrameLease>(begun));
+    const auto lease = std::get<DeviceFrameLease>(begun);
+
+    // Imported buffer size mismatch must be rejected without poisoning the active lease.
+    {
+        auto data            = BuildClearReadbackGraph(image, imageDesc, readback)->GetData();
+        data.buffers[0].size = imageBytes * 2;
+        auto compiled        = context->Compile(lease, std::make_shared<const FrozenFrameGraph>(kGraphId, std::move(data)));
+        ASSERT_TRUE(std::holds_alternative<FrameError>(compiled));
+        EXPECT_EQ(std::get<FrameError>(compiled).code, FrameErrorCode::INVALID_ARGUMENT);
+    }
+
+    // Imported image descriptor mismatch (format/extent) must be rejected.
+    {
+        auto data                         = BuildClearReadbackGraph(image, imageDesc, readback)->GetData();
+        data.images[0].descriptor.format  = PixelFormat::BGRA8_UNORM;
+        auto compiled                     = context->Compile(lease, std::make_shared<const FrozenFrameGraph>(kGraphId, std::move(data)));
+        ASSERT_TRUE(std::holds_alternative<FrameError>(compiled));
+        EXPECT_EQ(std::get<FrameError>(compiled).code, FrameErrorCode::INVALID_ARGUMENT);
+    }
+
+    // ImageUsageFlagBit::TRANSIENT is unsupported on FrameGraph images.
+    {
+        auto data = BuildClearReadbackGraph(image, imageDesc, readback)->GetData();
+        data.images[0].descriptor.usage |= ImageUsageFlagBit::TRANSIENT;
+        auto compiled = context->Compile(lease, std::make_shared<const FrozenFrameGraph>(kGraphId, std::move(data)));
+        ASSERT_TRUE(std::holds_alternative<FrameError>(compiled));
+        EXPECT_EQ(std::get<FrameError>(compiled).code, FrameErrorCode::INVALID_ARGUMENT);
+    }
+
+    // A valid graph on the same lease still compiles, executes, and produces expected clear output.
+    auto compiled = context->Compile(lease, BuildClearReadbackGraph(image, imageDesc, readback));
+    if (const auto *error = std::get_if<FrameError>(&compiled))
+        FAIL() << error->message;
+    auto plan       = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
+    auto dispatched = context->Dispatch(plan);
+    ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
+    auto collected = context->TryCollect(std::get<EncodingTicket>(dispatched));
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
+    auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
+    ASSERT_TRUE(WaitForCompletion(*context));
+
+    auto *pixels = readback->Map();
+    ASSERT_NE(pixels, nullptr);
+    EXPECT_NEAR(pixels[0], 64, 1);
+    EXPECT_NEAR(pixels[1], 128, 1);
+    EXPECT_NEAR(pixels[2], 191, 1);
+    EXPECT_EQ(pixels[3], 255u);
+    readback->UnMap();
+}
+
+TEST_F(AuroraMetalTest, SameLeaseCancelRetryAndDirectFrameContextLifecycle)
+{
+    auto *device = GetDevice();
+    ASSERT_TRUE(device);
+
+    constexpr uint64_t imageBytes = kSize * kSize * 4;
+    Image::Descriptor  imageDesc;
+    imageDesc.format = PixelFormat::RGBA8_UNORM;
+    imageDesc.extent = {kSize, kSize, 1};
+    imageDesc.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
+    const ImagePtr  image(device->CreateImage(imageDesc));
+    const BufferPtr readback(device->CreateBuffer({imageBytes, BufferUsageFlagBit::TRANSFER_DST, MemoryType::CPU_TO_GPU}));
+    ASSERT_TRUE(image);
+    ASSERT_TRUE(readback);
+
+    std::unique_ptr<DeviceFrameContext> context(device->CreateFrameContext({1, 1, 1}));
+    ASSERT_TRUE(context);
+    auto begun = context->TryBeginSlot();
+    ASSERT_TRUE(std::holds_alternative<DeviceFrameLease>(begun));
+    const auto lease = std::get<DeviceFrameLease>(begun);
+
+    // First compile and dispatch are cancelled before submission.
+    auto firstCompiled = context->Compile(lease, BuildClearReadbackGraph(image, imageDesc, readback));
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(firstCompiled));
+    auto firstPlan       = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(firstCompiled));
+    auto firstDispatched = context->Dispatch(firstPlan);
+    ASSERT_TRUE(std::holds_alternative<EncodingTicket>(firstDispatched));
+    const auto ticket = std::get<EncodingTicket>(firstDispatched);
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(context->Cancel(ticket)));
+    ASSERT_TRUE(std::holds_alternative<EncodingCancelled>(context->TryCollect(ticket)));
+    ASSERT_TRUE(std::holds_alternative<FrameError>(context->Cancel(ticket)));
+
+    // Re-compiling on the exact same lease after Cancel+Collect must succeed and submit cleanly.
+    auto secondData = BuildClearReadbackGraph(image, imageDesc, readback)->GetData();
+    std::get<FrameRasterPass>(secondData.passes[0]).clear = ClearValue(1.0f, 0.25f, 0.5f, 1.0f);
+    auto secondCompiled = context->Compile(lease, std::make_shared<const FrozenFrameGraph>(kGraphId, std::move(secondData)));
+    if (const auto *error = std::get_if<FrameError>(&secondCompiled))
+        FAIL() << error->message;
+    auto secondPlan       = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(secondCompiled));
+    auto secondDispatched = context->Dispatch(secondPlan);
+    ASSERT_TRUE(std::holds_alternative<EncodingTicket>(secondDispatched));
+    auto collected = context->TryCollect(std::get<EncodingTicket>(secondDispatched));
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
+    auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
+    ASSERT_TRUE(WaitForCompletion(*context));
+
+    auto *pixels = readback->Map();
+    ASSERT_NE(pixels, nullptr);
+    EXPECT_EQ(pixels[0], 255u);
+    EXPECT_NEAR(pixels[1], 64, 1);
+    EXPECT_NEAR(pixels[2], 128, 1);
+    EXPECT_EQ(pixels[3], 255u);
+    readback->UnMap();
+
+    // Verify DirectFrameContext ring advancement and destructor WaitIdle on Metal.
+    std::unique_ptr<DirectFrameContext> direct(device->CreateDirectFrameContext({2, 1, 1}));
+    ASSERT_TRUE(direct);
+    auto *queue = device->GetQueue(QueueType::GRAPHICS);
+    ASSERT_TRUE(queue);
+    std::unique_ptr<CommandPool> pool(device->CreateCommandPool(QueueType::GRAPHICS));
+    ASSERT_TRUE(pool);
+    for (uint32_t frame = 0; frame < 2; ++frame) {
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(direct->TryBeginFrame()));
+        auto *fence = direct->GetFrameFence();
+        ASSERT_NE(fence, nullptr);
+        auto *cmd = pool->Allocate();
+        ASSERT_NE(cmd, nullptr);
+        cmd->Begin();
+        cmd->End();
+        SubmitInfo submission;
+        submission.commandBuffers = {cmd};
+        submission.fence          = fence;
+        ASSERT_EQ(queue->TrySubmit(submission).status, QueueSubmitStatus::ACCEPTED);
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(direct->EndFrame()));
+    }
+    direct.reset();
+}
+
+TEST_F(AuroraMetalTest, ScissorRejectsNonZeroOffsetWithZeroExtentAndHonorsSubRect)
+{
+    auto *device = GetDevice();
+    ASSERT_TRUE(device);
+
+    const auto shader = MakeFullscreenShader(device);
+    ASSERT_TRUE(shader);
+
+    constexpr uint64_t imageBytes = kSize * kSize * 4;
+    Image::Descriptor  imageDesc;
+    imageDesc.format = PixelFormat::RGBA8_UNORM;
+    imageDesc.extent = {kSize, kSize, 1};
+    imageDesc.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
+    const ImagePtr  image(device->CreateImage(imageDesc));
+    const BufferPtr readback(device->CreateBuffer({imageBytes, BufferUsageFlagBit::TRANSFER_DST, MemoryType::CPU_TO_GPU}));
+    ASSERT_TRUE(image);
+    ASSERT_TRUE(readback);
+
+    auto makeGraph = [&](const Rect2D &scissor) {
+        auto  data  = BuildClearReadbackGraph(image, imageDesc, readback)->GetData();
+        auto &clear = std::get<FrameRasterPass>(data.passes[0]);
+        clear.clear = ClearValue(1.0f, 0.0f, 0.0f, 1.0f);
+        RasterDraw draw;
+        draw.shader              = shader;
+        draw.command.vertexCount = 3;
+        draw.scissor             = scissor;
+        clear.draws.push_back(std::move(draw));
+        return std::make_shared<const FrozenFrameGraph>(kGraphId, std::move(data));
+    };
+
+    std::unique_ptr<DeviceFrameContext> context(device->CreateFrameContext({1, 1, 1}));
+    ASSERT_TRUE(context);
+    auto begun = context->TryBeginSlot();
+    ASSERT_TRUE(std::holds_alternative<DeviceFrameLease>(begun));
+    const auto lease = std::get<DeviceFrameLease>(begun);
+
+    // Partial-zero scissor or zero-extent scissor with non-zero offset must be rejected.
+    for (const auto invalid : {Rect2D{{4, 4}, {0, 0}}, Rect2D{{0, 0}, {4, 0}}}) {
+        auto compiled = context->Compile(lease, makeGraph(invalid));
+        ASSERT_TRUE(std::holds_alternative<FrameError>(compiled));
+        EXPECT_EQ(std::get<FrameError>(compiled).code, FrameErrorCode::COMPILE_FAILED);
+    }
+
+    // Valid sub-rect scissor clips MakeFullscreenShader's green output to [4,8)x[4,8).
+    auto compiled = context->Compile(lease, makeGraph(Rect2D{{4, 4}, {4, 4}}));
+    if (const auto *error = std::get_if<FrameError>(&compiled))
+        FAIL() << error->message;
+    auto plan       = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
+    auto dispatched = context->Dispatch(plan);
+    ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
+    auto collected = context->TryCollect(std::get<EncodingTicket>(dispatched));
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
+    auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
+    ASSERT_TRUE(WaitForCompletion(*context));
+
+    auto *pixels = readback->Map();
+    ASSERT_NE(pixels, nullptr);
+    // Corner (0, 0) stays clear red; corner (7, 7) inside scissor receives green.
+    EXPECT_EQ(pixels[0], 255u);
+    EXPECT_EQ(pixels[1], 0u);
+    EXPECT_EQ(pixels[2], 0u);
+    EXPECT_EQ(pixels[3], 255u);
+    const uint32_t inside = (kSize * kSize - 1) * 4;
+    EXPECT_EQ(pixels[inside + 0], 0u);
+    EXPECT_EQ(pixels[inside + 1], 255u);
+    EXPECT_EQ(pixels[inside + 2], 0u);
+    EXPECT_EQ(pixels[inside + 3], 255u);
+    readback->UnMap();
 }
 #endif
