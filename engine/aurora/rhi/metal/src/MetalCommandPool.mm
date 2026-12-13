@@ -54,6 +54,13 @@ namespace sky::aurora {
 
     MetalCommandBuffer::~MetalCommandBuffer()
     {
+        for (void *fencePtr : aliasFences) {
+            if (fencePtr != nullptr) {
+                id<MTLFence> f = (__bridge_transfer id<MTLFence>)fencePtr;
+                f              = nil;
+            }
+        }
+        aliasFences.clear();
         if (cmdBuffer != nullptr) {
             id<MTLCommandBuffer> cb = (__bridge_transfer id<MTLCommandBuffer>)cmdBuffer;
             cb                      = nil;
@@ -71,7 +78,10 @@ namespace sky::aurora {
         activeEncoder = nullptr;
         activeKind    = ActiveEncoderKind::None;
         pendingBarriers.clear();
-        recordingError = {};
+        aliasFenceSignaled.clear();
+        pendingWaitFences.clear();
+        pendingSignalFence = UINT32_MAX;
+        recordingError     = {};
         if (cmdBuffer != nullptr) {
             id<MTLCommandBuffer> old = (__bridge_transfer id<MTLCommandBuffer>)cmdBuffer;
             old                      = nil;
@@ -140,6 +150,36 @@ namespace sky::aurora {
         }
     }
 
+    void MetalCommandBuffer::PrepareAliasFences(uint32_t count)
+    {
+        if (count == 0) {
+            aliasFenceSignaled.clear();
+            return;
+        }
+        id<MTLDevice> mtlDevice = (__bridge id<MTLDevice>)device.GetNativeDevice();
+        while (aliasFences.size() < count) {
+            id<MTLFence> fence = mtlDevice ? [mtlDevice newFence] : nil;
+            if (!fence) {
+                RecordError({GpuErrorCode::OUT_OF_MEMORY});
+                return;
+            }
+            aliasFences.push_back((__bridge_retained void *)fence);
+        }
+        aliasFenceSignaled.assign(count, 0u);
+    }
+
+    void MetalCommandBuffer::SetStepAliasFences(std::span<const uint32_t> waitFences, uint32_t signalFence) noexcept
+    {
+        pendingWaitFences.assign(waitFences.begin(), waitFences.end());
+        pendingSignalFence = signalFence;
+    }
+
+    void MetalCommandBuffer::ClearStepAliasFences() noexcept
+    {
+        pendingWaitFences.clear();
+        pendingSignalFence = UINT32_MAX;
+    }
+
     void MetalCommandBuffer::NotifyEncoderBegin(ActiveEncoderKind kind, void *encoder)
     {
         if (!encoder) {
@@ -149,6 +189,24 @@ namespace sky::aurora {
         activeEncoder = encoder;
         activeKind    = kind;
 
+        if (!pendingWaitFences.empty()) {
+            for (const uint32_t fenceIdx : pendingWaitFences) {
+                if (fenceIdx >= aliasFences.size() || fenceIdx >= aliasFenceSignaled.size() || !aliasFenceSignaled[fenceIdx])
+                    continue;
+                id<MTLFence> fence = (__bridge id<MTLFence>)aliasFences[fenceIdx];
+                switch (kind) {
+                case ActiveEncoderKind::Render:
+                    [(__bridge id<MTLRenderCommandEncoder>)encoder waitForFence:fence
+                                                                    beforeStages:MTLRenderStageVertex | MTLRenderStageFragment];
+                    break;
+                case ActiveEncoderKind::Compute: [(__bridge id<MTLComputeCommandEncoder>)encoder waitForFence:fence]; break;
+                case ActiveEncoderKind::Blit: [(__bridge id<MTLBlitCommandEncoder>)encoder waitForFence:fence]; break;
+                case ActiveEncoderKind::None: break;
+                }
+            }
+            pendingWaitFences.clear();
+        }
+
         // Flush pending barriers onto the new encoder.
         if (!pendingBarriers.empty() && encoder != nullptr) {
             std::vector<BarrierInfo> drained;
@@ -157,6 +215,23 @@ namespace sky::aurora {
                 PipelineBarrier(b);
             }
         }
+    }
+
+    void MetalCommandBuffer::NotifyEncoderWillEnd()
+    {
+        if (!activeEncoder || pendingSignalFence >= aliasFences.size() || pendingSignalFence >= aliasFenceSignaled.size())
+            return;
+        id<MTLFence> fence = (__bridge id<MTLFence>)aliasFences[pendingSignalFence];
+        switch (activeKind) {
+        case ActiveEncoderKind::Render:
+            [(__bridge id<MTLRenderCommandEncoder>)activeEncoder updateFence:fence
+                                                                 afterStages:MTLRenderStageVertex | MTLRenderStageFragment];
+            break;
+        case ActiveEncoderKind::Compute: [(__bridge id<MTLComputeCommandEncoder>)activeEncoder updateFence:fence]; break;
+        case ActiveEncoderKind::Blit: [(__bridge id<MTLBlitCommandEncoder>)activeEncoder updateFence:fence]; break;
+        case ActiveEncoderKind::None: break;
+        }
+        aliasFenceSignaled[pendingSignalFence] = 1u;
     }
 
     void MetalCommandBuffer::NotifyEncoderEnd()

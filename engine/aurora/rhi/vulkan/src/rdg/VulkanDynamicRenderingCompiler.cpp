@@ -250,7 +250,8 @@ namespace sky::aurora {
                 step.depth.imageView               = std::get<VkImageView>(depthView);
                 step.depth.imageLayout             = vkDepthLayout;
                 step.depth.loadOp                  = FromLoadOp(raster.depth->load);
-                step.depth.storeOp                 = FromStoreOp(raster.depth->store);
+                step.depth.storeOp =
+                    (raster.depth->readOnly && device.HasStoreOpNone()) ? VK_ATTACHMENT_STORE_OP_NONE : FromStoreOp(raster.depth->store);
                 step.depth.clearValue.depthStencil = {raster.depth->clear, 0};
                 if (raster.depth->resolve) {
                     const auto &resolve      = *raster.depth->resolve;

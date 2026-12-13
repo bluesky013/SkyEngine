@@ -104,8 +104,8 @@ namespace sky::aurora {
 
     void FrameTransientPool::Reset()
     {
-        std::vector<Entry>     removedEntries;
-        std::vector<HeapBlock> removedHeaps;
+        std::vector<Entry>                      removedEntries;
+        std::vector<std::unique_ptr<HeapBlock>> removedHeaps;
         {
             std::lock_guard lock(mutex);
             removedEntries.swap(entries);
@@ -118,7 +118,7 @@ namespace sky::aurora {
         removedHeaps.clear();
     }
 
-    bool FrameTransientPool::MakeRoom(uint64_t bytes, uint64_t epoch)
+    bool FrameTransientPool::MakeRoom(uint64_t bytes, uint64_t epoch, RetiredResources &retired)
     {
         if (!limits.objects || bytes > limits.bytes)
             return false;
@@ -127,6 +127,7 @@ namespace sky::aurora {
             const bool poisoned = it->image && it->nativeStates && it->nativeStates->empty();
             if ((it->epoch != epoch || poisoned) && it->borrower.expired()) {
                 stats.bytes -= it->bytes;
+                retired.entries.push_back(std::move(*it));
                 it = entries.erase(it);
                 ++stats.evictions;
             } else {
@@ -134,11 +135,13 @@ namespace sky::aurora {
             }
         }
         for (auto it = heapBlocks.begin(); it != heapBlocks.end();) {
-            const bool poisoned = std::any_of(it->placedImages.begin(), it->placedImages.end(),
+            auto      &blk      = **it;
+            const bool poisoned = std::any_of(blk.placedImages.begin(), blk.placedImages.end(),
                                               [](const PlacedImageEntry &p) { return !p.nativeStates || p.nativeStates->empty(); });
-            if ((it->epoch != epoch || poisoned) && it->borrower.expired()) {
-                stats.bytes -= it->bytes;
-                stats.heapBytes -= it->bytes;
+            if ((blk.epoch != epoch || poisoned) && blk.borrower.expired()) {
+                stats.bytes -= blk.bytes;
+                stats.heapBytes -= blk.bytes;
+                retired.heapBlocks.push_back(std::move(*it));
                 it = heapBlocks.erase(it);
                 ++stats.evictions;
                 ++stats.heapEvictions;
@@ -158,18 +161,20 @@ namespace sky::aurora {
                     blockVictim = heapBlocks.end();
                 }
             for (auto it = heapBlocks.begin(); it != heapBlocks.end(); ++it)
-                if (it->borrower.expired() && it->lastUsedTick < oldestTick) {
-                    oldestTick  = it->lastUsedTick;
+                if ((*it)->borrower.expired() && (*it)->lastUsedTick < oldestTick) {
+                    oldestTick  = (*it)->lastUsedTick;
                     blockVictim = it;
                     entryVictim = entries.end();
                 }
             if (entryVictim != entries.end()) {
                 stats.bytes -= entryVictim->bytes;
+                retired.entries.push_back(std::move(*entryVictim));
                 entries.erase(entryVictim);
                 ++stats.evictions;
             } else if (blockVictim != heapBlocks.end()) {
-                stats.bytes -= blockVictim->bytes;
-                stats.heapBytes -= blockVictim->bytes;
+                stats.bytes -= (*blockVictim)->bytes;
+                stats.heapBytes -= (*blockVictim)->bytes;
+                retired.heapBlocks.push_back(std::move(*blockVictim));
                 heapBlocks.erase(blockVictim);
                 ++stats.evictions;
                 ++stats.heapEvictions;
@@ -303,9 +308,11 @@ namespace sky::aurora {
             }
         }
 
-        std::lock_guard lock(mutex);
-        const uint64_t  tick   = ++useTick;
-        auto            borrow = [&](std::weak_ptr<const void> &borrower, uint64_t &lastUsedTick) {
+        // Destroy evicted GPU resources after releasing mutex.
+        RetiredResources retired;
+        std::lock_guard  lock(mutex);
+        const uint64_t   tick   = ++useTick;
+        auto             borrow = [&](std::weak_ptr<const void> &borrower, uint64_t &lastUsedTick) {
             if (!bindings.transientLease)
                 bindings.transientLease = std::make_shared<const uint8_t>(0);
             borrower     = bindings.transientLease;
@@ -318,30 +325,28 @@ namespace sky::aurora {
         if (!heapPlan.heaps.empty()) {
             std::vector<HeapBlock *> resolvedBlocks(heapPlan.heaps.size(), nullptr);
             bool                     heapFailed = false;
-            std::vector<size_t>      blockIndices(heapPlan.heaps.size(), SIZE_MAX);
 
             for (size_t h = 0; h < heapPlan.heaps.size(); ++h) {
-                const auto &spec  = heapPlan.heaps[h];
-                size_t      bestI = SIZE_MAX;
-                for (size_t i = 0; i < heapBlocks.size(); ++i) {
-                    const auto &blk = heapBlocks[i];
+                const auto &spec = heapPlan.heaps[h];
+                HeapBlock  *best = nullptr;
+                for (const auto &blkPtr : heapBlocks) {
+                    auto &blk = *blkPtr;
                     if (blk.epoch != epoch || !blk.borrower.expired() || blk.heapClass != spec.heapClass || blk.alignment < spec.alignment ||
                         blk.bytes < spec.size || blk.bytes > spec.size * 2)
                         continue;
                     if (!IsHeapMemoryTypeCompatible(blk.memoryTypeBits, spec.memoryTypeBits))
                         continue;
-                    if (bestI == SIZE_MAX || blk.bytes < heapBlocks[bestI].bytes)
-                        bestI = i;
+                    if (!best || blk.bytes < best->bytes)
+                        best = &blk;
                 }
-                if (bestI != SIZE_MAX) {
-                    auto &blk = heapBlocks[bestI];
-                    borrow(blk.borrower, blk.lastUsedTick);
-                    blockIndices[h] = bestI;
+                if (best) {
+                    borrow(best->borrower, best->lastUsedTick);
+                    resolvedBlocks[h] = best;
                     ++stats.heapReuses;
-                    physicalFrameBytes += blk.bytes;
+                    physicalFrameBytes += best->bytes;
                     continue;
                 }
-                if (!MakeRoom(spec.size, epoch)) {
+                if (!MakeRoom(spec.size, epoch, retired)) {
                     heapFailed = true;
                     break;
                 }
@@ -350,27 +355,24 @@ namespace sky::aurora {
                     heapFailed = true;
                     break;
                 }
-                HeapBlock blk;
-                blk.heapClass      = spec.heapClass;
-                blk.memoryTypeBits = heap->GetMemoryTypeBits();
-                blk.bytes          = heap->GetSize();
-                blk.alignment      = heap->GetAlignment();
-                blk.epoch          = epoch;
-                blk.heap           = std::move(heap);
-                borrow(blk.borrower, blk.lastUsedTick);
-                stats.bytes += blk.bytes;
-                stats.heapBytes += blk.bytes;
+                auto blk            = std::make_unique<HeapBlock>();
+                blk->heapClass      = spec.heapClass;
+                blk->memoryTypeBits = heap->GetMemoryTypeBits();
+                blk->bytes          = heap->GetSize();
+                blk->alignment      = heap->GetAlignment();
+                blk->epoch          = epoch;
+                blk->heap           = std::move(heap);
+                borrow(blk->borrower, blk->lastUsedTick);
+                stats.bytes += blk->bytes;
+                stats.heapBytes += blk->bytes;
                 ++stats.heapAllocations;
-                physicalFrameBytes += blk.bytes;
-                blockIndices[h] = heapBlocks.size();
+                physicalFrameBytes += blk->bytes;
+                resolvedBlocks[h] = blk.get();
                 heapBlocks.push_back(std::move(blk));
             }
 
             if (!heapFailed) {
-                for (size_t h = 0; h < blockIndices.size(); ++h)
-                    resolvedBlocks[h] = &heapBlocks[blockIndices[h]];
-
-                std::vector<uint8_t> blockHasMultiple(heapPlan.heaps.size(), 0);
+                std::vector<uint8_t>  blockHasMultiple(heapPlan.heaps.size(), 0);
                 std::vector<uint32_t> blockItemCounts(heapPlan.heaps.size(), 0);
                 for (const auto &p : heapPlan.placements)
                     if (++blockItemCounts[p.heapIndex] > 1)
@@ -397,21 +399,23 @@ namespace sky::aurora {
                                 for (auto it = blk.placedImages.begin(); it != blk.placedImages.end(); ++it)
                                     if (it->lastUsedTick != tick && (victim == blk.placedImages.end() || it->lastUsedTick < victim->lastUsedTick))
                                         victim = it;
-                                if (victim != blk.placedImages.end())
+                                if (victim != blk.placedImages.end()) {
+                                    retired.images.push_back(std::move(victim->image));
                                     blk.placedImages.erase(victim);
+                                }
                             }
                             ImagePtr placed(device.CreateAliasingImage(*blk.heap, placement.offset, desc));
                             if (!placed)
                                 return FrameError{FrameErrorCode::COMPILE_FAILED, "Transient aliased image placement failed"};
                             PlacedImageEntry entry;
-                            entry.offset = placement.offset;
+                            entry.offset     = placement.offset;
                             entry.descriptor = desc;
 #if SKY_ENABLE_RESOURCE_NAME
                             entry.descriptor.name = nullptr;
 #endif
-                            entry.image        = placed;
-                            entry.nativeStates = std::make_shared<std::vector<uint32_t>>(uint64_t(desc.mipLevels) * desc.arrayLayers, 0u);
-                            entry.lastUsedTick = tick;
+                            entry.image                       = placed;
+                            entry.nativeStates                = std::make_shared<std::vector<uint32_t>>(uint64_t(desc.mipLevels) * desc.arrayLayers, 0u);
+                            entry.lastUsedTick                = tick;
                             bindings.images[index]            = entry.image;
                             bindings.imageNativeStates[index] = entry.nativeStates;
                             blk.placedImages.push_back(std::move(entry));
@@ -435,8 +439,10 @@ namespace sky::aurora {
                                 for (auto it = blk.placedBuffers.begin(); it != blk.placedBuffers.end(); ++it)
                                     if (it->lastUsedTick != tick && (victim == blk.placedBuffers.end() || it->lastUsedTick < victim->lastUsedTick))
                                         victim = it;
-                                if (victim != blk.placedBuffers.end())
+                                if (victim != blk.placedBuffers.end()) {
+                                    retired.buffers.push_back(std::move(victim->buffer));
                                     blk.placedBuffers.erase(victim);
+                                }
                             }
                             BufferPtr placed(device.CreateAliasingBuffer(*blk.heap, placement.offset, desc));
                             if (!placed)
@@ -463,9 +469,9 @@ namespace sky::aurora {
                 stats.heapAliases += heapPlan.aliasedItems;
             } else {
                 // Roll back any borrowed heap blocks from this failed attempt so standalone fallback can proceed cleanly.
-                for (size_t idx : blockIndices)
-                    if (idx != SIZE_MAX)
-                        heapBlocks[idx].borrower.reset();
+                for (auto *blk : resolvedBlocks)
+                    if (blk)
+                        blk->borrower.reset();
                 physicalFrameBytes = 0;
             }
         }
@@ -492,7 +498,7 @@ namespace sky::aurora {
                 ++stats.reuses;
                 continue;
             }
-            if (!MakeRoom(desc.size, epoch))
+            if (!MakeRoom(desc.size, epoch, retired))
                 return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Transient pool budget exhausted"};
             Entry entry;
             entry.buffer = BufferPtr(device.CreateBuffer(desc));
@@ -535,7 +541,7 @@ namespace sky::aurora {
                 continue;
             }
             const uint64_t bytes = logicalImageBytes[index];
-            if (bytes > limits.bytes || !MakeRoom(bytes, epoch))
+            if (bytes > limits.bytes || !MakeRoom(bytes, epoch, retired))
                 return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Transient pool budget exhausted"};
             Entry entry;
             entry.image = ImagePtr(device.CreateImage(desc));
@@ -593,8 +599,8 @@ namespace sky::aurora {
         result.borrowed =
             static_cast<uint32_t>(std::count_if(entries.begin(), entries.end(), [](const Entry &entry) { return !entry.borrower.expired(); }));
         result.heapBlocks = static_cast<uint32_t>(heapBlocks.size());
-        result.borrowedHeapBlocks =
-            static_cast<uint32_t>(std::count_if(heapBlocks.begin(), heapBlocks.end(), [](const HeapBlock &blk) { return !blk.borrower.expired(); }));
+        result.borrowedHeapBlocks = static_cast<uint32_t>(
+            std::count_if(heapBlocks.begin(), heapBlocks.end(), [](const std::unique_ptr<HeapBlock> &blk) { return !blk->borrower.expired(); }));
         return result;
     }
 } // namespace sky::aurora

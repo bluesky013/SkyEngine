@@ -145,6 +145,7 @@ namespace sky::aurora {
     void MetalGraphicsEncoder::EndRendering()
     {
         if (renderEncoder != nullptr) {
+            owner->NotifyEncoderWillEnd();
             id<MTLRenderCommandEncoder> enc = (__bridge_transfer id<MTLRenderCommandEncoder>)renderEncoder;
             [enc endEncoding];
             renderEncoder = nullptr;
@@ -351,6 +352,7 @@ namespace sky::aurora {
     MetalComputeEncoder::~MetalComputeEncoder()
     {
         if (computeEncoder != nullptr) {
+            owner->NotifyEncoderWillEnd();
             id<MTLComputeCommandEncoder> enc = (__bridge_transfer id<MTLComputeCommandEncoder>)computeEncoder;
             [enc endEncoding];
             computeEncoder = nullptr;
@@ -436,6 +438,7 @@ namespace sky::aurora {
     MetalBlitEncoder::~MetalBlitEncoder()
     {
         if (blitEncoder != nullptr) {
+            owner->NotifyEncoderWillEnd();
             id<MTLBlitCommandEncoder> enc = (__bridge_transfer id<MTLBlitCommandEncoder>)blitEncoder;
             [enc endEncoding];
             blitEncoder = nullptr;

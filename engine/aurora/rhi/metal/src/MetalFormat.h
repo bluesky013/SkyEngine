@@ -185,9 +185,9 @@ namespace sky::aurora {
         return result;
     }
 
-    inline MTLStorageMode ToMetalStorageMode(ImageUsageFlags usage, MemoryType memory)
+    inline MTLStorageMode ToMetalStorageMode(ImageUsageFlags usage, MemoryType memory, bool supportsMemoryless = false)
     {
-        if ((usage & ImageUsageFlagBit::TRANSIENT) && memory == MemoryType::GPU_ONLY) {
+        if (supportsMemoryless && (usage & ImageUsageFlagBit::TRANSIENT) && memory == MemoryType::GPU_ONLY) {
             return MTLStorageModeMemoryless;
         }
         if (memory == MemoryType::GPU_ONLY) {

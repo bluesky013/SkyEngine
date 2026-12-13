@@ -314,5 +314,34 @@ TEST_F(VulkanDeviceCapabilityTest, DisabledDynamicPreferenceKeepsSupportButDoesN
     EXPECT_EQ(negotiated.synchronization.pNext, nullptr);
     EXPECT_FALSE(EnabledExtensions(negotiated).contains(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME));
     EXPECT_TRUE(negotiated.renderPass2);
+    EXPECT_FALSE(negotiated.storeOpNone);
+}
+
+TEST_F(VulkanDeviceCapabilityTest, StoreOpNoneUsesCore13DynamicRenderingOrExtension)
+{
+    {
+        VulkanDeviceNegotiation negotiated;
+        ASSERT_EQ(NegotiateVulkanDevice(QueryFeatures, VK_NULL_HANDLE, VK_API_VERSION_1_3, {}, negotiated), nullptr);
+        EXPECT_TRUE(negotiated.storeOpNone);
+        EXPECT_TRUE(negotiated.extensions.empty());
+    }
+    {
+        const auto              extensions = Extensions({VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME});
+        VulkanDeviceNegotiation negotiated;
+        ASSERT_EQ(NegotiateVulkanDevice(QueryFeatures, VK_NULL_HANDLE, VK_API_VERSION_1_2, extensions, negotiated), nullptr);
+        EXPECT_TRUE(negotiated.dynamicRendering);
+        EXPECT_TRUE(negotiated.storeOpNone);
+        EXPECT_EQ(EnabledExtensions(negotiated),
+                  (std::set<std::string>{VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME}));
+    }
+    {
+        const auto              extensions = Extensions({VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME, VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME});
+        VulkanDeviceNegotiation negotiated;
+        ASSERT_EQ(NegotiateVulkanDevice(QueryFeatures, VK_NULL_HANDLE, VK_API_VERSION_1_2, extensions, negotiated), nullptr);
+        EXPECT_FALSE(negotiated.dynamicRendering);
+        EXPECT_TRUE(negotiated.storeOpNone);
+        EXPECT_EQ(EnabledExtensions(negotiated),
+                  (std::set<std::string>{VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME, VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME}));
+    }
 }
 #endif

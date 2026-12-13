@@ -80,6 +80,7 @@ namespace sky::aurora {
                 const auto gfxPso    = device->GetFramePipelineCache().GetStats();
                 const auto cmpPso    = device->GetFrameComputePipelineCache().GetStats();
                 PopulateCommonFrameGraphTelemetry(*plan->graph, plan->livePasses, plan->resources, poolStats, inputs.telemetry);
+                inputs.telemetry.barriers      = plan->encoder->aliasFenceCount;
                 inputs.telemetry.encodeWorkers = 1;
                 inputs.telemetry.encodeTasks   = static_cast<uint32_t>(plan->encoder->steps.size());
                 inputs.telemetry.encodeBatches = 1;

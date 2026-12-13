@@ -82,20 +82,20 @@ namespace sky::aurora {
         std::vector<Image *>                          images;
         std::vector<Buffer *>                         buffers;
     };
-    struct MetalAliasBarrierStep {};
-    using MetalStep = std::variant<MetalCopyBufferStep,
-                                   MetalCopyImageStep,
-                                   MetalSampledDepthCopyStep,
-                                   MetalRasterStep,
-                                   MetalComputeStep,
-                                   MetalCustomStep,
-                                   MetalAliasBarrierStep>;
+    struct MetalStepSync {
+        std::vector<uint32_t> waitFences;
+        uint32_t              signalFence = UINT32_MAX;
+    };
+    using MetalStep =
+        std::variant<MetalCopyBufferStep, MetalCopyImageStep, MetalSampledDepthCopyStep, MetalRasterStep, MetalComputeStep, MetalCustomStep>;
 
     class MetalFrameEncoder final {
     public:
         std::optional<FrameError> Encode(MetalDevice &, MetalCommandBuffer &) const;
 
         std::vector<MetalStep>              steps;
+        std::vector<MetalStepSync>          stepSyncs;
+        uint32_t                            aliasFenceCount = 0;
         std::vector<CounterPtr<MetalImage>> views;
     };
 

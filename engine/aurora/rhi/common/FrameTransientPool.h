@@ -66,6 +66,7 @@ namespace sky::aurora {
                 this->limits.aliasingMode = TransientAliasingMode::HEAP;
             stats.aliasingMode = this->limits.aliasingMode;
         }
+        ~FrameTransientPool() { Reset(); }
         // Called only with the matching successful semantic analysis; this allocates backing, not native access plans.
         std::variant<FrameError, FrameResourceBindings> Acquire(const FrameGraphData &, const FrameGraphAnalysis &, uint64_t deviceEpoch);
         FrameTransientPoolStats                         GetStats() const;
@@ -122,13 +123,19 @@ namespace sky::aurora {
                 heap = {};
             }
         };
-        bool                     MakeRoom(uint64_t bytes, uint64_t epoch);
-        Device                  &device;
-        FrameTransientPoolLimits limits;
-        mutable std::mutex       mutex;
-        std::vector<Entry>       entries;
-        std::vector<HeapBlock>   heapBlocks;
-        FrameTransientPoolStats  stats;
-        uint64_t                 useTick = 0;
+        struct RetiredResources {
+            std::vector<Entry>                      entries;
+            std::vector<std::unique_ptr<HeapBlock>> heapBlocks;
+            std::vector<ImagePtr>                   images;
+            std::vector<BufferPtr>                  buffers;
+        };
+        bool                                    MakeRoom(uint64_t bytes, uint64_t epoch, RetiredResources &retired);
+        Device                                 &device;
+        FrameTransientPoolLimits                limits;
+        mutable std::mutex                      mutex;
+        std::vector<Entry>                      entries;
+        std::vector<std::unique_ptr<HeapBlock>> heapBlocks;
+        FrameTransientPoolStats                 stats;
+        uint64_t                                useTick = 0;
     };
 } // namespace sky::aurora

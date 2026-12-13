@@ -122,7 +122,7 @@ namespace sky::aurora {
         textureDesc.mipmapLevelCount = desc.mipLevels;
         textureDesc.arrayLength      = desc.arrayLayers;
         textureDesc.sampleCount      = ToMetalSampleCount(desc.samples);
-        textureDesc.storageMode      = ToMetalStorageMode(desc.usage, desc.memory);
+        textureDesc.storageMode      = ToMetalStorageMode(desc.usage, desc.memory, device.GetFeature().framebufferFetch);
         textureDesc.usage            = ToMetalTextureUsage(desc.usage);
 
         auto *nativeTexture = [metalDevice newTextureWithDescriptor:textureDesc];

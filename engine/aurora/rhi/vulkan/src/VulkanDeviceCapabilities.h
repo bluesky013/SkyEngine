@@ -49,6 +49,7 @@ namespace sky::aurora {
         bool                                         renderPass2               = false;
         bool                                         dynamicRendering          = false;
         bool                                         dynamicRenderingSupported = false;
+        bool                                         storeOpNone               = false;
 
         VulkanDeviceNegotiation()                                           = default;
         VulkanDeviceNegotiation(const VulkanDeviceNegotiation &)            = delete;
@@ -107,6 +108,20 @@ namespace sky::aurora {
             result.extensions.push_back(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
             if (result.dynamicRendering)
                 result.extensions.push_back(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
+        }
+        // VK_ATTACHMENT_STORE_OP_NONE is core in Vulkan 1.3 and provided by dynamic_rendering or load_store_op_none.
+        result.storeOpNone = core13 || result.dynamicRendering;
+        if (!result.storeOpNone) {
+#ifdef VK_KHR_LOAD_STORE_OP_NONE_EXTENSION_NAME
+            if (has(VK_KHR_LOAD_STORE_OP_NONE_EXTENSION_NAME)) {
+                result.extensions.push_back(VK_KHR_LOAD_STORE_OP_NONE_EXTENSION_NAME);
+                result.storeOpNone = true;
+            } else
+#endif
+                if (has(VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME)) {
+                result.extensions.push_back(VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME);
+                result.storeOpNone = true;
+            }
         }
         // Unsupported optional feature structures must not enter the device enable chain.
         result.synchronization.pNext = result.dynamicRendering ? &result.rendering : nullptr;

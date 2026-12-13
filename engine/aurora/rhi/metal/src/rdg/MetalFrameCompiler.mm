@@ -308,10 +308,18 @@ namespace sky::aurora {
         }
         class MetalPassCompiler final {
         public:
-            MetalPassCompiler(
-                MetalDevice *device, const FrameGraphData &data, const FrameResourceBindings &bindings, MetalFrameEncoder &plan, uint64_t epoch)
-                : device(device), data(data), bindings(bindings), plan(plan), epoch(epoch)
+            MetalPassCompiler(MetalDevice                 *device,
+                              const FrameGraphData        &data,
+                              const FrameGraphAnalysis    &analysis,
+                              const FrameResourceBindings &bindings,
+                              MetalFrameEncoder           &plan,
+                              uint64_t                     epoch)
+                : device(device), data(data), analysis(analysis), bindings(bindings), plan(plan), epoch(epoch)
             {
+            }
+            void SetCurrentPass(uint32_t passIndex) noexcept
+            {
+                currentPass = passIndex;
             }
             std::optional<FrameError> Compile(const BufferCopyPass &copy)
             {
@@ -409,7 +417,11 @@ namespace sky::aurora {
                         return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal depth view creation failed");
                     step.depthReadOnly                 = raster.depth->readOnly;
                     step.depthLoad                     = raster.depth->readOnly ? LoadOp::LOAD : raster.depth->load;
-                    step.depthStore                    = raster.depth->readOnly ? StoreOp::STORE : raster.depth->store;
+                    const uint32_t depthIdx            = raster.depth->image.index;
+                    const bool     deadTransientDepth  = data.images[depthIdx].transient && analysis.imageLifetimes[depthIdx].last == currentPass;
+                    // On Apple TBDR, DontCare on an unmodified read-only depth skips DRAM writeback without altering backing.
+                    const bool     elideDepthStore     = deadTransientDepth || (raster.depth->readOnly && device->GetFeature().framebufferFetch);
+                    step.depthStore                    = elideDepthStore ? StoreOp::DONT_CARE : (raster.depth->readOnly ? StoreOp::STORE : raster.depth->store);
                     step.depthClear                    = ClearValue(0.f, 0.f, 0.f, 0.f);
                     step.depthClear.depthStencil.depth = raster.depth->clear;
                 }
@@ -568,9 +580,11 @@ namespace sky::aurora {
         private:
             MetalDevice                 *device;
             const FrameGraphData        &data;
+            const FrameGraphAnalysis    &analysis;
             const FrameResourceBindings &bindings;
             MetalFrameEncoder           &plan;
             const uint64_t               epoch;
+            uint32_t                     currentPass = UINT32_MAX;
             MetalBindingCache            groupCache;
         };
     } // namespace
@@ -644,35 +658,43 @@ namespace sky::aurora {
         plan->livePasses         = semantic.livePasses;
         plan->finalImageContents = semantic.finalImageContents;
         plan->encoder            = std::make_unique<MetalFrameEncoder>();
-        MetalPassCompiler compiler(&device, data, bindings, *plan->encoder, epoch);
-        std::vector<uint8_t> aliasBufferHasPred(data.buffers.size(), 0), aliasImageHasPred(data.images.size(), 0);
-        std::vector<uint8_t> aliasBufferActivated(data.buffers.size(), 0), aliasImageActivated(data.images.size(), 0);
-        for (const auto &dep : bindings.heapAliasDependencies) {
-            if (dep.nextIsImage)
-                aliasImageHasPred[bindings.imageBacking[dep.nextResource]] = 1;
-            else
-                aliasBufferHasPred[bindings.bufferBacking[dep.nextResource]] = 1;
-        }
+        MetalPassCompiler     compiler(&device, data, semantic, bindings, *plan->encoder, epoch);
+        std::vector<uint32_t> bufferRootFirstStep(data.buffers.size(), UINT32_MAX), bufferRootLastStep(data.buffers.size(), UINT32_MAX);
+        std::vector<uint32_t> imageRootFirstStep(data.images.size(), UINT32_MAX), imageRootLastStep(data.images.size(), UINT32_MAX);
         for (auto index : semantic.livePasses) {
-            bool needAliasBarrier = false;
-            for (const auto &use : semantic.passResourceUses[index].buffers) {
-                const uint32_t phys = bindings.bufferBacking[use.range.buffer.index];
-                if (aliasBufferHasPred[phys] && !aliasBufferActivated[phys]) {
-                    aliasBufferActivated[phys] = 1;
-                    needAliasBarrier           = true;
-                }
-            }
-            for (const auto &use : semantic.passResourceUses[index].images) {
-                const uint32_t phys = bindings.imageBacking[use.image.index];
-                if (aliasImageHasPred[phys] && !aliasImageActivated[phys]) {
-                    aliasImageActivated[phys] = 1;
-                    needAliasBarrier          = true;
-                }
-            }
-            if (needAliasBarrier)
-                plan->encoder->steps.emplace_back(MetalAliasBarrierStep{});
+            compiler.SetCurrentPass(index);
+            const uint32_t firstStep = static_cast<uint32_t>(plan->encoder->steps.size());
             if (auto error = std::visit([&](const auto &pass) { return compiler.Compile(pass); }, data.passes[index]))
                 return *error;
+            const uint32_t stepEnd = static_cast<uint32_t>(plan->encoder->steps.size());
+            if (stepEnd == firstStep)
+                continue;
+            const uint32_t lastStep = stepEnd - 1;
+            for (const auto &use : semantic.passResourceUses[index].buffers) {
+                const uint32_t root       = bindings.bufferBacking[use.range.buffer.index];
+                bufferRootFirstStep[root] = std::min(bufferRootFirstStep[root], firstStep);
+                bufferRootLastStep[root]  = bufferRootLastStep[root] == UINT32_MAX ? lastStep : std::max(bufferRootLastStep[root], lastStep);
+            }
+            for (const auto &use : semantic.passResourceUses[index].images) {
+                const uint32_t root      = bindings.imageBacking[use.image.index];
+                imageRootFirstStep[root] = std::min(imageRootFirstStep[root], firstStep);
+                imageRootLastStep[root]  = imageRootLastStep[root] == UINT32_MAX ? lastStep : std::max(imageRootLastStep[root], lastStep);
+            }
+        }
+        plan->encoder->stepSyncs.resize(plan->encoder->steps.size());
+        for (const auto &dep : bindings.heapAliasDependencies) {
+            const uint32_t prevRoot = dep.prevIsImage ? bindings.imageBacking[dep.prevResource] : bindings.bufferBacking[dep.prevResource];
+            const uint32_t nextRoot = dep.nextIsImage ? bindings.imageBacking[dep.nextResource] : bindings.bufferBacking[dep.nextResource];
+            const uint32_t prevStep = dep.prevIsImage ? imageRootLastStep[prevRoot] : bufferRootLastStep[prevRoot];
+            const uint32_t nextStep = dep.nextIsImage ? imageRootFirstStep[nextRoot] : bufferRootFirstStep[nextRoot];
+            if (prevStep == UINT32_MAX || nextStep == UINT32_MAX || prevStep >= nextStep)
+                continue;
+            uint32_t &fenceId = plan->encoder->stepSyncs[prevStep].signalFence;
+            if (fenceId == UINT32_MAX)
+                fenceId = plan->encoder->aliasFenceCount++;
+            auto &waits = plan->encoder->stepSyncs[nextStep].waitFences;
+            if (std::find(waits.begin(), waits.end(), fenceId) == waits.end())
+                waits.push_back(fenceId);
         }
 
         plan->resources = std::move(bindings);
@@ -682,25 +704,15 @@ namespace sky::aurora {
 
     std::optional<FrameError> MetalFrameEncoder::Encode(MetalDevice &device, MetalCommandBuffer &buffer) const
     {
-        auto                     *command     = &buffer;
+        auto                     *command = &buffer;
         std::optional<FrameError> encodeError;
-        id<MTLEvent>              aliasEvent  = nil;
-        uint64_t                  eventSignal = 0;
-        for (const auto &step : steps) {
+        command->PrepareAliasFences(aliasFenceCount);
+        for (size_t stepIndex = 0; stepIndex < steps.size(); ++stepIndex) {
             if (command->GetRecordingError().code != GpuErrorCode::NONE)
                 break;
-            if (std::holds_alternative<MetalAliasBarrierStep>(step)) {
-                auto       mtlDevice = (__bridge id<MTLDevice>)device.GetNativeDevice();
-                const auto native    = (__bridge id<MTLCommandBuffer>)command->GetNativeHandle();
-                if (!aliasEvent)
-                    aliasEvent = [mtlDevice newEvent];
-                if (aliasEvent && native) {
-                    const uint64_t value = ++eventSignal;
-                    [native encodeSignalEvent:aliasEvent value:value];
-                    [native encodeWaitForEvent:aliasEvent value:value];
-                }
-                continue;
-            }
+            if (stepIndex < stepSyncs.size())
+                command->SetStepAliasFences(stepSyncs[stepIndex].waitFences, stepSyncs[stepIndex].signalFence);
+            const auto &step = steps[stepIndex];
             if (const auto *copy = std::get_if<MetalCopyBufferStep>(&step)) {
                 auto encoder = command->CreateBlitEncoder();
                 encoder->CopyBuffer(copy->source, copy->destination, copy->size, copy->sourceOffset, copy->destinationOffset);
@@ -715,8 +727,10 @@ namespace sky::aurora {
                 auto       encoder = [native blitCommandEncoder];
                 if (!encoder) {
                     encodeError = MakeError(FrameErrorCode::OUT_OF_MEMORY, "Metal sampled depth copy encoder creation failed");
+                    command->ClearStepAliasFences();
                     break;
                 }
+                command->NotifyEncoderBegin(MetalCommandBuffer::ActiveEncoderKind::Blit, (__bridge void *)encoder);
                 const auto source      = (__bridge id<MTLTexture>)copy->source->GetNativeHandle();
                 const auto destination = (__bridge id<MTLTexture>)copy->destination->GetNativeHandle();
                 for (uint32_t layer = 0; layer < copy->layerCount; ++layer)
@@ -730,7 +744,9 @@ namespace sky::aurora {
                                 destinationSlice:layer
                                 destinationLevel:mip
                                destinationOrigin:MTLOriginMake(0, 0, 0)];
+                command->NotifyEncoderWillEnd();
                 [encoder endEncoding];
+                command->NotifyEncoderEnd();
             } else if (const auto *rasterPtr = std::get_if<MetalRasterStep>(&step)) {
                 const auto   &raster  = *rasterPtr;
                 auto          encoder = std::make_unique<MetalGraphicsEncoder>(device, command);
@@ -793,9 +809,11 @@ namespace sky::aurora {
                     break;
                 }
             }
+            command->ClearStepAliasFences();
             if (command->GetRecordingError().code != GpuErrorCode::NONE)
                 break;
         }
+        command->ClearStepAliasFences();
         return encodeError;
     }
 } // namespace sky::aurora

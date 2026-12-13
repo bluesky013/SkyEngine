@@ -408,7 +408,8 @@ namespace sky::aurora {
                 description.format             = depth->GetVkFormat();
                 description.samples            = FromSampleCount(depth->GetDescriptor().samples);
                 description.loadOp             = FromLoadOp(raster.depth->load);
-                description.storeOp            = FromStoreOp(last->depth->store);
+                description.storeOp =
+                    (depthReadOnly && device.HasStoreOpNone()) ? VK_ATTACHMENT_STORE_OP_NONE : FromStoreOp(last->depth->store);
                 description.stencilLoadOp      = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
                 description.stencilStoreOp     = VK_ATTACHMENT_STORE_OP_DONT_CARE;
                 description.initialLayout      = FromImageLayout(resources.GetImageState(raster.depth->image.index, depthSubresource));

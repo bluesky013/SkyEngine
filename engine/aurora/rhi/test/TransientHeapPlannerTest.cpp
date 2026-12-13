@@ -3,8 +3,10 @@
 //
 
 #include "common/FrameObjectCache.h"
+#include "common/FrameTransientPool.h"
 #include "common/TransientHeapPlanner.h"
 #include <algorithm>
+#include <aurora/rhi/Device.h>
 #include <gtest/gtest.h>
 #include <memory>
 
@@ -229,4 +231,187 @@ TEST(FrameObjectCache, StatsAndEvictionDestructionOutsideLock)
     EXPECT_EQ(stats.misses, 3u);
     EXPECT_EQ(stats.evictions, 1u);
     EXPECT_EQ(stats.entries, 2u);
+}
+
+TEST(FrameTransientPool, MultiHeapEvictionPreservesBlockPointersAndDestroysOutsideLock)
+{
+    struct MockHeap final : TransientMemoryHeap {
+        Device                      *device     = nullptr;
+        TransientHeapClass           heapClass  = TransientHeapClass::BUFFER;
+        uint64_t                     size       = 0;
+        uint64_t                     alignment  = 1;
+        uint32_t                     memBits    = 1;
+        FrameTransientPool          *pool       = nullptr;
+        bool                        *reentered  = nullptr;
+        uint32_t                    *destroyed  = nullptr;
+
+        ~MockHeap() override
+        {
+            if (destroyed)
+                ++(*destroyed);
+            if (pool && reentered) {
+                // Calling GetStats() inside heap teardown proves eviction runs outside pool mutex.
+                (void)pool->GetStats();
+                *reentered = true;
+            }
+        }
+        Device            *GetDevice() const noexcept override { return device; }
+        TransientHeapClass GetHeapClass() const noexcept override { return heapClass; }
+        uint64_t           GetSize() const noexcept override { return size; }
+        uint64_t           GetAlignment() const noexcept override { return alignment; }
+        uint32_t           GetMemoryTypeBits() const noexcept override { return memBits; }
+    };
+
+    struct MockBuffer final : Buffer {
+        Device                *device = nullptr;
+        Descriptor             desc;
+        TransientMemoryHeapPtr heap;
+        explicit MockBuffer(Device *dev, const Descriptor &d, TransientMemoryHeap *h = nullptr) : device(dev), desc(d), heap(h) {}
+        const Device     *GetDevice() const noexcept override { return device; }
+        uint64_t          GetSize() const override { return desc.size; }
+        const Descriptor &GetDescriptor() const override { return desc; }
+        uint8_t          *Map() override { return nullptr; }
+    };
+
+    struct MockImage final : Image {
+        Device                *device = nullptr;
+        Descriptor             desc;
+        TransientMemoryHeapPtr heap;
+        explicit MockImage(Device *dev, const Descriptor &d, TransientMemoryHeap *h = nullptr) : device(dev), desc(d), heap(h) {}
+        const Device     *GetDevice() const noexcept override { return device; }
+        const Descriptor &GetDescriptor() const noexcept override { return desc; }
+        uint64_t          GetMipLayerCount() const noexcept override { return uint64_t(desc.mipLevels) * desc.arrayLayers; }
+    };
+
+    struct MockAliasingDevice final : Device {
+        FrameTransientPool *pool      = nullptr;
+        bool                reentered = false;
+        uint32_t            destroyed = 0;
+
+        MockAliasingDevice() { capability.supportsTransientHeapAliasing = true; }
+        API             GetAPI() const override { return API::VULKAN; }
+        void            WaitIdle() const override {}
+        Fence          *CreateFence(const Fence::Descriptor &) override { return nullptr; }
+        Semaphore      *CreateSema(const Semaphore::Descriptor &) override { return nullptr; }
+        Buffer         *CreateBuffer(const Buffer::Descriptor &d) override { return new MockBuffer(this, d); }
+        Image          *CreateImage(const Image::Descriptor &d) override { return new MockImage(this, d); }
+        Sampler        *CreateSampler(const Sampler::Descriptor &) override { return nullptr; }
+        ResourceGroup  *CreateResourceGroup(const ResourceGroup::Descriptor &) override { return nullptr; }
+        DescriptorHeap *CreateDescriptorHeap(const DescriptorHeap::Descriptor &) override { return nullptr; }
+        SwapChain      *CreateSwapChain(const SwapChain::Descriptor &) override { return nullptr; }
+        ShaderFunction *CreateShaderFunction(const ShaderFunction::Descriptor &) override { return nullptr; }
+        Shader         *CreateShader(const Shader::Descriptor &) override { return nullptr; }
+        GraphicsPipeline *CreatePipelineState(const GraphicsPipeline::Descriptor &) override { return nullptr; }
+        ComputePipeline  *CreatePipelineState(const ComputePipeline::Descriptor &) override { return nullptr; }
+        PixelFormatFeatureFlags GetFormatFeatureFlags(PixelFormat) const override { return {}; }
+        DeviceFrameContext     *CreateFrameContext(const DeviceFrameContextInitInfo &) override { return nullptr; }
+        DirectFrameContext     *CreateDirectFrameContext(const DeviceFrameContextInitInfo &) override { return nullptr; }
+        Queue                  *GetQueue(QueueType) override { return nullptr; }
+        CommandPool            *CreateCommandPool(QueueType) override { return nullptr; }
+        bool                    OnInit(const DeviceInit &) override { return true; }
+        void                    UpdateDeviceCaps() override {}
+
+        TransientMemoryRequirements GetTransientBufferMemoryRequirements(const Buffer::Descriptor &d) const override
+        {
+            return {d.size, 256, 1u, d.memory == MemoryType::GPU_ONLY && d.size > 0};
+        }
+        TransientMemoryRequirements GetTransientImageMemoryRequirements(const Image::Descriptor &d) const override
+        {
+            const uint64_t bytes = uint64_t(d.extent.width) * d.extent.height * 4;
+            return {bytes, 65536, 1u, d.memory == MemoryType::GPU_ONLY && bytes > 0};
+        }
+        TransientMemoryHeap *CreateTransientHeap(TransientHeapClass cls, uint64_t sz, uint64_t align, uint32_t bits) override
+        {
+            auto *h      = new MockHeap();
+            h->device    = this;
+            h->heapClass = cls;
+            h->size      = sz;
+            h->alignment = align;
+            h->memBits   = bits;
+            h->pool      = pool;
+            h->reentered = &reentered;
+            h->destroyed = &destroyed;
+            return h;
+        }
+        Buffer *CreateAliasingBuffer(TransientMemoryHeap &heap, uint64_t, const Buffer::Descriptor &d) override
+        {
+            return new MockBuffer(this, d, &heap);
+        }
+        Image *CreateAliasingImage(TransientMemoryHeap &heap, uint64_t, const Image::Descriptor &d) override
+        {
+            return new MockImage(this, d, &heap);
+        }
+    };
+
+    constexpr uint64_t KiB = 1024ull;
+    MockAliasingDevice device;
+    // Budget fits exactly 2 x 256 KiB heap blocks so allocating a 3rd block evicts block 0 mid-Acquire.
+    FrameTransientPool pool(device, {.objects = 16, .bytes = 512 * KiB, .aliasingMode = TransientAliasingMode::HEAP});
+    device.pool = &pool;
+
+    // Frame 1: allocate and expire one 256 KiB BUFFER heap block at heapBlocks[0].
+    {
+        FrameGraphData     data;
+        FrameGraphAnalysis analysis;
+        for (uint32_t i = 0; i < 2; ++i) {
+            FrameGraphBuffer buf;
+            buf.size      = (i == 0 ? 192 : 160) * KiB;
+            buf.transient = Buffer::Descriptor{buf.size, BufferUsageFlagBit::STORAGE, MemoryType::GPU_ONLY};
+            data.buffers.push_back(buf);
+            analysis.usedBuffers.push_back(i);
+            analysis.bufferLifetimes.push_back({i * 2, i * 2 + 1});
+        }
+        auto acquired = pool.Acquire(data, analysis, 1);
+        ASSERT_TRUE(std::holds_alternative<FrameResourceBindings>(acquired));
+        const auto &b = std::get<FrameResourceBindings>(acquired);
+        EXPECT_EQ(b.transientHeapBlocks, 1u);
+    }
+
+    // Frame 2: acquire 2 disjoint 256 KiB image heaps (TEXTURE_RT_DS + TEXTURE_NON_RT) in one Acquire().
+    // Block h=0 occupies heapBlocks[1]; block h=1 triggers MakeRoom, erasing heapBlocks[0] while h=0 is held.
+    {
+        FrameGraphData     data;
+        FrameGraphAnalysis analysis;
+        auto               addImg = [&](uint32_t w, uint32_t h, ImageUsageFlags usage, uint32_t first, uint32_t last) {
+            FrameGraphImage img;
+            img.transient             = true;
+            img.initial               = ImageLayout::UNDEFINED;
+            img.final                 = ImageLayout::GENERAL;
+            img.descriptor.format     = PixelFormat::RGBA8_UNORM;
+            img.descriptor.extent     = {w, h, 1};
+            img.descriptor.usage      = usage;
+            img.descriptor.memory     = MemoryType::GPU_ONLY;
+            const uint32_t idx        = static_cast<uint32_t>(data.images.size());
+            data.images.push_back(img);
+            analysis.usedImages.push_back(idx);
+            analysis.imageLifetimes.push_back({first, last});
+        };
+        // Partition A (TEXTURE_RT_DS): two non-overlapping different-extent images -> 1 x 256 KiB heap.
+        addImg(256, 192, ImageUsageFlagBit::RENDER_TARGET, 0, 1);
+        addImg(256, 160, ImageUsageFlagBit::RENDER_TARGET, 2, 3);
+        // Partition B (TEXTURE_NON_RT): two non-overlapping different-extent images -> 1 x 256 KiB heap.
+        addImg(256, 192, ImageUsageFlagBit::SAMPLED | ImageUsageFlagBit::STORAGE, 0, 1);
+        addImg(256, 160, ImageUsageFlagBit::SAMPLED | ImageUsageFlagBit::STORAGE, 2, 3);
+
+        auto acquired = pool.Acquire(data, analysis, 1);
+        ASSERT_TRUE(std::holds_alternative<FrameResourceBindings>(acquired));
+        const auto &b = std::get<FrameResourceBindings>(acquired);
+        ASSERT_EQ(b.transientHeapBlocks, 2u);
+        ASSERT_EQ(b.images.size(), 4u);
+        for (uint32_t i = 0; i < 4; ++i)
+            ASSERT_TRUE(b.images[i]);
+        auto *img0 = static_cast<MockImage *>(b.images[0].Get());
+        auto *img1 = static_cast<MockImage *>(b.images[1].Get());
+        auto *img2 = static_cast<MockImage *>(b.images[2].Get());
+        auto *img3 = static_cast<MockImage *>(b.images[3].Get());
+        ASSERT_TRUE(img0->heap && img1->heap && img2->heap && img3->heap);
+        EXPECT_EQ(img0->heap.Get(), img1->heap.Get());
+        EXPECT_EQ(img2->heap.Get(), img3->heap.Get());
+        EXPECT_NE(img0->heap.Get(), img2->heap.Get());
+        EXPECT_EQ(img0->heap->GetHeapClass(), TransientHeapClass::TEXTURE_RT_DS);
+        EXPECT_EQ(img2->heap->GetHeapClass(), TransientHeapClass::TEXTURE_NON_RT);
+    }
+    EXPECT_EQ(device.destroyed, 1u);
+    EXPECT_TRUE(device.reentered);
+    EXPECT_EQ(pool.GetStats().heapEvictions, 1u);
 }

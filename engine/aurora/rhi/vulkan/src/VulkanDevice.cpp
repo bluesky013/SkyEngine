@@ -176,6 +176,7 @@ namespace sky::aurora {
         dynamicRenderingSupported = negotiated.dynamicRenderingSupported;
         dynamicRenderingEnabled   = negotiated.dynamicRendering;
         renderPass2               = negotiated.renderPass2;
+        storeOpNone               = negotiated.storeOpNone;
         enabledExtensions         = negotiated.extensions;
 
         // enumerate queue families

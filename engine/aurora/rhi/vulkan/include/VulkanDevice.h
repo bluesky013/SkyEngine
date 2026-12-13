@@ -139,6 +139,10 @@ namespace sky::aurora {
         {
             return gpuFeatures.independentBlend == VK_TRUE;
         }
+        bool HasStoreOpNone() const noexcept
+        {
+            return storeOpNone;
+        }
 
         bool HasSwapchainMaintenance() const noexcept
         {
@@ -166,6 +170,7 @@ namespace sky::aurora {
         bool                                   dynamicRenderingEnabled   = false;
         bool                                   swapchainMaintenance      = false;
         bool                                   renderPass2               = false;
+        bool                                   storeOpNone               = false;
         std::unique_ptr<FrameTransientPool>     transientPool;
         FramePipelineCache                      pipelineCache;
         FrameComputePipelineCache               computePipelineCache;

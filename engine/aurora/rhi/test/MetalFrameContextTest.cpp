@@ -2934,4 +2934,442 @@ TEST_F(AuroraMetalTest, ScissorRejectsNonZeroOffsetWithZeroExtentAndHonorsSubRec
     EXPECT_EQ(pixels[inside + 3], 255u);
     readback->UnMap();
 }
+
+TEST_F(AuroraMetalTest, TransientHeapAliasingUsesFencesAcrossInterveningPasses)
+{
+    auto *device = GetDevice();
+    ASSERT_TRUE(device);
+    if (!device->GetCapability().supportsTransientHeapAliasing)
+        GTEST_SKIP() << "Metal placement heap aliasing unavailable on this OS/device";
+
+    const auto previousMode = device->GetTransientAliasingMode();
+    ASSERT_TRUE(device->SetTransientAliasingMode(TransientAliasingMode::HEAP));
+
+    constexpr uint32_t kW0    = 256;
+    constexpr uint32_t kH0    = 256;
+    constexpr uint32_t kW1    = 256;
+    constexpr uint32_t kH1    = 128;
+    constexpr uint64_t kBytes0 = uint64_t(kW0) * kH0 * 4;
+    constexpr uint64_t kBytes1 = uint64_t(kW1) * kH1 * 8; // RGBA16_SFLOAT = 8 B/px
+
+    const BufferPtr readback0(device->CreateBuffer({kBytes0, BufferUsageFlagBit::TRANSFER_DST, MemoryType::CPU_TO_GPU}));
+    const BufferPtr readback1(device->CreateBuffer({kBytes1, BufferUsageFlagBit::TRANSFER_DST, MemoryType::CPU_TO_GPU}));
+    ASSERT_TRUE(readback0 && readback1);
+
+    std::unique_ptr<DeviceFrameContext> context(device->CreateFrameContext({2, 1, 1}));
+    ASSERT_TRUE(context);
+
+    // Run two consecutive frames to verify both initial fence creation and steady-state heap/fence reuse.
+    for (uint32_t frame = 0; frame < 2; ++frame) {
+        const float r0 = frame == 0 ? 1.0f : 0.25f;
+        const float g1 = frame == 0 ? 0.5f : 1.0f;
+
+        FrameGraphData data;
+        data.buffers.push_back({readback0, kBytes0, CopyBufferState::COMMON, CopyBufferState::HOST_READ, false});
+        data.buffers.push_back({readback1, kBytes1, CopyBufferState::COMMON, CopyBufferState::HOST_READ, false});
+
+        // Image 0: transient 256x256 RGBA8_UNORM (256 KiB), lifetime [0, 1].
+        FrameGraphImage img0;
+        img0.transient         = true;
+        img0.initial           = ImageLayout::UNDEFINED;
+        img0.final             = ImageLayout::GENERAL;
+        img0.descriptor.format = PixelFormat::RGBA8_UNORM;
+        img0.descriptor.extent = {kW0, kH0, 1};
+        img0.descriptor.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
+        data.images.push_back(img0);
+
+        // Image 1: unrelated transient 16x16 RGBA8_UNORM sitting between aliased passes.
+        FrameGraphImage imgMid;
+        imgMid.transient         = true;
+        imgMid.initial           = ImageLayout::UNDEFINED;
+        imgMid.final             = ImageLayout::GENERAL;
+        imgMid.descriptor.format = PixelFormat::RGBA8_UNORM;
+        imgMid.descriptor.extent = {16, 16, 1};
+        imgMid.descriptor.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
+        data.images.push_back(imgMid);
+
+        // Image 2: transient 256x128 RGBA16_SFLOAT (256 KiB, different format/extent), lifetime [3, 4], aliases img0!
+        FrameGraphImage img1;
+        img1.transient         = true;
+        img1.initial           = ImageLayout::UNDEFINED;
+        img1.final             = ImageLayout::GENERAL;
+        img1.descriptor.format = PixelFormat::RGBA16_SFLOAT;
+        img1.descriptor.extent = {kW1, kH1, 1};
+        img1.descriptor.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
+        data.images.push_back(img1);
+
+        ClearImagePass clear0;
+        clear0.image = GraphImageHandle{kGraphId, 0};
+        clear0.color = ClearValue(r0, 0.0f, 1.0f, 1.0f);
+        data.passes.push_back(clear0);
+
+        BufferImageCopyPass copy0;
+        copy0.buffer                 = GraphBufferHandle{kGraphId, 0};
+        copy0.image                  = GraphImageHandle{kGraphId, 0};
+        copy0.direction              = ImageCopyDirection::IMAGE_TO_BUFFER;
+        copy0.region.imageExtent     = {kW0, kH0, 1};
+        copy0.region.subRange.layers = 1;
+        data.passes.push_back(copy0);
+
+        // Unrelated intervening pass forces fence tracking to anchor on img0's real last step (copy0), not clearMid.
+        ClearImagePass clearMid;
+        clearMid.image      = GraphImageHandle{kGraphId, 1};
+        clearMid.color      = ClearValue(0.5f, 0.5f, 0.5f, 1.0f);
+        clearMid.sideEffect = true;
+        data.passes.push_back(clearMid);
+
+        ClearImagePass clear1;
+        clear1.image = GraphImageHandle{kGraphId, 2};
+        clear1.color = ClearValue(0.0f, g1, 0.25f, 1.0f);
+        data.passes.push_back(clear1);
+
+        BufferImageCopyPass copy1;
+        copy1.buffer                 = GraphBufferHandle{kGraphId, 1};
+        copy1.image                  = GraphImageHandle{kGraphId, 2};
+        copy1.direction              = ImageCopyDirection::IMAGE_TO_BUFFER;
+        copy1.region.imageExtent     = {kW1, kH1, 1};
+        copy1.region.subRange.layers = 1;
+        data.passes.push_back(copy1);
+
+        data.exports.push_back({GraphBufferHandle{kGraphId, 0}, 0, kBytes0});
+        data.exports.push_back({GraphBufferHandle{kGraphId, 1}, 0, kBytes1});
+
+        auto begun = context->TryBeginSlot();
+        ASSERT_TRUE(std::holds_alternative<DeviceFrameLease>(begun));
+        auto compiled = context->Compile(std::get<DeviceFrameLease>(begun), std::make_shared<const FrozenFrameGraph>(kGraphId, std::move(data)));
+        if (const auto *error = std::get_if<FrameError>(&compiled))
+            FAIL() << error->message;
+        auto plan       = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
+        auto dispatched = context->Dispatch(plan);
+        ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
+        auto collected = context->TryCollect(std::get<EncodingTicket>(dispatched));
+        ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
+        auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
+        ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
+
+        FrameCompletion completed{};
+        bool            done = false;
+        for (uint32_t i = 0; i < 2000 && !done; ++i) {
+            std::array<FrameCompletion, 1> batch{};
+            if (context->PollCompleted(batch) != 0) {
+                completed = batch[0];
+                done      = true;
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+        ASSERT_TRUE(done);
+        ASSERT_EQ(completed.status, FrameCompletionStatus::COMPLETE);
+        EXPECT_EQ(completed.telemetry.aliasingMode, TransientAliasingMode::HEAP);
+        EXPECT_GE(completed.telemetry.transientHeapBlocks, 1u);
+        EXPECT_GE(completed.telemetry.transientHeapAliases, 1u);
+        EXPECT_GE(completed.telemetry.barriers, 1u);
+
+        auto *p0 = readback0->Map();
+        ASSERT_NE(p0, nullptr);
+        EXPECT_NEAR(p0[0], static_cast<uint8_t>(r0 * 255.0f), 1);
+        EXPECT_EQ(p0[1], 0u);
+        EXPECT_EQ(p0[2], 255u);
+        EXPECT_EQ(p0[3], 255u);
+        readback0->UnMap();
+
+        auto *p1 = reinterpret_cast<const uint16_t *>(readback1->Map());
+        ASSERT_NE(p1, nullptr);
+        // IEEE 754 half-float: 0.0 -> 0x0000, 0.25 -> 0x3400, 0.5 -> 0x3800, 1.0 -> 0x3c00.
+        EXPECT_EQ(p1[0], 0x0000u);
+        EXPECT_EQ(p1[1], frame == 0 ? 0x3800u : 0x3c00u);
+        EXPECT_EQ(p1[2], 0x3400u);
+        EXPECT_EQ(p1[3], 0x3c00u);
+        readback1->UnMap();
+    }
+    device->SetTransientAliasingMode(previousMode);
+}
+
+TEST_F(AuroraMetalTest, MrtIndependentBlendAndWriteMask)
+{
+    auto *device = GetDevice();
+    ASSERT_TRUE(device);
+
+    const char *mrtSource = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+struct VOut { float4 position [[position]]; };
+struct FOut {
+    float4 rt0 [[color(0)]];
+    float2 rt1 [[color(1)]];
+};
+vertex VOut VSMain(uint vid [[vertex_id]]) {
+    const float2 positions[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    VOut out;
+    out.position = float4(positions[vid], 0.0, 1.0);
+    return out;
+}
+fragment FOut FSMain(VOut in [[stage_in]]) {
+    FOut out;
+    out.rt0 = float4(0.25, 0.75, 0.5, 1.0);
+    out.rt1 = float2(0.5, 1.0);
+    return out;
+}
+)MSL";
+    const auto shader = MakeFullscreenShader(device, mrtSource);
+    ASSERT_TRUE(shader);
+
+    constexpr uint64_t kBytes0 = kSize * kSize * 4; // RGBA8_UNORM
+    constexpr uint64_t kBytes1 = kSize * kSize * 4; // RG16_SFLOAT
+    Image::Descriptor  desc0;
+    desc0.format = PixelFormat::RGBA8_UNORM;
+    desc0.extent = {kSize, kSize, 1};
+    desc0.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
+    Image::Descriptor desc1;
+    desc1.format = PixelFormat::RG16_SFLOAT;
+    desc1.extent = {kSize, kSize, 1};
+    desc1.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
+
+    const ImagePtr  rt0(device->CreateImage(desc0));
+    const ImagePtr  rt1(device->CreateImage(desc1));
+    const BufferPtr rb0(device->CreateBuffer({kBytes0, BufferUsageFlagBit::TRANSFER_DST, MemoryType::CPU_TO_GPU}));
+    const BufferPtr rb1(device->CreateBuffer({kBytes1, BufferUsageFlagBit::TRANSFER_DST, MemoryType::CPU_TO_GPU}));
+    ASSERT_TRUE(rt0 && rt1 && rb0 && rb1);
+
+    FrameGraphData data;
+    data.buffers.push_back({rb0, kBytes0, CopyBufferState::COMMON, CopyBufferState::HOST_READ, false});
+    data.buffers.push_back({rb1, kBytes1, CopyBufferState::COMMON, CopyBufferState::HOST_READ, false});
+    data.images.push_back({FrameImageReference(rt0), desc0, ImageLayout::UNDEFINED, ImageLayout::TRANSFER_SRC, false, false});
+    data.images.push_back({FrameImageReference(rt1), desc1, ImageLayout::UNDEFINED, ImageLayout::TRANSFER_SRC, false, false});
+
+    FrameRasterPass pass;
+    pass.colors.push_back({GraphImageHandle{kGraphId, 0}, LoadOp::CLEAR, StoreOp::STORE, ClearValue(0.25f, 0.5f, 0.0f, 1.0f)});
+    pass.colors.push_back({GraphImageHandle{kGraphId, 1}, LoadOp::CLEAR, StoreOp::STORE, ClearValue(0.0f, 0.0f, 0.0f, 0.0f)});
+
+    RasterDraw draw;
+    draw.shader              = shader;
+    draw.command.vertexCount = 3;
+    // RT0: additive blend with writeMask = R|B (0x5), so R=0.25+0.25=0.5, G stays 0.5, B=0+0.5=0.5, A stays 1.0.
+    BlendState blend0;
+    blend0.blendEn      = true;
+    blend0.srcColor     = BlendFactor::ONE;
+    blend0.dstColor     = BlendFactor::ONE;
+    blend0.colorBlendOp = BlendOp::ADD;
+    blend0.writeMask    = 0x5;
+    BlendState blend1;
+    blend1.blendEn   = false;
+    blend1.writeMask = 0xF;
+    draw.blendStates = {blend0, blend1};
+    pass.draws.push_back(std::move(draw));
+    data.passes.push_back(std::move(pass));
+
+    BufferImageCopyPass copy0;
+    copy0.buffer                 = GraphBufferHandle{kGraphId, 0};
+    copy0.image                  = GraphImageHandle{kGraphId, 0};
+    copy0.direction              = ImageCopyDirection::IMAGE_TO_BUFFER;
+    copy0.region.imageExtent     = {kSize, kSize, 1};
+    copy0.region.subRange.layers = 1;
+    data.passes.push_back(copy0);
+
+    BufferImageCopyPass copy1;
+    copy1.buffer                 = GraphBufferHandle{kGraphId, 1};
+    copy1.image                  = GraphImageHandle{kGraphId, 1};
+    copy1.direction              = ImageCopyDirection::IMAGE_TO_BUFFER;
+    copy1.region.imageExtent     = {kSize, kSize, 1};
+    copy1.region.subRange.layers = 1;
+    data.passes.push_back(copy1);
+
+    data.exports.push_back({GraphBufferHandle{kGraphId, 0}, 0, kBytes0});
+    data.exports.push_back({GraphBufferHandle{kGraphId, 1}, 0, kBytes1});
+
+    std::unique_ptr<DeviceFrameContext> context(device->CreateFrameContext({1, 1, 1}));
+    ASSERT_TRUE(context);
+    auto begun = context->TryBeginSlot();
+    ASSERT_TRUE(std::holds_alternative<DeviceFrameLease>(begun));
+    auto compiled = context->Compile(std::get<DeviceFrameLease>(begun), std::make_shared<const FrozenFrameGraph>(kGraphId, std::move(data)));
+    if (const auto *error = std::get_if<FrameError>(&compiled))
+        FAIL() << error->message;
+    auto plan       = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
+    auto dispatched = context->Dispatch(plan);
+    ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
+    auto collected = context->TryCollect(std::get<EncodingTicket>(dispatched));
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
+    auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
+    ASSERT_TRUE(WaitForCompletion(*context));
+
+    auto *p0 = rb0->Map();
+    ASSERT_NE(p0, nullptr);
+    EXPECT_NEAR(p0[0], 128, 2); // R: 0.25 + 0.25 = 0.5
+    EXPECT_NEAR(p0[1], 128, 2); // G: masked off, remains 0.5
+    EXPECT_NEAR(p0[2], 128, 2); // B: 0.0 + 0.5 = 0.5
+    EXPECT_EQ(p0[3], 255u);     // A: masked off, remains 1.0
+    rb0->UnMap();
+
+    auto *p1 = reinterpret_cast<const uint16_t *>(rb1->Map());
+    ASSERT_NE(p1, nullptr);
+    EXPECT_EQ(p1[0], 0x3800u); // 0.5
+    EXPECT_EQ(p1[1], 0x3c00u); // 1.0
+    rb1->UnMap();
+}
+
+TEST_F(AuroraMetalTest, ReadOnlyDepthCoSamplingPreservesDepthAndClearImagePass)
+{
+    auto *device = GetDevice();
+    ASSERT_TRUE(device);
+
+    const char *depthSampleSource = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+struct VOut { float4 position [[position]]; };
+vertex VOut VSMain(uint vid [[vertex_id]]) {
+    const float2 positions[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    VOut out;
+    // Depth 0.20 passes LESS against cleared depth 0.50.
+    out.position = float4(positions[vid], 0.20, 1.0);
+    return out;
+}
+fragment float4 FSMain(VOut in [[stage_in]], depth2d<float> depthTex [[texture(0)]], sampler sam [[sampler(0)]]) {
+    float d = depthTex.sample(sam, float2(0.5, 0.5));
+    return float4(d, d, d, 1.0);
+}
+)MSL";
+    ShaderReflection reflection;
+    ShaderResource   depthRes;
+    depthRes.name    = "depthTex";
+    depthRes.type    = ShaderResourceType::SAMPLED_IMAGE;
+    depthRes.stages  = ShaderStageFlagBit::FS;
+    depthRes.texture = {ShaderTextureDimension::D2, ShaderScalarType::FLOAT, 1, false, false};
+    reflection.resources.push_back(depthRes);
+    ShaderResource samRes;
+    samRes.name    = "sam";
+    samRes.type    = ShaderResourceType::SAMPLER;
+    samRes.binding = 1;
+    samRes.sampler = ShaderSamplerType::REGULAR;
+    samRes.stages  = ShaderStageFlagBit::FS;
+    reflection.resources.push_back(samRes);
+    reflection.nativeBindings = {{0, 0, ShaderStageFlagBit::FS, 0, ShaderNativeCategory::METAL_TEXTURE},
+                                 {0, 1, ShaderStageFlagBit::FS, 0, ShaderNativeCategory::METAL_SAMPLER}};
+
+    const auto shader = MakeMetalFixtureShader(device, depthSampleSource, reflection, true);
+    ASSERT_TRUE(shader);
+    Sampler::Descriptor samplerDesc;
+    samplerDesc.minFilter  = samplerDesc.magFilter = Filter::NEAREST;
+    samplerDesc.mipmapMode = MipFilter::NEAREST;
+    const SamplerPtr sampler(device->CreateSampler(samplerDesc));
+    ASSERT_TRUE(sampler);
+
+    constexpr uint64_t kBytes = kSize * kSize * 4;
+    Image::Descriptor  colorDesc;
+    colorDesc.format = PixelFormat::RGBA8_UNORM;
+    colorDesc.extent = {kSize, kSize, 1};
+    colorDesc.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
+    Image::Descriptor depthDesc;
+    depthDesc.format = PixelFormat::D32;
+    depthDesc.extent = {kSize, kSize, 1};
+    depthDesc.usage  = ImageUsageFlagBit::DEPTH_STENCIL | ImageUsageFlagBit::SAMPLED;
+
+    const ImagePtr  color0(device->CreateImage(colorDesc));
+    const ImagePtr  color1(device->CreateImage(colorDesc));
+    const BufferPtr rb0(device->CreateBuffer({kBytes, BufferUsageFlagBit::TRANSFER_DST, MemoryType::CPU_TO_GPU}));
+    const BufferPtr rb1(device->CreateBuffer({kBytes, BufferUsageFlagBit::TRANSFER_DST, MemoryType::CPU_TO_GPU}));
+    ASSERT_TRUE(color0 && color1 && rb0 && rb1);
+
+    FrameGraphData data;
+    data.buffers.push_back({rb0, kBytes, CopyBufferState::COMMON, CopyBufferState::HOST_READ, false});
+    data.buffers.push_back({rb1, kBytes, CopyBufferState::COMMON, CopyBufferState::HOST_READ, false});
+    data.images.push_back({FrameImageReference(color0), colorDesc, ImageLayout::UNDEFINED, ImageLayout::TRANSFER_SRC, false, false});
+    data.images.push_back({FrameImageReference(color1), colorDesc, ImageLayout::UNDEFINED, ImageLayout::TRANSFER_SRC, false, false});
+    FrameGraphImage depthImg;
+    depthImg.transient  = true;
+    depthImg.initial    = ImageLayout::UNDEFINED;
+    depthImg.final      = ImageLayout::GENERAL;
+    depthImg.descriptor = depthDesc;
+    data.images.push_back(depthImg);
+
+    // Pass 0: ClearImagePass initializes D32 depth to 0.5.
+    ClearImagePass clearDepth;
+    clearDepth.image = GraphImageHandle{kGraphId, 2};
+    clearDepth.depth = 0.5f;
+    data.passes.push_back(clearDepth);
+
+    FrameBindingGroupData groupData;
+    groupData.layoutOwner = shader;
+    groupData.set         = 0;
+    groupData.images.push_back({0, GraphImageHandle{kGraphId, 2}, {}, FrameImageBindingKind::SAMPLED});
+    groupData.samplers.push_back({1, sampler});
+    const auto group = std::make_shared<const FrameBindingGroup>(std::move(groupData));
+
+    // Pass 1: read-only depth test + co-sampling the exact same D32 depth image.
+    {
+        FrameRasterPass pass;
+        pass.color = GraphImageHandle{kGraphId, 0};
+        pass.load  = LoadOp::CLEAR;
+        pass.clear = ClearValue(0.0f, 0.0f, 0.0f, 1.0f);
+        pass.depth = RasterDepthAttachment{GraphImageHandle{kGraphId, 2}, LoadOp::LOAD, StoreOp::STORE, 1.0f, {}, {}, true};
+        RasterDraw draw;
+        draw.shader              = shader;
+        draw.command.vertexCount = 3;
+        draw.depth               = {true, false, CompareOp::LESS};
+        draw.groups[0]           = {group, {}, {{0, FrameAccessMode::READ}}};
+        pass.draws.push_back(std::move(draw));
+        data.passes.push_back(std::move(pass));
+    }
+
+    // Pass 2: follow-up read-only pass (final use of transient depth -> dead-store elided) verifies Pass 1 preserved depth=0.5.
+    {
+        FrameRasterPass pass;
+        pass.color = GraphImageHandle{kGraphId, 1};
+        pass.load  = LoadOp::CLEAR;
+        pass.clear = ClearValue(0.0f, 0.0f, 0.0f, 1.0f);
+        pass.depth = RasterDepthAttachment{GraphImageHandle{kGraphId, 2}, LoadOp::LOAD, StoreOp::STORE, 1.0f, {}, {}, true};
+        RasterDraw draw;
+        draw.shader              = shader;
+        draw.command.vertexCount = 3;
+        draw.depth               = {true, false, CompareOp::LESS};
+        draw.groups[0]           = {group, {}, {{0, FrameAccessMode::READ}}};
+        pass.draws.push_back(std::move(draw));
+        data.passes.push_back(std::move(pass));
+    }
+
+    BufferImageCopyPass copy0;
+    copy0.buffer                 = GraphBufferHandle{kGraphId, 0};
+    copy0.image                  = GraphImageHandle{kGraphId, 0};
+    copy0.direction              = ImageCopyDirection::IMAGE_TO_BUFFER;
+    copy0.region.imageExtent     = {kSize, kSize, 1};
+    copy0.region.subRange.layers = 1;
+    data.passes.push_back(copy0);
+
+    BufferImageCopyPass copy1;
+    copy1.buffer                 = GraphBufferHandle{kGraphId, 1};
+    copy1.image                  = GraphImageHandle{kGraphId, 1};
+    copy1.direction              = ImageCopyDirection::IMAGE_TO_BUFFER;
+    copy1.region.imageExtent     = {kSize, kSize, 1};
+    copy1.region.subRange.layers = 1;
+    data.passes.push_back(copy1);
+
+    data.exports.push_back({GraphBufferHandle{kGraphId, 0}, 0, kBytes});
+    data.exports.push_back({GraphBufferHandle{kGraphId, 1}, 0, kBytes});
+
+    std::unique_ptr<DeviceFrameContext> context(device->CreateFrameContext({1, 1, 1}));
+    ASSERT_TRUE(context);
+    auto begun = context->TryBeginSlot();
+    ASSERT_TRUE(std::holds_alternative<DeviceFrameLease>(begun));
+    auto compiled = context->Compile(std::get<DeviceFrameLease>(begun), std::make_shared<const FrozenFrameGraph>(kGraphId, std::move(data)));
+    if (const auto *error = std::get_if<FrameError>(&compiled))
+        FAIL() << error->message;
+    auto plan       = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
+    auto dispatched = context->Dispatch(plan);
+    ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
+    auto collected = context->TryCollect(std::get<EncodingTicket>(dispatched));
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
+    auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
+    ASSERT_TRUE(WaitForCompletion(*context));
+
+    for (const auto &rb : {rb0, rb1}) {
+        auto *p = rb->Map();
+        ASSERT_NE(p, nullptr);
+        EXPECT_NEAR(p[0], 128, 2); // 0.5f depth sampled cleanly
+        EXPECT_NEAR(p[1], 128, 2);
+        EXPECT_NEAR(p[2], 128, 2);
+        EXPECT_EQ(p[3], 255u);
+        rb->UnMap();
+    }
+}
 #endif
