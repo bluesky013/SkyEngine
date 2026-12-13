@@ -16,10 +16,29 @@ jobs:
     name: Windows (Win32 Debug)
     runs-on: windows-2022
     timeout-minutes: 90
+    env:
+      SCCACHE_DIR: ${{ runner.temp }}/sccache
+      SCCACHE_CACHE_SIZE: 2G
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Setup MSVC 2022 x64 toolchain
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: Cache sccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: sccache-Win32-Debug-${{ github.sha }}
+          restore-keys: |
+            sccache-Win32-Debug-
 
       - name: Cache prebuilt Win32 Debug third-party SDK
         uses: actions/cache@v4
@@ -36,7 +55,13 @@ jobs:
       - name: Configure CMake
         shell: pwsh
         run: |
-          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
+          cmake -S . -B build -G "Ninja Multi-Config" `
+            -DCMAKE_C_COMPILER=cl `
+            -DCMAKE_CXX_COMPILER=cl `
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache `
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache `
+            -DCMAKE_POLICY_DEFAULT_CMP0141=NEW `
+            -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded `
             -D3RD_PATH="${{ runner.temp }}/sky_3rd/Win32" `
             -DSKY_BUILD_SANDBOX=ON `
             -DSKY_BUILD_TEST=ON `
@@ -47,6 +72,15 @@ jobs:
       - name: Build (Debug)
         shell: pwsh
         run: cmake --build build --config Debug --parallel
+
+      - name: Show sccache stats and stop server
+        if: always()
+        shell: pwsh
+        run: |
+          if (Get-Command sccache -ErrorAction SilentlyContinue) {
+            sccache --show-stats
+            sccache --stop-server
+          }
 
       - name: Run headless tests
         shell: pwsh
@@ -66,10 +100,30 @@ jobs:
     name: macOS (MacOS-x86 Debug)
     runs-on: macos-15-intel
     timeout-minutes: 90
+    env:
+      SCCACHE_DIR: ${{ runner.temp }}/sccache
+      SCCACHE_CACHE_SIZE: 2G
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Ensure Ninja is installed
+        run: |
+          if ! command -v ninja >/dev/null 2>&1; then
+            brew install ninja
+          fi
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: Cache sccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: sccache-MacOS-x86-Debug-${{ github.sha }}
+          restore-keys: |
+            sccache-MacOS-x86-Debug-
 
       - name: Cache prebuilt MacOS-x86 Debug third-party SDK
         uses: actions/cache@v4
@@ -84,8 +138,10 @@ jobs:
 
       - name: Configure CMake
         run: |
-          cmake -S . -B build -G Xcode \
+          cmake -S . -B build -G "Ninja Multi-Config" \
             -DCMAKE_OSX_ARCHITECTURES=x86_64 \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
             -D3RD_PATH="${{ runner.temp }}/sky_3rd/MacOS-x86" \
             -DSKY_BUILD_SANDBOX=ON \
             -DSKY_BUILD_TEST=ON \
@@ -95,6 +151,14 @@ jobs:
 
       - name: Build (Debug)
         run: cmake --build build --config Debug --parallel
+
+      - name: Show sccache stats and stop server
+        if: always()
+        run: |
+          if command -v sccache >/dev/null 2>&1; then
+            sccache --show-stats
+            sccache --stop-server
+          fi
 
       - name: Run headless tests
         run: |
@@ -113,16 +177,40 @@ jobs:
     name: Android (arm64-v8a Debug)
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env:
+      SCCACHE_DIR: ${{ runner.temp }}/sccache
+      SCCACHE_CACHE_SIZE: 2G
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Ensure Ninja is installed
-        run: |
-          if ! command -v ninja >/dev/null 2>&1; then
-            sudo apt-get update && sudo apt-get install -y ninja-build
-          fi
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: Cache sccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: sccache-Android-Debug-${{ github.sha }}
+          restore-keys: |
+            sccache-Android-Debug-
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-android-${{ hashFiles('engine/templates/ide/android/**') }}
+          restore-keys: |
+            gradle-android-
 
       - name: Cache prebuilt Android Debug third-party SDK
         uses: actions/cache@v4
@@ -135,25 +223,69 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 python/third_party_fetch.py -p Android -o "${{ runner.temp }}/sky_3rd" --config Debug
 
-      - name: Configure CMake (Android arm64-v8a Debug)
+      - name: Generate Android Gradle project (Prefab + sccache)
+        env:
+          SKY_3RD_PATH: ${{ runner.temp }}/sky_3rd/Android
         run: |
-          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-$(ls -d "${ANDROID_HOME}"/ndk/* | sort -V | tail -n 1)}}}"
-          echo "Using Android NDK: ${NDK}"
-          cmake -S . -B build -G Ninja \
-            -DCMAKE_TOOLCHAIN_FILE="${NDK}/build/cmake/android.toolchain.cmake" \
-            -DANDROID_ABI=arm64-v8a \
-            -DANDROID_STL=c++_static \
-            -DANDROID_PLATFORM=android-31 \
-            -DCMAKE_BUILD_TYPE=Debug \
-            -D3RD_PATH="${{ runner.temp }}/sky_3rd/Android" \
-            -DSKY_BUILD_SANDBOX=OFF \
-            -DSKY_BUILD_TOOL=OFF \
-            -DSKY_BUILD_TEST=OFF \
-            -DSKY_BUILD_NETWORK_ENET=OFF \
-            -DSKY_BUILD_AUDIO=OFF \
-            -DSKY_BUILD_USD=OFF \
-            -DSKY_BUILD_PYTHON=OFF \
-            -DSKY_USE_TRACY=OFF
+          NDK_PATH="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-$(ls -d "${ANDROID_HOME}"/ndk/* | sort -V | tail -n 1)}}}"
+          NDK_VER="$(basename "${NDK_PATH}")"
+          echo "Using Android NDK: ${NDK_VER} (${NDK_PATH})"
+          python3 python/package_project.py create --dir "${{ runner.temp }}/android_ci" --name AndroidCiSmoke
+          python3 - "${NDK_VER}" "${{ runner.temp }}/android_ci/AndroidCiSmoke" <<'PY'
+          from pathlib import Path
+          import shutil
+          import sys
 
-      - name: Build (Android arm64-v8a Debug)
-        run: cmake --build build --parallel
+          sys.path.insert(0, str(Path('python').resolve()))
+          import package_project as pkg
+
+          ndk_ver = sys.argv[1]
+          project_dir = Path(sys.argv[2]).resolve()
+          engine = Path('.').resolve()
+          sccache_bin = shutil.which('sccache') or 'sccache'
+          _, descriptor = pkg.load_descriptor(project_dir)
+          preset = {
+              'name': 'android-ci-debug',
+              'platform': 'android',
+              'bundleId': 'com.skyengine.androidcismoke',
+              'orientation': 'landscape',
+              'variant': 'debug',
+              'packing': 'dynamic',
+              'abis': ['arm64-v8a'],
+              'compileSdk': 34,
+              'minSdk': 31,
+              'targetSdk': 34,
+              'ndkVersion': ndk_ver,
+              'cacheVariables': {
+                  'ANDROID_STL': 'c++_static',
+                  'CMAKE_C_COMPILER_LAUNCHER': sccache_bin,
+                  'CMAKE_CXX_COMPILER_LAUNCHER': sccache_bin,
+                  'SKY_DEVELOP': False,
+                  'SKY_BUILD_SANDBOX': False,
+                  'SKY_BUILD_TOOL': False,
+                  'SKY_BUILD_TEST': False,
+                  'SKY_BUILD_NETWORK_ENET': False,
+                  'SKY_BUILD_AUDIO': False,
+                  'SKY_BUILD_USD': False,
+                  'SKY_BUILD_PYTHON': False,
+                  'SKY_USE_TRACY': False,
+              },
+          }
+          tokens = pkg.build_tokens(descriptor, preset, {})
+          tokens['{{ANDROID_CMAKE_ARGUMENTS}}'] = pkg.android_cmake_args(engine, preset)
+          out_dir = project_dir / 'build/android'
+          pkg.instantiate_template(engine / 'engine/templates/ide/android', out_dir, tokens)
+          PY
+
+      - name: Build Android Debug APK (Gradle Prefab + sccache)
+        run: |
+          GRADLE_DIR="${{ runner.temp }}/android_ci/AndroidCiSmoke/build/android"
+          "${GRADLE_DIR}/gradlew" -p "${GRADLE_DIR}" :app:assembleDebug --no-daemon
+
+      - name: Show sccache stats and stop server
+        if: always()
+        run: |
+          if command -v sccache >/dev/null 2>&1; then
+            sccache --show-stats
+            sccache --stop-server
+          fi
