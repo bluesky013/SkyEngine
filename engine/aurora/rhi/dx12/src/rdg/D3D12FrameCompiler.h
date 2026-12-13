@@ -177,6 +177,7 @@ namespace sky::aurora {
         std::vector<ImageContentSnapshot>       finalImageContents;
         std::unique_ptr<D3D12FrameEncoder>      encoder;
         bool                                    coordinatorOnly = false;
+        uint32_t                                elidedStoreOps  = 0;
     };
     using D3D12CompileResult = std::variant<FrameError, FrameNoWork, std::unique_ptr<D3D12CompiledFrame>>;
     class D3D12FrameCompiler final {

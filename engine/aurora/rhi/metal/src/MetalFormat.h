@@ -176,7 +176,7 @@ namespace sky::aurora {
         if (usage & ImageUsageFlagBit::STORAGE) {
             result |= MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
         }
-        if (usage & ImageUsageFlagBit::RENDER_TARGET) {
+        if (usage & (ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::INPUT_ATTACHMENT)) {
             result |= MTLTextureUsageRenderTarget;
         }
         if (usage & ImageUsageFlagBit::DEPTH_STENCIL) {

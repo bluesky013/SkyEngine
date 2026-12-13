@@ -13,6 +13,7 @@
 #include <D3D12Sampler.h>
 #include <algorithm>
 #include <common/FrameEncodingDispatcher.h>
+#include <common/RenderPassPlanner.h>
 #include <limits>
 #include <map>
 #include <rdg/D3D12DeviceFrameContext.h>
@@ -401,13 +402,30 @@ namespace sky::aurora {
             }
             std::optional<FrameError> PrepareResources()
             {
-                auto allocated = device.GetTransientPool().Acquire(data, analysis, lease.context.deviceEpoch);
+                RenderPassMergePolicy dx12Policy{};
+                dx12Policy.allowPassClustering             = false;
+                dx12Policy.allowSubpassMerge               = false;
+                dx12Policy.allowInputAttachments           = false;
+                dx12Policy.allowDepthInputAttachment       = false;
+                dx12Policy.allowIndependentOutputRemapping = false;
+                dx12Policy.allowSparseColorSlots           = false;
+                dx12Policy.allowTailResolveMerge           = false;
+                dx12Policy.supportsMemoryless              = false;
+                dx12Policy.elideDeadTransientStores        = true;
+                auto planned = PlanRenderPasses(data, analysis, dx12Policy);
+                if (auto *error = std::get_if<FrameError>(&planned))
+                    return std::move(*error);
+                const auto &rpPlan = std::get<RenderPassPlan>(planned);
+                FrameTransientAcquireHints hints{rpPlan.scheduledBufferLifetimes, rpPlan.scheduledImageLifetimes, rpPlan.memorylessImages,
+                                                 rpPlan.transientInputAttachmentImages};
+                auto allocated = device.GetTransientPool().Acquire(data, analysis, lease.context.deviceEpoch, &hints);
                 if (auto *error = std::get_if<FrameError>(&allocated))
                     return std::move(*error);
                 plan->resources               = std::move(std::get<FrameResourceBindings>(allocated));
                 plan->livePasses              = analysis.livePasses;
                 plan->finalImageContents      = analysis.finalImageContents;
                 plan->coordinatorOnly         = false;
+                plan->elidedStoreOps          = rpPlan.elidedStoreOps;
                 plan->encoder                 = std::make_unique<D3D12FrameEncoder>();
                 encoder                       = plan->encoder.get();
                 encoder->requiresDepthResolve = depthResolve;
@@ -1112,9 +1130,7 @@ namespace sky::aurora {
             std::optional<FrameError> CompilePass(uint32_t index, const FrameRasterPass &pass)
             {
                 D3D12EncodeTask task;
-                task.logicalPass = index;
-                if (pass.colorLocalRead)
-                    return FrameError{FrameErrorCode::UNSUPPORTED, "Shader color local read is not implemented"};
+                task.logicalPass          = index;
                 const auto resolvedColors = ResolveColorAttachments(pass);
                 if (const auto *error = std::get_if<FrameError>(&resolvedColors))
                     return *error;

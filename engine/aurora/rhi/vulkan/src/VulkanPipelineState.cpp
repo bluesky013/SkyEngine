@@ -59,7 +59,7 @@ namespace sky::aurora {
         }
     }
 
-    bool VulkanGraphicsPipeline::Init(const Descriptor &desc)
+    bool VulkanGraphicsPipeline::Init(const Descriptor &desc, const VulkanDynamicLocalReadInfo *localRead)
     {
         if (!device.IsDynamicRenderingEnabled()) {
             LOG_E(TAG, "graphics pipelines without a render pass require dynamic rendering");
@@ -82,6 +82,23 @@ namespace sky::aurora {
         renderingInfo.pColorAttachmentFormats       = colorFormats;
         renderingInfo.depthAttachmentFormat         = dsFormat;
         renderingInfo.stencilAttachmentFormat       = hasStencil ? dsFormat : VK_FORMAT_UNDEFINED;
+
+#ifdef VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME
+        VkRenderingAttachmentLocationInfoKHR   locationInfo{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO_KHR};
+        VkRenderingInputAttachmentIndexInfoKHR inputInfo{VK_STRUCTURE_TYPE_RENDERING_INPUT_ATTACHMENT_INDEX_INFO_KHR};
+        if (localRead && localRead->enabled) {
+            locationInfo.colorAttachmentCount      = localRead->colorAttachmentCount;
+            locationInfo.pColorAttachmentLocations = localRead->colorAttachmentCount ? localRead->colorLocations.data() : nullptr;
+            inputInfo.colorAttachmentCount         = localRead->colorAttachmentCount;
+            inputInfo.pColorAttachmentInputIndices = localRead->colorAttachmentCount ? localRead->colorInputIndices.data() : nullptr;
+            inputInfo.pDepthInputAttachmentIndex   = localRead->hasDepthInputIndex ? &localRead->depthInputIndex : nullptr;
+            inputInfo.pStencilInputAttachmentIndex = nullptr;
+            renderingInfo.pNext                    = &locationInfo;
+            locationInfo.pNext                     = &inputInfo;
+        }
+#else
+        (void)localRead;
+#endif
 
         return BuildPipeline(desc, &renderingInfo, nullptr);
     }

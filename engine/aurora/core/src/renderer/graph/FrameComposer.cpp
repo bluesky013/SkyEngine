@@ -80,6 +80,7 @@ namespace sky::aurora {
             case ShaderResourceType::UNIFORM_BUFFER_DYNAMIC:
             case ShaderResourceType::SAMPLED_IMAGE:
             case ShaderResourceType::SAMPLER: return true;
+            case ShaderResourceType::INPUT_ATTACHMENT: return !compute;
             case ShaderResourceType::STORAGE_BUFFER:
             case ShaderResourceType::STORAGE_BUFFER_DYNAMIC:
             case ShaderResourceType::STORAGE_IMAGE: return compute;
@@ -554,6 +555,18 @@ namespace sky::aurora {
     std::variant<FrameError, GraphImageHandle> FrameComposer::CreateImage(const Image::Descriptor &desc)
     {
         return builder.CreateTransient(desc);
+    }
+    DeviceCapability FrameComposer::GetDeviceCapability() const noexcept
+    {
+        return device.GetCapability();
+    }
+    std::optional<Image::Descriptor> FrameComposer::GetImageDescriptor(GraphImageHandle image) const noexcept
+    {
+        return builder.GetImageDescriptor(image);
+    }
+    bool FrameComposer::IsTransientImage(GraphImageHandle image) const noexcept
+    {
+        return builder.IsTransientImage(image);
     }
     std::variant<FrameError, FramePersistentImage> FrameComposer::CreatePersistentImage(const Image::Descriptor &desc)
     {

@@ -3,6 +3,7 @@
 #include <aurora/rdg/FrameBindings.h>
 #include <aurora/renderer/PreparedFrameTypes.h>
 #include <aurora/renderer/SceneMedium.h>
+#include <aurora/rhi/Device.h>
 #include <aurora/rhi/SwapChain.h>
 #include <span>
 #include <utility>
@@ -102,6 +103,18 @@ namespace sky::aurora {
     public:
         virtual ~FrameGraphServices()                                                                            = default;
         virtual const FrameBuildInputs                     &GetInputs() const                                    = 0;
+        virtual DeviceCapability                            GetDeviceCapability() const noexcept
+        {
+            return {};
+        }
+        virtual std::optional<Image::Descriptor>            GetImageDescriptor(GraphImageHandle) const noexcept
+        {
+            return {};
+        }
+        virtual bool                                        IsTransientImage(GraphImageHandle) const noexcept
+        {
+            return false;
+        }
         virtual std::optional<FrameRenderTarget>            GetOutput(ViewportId) const                          = 0;
         virtual std::optional<GraphImageHandle>             ResolveViewOutput(ViewOutputRef) const               = 0;
         virtual std::optional<GraphImageHandle>             ResolveImage(const RenderResourceKey &) const        = 0;
@@ -160,6 +173,18 @@ namespace sky::aurora {
         const FrameBuildInputs &GetInputs() const override
         {
             return target.GetInputs();
+        }
+        DeviceCapability GetDeviceCapability() const noexcept override
+        {
+            return target.GetDeviceCapability();
+        }
+        std::optional<Image::Descriptor> GetImageDescriptor(GraphImageHandle image) const noexcept override
+        {
+            return target.GetImageDescriptor(image);
+        }
+        bool IsTransientImage(GraphImageHandle image) const noexcept override
+        {
+            return target.IsTransientImage(image);
         }
         std::optional<FrameRenderTarget> GetOutput(ViewportId id) const override
         {

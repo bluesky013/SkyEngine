@@ -251,6 +251,12 @@ namespace sky::aurora {
             case SLANG_TEXTURE_2D: resource.texture.dimension = ShaderTextureDimension::D2; break;
             case SLANG_TEXTURE_3D: resource.texture.dimension = ShaderTextureDimension::D3; break;
             case SLANG_TEXTURE_CUBE: resource.texture.dimension = ShaderTextureDimension::CUBE; break;
+            case SLANG_TEXTURE_SUBPASS:
+                if (access != SLANG_RESOURCE_ACCESS_READ)
+                    return Fail(error, "SubpassInput must be read-only");
+                resource.type              = ShaderResourceType::INPUT_ATTACHMENT;
+                resource.texture.dimension = ShaderTextureDimension::D2;
+                break;
             case SLANG_STRUCTURED_BUFFER: {
                 resource.type       = ShaderResourceType::STORAGE_BUFFER;
                 resource.bufferKind = ShaderBufferKind::STRUCTURED;
@@ -389,6 +395,84 @@ namespace sky::aurora {
             return false;
         }
 
+        // Slang's Metal legalization removes SubpassInput globals before collectMetadata;
+        // inspect the fragment entry-point parameter list directly for [[color(N)]] inputs.
+        std::set<uint32_t> CollectMslColorInputSlots(std::string_view msl, std::string_view entryName)
+        {
+            std::set<uint32_t> slots;
+            if (msl.empty() || entryName.empty())
+                return slots;
+            const auto isIdentChar = [](char c) {
+                return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+            };
+            size_t pos = 0;
+            while ((pos = msl.find("fragment", pos)) != std::string_view::npos) {
+                const bool leftOk  = pos == 0 || !isIdentChar(msl[pos - 1]);
+                const bool rightOk = pos + 8 < msl.size() && !isIdentChar(msl[pos + 8]);
+                if (!leftOk || !rightOk) {
+                    pos += 8;
+                    continue;
+                }
+                const size_t openParen = msl.find('(', pos + 8);
+                const size_t bodyBrace = msl.find('{', pos + 8);
+                if (openParen == std::string_view::npos || (bodyBrace != std::string_view::npos && bodyBrace < openParen)) {
+                    pos += 8;
+                    continue;
+                }
+                const std::string_view header = msl.substr(pos + 8, openParen - (pos + 8));
+                size_t                 nameAt = header.rfind(entryName);
+                const bool             nameOk = nameAt != std::string_view::npos &&
+                                    (nameAt == 0 || !isIdentChar(header[nameAt - 1])) &&
+                                    (nameAt + entryName.size() == header.size() || !isIdentChar(header[nameAt + entryName.size()]));
+                if (!nameOk) {
+                    pos = openParen + 1;
+                    continue;
+                }
+                int    depth      = 1;
+                size_t closeParen = openParen + 1;
+                while (closeParen < msl.size() && depth > 0) {
+                    if (msl[closeParen] == '(')
+                        ++depth;
+                    else if (msl[closeParen] == ')')
+                        --depth;
+                    if (depth > 0)
+                        ++closeParen;
+                }
+                if (depth != 0)
+                    break;
+                const std::string_view params = msl.substr(openParen + 1, closeParen - (openParen + 1));
+                size_t                 scan   = 0;
+                while ((scan = params.find("[[", scan)) != std::string_view::npos) {
+                    scan += 2;
+                    while (scan < params.size() && (params[scan] == ' ' || params[scan] == '\t' || params[scan] == '\n' || params[scan] == '\r'))
+                        ++scan;
+                    if (params.substr(scan, 5) != "color")
+                        continue;
+                    scan += 5;
+                    while (scan < params.size() && (params[scan] == ' ' || params[scan] == '\t'))
+                        ++scan;
+                    if (scan >= params.size() || params[scan] != '(')
+                        continue;
+                    ++scan;
+                    while (scan < params.size() && (params[scan] == ' ' || params[scan] == '\t'))
+                        ++scan;
+                    if (scan >= params.size() || params[scan] < '0' || params[scan] > '9')
+                        continue;
+                    uint32_t idx = 0;
+                    while (scan < params.size() && params[scan] >= '0' && params[scan] <= '9') {
+                        idx = idx * 10u + static_cast<uint32_t>(params[scan] - '0');
+                        ++scan;
+                    }
+                    while (scan < params.size() && (params[scan] == ' ' || params[scan] == '\t'))
+                        ++scan;
+                    if (scan < params.size() && params[scan] == ')')
+                        slots.insert(idx);
+                }
+                break;
+            }
+            return slots;
+        }
+
         bool NativeAddress(slang::VariableLayoutReflection *var,
                            slang::VariableLayoutReflection *scope,
                            ShaderTarget                     target,
@@ -397,7 +481,20 @@ namespace sky::aurora {
                            slang::ParameterCategory        &category,
                            std::string                     &error)
         {
-            if (target == ShaderTarget::MSL) {
+            if (resource.type == ShaderResourceType::INPUT_ATTACHMENT) {
+                if (target == ShaderTarget::DXIL)
+                    return Fail(error, "SubpassInput is unsupported on DXIL; compile with AURORA_TILE_LOCAL_READ=0");
+                if (target == ShaderTarget::MSL) {
+                    category        = slang::ParameterCategory::InputAttachmentIndex;
+                    native.category = ShaderNativeCategory::METAL_COLOR_ATTACHMENT;
+                    native.index    = resource.inputAttachmentIndex;
+                    native.space    = 0;
+                    native.count    = 1;
+                    return true;
+                }
+                category        = slang::ParameterCategory::DescriptorTableSlot;
+                native.category = ShaderNativeCategory::DESCRIPTOR;
+            } else if (target == ShaderTarget::MSL) {
                 category        = resource.type == ShaderResourceType::SAMPLER ? slang::ParameterCategory::SamplerState
                                   : resource.type == ShaderResourceType::SAMPLED_IMAGE || resource.type == ShaderResourceType::STORAGE_IMAGE
                                       ? slang::ParameterCategory::MetalTexture
@@ -472,7 +569,9 @@ namespace sky::aurora {
                                    ShaderStageFlagBit    stage,
                                    slang::IMetadata     *metadata,
                                    std::string          &error,
-                                   bool                  includeEntryScope = false)
+                                   bool                  includeEntryScope = false,
+                                   std::string_view      mslSource         = {},
+                                   std::string_view      mslEntryName      = {})
         {
             reflection.bindingModel = target == ShaderTarget::SPIRV ? ShaderBindingModel::VULKAN_DESCRIPTORS
                                       : target == ShaderTarget::MSL ? ShaderBindingModel::METAL_DIRECT_ARGUMENTS
@@ -480,8 +579,12 @@ namespace sky::aurora {
             reflection.kind         = metadata ? ShaderReflectionKind::STAGE : ShaderReflectionKind::DECLARATION;
             if (metadata)
                 reflection.stages = stage;
+            const auto mslColorInputs = (metadata && target == ShaderTarget::MSL && stage == ShaderStageFlagBit::FS)
+                                            ? CollectMslColorInputSlots(mslSource, mslEntryName)
+                                            : std::set<uint32_t>{};
             std::set<std::pair<uint32_t, uint32_t>>             keys;
             std::set<std::pair<ShaderNativeCategory, uint32_t>> metalSlots;
+            std::set<uint32_t>                                  declaredInputAttachments;
             auto collect = [&](slang::VariableLayoutReflection *var, slang::VariableLayoutReflection *scope, bool entryScope) {
                 auto *type = var ? var->getTypeLayout()->getType() : nullptr;
                 if (!type)
@@ -493,6 +596,24 @@ namespace sky::aurora {
                 ShaderResource resource;
                 if (!ReflectResourceType(var->getTypeLayout(), resource, error))
                     return false;
+                if (resource.type == ShaderResourceType::INPUT_ATTACHMENT) {
+                    if (target == ShaderTarget::DXIL)
+                        return Fail(error, "SubpassInput is unsupported on DXIL; compile with AURORA_TILE_LOCAL_READ=0");
+                    if (target == ShaderTarget::MSL && resource.texture.multisampled)
+                        return Fail(error, "Multisampled SubpassInputMS is unsupported on Metal");
+                    if (resource.descriptorArray || resource.count != 1 || resource.texture.arrayed)
+                        return Fail(error, "SubpassInput cannot be an array");
+                    const auto subpassOffset = var->getOffset(slang::ParameterCategory::InputAttachmentIndex);
+                    const auto scopeSubpass  = scope && HasCategory(scope, slang::ParameterCategory::InputAttachmentIndex)
+                                                   ? scope->getOffset(slang::ParameterCategory::InputAttachmentIndex)
+                                                   : 0;
+                    if (subpassOffset > MAX_COLOR_ATTACHMENTS || scopeSubpass > MAX_COLOR_ATTACHMENTS ||
+                        subpassOffset + scopeSubpass >= MAX_COLOR_ATTACHMENTS)
+                        return Fail(error, "SubpassInput input_attachment_index exceeds MAX_COLOR_ATTACHMENTS");
+                    resource.inputAttachmentIndex = static_cast<uint32_t>(subpassOffset + scopeSubpass);
+                    if (!declaredInputAttachments.insert(resource.inputAttachmentIndex).second)
+                        return Fail(error, "Duplicate SubpassInput input_attachment_index");
+                }
                 resource.name = var->getName() ? var->getName() : "";
                 if (metadata)
                     resource.stages = stage;
@@ -531,8 +652,19 @@ namespace sky::aurora {
                 if (!NativeAddress(var, scope, target, resource, native, category, error))
                     return false;
                 bool used = false;
-                if (SLANG_FAILED(metadata->isParameterLocationUsed(static_cast<SlangParameterCategory>(category), native.space, native.index, used)))
+                if (resource.type == ShaderResourceType::INPUT_ATTACHMENT) {
+                    if (stage != ShaderStageFlagBit::FS) {
+                        used = false;
+                    } else if (target == ShaderTarget::MSL) {
+                        used = mslColorInputs.contains(resource.inputAttachmentIndex);
+                    } else if (SLANG_FAILED(metadata->isParameterLocationUsed(static_cast<SlangParameterCategory>(category), native.space,
+                                                                              native.index, used))) {
+                        return Fail(error, "Target resource usage query failed");
+                    }
+                } else if (SLANG_FAILED(metadata->isParameterLocationUsed(static_cast<SlangParameterCategory>(category), native.space, native.index,
+                                                                          used))) {
                     return Fail(error, "Target resource usage query failed");
+                }
                 if (!used)
                     return true;
                 // Slang usage keys retain authored spaces; Metal direct arguments have no native space.
@@ -1507,14 +1639,21 @@ namespace sky::aurora {
             auto *layout = linked->getLayout(0, diagnostics.writeRef());
             if (!layout || layout->getEntryPointCount() != 1)
                 return Fail(candidate.errorInfo, "Missing or ambiguous target entry reflection");
-            Slang::ComPtr<slang::IMetadata> metadata;
-            if (SLANG_FAILED(linked->getEntryPointMetadata(0, 0, metadata.writeRef())) || !metadata)
-                return Fail(candidate.errorInfo, "Target usage metadata is unavailable");
-            if (!CollectSlangResources(layout, candidate.reflection, desc.target, desc.stage, metadata.get(), candidate.errorInfo))
-                return false;
             auto *entryLayout = layout->getEntryPointByIndex(0);
             if (!entryLayout)
                 return Fail(candidate.errorInfo, "Missing or ambiguous target entry reflection");
+            Slang::ComPtr<slang::IMetadata> metadata;
+            if (SLANG_FAILED(linked->getEntryPointMetadata(0, 0, metadata.writeRef())) || !metadata)
+                return Fail(candidate.errorInfo, "Target usage metadata is unavailable");
+            const std::string_view mslText =
+                desc.target == ShaderTarget::MSL ? std::string_view(reinterpret_cast<const char *>(candidate.data.data()), candidate.data.size())
+                                                 : std::string_view{};
+            const std::string_view mslEntry =
+                (desc.target == ShaderTarget::MSL && entryLayout->getNameOverride()) ? std::string_view(entryLayout->getNameOverride())
+                                                                                     : std::string_view{};
+            if (!CollectSlangResources(layout, candidate.reflection, desc.target, desc.stage, metadata.get(), candidate.errorInfo, false, mslText,
+                                       mslEntry))
+                return false;
             if (desc.stage == ShaderStageFlagBit::VS) {
                 for (uint32_t i = 0; i < entryLayout->getParameterCount(); ++i)
                     if (!ReflectVertexInput(entryLayout->getParameterByIndex(i), 0, candidate.reflection))

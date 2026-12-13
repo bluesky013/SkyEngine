@@ -322,6 +322,7 @@ namespace sky::aurora {
             w.U32(v.elementStride);
             w.U32(v.stages.value);
             w.Str(v.declarationOwner);
+            w.U32(v.inputAttachmentIndex);
         }
         bool ReadResource(Reader &r, ShaderResource &v)
         {
@@ -329,7 +330,7 @@ namespace sky::aurora {
             if (!r.Str(v.name) || !r.Enum(v.type) || !r.U32(v.set) || !r.U32(v.binding) || !r.U32(v.count) || !r.Enum(v.texture.dimension) ||
                 !r.Enum(v.texture.scalarType) || !r.U32(v.texture.components) || !r.Bool(v.texture.arrayed) || !r.Bool(v.texture.multisampled) ||
                 !r.Enum(v.sampler) || !r.Bool(v.descriptorArray) || !r.Enum(v.access) || !r.Enum(v.bufferKind) || !r.U32(v.elementStride) ||
-                !r.U32(stages) || !r.Str(v.declarationOwner)) {
+                !r.U32(stages) || !r.Str(v.declarationOwner) || !r.U32(v.inputAttachmentIndex)) {
                 return false;
             }
             v.stages = ShaderStageFlags(stages);

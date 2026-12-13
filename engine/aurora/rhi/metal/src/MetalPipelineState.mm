@@ -63,6 +63,8 @@ namespace sky::aurora {
         for (uint32_t i = 0; i < desc.format.numColors; ++i) {
             auto format                                  = ToMetalPixelFormat(desc.format.colors[i]);
             pipelineDesc.colorAttachments[i].pixelFormat = format;
+            if (format == MTLPixelFormatInvalid)
+                continue;
 
             if (desc.state != nullptr && i < desc.state->blendStates.size()) {
                 const auto &blend                                            = desc.state->blendStates[i];

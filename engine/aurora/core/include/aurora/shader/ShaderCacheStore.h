@@ -40,7 +40,7 @@ namespace sky::aurora {
         std::vector<std::pair<uint64_t, ShaderCacheArtifact>> artifacts;
     };
     struct ShaderCacheIndex {
-        static constexpr uint32_t                                 kFormatVersion = 10;
+        static constexpr uint32_t                                 kFormatVersion = 11;
         uint32_t                                                  formatVersion  = kFormatVersion;
         std::vector<std::pair<std::string, ShaderCachePathEntry>> paths;
     };

@@ -24,6 +24,10 @@ namespace sky::aurora {
                 return {};
             return data.images[image.index].descriptor;
         }
+        bool IsTransientImage(GraphImageHandle image) const noexcept
+        {
+            return image.graph == id && image.index < data.images.size() && data.images[image.index].transient;
+        }
         FrameGraphBuilder(const FrameGraphBuilder &)                                     = delete;
         FrameGraphBuilder                          &operator=(const FrameGraphBuilder &) = delete;
         std::variant<FrameError, GraphBufferHandle> Import(BufferPtr, CopyBufferState initial, CopyBufferState final, bool initialized) noexcept;

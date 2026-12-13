@@ -459,6 +459,11 @@ namespace sky::aurora {
             inputs.telemetry.resourceDescriptorsUsed = descSlot.resources;
             inputs.telemetry.samplerDescriptorsUsed  = descSlot.samplers;
             inputs.telemetry.descriptorSetsUsed      = descSlot.sets;
+            inputs.telemetry.mergedRenderPasses      = plan.mergedRenderPasses;
+            inputs.telemetry.mergedSubpasses         = plan.mergedSubpasses;
+            inputs.telemetry.memorylessImages        = plan.memorylessImages;
+            inputs.telemetry.memorylessSavedBytes    = plan.memorylessSavedBytes;
+            inputs.telemetry.elidedStoreOps          = plan.elidedStoreOps;
         }
         inputs.payload = std::make_shared<FrameGpuPayload<VulkanFrameEncoder>>(
             FrameGpuPayload<VulkanFrameEncoder>{std::move(plan.resources), std::move(plan.encoder)});

@@ -85,8 +85,16 @@ namespace sky::aurora {
         //   false -> +Y points up   (D3D12 / Metal; NDC origin bottom-left)
         // Projection builders authored for a +Y-up convention must flip Y when
         // this is true. The backend fills it in UpdateDeviceCaps().
-        bool clipSpaceYDown              = false;
-        bool supportsTransientHeapAliasing = false;
+        bool     clipSpaceYDown                    = false;
+        bool     supportsTransientHeapAliasing     = false;
+        bool     supportsMemoryless                = false;
+        bool     supportsDynamicRenderingLocalRead = false;
+        // Unified tile-local attachment fetch capabilities queried by FrameGraph/Renderer.
+        bool     supportsTileLocalRead             = false;
+        bool     supportsDepthTileLocalRead        = false;
+        bool     tileLocalReadRequiresAlignedSlots = false;
+        // Zero means unbounded (desktop IMR); Apple/mobile TBDR GPUs report per-pixel on-chip tile color budget.
+        uint32_t maxTileColorBytesPerPixel         = 0;
     };
 
     class Device {

@@ -3,6 +3,7 @@
 //
 
 #include <aurora/shader/ShaderCompilerSlang.h>
+#include <aurora/shader/ShaderFileSystem.h>
 
 #include "SpirvArtifact.h"
 
@@ -13,6 +14,7 @@
 #include <slang.h>
 
 #include <cstring>
+#include <filesystem>
 #include <initializer_list>
 #include <map>
 #include <string>
@@ -837,6 +839,276 @@ static const uint kUnused = 9u;
                 EXPECT_EQ(parameter->getCategory(), slang::ParameterCategory::SpecializationConstant);
                 EXPECT_EQ(parameter->getOffset(slang::ParameterCategory::SpecializationConstant), item.id);
             }
+        }
+    }
+}
+
+TEST(SlangSpikeTest, SubpassInputCompilesToSpirvAndMslColorAttachments)
+{
+    const std::string source = std::string(kIdentity) + R"(
+[AuroraResource(1,0,"fixture/subpass")] [[vk::binding(0,1)]] [[vk::input_attachment_index(0)]] SubpassInput<float4> gAlbedo;
+[AuroraResource(1,1,"fixture/subpass")] [[vk::binding(1,1)]] [[vk::input_attachment_index(1)]] SubpassInput<float4> gNormal;
+[AuroraResource(1,2,"fixture/subpass")] [[vk::binding(2,1)]] [[vk::input_attachment_index(2)]] SubpassInput<float4> gUnused;
+[AuroraResource(1,3,"fixture/subpass")] [[vk::binding(3,1)]] Texture2D<float4> gExtra;
+[AuroraResource(1,4,"fixture/subpass")] [[vk::binding(4,1)]] SamplerState gSmp;
+
+struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+
+[shader("vertex")]
+VSOut mainVS(uint vid : SV_VertexID)
+{
+    VSOut o;
+    o.pos = float4(0.0, 0.0, 0.0, 1.0);
+    o.uv  = float2(0.5, 0.5);
+    return o;
+}
+
+[shader("fragment")]
+float4 mainFS(VSOut input) : SV_Target0
+{
+    return gAlbedo.SubpassLoad() + gNormal.SubpassLoad() + gExtra.Sample(gSmp, input.uv);
+}
+)";
+
+    ShaderCompilerSlang compiler;
+    for (const auto target : {ShaderTarget::SPIRV, ShaderTarget::MSL}) {
+        SCOPED_TRACE(static_cast<uint32_t>(target));
+        ShaderCompileDesc vsDesc;
+        vsDesc.source     = source;
+        vsDesc.sourcePath = "subpass_fixture.slang";
+        vsDesc.entry      = "mainVS";
+        vsDesc.stage      = ShaderStageFlagBit::VS;
+        vsDesc.target     = target;
+        ShaderCompileResult vsOut;
+        ASSERT_TRUE(compiler.Compile(vsDesc, vsOut)) << vsOut.errorInfo;
+        for (const auto &res : vsOut.reflection.resources)
+            EXPECT_NE(res.type, ShaderResourceType::INPUT_ATTACHMENT);
+
+        ShaderCompileDesc fsDesc = vsDesc;
+        fsDesc.entry             = "mainFS";
+        fsDesc.stage             = ShaderStageFlagBit::FS;
+        ShaderCompileResult fsOut;
+        ASSERT_TRUE(compiler.Compile(fsDesc, fsOut)) << fsOut.errorInfo;
+
+        const ShaderResource *albedo = nullptr;
+        const ShaderResource *normal = nullptr;
+        const ShaderResource *unused = nullptr;
+        for (const auto &res : fsOut.reflection.resources) {
+            if (res.name == "gAlbedo")
+                albedo = &res;
+            else if (res.name == "gNormal")
+                normal = &res;
+            else if (res.name == "gUnused")
+                unused = &res;
+        }
+        ASSERT_NE(albedo, nullptr);
+        ASSERT_NE(normal, nullptr);
+        EXPECT_EQ(unused, nullptr);
+        EXPECT_EQ(albedo->type, ShaderResourceType::INPUT_ATTACHMENT);
+        EXPECT_EQ(albedo->inputAttachmentIndex, 0u);
+        EXPECT_EQ(normal->type, ShaderResourceType::INPUT_ATTACHMENT);
+        EXPECT_EQ(normal->inputAttachmentIndex, 1u);
+
+        const ShaderNativeBinding *albedoNative = nullptr;
+        const ShaderNativeBinding *normalNative = nullptr;
+        for (const auto &nb : fsOut.reflection.nativeBindings) {
+            if (nb.set == 1 && nb.binding == 0)
+                albedoNative = &nb;
+            else if (nb.set == 1 && nb.binding == 1)
+                normalNative = &nb;
+        }
+        ASSERT_NE(albedoNative, nullptr);
+        ASSERT_NE(normalNative, nullptr);
+        if (target == ShaderTarget::SPIRV) {
+            EXPECT_EQ(albedoNative->category, ShaderNativeCategory::DESCRIPTOR);
+            EXPECT_EQ(albedoNative->space, 1u);
+            EXPECT_EQ(albedoNative->index, 0u);
+            EXPECT_EQ(normalNative->category, ShaderNativeCategory::DESCRIPTOR);
+            EXPECT_EQ(normalNative->space, 1u);
+            EXPECT_EQ(normalNative->index, 1u);
+        } else {
+            EXPECT_EQ(albedoNative->category, ShaderNativeCategory::METAL_COLOR_ATTACHMENT);
+            EXPECT_EQ(albedoNative->space, 0u);
+            EXPECT_EQ(albedoNative->index, 0u);
+            EXPECT_EQ(normalNative->category, ShaderNativeCategory::METAL_COLOR_ATTACHMENT);
+            EXPECT_EQ(normalNative->space, 0u);
+            EXPECT_EQ(normalNative->index, 1u);
+            const std::string msl = WordsToText(fsOut.data);
+            EXPECT_NE(msl.find("[[color(0)]]"), std::string::npos) << msl;
+            EXPECT_NE(msl.find("[[color(1)]]"), std::string::npos) << msl;
+            EXPECT_EQ(msl.find("[[color(2)]]"), std::string::npos) << msl;
+        }
+
+        ShaderReflection program;
+        std::string      mergeError;
+        ASSERT_TRUE(MergeShaderReflections(vsOut.reflection, program, mergeError)) << mergeError;
+        ASSERT_TRUE(MergeShaderReflections(fsOut.reflection, program, mergeError)) << mergeError;
+    }
+}
+
+TEST(SlangSpikeTest, TileLocalReadDualModeCompilesForBothVariants)
+{
+    const std::string source = std::string(kIdentity) + R"(
+#if AURORA_TILE_LOCAL_READ
+#define TILE_IN(type, name, s, b, owner, slot) \
+    [AuroraResource(s, b, owner)] [[vk::binding(b, s)]] [[vk::input_attachment_index(slot)]] SubpassInput<type> name
+#define TILE_LOAD(name, pos) (name).SubpassLoad()
+#else
+#define TILE_IN(type, name, s, b, owner, slot) \
+    [AuroraResource(s, b, owner)] [[vk::binding(b, s)]] Texture2D<type> name
+#define TILE_LOAD(name, pos) (name).Load(int3(int2((pos).xy), 0))
+#endif
+
+TILE_IN(float4, gColor, 1, 0, "fixture/dual", 0);
+
+[shader("fragment")]
+float4 mainFS(float4 svPos : SV_Position) : SV_Target0
+{
+    return TILE_LOAD(gColor, svPos) * 0.5;
+}
+)";
+    ShaderCompilerSlang compiler;
+    for (const auto target : {ShaderTarget::SPIRV, ShaderTarget::MSL}) {
+        for (const uint32_t localRead : {0u, 1u}) {
+            ShaderVariant variant;
+            variant.entries.push_back({Name("AURORA_TILE_LOCAL_READ"), localRead, ShaderVariantType::UINT32});
+            ShaderCompileDesc desc;
+            desc.source     = source;
+            desc.sourcePath = "dual_mode.slang";
+            desc.entry      = "mainFS";
+            desc.stage      = ShaderStageFlagBit::FS;
+            desc.target     = target;
+            desc.variant    = &variant;
+            ShaderCompileResult out;
+            ASSERT_TRUE(compiler.Compile(desc, out)) << out.errorInfo;
+            ASSERT_EQ(out.reflection.resources.size(), 1u);
+            const auto &res = out.reflection.resources[0];
+            EXPECT_EQ(res.type, localRead ? ShaderResourceType::INPUT_ATTACHMENT : ShaderResourceType::SAMPLED_IMAGE);
+            EXPECT_EQ(res.inputAttachmentIndex, localRead ? 0u : UINT32_MAX);
+        }
+    }
+}
+
+TEST(SlangSpikeTest, SubpassInputRejectsInvalidSlotDuplicateAndMultisampleOnMsl)
+{
+    ShaderCompilerSlang compiler;
+    {
+        const std::string msSource = std::string(kIdentity) + R"(
+[AuroraResource(1,0,"fixture/ms")] [[vk::binding(0,1)]] [[vk::input_attachment_index(0)]] SubpassInputMS<float4> gMs;
+[shader("fragment")]
+float4 mainFS() : SV_Target0 { return gMs.SubpassLoad(0); }
+)";
+        ShaderCompileDesc desc;
+        desc.source     = msSource;
+        desc.sourcePath = "subpass_ms.slang";
+        desc.entry      = "mainFS";
+        desc.stage      = ShaderStageFlagBit::FS;
+        desc.target     = ShaderTarget::MSL;
+        ShaderCompileResult out;
+        EXPECT_FALSE(compiler.Compile(desc, out));
+        EXPECT_TRUE(out.data.empty());
+    }
+    {
+        const std::string dupSource = std::string(kIdentity) + R"(
+[AuroraResource(1,0,"fixture/dup")] [[vk::binding(0,1)]] [[vk::input_attachment_index(0)]] SubpassInput<float4> gA;
+[AuroraResource(1,1,"fixture/dup")] [[vk::binding(1,1)]] [[vk::input_attachment_index(0)]] SubpassInput<float4> gB;
+[shader("fragment")]
+float4 mainFS() : SV_Target0 { return gA.SubpassLoad() + gB.SubpassLoad(); }
+)";
+        ShaderCompileDesc desc;
+        desc.source     = dupSource;
+        desc.sourcePath = "subpass_dup.slang";
+        desc.entry      = "mainFS";
+        desc.stage      = ShaderStageFlagBit::FS;
+        desc.target     = ShaderTarget::SPIRV;
+        ShaderCompileResult out;
+        EXPECT_FALSE(compiler.Compile(desc, out));
+        EXPECT_TRUE(out.data.empty());
+    }
+    {
+        const std::string oobSource = std::string(kIdentity) + R"(
+[AuroraResource(1,0,"fixture/oob")] [[vk::binding(0,1)]] [[vk::input_attachment_index(8)]] SubpassInput<float4> gOob;
+[shader("fragment")]
+float4 mainFS() : SV_Target0 { return gOob.SubpassLoad(); }
+)";
+        ShaderCompileDesc desc;
+        desc.source     = oobSource;
+        desc.sourcePath = "subpass_oob.slang";
+        desc.entry      = "mainFS";
+        desc.stage      = ShaderStageFlagBit::FS;
+        desc.target     = ShaderTarget::SPIRV;
+        ShaderCompileResult out;
+        EXPECT_FALSE(compiler.Compile(desc, out));
+        EXPECT_TRUE(out.data.empty());
+    }
+}
+
+TEST(SlangSpikeTest, TileLocalReadHeaderDualModeColorDepthAndSparseOutput)
+{
+    ShaderCompilerSlang compiler;
+    ShaderFileSystem    fs;
+    fs.AddSearchPath((std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() / "assets/shaders").string());
+    const std::string source = std::string(kIdentity) + R"(
+#include <aurora/TileLocalRead.slangh>
+[AuroraResource(1, 0, "fixture/tile")] [[vk::binding(0, 1)]] AURORA_TILE_INPUT_ATTR(0) AURORA_TILE_INPUT_TYPE(float4) gAlbedo;
+[AuroraResource(1, 1, "fixture/tile")] [[vk::binding(1, 1)]] AURORA_TILE_INPUT_ATTR(1) AURORA_TILE_INPUT_TYPE(float4) gNormal;
+[AuroraResource(1, 2, "fixture/tile")] [[vk::binding(2, 1)]] AURORA_TILE_DEPTH_ATTR(2) AURORA_TILE_DEPTH_TYPE gDepth;
+
+struct TileOut {
+    AURORA_TILE_OUTPUT_ATTR(2, 0) float4 hdr : AURORA_TILE_OUTPUT_SEM(SV_Target2, SV_Target0);
+};
+
+[shader("fragment")]
+TileOut mainFS(float4 pos : SV_Position)
+{
+    float4 a = AURORA_TILE_LOAD(gAlbedo, pos);
+    float4 n = AURORA_TILE_LOAD(gNormal, pos);
+    float  d = AURORA_TILE_LOAD_DEPTH(gDepth, pos);
+    TileOut o;
+    o.hdr = float4(a.x + n.x, a.y + n.y, d, 1.0);
+    return o;
+}
+)";
+    struct Case {
+        ShaderTarget target;
+        uint32_t     colorLocal;
+        uint32_t     depthLocal;
+    };
+    const std::vector<Case> cases{
+        {ShaderTarget::SPIRV, 1u, 1u},
+        {ShaderTarget::SPIRV, 0u, 0u},
+        {ShaderTarget::MSL, 1u, 0u},
+        {ShaderTarget::MSL, 0u, 0u},
+#if defined(SKY_PLATFORM_WINDOWS)
+        {ShaderTarget::DXIL, 0u, 0u},
+#endif
+    };
+    for (const auto &c : cases) {
+        ShaderVariant variant;
+        variant.entries.push_back({Name("AURORA_TILE_LOCAL_READ"), c.colorLocal, ShaderVariantType::UINT32});
+        variant.entries.push_back({Name("AURORA_TILE_DEPTH_LOCAL_READ"), c.depthLocal, ShaderVariantType::UINT32});
+        ShaderCompileDesc desc;
+        desc.source     = source;
+        desc.sourcePath = "tile_unified.slang";
+        desc.entry      = "mainFS";
+        desc.stage      = ShaderStageFlagBit::FS;
+        desc.target     = c.target;
+        desc.fileSystem = &fs;
+        desc.variant    = &variant;
+        ShaderCompileResult out;
+        ASSERT_TRUE(compiler.Compile(desc, out)) << out.errorInfo;
+        ASSERT_EQ(out.reflection.resources.size(), 3u);
+        EXPECT_EQ(out.reflection.resources[0].type,
+                  c.colorLocal ? ShaderResourceType::INPUT_ATTACHMENT : ShaderResourceType::SAMPLED_IMAGE);
+        EXPECT_EQ(out.reflection.resources[1].type,
+                  c.colorLocal ? ShaderResourceType::INPUT_ATTACHMENT : ShaderResourceType::SAMPLED_IMAGE);
+        EXPECT_EQ(out.reflection.resources[2].type,
+                  c.depthLocal ? ShaderResourceType::INPUT_ATTACHMENT : ShaderResourceType::SAMPLED_IMAGE);
+        if (c.target == ShaderTarget::MSL && c.colorLocal) {
+            const std::string msl(reinterpret_cast<const char *>(out.data.data()), out.data.size());
+            EXPECT_NE(msl.find("[[color(0)]]"), std::string::npos) << msl;
+            EXPECT_NE(msl.find("[[color(1)]]"), std::string::npos) << msl;
+            EXPECT_NE(msl.find("[[color(2)]]"), std::string::npos) << msl;
         }
     }
 }

@@ -20,18 +20,44 @@ namespace sky::aurora {
             if (pass.colors.size() > MAX_COLOR_ATTACHMENTS)
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Raster pass exceeds MAX_COLOR_ATTACHMENTS"};
             result.count = static_cast<uint32_t>(pass.colors.size());
-            for (uint32_t i = 0; i < result.count; ++i)
-                result.attachments[i] = pass.colors[i];
+            bool usedSlots[MAX_COLOR_ATTACHMENTS]{};
+            for (uint32_t i = 0; i < result.count; ++i) {
+                auto       att  = pass.colors[i];
+                const auto slot = att.slot == UINT32_MAX ? i : att.slot;
+                if (slot >= MAX_COLOR_ATTACHMENTS || usedSlots[slot])
+                    return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Invalid or duplicate color attachment slot"};
+                usedSlots[slot]       = true;
+                att.slot              = slot;
+                result.attachments[i] = std::move(att);
+            }
             return result;
         }
         if (hasLegacy) {
             result.count          = 1;
-            result.attachments[0] = RasterColorAttachment{pass.color, pass.load, pass.store, pass.clear, pass.colorView, pass.colorResolve};
+            result.attachments[0] = RasterColorAttachment{pass.color, pass.load, pass.store, pass.clear, pass.colorView, pass.colorResolve, 0};
             return result;
         }
         if (hasLegacyAux)
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Depth-only raster pass cannot declare color view or resolve"};
         return result;
+    }
+
+    bool HasColorLocalRead(const FrameRasterPass &pass) noexcept
+    {
+        if (pass.inputAttachments.empty())
+            return false;
+        const auto  resolved = ResolveColorAttachments(pass);
+        const auto *colors   = std::get_if<ResolvedRasterColors>(&resolved);
+        if (!colors)
+            return false;
+        for (const auto &in : pass.inputAttachments) {
+            for (uint32_t i = 0; i < colors->count; ++i) {
+                const auto &c = colors->attachments[i];
+                if (c.image == in.image && c.view == in.view)
+                    return true;
+            }
+        }
+        return false;
     }
 
     namespace {
@@ -586,7 +612,7 @@ namespace sky::aurora {
             }
             bool CountDeclarations(const FrameRasterPass &pass)
             {
-                uint64_t attachments = (pass.depth ? 1 : 0) + (pass.depth && pass.depth->resolve ? 1 : 0);
+                uint64_t attachments = (pass.depth ? 1 : 0) + (pass.depth && pass.depth->resolve ? 1 : 0) + pass.inputAttachments.size();
                 if (!pass.colors.empty()) {
                     attachments += pass.colors.size();
                     for (const auto &att : pass.colors)
@@ -969,6 +995,29 @@ namespace sky::aurora {
                         access.reads.push_back({imageBase + binding.image.index, {offsets[first], offsets[first + view.mipCount]}});
                     }
                 }
+                for (const auto &binding : bindings.inputAttachments) {
+                    if (!bind(binding.set, binding.binding) || !ValidImage(binding.image))
+                        return WithImage(Invalid("Invalid input attachment binding"), binding.image, binding.view);
+                    const auto *resource = reflection.Find(binding.set, binding.binding);
+                    if (!resource || resource->type != ShaderResourceType::INPUT_ATTACHMENT)
+                        return WithImage(Invalid("Input attachment binding requires INPUT_ATTACHMENT shader reflection"), binding.image,
+                                         binding.view);
+                    const auto passInput = std::ranges::find_if(
+                        raster.inputAttachments, [&](const RasterInputAttachment &item) { return item.slot == resource->inputAttachmentIndex; });
+                    if (passInput == raster.inputAttachments.end())
+                        return WithImage(Invalid("Shader input attachment index has no matching pass inputAttachment"), binding.image, binding.view);
+                    if (binding.image != passInput->image || binding.view.type != ImageViewType::VIEW_2D ||
+                        binding.view.baseMip != passInput->view.mip || (binding.view.mipCount && binding.view.mipCount != 1) ||
+                        binding.view.baseLayer != passInput->view.layer || binding.view.layerCount != 1)
+                        return WithImage(Invalid("Input attachment draw binding does not match pass inputAttachment"), binding.image, binding.view);
+                    const auto    &desc               = data.images[binding.image.index].descriptor;
+                    const uint32_t expectedComponents = GetImageFormatInfo(desc.format).components;
+                    if (resource->texture.multisampled != (desc.samples != SampleCount::X1) ||
+                        resource->texture.scalarType != ShaderScalarType::FLOAT ||
+                        (resource->texture.components != expectedComponents && resource->texture.components != 4))
+                        return WithImage(Invalid("Input attachment format or sample count does not match shader reflection"), binding.image,
+                                         binding.view);
+                }
                 for (const auto &binding : bindings.samplers)
                     if (!bind(binding.set, binding.binding) || !binding.sampler)
                         return Invalid("Invalid sampler binding");
@@ -1216,14 +1265,8 @@ namespace sky::aurora {
                 const bool  hasColor = colors.count > 0;
                 if ((!hasColor && !raster.depth) || (raster.depth && !ValidImage(raster.depth->image)) || raster.draws.size() > 4096)
                     return Invalid("Invalid raster attachment or draw budget");
-                if (!hasColor && raster.colorLocalRead)
-                    return Invalid("Color local read requires loaded contents");
-                if (raster.colorLocalRead) {
-                    for (uint32_t i = 0; i < colors.count; ++i)
-                        if (colors.attachments[i].load != LoadOp::LOAD)
-                            return Invalid("Color local read requires loaded contents");
-                }
-                uint64_t attachmentWork = colors.count + (raster.depth ? 1u : 0u) + (raster.depth && raster.depth->resolve ? 1u : 0u);
+                uint64_t attachmentWork = colors.count + (raster.depth ? 1u : 0u) + (raster.depth && raster.depth->resolve ? 1u : 0u) +
+                                          raster.inputAttachments.size();
                 for (uint32_t i = 0; i < colors.count; ++i)
                     if (colors.attachments[i].resolve)
                         ++attachmentWork;
@@ -1347,6 +1390,47 @@ namespace sky::aurora {
                                 {resolve.image, targetView.range, FrameImageUseKind::DEPTH_RESOLVE, FrameAccessMode::WRITE});
                         }
                     }
+                }
+
+                if (raster.inputAttachments.size() > MAX_COLOR_ATTACHMENTS)
+                    return Invalid("Input attachment count exceeds MAX_COLOR_ATTACHMENTS");
+                bool usedInputSlots[MAX_COLOR_ATTACHMENTS]{};
+                for (const auto &input : raster.inputAttachments) {
+                    if (input.slot >= MAX_COLOR_ATTACHMENTS || usedInputSlots[input.slot] || !ValidImage(input.image))
+                        return Invalid("Invalid or duplicate input attachment slot");
+                    usedInputSlots[input.slot] = true;
+                    const auto &imgEntry       = data.images[input.image.index];
+                    const auto &desc           = imgEntry.descriptor;
+                    if (!imgEntry.transient && !desc.usage.TestBit(ImageUsageFlagBit::INPUT_ATTACHMENT))
+                        return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Imported input attachment requires INPUT_ATTACHMENT usage"};
+                    auto resolved = ResolveRasterAttachmentView(input.view, desc);
+                    if (const auto *error = std::get_if<FrameError>(&resolved))
+                        return *error;
+                    const auto &view = std::get<ResolvedRasterAttachmentView>(resolved);
+                    if (!hasRef || view.extent.width != extent.width || view.extent.height != extent.height || desc.samples != samples)
+                        return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Input attachment must match raster extent and sample count"};
+                    if (raster.depth && !raster.depth->readOnly && raster.depth->image == input.image &&
+                        raster.depth->view.mip == input.view.mip && raster.depth->view.layer == input.view.layer)
+                        return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Input attachment cannot alias writable depth attachment"};
+                    if (raster.depth && raster.depth->resolve && raster.depth->resolve->image == input.image &&
+                        raster.depth->resolve->view.mip == input.view.mip && raster.depth->resolve->view.layer == input.view.layer)
+                        return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Input attachment cannot alias depth resolve target"};
+                    for (uint32_t i = 0; i < colors.count; ++i) {
+                        if (colors.attachments[i].resolve && colors.attachments[i].resolve->image == input.image &&
+                            colors.attachments[i].resolve->view.mip == input.view.mip &&
+                            colors.attachments[i].resolve->view.layer == input.view.layer)
+                            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Input attachment cannot alias color resolve target"};
+                        if (colors.attachments[i].image == input.image && colorViews[i].subresource == view.subresource) {
+                            if (colors.attachments[i].load != LoadOp::LOAD)
+                                return FrameError{FrameErrorCode::INVALID_ARGUMENT,
+                                                  "Fetching a writable color attachment requires LoadOp::LOAD"};
+                        }
+                    }
+                    const auto &offsets = imageOffsets[input.image.index];
+                    const Use   use{imageBase + input.image.index, {offsets[view.subresource], offsets[view.subresource + 1]}};
+                    access.reads.push_back(use);
+                    access.resources.images.push_back(
+                        {input.image, view.range, FrameImageUseKind::INPUT_ATTACHMENT, FrameAccessMode::READ, ShaderStageFlagBit::FS});
                 }
 
                 for (const auto &draw : raster.draws) {
@@ -1582,6 +1666,11 @@ namespace sky::aurora {
             return resource.texture.dimension == ShaderTextureDimension::D2 && !resource.texture.multisampled &&
                    resource.texture.scalarType == ShaderScalarType::FLOAT &&
                    (resource.texture.components == 4 || resource.texture.components == 2 || resource.texture.components == 1);
+        case ShaderResourceType::INPUT_ATTACHMENT:
+            return resource.access == ShaderResourceAccess::READ_ONLY && resource.texture.dimension == ShaderTextureDimension::D2 &&
+                   !resource.texture.arrayed && resource.texture.scalarType == ShaderScalarType::FLOAT &&
+                   (resource.texture.components == 4 || resource.texture.components == 2 || resource.texture.components == 1) &&
+                   resource.inputAttachmentIndex < MAX_COLOR_ATTACHMENTS && resource.stages == ShaderStageFlags(ShaderStageFlagBit::FS);
         default: return false;
         }
     }
@@ -1602,17 +1691,20 @@ namespace sky::aurora {
                         if (binding.kind != FrameBufferBindingKind::UNIFORM && binding.kind != FrameBufferBindingKind::STORAGE)
                             return Invalid("Raster buffer group requires an explicit descriptor kind");
                     for (const auto &binding : use.group->GetData().images)
-                        if (binding.kind != FrameImageBindingKind::SAMPLED)
-                            return Invalid("Raster image group requires a sampled descriptor");
+                        if (binding.kind != FrameImageBindingKind::SAMPLED && binding.kind != FrameImageBindingKind::INPUT_ATTACHMENT)
+                            return Invalid("Raster image group requires a sampled or input-attachment descriptor");
                 }
             }
             if (!reflection.pushConstants.empty())
                 return FrameError{FrameErrorCode::UNSUPPORTED, "Raster push constants are not implemented"};
-            if (reflection.resources.size() != bindings.uniforms.size() + bindings.storage.size() + bindings.images.size() + bindings.samplers.size())
+            if (reflection.resources.size() !=
+                bindings.uniforms.size() + bindings.storage.size() + bindings.images.size() + bindings.inputAttachments.size() +
+                    bindings.samplers.size())
                 return Invalid("Raster bindings do not match shader reflection");
             const FrameBindingLookup<RasterUniformBinding> uniforms(bindings.uniforms);
             const FrameBindingLookup<RasterUniformBinding> storage(bindings.storage);
             const FrameBindingLookup<RasterImageBinding>   images(bindings.images);
+            const FrameBindingLookup<RasterImageBinding>   inputAttachments(bindings.inputAttachments);
             const FrameBindingLookup<RasterSamplerBinding> samplers(bindings.samplers);
             for (size_t i = 0; i < reflection.resources.size(); ++i) {
                 const auto &resource = reflection.resources[i];
@@ -1625,6 +1717,13 @@ namespace sky::aurora {
                     const auto *binding = images.Find(resource.set, resource.binding);
                     if (!binding || resource.texture.arrayed != (binding->view.type == ImageViewType::VIEW_2D_ARRAY))
                         return Invalid("Missing sampled image binding or shader/view dimension mismatch");
+                    continue;
+                }
+                if (resource.type == ShaderResourceType::INPUT_ATTACHMENT) {
+                    const auto *binding = inputAttachments.Find(resource.set, resource.binding);
+                    if (!binding || binding->view.type != ImageViewType::VIEW_2D || (binding->view.mipCount && binding->view.mipCount != 1) ||
+                        binding->view.layerCount != 1)
+                        return Invalid("Missing or invalid input attachment binding");
                     continue;
                 }
                 if (resource.type == ShaderResourceType::SAMPLER) {

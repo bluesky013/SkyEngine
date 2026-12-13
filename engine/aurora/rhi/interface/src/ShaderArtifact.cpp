@@ -63,6 +63,7 @@ namespace sky::aurora {
             hash.U64(static_cast<uint32_t>(resource.sampler));
             hash.U64(static_cast<uint32_t>(resource.access));
             hash.U64(static_cast<uint32_t>(resource.bufferKind));
+            hash.U64(resource.inputAttachmentIndex);
             if (physical) {
                 hash.U64(resource.elementStride);
                 hash.U64(resource.stages.value);
@@ -121,7 +122,8 @@ namespace sky::aurora {
         {
             return a.name == b.name && a.declarationOwner == b.declarationOwner && a.type == b.type && a.count == b.count &&
                    a.descriptorArray == b.descriptorArray && a.texture == b.texture && a.sampler == b.sampler && a.access == b.access &&
-                   a.bufferKind == b.bufferKind && a.elementStride == b.elementStride;
+                   a.bufferKind == b.bufferKind && a.elementStride == b.elementStride &&
+                   a.inputAttachmentIndex == b.inputAttachmentIndex;
         }
         bool BlocksValid(const std::vector<ShaderBlockLayout> &blocks, std::string &error)
         {
@@ -361,6 +363,7 @@ namespace sky::aurora {
             return false;
         using Key = std::pair<uint32_t, uint32_t>;
         std::map<Key, const ShaderResource *> resources;
+        std::set<uint32_t>                    inputAttachmentSlots;
         for (const auto &resource : reflection.resources) {
             if (resource.name.empty() || !resource.count || !resource.stages || (resource.stages & reflection.stages) != resource.stages ||
                 !resources.emplace(Key{resource.set, resource.binding}, &resource).second || resource.access == ShaderResourceAccess::UNKNOWN)
@@ -370,6 +373,15 @@ namespace sky::aurora {
                     (resource.bufferKind == ShaderBufferKind::RAW && resource.elementStride != 0) ||
                     (resource.bufferKind == ShaderBufferKind::STRUCTURED && (!resource.elementStride || resource.elementStride % 4)))
                     return Fail(error, "Unsupported storage buffer shape or stride");
+            }
+            if (resource.type == ShaderResourceType::INPUT_ATTACHMENT) {
+                if (resource.descriptorArray || resource.count != 1 || resource.access != ShaderResourceAccess::READ_ONLY ||
+                    resource.texture.dimension != ShaderTextureDimension::D2 || resource.texture.arrayed ||
+                    resource.inputAttachmentIndex >= MAX_COLOR_ATTACHMENTS || resource.stages != ShaderStageFlags(ShaderStageFlagBit::FS) ||
+                    !inputAttachmentSlots.insert(resource.inputAttachmentIndex).second)
+                    return Fail(error, "Invalid or duplicate input attachment resource metadata");
+            } else if (resource.inputAttachmentIndex != UINT32_MAX) {
+                return Fail(error, "Non-input-attachment resource cannot declare inputAttachmentIndex");
             }
         }
         std::set<std::tuple<uint32_t, uint32_t, ShaderStageFlagBit>>                                                         logicalStages;
@@ -384,22 +396,27 @@ namespace sky::aurora {
             const bool  uniform  = resource.type == ShaderResourceType::UNIFORM_BUFFER || resource.type == ShaderResourceType::UNIFORM_BUFFER_DYNAMIC;
             const bool  buffer =
                 uniform || resource.type == ShaderResourceType::STORAGE_BUFFER || resource.type == ShaderResourceType::STORAGE_BUFFER_DYNAMIC;
-            const auto metalCategory = buffer                                         ? ShaderNativeCategory::METAL_BUFFER
-                                       : resource.type == ShaderResourceType::SAMPLER ? ShaderNativeCategory::METAL_SAMPLER
-                                                                                      : ShaderNativeCategory::METAL_TEXTURE;
+            const auto metalCategory = buffer                                                   ? ShaderNativeCategory::METAL_BUFFER
+                                       : resource.type == ShaderResourceType::SAMPLER           ? ShaderNativeCategory::METAL_SAMPLER
+                                       : resource.type == ShaderResourceType::INPUT_ATTACHMENT  ? ShaderNativeCategory::METAL_COLOR_ATTACHMENT
+                                                                                                : ShaderNativeCategory::METAL_TEXTURE;
             const auto d3dCategory   = uniform                                        ? ShaderNativeCategory::CBV
                                        : resource.type == ShaderResourceType::SAMPLER ? ShaderNativeCategory::SAMPLER
                                        : resource.type == ShaderResourceType::STORAGE_IMAGE || resource.access == ShaderResourceAccess::READ_WRITE
                                            ? ShaderNativeCategory::UAV
                                            : ShaderNativeCategory::SRV;
             if ((reflection.bindingModel == ShaderBindingModel::VULKAN_DESCRIPTORS && binding.category != ShaderNativeCategory::DESCRIPTOR) ||
-                (reflection.bindingModel == ShaderBindingModel::D3D12_REGISTERS && binding.category != d3dCategory) ||
-                (reflection.bindingModel == ShaderBindingModel::METAL_DIRECT_ARGUMENTS && (binding.category != metalCategory || binding.space)))
+                (reflection.bindingModel == ShaderBindingModel::D3D12_REGISTERS &&
+                 (resource.type == ShaderResourceType::INPUT_ATTACHMENT || binding.category != d3dCategory)) ||
+                (reflection.bindingModel == ShaderBindingModel::METAL_DIRECT_ARGUMENTS &&
+                 (binding.category != metalCategory || binding.space ||
+                  (resource.type == ShaderResourceType::INPUT_ATTACHMENT &&
+                   (resource.texture.multisampled || binding.index != resource.inputAttachmentIndex)))))
                 return Fail(error, "Native resource category is incompatible with its target semantic type");
             if (reflection.bindingModel == ShaderBindingModel::METAL_DIRECT_ARGUMENTS &&
                 (found->second->descriptorArray || binding.count != 1 ||
                  (binding.category != ShaderNativeCategory::METAL_BUFFER && binding.category != ShaderNativeCategory::METAL_TEXTURE &&
-                  binding.category != ShaderNativeCategory::METAL_SAMPLER)))
+                  binding.category != ShaderNativeCategory::METAL_SAMPLER && binding.category != ShaderNativeCategory::METAL_COLOR_ATTACHMENT)))
                 return Fail(error, "Unsupported Metal binding model");
             const uint32_t addressCount = binding.category == ShaderNativeCategory::DESCRIPTOR ? 1 : binding.count;
             auto          &ranges       = slots[{binding.stage, binding.category, binding.space}];
@@ -440,7 +457,7 @@ namespace sky::aurora {
                 baseType(resource->type) != baseType(declaration->type) || resource->count != declaration->count ||
                 resource->descriptorArray != declaration->descriptorArray || resource->texture != declaration->texture ||
                 resource->sampler != declaration->sampler || resource->access != declaration->access ||
-                resource->bufferKind != declaration->bufferKind)
+                resource->bufferKind != declaration->bufferKind || resource->inputAttachmentIndex != declaration->inputAttachmentIndex)
                 return Fail(error, "Active resource differs from its logical declaration");
         }
         for (const auto &push : reflection.pushConstants)

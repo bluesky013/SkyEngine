@@ -161,6 +161,10 @@ namespace sky::aurora {
         // dynamic rendering (Vulkan 1.3+)
         PFN_vkCmdBeginRendering   vkCmdBeginRendering   = nullptr;
         PFN_vkCmdEndRendering     vkCmdEndRendering     = nullptr;
+#ifdef VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME
+        PFN_vkCmdSetRenderingAttachmentLocationsKHR    vkCmdSetRenderingAttachmentLocations    = nullptr;
+        PFN_vkCmdSetRenderingInputAttachmentIndicesKHR vkCmdSetRenderingInputAttachmentIndices = nullptr;
+#endif
         PFN_vkCreateRenderPass2   vkCreateRenderPass2   = nullptr;
         PFN_vkDestroyRenderPass   vkDestroyRenderPass   = nullptr;
         PFN_vkCreateFramebuffer   vkCreateFramebuffer   = nullptr;
@@ -218,6 +222,7 @@ namespace sky::aurora {
                              VulkanDeviceFunctions  &fn,
                              uint32_t                apiVersion,
                              bool                    dynamicRendering,
-                             bool                    renderPass2);
+                             bool                    renderPass2,
+                             bool                    dynamicRenderingLocalRead = false);
 
 } // namespace sky::aurora

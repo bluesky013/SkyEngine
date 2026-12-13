@@ -13,6 +13,7 @@ namespace sky::aurora {
         std::vector<RasterUniformBinding> uniforms;
         std::vector<RasterUniformBinding> storage;
         std::vector<RasterImageBinding>   images;
+        std::vector<RasterImageBinding>   inputAttachments;
         std::vector<RasterSamplerBinding> samplers;
     };
     struct ComputeBindingDraft {

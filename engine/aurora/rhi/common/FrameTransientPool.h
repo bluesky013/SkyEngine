@@ -24,6 +24,8 @@ namespace sky::aurora {
         // Cross-descriptor physical heap aliasing metadata (indexed by logical resource index; UINT32_MAX if standalone/imported).
         std::vector<uint32_t>            bufferHeapIndex, imageHeapIndex;
         std::vector<uint8_t>             bufferHeapAliased, imageHeapAliased;
+        std::vector<uint8_t>             memorylessImages;
+        std::vector<Image::Descriptor>   effectiveImageDescriptors;
         std::vector<HeapAliasDependency> heapAliasDependencies;
         std::vector<CounterPtr<RefObject>> objects;
         std::shared_ptr<const void>        payload;
@@ -58,6 +60,12 @@ namespace sky::aurora {
         uint32_t              heapBlocks         = 0, borrowedHeapBlocks = 0;
         TransientAliasingMode aliasingMode       = TransientAliasingMode::HEAP;
     };
+    struct FrameTransientAcquireHints {
+        std::span<const FrameResourceLifetime> bufferLifetimes;
+        std::span<const FrameResourceLifetime> imageLifetimes;
+        std::span<const uint8_t>               memorylessImages;
+        std::span<const uint8_t>               transientInputAttachmentImages;
+    };
     class FrameTransientPool final {
     public:
         explicit FrameTransientPool(Device &device, FrameTransientPoolLimits limits = {}) : device(device), limits(limits)
@@ -68,7 +76,10 @@ namespace sky::aurora {
         }
         ~FrameTransientPool() { Reset(); }
         // Called only with the matching successful semantic analysis; this allocates backing, not native access plans.
-        std::variant<FrameError, FrameResourceBindings> Acquire(const FrameGraphData &, const FrameGraphAnalysis &, uint64_t deviceEpoch);
+        std::variant<FrameError, FrameResourceBindings> Acquire(const FrameGraphData &,
+                                                                const FrameGraphAnalysis &,
+                                                                uint64_t                          deviceEpoch,
+                                                                const FrameTransientAcquireHints *hints = nullptr);
         FrameTransientPoolStats                         GetStats() const;
         bool                                            SetAliasingMode(TransientAliasingMode mode) noexcept;
         TransientAliasingMode                           GetAliasingMode() const noexcept;

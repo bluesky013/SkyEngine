@@ -135,6 +135,11 @@ namespace sky::aurora {
         uint32_t              resourceDescriptorsUsed = 0;
         uint32_t              samplerDescriptorsUsed  = 0;
         uint32_t              descriptorSetsUsed      = 0;
+        uint32_t              mergedRenderPasses      = 0;
+        uint32_t              mergedSubpasses         = 0;
+        uint32_t              memorylessImages        = 0;
+        uint64_t              memorylessSavedBytes    = 0;
+        uint32_t              elidedStoreOps          = 0;
     };
 
     struct FrameBusy {};

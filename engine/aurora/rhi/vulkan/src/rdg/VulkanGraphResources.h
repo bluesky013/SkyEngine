@@ -81,16 +81,37 @@ namespace sky::aurora {
         uint32_t                                      profilePass = UINT32_MAX;
         FrameOperationResult Encode(const VulkanDeviceFunctions &, VkCommandBuffer, CommandBuffer &, VkQueryPool = VK_NULL_HANDLE, uint32_t querySlot = UINT32_MAX) const noexcept;
     };
+    struct VulkanInputAttachmentContext {
+        bool                                        dynamicLocalRead   = false;
+        bool                                        depthUsesLocalRead = false;
+        std::array<uint32_t, MAX_COLOR_ATTACHMENTS> generalPhysicalImages{};
+        uint32_t                                    generalCount = 0;
+
+        bool HasGeneral(uint32_t physical) const noexcept
+        {
+            for (uint32_t i = 0; i < generalCount; ++i)
+                if (generalPhysicalImages[i] == physical)
+                    return true;
+            return false;
+        }
+    };
+    struct VulkanDynamicDrawScope {
+        AttachmentFormat           unionFormat;
+        VulkanDynamicLocalReadInfo localRead;
+        uint64_t                   scopeIdentity = 0;
+    };
     class VulkanGraphResources;
     void EncodeVulkanDraws(const VulkanDeviceFunctions &, VkCommandBuffer, VkExtent2D, std::span<const VulkanDraw>) noexcept;
-    std::variant<FrameError, std::vector<VulkanDraw>> ResolveVulkanDraws(VulkanDevice &,
-                                                                         VulkanDeviceFrameContext &,
-                                                                         const DeviceFrameLease &,
-                                                                         VulkanGraphResources &,
-                                                                         const FrameRasterPass &,
-                                                                         const ResolvedRasterColors &,
-                                                                         VkExtent2D,
-                                                                         const SubpassInfo *);
+    std::variant<FrameError, std::vector<VulkanDraw>> ResolveVulkanDraws(VulkanDevice                       &device,
+                                                                         VulkanDeviceFrameContext           &context,
+                                                                         const DeviceFrameLease             &lease,
+                                                                         VulkanGraphResources               &resources,
+                                                                         const FrameRasterPass              &pass,
+                                                                         const ResolvedRasterColors         &colors,
+                                                                         VkExtent2D                          extent,
+                                                                         const SubpassInfo                  *subpass,
+                                                                         const VulkanDynamicDrawScope       *dynamicScope = nullptr,
+                                                                         const VulkanInputAttachmentContext *inputCtx     = nullptr);
     std::variant<FrameError, VulkanComputeStep>       ResolveVulkanCompute(VulkanDevice &,
                                                                            VulkanDeviceFrameContext &,
                                                                            const DeviceFrameLease &,
@@ -105,7 +126,7 @@ namespace sky::aurora {
         VulkanGraphResources(VulkanDevice &device, const FrameGraphData &data, uint64_t epoch) : epoch(epoch), device(device), data(data)
         {
         }
-        std::optional<FrameError>                    Resolve(const FrameGraphAnalysis &);
+        std::optional<FrameError>                    Resolve(const FrameGraphAnalysis &, const FrameTransientAcquireHints *hints = nullptr);
         std::variant<FrameError, VulkanTransferStep> Copy(const BufferCopyPass &, const FramePassResourceUses &);
         std::variant<FrameError, VulkanTransferStep> Copy(const BufferImageCopyPass &, const FramePassResourceUses &);
         std::variant<FrameError, VulkanCustomStep>   Custom(const FrameCustomPass &, const FramePassResourceUses &);
@@ -119,24 +140,27 @@ namespace sky::aurora {
                         const DeviceFrameLease &,
                         VulkanShader &,
                         const FrameBindingGroups &,
-                        std::optional<uint32_t> readOnlyDepthPhysical = {});
+                        std::optional<uint32_t>             readOnlyDepthPhysical = {},
+                        const VulkanInputAttachmentContext *inputCtx              = nullptr);
         std::variant<FrameError, RasterImageView> ResolveDeclaredView(const FrameImageBinding &, bool storage = false) const;
         // Views are cached inside VulkanImage and kept alive by FrameResourceBindings through GPU retirement.
         std::variant<FrameError, VkImageView> ImageView(uint32_t, const RasterImageView &, VulkanImageViewKey *outKey = nullptr);
         std::variant<FrameError, VkImageView> AttachmentView(GraphImageHandle, const RasterAttachmentView &, VulkanImageViewKey *outKey = nullptr);
+        void        ImageBarrier(uint32_t, VkImageLayout target, VulkanBarriers &, const ImageSubRange &range = {});
         void        ImageBarrier(uint32_t, ImageLayout target, VulkanBarriers &, const ImageSubRange &range = {});
         void        BufferBarrier(uint32_t, CopyBufferState target, VulkanBarriers &, VkPipelineStageFlags2 stages = 0, VkAccessFlags2 access = 0);
         VulkanResourceAccess ActivateAliasedBuffer(uint32_t index, VulkanBarriers &out);
         VulkanResourceAccess ActivateAliasedImage(uint32_t index, VulkanBarriers &out);
         void        Finish(const FrameGraphAnalysis &, VulkanBarriers &);
-        ImageLayout GetImageState(uint32_t index, uint32_t subresource) const
+        VkImageLayout GetImageState(uint32_t index, uint32_t subresource) const
         {
             return imageStates[bindings.imageBacking[index]][subresource];
         }
-        void SetImageState(uint32_t index, uint32_t subresource, ImageLayout state)
+        void SetImageState(uint32_t index, uint32_t subresource, VkImageLayout state)
         {
             imageStates[bindings.imageBacking[index]][subresource] = state;
         }
+        void SetImageState(uint32_t index, uint32_t subresource, ImageLayout state);
         FrameResourceBindings       bindings;
         std::vector<VulkanBuffer *> buffers;
         std::vector<VulkanImage *>  images;
@@ -145,8 +169,8 @@ namespace sky::aurora {
         uint64_t                              epoch;
         VulkanDevice                         &device;
         const FrameGraphData                 &data;
-        std::vector<VulkanResourceAccess>     bufferStates;
-        std::vector<std::vector<ImageLayout>> imageStates;
+        std::vector<VulkanResourceAccess>       bufferStates;
+        std::vector<std::vector<VkImageLayout>> imageStates;
         struct AliasPred {
             bool     isImage  = false;
             uint32_t physical = 0;
@@ -154,14 +178,17 @@ namespace sky::aurora {
         std::vector<std::vector<AliasPred>> aliasBufferPreds, aliasImagePreds;
         std::vector<uint8_t>                aliasBufferActivated, aliasImageActivated;
         struct BindingGroupKey {
-            const FrameBindingGroup *group         = nullptr;
-            uint32_t                 depthOverride = UINT32_MAX;
+            const FrameBindingGroup *group          = nullptr;
+            uint32_t                 depthOverride  = UINT32_MAX;
+            uint64_t                 inputLayoutKey = 0;
         };
         struct BindingGroupKeyLess {
             bool operator()(const BindingGroupKey &a, const BindingGroupKey &b) const noexcept
             {
                 if (a.depthOverride != b.depthOverride)
                     return a.depthOverride < b.depthOverride;
+                if (a.inputLayoutKey != b.inputLayoutKey)
+                    return a.inputLayoutKey < b.inputLayoutKey;
                 return FrameBindingGroupLess{}(a.group, b.group);
             }
         };

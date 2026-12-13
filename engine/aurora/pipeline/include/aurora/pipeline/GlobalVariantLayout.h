@@ -17,6 +17,7 @@ namespace sky {
 namespace sky::aurora {
 
     class ShaderFileSystem;
+    struct DeviceCapability;
 
     class GlobalVariantLayout {
     public:
@@ -65,5 +66,9 @@ namespace sky::aurora {
         // dump pipeline bits + per-shader bits of a composed key
         std::string ToString(const ShaderVariantKey &key, const ShaderVariantSchema &perShaderSchema) const;
     };
+
+    // Populates AURORA_TILE_LOCAL_READ and AURORA_TILE_DEPTH_LOCAL_READ pipeline variant entries
+    // from DeviceCapability without backend branching in callers.
+    void AppendTileLocalReadVariants(const DeviceCapability &caps, const GlobalVariantLayout &layout, ShaderVariant &pipelineValues);
 
 } // namespace sky::aurora

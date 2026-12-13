@@ -18,6 +18,17 @@ namespace sky::aurora {
         {
             return type == ShaderResourceType::UNIFORM_BUFFER_DYNAMIC ? ShaderResourceType::UNIFORM_BUFFER : type;
         }
+        bool IsDualModeFetchCompatible(const ShaderResource &actual, const ShaderResource &declared) noexcept
+        {
+            const bool dualTypes =
+                (actual.type == ShaderResourceType::INPUT_ATTACHMENT && declared.type == ShaderResourceType::SAMPLED_IMAGE) ||
+                (actual.type == ShaderResourceType::SAMPLED_IMAGE && declared.type == ShaderResourceType::INPUT_ATTACHMENT);
+            if (!dualTypes)
+                return false;
+            return actual.texture.dimension == ShaderTextureDimension::D2 && declared.texture.dimension == ShaderTextureDimension::D2 &&
+                   !actual.texture.arrayed && !declared.texture.arrayed && actual.texture.scalarType == ShaderScalarType::FLOAT &&
+                   declared.texture.scalarType == ShaderScalarType::FLOAT;
+        }
         const ShaderBlockLayout *Block(const ShaderReflection &reflection, uint32_t set, uint32_t binding)
         {
             const auto it = std::find_if(reflection.blocks.begin(), reflection.blocks.end(),
@@ -87,6 +98,15 @@ namespace sky::aurora {
         namedImages.push_back({name, image, view});
         return FrameOperationComplete{};
     }
+    FrameOperationResult PassResourceBindings::Fetch(Name name, GraphImageHandle image, RasterAttachmentView view)
+    {
+        if (failure)
+            return *failure;
+        if (name.Empty() || !image.graph || image.index == UINT32_MAX)
+            return Fail(Invalid("Attachment fetch requires an exact graph image"));
+        namedFetches.push_back({name, image, view});
+        return FrameOperationComplete{};
+    }
     FrameOperationResult PassResourceBindings::Sampler(Name name, SamplerPtr sampler)
     {
         if (failure)
@@ -107,13 +127,17 @@ namespace sky::aurora {
         };
         const auto matches  = [&](const auto &value) { return value.set == set && value.binding == binding; };
         const auto declared = std::find_if(schema.resources.begin(), schema.resources.end(), matches);
-        if (declared == schema.resources.end() || BaseType(declared->type) != BaseType(type))
+        const bool dualFetch = declared != schema.resources.end() &&
+                               ((declared->type == ShaderResourceType::INPUT_ATTACHMENT && type == ShaderResourceType::SAMPLED_IMAGE) ||
+                                (declared->type == ShaderResourceType::SAMPLED_IMAGE && type == ShaderResourceType::INPUT_ATTACHMENT));
+        if (declared == schema.resources.end() || (BaseType(declared->type) != BaseType(type) && !dualFetch))
             return fail(Invalid("Binding slot does not match its shared declaration"));
         if (declared->count != 1 || declared->descriptorArray)
             return fail(FrameError{FrameErrorCode::UNSUPPORTED, "Raster binding arrays are not implemented"});
         if (std::any_of(uniforms.begin(), uniforms.end(), [&](const auto &value) { return matches(value.binding); }) ||
             std::any_of(cpuUniforms.begin(), cpuUniforms.end(), matches) || std::any_of(storage.begin(), storage.end(), matches) ||
-            std::any_of(images.begin(), images.end(), matches) || std::any_of(samplers.begin(), samplers.end(), matches))
+            std::any_of(images.begin(), images.end(), matches) || std::any_of(fetches.begin(), fetches.end(), matches) ||
+            std::any_of(samplers.begin(), samplers.end(), matches))
             return fail(Invalid("Binding slot already has a value"));
         return {};
     }
@@ -147,6 +171,28 @@ namespace sky::aurora {
         return FrameOperationComplete{};
     }
 
+    FrameOperationResult
+    PassResourceBindings::Fetch(ShaderResourceSlot<ShaderResourceType::INPUT_ATTACHMENT> slot, GraphImageHandle image, RasterAttachmentView view)
+    {
+        if (const auto error = Check(slot.set, slot.binding, ShaderResourceType::INPUT_ATTACHMENT))
+            return Fail(*error);
+        if (!image.graph || image.index == UINT32_MAX)
+            return Fail(Invalid("Attachment fetch requires a graph image"));
+        fetches.push_back({slot.set, slot.binding, image, {ImageViewType::VIEW_2D, view.mip, 1, view.layer, 1}});
+        return FrameOperationComplete{};
+    }
+
+    FrameOperationResult
+    PassResourceBindings::Fetch(ShaderResourceSlot<ShaderResourceType::SAMPLED_IMAGE> slot, GraphImageHandle image, RasterAttachmentView view)
+    {
+        if (const auto error = Check(slot.set, slot.binding, ShaderResourceType::INPUT_ATTACHMENT))
+            return Fail(*error);
+        if (!image.graph || image.index == UINT32_MAX)
+            return Fail(Invalid("Attachment fetch requires a graph image"));
+        fetches.push_back({slot.set, slot.binding, image, {ImageViewType::VIEW_2D, view.mip, 1, view.layer, 1}});
+        return FrameOperationComplete{};
+    }
+
     FrameOperationResult PassResourceBindings::Sampler(ShaderResourceSlot<ShaderResourceType::SAMPLER> slot, SamplerPtr sampler)
     {
         if (const auto error = Check(slot.set, slot.binding, ShaderResourceType::SAMPLER))
@@ -176,7 +222,16 @@ namespace sky::aurora {
     FrameOperationResult
     PassResourceBindings::Apply(FrameGraphServices &context, RasterDraw &draw, std::span<const PassResourceBindings *const> groups)
     {
-        return ApplyTransaction(context, draw.shader, kAllSetsMask, groups, draw.groups);
+        return ApplyTransaction(context, draw.shader, kAllSetsMask, groups, draw.groups, nullptr, nullptr);
+    }
+
+    FrameOperationResult PassResourceBindings::Apply(FrameGraphServices                          &context,
+                                                     RasterDraw                                  &draw,
+                                                     std::span<const PassResourceBindings *const> groups,
+                                                     ImageHandleRemap                             remap,
+                                                     const void                                  *remapUser)
+    {
+        return ApplyTransaction(context, draw.shader, kAllSetsMask, groups, draw.groups, remap, remapUser);
     }
 
     FrameOperationResult PassResourceBindings::ApplySets(FrameGraphServices                          &context,
@@ -185,14 +240,16 @@ namespace sky::aurora {
                                                          std::span<const PassResourceBindings *const> groups,
                                                          FrameBindingGroups                          &out)
     {
-        return ApplyTransaction(context, shader, setMask & kAllSetsMask, groups, out);
+        return ApplyTransaction(context, shader, setMask & kAllSetsMask, groups, out, nullptr, nullptr);
     }
 
     FrameOperationResult PassResourceBindings::ApplyTransaction(FrameGraphServices                          &context,
                                                                 const ShaderPtr                             &shaderPtr,
                                                                 uint32_t                                     setMask,
                                                                 std::span<const PassResourceBindings *const> groups,
-                                                                FrameBindingGroups                          &out)
+                                                                FrameBindingGroups                          &out,
+                                                                ImageHandleRemap                             remap,
+                                                                const void                                  *remapUser)
     {
         if (!shaderPtr || !shaderPtr->GetParameterTable().generation)
             return Invalid("Parameter transactions require the linked shader interface");
@@ -251,10 +308,11 @@ namespace sky::aurora {
             const auto *found = findDecl(resource.set, resource.binding);
             if (!found)
                 return Invalid("Shader binding is absent from the pass declarations");
-            const auto &expected = *found->resource;
-            if (BaseType(resource.type) != BaseType(expected.type) || resource.count != expected.count ||
+            const auto &expected   = *found->resource;
+            const bool  dualFetch  = IsDualModeFetchCompatible(resource, expected);
+            if ((!dualFetch && BaseType(resource.type) != BaseType(expected.type)) || resource.count != expected.count ||
                 resource.descriptorArray != expected.descriptorArray ||
-                ((resource.type == ShaderResourceType::SAMPLED_IMAGE || resource.type == ShaderResourceType::STORAGE_IMAGE) &&
+                (!dualFetch && (resource.type == ShaderResourceType::SAMPLED_IMAGE || resource.type == ShaderResourceType::STORAGE_IMAGE) &&
                  resource.texture != expected.texture) ||
                 resource.sampler != expected.sampler || resource.bufferKind != expected.bufferKind ||
                 resource.elementStride != expected.elementStride || resource.access != expected.access)
@@ -443,16 +501,45 @@ namespace sky::aurora {
                 const auto [resource, active] = resourceFor(*group, value.set, value.binding);
                 if (!resource)
                     continue;
+                auto bound = value;
+                if (remap)
+                    bound.image = remap(bound.image, remapUser);
                 if ((namedDataSetMask & (1u << value.set)) != 0u) {
                     auto &update = transaction(value.set);
-                    if (!update.WriteResource(Name(resource->name.c_str()), ShaderResourceType::SAMPLED_IMAGE, add(value)))
+                    if (!update.WriteResource(Name(resource->name.c_str()), ShaderResourceType::SAMPLED_IMAGE, add(bound)))
                         return Invalid(update.GetError().c_str());
                     continue;
                 }
                 if (!claimDirect(value.set, value.binding))
                     return Invalid("Duplicate parameter target or overlapping block and field update");
                 if (active)
-                    directDrafts[value.set].images.push_back(value);
+                    directDrafts[value.set].images.push_back(bound);
+            }
+            for (const auto &value : group->fetches) {
+                if (!setInScope(value.set))
+                    continue;
+                const auto [resource, active] = resourceFor(*group, value.set, value.binding);
+                if (!resource)
+                    continue;
+                if (resource->type != ShaderResourceType::INPUT_ATTACHMENT && resource->type != ShaderResourceType::SAMPLED_IMAGE)
+                    return Invalid("Attachment fetch requires INPUT_ATTACHMENT or SAMPLED_IMAGE reflection");
+                auto bound = value;
+                if (remap)
+                    bound.image = remap(bound.image, remapUser);
+                if ((namedDataSetMask & (1u << value.set)) != 0u) {
+                    auto &update = transaction(value.set);
+                    if (!update.WriteResource(Name(resource->name.c_str()), resource->type, add(bound)))
+                        return Invalid(update.GetError().c_str());
+                    continue;
+                }
+                if (!claimDirect(value.set, value.binding))
+                    return Invalid("Duplicate parameter target or overlapping block and field update");
+                if (active) {
+                    if (resource->type == ShaderResourceType::INPUT_ATTACHMENT)
+                        directDrafts[value.set].inputAttachments.push_back(bound);
+                    else
+                        directDrafts[value.set].images.push_back(bound);
+                }
             }
             for (const auto &value : group->samplers) {
                 if (!setInScope(value.set))
@@ -477,10 +564,11 @@ namespace sky::aurora {
                 const auto *entry = resolve(*group, value.name);
                 if (!entry || !setInScope(entry->set))
                     return Invalid("Named image is outside this provider's shader interface");
+                const GraphImageHandle resolvedImg = remap ? remap(value.image, remapUser) : value.image;
                 if ((namedDataSetMask & (1u << entry->set)) != 0u) {
                     auto &update = transaction(entry->set);
                     if (!update.WriteResource(value.name, ShaderResourceType::SAMPLED_IMAGE,
-                                              add(RasterImageBinding{entry->set, entry->binding, value.image, value.view})))
+                                              add(RasterImageBinding{entry->set, entry->binding, resolvedImg, value.view})))
                         return Invalid(update.GetError().c_str());
                     continue;
                 }
@@ -489,7 +577,32 @@ namespace sky::aurora {
                 if (!claimDirect(entry->set, entry->binding))
                     return Invalid("Duplicate parameter target or overlapping block and field update");
                 if (entry->active)
-                    directDrafts[entry->set].images.push_back({entry->set, entry->binding, value.image, value.view});
+                    directDrafts[entry->set].images.push_back({entry->set, entry->binding, resolvedImg, value.view});
+            }
+            for (const auto &value : group->namedFetches) {
+                const auto *entry = resolve(*group, value.name);
+                if (!entry || !setInScope(entry->set))
+                    return Invalid("Attachment fetch is outside this provider's shader interface");
+                if (entry->kind != ShaderParameterKind::RESOURCE ||
+                    (entry->resourceType != ShaderResourceType::INPUT_ATTACHMENT && entry->resourceType != ShaderResourceType::SAMPLED_IMAGE))
+                    return Invalid("Attachment fetch requires INPUT_ATTACHMENT or SAMPLED_IMAGE reflection");
+                const GraphImageHandle resolvedImg = remap ? remap(value.image, remapUser) : value.image;
+                const RasterImageView  imgView{ImageViewType::VIEW_2D, value.view.mip, 1, value.view.layer, 1};
+                if ((namedDataSetMask & (1u << entry->set)) != 0u) {
+                    auto &update = transaction(entry->set);
+                    if (!update.WriteResource(value.name, entry->resourceType,
+                                              add(RasterImageBinding{entry->set, entry->binding, resolvedImg, imgView})))
+                        return Invalid(update.GetError().c_str());
+                    continue;
+                }
+                if (!claimDirect(entry->set, entry->binding))
+                    return Invalid("Duplicate parameter target or overlapping block and field update");
+                if (entry->active) {
+                    if (entry->resourceType == ShaderResourceType::INPUT_ATTACHMENT)
+                        directDrafts[entry->set].inputAttachments.push_back({entry->set, entry->binding, resolvedImg, imgView});
+                    else
+                        directDrafts[entry->set].images.push_back({entry->set, entry->binding, resolvedImg, imgView});
+                }
             }
             for (const auto &value : group->namedSamplers) {
                 const auto *entry = resolve(*group, value.name);
@@ -531,6 +644,7 @@ namespace sky::aurora {
             const auto &draft = directDrafts[set];
             if (!std::ranges::all_of(draft.uniforms, validBuffer) || !std::ranges::all_of(draft.storage, validBuffer) ||
                 std::ranges::any_of(draft.images, [](const auto &v) { return !v.image.graph || v.image.index == UINT32_MAX; }) ||
+                std::ranges::any_of(draft.inputAttachments, [](const auto &v) { return !v.image.graph || v.image.index == UINT32_MAX; }) ||
                 std::ranges::any_of(draft.samplers, [&](const auto &v) { return !v.sampler || v.sampler->GetDevice() != shader.GetDevice(); }))
                 return Invalid("Parameter resources contain an invalid range, handle or sampler owner");
         }
@@ -568,9 +682,12 @@ namespace sky::aurora {
                             resources.storage.push_back(*buffer);
                         else
                             resources.uniforms.push_back(*buffer);
-                    } else if (const auto *image = std::get_if<RasterImageBinding>(&value))
-                        resources.images.push_back(*image);
-                    else
+                    } else if (const auto *image = std::get_if<RasterImageBinding>(&value)) {
+                        if (resource.type == ShaderResourceType::INPUT_ATTACHMENT)
+                            resources.inputAttachments.push_back(*image);
+                        else
+                            resources.images.push_back(*image);
+                    } else
                         resources.samplers.push_back(std::get<RasterSamplerBinding>(value));
                 }
                 auto materialized = context.MaterializeParameters(shaderPtr, set, transactions[set]->GetState(), std::move(resources));

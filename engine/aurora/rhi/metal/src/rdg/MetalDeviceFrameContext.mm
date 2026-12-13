@@ -84,8 +84,13 @@ namespace sky::aurora {
                 inputs.telemetry.encodeWorkers = 1;
                 inputs.telemetry.encodeTasks   = static_cast<uint32_t>(plan->encoder->steps.size());
                 inputs.telemetry.encodeBatches = 1;
-                inputs.telemetry.psoHits       = gfxPso.hits + cmpPso.hits;
-                inputs.telemetry.psoMisses     = gfxPso.misses + cmpPso.misses;
+                inputs.telemetry.psoHits              = gfxPso.hits + cmpPso.hits;
+                inputs.telemetry.psoMisses            = gfxPso.misses + cmpPso.misses;
+                inputs.telemetry.mergedRenderPasses   = plan->mergedRenderPasses;
+                inputs.telemetry.mergedSubpasses      = plan->mergedSubpasses;
+                inputs.telemetry.memorylessImages     = plan->memorylessImages;
+                inputs.telemetry.memorylessSavedBytes = plan->memorylessSavedBytes;
+                inputs.telemetry.elidedStoreOps       = plan->elidedStoreOps;
             }
             inputs.receipt = {plan->graph, plan->livePasses};
             inputs.payload =

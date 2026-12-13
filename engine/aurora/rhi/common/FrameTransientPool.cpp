@@ -12,10 +12,10 @@
 namespace sky::aurora {
     namespace {
         template <typename Resource, typename Compatible>
-        std::vector<uint32_t> AssignBacking(std::vector<uint32_t>                     used,
-                                            const std::vector<FrameResourceLifetime> &lifetimes,
-                                            const std::vector<Resource>              &resources,
-                                            Compatible                                compatible)
+        std::vector<uint32_t> AssignBacking(std::vector<uint32_t>                    used,
+                                            std::span<const FrameResourceLifetime>   lifetimes,
+                                            const std::vector<Resource>             &resources,
+                                            Compatible                               compatible)
         {
             std::stable_sort(used.begin(), used.end(), [&](uint32_t a, uint32_t b) { return lifetimes[a].first < lifetimes[b].first; });
             std::vector<uint32_t> mapping(lifetimes.size(), UINT32_MAX), last(lifetimes.size()), roots;
@@ -186,7 +186,10 @@ namespace sky::aurora {
     }
 
     std::variant<FrameError, FrameResourceBindings>
-    FrameTransientPool::Acquire(const FrameGraphData &data, const FrameGraphAnalysis &analysis, uint64_t epoch)
+    FrameTransientPool::Acquire(const FrameGraphData             &data,
+                                const FrameGraphAnalysis         &analysis,
+                                uint64_t                          epoch,
+                                const FrameTransientAcquireHints *hints)
     {
         if (!epoch)
             return FrameError{FrameErrorCode::INVALID_ARGUMENT};
@@ -220,15 +223,51 @@ namespace sky::aurora {
         bindings.imageHeapIndex.assign(data.images.size(), UINT32_MAX);
         bindings.bufferHeapAliased.assign(data.buffers.size(), 0);
         bindings.imageHeapAliased.assign(data.images.size(), 0);
+        bindings.memorylessImages.assign(data.images.size(), 0);
+        bindings.effectiveImageDescriptors.resize(data.images.size());
+
+        const auto bufLifetimes = (hints && hints->bufferLifetimes.size() == data.buffers.size())
+                                      ? hints->bufferLifetimes
+                                      : std::span<const FrameResourceLifetime>(analysis.bufferLifetimes);
+        const auto imgLifetimes = (hints && hints->imageLifetimes.size() == data.images.size())
+                                      ? hints->imageLifetimes
+                                      : std::span<const FrameResourceLifetime>(analysis.imageLifetimes);
+        const auto isMemoryless = [&](uint32_t i) {
+            return data.images[i].transient && hints && i < hints->memorylessImages.size() && hints->memorylessImages[i] != 0;
+        };
+        const auto isTransientInput = [&](uint32_t i) {
+            return data.images[i].transient && hints && i < hints->transientInputAttachmentImages.size() &&
+                   hints->transientInputAttachmentImages[i] != 0;
+        };
+        for (uint32_t i = 0; i < data.images.size(); ++i) {
+            auto desc = data.images[i].descriptor;
+            if (data.images[i].transient) {
+                if (isTransientInput(i))
+                    desc.usage |= ImageUsageFlagBit::INPUT_ATTACHMENT;
+                if (isMemoryless(i)) {
+                    bindings.memorylessImages[i] = 1u;
+                    ImageUsageFlags kept         = ImageUsageFlagBit::TRANSIENT;
+                    if (desc.usage.TestBit(ImageUsageFlagBit::RENDER_TARGET))
+                        kept |= ImageUsageFlagBit::RENDER_TARGET;
+                    if (desc.usage.TestBit(ImageUsageFlagBit::DEPTH_STENCIL))
+                        kept |= ImageUsageFlagBit::DEPTH_STENCIL;
+                    if (desc.usage.TestBit(ImageUsageFlagBit::INPUT_ATTACHMENT))
+                        kept |= ImageUsageFlagBit::INPUT_ATTACHMENT;
+                    desc.usage = kept;
+                }
+            }
+            bindings.effectiveImageDescriptors[i] = desc;
+        }
 
         // Layer 1: Same-descriptor object-level reuse for non-overlapping transients.
-        bindings.bufferBacking = AssignBacking(analysis.usedBuffers, analysis.bufferLifetimes, data.buffers, [&](uint32_t a, uint32_t b) {
+        bindings.bufferBacking = AssignBacking(analysis.usedBuffers, bufLifetimes, data.buffers, [&](uint32_t a, uint32_t b) {
             const auto &x = data.buffers[a].transient;
             const auto &y = data.buffers[b].transient;
             return x && y && IsSameBufferStorage(*x, *y);
         });
-        bindings.imageBacking = AssignBacking(analysis.usedImages, analysis.imageLifetimes, data.images, [&](uint32_t a, uint32_t b) {
-            return data.images[a].transient && data.images[b].transient && IsSameImageStorage(data.images[a].descriptor, data.images[b].descriptor);
+        bindings.imageBacking = AssignBacking(analysis.usedImages, imgLifetimes, data.images, [&](uint32_t a, uint32_t b) {
+            return data.images[a].transient && data.images[b].transient &&
+                   IsSameImageStorage(bindings.effectiveImageDescriptors[a], bindings.effectiveImageDescriptors[b]);
         });
 
         // Compute union lifetime hulls for every Layer 1 physical root so Layer 2 never overlaps aliased same-descriptor uses.
@@ -236,13 +275,13 @@ namespace sky::aurora {
         std::vector<FrameResourceLifetime> imageRootLifetimes(data.images.size());
         for (auto index : analysis.usedBuffers) {
             const uint32_t root = bindings.bufferBacking[index];
-            const auto    &lt   = analysis.bufferLifetimes[index];
+            const auto    &lt   = bufLifetimes[index];
             bufferRootLifetimes[root].first = std::min(bufferRootLifetimes[root].first, lt.first);
             bufferRootLifetimes[root].last  = std::max(bufferRootLifetimes[root].last, lt.last);
         }
         for (auto index : analysis.usedImages) {
             const uint32_t root = bindings.imageBacking[index];
-            const auto    &lt   = analysis.imageLifetimes[index];
+            const auto    &lt   = imgLifetimes[index];
             imageRootLifetimes[root].first = std::min(imageRootLifetimes[root].first, lt.first);
             imageRootLifetimes[root].last  = std::max(imageRootLifetimes[root].last, lt.last);
         }
@@ -290,9 +329,9 @@ namespace sky::aurora {
                                  lt.first, lt.last});
             }
             for (auto index : analysis.usedImages) {
-                if (bindings.imageBacking[index] != index || !data.images[index].transient)
+                if (bindings.imageBacking[index] != index || !data.images[index].transient || bindings.memorylessImages[index])
                     continue;
-                const auto &desc = data.images[index].descriptor;
+                const auto &desc = bindings.effectiveImageDescriptors[index];
                 const auto  req  = device.GetTransientImageMemoryRequirements(desc);
                 if (!req.valid || !req.size)
                     continue;
@@ -382,7 +421,7 @@ namespace sky::aurora {
                     auto &blk = *resolvedBlocks[placement.heapIndex];
                     if (placement.isImage) {
                         const uint32_t index = placement.resourceIndex;
-                        auto           desc  = data.images[index].descriptor;
+                        auto           desc  = bindings.effectiveImageDescriptors[index];
                         auto           found = std::find_if(blk.placedImages.begin(), blk.placedImages.end(), [&](const PlacedImageEntry &entry) {
                             return entry.offset == placement.offset && entry.lastUsedTick != tick && entry.nativeStates &&
                                    !entry.nativeStates->empty() && IsSameImageStorage(entry.descriptor, desc);
@@ -527,7 +566,7 @@ namespace sky::aurora {
             }
             if (bindings.images[index])
                 continue;
-            auto       desc  = input.descriptor;
+            auto       desc  = bindings.effectiveImageDescriptors[index];
             const auto found = std::find_if(entries.begin(), entries.end(), [&](const Entry &entry) {
                 return entry.image && entry.epoch == epoch && entry.borrower.expired() && entry.nativeStates && !entry.nativeStates->empty() &&
                        IsSameImageStorage(entry.imageDescriptor, desc);
@@ -540,7 +579,8 @@ namespace sky::aurora {
                 ++stats.reuses;
                 continue;
             }
-            const uint64_t bytes = logicalImageBytes[index];
+            // Memoryless images occupy on-chip tile memory only (0 physical DRAM bytes).
+            const uint64_t bytes = bindings.memorylessImages[index] ? 0ull : logicalImageBytes[index];
             if (bytes > limits.bytes || !MakeRoom(bytes, epoch, retired))
                 return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Transient pool budget exhausted"};
             Entry entry;

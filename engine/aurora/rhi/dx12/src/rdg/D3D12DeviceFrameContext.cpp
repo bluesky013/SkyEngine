@@ -356,6 +356,7 @@ namespace sky::aurora {
             inputs.telemetry.psoHits                 = gfxPso.hits + cmpPso.hits;
             inputs.telemetry.psoMisses               = gfxPso.misses + cmpPso.misses;
             inputs.telemetry.resourceDescriptorsUsed = state->descriptors[slot][D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV].cursor;
+            inputs.telemetry.elidedStoreOps          = batch.plan->elidedStoreOps;
             inputs.telemetry.samplerDescriptorsUsed  = state->descriptors[slot][D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER].cursor;
         }
         auto payload    = std::make_shared<FrameGpuPayload<D3D12FrameEncoder>>(std::move(batch.plan->resources), std::move(batch.plan->encoder));

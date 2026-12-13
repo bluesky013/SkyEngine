@@ -144,9 +144,11 @@ namespace sky::aurora {
         auto       *native     = static_cast<MetalImage *>(image);
         const auto &descriptor = native->GetDescriptor();
         const auto  usage      = storage                                                  ? ImageUsageFlagBit::STORAGE
-                                 : resource->type == ShaderResourceType::INPUT_ATTACHMENT ? ImageUsageFlagBit::INPUT_ATTACHMENT
+                                 : resource->type == ShaderResourceType::INPUT_ATTACHMENT ? ImageUsageFlagBit::RENDER_TARGET
                                                                                           : ImageUsageFlagBit::SAMPLED;
-        if (!descriptor.usage.TestBit(usage) || (storage && layout != ImageLayout::GENERAL) ||
+        const bool  usageOk    = descriptor.usage.TestBit(usage) ||
+                                 (resource->type == ShaderResourceType::INPUT_ATTACHMENT && descriptor.usage.TestBit(ImageUsageFlagBit::INPUT_ATTACHMENT));
+        if (!usageOk || (storage && layout != ImageLayout::GENERAL) ||
             (!storage && layout != ImageLayout::SHADER_READ_ONLY && layout != ImageLayout::DEPTH_STENCIL_READ_ONLY &&
              layout != ImageLayout::GENERAL)) {
             return Fail("Invalid Metal image descriptor usage or layout");

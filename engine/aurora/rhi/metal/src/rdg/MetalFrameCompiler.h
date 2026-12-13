@@ -112,6 +112,11 @@ namespace sky::aurora {
         std::vector<uint32_t>                   livePasses;
         std::vector<ImageContentSnapshot>       finalImageContents;
         std::unique_ptr<MetalFrameEncoder>      encoder;
+        uint32_t                                mergedRenderPasses   = 0;
+        uint32_t                                mergedSubpasses      = 0;
+        uint32_t                                memorylessImages     = 0;
+        uint64_t                                memorylessSavedBytes = 0;
+        uint32_t                                elidedStoreOps       = 0;
     };
     using MetalCompileResult = std::variant<FrameError, FrameNoWork, std::unique_ptr<MetalCompiledFrame>>;
 

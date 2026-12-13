@@ -43,7 +43,7 @@ namespace sky::aurora {
     };
 
     struct ShaderLocalArtifactRecord {
-        static constexpr uint32_t        kFormatVersion = 1;
+        static constexpr uint32_t        kFormatVersion = 2;
         uint64_t                         artifactId     = 0;
         ShaderCacheKey                   key;
         std::vector<ShaderSourceDepHash> depHashes;

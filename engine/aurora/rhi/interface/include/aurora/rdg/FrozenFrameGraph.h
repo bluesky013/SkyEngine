@@ -232,7 +232,7 @@ namespace sky::aurora {
     enum class FrameAccessMode : uint8_t { READ, WRITE, READ_WRITE, END };
     // REFLECTED is valid only for Compute; Custom declares the descriptor kind explicitly.
     enum class FrameBufferBindingKind : uint8_t { REFLECTED, UNIFORM, STORAGE, END };
-    enum class FrameImageBindingKind : uint8_t { REFLECTED, SAMPLED, STORAGE, END };
+    enum class FrameImageBindingKind : uint8_t { REFLECTED, SAMPLED, STORAGE, INPUT_ATTACHMENT, END };
 
     struct FrameGroupBufferBinding {
         uint32_t               binding = 0;
@@ -341,6 +341,14 @@ namespace sky::aurora {
         ClearValue                        clear{0.f, 0.f, 0.f, 1.f};
         RasterAttachmentView              view;
         std::optional<RasterColorResolve> resolve;
+        // Explicit shader SV_Target / Metal [[color(slot)]] index; UINT32_MAX uses dense array order.
+        uint32_t                          slot = UINT32_MAX;
+    };
+    struct RasterInputAttachment {
+        // Matches shader [[vk::input_attachment_index(slot)]] and Metal [[color(slot)]].
+        uint32_t             slot = 0;
+        GraphImageHandle     image;
+        RasterAttachmentView view;
     };
     struct FrameRasterPass {
         // Default color + empty colors declares a depth-only pass; colors and legacy color are mutually exclusive.
@@ -350,20 +358,21 @@ namespace sky::aurora {
         ClearValue                         clear{0.f, 0.f, 0.f, 1.f};
         std::vector<RasterDraw>            draws;
         bool                               sideEffect = false;
-        // Shader reads the loaded color attachment; ordinary LOAD/blending does not request local read.
-        bool                                 colorLocalRead = false;
         std::optional<RasterDepthAttachment> depth;
         RasterAttachmentView                 colorView;
         // Resolve preserves its result even when the multisampled color is discarded.
         std::optional<RasterColorResolve>  colorResolve;
         std::string                        profileLabel;
         std::vector<RasterColorAttachment> colors;
+        // Pixel-local attachment reads; aliasing a writable color attachment expresses Fetch+Append (in-place RMW).
+        std::vector<RasterInputAttachment> inputAttachments;
     };
     struct ResolvedRasterColors {
         std::array<RasterColorAttachment, MAX_COLOR_ATTACHMENTS> attachments{};
         uint32_t                                                 count = 0;
     };
     std::variant<FrameError, ResolvedRasterColors> ResolveColorAttachments(const FrameRasterPass &pass) noexcept;
+    bool                                           HasColorLocalRead(const FrameRasterPass &pass) noexcept;
     struct ClearImagePass {
         GraphImageHandle image;
         ImageSubRange    range{0, 1, 0, 1};
@@ -468,6 +477,7 @@ namespace sky::aurora {
         DEPTH_ATTACHMENT,
         COLOR_RESOLVE,
         DEPTH_RESOLVE,
+        INPUT_ATTACHMENT,
         END
     };
     struct FrameBufferUse {

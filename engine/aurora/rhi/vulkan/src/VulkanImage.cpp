@@ -137,7 +137,13 @@ namespace sky::aurora {
         }
 
         VmaAllocationCreateInfo allocCI = {};
-        allocCI.usage                   = FromMemoryType(desc.memory, desc.usage);
+        if ((desc.usage & ImageUsageFlagBit::TRANSIENT) && desc.memory == MemoryType::GPU_ONLY &&
+            !device.GetCapability().supportsMemoryless) {
+            allocCI.usage = VMA_MEMORY_USAGE_GPU_ONLY;
+            imageCI.usage &= ~VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+        } else {
+            allocCI.usage = FromMemoryType(desc.memory, desc.usage);
+        }
 
         VkResult res = vmaCreateImage(device.GetAllocator(), &imageCI, &allocCI, &image, &allocation, nullptr);
         if (res != VK_SUCCESS) {

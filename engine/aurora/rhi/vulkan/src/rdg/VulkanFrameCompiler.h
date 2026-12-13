@@ -30,6 +30,7 @@ namespace sky::aurora {
         VkSampleCountFlagBits                       samples              = VK_SAMPLE_COUNT_1_BIT;
         uint32_t                                    viewMask             = 0;
         VkFormat                                    depthFormat          = VK_FORMAT_UNDEFINED;
+        uint32_t                                    subpass              = 0;
 
         // The native view borrows this immutable plan's format storage.
         VkCommandBufferInheritanceRenderingInfo GetInfo() const & noexcept
@@ -92,6 +93,11 @@ namespace sky::aurora {
         // Bindings are frozen; fragment nodes are independent. The coordinator joins in encoder order.
         std::vector<VulkanEncodeTask>       encodeTasks;
         std::unique_ptr<VulkanFrameEncoder> encoder;
+        uint32_t                            mergedRenderPasses   = 0;
+        uint32_t                            mergedSubpasses      = 0;
+        uint32_t                            memorylessImages     = 0;
+        uint64_t                            memorylessSavedBytes = 0;
+        uint32_t                            elidedStoreOps       = 0;
     };
     using VulkanCompileResult = std::variant<FrameError, FrameNoWork, std::unique_ptr<VulkanCompiledFrame>>;
 

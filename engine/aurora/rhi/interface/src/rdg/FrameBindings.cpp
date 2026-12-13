@@ -139,7 +139,8 @@ namespace sky::aurora {
     {
         if (!draw.shader)
             return InvalidBindingGroup("Binding groups require a shader layout owner");
-        if (!FitsBindingBudget({draft.uniforms.size(), draft.storage.size(), draft.images.size(), draft.samplers.size()}))
+        if (!FitsBindingBudget({draft.uniforms.size(), draft.storage.size(), draft.images.size() + draft.inputAttachments.size(),
+                                draft.samplers.size()}))
             return InvalidBindingGroup("Binding group declaration budget exceeded");
         ComputeBindingDraft bindings;
         const auto          append = [&](const auto &values, FrameBufferBindingKind kind) {
@@ -167,6 +168,9 @@ namespace sky::aurora {
         append(draft.storage, FrameBufferBindingKind::STORAGE);
         for (const auto &value : draft.images)
             bindings.images.push_back({value.set, value.binding, value.image, value.view, FrameAccessMode::READ, FrameImageBindingKind::SAMPLED});
+        for (const auto &value : draft.inputAttachments)
+            bindings.images.push_back(
+                {value.set, value.binding, value.image, value.view, FrameAccessMode::READ, FrameImageBindingKind::INPUT_ATTACHMENT});
         bindings.samplers = std::move(draft.samplers);
         return FreezeGroups(draw.shader, std::move(bindings), draw.groups);
     }
@@ -214,8 +218,12 @@ namespace sky::aurora {
             auto &values = binding.kind == FrameBufferBindingKind::UNIFORM ? result.uniforms : result.storage;
             values.push_back({binding.set, binding.binding, binding.range, binding.dynamicOffset});
         }
-        for (const auto &binding : bindings.images)
-            result.images.push_back({binding.set, binding.binding, binding.image, binding.view});
+        for (const auto &binding : bindings.images) {
+            if (binding.kind == FrameImageBindingKind::INPUT_ATTACHMENT)
+                result.inputAttachments.push_back({binding.set, binding.binding, binding.image, binding.view});
+            else
+                result.images.push_back({binding.set, binding.binding, binding.image, binding.view});
+        }
         result.samplers = bindings.samplers;
         return result;
     }

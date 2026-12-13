@@ -525,9 +525,11 @@ TEST(FrameRasterAnalysis, DepthOnlyContentsAndSampledScalarContract)
     changedBindings.images[0].view.baseMip = 1;
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(changed, std::move(changedBindings))));
     EXPECT_TRUE(std::holds_alternative<FrameError>(analyze()));
-    data.passes[1]                                           = sample;
-    std::get<FrameRasterPass>(data.passes[0]).colorLocalRead = true;
+    data.passes[1] = sample;
+    // Fetching a writable depth attachment is disallowed.
+    std::get<FrameRasterPass>(data.passes[0]).inputAttachments = {RasterInputAttachment{0, GraphImageHandle{1, 1}, {}}};
     EXPECT_TRUE(std::holds_alternative<FrameError>(analyze()));
+    std::get<FrameRasterPass>(data.passes[0]).inputAttachments.clear();
     data.passes[0] = FrameRasterPass{};
     EXPECT_TRUE(std::holds_alternative<FrameError>(analyze()));
     data.passes[0]                                  = write;

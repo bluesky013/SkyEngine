@@ -20,7 +20,8 @@ namespace sky::aurora {
         std::string error;
         if (!ValidateShaderParameterState(shader, set, state, error))
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, std::move(error)};
-        if (resources.uniforms.size() > 32 || resources.storage.size() > 32 || resources.images.size() > 32 || resources.samplers.size() > 32)
+        if (resources.uniforms.size() > 32 || resources.storage.size() > 32 ||
+            resources.images.size() + resources.inputAttachments.size() > 32 || resources.samplers.size() > 32)
             return invalid("Parameter resource count exceeds the group binding limit");
         ShaderReflection target;
         target.pushConstants = shader.GetReflection().pushConstants;
@@ -39,7 +40,8 @@ namespace sky::aurora {
                     target.blocks.push_back(block);
             }
         const auto wrongSet = [&](const auto &values) { return std::ranges::any_of(values, [&](const auto &value) { return value.set != set; }); };
-        if (wrongSet(resources.uniforms) || wrongSet(resources.storage) || wrongSet(resources.images) || wrongSet(resources.samplers))
+        if (wrongSet(resources.uniforms) || wrongSet(resources.storage) || wrongSet(resources.images) ||
+            wrongSet(resources.inputAttachments) || wrongSet(resources.samplers))
             return invalid("Parameter resources contain another logical set");
         const auto validBuffer = [](const RasterUniformBinding &value) {
             return value.range.buffer.graph && value.range.buffer.index != UINT32_MAX && value.range.size &&
@@ -47,6 +49,7 @@ namespace sky::aurora {
         };
         if (!std::ranges::all_of(resources.uniforms, validBuffer) || !std::ranges::all_of(resources.storage, validBuffer) ||
             std::ranges::any_of(resources.images, [](const auto &value) { return !value.image.graph || value.image.index == UINT32_MAX; }) ||
+            std::ranges::any_of(resources.inputAttachments, [](const auto &value) { return !value.image.graph || value.image.index == UINT32_MAX; }) ||
             std::ranges::any_of(resources.samplers, [&](const auto &value) {
                 return !value.sampler || (shader.GetDevice() && value.sampler->GetDevice() != shader.GetDevice());
             }))
@@ -99,10 +102,12 @@ namespace sky::aurora {
         const auto invalid = [](const char *message) { return FrameError{FrameErrorCode::INVALID_ARGUMENT, message}; };
         if (!shader || set >= MAX_SHADER_SETS)
             return invalid("Binding group requires a shader and valid set");
-        if (resources.uniforms.size() > 32 || resources.storage.size() > 32 || resources.images.size() > 32 || resources.samplers.size() > 32)
+        if (resources.uniforms.size() > 32 || resources.storage.size() > 32 ||
+            resources.images.size() + resources.inputAttachments.size() > 32 || resources.samplers.size() > 32)
             return invalid("Parameter resource count exceeds the group binding limit");
         const auto wrongSet = [&](const auto &values) { return std::ranges::any_of(values, [&](const auto &value) { return value.set != set; }); };
-        if (wrongSet(resources.uniforms) || wrongSet(resources.storage) || wrongSet(resources.images) || wrongSet(resources.samplers))
+        if (wrongSet(resources.uniforms) || wrongSet(resources.storage) || wrongSet(resources.images) ||
+            wrongSet(resources.inputAttachments) || wrongSet(resources.samplers))
             return invalid("Parameter resources contain another logical set");
         const auto validBuffer = [](const RasterUniformBinding &value) {
             return value.range.buffer.graph && value.range.buffer.index != UINT32_MAX && value.range.size &&
@@ -111,6 +116,7 @@ namespace sky::aurora {
         const auto *device = shader->GetDevice();
         if (!std::ranges::all_of(resources.uniforms, validBuffer) || !std::ranges::all_of(resources.storage, validBuffer) ||
             std::ranges::any_of(resources.images, [](const auto &value) { return !value.image.graph || value.image.index == UINT32_MAX; }) ||
+            std::ranges::any_of(resources.inputAttachments, [](const auto &value) { return !value.image.graph || value.image.index == UINT32_MAX; }) ||
             std::ranges::any_of(resources.samplers, [&](const auto &value) { return !value.sampler || (device && value.sampler->GetDevice() != device); }))
             return invalid("Parameter resources contain an invalid range, handle or sampler owner");
         RasterDraw staged;

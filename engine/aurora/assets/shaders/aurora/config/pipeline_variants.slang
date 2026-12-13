@@ -5,6 +5,8 @@
 // ===== @variant =====
 // @reserved 16
 // @source pipeline
-//   SHADOWS : bool = 0
-//   IBL     : bool = 0
+//   SHADOWS                      : bool = 0
+//   IBL                          : bool = 0
+//   AURORA_TILE_LOCAL_READ       : bool = 0
+//   AURORA_TILE_DEPTH_LOCAL_READ : bool = 0
 // ===================

@@ -37,7 +37,7 @@ namespace sky::aurora {
 
     inline bool IsMetalTextureResource(ShaderResourceType type)
     {
-        return type == ShaderResourceType::SAMPLED_IMAGE || type == ShaderResourceType::STORAGE_IMAGE || type == ShaderResourceType::INPUT_ATTACHMENT;
+        return type == ShaderResourceType::SAMPLED_IMAGE || type == ShaderResourceType::STORAGE_IMAGE;
     }
 
     inline bool BuildMetalMSLBindingPlan(const ShaderReflection &reflection, MetalMSLBindingPlan &out, std::string &error)
@@ -55,6 +55,7 @@ namespace sky::aurora {
         }
         const ShaderStageFlagBit                    stages[] = {ShaderStageFlagBit::VS, ShaderStageFlagBit::FS, ShaderStageFlagBit::CS};
         std::array<std::unordered_set<uint32_t>, 3> usedBuffers, usedTextures, usedSamplers;
+        std::unordered_set<uint32_t>                usedColorAttachments;
         for (const auto &resource : reflection.resources) {
             const auto foundSet = plan.sets.find(resource.set);
             if (foundSet == plan.sets.end()) {
@@ -68,6 +69,20 @@ namespace sky::aurora {
             for (uint32_t stageIndex = 0; stageIndex < 3; ++stageIndex) {
                 if (!(resource.stages & stages[stageIndex]))
                     continue;
+                if (resource.type == ShaderResourceType::INPUT_ATTACHMENT) {
+                    const ShaderNativeBinding *native = nullptr;
+                    for (const auto &binding : reflection.nativeBindings) {
+                        if (binding.set == resource.set && binding.binding == resource.binding && binding.stage == stages[stageIndex])
+                            native = &binding;
+                    }
+                    if (stageIndex != 1 || !native || native->category != ShaderNativeCategory::METAL_COLOR_ATTACHMENT ||
+                        native->index != resource.inputAttachmentIndex || native->index >= MAX_COLOR_ATTACHMENTS ||
+                        !usedColorAttachments.insert(native->index).second) {
+                        error = "Invalid Metal programmable-blending input attachment slot";
+                        return false;
+                    }
+                    continue;
+                }
                 auto &stageSlots  = setPlan.stages[stageIndex];
                 auto &stageExtent = plan.stages[stageIndex];
                 auto *slots       = IsMetalBufferResource(resource.type)           ? &stageSlots.buffer

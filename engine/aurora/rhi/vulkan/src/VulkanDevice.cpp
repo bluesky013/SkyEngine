@@ -120,13 +120,23 @@ namespace sky::aurora {
                                                    deviceFn.vkGetImageMemoryRequirements != nullptr && deviceFn.vkCreateBuffer != nullptr &&
                                                    deviceFn.vkDestroyBuffer != nullptr && deviceFn.vkGetBufferMemoryRequirements != nullptr;
 
-        capability.isUMA = false;
+        capability.isUMA                             = false;
+        capability.supportsMemoryless                = false;
+        capability.supportsDynamicRenderingLocalRead = dynamicRenderingLocalRead;
+        const bool tileLocalRead                     = (!dynamicRenderingEnabled && renderPass2) || dynamicRenderingLocalRead;
+        capability.supportsTileLocalRead             = tileLocalRead;
+        capability.supportsDepthTileLocalRead        = tileLocalRead;
+        capability.tileLocalReadRequiresAlignedSlots = false;
+        feature.framebufferFetch                     = tileLocalRead;
+        feature.frameBufferFetchDS                   = tileLocalRead;
         for (uint32_t i = 0; i < memoryProperties.memoryTypeCount; ++i) {
             const auto flags = memoryProperties.memoryTypes[i].propertyFlags;
             if ((flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
                 (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
                 capability.isUMA = true;
-                break;
+            }
+            if (flags & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) {
+                capability.supportsMemoryless = true;
             }
         }
 
@@ -175,6 +185,7 @@ namespace sky::aurora {
         gpuFeatures               = negotiated.enabledCore;
         dynamicRenderingSupported = negotiated.dynamicRenderingSupported;
         dynamicRenderingEnabled   = negotiated.dynamicRendering;
+        dynamicRenderingLocalRead = negotiated.dynamicRenderingLocalRead;
         renderPass2               = negotiated.renderPass2;
         storeOpNone               = negotiated.storeOpNone;
         enabledExtensions         = negotiated.extensions;
@@ -267,6 +278,11 @@ namespace sky::aurora {
         LOG_I(TAG, "enabled rendering paths: dynamic=%u render-pass2=%u", dynamicRenderingEnabled, renderPass2);
 
         if (swapchainMaintenance) {
+#ifdef VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME
+            if (dynamicRenderingLocalRead)
+                negotiated.localRead.pNext = &maintenance;
+            else
+#endif
             if (dynamicRenderingEnabled)
                 negotiated.rendering.pNext = &maintenance;
             else
@@ -289,7 +305,8 @@ namespace sky::aurora {
         }
 
         // Load device-level function pointers
-        LoadDeviceFunctions(instFn.vkGetDeviceProcAddr, device, deviceFn, gpuProperties.properties.apiVersion, dynamicRenderingEnabled, renderPass2);
+        LoadDeviceFunctions(instFn.vkGetDeviceProcAddr, device, deviceFn, gpuProperties.properties.apiVersion, dynamicRenderingEnabled,
+                            renderPass2, dynamicRenderingLocalRead);
         if (!HasVulkanRequiredFunctions(deviceFn, false, renderPass2)) {
             LOG_E(TAG, "enabled Vulkan features have missing device commands");
             return false;
@@ -301,10 +318,18 @@ namespace sky::aurora {
                 return false;
             }
             LOG_W(TAG, "dynamic rendering entry points are unavailable; using render passes");
-            dynamicRenderingEnabled = false;
+            dynamicRenderingEnabled   = false;
+            dynamicRenderingLocalRead = false;
         }
-        LOG_I(TAG, "dynamic rendering: requested=%s supported=%s enabled=%s", dynamicRenderingRequested ? "yes" : "no",
-              dynamicRenderingSupported ? "yes" : "no", dynamicRenderingEnabled ? "yes" : "no");
+#ifdef VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME
+        if (dynamicRenderingLocalRead &&
+            (!deviceFn.vkCmdSetRenderingAttachmentLocations || !deviceFn.vkCmdSetRenderingInputAttachmentIndices)) {
+            LOG_W(TAG, "dynamic rendering local read entry points are unavailable; disabling local read");
+            dynamicRenderingLocalRead = false;
+        }
+#endif
+        LOG_I(TAG, "dynamic rendering: requested=%s supported=%s enabled=%s localRead=%s", dynamicRenderingRequested ? "yes" : "no",
+              dynamicRenderingSupported ? "yes" : "no", dynamicRenderingEnabled ? "yes" : "no", dynamicRenderingLocalRead ? "yes" : "no");
 
         // retrieve queues
         VkQueue graphicsQueue = VK_NULL_HANDLE;

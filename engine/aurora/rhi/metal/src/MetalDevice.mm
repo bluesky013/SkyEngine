@@ -164,7 +164,16 @@ namespace sky::aurora {
             // object/mesh pipeline requires Apple7 (A15) / Mac2 class GPUs
             feature.meshShader = [mtlDevice supportsFamily:MTLGPUFamilyApple7] || [mtlDevice supportsFamily:MTLGPUFamilyMac2];
             // framebuffer fetch (programmable blending input) is an Apple-GPU feature
-            feature.framebufferFetch = [mtlDevice supportsFamily:MTLGPUFamilyApple1];
+            feature.framebufferFetch                     = [mtlDevice supportsFamily:MTLGPUFamilyApple1];
+            capability.supportsMemoryless                = feature.framebufferFetch;
+            capability.supportsTileLocalRead             = feature.framebufferFetch;
+            capability.supportsDepthTileLocalRead        = false;
+            capability.tileLocalReadRequiresAlignedSlots = true;
+            if (feature.framebufferFetch) {
+                capability.maxTileColorBytesPerPixel = [mtlDevice supportsFamily:MTLGPUFamilyApple4] ? 64u : 32u;
+            } else {
+                capability.maxTileColorBytesPerPixel = 0u;
+            }
             // MTLDraw*IndirectArguments carry baseInstance
             feature.firstInstanceIndirect = true;
             // Metal loops the requested count through indirect encoders.

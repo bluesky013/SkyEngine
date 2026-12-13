@@ -5,6 +5,7 @@
 
 #include <aurora/pipeline/GlobalVariantLayout.h>
 
+#include <aurora/rhi/Device.h>
 #include <aurora/shader/ShaderCacheStore.h>
 #include <aurora/shader/ShaderFileSystem.h>
 #include <aurora/shader/ShaderHash.h>
@@ -120,6 +121,25 @@ namespace sky::aurora {
         }
         s += per;
         return s;
+    }
+
+    void AppendTileLocalReadVariants(const DeviceCapability &caps, const GlobalVariantLayout &layout, ShaderVariant &pipelineValues)
+    {
+        auto setKey = [&](Name key, uint32_t value) {
+            const auto *entry = layout.Find(key);
+            if (!entry)
+                return;
+            for (auto &existing : pipelineValues.entries) {
+                if (existing.key == key) {
+                    existing.value = value;
+                    return;
+                }
+            }
+            if (value != entry->defaultValue)
+                pipelineValues.entries.push_back({key, value, entry->type});
+        };
+        setKey(Name("AURORA_TILE_LOCAL_READ"), caps.supportsTileLocalRead ? 1u : 0u);
+        setKey(Name("AURORA_TILE_DEPTH_LOCAL_READ"), caps.supportsDepthTileLocalRead ? 1u : 0u);
     }
 
 } // namespace sky::aurora

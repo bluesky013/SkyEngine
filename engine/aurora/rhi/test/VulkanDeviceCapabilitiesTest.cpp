@@ -18,6 +18,7 @@ namespace {
         bool                         timeline        = true;
         bool                         synchronization = true;
         bool                         rendering       = true;
+        bool                         localRead       = true;
         bool                         maintenance     = true;
         bool                         multiDrawIndirect     = true;
         bool                         firstInstanceIndirect = true;
@@ -53,6 +54,12 @@ namespace {
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES:
                 static_cast<VkPhysicalDeviceDynamicRenderingFeatures *>(static_cast<void *>(entry))->dynamicRendering = features->rendering;
                 break;
+#ifdef VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR:
+                static_cast<VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR *>(static_cast<void *>(entry))->dynamicRenderingLocalRead =
+                    features->localRead;
+                break;
+#endif
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT:
                 static_cast<VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT *>(static_cast<void *>(entry))->swapchainMaintenance1 =
                     features->maintenance;
@@ -344,4 +351,46 @@ TEST_F(VulkanDeviceCapabilityTest, StoreOpNoneUsesCore13DynamicRenderingOrExtens
                   (std::set<std::string>{VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME, VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME}));
     }
 }
+
+#ifdef VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME
+TEST_F(VulkanDeviceCapabilityTest, DynamicRenderingLocalReadNegotiatesExtensionAndLoadsCommands)
+{
+    {
+        const auto              extensions = Extensions({VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME});
+        VulkanDeviceNegotiation negotiated;
+        ASSERT_EQ(NegotiateVulkanDevice(QueryFeatures, VK_NULL_HANDLE, VK_API_VERSION_1_3, extensions, negotiated), nullptr);
+        EXPECT_TRUE(negotiated.dynamicRendering);
+        EXPECT_TRUE(negotiated.dynamicRenderingLocalRead);
+        EXPECT_EQ(negotiated.rendering.pNext, &negotiated.localRead);
+        EXPECT_EQ(EnabledExtensions(negotiated), (std::set<std::string>{VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME}));
+
+        VulkanDeviceFunctions fn;
+        LoadVulkanPromotedFunctions(QueryFunction, VK_NULL_HANDLE, VK_API_VERSION_1_3, true, true, fn, true);
+        EXPECT_NE(fn.vkCmdSetRenderingAttachmentLocations, nullptr);
+        EXPECT_NE(fn.vkCmdSetRenderingInputAttachmentIndices, nullptr);
+        EXPECT_EQ(std::count(functionProbe.requested.begin(), functionProbe.requested.end(), "vkCmdSetRenderingAttachmentLocationsKHR"), 1);
+        EXPECT_EQ(std::count(functionProbe.requested.begin(), functionProbe.requested.end(), "vkCmdSetRenderingInputAttachmentIndicesKHR"), 1);
+    }
+    {
+        featureProbe.localRead             = false;
+        const auto              extensions = Extensions({VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME});
+        VulkanDeviceNegotiation negotiated;
+        ASSERT_EQ(NegotiateVulkanDevice(QueryFeatures, VK_NULL_HANDLE, VK_API_VERSION_1_3, extensions, negotiated), nullptr);
+        EXPECT_TRUE(negotiated.dynamicRendering);
+        EXPECT_FALSE(negotiated.dynamicRenderingLocalRead);
+        EXPECT_EQ(negotiated.rendering.pNext, nullptr);
+        EXPECT_TRUE(negotiated.extensions.empty());
+    }
+    {
+        featureProbe.localRead             = true;
+        const auto              extensions = Extensions({VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME});
+        VulkanDeviceNegotiation negotiated;
+        ASSERT_EQ(NegotiateVulkanDevice(QueryFeatures, VK_NULL_HANDLE, VK_API_VERSION_1_3, extensions, negotiated, {false}), nullptr);
+        EXPECT_FALSE(negotiated.dynamicRendering);
+        EXPECT_FALSE(negotiated.dynamicRenderingLocalRead);
+        EXPECT_EQ(negotiated.synchronization.pNext, nullptr);
+        EXPECT_TRUE(negotiated.extensions.empty());
+    }
+}
+#endif
 #endif

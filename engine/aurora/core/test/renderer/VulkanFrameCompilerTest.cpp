@@ -84,7 +84,11 @@ namespace {
         static void VKAPI_PTR Barrier(VkCommandBuffer command, const VkDependencyInfo *info)
         {
             EXPECT_EQ(std::this_thread::get_id(), active->coordinator);
-            EXPECT_FALSE(active->insideScope);
+            if (active->insideScope) {
+                EXPECT_TRUE(info->dependencyFlags & VK_DEPENDENCY_BY_REGION_BIT);
+                EXPECT_EQ(info->bufferMemoryBarrierCount, 0u);
+                EXPECT_EQ(info->imageMemoryBarrierCount, 0u);
+            }
             for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
                 const auto &barrier = info->pBufferMemoryBarriers[i];
                 if ((barrier.dstAccessMask & VK_ACCESS_2_SHADER_STORAGE_READ_BIT) &&
@@ -132,7 +136,7 @@ namespace {
             active->subpassCounts.push_back(info->subpassCount);
             active->scopeLoads.push_back(info->pAttachments[0].loadOp);
             active->scopeStores.push_back(info->pAttachments[0].storeOp);
-            EXPECT_EQ(info->dependencyCount, info->subpassCount + 1);
+            EXPECT_GE(info->dependencyCount, info->subpassCount + 1);
             for (uint32_t i = 1; i < info->subpassCount; ++i) {
                 const auto &dependency = info->pDependencies[i];
                 EXPECT_EQ(dependency.srcSubpass, i - 1);
@@ -1871,6 +1875,7 @@ TEST_P(VulkanFrameCompilerFixture, CompatiblePassesFuseAndMatchSplitReference)
 {
     std::array<std::array<uint8_t, 256>, 2> pixels{};
     const bool                              renderPass = !device->IsDynamicRenderingEnabled();
+    const bool                              canMerge   = renderPass || device->HasDynamicRenderingLocalRead();
     for (uint32_t split = 0; split < 2; ++split) {
         NativeProbe       probe(*device);
         FrameGraphBuilder builder;
@@ -1898,7 +1903,7 @@ TEST_P(VulkanFrameCompilerFixture, CompatiblePassesFuseAndMatchSplitReference)
             for (uint32_t i = 0; i < 3; ++i) {
                 const auto &pass = plan.rasterPasses[i];
                 EXPECT_EQ(pass.logicalPass, split ? i * 2 : i);
-                EXPECT_EQ(pass.nativeScope, renderPass && !split ? 0 : split ? i * 2 : i);
+                EXPECT_EQ(pass.nativeScope, canMerge && !split ? 0 : split ? i * 2 : i);
                 if (renderPass) {
                     ASSERT_TRUE(std::holds_alternative<VulkanRenderPassInheritance>(pass.inheritance));
                     auto       info  = std::get<VulkanRenderPassInheritance>(pass.inheritance).GetInfo();
@@ -1927,7 +1932,7 @@ TEST_P(VulkanFrameCompilerFixture, CompatiblePassesFuseAndMatchSplitReference)
         std::memcpy(pixels[split].data(), mapped, pixels[split].size());
         buffer->UnMap();
         EXPECT_EQ(probe.renderPassBegins, renderPass ? (split ? 3u : 1u) : 0u);
-        EXPECT_EQ(probe.dynamicBegins, renderPass ? 0u : 3u);
+        EXPECT_EQ(probe.dynamicBegins, renderPass ? 0u : (canMerge && !split ? 1u : 3u));
         EXPECT_EQ(probe.subpassTransitions, renderPass && !split ? 2u : 0u);
         EvictFrameCaches(*device);
         EXPECT_EQ(probe.pipelinesDestroyed, 3u);
@@ -2016,7 +2021,7 @@ TEST_P(VulkanFrameCompilerFixture, DiscardedStoreEndsScopeAndCannotFeedLoad)
         EXPECT_EQ(probe.subpassCounts, std::vector<uint32_t>({2, 1}));
         EXPECT_EQ(probe.scopeStores, std::vector<VkAttachmentStoreOp>({VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_STORE}));
     } else
-        EXPECT_EQ(probe.dynamicBegins, 3u);
+        EXPECT_EQ(probe.dynamicBegins, device->HasDynamicRenderingLocalRead() ? 2u : 3u);
     auto *pixels = static_cast<uint8_t *>(buffer->Map());
     ASSERT_NE(pixels, nullptr);
     for (size_t i = 0; i < 64; ++i) {
@@ -2037,27 +2042,56 @@ TEST_P(VulkanFrameCompilerFixture, DiscardedStoreEndsScopeAndCannotFeedLoad)
 TEST_P(VulkanFrameCompilerFixture, LocalReadRequiresDeclarationAndBackendSupport)
 {
     NativeProbe probe(*device);
-    auto        graph   = ClearGraph();
-    auto        data    = graph->GetData();
-    auto        pass    = std::get<FrameRasterPass>(data.passes[0]);
-    pass.load           = LoadOp::LOAD;
-    pass.colorLocalRead = true;
-    data.passes.emplace_back(pass);
-    auto local    = std::make_shared<const FrozenFrameGraph>(graph->GetId(), data);
+    FrameGraphBuilder builder;
+    auto              rtDesc = ImageOf();
+    rtDesc.descriptor.usage |= ImageUsageFlagBit::INPUT_ATTACHMENT;
+    rtDesc.image = ImagePtr(device->CreateImage(rtDesc.descriptor));
+    const auto image = std::get<GraphImageHandle>(builder.Import(std::move(rtDesc)));
+    {
+        FrameRasterPass clearPass;
+        clearPass.color = image;
+        clearPass.load  = LoadOp::CLEAR;
+        clearPass.store = StoreOp::STORE;
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(clearPass))));
+    }
+    {
+        FrameRasterPass localPass;
+        localPass.color            = image;
+        localPass.load             = LoadOp::LOAD;
+        localPass.store            = StoreOp::STORE;
+        localPass.inputAttachments = {RasterInputAttachment{0, image, {}}};
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(localPass))));
+    }
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export(image)));
+    auto local    = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
+    auto data     = local->GetData();
     auto analysis = AnalyzeFrameGraph(*local);
     ASSERT_TRUE(std::holds_alternative<FrameGraphAnalysis>(analysis));
     EXPECT_EQ(std::get<FrameGraphAnalysis>(analysis).livePasses, std::vector<uint32_t>({0, 1}));
-    const auto lease    = Begin();
-    auto       rejected = context->Compile(lease, local);
-    ASSERT_TRUE(std::holds_alternative<FrameError>(rejected));
-    EXPECT_EQ(std::get<FrameError>(rejected).code, FrameErrorCode::UNSUPPORTED);
-    EXPECT_EQ(probe.pipelineAttempts, 0u);
-    EXPECT_TRUE(probe.subpassCounts.empty());
-    std::get<FrameRasterPass>(data.passes[1]).load = LoadOp::CLEAR;
-    rejected = context->Compile(lease, std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(data)));
-    ASSERT_TRUE(std::holds_alternative<FrameError>(rejected));
-    EXPECT_EQ(std::get<FrameError>(rejected).code, FrameErrorCode::COMPILE_FAILED);
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
+    EXPECT_TRUE(HasColorLocalRead(std::get<FrameRasterPass>(data.passes[1])));
+    const bool supportsLocalRead = device->GetCapability().supportsTileLocalRead;
+    const auto lease             = Begin();
+    auto       compiled          = context->Compile(lease, local);
+    if (supportsLocalRead) {
+        ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
+        const auto nextLease                           = Begin();
+        std::get<FrameRasterPass>(data.passes[1]).load = LoadOp::CLEAR;
+        auto rejected = context->Compile(nextLease, std::make_shared<const FrozenFrameGraph>(local->GetId(), std::move(data)));
+        ASSERT_TRUE(std::holds_alternative<FrameError>(rejected));
+        EXPECT_EQ(std::get<FrameError>(rejected).code, FrameErrorCode::INVALID_ARGUMENT);
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(nextLease)));
+    } else {
+        ASSERT_TRUE(std::holds_alternative<FrameError>(compiled));
+        EXPECT_EQ(std::get<FrameError>(compiled).code, FrameErrorCode::UNSUPPORTED);
+        EXPECT_EQ(probe.pipelineAttempts, 0u);
+        EXPECT_TRUE(probe.subpassCounts.empty());
+        std::get<FrameRasterPass>(data.passes[1]).load = LoadOp::CLEAR;
+        auto rejected = context->Compile(lease, std::make_shared<const FrozenFrameGraph>(local->GetId(), std::move(data)));
+        ASSERT_TRUE(std::holds_alternative<FrameError>(rejected));
+        EXPECT_EQ(std::get<FrameError>(rejected).code, FrameErrorCode::INVALID_ARGUMENT);
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
+    }
 }
 
 TEST_P(VulkanFrameCompilerFixture, LaterPipelineFailureReleasesEarlierSubpasses)

@@ -5,6 +5,7 @@
 #pragma once
 
 #include <aurora/rhi/PipelineState.h>
+#include <array>
 #include <vulkan/vulkan.h>
 
 namespace sky::aurora {
@@ -18,13 +19,23 @@ namespace sky::aurora {
         uint64_t     cacheIdentity = 0;
     };
 
+    // Dynamic rendering local read attachment location/input remapping (VK_KHR_dynamic_rendering_local_read).
+    struct VulkanDynamicLocalReadInfo {
+        std::array<uint32_t, MAX_COLOR_ATTACHMENTS> colorLocations{};
+        std::array<uint32_t, MAX_COLOR_ATTACHMENTS> colorInputIndices{};
+        uint32_t                                    colorAttachmentCount = 0;
+        uint32_t                                    depthInputIndex      = VK_ATTACHMENT_UNUSED;
+        bool                                        hasDepthInputIndex   = false;
+        bool                                        enabled              = false;
+    };
+
     class VulkanGraphicsPipeline : public GraphicsPipeline {
     public:
         explicit VulkanGraphicsPipeline(VulkanDevice &dev);
         ~VulkanGraphicsPipeline() override;
 
-        // Dynamic rendering path (Vulkan 1.3+ / VK_KHR_dynamic_rendering)
-        bool Init(const Descriptor &desc);
+        // Dynamic rendering path (Vulkan 1.3+ / VK_KHR_dynamic_rendering + optional local read)
+        bool Init(const Descriptor &desc, const VulkanDynamicLocalReadInfo *localRead = nullptr);
 
         // Legacy render pass path
         bool Init(const Descriptor &desc, const SubpassInfo &subpassInfo);

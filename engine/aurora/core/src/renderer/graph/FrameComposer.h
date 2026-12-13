@@ -56,6 +56,9 @@ namespace sky::aurora {
         std::optional<GraphImageHandle>             ResolveImage(const RenderResourceKey &) const override;
         void                                        AddOutput(FrameRenderTarget, bool sampleable);
         const FrameBuildInputs                     &GetInputs() const override;
+        DeviceCapability                            GetDeviceCapability() const noexcept override;
+        std::optional<Image::Descriptor>            GetImageDescriptor(GraphImageHandle) const noexcept override;
+        bool                                        IsTransientImage(GraphImageHandle) const noexcept override;
         std::optional<FrameRenderTarget>            GetOutput(ViewportId) const override;
         std::optional<GraphImageHandle>             ResolveViewOutput(ViewOutputRef) const override;
         std::variant<FrameError, ShaderPtr>         CreateShader(const RenderTechniqueData &) override;

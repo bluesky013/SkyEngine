@@ -35,7 +35,19 @@ namespace sky::aurora {
     enum class ShaderReflectionKind : uint32_t { DECLARATION = 0, STAGE, PROGRAM, END };
     enum class ShaderBindingModel : uint32_t { UNKNOWN = 0, VULKAN_DESCRIPTORS, D3D12_REGISTERS, METAL_DIRECT_ARGUMENTS, END };
     enum class ShaderUsageAnalysis : uint32_t { EXACT = 0, CONSERVATIVE, END };
-    enum class ShaderNativeCategory : uint32_t { UNKNOWN = 0, DESCRIPTOR, CBV, SRV, UAV, SAMPLER, METAL_BUFFER, METAL_TEXTURE, METAL_SAMPLER, END };
+    enum class ShaderNativeCategory : uint32_t {
+        UNKNOWN = 0,
+        DESCRIPTOR,
+        CBV,
+        SRV,
+        UAV,
+        SAMPLER,
+        METAL_BUFFER,
+        METAL_TEXTURE,
+        METAL_SAMPLER,
+        METAL_COLOR_ATTACHMENT,
+        END
+    };
 
     template <ShaderResourceType Type>
     struct ShaderResourceSlot {
@@ -62,6 +74,8 @@ namespace sky::aurora {
         uint32_t             elementStride   = 0;
         ShaderStageFlags     stages;
         std::string          declarationOwner;
+        // Subpass input attachment slot ([[vk::input_attachment_index(N)]] / Metal [[color(N)]]); UINT32_MAX otherwise.
+        uint32_t             inputAttachmentIndex = UINT32_MAX;
     };
 
     // structural kind of a reflected field
@@ -133,7 +147,7 @@ namespace sky::aurora {
         // non-compute. Targets that embed it in the binary (SPIRV/DXIL) may
         // ignore this; MSL does not carry it, so Metal needs it here.
         uint32_t                       threadGroupSize[3] = {0, 0, 0};
-        static constexpr uint32_t      kProtocolVersion   = 1;
+        static constexpr uint32_t      kProtocolVersion   = 2;
         uint32_t                       protocolVersion    = kProtocolVersion;
         ShaderReflectionKind           kind               = ShaderReflectionKind::DECLARATION;
         ShaderBindingModel             bindingModel       = ShaderBindingModel::UNKNOWN;

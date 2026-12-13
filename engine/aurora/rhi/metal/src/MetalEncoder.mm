@@ -58,9 +58,19 @@ namespace sky::aurora {
         const auto validImage = [&](const Image *image) {
             return image && image->GetDevice() == &device && static_cast<const MetalImage *>(image)->GetNativeHandle();
         };
-        for (uint32_t i = 0; i < info.numColors; ++i)
+        bool hasColorAttachment = false;
+        for (uint32_t i = 0; i < info.numColors; ++i) {
+            if (info.colors[i].image == nullptr) {
+                if (resolves.colors[i] != nullptr)
+                    return fail({GpuErrorCode::INVALID_ARGUMENT});
+                continue;
+            }
+            hasColorAttachment = true;
             if (!validImage(info.colors[i].image) || (resolves.colors[i] && !validImage(resolves.colors[i])))
                 return fail({GpuErrorCode::INVALID_ARGUMENT});
+        }
+        if (info.numColors > 0 && !hasColorAttachment && info.depthStencil.image == nullptr)
+            return fail({GpuErrorCode::INVALID_ARGUMENT});
         if ((info.depthStencil.image && !validImage(info.depthStencil.image)) || (resolves.depth && !validImage(resolves.depth)))
             return fail({GpuErrorCode::INVALID_ARGUMENT});
         MTLRenderPassDescriptor *rpDesc = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -68,7 +78,9 @@ namespace sky::aurora {
             return fail({GpuErrorCode::OUT_OF_MEMORY});
 
         for (uint32_t i = 0; i < info.numColors; ++i) {
-            auto          &src                     = info.colors[i];
+            auto &src = info.colors[i];
+            if (src.image == nullptr)
+                continue;
             id<MTLTexture> tex                     = (__bridge id<MTLTexture>)static_cast<MetalImage *>(src.image)->GetNativeHandle();
             rpDesc.colorAttachments[i].texture     = tex;
             rpDesc.colorAttachments[i].loadAction  = ToMetalLoadAction(src.loadOp);

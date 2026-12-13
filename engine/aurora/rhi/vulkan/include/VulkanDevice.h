@@ -161,6 +161,10 @@ namespace sky::aurora {
         {
             return dynamicRenderingEnabled;
         }
+        bool HasDynamicRenderingLocalRead() const noexcept
+        {
+            return dynamicRenderingLocalRead;
+        }
         VkResolveModeFlags GetSupportedDepthResolveModes() const;
         VkResult           GetImageFormatProperties2D(VkFormat format, VkImageUsageFlags usage, VkImageFormatProperties &out) const;
 
@@ -168,6 +172,7 @@ namespace sky::aurora {
         bool                                   dynamicRenderingRequested = false;
         bool                                   dynamicRenderingSupported = false;
         bool                                   dynamicRenderingEnabled   = false;
+        bool                                   dynamicRenderingLocalRead = false;
         bool                                   swapchainMaintenance      = false;
         bool                                   renderPass2               = false;
         bool                                   storeOpNone               = false;

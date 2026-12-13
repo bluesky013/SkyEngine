@@ -11,6 +11,7 @@
 #include <aurora/rdg/FrameBindingLookup.h>
 #include <aurora/rdg/FrameBindings.h>
 #include <aurora/rhi/DescriptorEncoder.h>
+#include <common/RenderPassPlanner.h>
 
 #include <algorithm>
 #include <map>
@@ -125,6 +126,8 @@ namespace sky::aurora {
                                           0))
                     return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal raster buffer binding failed");
             for (const auto &image : groupData.images) {
+                if (image.kind == FrameImageBindingKind::INPUT_ATTACHMENT)
+                    continue; // Apple GPU programmable blending reads [[color(N)]] directly from tile memory.
                 auto       *base     = static_cast<MetalImage *>(bindings.images[image.image.index].Get());
                 const auto &desc     = data.images[image.image.index].descriptor;
                 const auto  mipCount = image.view.mipCount ? image.view.mipCount : desc.mipLevels - image.view.baseMip;
@@ -184,23 +187,32 @@ namespace sky::aurora {
             return &cached.first->second;
         }
 
-        std::optional<FrameError> ResolveDraws(MetalDevice                         &device,
-                                               const FrameGraphData                &data,
-                                               const FrameResourceBindings         &bindings,
-                                               const FrameRasterPass               &raster,
-                                               const ResolvedRasterColors          &colors,
-                                               SampleCount                          samples,
-                                               bool                                 hasDepth,
-                                               PixelFormat                          depthFormat,
-                                               std::vector<CounterPtr<MetalImage>> &views,
-                                               std::vector<MetalStep>              &steps,
-                                               std::vector<MetalDraw>              &out,
-                                               FramePipelineCache                  &pipelines,
-                                               MetalBindingCache                   &groupCache,
-                                               uint64_t                             epoch)
+        std::optional<FrameError> ResolveDraws(MetalDevice                                       &device,
+                                               const FrameGraphData                              &data,
+                                               const FrameResourceBindings                       &bindings,
+                                               const FrameRasterPass                             &raster,
+                                               const AttachmentFormat                            &unionFormat,
+                                               uint32_t                                           activeColorMask,
+                                               const std::array<uint32_t, MAX_COLOR_ATTACHMENTS> &colorSourceIndices,
+                                               bool                                               subpassUsesDepth,
+                                               bool                                               subpassDepthReadOnly,
+                                               std::vector<CounterPtr<MetalImage>>               &views,
+                                               std::vector<MetalStep>                            &steps,
+                                               std::vector<MetalDraw>                            &out,
+                                               FramePipelineCache                                &pipelines,
+                                               MetalBindingCache                                 &groupCache,
+                                               SampledDepthCopies                                &sampledDepthCopies,
+                                               std::set<const MetalImage *>                      &refreshedCopies,
+                                               uint64_t                                           epoch)
         {
-            SampledDepthCopies           sampledDepthCopies;
-            std::set<const MetalImage *> refreshedCopies;
+            const uint32_t fullMask = unionFormat.numColors ? ((1u << unionFormat.numColors) - 1u) : 0u;
+            uint64_t       scopeKey = 0;
+            if (activeColorMask != fullMask || !subpassUsesDepth || subpassDepthReadOnly) {
+                scopeKey = (uint64_t{activeColorMask} << 2) | (uint64_t{subpassUsesDepth ? 1u : 0u} << 1) |
+                           uint64_t{subpassDepthReadOnly ? 1u : 0u};
+                if (!scopeKey)
+                    scopeKey = 1ull;
+            }
             for (const auto &source : raster.draws) {
                 const auto sourceBindings = ResolveRasterBindings(source);
                 if (!source.shader || source.shader->GetDevice() != &device)
@@ -232,18 +244,26 @@ namespace sky::aurora {
                     draw.indirectStride    = std::get<IndirectArgumentLayout>(layout).stride;
                 }
 
-                PipelineState    state = RasterPipelineState(source, colors.count);
-                if (raster.depth && raster.depth->readOnly)
+                PipelineState state = RasterPipelineState(source, unionFormat.numColors);
+                for (uint32_t u = 0; u < unionFormat.numColors; ++u) {
+                    if (activeColorMask & (1u << u)) {
+                        const uint32_t srcIdx = colorSourceIndices[u];
+                        state.blendStates[u]  = ResolveDrawBlendState(source, srcIdx != UINT32_MAX ? srcIdx : u);
+                    } else {
+                        state.blendStates[u]           = BlendState{};
+                        state.blendStates[u].blendEn   = false;
+                        state.blendStates[u].writeMask = 0;
+                    }
+                }
+                if (!subpassUsesDepth) {
+                    state.depthStencil.depthTest  = false;
                     state.depthStencil.depthWrite = false;
-                AttachmentFormat format;
-                format.numColors = colors.count;
-                for (uint32_t i = 0; i < colors.count; ++i)
-                    format.colors[i] = data.images[colors.attachments[i].image.index].descriptor.format;
-                format.sampleCount  = samples;
-                format.depthStencil = hasDepth ? depthFormat : PixelFormat::UNDEFINED;
-                GraphicsPipeline::Descriptor pipelineDesc{&state, source.shader.Get(), format};
-                auto                         pipeline =
-                    pipelines.Acquire(FramePipelineKey{source, format, epoch}, [&]() -> std::variant<FrameError, CounterPtr<GraphicsPipeline>> {
+                } else if (subpassDepthReadOnly) {
+                    state.depthStencil.depthWrite = false;
+                }
+                GraphicsPipeline::Descriptor pipelineDesc{&state, source.shader.Get(), unionFormat};
+                auto                         pipeline = pipelines.Acquire(
+                    FramePipelineKey{source, unionFormat, epoch, scopeKey}, [&]() -> std::variant<FrameError, CounterPtr<GraphicsPipeline>> {
                         CounterPtr<GraphicsPipeline> created(device.CreatePipelineState(pipelineDesc));
                         if (!created)
                             return MakeError(FrameErrorCode::COMPILE_FAILED, "Metal raster pipeline creation failed");
@@ -371,77 +391,121 @@ namespace sky::aurora {
                 }
                 return {};
             }
-            std::optional<FrameError> Compile(const FrameRasterPass &raster)
+            std::optional<FrameError> CompileRenderPass(const PlannedRenderPass &rp)
             {
-                if (raster.colorLocalRead)
-                    return MakeError(FrameErrorCode::UNSUPPORTED, "Metal raster color local read is not implemented yet");
-                const auto resolvedColors = ResolveColorAttachments(raster);
-                if (const auto *error = std::get_if<FrameError>(&resolvedColors))
-                    return *error;
-                const auto &colors   = std::get<ResolvedRasterColors>(resolvedColors);
-                const bool  hasColor = colors.count > 0;
-                const auto  refAtt   = hasColor ? colors.attachments[0].image : raster.depth->image;
-                const auto  refView  = hasColor ? colors.attachments[0].view : raster.depth->view;
-                const auto &refDesc  = data.images[refAtt.index].descriptor;
-                if (raster.depth && !data.images[raster.depth->image.index].descriptor.usage.TestBit(ImageUsageFlagBit::DEPTH_STENCIL))
-                    return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal depth target lacks DEPTH_STENCIL usage");
                 MetalRasterStep step;
-                step.colorCount = colors.count;
-                step.extent     = {std::max(1u, refDesc.extent.width >> refView.mip), std::max(1u, refDesc.extent.height >> refView.mip)};
-                for (uint32_t i = 0; i < colors.count; ++i) {
-                    const auto &att   = colors.attachments[i];
-                    const auto &desc  = data.images[att.image.index].descriptor;
-                    if (!desc.usage.TestBit(ImageUsageFlagBit::RENDER_TARGET))
+                step.colorCount = rp.colorAttachmentCount;
+                step.extent     = rp.extent;
+
+                std::vector<uint8_t> writtenAsColor(rp.colorAttachmentCount, 0u);
+                for (const auto &sub : rp.subpasses)
+                    for (const uint32_t u : sub.colorAttachments)
+                        if (u != UINT32_MAX)
+                            writtenAsColor[u] = 1u;
+
+                AttachmentFormat unionFormat{};
+                unionFormat.numColors   = rp.colorAttachmentCount;
+                unionFormat.sampleCount = rp.samples;
+
+                for (uint32_t u = 0; u < rp.colorAttachmentCount; ++u) {
+                    const auto &pa = rp.attachments[u];
+                    if (pa.image == GraphImageHandle{}) {
+                        step.colors[u]        = {};
+                        unionFormat.colors[u] = PixelFormat::UNDEFINED;
+                        continue;
+                    }
+                    const auto &desc = pa.image.index < bindings.effectiveImageDescriptors.size() ? bindings.effectiveImageDescriptors[pa.image.index]
+                                                                                                  : data.images[pa.image.index].descriptor;
+                    if (writtenAsColor[u] && !desc.usage.TestBit(ImageUsageFlagBit::RENDER_TARGET))
                         return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal color target lacks RENDER_TARGET usage");
-                    auto *base = static_cast<MetalImage *>(bindings.images[att.image.index].Get());
-                    auto *view = (att.view.mip || att.view.layer) ? MakeView(base, att.view.mip, 1, att.view.layer, 1, plan.views) : base;
+                    if (pa.usedAsInput && !desc.usage.TestBit(ImageUsageFlagBit::INPUT_ATTACHMENT) &&
+                        !desc.usage.TestBit(ImageUsageFlagBit::RENDER_TARGET))
+                        return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal input attachment lacks required usage");
+                    auto *base = static_cast<MetalImage *>(bindings.images[pa.image.index].Get());
+                    auto *view = (pa.view.mip || pa.view.layer) ? MakeView(base, pa.view.mip, 1, pa.view.layer, 1, plan.views) : base;
                     if (!view)
                         return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal color view creation failed");
-                    step.colors[i] = {view, att.load, att.store, att.clear};
-                    if (att.resolve) {
-                        auto *resolveBase = static_cast<MetalImage *>(bindings.images[att.resolve->image.index].Get());
-                        step.resolves.colors[i] =
-                            (att.resolve->view.mip || att.resolve->view.layer)
-                                ? MakeView(resolveBase, att.resolve->view.mip, 1, att.resolve->view.layer, 1, plan.views)
-                                : resolveBase;
-                        if (!step.resolves.colors[i])
-                            return MakeError(FrameErrorCode::OUT_OF_MEMORY, "Metal color resolve view creation failed");
+                    step.colors[u]        = {view, pa.load, pa.store, pa.clear};
+                    unionFormat.colors[u] = desc.format;
+                }
+
+                // Tail color resolves belong to the final subpass of the merged render pass.
+                const auto &tailSub = rp.subpasses.back();
+                for (size_t i = 0; i < tailSub.colorAttachments.size(); ++i) {
+                    const uint32_t u    = tailSub.colorAttachments[i];
+                    const uint32_t rIdx = tailSub.colorResolveAttachments[i];
+                    if (u == UINT32_MAX || rIdx == UINT32_MAX)
+                        continue;
+                    const auto    &ra          = rp.attachments[rIdx];
+                    auto          *resolveBase = static_cast<MetalImage *>(bindings.images[ra.image.index].Get());
+                    step.resolves.colors[u] =
+                        (ra.view.mip || ra.view.layer) ? MakeView(resolveBase, ra.view.mip, 1, ra.view.layer, 1, plan.views) : resolveBase;
+                    if (!step.resolves.colors[u])
+                        return MakeError(FrameErrorCode::OUT_OF_MEMORY, "Metal color resolve view creation failed");
+                }
+
+                uint32_t depthAttIdx = UINT32_MAX;
+                for (uint32_t a = rp.colorAttachmentCount; a < rp.attachments.size(); ++a) {
+                    if (rp.attachments[a].isDepth && !rp.attachments[a].isResolve) {
+                        depthAttIdx = a;
+                        break;
                     }
                 }
-                if (raster.depth) {
-                    auto *depthBase = static_cast<MetalImage *>(bindings.images[raster.depth->image.index].Get());
-                    step.depth      = (raster.depth->view.mip || raster.depth->view.layer)
-                                          ? MakeView(depthBase, raster.depth->view.mip, 1, raster.depth->view.layer, 1, plan.views)
-                                          : depthBase;
+                if (depthAttIdx != UINT32_MAX) {
+                    const auto &da   = rp.attachments[depthAttIdx];
+                    const auto &desc = data.images[da.image.index].descriptor;
+                    if (!desc.usage.TestBit(ImageUsageFlagBit::DEPTH_STENCIL))
+                        return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal depth target lacks DEPTH_STENCIL usage");
+                    auto *depthBase = static_cast<MetalImage *>(bindings.images[da.image.index].Get());
+                    step.depth      = (da.view.mip || da.view.layer) ? MakeView(depthBase, da.view.mip, 1, da.view.layer, 1, plan.views) : depthBase;
                     if (!step.depth)
                         return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal depth view creation failed");
-                    step.depthReadOnly                 = raster.depth->readOnly;
-                    step.depthLoad                     = raster.depth->readOnly ? LoadOp::LOAD : raster.depth->load;
-                    const uint32_t depthIdx            = raster.depth->image.index;
-                    const bool     deadTransientDepth  = data.images[depthIdx].transient && analysis.imageLifetimes[depthIdx].last == currentPass;
+                    step.depthReadOnly = da.isReadOnly;
+                    step.depthLoad     = da.isReadOnly ? LoadOp::LOAD : da.load;
                     // On Apple TBDR, DontCare on an unmodified read-only depth skips DRAM writeback without altering backing.
-                    const bool     elideDepthStore     = deadTransientDepth || (raster.depth->readOnly && device->GetFeature().framebufferFetch);
-                    step.depthStore                    = elideDepthStore ? StoreOp::DONT_CARE : (raster.depth->readOnly ? StoreOp::STORE : raster.depth->store);
-                    step.depthClear                    = ClearValue(0.f, 0.f, 0.f, 0.f);
-                    step.depthClear.depthStencil.depth = raster.depth->clear;
+                    const bool elideDepthStore = da.store == StoreOp::DONT_CARE || (da.isReadOnly && device->GetFeature().framebufferFetch);
+                    step.depthStore            = elideDepthStore ? StoreOp::DONT_CARE : (da.isReadOnly ? StoreOp::STORE : da.store);
+                    step.depthClear            = ClearValue(0.f, 0.f, 0.f, 0.f);
+                    step.depthClear.depthStencil.depth = da.depthClear;
+                    unionFormat.depthStencil           = desc.format;
+
+                    if (tailSub.depthResolveAttachment != UINT32_MAX) {
+                        const auto &ra             = rp.attachments[tailSub.depthResolveAttachment];
+                        step.resolves.depthMaximum = ra.depthResolveMode == DepthResolveMode::MAXIMUM;
+                        auto *resolveBase          = static_cast<MetalImage *>(bindings.images[ra.image.index].Get());
+                        step.resolves.depth =
+                            (ra.view.mip || ra.view.layer) ? MakeView(resolveBase, ra.view.mip, 1, ra.view.layer, 1, plan.views) : resolveBase;
+                        if (!step.resolves.depth)
+                            return MakeError(FrameErrorCode::OUT_OF_MEMORY, "Metal depth resolve view creation failed");
+                    }
                 }
-                if (auto error = ResolveDraws(*device, data, bindings, raster, colors, refDesc.samples, raster.depth.has_value(),
-                                              raster.depth ? data.images[raster.depth->image.index].descriptor.format : PixelFormat::UNDEFINED,
-                                              plan.views, plan.steps, step.draws, device->GetFramePipelineCache(), groupCache, epoch))
-                    return error;
-                if (raster.depth && raster.depth->resolve) {
-                    step.resolves.depthMaximum = raster.depth->resolve->mode == DepthResolveMode::MAXIMUM;
-                    auto *resolveBase          = static_cast<MetalImage *>(bindings.images[raster.depth->resolve->image.index].Get());
-                    step.resolves.depth =
-                        (raster.depth->resolve->view.mip || raster.depth->resolve->view.layer)
-                            ? MakeView(resolveBase, raster.depth->resolve->view.mip, 1, raster.depth->resolve->view.layer, 1, plan.views)
-                            : resolveBase;
-                    if (!step.resolves.depth)
-                        return MakeError(FrameErrorCode::OUT_OF_MEMORY, "Metal depth resolve view creation failed");
+
+                SampledDepthCopies           sampledDepthCopies;
+                std::set<const MetalImage *> refreshedCopies;
+                for (const auto &sub : rp.subpasses) {
+                    const auto                                 &raster = std::get<FrameRasterPass>(data.passes[sub.logicalPass]);
+                    uint32_t                                    activeColorMask = 0;
+                    std::array<uint32_t, MAX_COLOR_ATTACHMENTS> colorSourceIndices{};
+                    colorSourceIndices.fill(UINT32_MAX);
+                    for (size_t loc = 0; loc < sub.colorAttachments.size(); ++loc) {
+                        const uint32_t u = sub.colorAttachments[loc];
+                        if (u == UINT32_MAX)
+                            continue;
+                        activeColorMask |= (1u << u);
+                        if (loc < sub.colorAttachmentSources.size())
+                            colorSourceIndices[u] = sub.colorAttachmentSources[loc];
+                    }
+                    if (auto error = ResolveDraws(*device, data, bindings, raster, unionFormat, activeColorMask, colorSourceIndices,
+                                                  sub.depthAttachment != UINT32_MAX, sub.depthReadOnly, plan.views, plan.steps, step.draws,
+                                                  device->GetFramePipelineCache(), groupCache, sampledDepthCopies, refreshedCopies, epoch))
+                        return error;
                 }
                 plan.steps.emplace_back(std::move(step));
-
                 return {};
+            }
+            std::optional<FrameError> Compile(const FrameRasterPass &)
+            {
+                return MakeError(FrameErrorCode::INVALID_STATE, "Metal raster passes compile via PlannedRenderPass");
             }
             std::optional<FrameError> Compile(const FrameComputePass &compute)
             {
@@ -597,15 +661,36 @@ namespace sky::aurora {
         const auto &semantic = std::get<FrameGraphAnalysis>(analysis);
         if (semantic.livePasses.empty() && semantic.usedBuffers.empty() && semantic.usedImages.empty())
             return FrameNoWork{};
+        const auto &data = graph->GetData();
         if (const auto error =
-                ValidateFrameFormatFeatures(graph->GetData(), semantic, [&](PixelFormat format) { return device.GetFormatFeatureFlags(format); }))
+                ValidateFrameFormatFeatures(data, semantic, [&](PixelFormat format) { return device.GetFormatFeatureFlags(format); }))
             return *error;
 
-        auto acquired = device.GetTransientPool().Acquire(graph->GetData(), semantic, epoch);
+        const auto           &caps = device.GetCapability();
+        RenderPassMergePolicy metalPolicy{};
+        metalPolicy.allowPassClustering             = true;
+        metalPolicy.allowSubpassMerge               = true;
+        metalPolicy.allowInputAttachments           = caps.supportsTileLocalRead;
+        metalPolicy.allowDepthInputAttachment       = caps.supportsDepthTileLocalRead;
+        metalPolicy.allowIndependentOutputRemapping = false;
+        metalPolicy.allowSparseColorSlots           = true;
+        metalPolicy.allowTailResolveMerge           = true;
+        metalPolicy.supportsMemoryless              = caps.supportsMemoryless;
+        metalPolicy.elideDeadTransientStores        = true;
+        metalPolicy.maxColorAttachments             = MAX_COLOR_ATTACHMENTS;
+        metalPolicy.maxTotalAttachments             = MAX_COLOR_ATTACHMENTS * 2 + 2;
+        metalPolicy.maxTileColorBytesPerPixel       = caps.maxTileColorBytesPerPixel;
+        auto planned = PlanRenderPasses(data, semantic, metalPolicy);
+        if (auto *error = std::get_if<FrameError>(&planned))
+            return std::move(*error);
+        const auto &rpPlan = std::get<RenderPassPlan>(planned);
+
+        FrameTransientAcquireHints hints{rpPlan.scheduledBufferLifetimes, rpPlan.scheduledImageLifetimes, rpPlan.memorylessImages,
+                                         rpPlan.transientInputAttachmentImages};
+        auto acquired = device.GetTransientPool().Acquire(data, semantic, epoch, &hints);
         if (auto *error = std::get_if<FrameError>(&acquired))
             return *error;
-        auto        bindings = std::move(std::get<FrameResourceBindings>(acquired));
-        const auto &data     = graph->GetData();
+        auto bindings = std::move(std::get<FrameResourceBindings>(acquired));
 
         for (auto index : semantic.usedBuffers) {
             auto *buffer = bindings.buffers[index].Get();
@@ -617,14 +702,15 @@ namespace sky::aurora {
             if (!image || image->GetDevice() != &device)
                 return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal frame image owner mismatch");
             const auto  native = (__bridge id<MTLTexture>)static_cast<MetalImage *>(image)->GetNativeHandle();
-            const auto &desc   = data.images[index].descriptor;
+            const auto &desc   = index < bindings.effectiveImageDescriptors.size() ? bindings.effectiveImageDescriptors[index]
+                                                                                   : data.images[index].descriptor;
             const auto  usage  = ToMetalTextureUsage(desc.usage);
             if (!native || native.pixelFormat != ToMetalPixelFormat(desc.format) || native.textureType != ToMetalTextureType(desc) ||
                 native.width != desc.extent.width || native.height != desc.extent.height || native.depth != desc.extent.depth ||
                 native.mipmapLevelCount != desc.mipLevels || native.arrayLength != desc.arrayLayers ||
                 native.sampleCount != ToMetalSampleCount(desc.samples) || (native.usage & usage) != usage)
                 return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal frame image descriptor does not match native storage");
-            if (desc.usage.TestBit(ImageUsageFlagBit::TRANSIENT))
+            if (data.images[index].descriptor.usage.TestBit(ImageUsageFlagBit::TRANSIENT))
                 return MakeError(FrameErrorCode::UNSUPPORTED, "Transient image usage flag is unsupported");
             auto validUsage = [&](ImageLayout state) {
                 return state == ImageLayout::SHADER_READ_ONLY  ? desc.usage.TestBit(ImageUsageFlagBit::SAMPLED)
@@ -642,7 +728,7 @@ namespace sky::aurora {
             }
         }
 
-        for (const auto index : semantic.livePasses) {
+        for (const auto index : rpPlan.scheduledPasses) {
             for (const auto &use : semantic.passResourceUses[index].buffers)
                 if (!bindings.buffers[use.range.buffer.index]->GetDescriptor().usage.TestBit(FrameBufferUseUsage(use.kind)))
                     return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal frame buffer usage does not match the declared resource use");
@@ -654,31 +740,51 @@ namespace sky::aurora {
             }
         }
 
-        auto plan                = std::make_unique<MetalCompiledFrame>();
-        plan->livePasses         = semantic.livePasses;
-        plan->finalImageContents = semantic.finalImageContents;
-        plan->encoder            = std::make_unique<MetalFrameEncoder>();
+        auto plan                  = std::make_unique<MetalCompiledFrame>();
+        plan->livePasses           = rpPlan.scheduledPasses;
+        plan->finalImageContents   = semantic.finalImageContents;
+        plan->mergedRenderPasses   = rpPlan.mergedRenderPasses;
+        plan->mergedSubpasses      = rpPlan.mergedSubpasses;
+        plan->memorylessImages     = rpPlan.memorylessImageCount;
+        plan->memorylessSavedBytes = rpPlan.memorylessSavedBytes;
+        plan->elidedStoreOps       = rpPlan.elidedStoreOps;
+        plan->encoder              = std::make_unique<MetalFrameEncoder>();
         MetalPassCompiler     compiler(&device, data, semantic, bindings, *plan->encoder, epoch);
         std::vector<uint32_t> bufferRootFirstStep(data.buffers.size(), UINT32_MAX), bufferRootLastStep(data.buffers.size(), UINT32_MAX);
         std::vector<uint32_t> imageRootFirstStep(data.images.size(), UINT32_MAX), imageRootLastStep(data.images.size(), UINT32_MAX);
-        for (auto index : semantic.livePasses) {
-            compiler.SetCurrentPass(index);
-            const uint32_t firstStep = static_cast<uint32_t>(plan->encoder->steps.size());
-            if (auto error = std::visit([&](const auto &pass) { return compiler.Compile(pass); }, data.passes[index]))
-                return *error;
-            const uint32_t stepEnd = static_cast<uint32_t>(plan->encoder->steps.size());
-            if (stepEnd == firstStep)
-                continue;
-            const uint32_t lastStep = stepEnd - 1;
-            for (const auto &use : semantic.passResourceUses[index].buffers) {
+        auto                  recordStepSpan = [&](uint32_t logicalPass, uint32_t firstStep, uint32_t lastStep) {
+            for (const auto &use : semantic.passResourceUses[logicalPass].buffers) {
                 const uint32_t root       = bindings.bufferBacking[use.range.buffer.index];
                 bufferRootFirstStep[root] = std::min(bufferRootFirstStep[root], firstStep);
                 bufferRootLastStep[root]  = bufferRootLastStep[root] == UINT32_MAX ? lastStep : std::max(bufferRootLastStep[root], lastStep);
             }
-            for (const auto &use : semantic.passResourceUses[index].images) {
+            for (const auto &use : semantic.passResourceUses[logicalPass].images) {
                 const uint32_t root      = bindings.imageBacking[use.image.index];
                 imageRootFirstStep[root] = std::min(imageRootFirstStep[root], firstStep);
                 imageRootLastStep[root]  = imageRootLastStep[root] == UINT32_MAX ? lastStep : std::max(imageRootLastStep[root], lastStep);
+            }
+        };
+        for (const auto &plannedStep : rpPlan.steps) {
+            const uint32_t firstStep = static_cast<uint32_t>(plan->encoder->steps.size());
+            if (plannedStep.isRenderPass) {
+                const auto &rp = rpPlan.renderPasses[plannedStep.index];
+                if (auto error = compiler.CompileRenderPass(rp))
+                    return *error;
+                const uint32_t stepEnd = static_cast<uint32_t>(plan->encoder->steps.size());
+                if (stepEnd == firstStep)
+                    continue;
+                const uint32_t lastStep = stepEnd - 1;
+                for (const auto &sub : rp.subpasses)
+                    recordStepSpan(sub.logicalPass, firstStep, lastStep);
+            } else {
+                const uint32_t index = plannedStep.index;
+                compiler.SetCurrentPass(index);
+                if (auto error = std::visit([&](const auto &pass) { return compiler.Compile(pass); }, data.passes[index]))
+                    return *error;
+                const uint32_t stepEnd = static_cast<uint32_t>(plan->encoder->steps.size());
+                if (stepEnd == firstStep)
+                    continue;
+                recordStepSpan(index, firstStep, stepEnd - 1);
             }
         }
         plan->encoder->stepSyncs.resize(plan->encoder->steps.size());

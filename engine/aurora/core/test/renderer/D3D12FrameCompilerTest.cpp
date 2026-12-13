@@ -1903,13 +1903,15 @@ TEST_F(D3D12FrameCompilerTest, UnsupportedLocalReadAndForeignResourcesAreExplici
 {
     FrameGraphBuilder builder;
     auto              input = ImageOf();
+    input.descriptor.usage |= ImageUsageFlagBit::INPUT_ATTACHMENT;
+    input.image             = ImagePtr(device->CreateImage(input.descriptor));
     input.initialized       = true;
     input.initial           = ImageLayout::COLOR_ATTACHMENT;
     const auto      image   = std::get<GraphImageHandle>(builder.Import(std::move(input)));
     FrameRasterPass pass;
-    pass.color          = image;
-    pass.load           = LoadOp::LOAD;
-    pass.colorLocalRead = true;
+    pass.color            = image;
+    pass.load             = LoadOp::LOAD;
+    pass.inputAttachments = {RasterInputAttachment{0, image, {}}};
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(pass))));
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export(image)));
     const auto lease  = Begin();
