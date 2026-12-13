@@ -2,7 +2,7 @@
 title: "Multi-Platform Support"
 description: "Per-OS status of window/input/filesystem/process backends and RHI, with open TODOs and build caveats."
 module: "framework"
-updated: "2026-11-02"
+updated: "2026-12-14"
 ---
 
 ## Overview
@@ -23,6 +23,7 @@ caveats** that repeatedly bite when adding platform-specific code. It is grounde
 | Timing | performance counter | Mach clock | monotonic nanosecond clock | Mach clock |
 | RHI backend | DX12 (`aurora/rhi/dx12`), Vulkan | Metal (`aurora/rhi/metal`), Vulkan | Vulkan | Metal |
 | Editor (`SandboxEditor` / `SandboxModule`) | main baseline | builds; native platform tests pass | not a mobile editor target | not a mobile editor target |
+| GitHub Actions CI (`cmake.yml`) | `windows-debug` (build + headless CTest) | `macos-x86-debug` (build + headless CTest); `MacOS-arm` not in CI | `android-debug` (arm64-v8a compile) | not in CI |
 
 Platform selection is done in `engine/framework/CMakeLists.txt`: Windows, Darwin (Cocoa + POSIX),
 Android (GameActivity), iOS (UIKit + POSIX), Linux (X11 + POSIX) and OHOS (XComponent).

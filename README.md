@@ -1,6 +1,7 @@
 # SkyEngine
 
-[![Build contracts](https://github.com/bluesky013/SkyEngine/actions/workflows/build-contracts.yml/badge.svg)](https://github.com/bluesky013/SkyEngine/actions/workflows/build-contracts.yml)
+[![CI](https://github.com/Zhuyin-Graphics/SkyEngine/actions/workflows/cmake.yml/badge.svg)](https://github.com/Zhuyin-Graphics/SkyEngine/actions/workflows/cmake.yml)
+[![Build contracts](https://github.com/Zhuyin-Graphics/SkyEngine/actions/workflows/build-contracts.yml/badge.svg)](https://github.com/Zhuyin-Graphics/SkyEngine/actions/workflows/build-contracts.yml)
 
 SkyEngine is a modular C++20 game engine with a layered runtime, Aurora renderer, engine-drawn Sandbox editor, plugin system, and Python-based build helpers. The repository targets desktop and mobile platforms and uses CMake as the primary build system.
 
@@ -15,7 +16,7 @@ SkyEngine is a modular C++20 game engine with a layered runtime, Aurora renderer
 - Language and standard: C++20
 - Build system: CMake
 - Primary output location: `output/bin` for non-Android builds
-- Supported third-party bootstrap platforms: `Win32`, `MacOS-x86`, `MacOS-arm`, `IOS`, `Android`, `Linux`
+- Supported third-party bootstrap platforms: `Win32`, `MacOS-x86`, `MacOS-arm`, `IOS`, `Android`, `HarmonyOS`, `Linux`
 
 The codebase is organized around a small set of core engine modules and optional plugins:
 
@@ -32,6 +33,21 @@ The codebase is organized around a small set of core engine modules and optional
 | Plugins | `plugins` | Optional modules such as Bullet, Recast, Terrain, Vegetation, Audio, Console, Python |
 | Assets | `assets` | Shaders, materials, textures, splash data, techniques |
 | Python tooling | `python` | Third-party bootstrap and project helper scripts |
+
+## CI Status
+
+GitHub Actions workflows run on pushes and pull requests to `main`, and can also be triggered manually via `workflow_dispatch`. Platform jobs consume prebuilt third-party SDK archives pinned in `cmake/thirdparty_prebuilt.json` (`python/third_party_fetch.py` from `Zhuyin-Graphics/SkyEngine-3RD`).
+
+| Platform / Check | Workflow / Job | Runner & Toolchain | Scope | Status |
+| --- | --- | --- | --- | --- |
+| Windows (`Win32`, x86_64) | `cmake.yml` / `windows-debug` | `windows-2022`, VS 2022, Debug | Full build (`SandboxEditor` + tests; USD/Python/Tracy off) + headless CTest (`-LE '^(gpu\|locale)$'`) | Enabled |
+| macOS Intel (`MacOS-x86`, x86_64) | `cmake.yml` / `macos-x86-debug` | `macos-15-intel`, Xcode, Debug | Full build (`SandboxEditor` + tests; USD/Python/Tracy off) + headless CTest (`-LE '^(gpu\|locale)$'`) | Enabled |
+| Android (`Android`, arm64-v8a) | `cmake.yml` / `android-debug` | `ubuntu-latest`, Android NDK + Ninja (API 31), Debug | Runtime cross-compile (`SKY_BUILD_SANDBOX=OFF`, `SKY_BUILD_TOOL=OFF`, `SKY_BUILD_TEST=OFF`) | Enabled |
+| Build contracts (`source-ownership`) | `build-contracts.yml` / `source-ownership` | `windows-latest`, Python 3 | CMake source-ownership contract tests without third-party SDKs | Enabled |
+| macOS Apple Silicon (`MacOS-arm`, arm64) | — | — | Local Xcode build supported; no CI job or prebuilt archive yet | Not in CI |
+| iOS (`IOS`, arm64) | — | — | Local Xcode device/simulator build & test supported | Not in CI |
+| Linux (`Linux`, x86_64) | — | — | Local Ninja build supported | Not in CI |
+| HarmonyOS (`HarmonyOS`, arm64-v8a) | — | — | Local build via Huawei OHOS Native SDK (API 26) | Not in CI |
 
 ## Repository Layout
 
