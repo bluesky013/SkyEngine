@@ -58,7 +58,7 @@ TEST(ParticleRender, FreezesPerWorldDataAndExactTextureVersionsInEachPacket)
     source.Submit(Frame(worldA, textureA, 1.f));
     source.Submit(Frame(worldB, textureB, 2.f));
     const std::array<SceneExtensionSourceView, 2> views{{{worldA, {0, 1}, {1, 0, 0}}, {worldB, {1, 1}, {2, 0, 0}}}};
-    SceneExtensionSourceContext                   context{{1, 1}, 1, {API::VULKAN, 1}, images, views, {std::make_shared<ShaderFileSystem>(), {}}};
+    SceneExtensionSourceContext                   context{{1, 1}, 1, {API::VULKAN, 1}, images, views, {.sources = std::make_shared<ShaderFileSystem>()}};
     FramePacket                                   first;
     ASSERT_FALSE(source.Append(first, context));
     ASSERT_EQ(first.extensions.size(), 2u);
@@ -129,7 +129,7 @@ TEST(ParticleRender, OmitsPendingTexturesAndPublishesUntexturedFallbackOnce)
     const auto world            = Uuid::Create();
     source.Submit(Frame(world, Uuid::Create(), 1.f));
     const std::array<SceneExtensionSourceView, 1> views{{{world, {0, 1}, {}}}};
-    SceneExtensionSourceContext                   context{{1, 1}, 1, {API::VULKAN, 1}, images, views, {std::make_shared<ShaderFileSystem>(), {}}};
+    SceneExtensionSourceContext                   context{{1, 1}, 1, {API::VULKAN, 1}, images, views, {.sources = std::make_shared<ShaderFileSystem>()}};
     FramePacket                                   pending;
     ASSERT_FALSE(source.Append(pending, context));
     EXPECT_TRUE(pending.extensions.empty());
@@ -174,7 +174,7 @@ TEST(ParticleRender, FailedAppendPreservesPacketAndCanRetryRegistration)
     const auto world            = Uuid::Create();
     source.Submit(Frame(world, Uuid::Create(), 1.f));
     const std::array<SceneExtensionSourceView, 1> views{{{world, {0, 1}, {}}}};
-    SceneExtensionSourceContext                   context{{1, 1}, 1, {API::VULKAN, 1}, images, views, {std::make_shared<ShaderFileSystem>(), {}}};
+    SceneExtensionSourceContext                   context{{1, 1}, 1, {API::VULKAN, 1}, images, views, {.sources = std::make_shared<ShaderFileSystem>()}};
     FramePacket                                   packet;
     packet.extensions.push_back({Name("existing"), {5}, {}, {}});
     ASSERT_TRUE(source.Append(packet, context));
@@ -203,7 +203,7 @@ TEST(ParticleRender, ModuleRetirementRequestsHostFlush)
     const auto           world  = Uuid::Create();
     source.Submit(Frame(world, {}, 1.f));
     const std::array<SceneExtensionSourceView, 1> views{{{world, {0, 1}, {}}}};
-    SceneExtensionSourceContext                   context{{1, 1}, 1, {API::VULKAN, 1}, images, views, {std::make_shared<ShaderFileSystem>(), {}}};
+    SceneExtensionSourceContext                   context{{1, 1}, 1, {API::VULKAN, 1}, images, views, {.sources = std::make_shared<ShaderFileSystem>()}};
     FramePacket                                   packet;
     ASSERT_FALSE(source.Append(packet, context));
     std::vector<SceneExtensionRetirement> pending;
@@ -221,7 +221,7 @@ TEST(ParticleRender, ViewIdentitiesFilterScopedEmittersAndChangeOnSessionReplace
     ParticleRenderSource                  source({BuiltinRenderFeatureIndex::PARTICLE, 1});
     const auto                            world = Uuid::Create();
     std::vector<SceneExtensionSourceView> views{{world, {0, 1}, {}}, {world, {1, 1}, {100, 0, 0}}};
-    SceneExtensionSourceContext           context{{1, 1}, 1, {API::VULKAN, 1}, {}, views, {std::make_shared<ShaderFileSystem>(), {}}};
+    SceneExtensionSourceContext           context{{1, 1}, 1, {API::VULKAN, 1}, {}, views, {.sources = std::make_shared<ShaderFileSystem>()}};
     FramePacket                           first;
     ASSERT_FALSE(source.Append(first, context));
     const auto identities = source.GetViews(world);
@@ -267,7 +267,7 @@ TEST(ParticleRender, PublishedViewLimitRejectsWithoutReplacingValidViews)
     std::vector<SceneExtensionSourceView> views;
     for (uint32_t index = 0; index < MAX_PARTICLE_VIEWS_PER_WORLD; ++index)
         views.push_back({world, {index, 1}, {}});
-    SceneExtensionSourceContext context{{1, 1}, 1, {API::VULKAN, 1}, {}, views, {std::make_shared<ShaderFileSystem>(), {}}};
+    SceneExtensionSourceContext context{{1, 1}, 1, {API::VULKAN, 1}, {}, views, {.sources = std::make_shared<ShaderFileSystem>()}};
     FramePacket                 accepted;
     ASSERT_FALSE(source.Append(accepted, context));
     const auto identities = source.GetViews(world);

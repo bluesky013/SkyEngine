@@ -26,9 +26,20 @@ namespace {
     protected:
         void SetUp() override
         {
-            WorldSubSystemRegistration registration;
-            registration.factory = [](World &, const Any &) { return std::make_unique<ParticleSystem>(); };
-            registered           = WorldSubSystemRegistry::Get().Register(Name(ParticleSystem::NAME.data()), std::move(registration));
+            auto       &registry = WorldSubSystemRegistry::Get();
+            const auto *schema   = registry.GetPersistentSchema(Name(ParticleSystem::NAME.data()), false);
+            ASSERT_NE(schema, nullptr);
+            auto registration    = *schema;
+            registration.factory = [](World &, const Any &config) -> std::unique_ptr<IWorldSubSystem> {
+                const auto *value = config.GetAsConst<ParticleWorldConfig>();
+                if (config && !value)
+                    return {};
+                auto system = std::make_unique<ParticleSystem>();
+                if (!system->SetConfig(value ? *value : ParticleWorldConfig{}))
+                    return {};
+                return system;
+            };
+            registered = registry.Register(Name(ParticleSystem::NAME.data()), std::move(registration));
             ASSERT_TRUE(registered);
         }
 
