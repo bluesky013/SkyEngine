@@ -1076,12 +1076,13 @@ def process_package(package):
             update_cmd = ["git", "submodule", "update", "--init", "--recursive", subName]
             subprocess.run(update_cmd, cwd=clone_dir, check=True)
 
-    # try to apply patch
+    # Normalize CRLF so Windows core.autocrlf checkouts do not corrupt unified diffs.
     patch_path = os.path.join(args.engine, 'cmake', 'patches', name + '.patch')
     if os.path.exists(patch_path):
         repo.git.reset('--hard')
         repo.git.clean('-f')
-        repo.git.apply(patch_path)
+        patch_bytes = Path(patch_path).read_bytes().replace(b'\r\n', b'\n')
+        subprocess.run(['git', 'apply', '-'], cwd=str(clone_dir), input=patch_bytes, check=True)
         print('Apply Patch 成功')
 
     if custom_only:
