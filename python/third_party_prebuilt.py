@@ -10,6 +10,9 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
+import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -30,6 +33,20 @@ IOS_BUILD_TARGETS = {
     'OS64': ('iphoneos', 'arm64'),
     'SIMULATOR64': ('iphonesimulator', 'x86_64'),
     'SIMULATORARM64': ('iphonesimulator', 'arm64'),
+}
+APPLE_PLATFORMS = ('MacOS-x86', 'MacOS-arm', 'IOS')
+ELF_PLATFORMS = ('Linux', 'Android', 'HarmonyOS')
+AR_ARCHIVE_MAGIC = b'!<arch>\n'
+ELF_MAGIC = b'\x7fELF'
+MACHO_MAGICS = {
+    b'\xfe\xed\xfa\xce',
+    b'\xce\xfa\xed\xfe',
+    b'\xfe\xed\xfa\xcf',
+    b'\xcf\xfa\xed\xfe',
+    b'\xca\xfe\xba\xbe',
+    b'\xbe\xba\xfe\xca',
+    b'\xca\xfe\xba\xbf',
+    b'\xbf\xba\xfe\xca',
 }
 
 # GitHub Release single-asset hard limit is 2 GiB.
@@ -299,6 +316,121 @@ def verify_platform_packages(
     return ok_packages, issues
 
 
+def _find_ndk_llvm_strip():
+    candidates = []
+    for env_key in ('ANDROID_NDK_HOME', 'ANDROID_NDK_ROOT'):
+        val = os.environ.get(env_key)
+        if val:
+            candidates.append(Path(val))
+    sdk_root = os.environ.get('ANDROID_HOME') or os.environ.get('ANDROID_SDK_ROOT')
+    if sdk_root:
+        ndk_parent = Path(sdk_root) / 'ndk'
+        if ndk_parent.is_dir():
+            candidates.extend(sorted(ndk_parent.iterdir(), reverse=True))
+    exe_name = 'llvm-strip.exe' if os.name == 'nt' else 'llvm-strip'
+    for ndk_dir in candidates:
+        prebuilt = ndk_dir / 'toolchains/llvm/prebuilt'
+        if not prebuilt.is_dir():
+            continue
+        for host_dir in sorted(prebuilt.iterdir()):
+            tool = host_dir / 'bin' / exe_name
+            if tool.is_file():
+                return str(tool)
+    return shutil.which('llvm-strip')
+
+
+def _find_ohos_llvm_strip(ohos_sdk=None):
+    sdk = ohos_sdk or os.environ.get('OHOS_SDK_NATIVE')
+    if sdk:
+        exe_name = 'llvm-strip.exe' if os.name == 'nt' else 'llvm-strip'
+        tool = Path(sdk) / 'llvm/bin' / exe_name
+        if tool.is_file():
+            return str(tool)
+    return shutil.which('llvm-strip')
+
+
+def resolve_strip_tool(platform, ohos_sdk=None):
+    """Return (mode, strip_exe, codesign_exe) for stripping embedded debug sections."""
+    if platform in APPLE_PLATFORMS:
+        if sys.platform != 'darwin':
+            return None, None, None
+        strip_exe = shutil.which('strip')
+        if not strip_exe:
+            return None, None, None
+        return 'apple', strip_exe, shutil.which('codesign')
+    if platform == 'Android':
+        strip_exe = _find_ndk_llvm_strip()
+        return ('elf', strip_exe, None) if strip_exe else (None, None, None)
+    if platform == 'HarmonyOS':
+        strip_exe = _find_ohos_llvm_strip(ohos_sdk=ohos_sdk)
+        return ('elf', strip_exe, None) if strip_exe else (None, None, None)
+    if platform == 'Linux':
+        strip_exe = shutil.which('llvm-strip') or (shutil.which('strip') if sys.platform.startswith('linux') else None)
+        return ('elf', strip_exe, None) if strip_exe else (None, None, None)
+    return None, None, None
+
+
+def classify_strippable_binary(file_path, strip_mode):
+    """Return 'archive' or 'shared' if file_path is a real binary matching strip_mode, else None."""
+    path = Path(file_path)
+    name = path.name.lower()
+    if strip_mode == 'apple':
+        is_archive = name.endswith('.a')
+        is_shared = name.endswith('.dylib')
+    elif strip_mode == 'elf':
+        is_archive = name.endswith('.a')
+        is_shared = name.endswith('.so') or '.so.' in name
+    else:
+        return None
+
+    if not (is_archive or is_shared):
+        return None
+
+    try:
+        with open(path, 'rb') as stream:
+            header = stream.read(8)
+    except OSError:
+        return None
+
+    if is_archive and header.startswith(AR_ARCHIVE_MAGIC):
+        return 'archive'
+    if is_shared:
+        if strip_mode == 'apple' and len(header) >= 4 and header[:4] in MACHO_MAGICS:
+            return 'shared'
+        if strip_mode == 'elf' and header.startswith(ELF_MAGIC):
+            return 'shared'
+    return None
+
+
+def strip_debug_copy(src_path, dst_path, strip_mode, binary_kind, strip_exe, codesign_exe=None):
+    """Copy src_path to dst_path and strip embedded debug info without mutating src_path."""
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src_path, dst_path)
+    # Static libs from read-only installs may lack owner write bit needed by strip.
+    if os.name != 'nt':
+        os.chmod(dst_path, dst_path.stat().st_mode | 0o200)
+
+    if strip_mode == 'apple':
+        cmd = [strip_exe, '-S', str(dst_path)]
+    elif strip_mode == 'elf':
+        cmd = [strip_exe, '--strip-debug', str(dst_path)]
+    else:
+        raise ValueError(f'unsupported strip mode: {strip_mode}')
+
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f'strip failed for {src_path}: {res.stderr.strip() or res.stdout.strip()}')
+
+    if strip_mode == 'apple' and binary_kind == 'shared' and codesign_exe:
+        sign = subprocess.run([codesign_exe, '--force', '--sign', '-', str(dst_path)], capture_output=True, text=True)
+        if sign.returncode != 0:
+            raise RuntimeError(f'codesign failed for {src_path}: {sign.stderr.strip() or sign.stdout.strip()}')
+
+    if os.name != 'nt':
+        os.chmod(dst_path, Path(src_path).stat().st_mode)
+    return dst_path
+
+
 def pack_platform_archive(
     output_root,
     platform,
@@ -308,6 +440,8 @@ def pack_platform_archive(
     engine_root=REPO_ROOT,
     excluded=None,
     include_pdb=False,
+    strip_debug=None,
+    ohos_sdk=None,
     allow_stale=False,
     allow_oversize=False,
     intermediate_root=None,
@@ -317,6 +451,8 @@ def pack_platform_archive(
     output_root = Path(output_root)
     platform_root = output_root / platform
     archive_path = Path(archive_path)
+    want_strip = (not include_pdb) if strip_debug is None else bool(strip_debug)
+    strip_mode, strip_exe, codesign_exe = resolve_strip_tool(platform, ohos_sdk=ohos_sdk) if want_strip else (None, None, None)
 
     packages = load_thirdparty_packages(engine_root)
     definitions = {item['name']: item for item in packages}
@@ -379,6 +515,7 @@ def pack_platform_archive(
         'config': build_config,
         'excluded': sorted(set(excluded or ())),
         'include_pdb': bool(include_pdb),
+        'strip_debug': bool(strip_mode),
         'created_at': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
         'packages': manifest_packages,
     }
@@ -389,19 +526,41 @@ def pack_platform_archive(
         tmp_path.unlink()
 
     stats = []
-    with zipfile.ZipFile(tmp_path, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=compresslevel) as zf:
-        for name, files in package_entries:
-            raw_bytes = 0
-            comp_bytes = 0
-            for src_path, arc_name in files:
-                zf.write(src_path, arc_name)
-                info = zf.getinfo(arc_name)
-                raw_bytes += info.file_size
-                comp_bytes += info.compress_size
-            stats.append({'name': name, 'files': len(files), 'raw_bytes': raw_bytes, 'compressed_bytes': comp_bytes})
+    stripped_files = 0
+    saved_raw_bytes = 0
+    with tempfile.TemporaryDirectory(prefix='sky_3rd_strip_') as strip_tmp:
+        strip_root = Path(strip_tmp)
+        with zipfile.ZipFile(tmp_path, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=compresslevel) as zf:
+            for name, files in package_entries:
+                raw_bytes = 0
+                comp_bytes = 0
+                for src_path, arc_name in files:
+                    write_path = src_path
+                    if strip_mode:
+                        binary_kind = classify_strippable_binary(src_path, strip_mode)
+                        if binary_kind:
+                            staged_copy = strip_root / arc_name
+                            orig_size = Path(src_path).stat().st_size
+                            write_path = strip_debug_copy(
+                                src_path,
+                                staged_copy,
+                                strip_mode,
+                                binary_kind,
+                                strip_exe,
+                                codesign_exe=codesign_exe,
+                            )
+                            stripped_files += 1
+                            saved_raw_bytes += max(0, orig_size - write_path.stat().st_size)
+                    zf.write(write_path, arc_name)
+                    if write_path != src_path and write_path.exists():
+                        write_path.unlink()
+                    info = zf.getinfo(arc_name)
+                    raw_bytes += info.file_size
+                    comp_bytes += info.compress_size
+                stats.append({'name': name, 'files': len(files), 'raw_bytes': raw_bytes, 'compressed_bytes': comp_bytes})
 
-        zf.writestr(METADATA_FILE, json.dumps(filtered_metadata, indent=2, ensure_ascii=False) + '\n')
-        zf.writestr(PREBUILT_MANIFEST_FILE, json.dumps(prebuilt_manifest, indent=2, ensure_ascii=False) + '\n')
+            zf.writestr(METADATA_FILE, json.dumps(filtered_metadata, indent=2, ensure_ascii=False) + '\n')
+            zf.writestr(PREBUILT_MANIFEST_FILE, json.dumps(prebuilt_manifest, indent=2, ensure_ascii=False) + '\n')
 
     os.replace(tmp_path, archive_path)
     total_size = archive_path.stat().st_size
@@ -418,6 +577,8 @@ def pack_platform_archive(
         'sha256': sha256,
         'size_bytes': total_size,
         'warn_oversize': total_size >= GITHUB_RELEASE_WARN_BYTES,
+        'stripped_files': stripped_files,
+        'saved_raw_bytes': saved_raw_bytes,
         'stats': stats,
         'manifest': prebuilt_manifest,
     }

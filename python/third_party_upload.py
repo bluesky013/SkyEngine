@@ -62,7 +62,9 @@ def parse_args(argv=None):
     parser.add_argument('--exclude', action='append', default=[], help='Extra package name to exclude (repeatable)')
     parser.add_argument('--include-optional', action='store_true',
                         help='Include optional packages normally excluded by default_exclude')
-    parser.add_argument('--include-pdb', action='store_true', help='Include .pdb symbol files in the archive')
+    parser.add_argument('--include-pdb', action='store_true', help='Include .pdb files and keep embedded debug symbols')
+    parser.add_argument('--no-strip-debug', action='store_true',
+                        help='Keep embedded DWARF debug info in .a/.dylib/.so binaries during packaging')
     parser.add_argument('--allow-stale', action='store_true', help='Skip build_metadata.json freshness check')
     parser.add_argument('--allow-oversize', action='store_true', help='Allow archive >= 2 GiB (cannot upload to GitHub Releases)')
     parser.add_argument('--package-only', action='store_true', help='Build zip and sha256 locally without uploading')
@@ -130,6 +132,8 @@ def print_size_report(result):
     print(f"{'TOTAL':<20} {total_files:>7} {format_mb(total_raw):>12} {format_mb(result['size_bytes']):>12}")
     print(f"\nArchive : {result['archive_path']}")
     print(f"SHA-256 : {result['sha256']} ({result['sha256_path']})")
+    if result.get('stripped_files'):
+        print(f"Stripped: {result['stripped_files']} binaries (-{format_mb(result.get('saved_raw_bytes', 0))} raw)")
     if result['warn_oversize']:
         print('[warn] Archive is close to the 2 GiB GitHub Releases single-asset limit.')
 
@@ -212,6 +216,8 @@ def main(argv=None):
             engine_root=engine_root,
             excluded=excluded,
             include_pdb=args.include_pdb,
+            strip_debug=not (args.include_pdb or args.no_strip_debug),
+            ohos_sdk=args.ohos_sdk,
             allow_stale=args.allow_stale,
             allow_oversize=args.allow_oversize,
             intermediate_root=args.intermediate,

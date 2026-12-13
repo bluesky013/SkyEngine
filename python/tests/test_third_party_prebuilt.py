@@ -345,6 +345,97 @@ class ThirdPartyPrebuiltTest(unittest.TestCase):
             self.assertTrue(bootstrap.build_package('sfmt', '/src/sfmt', {}, None, None, header_only=False))
             self.assertEqual([call.args[2] for call in build_type.call_args_list], ['Debug'])
 
+    def test_classify_strippable_binary_checks_magic_headers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ar_lib = root / 'libfoo.a'
+            ar_lib.write_bytes(b'!<arch>\nrest')
+            macho = root / 'libfoo.dylib'
+            macho.write_bytes(b'\xcf\xfa\xed\xfe' + b'\x00' * 16)
+            elf = root / 'libfoo.so.1'
+            elf.write_bytes(b'\x7fELF' + b'\x00' * 16)
+            fake = root / 'libfake.dylib'
+            fake.write_bytes(b'not-a-binary')
+            header = root / 'foo.h'
+            header.write_bytes(b'!<arch>\n')
+
+            self.assertEqual(PREBUILT.classify_strippable_binary(ar_lib, 'apple'), 'archive')
+            self.assertEqual(PREBUILT.classify_strippable_binary(macho, 'apple'), 'shared')
+            self.assertIsNone(PREBUILT.classify_strippable_binary(elf, 'apple'))
+            self.assertIsNone(PREBUILT.classify_strippable_binary(fake, 'apple'))
+            self.assertIsNone(PREBUILT.classify_strippable_binary(header, 'apple'))
+
+            self.assertEqual(PREBUILT.classify_strippable_binary(ar_lib, 'elf'), 'archive')
+            self.assertEqual(PREBUILT.classify_strippable_binary(elf, 'elf'), 'shared')
+            self.assertIsNone(PREBUILT.classify_strippable_binary(macho, 'elf'))
+
+    def test_pack_strips_debug_copy_without_mutating_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            engine, _ = self._create_fake_engine_and_3rd(root)
+            packages = json.loads((engine / 'cmake/thirdparty.json').read_text(encoding='utf-8'))['packages']
+            definitions = {item['name']: item for item in packages}
+            src_3rd = root / 'src_mac_3rd'
+            mac_dir = src_3rd / 'MacOS-x86'
+            metadata = {
+                pkg['name']: {
+                    'key': PREBUILT.compute_package_key(pkg, 'MacOS-x86', definitions=definitions, engine_root=engine),
+                    'platform': 'MacOS-x86',
+                }
+                for pkg in packages[:2]
+            }
+            mac_dir.mkdir(parents=True)
+            (mac_dir / 'build_metadata.json').write_text(json.dumps(metadata), encoding='utf-8')
+            orig_bytes = b'!<arch>\n' + b'D' * 4096
+            archive_lib = mac_dir / 'sfmt/lib/Debug/libSFMT.a'
+            archive_lib.parent.mkdir(parents=True, exist_ok=True)
+            archive_lib.write_bytes(orig_bytes)
+            rj = mac_dir / 'rapidjson/include/rapidjson.h'
+            rj.parent.mkdir(parents=True, exist_ok=True)
+            rj.write_text('rj', encoding='utf-8')
+
+            def fake_strip(src_path, dst_path, strip_mode, binary_kind, strip_exe, codesign_exe=None):
+                dst_path.parent.mkdir(parents=True, exist_ok=True)
+                dst_path.write_bytes(b'!<arch>\nSTRIPPED')
+                return dst_path
+
+            with mock.patch.object(PREBUILT, 'resolve_strip_tool', return_value=('apple', '/usr/bin/strip', None)), \
+                    mock.patch.object(PREBUILT, 'strip_debug_copy', side_effect=fake_strip) as strip_mock:
+                result = PREBUILT.pack_platform_archive(
+                    output_root=src_3rd,
+                    platform='MacOS-x86',
+                    archive_path=root / 'stage/stripped.zip',
+                    version='v1.0.0',
+                    build_config='Debug',
+                    engine_root=engine,
+                    excluded={'usd'},
+                )
+                self.assertEqual(strip_mock.call_count, 1)
+                self.assertTrue(result['manifest']['strip_debug'])
+                self.assertEqual(result['stripped_files'], 1)
+                self.assertEqual(result['saved_raw_bytes'], len(orig_bytes) - len(b'!<arch>\nSTRIPPED'))
+                # Original source library must never be modified in place.
+                self.assertEqual(archive_lib.read_bytes(), orig_bytes)
+                with zipfile.ZipFile(result['archive_path'], 'r') as zf:
+                    self.assertEqual(zf.read('sfmt/lib/Debug/libSFMT.a'), b'!<arch>\nSTRIPPED')
+
+                # Disabling strip_debug keeps original payload intact.
+                strip_mock.reset_mock()
+                unstripped = PREBUILT.pack_platform_archive(
+                    output_root=src_3rd,
+                    platform='MacOS-x86',
+                    archive_path=root / 'stage/unstripped.zip',
+                    version='v1.0.0',
+                    build_config='Debug',
+                    engine_root=engine,
+                    excluded={'usd'},
+                    strip_debug=False,
+                )
+                self.assertEqual(strip_mock.call_count, 0)
+                self.assertFalse(unstripped['manifest']['strip_debug'])
+                with zipfile.ZipFile(unstripped['archive_path'], 'r') as zf:
+                    self.assertEqual(zf.read('sfmt/lib/Debug/libSFMT.a'), orig_bytes)
+
 
 if __name__ == '__main__':
     unittest.main()
