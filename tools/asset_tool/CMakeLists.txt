@@ -7,9 +7,12 @@ sky_add_exe(TARGET AssetTool
         Framework
 )
 
-set(_asset_tool_manifests "${CMAKE_CURRENT_SOURCE_DIR}/../../configs/modules_asset_audit.json")
+# Canonicalize the shared configs path: a `..`-relative spelling that resolves to
+# the same file as another CMake input makes Ninja reject the duplicate output.
+get_filename_component(_asset_tool_configs "${CMAKE_CURRENT_SOURCE_DIR}/../../configs" ABSOLUTE)
+set(_asset_tool_manifests "${_asset_tool_configs}/modules_asset_audit.json")
 if(SKY_DEVELOP)
-    list(APPEND _asset_tool_manifests "${CMAKE_CURRENT_SOURCE_DIR}/../../configs/modules_asset_tool.json")
+    list(APPEND _asset_tool_manifests "${_asset_tool_configs}/modules_asset_tool.json")
 endif()
 set(_asset_tool_modules)
 foreach(_manifest IN LISTS _asset_tool_manifests)
@@ -32,7 +35,7 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/module_resources.cmake")
 sky_runtime_resource_directory(_asset_tool_resource_directory)
 foreach(_manifest modules_asset_tool.json modules_asset_audit.json)
     file(GENERATE OUTPUT "${_asset_tool_resource_directory}/configs/${_manifest}"
-        INPUT "${CMAKE_CURRENT_SOURCE_DIR}/../../configs/${_manifest}")
+        INPUT "${_asset_tool_configs}/${_manifest}")
 endforeach()
 if(SKY_MODULE_PACKAGING STREQUAL "static")
     get_property(_all_static_modules GLOBAL PROPERTY SKY_STATIC_MODULE_TARGETS)

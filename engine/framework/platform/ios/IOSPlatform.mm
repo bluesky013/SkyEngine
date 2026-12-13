@@ -6,6 +6,7 @@
 #include "IOSNativeTextInput.h"
 #include "IOSWindow.h"
 
+#include <framework/platform/BundleFileSystem.h>
 #include <framework/platform/IOSSceneHost.h>
 
 #include <cstdlib>
@@ -44,8 +45,8 @@ namespace sky {
     bool IOSPlatform::Init(const PlatformInfo &info)
     {
         nativeApp        = info.application != nullptr ? info.application : (__bridge void *)[UIApplication sharedApplication];
-        bundleFileSystem = new NativeFileSystem(FilePath(GetBundlePath()));
-        return nativeApp != nullptr;
+        bundleFileSystem = CreateBundleFileSystem(FileSystemPtr(new NativeFileSystem(FilePath(GetBundlePath()))));
+        return nativeApp != nullptr && bundleFileSystem != nullptr;
     }
 
     uint64_t IOSPlatform::GetPerformanceFrequency() const

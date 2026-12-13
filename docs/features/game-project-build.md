@@ -280,6 +280,12 @@ without cross-tier UUID conflicts (quality tiers use distinct bundle names, e.g.
   `bundles` list, else the cook config's distribution.
 - `GameApplication` reads `products/bundles.json` and mounts **exactly** those bundles (no filesystem enumeration);
   when the manifest is absent it falls back to `common`. `--project` dev mode skips product bundles.
+- With `assetPackaging: "pkg"` the staged `configs/` and `products/` are packed into `resourceNNN.pkg` volumes plus
+  a `resource.meta` manifest at the bundle root (see the asset pipeline doc). The volumes are read-only
+  `PackageFileSystem`s; product publishing/cook still writes to the native filesystem. `assetPackagingVolumeBytes`
+  sets the per-volume byte limit (0 = single volume). Android keeps the volumes in `assets/` and disables APK
+  compression for them. `shaderCachePackaging: "separate"` moves `products/shaders/` into its own
+  `shader.meta`/`shaderNNN.pkg` group so the shader cache can be distributed or updated independently.
 
 Missing AssetTool or a failed cook stops the command. Old APK/HAP/IPA/ZIP deliverables are retired before cooking.
 Each export prepares configuration/product staging once; Apple also rebuilds the app directory while reusing

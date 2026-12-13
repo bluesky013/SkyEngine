@@ -65,8 +65,12 @@ namespace sky {
         // `products/bundles.json` manifest (see the add-packaged-asset-bundles
         // change). Mount exactly the listed bundles; fall back to `common` when the
         // manifest is absent (e.g. a dev/source run).
-        void MountProductBundles(const FileSystemPtr &root)
+        bool MountProductBundles(const FileSystemPtr &root)
         {
+            if (root == nullptr) {
+                LOG_E(TAG, "bundle filesystem is unavailable; cannot mount product bundles");
+                return false;
+            }
             std::vector<std::string> bundles;
             if (FilePtr manifest = root->OpenFile("products/bundles.json")) {
                 std::string text;
@@ -86,10 +90,21 @@ namespace sky {
                 bundles.emplace_back("common");
             }
             for (const auto &key : bundles) {
-                auto bundleFs = root->CreateSubSystem("products/" + key, false);
-                AssetManager::Get()->AddAssetProductBundle(new HashedAssetBundle(bundleFs, key));
+                const auto bundleFs = root->CreateSubSystem("products/" + key, false);
+                if (bundleFs == nullptr) {
+                    LOG_E(TAG, "product bundle unavailable: %s", key.c_str());
+                    continue;
+                }
+                // Read-only roots (pkg volumes) use PackageAssetBundle; writable native
+                // directories keep the hashed bundle that can also publish products.
+                if (bundleFs->IsReadOnly()) {
+                    AssetManager::Get()->AddAssetProductBundle(new PackageAssetBundle(bundleFs, key));
+                } else {
+                    AssetManager::Get()->AddAssetProductBundle(new HashedAssetBundle(bundleFs, key));
+                }
                 LOG_I(TAG, "mounted product bundle '%s'", key.c_str());
             }
+            return true;
         }
 
         bool HasProjectArg(int argc, char **argv)
@@ -109,22 +124,16 @@ namespace sky {
         // the project tree (source assets) later in ParseStartArgs.
         const bool mountBundles = !HasProjectArg(argc, argv);
 #if defined(SKY_PLATFORM_ANDROID) || defined(SKY_PLATFORM_IOS) || defined(SKY_PLATFORM_OHOS)
-        // Mobile work files stay in the writable app data directory; packaged
-        // configs/products are read separately through the bundle filesystem.
-        workFs = new NativeFileSystem(Platform::Get()->GetInternalPath());
-        AssetManager::Get()->SetWorkFileSystem(workFs);
-        if (mountBundles) {
-            MountProductBundles(Platform::Get()->GetBundleFileSystem());
-        }
+        // Mobile work files stay in writable app data; configs/products come from the bundle FS.
+        const auto workRoot = Platform::Get()->GetInternalPath();
 #else
-        // No project argument outside editor mode: use the bundle path so the
-        // builtin configs/assets deployed next to the executable are found.
-        workFs = new NativeFileSystem(Platform::Get()->GetBundlePath());
-        AssetManager::Get()->SetWorkFileSystem(workFs);
-        if (mountBundles) {
-            MountProductBundles(workFs);
-        }
+        const auto workRoot = Platform::Get()->GetBundlePath();
 #endif
+        workFs = new NativeFileSystem(workRoot);
+        AssetManager::Get()->SetWorkFileSystem(workFs);
+        if (mountBundles && !MountProductBundles(Platform::Get()->GetBundleFileSystem())) {
+            return false;
+        }
         if (!Application::Init(argc, argv)) {
             return false;
         }
@@ -223,8 +232,8 @@ namespace sky {
         if (defaultScene.empty()) {
             return true;
         }
-        if (hasProject) {
-            MountProductBundles(workFs);
+        if (hasProject && !MountProductBundles(workFs)) {
+            return false;
         }
         std::string error;
         if (!LoadWorldAsset(defaultScene, world, error)) {

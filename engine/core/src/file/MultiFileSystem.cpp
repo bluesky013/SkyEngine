@@ -10,7 +10,23 @@ namespace sky {
 
     void MultiFileSystem::AddFileSystem(FileSystemPtr fs)
     {
+        if (fs == nullptr) {
+            return;
+        }
         mFileSystems.emplace_back(std::move(fs));
+        RefreshPath();
+    }
+
+    void MultiFileSystem::RefreshPath()
+    {
+        std::string identity = "multi";
+        for (const auto &fs : mFileSystems) {
+            if (fs != nullptr) {
+                identity += "|";
+                identity += fs->GetPath().GetStr();
+            }
+        }
+        compositePath = FilePath(identity);
     }
 
     bool MultiFileSystem::FileExist(const FilePath &path) const
@@ -26,10 +42,7 @@ namespace sky {
     FilePtr MultiFileSystem::OpenFile(const FilePath &path)
     {
         for (const auto &fs : mFileSystems) {
-            if (!fs->FileExist(path)) {
-                continue;
-            }
-            auto file = fs->OpenFile(path);
+            const auto file = fs->OpenFile(path);
             if (file != nullptr) {
                 return file;
             }
@@ -55,6 +68,23 @@ namespace sky {
             }
         }
         return true;
+    }
+
+    FileSystemPtr MultiFileSystem::CreateSubSystem(const std::string &path, bool createDir)
+    {
+        CounterPtr<MultiFileSystem> multi = new MultiFileSystem();
+        bool                        any   = false;
+        for (const auto &fs : mFileSystems) {
+            auto sub = fs->CreateSubSystem(path, createDir);
+            if (sub != nullptr) {
+                multi->AddFileSystem(std::move(sub));
+                any = true;
+            }
+        }
+        if (!any) {
+            return nullptr;
+        }
+        return multi;
     }
 
 } // namespace sky

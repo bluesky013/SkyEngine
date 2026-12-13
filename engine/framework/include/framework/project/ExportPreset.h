@@ -69,6 +69,12 @@ namespace sky {
         // modules into the host via a generated registration).
         std::string packing = "dynamic";
 
+        // Asset packaging (loose|pkg) and per-volume byte limit (0 = single volume).
+        std::string assetPackaging            = "loose";
+        uint64_t    assetPackagingVolumeBytes = 0;
+        // Shader cache packaging: embedded (with products) | separate (shader.meta).
+        std::string shaderCachePackaging      = "embedded";
+
         // CMake build escape hatches (configure-time). `cacheVariables` is a JSON
         // object on disk, an ordered sequence in memory (see ExportPresetCacheVariable).
         std::vector<ExportPresetCacheVariable> cacheVariables;

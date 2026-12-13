@@ -338,12 +338,6 @@ namespace sky {
         return false;
     }
 
-    FileSystemPtr MacosPlatform::GetBundleFileSystem()
-    {
-        const std::string path = GetBundlePath();
-        return path.empty() ? FileSystemPtr{} : FileSystemPtr(new NativeFileSystem(path));
-    }
-
     void MacosPlatform::RevealInFileExplorer(const std::string &path)
     {
         if (path.empty()) {

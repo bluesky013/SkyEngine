@@ -13,6 +13,7 @@
 #include <framework/performance/AdaptivePerfManager.h>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 
 namespace sky {
@@ -144,6 +145,12 @@ namespace sky {
 
     protected:
         LaunchCallback launchCallback;
+
+    private:
+        std::mutex    bundleFileSystemMutex;
+        FileSystemPtr cachedBundleFileSystem;
+        std::string   cachedBundlePath;
+        bool          bundleFileSystemCached = false;
     };
 
     class Platform : public Singleton<Platform> {

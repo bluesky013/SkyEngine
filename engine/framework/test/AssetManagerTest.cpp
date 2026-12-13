@@ -346,7 +346,7 @@ struct MAggData : public RefObject {
 };
 
 template <>
-struct AssetTraits<MAggData> {
+struct sky::AssetTraits<MAggData> {
     using DataType                                = MAggData;
     static constexpr SerializeType SERIALIZE_TYPE = SerializeType::BIN;
 
@@ -412,7 +412,7 @@ struct T2Data : public RefObject {
 };
 
 template <>
-struct AssetTraits<T1Data> {
+struct sky::AssetTraits<T1Data> {
     using DataType                                = T1Data;
     static constexpr SerializeType SERIALIZE_TYPE = SerializeType::BIN;
 
@@ -420,7 +420,7 @@ struct AssetTraits<T1Data> {
 };
 
 template <>
-struct AssetTraits<T2Data> {
+struct sky::AssetTraits<T2Data> {
     using DataType                                = T2Data;
     static constexpr SerializeType SERIALIZE_TYPE = SerializeType::BIN;
 
@@ -433,7 +433,7 @@ struct T3Data : public RefObject {
 };
 
 template <>
-struct AssetTraits<T3Data> {
+struct sky::AssetTraits<T3Data> {
     using DataType                                = T3Data;
     static constexpr SerializeType SERIALIZE_TYPE = SerializeType::BIN;
 
@@ -448,7 +448,7 @@ struct BulkData : public RefObject {
 };
 
 template <>
-struct AssetTraits<BulkData> {
+struct sky::AssetTraits<BulkData> {
     using DataType                                = BulkData;
     static constexpr SerializeType SERIALIZE_TYPE = SerializeType::BIN;
 

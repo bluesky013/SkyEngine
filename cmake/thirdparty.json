@@ -298,7 +298,8 @@
 			"platforms": [
 				"Win32",
 				"MacOS-x86",
-				"MacOS-arm"
+				"MacOS-arm",
+				"Linux"
 			],
 			"options": {
 				"BUILD_SHARED_LIBS": "ON",
@@ -315,8 +316,12 @@
 			"platforms": [
 				"Win32",
 				"MacOS-x86",
-				"MacOS-arm"
-			]
+				"MacOS-arm",
+				"Linux"
+			],
+			"options_Linux": {
+				"CMAKE_POSITION_INDEPENDENT_CODE": "ON"
+			}
 		},
 		{
 			"name": "stb",
@@ -326,7 +331,8 @@
 			"platforms": [
 				"Win32",
 				"MacOS-x86",
-				"MacOS-arm"
+				"MacOS-arm",
+				"Linux"
 			]
 		},
 		{
@@ -369,7 +375,8 @@
 			"platforms": [
 				"Win32",
 				"MacOS-x86",
-				"MacOS-arm"
+				"MacOS-arm",
+				"Linux"
 			],
 			"options": {
 				"ASTCENC_CLI": "OFF",
@@ -377,6 +384,9 @@
 				"ASTCENC_DECOMPRESSOR": "OFF",
 				"ASTCENC_INVARIANCE": "ON",
 				"ASTCENC_UNIVERSAL_BUILD": "OFF"
+			},
+			"options_Linux": {
+				"CMAKE_POSITION_INDEPENDENT_CODE": "ON"
 			}
 		},
 		{

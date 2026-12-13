@@ -350,3 +350,58 @@ TEST(ExportPresetTest, InvalidShaderEnvironmentsFailWithoutReplacingLoadedPreset
     EXPECT_FALSE(std::filesystem::exists(root / "invalid.json"));
     std::filesystem::remove_all(root);
 }
+
+TEST(ExportPresetTest, AssetPackagingDefaultsRoundTripAndValidation)
+{
+    const auto root = std::filesystem::temp_directory_path() / ("sky_pkg_preset_" + sky::Uuid::Create().ToString());
+    std::filesystem::create_directories(root);
+    const auto path = (root / "export_presets.json").string();
+
+    {
+        std::ofstream file(path);
+        file << R"([{"name":"legacy","platform":"linux"}])";
+    }
+    sky::ExportPresets presets;
+    ASSERT_TRUE(presets.Load(path));
+    ASSERT_EQ(presets.presets.size(), 1u);
+    EXPECT_EQ(presets.presets[0].assetPackaging, "loose");
+    EXPECT_EQ(presets.presets[0].assetPackagingVolumeBytes, 0u);
+    EXPECT_EQ(presets.presets[0].shaderCachePackaging, "embedded");
+
+    presets.presets[0].assetPackaging            = "pkg";
+    presets.presets[0].assetPackagingVolumeBytes = 524288000u;
+    presets.presets[0].shaderCachePackaging      = "separate";
+    ASSERT_TRUE(presets.Save(path));
+
+    sky::ExportPresets reloaded;
+    ASSERT_TRUE(reloaded.Load(path));
+    ASSERT_EQ(reloaded.presets.size(), 1u);
+    EXPECT_EQ(reloaded.presets[0].assetPackaging, "pkg");
+    EXPECT_EQ(reloaded.presets[0].assetPackagingVolumeBytes, 524288000u);
+    EXPECT_EQ(reloaded.presets[0].shaderCachePackaging, "separate");
+
+    for (const auto *invalid : {
+             R"([{"name":"bad","platform":"linux","assetPackaging":"zip"}])",
+             R"([{"name":"bad","platform":"linux","assetPackaging":123}])",
+             R"([{"name":"bad","platform":"linux","shaderCachePackaging":"split"}])",
+             R"([{"name":"bad","platform":"linux","shaderCachePackaging":true}])",
+             R"([{"name":"bad","platform":"linux","assetPackagingVolumeBytes":-1}])",
+             R"([{"name":"bad","platform":"linux","assetPackagingVolumeBytes":true}])",
+             R"([{"name":"bad","platform":"linux","assetPackagingVolumeBytes":"100"}])",
+         }) {
+        {
+            std::ofstream file(path);
+            file << invalid;
+        }
+        EXPECT_FALSE(reloaded.Load(path)) << invalid;
+        ASSERT_EQ(reloaded.presets.size(), 1u);
+        EXPECT_EQ(reloaded.presets[0].assetPackaging, "pkg");
+    }
+
+    reloaded.presets[0].assetPackaging = "unknown";
+    EXPECT_FALSE(reloaded.Save((root / "invalid_save.json").string()));
+    EXPECT_FALSE(std::filesystem::exists(root / "invalid_save.json"));
+
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+}

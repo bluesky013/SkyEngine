@@ -75,6 +75,21 @@ namespace sky {
                     preset.platform == "harmonyos" || preset.platform == "ios");
         }
 
+        bool ValidAssetPackaging(std::string_view value)
+        {
+            return value == "loose" || value == "pkg";
+        }
+
+        bool ValidShaderCachePackaging(std::string_view value)
+        {
+            return value == "embedded" || value == "separate";
+        }
+
+        bool ValidPackagingSettings(const ExportPreset &preset)
+        {
+            return ValidAssetPackaging(preset.assetPackaging) && ValidShaderCachePackaging(preset.shaderCachePackaging);
+        }
+
         void SaveShaderEnvironment(const ExportPresetShaderEnvironment &value, JsonOutputArchive &ar)
         {
             ar.StartObject();
@@ -200,13 +215,22 @@ namespace sky {
 
         bool LoadPreset(ExportPreset &value, JsonInputArchive &ar)
         {
-            bool validOrientation = true;
+            bool validFields = true;
             ar.ForEachMember([&](const std::string &key, const JsonInputArchive::Value &json) {
                 if (key == "orientation") {
-                    validOrientation = json.IsString() && ValidOrientation(std::string_view(json.GetString(), json.GetStringLength()));
+                    validFields = validFields && json.IsString() &&
+                                  ValidOrientation(std::string_view(json.GetString(), json.GetStringLength()));
+                } else if (key == "assetPackaging") {
+                    validFields = validFields && json.IsString() &&
+                                  ValidAssetPackaging(std::string_view(json.GetString(), json.GetStringLength()));
+                } else if (key == "shaderCachePackaging") {
+                    validFields = validFields && json.IsString() &&
+                                  ValidShaderCachePackaging(std::string_view(json.GetString(), json.GetStringLength()));
+                } else if (key == "assetPackagingVolumeBytes") {
+                    validFields = validFields && json.IsUint64();
                 }
             });
-            if (!validOrientation)
+            if (!validFields)
                 return false;
             const Uuid      typeId = TypeInfo<ExportPreset>::RegisteredId();
             const TypeNode *node   = GetTypeNode(typeId);
@@ -266,7 +290,7 @@ namespace sky {
                 }
                 SetValueRaw(&value, typeId, name, field.Data());
             }
-            return ValidPresetOrientation(value) && ValidShaderEnvironments(value);
+            return ValidPresetOrientation(value) && ValidShaderEnvironments(value) && ValidPackagingSettings(value);
         }
 
         // The document is a bare array of presets, or an object with a `presets` array.
@@ -325,7 +349,7 @@ namespace sky {
     bool ExportPresets::Save(const std::string &path) const
     {
         for (const auto &preset : presets)
-            if (!ValidPresetOrientation(preset) || !ValidShaderEnvironments(preset))
+            if (!ValidPresetOrientation(preset) || !ValidShaderEnvironments(preset) || !ValidPackagingSettings(preset))
                 return false;
         OFileArchive out(FilePath{path}, std::ios::binary | std::ios::trunc);
         if (!out.IsOpen()) {
@@ -446,34 +470,46 @@ namespace sky {
             .Property(static_cast<uint32_t>(CommonPropertyKey::LABEL), Any(std::string_view("Module Packing (dynamic|static)")))
             .Property(static_cast<uint32_t>(CommonPropertyKey::CATEGORY), Any(std::string_view("Build")))
             .Property(static_cast<uint32_t>(CommonPropertyKey::ORDER), Any(46))
+            .Member<&ExportPreset::assetPackaging>("assetPackaging")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::LABEL), Any(std::string_view("Asset Packaging (loose|pkg)")))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::CATEGORY), Any(std::string_view("Build")))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ORDER), Any(47))
+            .Member<&ExportPreset::assetPackagingVolumeBytes>("assetPackagingVolumeBytes")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::LABEL), Any(std::string_view("Asset Pkg Volume Bytes (0 = single)")))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::CATEGORY), Any(std::string_view("Build")))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ORDER), Any(48))
+            .Member<&ExportPreset::shaderCachePackaging>("shaderCachePackaging")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::LABEL), Any(std::string_view("Shader Cache Packaging (embedded|separate)")))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::CATEGORY), Any(std::string_view("Build")))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ORDER), Any(49))
             .Member<&ExportPreset::shaderTargets>("shaderTargets")
             .Property(static_cast<uint32_t>(CommonPropertyKey::LABEL), Any(std::string_view("Shader Targets (vulkan|metal|d3d12)")))
             .Property(static_cast<uint32_t>(CommonPropertyKey::CATEGORY), Any(std::string_view("Build")))
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ORDER), Any(47))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ORDER), Any(50))
             .Member<&ExportPreset::shaderEnvironments>("shaderEnvironments")
             .Property(static_cast<uint32_t>(CommonPropertyKey::LABEL), Any(std::string_view("Shader Environments")))
             .Property(static_cast<uint32_t>(CommonPropertyKey::CATEGORY), Any(std::string_view("Build")))
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ORDER), Any(48))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ORDER), Any(51))
             .Member<&ExportPreset::cacheVariables>("cacheVariables")
             .Property(static_cast<uint32_t>(CommonPropertyKey::LABEL), Any(std::string_view("Cache Variables")))
             .Property(static_cast<uint32_t>(CommonPropertyKey::CATEGORY), Any(std::string_view("Build")))
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ORDER), Any(50))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ORDER), Any(52))
             .Member<&ExportPreset::compileDefinitions>("compileDefinitions")
             .Property(static_cast<uint32_t>(CommonPropertyKey::LABEL), Any(std::string_view("Compile Definitions")))
             .Property(static_cast<uint32_t>(CommonPropertyKey::CATEGORY), Any(std::string_view("Build")))
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ORDER), Any(51))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ORDER), Any(53))
             .Member<&ExportPreset::compileFlags>("compileFlags")
             .Property(static_cast<uint32_t>(CommonPropertyKey::LABEL), Any(std::string_view("Compile Flags")))
             .Property(static_cast<uint32_t>(CommonPropertyKey::CATEGORY), Any(std::string_view("Build")))
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ORDER), Any(52))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ORDER), Any(54))
             .Member<&ExportPreset::extraConfigureArgs>("extraConfigureArgs")
             .Property(static_cast<uint32_t>(CommonPropertyKey::LABEL), Any(std::string_view("Extra Configure Args")))
             .Property(static_cast<uint32_t>(CommonPropertyKey::CATEGORY), Any(std::string_view("Build")))
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ORDER), Any(53))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ORDER), Any(55))
             .Member<&ExportPreset::extraBuildArgs>("extraBuildArgs")
             .Property(static_cast<uint32_t>(CommonPropertyKey::LABEL), Any(std::string_view("Extra Build Args")))
             .Property(static_cast<uint32_t>(CommonPropertyKey::CATEGORY), Any(std::string_view("Build")))
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ORDER), Any(54))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ORDER), Any(56))
             .JsonSave<&SavePreset>()
             .JsonLoad<&LoadPreset>();
 

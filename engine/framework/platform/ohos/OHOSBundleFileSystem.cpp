@@ -164,7 +164,8 @@ namespace sky {
 
         class RawfileSystem final : public IFileSystem {
         public:
-            RawfileSystem(std::shared_ptr<NativeResourceManager> resources, std::string root) : manager(std::move(resources)), base(std::move(root))
+            RawfileSystem(std::shared_ptr<NativeResourceManager> resources, std::string root)
+                : manager(std::move(resources)), base(std::move(root)), selfPath("ohos|" + base)
             {
             }
 
@@ -197,6 +198,10 @@ namespace sky {
                 }
                 return new RawfileSystem(manager, std::move(name));
             }
+            const FilePath &GetPath() const override
+            {
+                return selfPath;
+            }
 
         private:
             bool Resolve(const std::string &path, std::string &out) const
@@ -209,6 +214,7 @@ namespace sky {
             }
             std::shared_ptr<NativeResourceManager> manager;
             std::string                            base;
+            FilePath                               selfPath;
         };
     } // namespace
 

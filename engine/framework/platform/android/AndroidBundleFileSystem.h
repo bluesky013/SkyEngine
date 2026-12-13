@@ -48,9 +48,11 @@ namespace sky {
         FilePtr       OpenFile(const FilePath &name) override;
         FilePtr       CreateOrOpenFile(const FilePath &name) override;
         FileSystemPtr CreateSubSystem(const std::string &path, bool createDir) override;
+        const FilePath &GetPath() const override { return selfPath; }
 
     private:
         std::string basePath;
+        FilePath    selfPath{"apk"};
         bool        valid = false;
     };
 

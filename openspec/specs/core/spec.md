@@ -259,3 +259,71 @@ Core SHALL provide `Uuid::CreateNameV5(namespace, name)` compatible with RFC 956
 #### Scenario: City namespace compatibility
 - **WHEN** existing CityLab source and collision naming inputs are supplied
 - **THEN** Core computes the same UUIDs as the current Python v5 generator without changing project sources or existing identities.
+
+### Requirement: Read-only pkg container with a validated TOC
+
+A `.pkg` SHALL be a read-only container with a 48-byte versioned header recording `packageId`, `volumeIndex`, `volumeCount`, `entryCount`, `tocOffset`, `tocSize`, and `tocCrc32`, and a table of contents whose entries record the canonical relative path, data offset, byte size, uncompressed size, compression method, CRC32 checksum, and alignment, with normalized paths and deterministic entry order.
+
+#### Scenario: Valid container is indexed
+- **WHEN** a `.pkg` with a valid header and TOC is opened
+- **THEN** every entry SHALL be addressable by its canonical relative path
+
+#### Scenario: Corrupt container is rejected safely
+- **WHEN** the magic, version, TOC bounds/CRC, or an entry checksum is invalid
+- **THEN** opening or reading the container SHALL fail with an error without crashing or exposing corrupt bytes
+
+#### Scenario: Deterministic rebuild
+- **WHEN** the same input files are packed twice
+- **THEN** the produced `.pkg` SHALL have identical entry order and content bytes
+
+### Requirement: PackageFileSystem implements the existing read interface
+
+`PackageFileSystem` SHALL implement the existing `IFileSystem` seam and `PackageFile` SHALL implement `IFile` without changing their method signatures, and the filesystem SHALL be read-only so `IsReadOnly()` returns true, `CreateOrOpenFile` returns null, and write/rename/lock/remove operations report unsupported. `NativeFile::ReadData` SHALL support 64-bit offsets without 32-bit signed truncation.
+
+#### Scenario: Read a file
+- **WHEN** a caller opens an existing entry and calls `ReadData`/`ReadBin`/`ReadString`/`ReadAsArchive`
+- **THEN** the returned bytes SHALL equal the bytes stored in the container
+
+#### Scenario: Positional reads
+- **WHEN** a caller reads a sub-range or obtains a readable archive for an entry
+- **THEN** the read SHALL be served from that entry's `[offset,size)` slice without reading unrelated entries
+
+#### Scenario: Missing entry
+- **WHEN** `FileExist`/`OpenFile` is called for a path not in the TOC
+- **THEN** it SHALL return false/null without crashing
+
+#### Scenario: Writes are refused
+- **WHEN** a caller calls `CreateOrOpenFile`, `CreateSubSystem(..., true)`, or a write operation on the pkg filesystem
+- **THEN** it SHALL return null/unsupported and SHALL NOT modify the container
+
+### Requirement: Sub-path views and unique identity
+
+`PackageFileSystem::CreateSubSystem(prefix, false)` SHALL return a read-only view rooted at `prefix` in the same container, and `GetPath()` SHALL return a value that uniquely identifies the container plus the current prefix so path-keyed caches do not collide. `MultiFileSystem` SHALL implement `CreateSubSystem` and unique `GetPath()`.
+
+#### Scenario: Mount a product bundle sub-path
+- **WHEN** the runtime calls `CreateSubSystem("products/common", false)` on the bundle pkg filesystem
+- **THEN** the returned view SHALL resolve `product.index` and `<uuid>.bin` paths relative to that prefix
+
+#### Scenario: Distinct cache identities
+- **WHEN** two views of the same container (or different containers) are queried for their path
+- **THEN** they SHALL return distinct identity strings
+
+### Requirement: Multi-volume packages are discovered and mounted together
+
+Each package group SHALL provide a fixed-path manifest at the bundle root (`resource.meta` for configs/assets, `shader.meta` for the separate shader-cache group) describing `formatVersion`, `packageId`, `volumeCount`, and the volume file names/sizes; the runtime SHALL read every present group manifest, open all listed volumes via `PackageFileSystem::Create`, verify each volume header's `packageId`/`volumeIndex`/`volumeCount`/`size` is consecutive and consistent within its group, and merge all groups into one O(1) lookup index with each logical path appearing in at most one volume.
+
+#### Scenario: Mount all volumes
+- **WHEN** `resource.meta` lists `resource001.pkg`, `resource002.pkg`, `resource003.pkg`
+- **THEN** the runtime SHALL open all three and make every entry across them readable through one bundle filesystem
+
+#### Scenario: Two package groups
+- **WHEN** both `resource.meta` and `shader.meta` are present
+- **THEN** the runtime SHALL mount both groups so `configs/...` resolves from the resource group and `products/shaders/...` from the shader group
+
+#### Scenario: Missing or mismatched volume
+- **WHEN** a listed volume is absent or its `packageId`/version/index/size/path-uniqueness does not match the manifest
+- **THEN** mounting SHALL fail with an explicit error (returning null) and SHALL NOT fall back or serve a partial package
+
+#### Scenario: Manifest is the discovery entry
+- **WHEN** the bundle filesystem cannot enumerate directories (e.g. Android assets or HarmonyOS rawfile)
+- **THEN** the runtime SHALL discover volumes solely from `resource.meta` / `shader.meta` by fixed path

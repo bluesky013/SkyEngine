@@ -17,7 +17,10 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MANIFEST = REPO_ROOT / "configs" / "export_preset.schema.json"
-PACKAGE_SCRIPT = REPO_ROOT / "python" / "package_project.py"
+PACKAGE_SCRIPTS = (
+    REPO_ROOT / "python" / "package_project.py",
+    REPO_ROOT / "python" / "pkg_archive.py",
+)
 
 # preset.get('key') / preset.get("key") and preset['key'] / preset["key"]
 KEY_PATTERNS = (
@@ -36,11 +39,11 @@ class ExportPresetSchemaTest(unittest.TestCase):
     def test_cli_keys_are_covered_by_manifest(self):
         manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
         manifest_keys = set(manifest["keys"])
-        source = PACKAGE_SCRIPT.read_text(encoding="utf-8")
-
         referenced = set()
-        for pattern in KEY_PATTERNS:
-            referenced.update(pattern.findall(source))
+        for script in PACKAGE_SCRIPTS:
+            source = script.read_text(encoding="utf-8")
+            for pattern in KEY_PATTERNS:
+                referenced.update(pattern.findall(source))
 
         self.assertTrue(referenced, "no preset key access found in package_project.py")
         unknown = sorted(referenced - manifest_keys)

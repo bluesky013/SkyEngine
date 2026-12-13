@@ -50,6 +50,7 @@ namespace sky {
         if (valid && !basePath.empty()) {
             basePath += '/';
         }
+        selfPath = FilePath("apk|" + basePath);
     }
 
     bool AndroidBundleFileSystem::FileExist(const FilePath &path) const

@@ -8,6 +8,7 @@
 #include <core/archive/StreamArchive.h>
 #include <core/file/FileTransaction.h>
 #include <core/template/ReferenceObject.h>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -251,12 +252,59 @@ namespace sky {
         FilePath fsRoot;
     };
 
+    struct PackageVolumeSpec {
+        std::string path;
+        uint64_t    expectedSize = 0;
+    };
+
+    struct PackageGroupSpec {
+        std::string                    name;
+        uint64_t                       expectedPackageId = 0;
+        bool                           checkPackageId    = false;
+        std::vector<PackageVolumeSpec> volumes;
+    };
+
+    // Read-only filesystem backed by one or more `.pkg` volumes; source owns volume I/O.
     class PackageFileSystem : public IFileSystem {
     public:
-        explicit PackageFileSystem(const std::string &pakPath)
-        {
-        }
-        ~PackageFileSystem() override = default;
+        static constexpr uint32_t FORMAT_VERSION = 1;
+        static constexpr uint32_t MAX_VOLUMES    = 999;
+
+        PackageFileSystem(const FileSystemPtr &source, std::string volumePath);
+        ~PackageFileSystem() override;
+
+        // Opens and validates all groups/volumes into one O(1) lookup index; returns nullptr on error.
+        static CounterPtr<PackageFileSystem> Create(const FileSystemPtr &source, const std::vector<PackageGroupSpec> &groups);
+
+        bool            FileExist(const FilePath &path) const override;
+        FilePtr         OpenFile(const FilePath &path) override;
+        FilePtr         CreateOrOpenFile(const FilePath &path) override;
+        bool            IsReadOnly() const override { return true; }
+        FileSystemPtr   CreateSubSystem(const std::string &path, bool createDir) override;
+        const FilePath &GetPath() const override { return selfPath; }
+
+        bool     IsValid() const;
+        uint64_t PackageId() const;
+        uint32_t VolumeIndex() const;
+        uint32_t VolumeCount() const;
+        uint64_t VolumeSize() const;
+
+    private:
+        struct Entry;
+        struct VolumeData;
+
+        explicit PackageFileSystem(std::shared_ptr<const VolumeData> volumeData, std::string prefix = {});
+
+        static std::shared_ptr<VolumeData> LoadSingleVolume(const FileSystemPtr &source, const std::string &volumePath);
+        static std::shared_ptr<VolumeData> LoadGroups(const FileSystemPtr &source, const std::vector<PackageGroupSpec> &groups,
+                                                      bool validateSequence);
+        void                               BuildSelfPath();
+        bool                               Resolve(const FilePath &path, std::string &out) const;
+        const Entry                       *Find(const std::string &name) const;
+
+        std::shared_ptr<const VolumeData> volume;
+        std::string                       prefix;
+        FilePath                          selfPath;
     };
 } // namespace sky
 

@@ -9,7 +9,9 @@
 #include <core/util/DynamicModule.h>
 
 #include <astcenc.h>
+#if defined(SKY_COOK_HAS_ISPC_TEXCOMP)
 #include <ispc_texcomp/ispc_texcomp.h>
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -29,6 +31,7 @@ namespace sky::aurora::cook {
 
     namespace {
 
+#if defined(SKY_COOK_HAS_ISPC_TEXCOMP)
         // --- ispc_texcomp runtime module (BC7) ---
 
         using PFN_GetProfile        = void (*)(bc7_enc_settings *settings);
@@ -100,6 +103,8 @@ namespace sky::aurora::cook {
             S_CompressBlocksBC7(&surface, out, &settings);
         }
 
+#endif
+
         float QualityToAstc(Quality quality)
         {
             switch (quality) {
@@ -157,6 +162,12 @@ namespace sky::aurora::cook {
         if (!info.isCompressed) {
             return;
         }
+#if !defined(SKY_COOK_HAS_ISPC_TEXCOMP)
+        if (payload.config.encode == ImageEncode::BC7) {
+            LOG_E(TAG, "BC7 compression is unavailable on this platform; use ASTC");
+            return;
+        }
+#endif
 
         SKY_ASSERT(payload.mip < payload.image->mips.size());
         SKY_ASSERT(payload.mip < payload.compressed->mips.size());
@@ -199,7 +210,9 @@ namespace sky::aurora::cook {
         dst.data       = std::make_unique<uint8_t[]>(dataSize);
 
         if (payload.config.encode == ImageEncode::BC7) {
+#if defined(SKY_COOK_HAS_ISPC_TEXCOMP)
             CompressBC7(srcPtr, srcStride, extW, extH, dst.data.get(), payload.config.quality, payload.hasAlpha);
+#endif
         } else {
             CompressASTC(srcPtr, extW, extH, payload.config.astcBlock, payload.config.srgb, dst.data.get(), dataSize, payload.config.quality);
         }

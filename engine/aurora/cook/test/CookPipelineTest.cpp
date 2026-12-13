@@ -269,6 +269,7 @@ TEST(CookSourceTest, RejectSupercompressedKtx2)
     EXPECT_FALSE(LoadKtx(MakeKtx2(1), source));
 }
 
+#if defined(SKY_COOK_HAS_ISPC_TEXCOMP)
 TEST(CookCompressTest, Bc7BlockAlignedSize)
 {
     ImageBuildConfig config;
@@ -279,6 +280,7 @@ TEST(CookCompressTest, Bc7BlockAlignedSize)
     EXPECT_EQ(CompressOne(ResolveImageFormat(config), config, 8, 8), 64u);
     EXPECT_EQ(ResolveImageFormat(config), PixelFormat::BC7_SRGB_BLOCK);
 }
+#endif
 
 TEST(CookCompressTest, AstcBlockAlignedSize)
 {
@@ -332,6 +334,7 @@ TEST(CookAssetWriterTest, WriteCube)
     EXPECT_EQ(data.rawData.size(), 6u * 16u);
 }
 
+#if defined(SKY_COOK_HAS_ISPC_TEXCOMP)
 TEST(CookAssetWriterTest, WriteCompressed)
 {
     ImageBuildConfig config;
@@ -353,6 +356,7 @@ TEST(CookAssetWriterTest, WriteCompressed)
     ASSERT_EQ(data.slices.size(), 1u);
     EXPECT_EQ(data.slices[0].size, 64u);
 }
+#endif
 
 TEST(CookConfigTest, LoadJsonAndResolve)
 {
@@ -640,3 +644,48 @@ TEST(CookAssetWriterTest, BuilderKeepsColorSpaceForUncompressedProductsAndPreser
     ASSERT_TRUE(hdr->IsLoaded());
     EXPECT_EQ(hdr->Data().format, PixelFormat::RGBA32_SFLOAT);
 }
+
+#if !defined(SKY_COOK_HAS_ISPC_TEXCOMP)
+TEST(CookAssetWriterTest, RejectsBc7WithoutIspcTexcomp)
+{
+    const auto directory = std::filesystem::temp_directory_path() / ("sky_image_bc7_reject_" + Uuid::Create().ToString());
+    std::filesystem::create_directories(directory);
+    struct Cleanup {
+        std::filesystem::path path;
+        ~Cleanup()
+        {
+            std::error_code error;
+            std::filesystem::remove_all(path, error);
+        }
+    } cleanup{directory};
+
+    NativeFileSystemPtr files = new NativeFileSystem(FilePath(directory));
+    {
+        std::ofstream config(directory / "image_build_presets.json");
+        config << R"({"defaultBundle":"bc7_test","bundles":{"bc7_test":{"encode":"BC7","srgb":true,"generateMip":false}}})";
+    }
+    const auto source = MakeKtx1();
+    {
+        std::ofstream output(directory / "source.ktx", std::ios::binary);
+        output.write(reinterpret_cast<const char *>(source.data()), static_cast<std::streamsize>(source.size()));
+    }
+
+    auto *manager = AssetManager::Get();
+    manager->RegisterAssetHandler<Texture>();
+    manager->AddAssetProductBundle(new HashedAssetBundle(files, "bc7_test"));
+    AuroraImageBuilder builder;
+    builder.LoadConfig(files);
+
+    AssetBuildRequest request;
+    request.file            = files->OpenFile("source.ktx");
+    request.assetInfo       = new AssetSourceInfo();
+    request.assetInfo->uuid = Uuid::Create();
+    request.assetInfo->path = FilePath("source.ktx");
+    request.assetInfo->ext  = ".ktx";
+    request.target          = "bc7_test";
+    AssetBuildResult result;
+    builder.Request(request, result);
+    EXPECT_EQ(result.retCode, AssetBuildRetCode::FAILED);
+    EXPECT_FALSE(result.error.empty());
+}
+#endif

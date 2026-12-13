@@ -55,7 +55,9 @@ namespace sky {
         AndroidWindow                       *nativeWindow = nullptr;
         bool                                 launched     = false;
         std::unique_ptr<AdaptivePerfManager> perfManager;
-        CounterPtr<AndroidBundleFileSystem>  assetFs;
+        std::mutex                          bundleFileSystemMutex;
+        FileSystemPtr                       bundleFileSystem;
+        bool                                bundleFileSystemInitialized = false;
         AndroidLifecycleState                lifecycle;
     };
 } // namespace sky

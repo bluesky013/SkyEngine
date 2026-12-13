@@ -42,7 +42,7 @@ namespace sky {
 
     class HashedAssetBundle : public AssetProductBundle {
     public:
-        explicit HashedAssetBundle(const NativeFileSystemPtr &fs, const ProductBundleKey &key) : AssetProductBundle(fs, key)
+        explicit HashedAssetBundle(const FileSystemPtr &fs, const ProductBundleKey &key) : AssetProductBundle(fs, key)
         {
         }
         ~HashedAssetBundle() override = default;

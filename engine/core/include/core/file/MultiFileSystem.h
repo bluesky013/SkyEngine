@@ -25,9 +25,14 @@ namespace sky {
         FilePtr OpenFile(const FilePath &path) override;
         FilePtr CreateOrOpenFile(const FilePath &path) override;
         bool IsReadOnly() const override;
+        FileSystemPtr CreateSubSystem(const std::string &path, bool createDir) override;
+        const FilePath &GetPath() const override { return compositePath; }
 
     private:
+        void RefreshPath();
+
         std::vector<FileSystemPtr> mFileSystems;
+        FilePath                   compositePath{"multi"};
     };
 
 } // namespace sky

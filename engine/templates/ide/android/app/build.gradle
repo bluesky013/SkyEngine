@@ -69,6 +69,11 @@ android {
     buildFeatures {
         prefab true
     }
+    // pkg asset volumes are read with AAsset random access, which is only
+    // reliable for uncompressed assets. resource.meta is the discovery entry.
+    androidResources {
+        noCompress 'pkg', 'meta'
+    }
     if (!{{DEVELOP_MODE}}) {
         packagingOptions {
             jniLibs {

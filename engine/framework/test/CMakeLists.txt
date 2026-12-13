@@ -62,6 +62,7 @@ target_compile_definitions(FrameworkTest PRIVATE
 target_include_directories(FrameworkTest PRIVATE
     ${CMAKE_BINARY_DIR}/Gen
     ${CMAKE_CURRENT_SOURCE_DIR}/../src
+    ${ENGINE_ROOT}/engine/core/test
     ${ENGINE_ROOT}/engine/templates/launcher/android/cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../platform/android
     ${CMAKE_CURRENT_SOURCE_DIR}/../platform/ios

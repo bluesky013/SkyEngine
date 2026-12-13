@@ -355,7 +355,7 @@ TEST(SerializationTest, ConstructorTest)
 
     std::string output;
     {
-        Any    any2 = MakeAny<Ctor2>(1.0, 3llu, -1ll, Ctor1{1, 2.0f, 3.0, true});
+        Any    any2 = MakeAny<Ctor2>(1.0, uint64_t{3}, int64_t{-1}, Ctor1{1, 2.0f, 3.0, true});
         Ctor2 *ptr  = any2.GetAs<Ctor2>();
         ASSERT_NE(ptr, nullptr);
         ASSERT_EQ(ptr->a, 1);

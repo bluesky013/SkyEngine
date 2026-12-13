@@ -3,6 +3,7 @@
 //
 
 #include <framework/platform/PlatformBase.h>
+#include <framework/platform/BundleFileSystem.h>
 
 #include <filesystem>
 
@@ -30,7 +31,17 @@ namespace sky {
     FileSystemPtr PlatformBase::GetBundleFileSystem()
     {
         const auto path = GetBundlePath();
-        return path.empty() ? FileSystemPtr{} : FileSystemPtr(new NativeFileSystem(path));
+        if (path.empty()) {
+            return {};
+        }
+        std::lock_guard<std::mutex> lock(bundleFileSystemMutex);
+        if (bundleFileSystemCached && cachedBundlePath == path) {
+            return cachedBundleFileSystem;
+        }
+        cachedBundlePath       = path;
+        cachedBundleFileSystem = CreateBundleFileSystem(FileSystemPtr(new NativeFileSystem(path)));
+        bundleFileSystemCached = true;
+        return cachedBundleFileSystem;
     }
 
     std::string Platform::GetPlatformNameByType(PlatformType type)

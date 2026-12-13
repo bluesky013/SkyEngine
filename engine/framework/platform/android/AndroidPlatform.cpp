@@ -16,6 +16,7 @@
 #include <core/logger/Logger.h>
 #include <cstdlib>
 #include <filesystem>
+#include <framework/platform/BundleFileSystem.h>
 #include <framework/window/IWindowEvent.h>
 #include <time.h>
 
@@ -304,10 +305,12 @@ namespace sky {
 
     FileSystemPtr AndroidPlatform::GetBundleFileSystem()
     {
-        if (!assetFs) {
-            assetFs = new AndroidBundleFileSystem("");
+        std::lock_guard<std::mutex> lock(bundleFileSystemMutex);
+        if (!bundleFileSystemInitialized) {
+            bundleFileSystem            = CreateBundleFileSystem(FileSystemPtr(new AndroidBundleFileSystem("")));
+            bundleFileSystemInitialized = true;
         }
-        return assetFs;
+        return bundleFileSystem;
     }
 
     bool Platform::Init(const PlatformInfo &info)

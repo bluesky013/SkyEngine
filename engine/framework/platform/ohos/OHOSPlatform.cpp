@@ -8,6 +8,7 @@
 #include <cmath>
 #include <core/logger/Logger.h>
 #include <filesystem>
+#include <framework/platform/BundleFileSystem.h>
 
 namespace sky {
 
@@ -38,7 +39,7 @@ namespace sky {
             return false;
         }
         context     = application;
-        bundle      = CreateOHOSBundleFileSystem(context.resourceManager);
+        bundle      = CreateBundleFileSystem(CreateOHOSBundleFileSystem(context.resourceManager));
         ownerThread = std::this_thread::get_id();
         return bundle != nullptr;
     }

@@ -375,6 +375,14 @@ namespace sky::aurora {
         cook::ImageObjectPtr image     = source.image;
         const ImageAssetType assetType = source.assetType;
 
+#if !defined(SKY_COOK_HAS_ISPC_TEXCOMP)
+        if (config.IsCompressed() && config.encode == cook::ImageEncode::BC7 && assetType == ImageAssetType::TEXTURE_2D) {
+            LOG_E(TAG, "BC7 compression is unavailable on this platform; use ASTC");
+            result.error = "BC7 compression is unavailable on this platform; use ASTC";
+            return;
+        }
+#endif
+
         // 3) Limit resolution, (4) generate the mip chain, (5) compress / emit.
         ResizeToLimit(image, config.maxSize);
         if (config.generateMip) {

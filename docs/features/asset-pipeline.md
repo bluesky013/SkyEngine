@@ -235,6 +235,26 @@ stages the bundles under `products/` (Android → APK `assets/products/`; deskto
 writes a `products/bundles.json` manifest. The runtime reads that manifest (`GameApplication`) and mounts exactly
 the listed bundles, falling back to `common` when it is absent.
 
+### Packed runtime (`assetPackaging: pkg`)
+
+An export preset may set `assetPackaging: "pkg"` to ship the staged `configs/` and `products/` as read-only
+`resourceNNN.pkg` volumes instead of loose files. Packaging packs in canonical path order and splits volumes at
+`assetPackagingVolumeBytes` (0 = a single volume): a file never spans volumes, and a file larger than the limit gets
+its own volume. `resource.meta` (JSON) at the bundle root lists `formatVersion`, `packageId`, `volumeCount`, and the
+volumes; it is the fixed-path discovery entry (needed on Android, where directory enumeration is unavailable).
+`Platform::GetBundleFileSystem()` reads `resource.meta` (and optional `shader.meta`) and mounts all volumes into one
+O(1) `PackageFileSystem` index, so the runtime keeps using the same logical paths and `product.index` lookups. Only
+non-development builds are packed; `--project`/`SKY_DEVELOP` stay loose. On Android the volumes stay in `assets/` (not
+`lib/<abi>/`) and Gradle disables compression for `pkg`/`meta` so `AAsset` random access works; HarmonyOS mounts them
+from `resources/rawfile/`. Packing itself is platform-independent. On Linux `Aurora.Cook` runs material/lodgroup/skeleton,
+mesh (assimp + meshoptimizer), and image cookers; Linux image cook uses ASTC (`tex_mobile`), while BC7 via `ispc_texcomp`
+is not built on Linux yet.
+
+`shaderCachePackaging` controls where the cooked shader products go: `embedded` (default) keeps
+`products/shaders/` in the resource volumes; `separate` emits a second group `shader.meta` + `shaderNNN.pkg` and
+excludes `products/shaders/` from the resource group. Both groups use the same `assetPackagingVolumeBytes` limit and
+are mounted together, so the shader cache can be replaced or shipped independently of the asset volumes.
+
 ## Limitations
 
 - `assets.db` is rebuilt by scanning every mount for builder-known extensions plus `.world`; engine assets

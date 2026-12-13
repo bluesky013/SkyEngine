@@ -39,34 +39,44 @@ the same asset UUID (which would make first-match resolution ambiguous).
 
 ### Requirement: Cooked bundles are placed at the platform runtime location
 
-Packaging SHALL place each selected bundle at the location the runtime bundle filesystem reads:
-- Android: inside the APK under `assets/products/<bundle>/`.
-- iOS: inside `<name>.app/products/<bundle>/`, alongside the app executable.
-- macOS app bundles: inside `<name>.app/Contents/MacOS/products/<bundle>/`.
-- Non-bundled desktop launchers: under `products/<bundle>/` next to the executable.
+Packaging SHALL place each selected bundle at the location the runtime bundle filesystem reads, and in `pkg` mode SHALL place the same logical `configs/` and `products/` contents inside read-only `.pkg` volumes (`resource.meta` + `resourceNNN.pkg`, plus optional `shader.meta` + `shaderNNN.pkg`) at that same platform bundle root:
+- Android: inside the APK under `assets/` (loose `assets/products/<bundle>/` or uncompressed `pkg`/`meta`).
+- HarmonyOS: inside `resources/rawfile/`.
+- iOS: inside `<name>.app/`, alongside the app executable.
+- macOS app bundles: inside `<name>.app/Contents/Resources/`.
+- Non-bundled desktop launchers: next to the executable.
 
 #### Scenario: Android bundle in the APK
-- **WHEN** an Android package is produced
+- **WHEN** an Android package is produced in loose mode
 - **THEN** the selected bundles SHALL be readable from the APK's `assets/products/<bundle>/` at runtime
 
 #### Scenario: Desktop bundle next to the launcher
-- **WHEN** a desktop/iOS package is produced
-- **THEN** the selected bundles SHALL exist under `products/<bundle>/` relative to the runtime bundle filesystem root: the iOS app root, macOS `Contents/MacOS`, or the non-bundled desktop executable directory
+- **WHEN** a desktop/iOS package is produced in loose mode
+- **THEN** the selected bundles SHALL exist under `products/<bundle>/` relative to the runtime bundle filesystem root: the iOS app root, macOS `Contents/Resources`, or the non-bundled desktop executable directory
+
+#### Scenario: pkg mode keeps the logical layout
+- **WHEN** a package is produced with `assetPackaging: "pkg"`
+- **THEN** the runtime `.pkg` volumes at the platform bundle root SHALL expose the same `configs/...` and `products/<bundle>/...` paths at runtime
 
 ### Requirement: Package ships a bundles manifest
 
 A package SHALL contain a `products/bundles.json` manifest, written by packaging, listing the included bundles (and
-the platform / distribution it was built for).
+the platform / distribution it was built for), and in `pkg` mode the manifest SHALL be an entry inside the runtime
+container at the same logical path.
 
 #### Scenario: Manifest lists the packaged bundles
 - **WHEN** a package is produced
 - **THEN** `products/bundles.json` SHALL list exactly the bundles copied into the package
 
+#### Scenario: Manifest inside the container
+- **WHEN** a pkg-mode package is produced
+- **THEN** the container SHALL contain `products/bundles.json` and it SHALL list exactly the packaged bundles
+
 ### Requirement: Runtime mounts exactly the manifest's bundles
 
-The runtime SHALL read `products/bundles.json` and add exactly the listed bundles through
-`AssetManager::AddAssetProductBundle` (no filesystem enumeration); when the manifest is missing it SHALL log and fall
-back to `common`.
+The runtime SHALL read `products/bundles.json` through the platform bundle filesystem, add exactly the listed bundles
+through `AssetManager::AddAssetProductBundle` (no filesystem enumeration), fall back to `common` with a log when the
+manifest is missing, and work whether the bundle filesystem is a native directory or a read-only `.pkg` container.
 
 #### Scenario: Mount from manifest
 - **WHEN** the runtime starts from a package whose `products/bundles.json` lists `["common","tex_hd"]`
@@ -75,6 +85,10 @@ back to `common`.
 #### Scenario: Missing manifest
 - **WHEN** `products/bundles.json` is absent
 - **THEN** the runtime SHALL log a warning and mount `common` without crashing
+
+#### Scenario: Mount from a pkg container
+- **WHEN** the runtime's bundle filesystem is a `.pkg` containing `products/bundles.json`
+- **THEN** the runtime SHALL mount the listed bundles as read-only `PackageAssetBundle`s exactly as it does for the loose layout
 
 ### Requirement: Single export preset schema manifest
 
@@ -406,3 +420,47 @@ The iOS launcher SHALL include a launch-screen declaration. The reusable scene f
 #### Scenario: Modern iPhone canvas
 - **WHEN** the configured app runs on iPhone 16 Pro / iOS 18.6
 - **THEN** portrait view/framebuffer sizes are 402x874 points / 1206x2622 pixels
+
+### Requirement: Export preset schema carries the asset packaging mode
+
+The export preset manifest (`configs/export_preset.schema.json`), the C++ reflected `ExportPreset` field set, and the packaging CLI SHALL all include `assetPackaging` (`loose` default / `pkg`), `assetPackagingVolumeBytes` (0 = single volume, positive = per-volume byte limit), and `shaderCachePackaging` (`embedded` default / `separate`), without reusing `packing`. Legacy presets omitting them SHALL behave as `loose`/`0`/`embedded`, and invalid values or types SHALL be rejected by both C++ load/save and the CLI.
+
+#### Scenario: Manifest and reflection agree
+- **WHEN** the C++ and Python export preset conformance tests check reflected members, manifest keys, and CLI key accesses
+- **THEN** all three SHALL agree on `assetPackaging`, `assetPackagingVolumeBytes`, and `shaderCachePackaging`
+
+#### Scenario: Invalid values are rejected
+- **WHEN** a preset specifies an unknown `assetPackaging` or `shaderCachePackaging`, or a negative/boolean/non-integer `assetPackagingVolumeBytes`
+- **THEN** C++ `ExportPresets::Load`/`Save` and the packaging CLI SHALL reject it without mutating existing state
+
+### Requirement: Configurable deterministic pkg volume packaging
+
+In non-development `pkg` mode, after product audit and staging, packaging SHALL aggregate `configs/` and `products/` into deterministic, atomically replaced `resourceNNN.pkg` volumes plus `resource.meta` (1-based, three digits, max 999 volumes) and remove loose `configs/` and `products/`. When `assetPackagingVolumeBytes` is positive, entries SHALL be split greedily in canonical path order without splitting a single entry across volumes (an entry larger than the limit occupies its own volume with a warning). When `shaderCachePackaging` is `separate`, `products/shaders/` SHALL be emitted into `shader.meta` + `shaderNNN.pkg` and excluded from the resource group. Switching back to `loose` or development mode SHALL remove stale `.pkg` and `.meta` files, and symlinks inside staged inputs SHALL be rejected.
+
+#### Scenario: Deterministic split and atomic replacement
+- **WHEN** identical staged inputs and volume limits are packed twice
+- **THEN** the produced manifests and `.pkg` volumes SHALL be byte-for-byte identical, and failures SHALL leave no mountable manifest behind
+
+#### Scenario: Switch back to loose removes stale containers
+- **WHEN** packaging switches from `pkg` back to `loose` or `development`
+- **THEN** previous `resource.meta`/`shader.meta` and `.pkg` volumes SHALL be removed so the runtime does not mount stale packages
+
+#### Scenario: Development builds stay loose
+- **WHEN** a project is built or run in development mode (`--project` or `SKY_DEVELOP`)
+- **THEN** runtime files SHALL remain loose and no `.pkg` SHALL be created
+
+#### Scenario: Platform validation and Android random access
+- **WHEN** packaging builds for Android, HarmonyOS, or Apple distribution in `pkg` mode
+- **THEN** Android Gradle SHALL configure `noCompress` for `pkg`/`meta`, and Apple distribution receipts and HarmonyOS HAP verification SHALL validate the `.meta` manifests and all listed volumes
+
+### Requirement: Runtime mounts a pkg at the bundle root
+
+When `resource.meta` or `shader.meta` is present at the platform bundle root, `Platform::GetBundleFileSystem()` SHALL return the cached read-only `PackageFileSystem` serving all validated volumes (thread-safe on desktop/Android), and `GameApplication` SHALL mount product bundles from `Platform::GetBundleFileSystem()`, failing startup cleanly if a present pkg manifest or volume is invalid. When no manifest is present, the platform SHALL return the native bundle filesystem unchanged.
+
+#### Scenario: Desktop and mobile package run
+- **WHEN** the launcher starts next to `resource.meta` / `resourceNNN.pkg` (and optional `shader.meta` / `shaderNNN.pkg`)
+- **THEN** `configs/`, `products/bundles.json`, product indexes/payloads, and shaders SHALL resolve from the pkg volumes
+
+#### Scenario: Loose build unchanged
+- **WHEN** no `.meta` manifest is present at the bundle root
+- **THEN** the platform SHALL return the existing native bundle filesystem and behavior SHALL be unchanged

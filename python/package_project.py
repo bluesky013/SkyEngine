@@ -33,6 +33,26 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from shader_project import cook_project as cook_project_shaders, project_modules, stage_products as stage_shader_products
 from module_resources import stage as stage_module_sources
+from pkg_archive import (
+    PKG_ALIGNMENT,
+    PKG_ASSET_MODES,
+    PKG_FORMAT_VERSION,
+    PKG_HEADER,
+    PKG_MAGIC,
+    PKG_MAX_VOLUMES,
+    PKG_META_NAME,
+    PKG_SHADER_MODES,
+    PKG_TOC_FIXED,
+    PKG_VOLUME_PREFIX,
+    SHADER_META_NAME,
+    SHADER_VOLUME_PREFIX,
+    is_pkg_mode,
+    iter_pkg_files,
+    maybe_pack_runtime as _pkg_maybe_pack_runtime,
+    pack_runtime,
+    remove_stale_pkg,
+    validate_pkg_preset,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -511,14 +531,35 @@ def package_harmonyos(out_dir, preset, tokens):
         '*-signed.hap' if signed else '*-unsigned.hap'))
     if len(artifacts) != 1:
         raise SystemExit('Expected exactly one HarmonyOS HAP, found {}'.format(len(artifacts)))
-    validate_harmonyos_hap(artifacts[0], tokens['{{LAUNCHER_LIB_NAME}}'], preset.get('abis') or ['arm64-v8a'])
+    pkg_mode = is_pkg_mode(preset, development_preset(preset))
+    validate_harmonyos_hap(artifacts[0], tokens['{{LAUNCHER_LIB_NAME}}'], preset.get('abis') or ['arm64-v8a'], pkg_mode=pkg_mode)
     destination = out_dir / '{}-{}-{}.hap'.format(tokens['{{PROJECT_NAME}}'], mode, 'signed' if signed else 'unsigned')
     shutil.copy2(artifacts[0], destination)
     print('产物: {}'.format(destination))
     return destination
 
 
-def validate_harmonyos_hap(artifact, launcher, abis):
+def _validate_hap_pkg_group(archive, names, meta_name, required):
+    meta_entry = 'resources/rawfile/' + meta_name
+    if meta_entry not in names:
+        if required:
+            raise SystemExit('HarmonyOS HAP is missing pkg manifest: ' + meta_name)
+        return
+    try:
+        meta = json.loads(archive.read(meta_entry).decode('utf-8'))
+    except (UnicodeDecodeError, ValueError):
+        raise SystemExit('HarmonyOS HAP has invalid pkg manifest: ' + meta_name)
+    volumes = meta.get('volumes') if isinstance(meta, dict) else None
+    count = meta.get('volumeCount') if isinstance(meta, dict) else None
+    if not isinstance(volumes, list) or not volumes or count != len(volumes):
+        raise SystemExit('HarmonyOS HAP pkg manifest has invalid volumes: ' + meta_name)
+    for volume in volumes:
+        vol_name = volume.get('file', '') if isinstance(volume, dict) else ''
+        if not isinstance(vol_name, str) or not vol_name or ('resources/rawfile/' + vol_name) not in names:
+            raise SystemExit('HarmonyOS HAP is missing pkg volume: ' + str(vol_name))
+
+
+def validate_harmonyos_hap(artifact, launcher, abis, pkg_mode=False):
     with zipfile.ZipFile(artifact) as archive:
         names = set(archive.namelist())
         for abi in abis:
@@ -530,9 +571,13 @@ def validate_harmonyos_hap(artifact, launcher, abis):
                     header = stream.read(20)
                 if len(header) != 20 or header[:6] != b'\x7fELF\x02\x01' or int.from_bytes(header[18:20], 'little') != 183:
                     raise SystemExit('HarmonyOS HAP requires ELF64 AArch64 libraries: ' + name)
-        for resource in ('configs/modules_game.json', 'products/bundles.json'):
-            if 'resources/rawfile/' + resource not in names:
-                raise SystemExit('HarmonyOS HAP is missing runtime resource: ' + resource)
+        if pkg_mode:
+            _validate_hap_pkg_group(archive, names, PKG_META_NAME, required=True)
+            _validate_hap_pkg_group(archive, names, SHADER_META_NAME, required=False)
+        else:
+            for resource in ('configs/modules_game.json', 'products/bundles.json'):
+                if 'resources/rawfile/' + resource not in names:
+                    raise SystemExit('HarmonyOS HAP is missing runtime resource: ' + resource)
 
 
 def find_apple_app(project_dir, platform, name, required=True, configuration=None):
@@ -567,24 +612,32 @@ def zip_bundle(app, archive, prefix):
                 output.writestr(info, source.read_bytes())
 
 
+def _sha256_file(path):
+    digest = hashlib.sha256()
+    with path.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def apple_resource_inventory(destination):
-    files = {}
+    candidates = []
     for relative in ('configs', 'products', 'assets/shaders'):
         directory = destination / relative
         if directory.is_symlink():
             print('Apple runtime resource directory must not be a symlink: ' + relative, file=sys.stderr)
             return None
-        for path in sorted(directory.rglob('*')) if directory.is_dir() else []:
-            if path.is_symlink():
-                print('Apple runtime resource must not be a symlink: ' + str(path), file=sys.stderr)
-                return None
-            if not path.is_file():
-                continue
-            digest = hashlib.sha256()
-            with path.open('rb') as stream:
-                for chunk in iter(lambda: stream.read(1024 * 1024), b''):
-                    digest.update(chunk)
-            files[path.relative_to(destination).as_posix()] = digest.hexdigest()
+        if directory.is_dir():
+            candidates.extend(sorted(directory.rglob('*')))
+    candidates.extend(iter_pkg_files(destination))
+
+    files = {}
+    for path in candidates:
+        if path.is_symlink():
+            print('Apple runtime resource must not be a symlink: ' + str(path), file=sys.stderr)
+            return None
+        if path.is_file():
+            files[path.relative_to(destination).as_posix()] = _sha256_file(path)
     return files
 
 
@@ -654,11 +707,38 @@ def verify_apple_distribution_app(app, preset, tokens, receipt, output, phase, t
         return False
     expected = load_json(receipt, {})
     files = apple_resource_inventory(resources)
+    pkg_mode = is_pkg_mode(preset, development_preset(preset))
+    if pkg_mode:
+        required_keys = {PKG_META_NAME}
+        for meta_name, required in ((PKG_META_NAME, True), (SHADER_META_NAME, False)):
+            meta_file = resources / meta_name
+            if not meta_file.is_file():
+                if required:
+                    print('Signed Apple application is missing pkg manifest: ' + meta_name, file=sys.stderr)
+                    return False
+                continue
+            try:
+                meta = load_json(meta_file)
+            except ValueError:
+                print('Signed Apple application has invalid pkg manifest: ' + meta_name, file=sys.stderr)
+                return False
+            volumes = meta.get('volumes') if isinstance(meta, dict) else None
+            if not isinstance(volumes, list) or not volumes or meta.get('volumeCount') != len(volumes):
+                print('Signed Apple application pkg manifest has invalid volumes: ' + meta_name, file=sys.stderr)
+                return False
+            required_keys.add(meta_name)
+            for volume in volumes:
+                vol_name = volume.get('file', '') if isinstance(volume, dict) else ''
+                if not isinstance(vol_name, str) or not vol_name:
+                    return False
+                required_keys.add(vol_name)
+    else:
+        required_keys = {'configs/modules_game.json', 'products/bundles.json'}
     if (not isinstance(expected, dict) or expected.get('platform') != platform
             or expected.get('distribution') != preset['name']
             or expected.get('configuration') != apple_build_configuration(preset)
             or not isinstance(expected.get('files'), dict)
-            or not {'configs/modules_game.json', 'products/bundles.json'} <= expected['files'].keys()
+            or not required_keys <= expected['files'].keys()
             or files is None or files != expected['files']):
         print('Signed Apple application resources do not match the pre-sign staging receipt', file=sys.stderr)
         return False
@@ -915,7 +995,7 @@ def collect_apple_package(engine, project_dir, preset, name, versions=None):
                 manifest.get('CFBundleShortVersionString'), manifest.get('CFBundleVersion')) != tuple(versions):
             print('Built Apple bundle version does not match the selected export preset', file=sys.stderr)
             return None
-    if not stage_runtime_resources(engine, project_dir, preset, resource_root):
+    if not deploy_runtime_resources(engine, project_dir, preset, resource_root, name):
         return None
     suffix = '-unsigned.ipa' if platform == 'ios' else '-macos.zip'
     archive = project_dir / 'build' / platform / (name + suffix)
@@ -957,7 +1037,7 @@ def run_cook(engine, project_dir, platform, preset=None):
         if products.exists() or products.is_symlink():
             products.rename(backup)
         replaced = True
-        cmd = [str(tool), '--project', str(project_dir), '--engine', str(tool.parent),
+        cmd = [str(tool), '--project', str(project_dir), '--engine', str(Path(engine).resolve()),
                '--cook-all', '--platform', platform]
         print('cook: {}'.format(' '.join(cmd)))
         result = subprocess.run(cmd, cwd=str(tool.parent))
@@ -1207,6 +1287,10 @@ def optional_descriptor(project_dir):
     return load_descriptor(project_dir)[1] if any(project_dir.glob('*.skyproj')) else {}
 
 
+def maybe_pack_runtime(preset, root, package_id, development=False):
+    return _pkg_maybe_pack_runtime(preset, root, package_id, development=development or development_preset(preset))
+
+
 def stage_configs(engine, project_dir, dest_configs_dir, development=True):
     """Ship startup configuration in the read-only package; project files win."""
     if dest_configs_dir.exists():
@@ -1262,6 +1346,13 @@ def stage_runtime_resources(engine, project_dir, preset, destination, developmen
     if not stage_configs(engine, project_dir, destination / 'configs', development=development):
         return False
     return stage_bundles(project_dir, preset, destination / 'products', engine) is not None
+
+
+def deploy_runtime_resources(engine, project_dir, preset, destination, package_id, development=None):
+    if not stage_runtime_resources(engine, project_dir, preset, destination, development):
+        return False
+    return maybe_pack_runtime(preset, destination, package_id,
+                              development=development_preset(preset) if development is None else development)
 
 
 def strip_development_resources(destination, runtime_directory=None):
@@ -1382,6 +1473,8 @@ def _resolve(project_arg, preset_name):
     skyproj, descriptor = load_descriptor(project_arg)
     project_dir = skyproj.parent
     preset = find_preset(project_dir, preset_name)
+    if validate_pkg_preset(preset) is None:
+        return None
     if preset['platform'] in ('android', 'harmonyos', 'ios', 'macos'):
         bundle_id = preset.get('bundleId')
         if not valid_bundle_id(preset['platform'], bundle_id):
@@ -1445,7 +1538,8 @@ def _prepare(engine, project_dir, preset, tokens, credentials, build, archive_re
         retire_package_artifacts(project_dir, platform)
         if not run_cook(engine, project_dir, platform, preset):
             return 1
-        if not stage_runtime_resources(engine, project_dir, preset, resources):
+        if not deploy_runtime_resources(engine, project_dir, preset, resources,
+                                        tokens.get('{{PROJECT_NAME}}', project_dir.name)):
             return 1
         if build:
             if platform == 'android':
@@ -1491,6 +1585,28 @@ def _prepare(engine, project_dir, preset, tokens, credentials, build, archive_re
             versions = (tokens.get('{{VERSION_NAME}}', '1.0'), tokens.get('{{VERSION_CODE}}', '1'))
             if collect_apple_package(engine, project_dir, preset, tokens['{{PROJECT_NAME}}'], versions) is None:
                 return 1
+    elif platform in ('windows', 'linux'):
+        # Desktop packaging: cook products/shaders, then build through the project's
+        # preset. The launcher's Deploy target stages and (in pkg mode) packs resources.
+        variant_map = {'debug': 'Debug', 'develop': 'Develop', 'release': 'Release'}
+        variant = preset.get('variant')
+        if variant is None:
+            configuration = None
+        elif isinstance(variant, str) and variant in variant_map:
+            configuration = variant_map[variant]
+        else:
+            print('Desktop variant must be debug, develop, or release', file=sys.stderr)
+            return 1
+        if not run_cook(engine, project_dir, platform, preset):
+            return 1
+        extra = [
+            '-DSKY_MODULE_PACKAGING=' + str(preset.get('packing', 'dynamic')),
+            '-DSKY_SHADER_DISTRIBUTION=' + str(preset.get('name') or platform),
+        ] + preset_cmake_args(preset)
+        run_cmake_preset(engine, project_dir, platform, build=build,
+                         extra=extra,
+                         extra_build=preset.get('extraBuildArgs') or [],
+                         configuration=configuration)
     else:
         raise SystemExit('不支持的平台: {}'.format(platform))
 
@@ -1599,7 +1715,7 @@ def cmd_stage_runtime(args):
     if not args.development and not manifest.is_file():
         print('Shader distribution has not been cooked: ' + args.distribution, file=sys.stderr)
         return 1
-    if not stage_runtime_resources(engine, project_dir, preset, destination, args.development):
+    if not deploy_runtime_resources(engine, project_dir, preset, destination, project.stem, args.development):
         return 1
     if receipt is not None:
         files = apple_resource_inventory(destination)

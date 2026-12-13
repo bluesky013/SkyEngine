@@ -10,6 +10,7 @@
 #include <core/file/FileIO.h>
 #include <core/util/String.h>
 #include <filesystem>
+#include <limits>
 #if defined(SKY_PLATFORM_WINDOWS)
     #include <windows.h>
 #endif
@@ -139,13 +140,23 @@ namespace sky {
 
     void NativeFile::ReadData(uint64_t offset, uint64_t size, uint8_t *out)
     {
+        if (size == 0 || out == nullptr) {
+            return;
+        }
+        if (offset > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max()) ||
+            size > static_cast<uint64_t>(std::numeric_limits<std::streamsize>::max())) {
+            return;
+        }
         std::ifstream stream = filePath.OpenIFStream(std::ios::binary);
         if (!stream.is_open()) {
             return;
         }
 
-        stream.seekg(static_cast<int>(offset), std::ios::beg);
-        stream.read(reinterpret_cast<char *>(out), static_cast<int64_t>(size));
+        stream.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+        if (!stream.good()) {
+            return;
+        }
+        stream.read(reinterpret_cast<char *>(out), static_cast<std::streamsize>(size));
     }
 
     uint64_t NativeFile::AppendData(const char *data, uint64_t size)
