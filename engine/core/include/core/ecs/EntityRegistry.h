@@ -80,6 +80,24 @@ namespace sky {
         }
 
         template <typename T>
+        SparseSet<T> *TryPool()
+        {
+            return const_cast<SparseSet<T> *>(std::as_const(*this).TryPool<T>());
+        }
+
+        template <typename T>
+        const SparseSet<T> *TryPool() const
+        {
+            const uint32_t id = TypeId<T>();
+            const auto     it = mPools.find(id);
+            if (it == mPools.end()) {
+                return nullptr;
+            }
+            SKY_ASSERT(it->second->tag == TypeTag<T>() && "ECS type id hash collision");
+            return &static_cast<const PoolHolder<T> *>(it->second.get())->pool;
+        }
+
+        template <typename T>
         T *Add(EntityId id, T value)
         {
             if (!IsAlive(id)) {

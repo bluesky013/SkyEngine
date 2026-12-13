@@ -176,11 +176,11 @@ struct AuroraFieldAttribute { string path; };
 
     inline void AddHostMesh(FramePacket &packet, SceneId scene, RendererInfo info)
     {
-        auto             mesh = HostMesh(info), material = HostMaterial(info);
-        RenderEntityDesc entity;
-        entity.mesh     = {mesh.resource, 1};
-        entity.material = {material.resource, 1};
-        packet.commands.push_back(CreateRenderEntity{{scene, {0, 1}}, entity});
+        auto               mesh = HostMesh(info), material = HostMaterial(info);
+        CreateRenderEntity entity;
+        entity.id   = {scene, {0, 1}};
+        entity.mesh = RenderMeshDesc{.mesh = {mesh.resource, 1}, .material = {material.resource, 1}};
+        packet.commands.push_back(std::move(entity));
         packet.commands.push_back(ResourceCpuReady{std::move(mesh)});
         packet.commands.push_back(ResourceCpuReady{std::move(material)});
     }

@@ -18,7 +18,6 @@
 #include <aurora/adaptor/components/SkeletalMeshComponent.h>
 #include <aurora/adaptor/components/SpotLightComponent.h>
 #include <aurora/adaptor/components/StaticMeshComponent.h>
-#include <aurora/scene/SceneTypes.h>
 
 #include <framework/serialization/Any.h>
 #include <framework/serialization/PropertyCommon.h>
@@ -154,27 +153,6 @@ namespace sky {
 
     namespace aurora {
 
-        static void ReflectSceneTypes(SerializationContext *context)
-        {
-
-            context->Register<sky::aurora::Bounds>("Bounds").Member<&sky::aurora::Bounds::worldBounds>("worldBounds");
-
-            context->Register<sky::aurora::WorldInfo>("WorldInfo").Member<&sky::aurora::WorldInfo::world>("world");
-
-            context->Register<sky::aurora::LightType>("LightType")
-                .Enum(sky::aurora::LightType::DIRECTIONAL, "DIRECTIONAL")
-                .Enum(sky::aurora::LightType::POINT, "POINT")
-                .Enum(sky::aurora::LightType::SPOT, "SPOT");
-
-            context->Register<sky::aurora::Light>("Light")
-                .Member<&sky::aurora::Light::type>("type")
-                .Member<&sky::aurora::Light::color>("color")
-                .Member<&sky::aurora::Light::intensity>("intensity")
-                .Member<&sky::aurora::Light::range>("range")
-                .Member<&sky::aurora::Light::innerConeAngle>("innerConeAngle")
-                .Member<&sky::aurora::Light::outerConeAngle>("outerConeAngle");
-        }
-
         static void RegisterComponents()
         {
             auto             *factory = ComponentFactory::Get();
@@ -191,8 +169,6 @@ namespace sky {
 
         void RegisterAuroraRuntimeTypes(sky::SerializationContext *context)
         {
-            ReflectSceneTypes(context);
-
             sky::aurora::StaticMeshComponent::Reflect(context);
             sky::aurora::SkeletalMeshComponent::Reflect(context);
             sky::aurora::LodGroupComponent::Reflect(context);

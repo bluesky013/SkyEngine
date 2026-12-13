@@ -143,17 +143,20 @@ namespace sky::ai {
         payload.mesh            = RenderMeshData{{{0, vertexBytes, sizeof(Vector3)}},
                                                  {{0, 0, 0, Format::F_RGB32, "POSITION", 0}},
                                                  {{vertexBytes, size_t(count) * sizeof(uint32_t), IndexType::U32, {count, 1}}}};
-        RenderEntityDesc desc;
-        desc.mesh     = {payload.resource, revision + 1};
-        desc.material = {material, revision + 1};
+        RenderMeshDesc meshDesc;
+        meshDesc.mesh       = {payload.resource, revision + 1};
+        meshDesc.material   = {material, revision + 1};
+        meshDesc.castShadow = meshDesc.receiveShadow = false;
         // The scene pass sorts tags first; draw translucent debug surfaces after ordinary geometry.
-        desc.properties.tags       = (uint64_t{1} << 63) | RenderDrawProperties{}.tags;
-        desc.properties.castShadow = desc.properties.receiveShadow = false;
-        entity                                                     = {slot.scene, {slot.entity.index, generation}};
-        if (created)
-            packet.commands.emplace_back(UpdateRenderEntity{entity, desc, revision + 1});
-        else
-            packet.commands.emplace_back(CreateRenderEntity{entity, desc});
+        RenderVisibilityDesc visibility;
+        visibility.tags = (uint64_t{1} << 63) | visibility.tags;
+        entity          = {slot.scene, {slot.entity.index, generation}};
+        if (created) {
+            packet.commands.emplace_back(SetRenderMesh{entity, meshDesc, revision + 1});
+        } else {
+            packet.commands.emplace_back(
+                CreateRenderEntity{.id = entity, .visibility = visibility, .mesh = meshDesc});
+        }
         if (mesh.product)
             packet.releasedResources.push_back(mesh);
         mesh = payload.resource;

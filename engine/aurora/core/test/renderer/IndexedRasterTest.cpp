@@ -225,12 +225,12 @@ namespace {
                 const SceneId           scene{0, 1};
                 const RenderEntityRef   entity{scene, {0, 1}};
                 const RenderResourceKey key{Uuid::CreateWithSeed(127), 1, 1, epoch};
-                RenderEntityDesc        desc;
-                desc.mesh = {key, 1};
+                RenderMeshDesc        meshDesc;
+                meshDesc.mesh = {key, 1};
                 CpuSceneStore store;
                 FramePacket   packet;
                 packet.sequence = 1;
-                packet.commands = {CreateScene{scene, {}}, CreateRenderEntity{entity, desc}};
+                packet.commands = {CreateScene{scene, {}}, CreateRenderEntity{entity, RenderIdentityMatrix(), {}, meshDesc}};
                 EXPECT_TRUE(store.Apply(packet).Succeeded());
                 catalog  = std::move(std::get<std::unique_ptr<ResourceCatalog>>(ResourceCatalog::Create({epoch})));
                 uploader = std::move(std::get<std::unique_ptr<ResourceUploader>>(ResourceUploader::Create(*device, *context, *catalog)));
@@ -839,19 +839,20 @@ TEST_P(IndexedRaster, PreparedSceneViewsResolveExactFallbackAndDrawOwnedPackets)
     packet.sequence = 1;
     packet.commands = {CreateScene{scene, {}}, CreateViewport{viewport, {}}};
     for (uint32_t i = 0; i != 2; ++i) {
-        RenderEntityDesc entity;
-        entity.mesh       = {mesh, 1};
-        entity.material   = {i ? blue : red, 1};
-        entity.world.v[0] = entity.world.v[5] = 2.5f;
-        entity.world.v[12]                    = i * 8.0f;
-        entity.world.v[14]                    = 0.5f;
+        RenderMeshDesc meshDesc;
+        meshDesc.mesh     = {mesh, 1};
+        meshDesc.material = {i ? blue : red, 1};
+        auto world        = RenderIdentityMatrix();
+        world.v[0] = world.v[5] = 2.5f;
+        world.v[12]             = i * 8.0f;
+        world.v[14]             = 0.5f;
         ViewDesc view;
         view.scene           = scene;
         view.output          = viewport;
         view.view.v[12]      = -static_cast<float>(i) * 8.0f;
         view.projection.v[0] = view.projection.v[5] = .5f;
         view.cameraPosition                         = {i * 8.0f, 0, i * 4.0f};
-        packet.commands.emplace_back(CreateRenderEntity{{scene, {i, 1}}, entity});
+        packet.commands.emplace_back(CreateRenderEntity{{scene, {i, 1}}, world, {}, meshDesc});
         packet.commands.emplace_back(CreateView{{i, 1}, view});
     }
     ASSERT_TRUE(store.Apply(packet).Succeeded());
@@ -890,10 +891,10 @@ TEST_P(IndexedRaster, PreparedSceneViewsResolveExactFallbackAndDrawOwnedPackets)
     FramePacket update;
     update.sequence = 2;
     for (uint32_t i = 0; i != 2; ++i) {
-        auto entity                   = std::get<CreateRenderEntity>(packet.commands[2 + i * 2]).desc;
-        entity.mesh.resource.revision = 2;
-        entity.mesh.bindingRevision   = 2;
-        update.commands.emplace_back(UpdateRenderEntity{{scene, {i, 1}}, entity, 1});
+        auto entityMesh                   = *std::get<CreateRenderEntity>(packet.commands[2 + i * 2]).mesh;
+        entityMesh.mesh.resource.revision = 2;
+        entityMesh.mesh.bindingRevision   = 2;
+        update.commands.emplace_back(SetRenderMesh{{scene, {i, 1}}, entityMesh, 1});
     }
     ASSERT_TRUE(store.Apply(update).Succeeded());
     for (uint32_t i = 0; i != 2; ++i)

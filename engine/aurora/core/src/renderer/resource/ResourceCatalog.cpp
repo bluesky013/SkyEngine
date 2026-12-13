@@ -26,15 +26,7 @@ namespace sky::aurora {
         }
         const RenderResourceBinding *Current(const CpuSceneStore &store, const ResourceSubscriber &subscriber)
         {
-            const auto *scene  = store.FindScene(subscriber.entity.scene);
-            const auto *entity = scene ? scene->FindEntity(subscriber.entity.entity) : nullptr;
-            if (!entity || subscriber.slot > ResourceBindingSlot::MATERIAL)
-                return nullptr;
-            const auto *mesh     = scene->registry.Get<RenderMeshBinding>(entity->entity);
-            const auto *material = scene->registry.Get<RenderMaterialBinding>(entity->entity);
-            const auto *binding =
-                subscriber.slot == ResourceBindingSlot::MESH ? (mesh ? &mesh->binding : nullptr) : (material ? &material->binding : nullptr);
-            return binding && binding->bindingRevision == subscriber.bindingRevision ? binding : nullptr;
+            return store.FindMeshResourceBinding(subscriber.entity, subscriber.slot, subscriber.bindingRevision);
         }
         bool Compatible(const RenderResourceKey &candidate, const RenderResourceKey &desired)
         {

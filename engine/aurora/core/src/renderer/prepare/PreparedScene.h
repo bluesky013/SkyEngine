@@ -11,7 +11,8 @@ namespace sky::aurora {
     struct PreparedSceneProgram {
         CpuPrepareProgram                         work;
         PreparedFrame                             frame;
-        std::vector<SystemId>                     viewSystems;
+        // Maps each view extract SystemId to its index in frame.views.
+        std::vector<std::pair<SystemId, size_t>>  viewSystems;
         std::vector<std::pair<SystemId, SceneId>> sceneSystems;
     };
 

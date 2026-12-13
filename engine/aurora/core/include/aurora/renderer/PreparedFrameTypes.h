@@ -24,9 +24,9 @@ namespace sky::aurora {
     };
 
     struct PreparedPointLight {
-        RenderEntityRef  entity;
-        Vector3          position;
-        RenderPointLight light;
+        RenderEntityRef entity;
+        Vector3         position;
+        RenderLightDesc light;
     };
 
     struct PreparedViewData {

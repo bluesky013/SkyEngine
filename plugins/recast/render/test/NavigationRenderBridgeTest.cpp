@@ -80,8 +80,8 @@ TEST(NavigationRenderBridgeTest, EmitsOwnedTrianglePayloadAndReusesUnchangedGeom
     const auto entity =
         std::ranges::find_if(packet.commands, [](const auto &command) { return std::holds_alternative<CreateRenderEntity>(command); });
     ASSERT_NE(entity, packet.commands.end());
-    const auto tags         = std::get<CreateRenderEntity>(*entity).desc.properties.tags;
-    const auto ordinaryTags = RenderDrawProperties{}.tags;
+    const auto tags         = std::get<CreateRenderEntity>(*entity).visibility.tags;
+    const auto ordinaryTags = RenderVisibilityDesc{}.tags;
     EXPECT_GT(tags, ordinaryTags);
     EXPECT_EQ(tags & ordinaryTags, ordinaryTags);
     const auto material = std::ranges::find_if(packet.commands, [](const auto &command) {
@@ -122,7 +122,7 @@ TEST(NavigationRenderBridgeTest, EmitsOwnedTrianglePayloadAndReusesUnchangedGeom
     EXPECT_TRUE(unchanged.commands.empty());
     FramePacket updated;
     EXPECT_TRUE(bridge.Append(updated, SLOT, INFO, Triangle(2), resources, resources.materialId));
-    EXPECT_EQ(Count<UpdateRenderEntity>(updated), 1u);
+    EXPECT_EQ(Count<SetRenderMesh>(updated), 1u);
     EXPECT_EQ(Count<ResourceCpuReady>(updated), 1u);
     EXPECT_EQ(updated.releasedResources.size(), 1u);
 }
@@ -201,7 +201,7 @@ TEST(NavigationRenderBridgeTest, MaterialOwnsDependenciesWithoutAnyPlaneAssetAnd
     ++resources.revision;
     FramePacket update;
     ASSERT_TRUE(bridge.Append(update, SLOT, INFO, Triangle(), resources, resources.materialId));
-    EXPECT_EQ(Count<UpdateRenderEntity>(update), 1u);
+    EXPECT_EQ(Count<SetRenderMesh>(update), 1u);
     EXPECT_EQ(Count<ResourceCpuReady>(update), 3u);
     EXPECT_NE(std::ranges::find(update.releasedResources, oldTexture), update.releasedResources.end());
     EXPECT_EQ(resources.loads, 2u);

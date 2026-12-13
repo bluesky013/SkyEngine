@@ -30,9 +30,10 @@ namespace {
         ViewDesc camera;
         camera.scene  = scene;
         camera.output = output;
-        RenderEntityDesc object;
+        CreateRenderEntity object;
+        object.id          = entity;
         object.world.v[12] = 7;
-        return Packet(1, {CreateScene{scene, {}}, CreateRenderEntity{entity, object}, CreateViewport{output, {}}, CreateView{view, camera}});
+        return Packet(1, {CreateScene{scene, {}}, std::move(object), CreateViewport{output, {}}, CreateView{view, camera}});
     }
 
     SystemDesc Reader(SystemId id = 1)
@@ -666,7 +667,7 @@ TEST(PrepareCompletion, CancelledChunkJoinDiscardsOwnedOutputAndDeferredCommands
     for (const bool serial : {false, true}) {
         CpuSceneStore store;
         auto          packet = Initial();
-        packet->commands.emplace_back(CreateRenderEntity{{scene, {1, 1}}, {}});
+        packet->commands.emplace_back(CreateRenderEntity{{scene, {1, 1}}});
         ASSERT_TRUE(store.Apply(*packet).Succeeded());
         auto               frame     = store.Freeze();
         auto               scheduler = ScenePrepareScheduler::Create({1, serial ? 0u : 256u});

@@ -11,7 +11,37 @@ namespace sky::aurora {
         size_t   ordinal = 0;
     };
 
-    using DeferredEntityAction = std::variant<CreateRenderEntity, UpdateRenderEntity, DestroyRenderEntity>;
+    using DeferredEntityAction = std::variant<CreateRenderEntity,
+                                              SetRenderTransform,
+                                              SetRenderVisibility,
+                                              SetRenderMesh,
+                                              RemoveRenderMesh,
+                                              SetRenderSkinning,
+                                              RemoveRenderSkinning,
+                                              SetRenderLight,
+                                              RemoveRenderLight,
+                                              DestroyRenderEntity>;
+
+    template <typename T>
+    inline bool IsValidRenderEntityCommand(const T &cmd)
+    {
+        if (!cmd.id.scene.IsValid() || !cmd.id.entity.IsValid())
+            return false;
+        if constexpr (requires { cmd.revision; }) {
+            if (cmd.revision == 0)
+                return false;
+        }
+        if constexpr (std::is_same_v<T, CreateRenderEntity>) {
+            return IsValidCreateRenderEntity(cmd);
+        } else if constexpr (std::is_same_v<T, SetRenderTransform>) {
+            return IsValidRenderTransform(cmd.world);
+        } else if constexpr (std::is_same_v<T, SetRenderSkinning>) {
+            return cmd.skinning != nullptr && IsValidRenderSkinning(*cmd.skinning);
+        } else if constexpr (std::is_same_v<T, SetRenderLight>) {
+            return IsValidRenderLight(cmd.light);
+        }
+        return true;
+    }
     struct DeferredEntityCommand {
         PrepareOrigin           origin;
         DeferredEntityAction    action;

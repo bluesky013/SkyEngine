@@ -164,14 +164,14 @@ TEST_F(EnvironmentBinding, PacketSharesSunMoonAndViewsAndRefreshesNextExtraction
         auto extraction = lights.BeginExtraction(packet.timeSeconds);
         ASSERT_TRUE(std::holds_alternative<std::unique_ptr<aurora::ISceneLightInputExtraction>>(extraction));
         auto sunResult = lights.Evaluate(world, sunId, {});
-        ASSERT_TRUE(std::holds_alternative<std::optional<aurora::RenderPointLight>>(sunResult));
-        const auto sunLight             = *std::get<std::optional<aurora::RenderPointLight>>(sunResult);
+        ASSERT_TRUE(std::holds_alternative<std::optional<aurora::RenderLightDesc>>(sunResult));
+        const auto sunLight             = *std::get<std::optional<aurora::RenderLightDesc>>(sunResult);
         settings.celestial.sunIntensity = 60000.f;
         ASSERT_TRUE(component.SetSettings(settings));
         session->value.state.extinction = 0.8f;
         auto moonResult                 = lights.Evaluate(world, moonId, {});
-        ASSERT_TRUE(std::holds_alternative<std::optional<aurora::RenderPointLight>>(moonResult));
-        const auto moonLight = *std::get<std::optional<aurora::RenderPointLight>>(moonResult);
+        ASSERT_TRUE(std::holds_alternative<std::optional<aurora::RenderLightDesc>>(moonResult));
+        const auto moonLight = *std::get<std::optional<aurora::RenderLightDesc>>(moonResult);
         ASSERT_FALSE(source.Append(packet, context));
         EXPECT_EQ(provider.resolutions, 1u);
         EXPECT_EQ(session->acquisitions, 1u);

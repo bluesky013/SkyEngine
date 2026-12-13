@@ -6,6 +6,7 @@
 #include <aurora/resource/Skin.h>
 #include <cmath>
 #include <memory>
+#include <optional>
 #include <variant>
 #include <vector>
 
@@ -14,7 +15,7 @@ namespace sky::aurora {
     class ISceneRenderExtension;
 
     enum class RenderLightKind : uint8_t { POINT, DIRECTIONAL, SPOT, END };
-    struct RenderPointLight {
+    struct RenderLightDesc {
         Vector3         color{1, 1, 1};
         float           intensity = 0;
         float           range     = 0;
@@ -23,7 +24,10 @@ namespace sky::aurora {
         float           innerConeAngle = 0, outerConeAngle = 0.785398f;
         bool            castShadow = false;
         RenderLightUnit unit       = RenderLightUnit::LEGACY_RELATIVE;
+
+        bool operator==(const RenderLightDesc &) const = default;
     };
+
     struct RenderSkinningData {
         SkinBindingKey binding;
         Uuid           worldEpoch;
@@ -33,47 +37,60 @@ namespace sky::aurora {
         std::vector<Matrix4> matrices;
         AABB                 bounds;
     };
-    struct RenderDrawProperties {
-        uint64_t                                  tags = 1;
-        RenderPointLight                          light;
-        uint32_t                                  subMesh    = 0;
-        bool                                      castShadow = false, receiveShadow = false;
-        std::shared_ptr<const RenderSkinningData> skinning;
-        uint64_t                                  temporalReset = 0;
+
+    struct RenderVisibilityDesc {
+        uint64_t mask          = ~uint64_t{0};
+        uint64_t tags          = 1;
+        uint64_t temporalReset = 0;
+
+        bool operator==(const RenderVisibilityDesc &) const = default;
     };
 
-    struct RenderEntityDesc {
-        Matrix4               world = RenderIdentityMatrix();
+    struct RenderMeshDesc {
         RenderResourceBinding mesh;
         RenderResourceBinding material;
-        uint64_t              visibilityMask = ~uint64_t{0};
-        RenderDrawProperties  properties;
+        uint32_t              subMesh       = 0;
+        bool                  castShadow    = false;
+        bool                  receiveShadow = false;
+
+        bool operator==(const RenderMeshDesc &other) const
+        {
+            return mesh.resource == other.mesh.resource && mesh.bindingRevision == other.mesh.bindingRevision &&
+                   material.resource == other.material.resource && material.bindingRevision == other.material.bindingRevision &&
+                   subMesh == other.subMesh && castShadow == other.castShadow && receiveShadow == other.receiveShadow;
+        }
     };
 
-    inline bool IsValidRenderEntityDesc(const RenderEntityDesc &desc)
+    inline bool IsValidRenderTransform(const Matrix4 &m)
     {
-        if (const auto &skin = desc.properties.skinning) {
-            const auto &key = skin->binding;
-            if (desc.mesh.resource.product != key.mesh || !key.mesh || !key.skin || !key.skeleton || !key.meshRevision || !key.skinRevision ||
-                !key.skeletonRevision || !key.skeletonLayout || !key.meshGeneration || !key.skinGeneration || !key.skeletonGeneration ||
-                !skin->worldEpoch || !skin->instanceGeneration || !skin->poseRevision || skin->matrices.empty() || skin->matrices.size() > 512 ||
-                skin->matrices.size() % 2 || !IsValidRenderResourceMetadata({.bounds = skin->bounds})) {
-                return false;
-            }
-            for (const auto &matrix : skin->matrices) {
-                if (!std::all_of(std::begin(matrix.v), std::end(matrix.v), [](float value) { return std::isfinite(value); })) {
-                    return false;
-                }
-            }
-        }
-        const auto &m = desc.world;
-        const auto &l = desc.properties.light;
         return std::all_of(std::begin(m.v), std::end(m.v), [](float v) { return std::isfinite(v); }) && m.v[3] == 0 && m.v[7] == 0 && m.v[11] == 0 &&
-               m.v[15] == 1 && std::isfinite(l.color.x) && std::isfinite(l.color.y) && std::isfinite(l.color.z) && l.color.x >= 0 && l.color.y >= 0 &&
+               m.v[15] == 1;
+    }
+
+    inline bool IsValidRenderLight(const RenderLightDesc &l)
+    {
+        return std::isfinite(l.color.x) && std::isfinite(l.color.y) && std::isfinite(l.color.z) && l.color.x >= 0 && l.color.y >= 0 &&
                l.color.z >= 0 && std::isfinite(l.intensity) && l.intensity >= 0 && std::isfinite(l.range) && l.range >= 0 &&
                (l.unit != RenderLightUnit::PHOTOMETRIC || l.intensity <= 1.e9f) && l.kind < RenderLightKind::END && l.unit < RenderLightUnit::END &&
                std::isfinite(l.direction.x) && std::isfinite(l.direction.y) && std::isfinite(l.direction.z) && std::isfinite(l.innerConeAngle) &&
                std::isfinite(l.outerConeAngle) && l.innerConeAngle >= 0 && l.innerConeAngle <= l.outerConeAngle && l.outerConeAngle < 1.5707964f;
+    }
+
+    inline bool IsValidRenderSkinning(const RenderSkinningData &skin, const RenderMeshDesc *mesh = nullptr)
+    {
+        const auto &key = skin.binding;
+        if ((mesh != nullptr && mesh->mesh.resource.product != key.mesh) || !key.mesh || !key.skin || !key.skeleton || !key.meshRevision ||
+            !key.skinRevision || !key.skeletonRevision || !key.skeletonLayout || !key.meshGeneration || !key.skinGeneration ||
+            !key.skeletonGeneration || !skin.worldEpoch || !skin.instanceGeneration || !skin.poseRevision || skin.matrices.empty() ||
+            skin.matrices.size() > 512 || skin.matrices.size() % 2 || !IsValidRenderResourceMetadata({.bounds = skin.bounds})) {
+            return false;
+        }
+        for (const auto &matrix : skin.matrices) {
+            if (!std::all_of(std::begin(matrix.v), std::end(matrix.v), [](float value) { return std::isfinite(value); })) {
+                return false;
+            }
+        }
+        return true;
     }
 
     struct CreateScene {
@@ -84,14 +101,61 @@ namespace sky::aurora {
         SceneId id;
     };
     struct CreateRenderEntity {
-        RenderEntityRef  id;
-        RenderEntityDesc desc;
+        RenderEntityRef                           id;
+        Matrix4                                   world      = RenderIdentityMatrix();
+        RenderVisibilityDesc                      visibility = {};
+        std::optional<RenderMeshDesc>             mesh;
+        std::shared_ptr<const RenderSkinningData> skinning;
+        std::optional<RenderLightDesc>            light;
     };
-    // All Update/Resize revisions increase per handle generation; zero is reserved for the creation baseline.
-    struct UpdateRenderEntity {
-        RenderEntityRef  id;
-        RenderEntityDesc desc;
-        uint64_t         revision = 0;
+    inline bool IsValidCreateRenderEntity(const CreateRenderEntity &cmd)
+    {
+        if (!IsValidRenderTransform(cmd.world))
+            return false;
+        if (cmd.light && !IsValidRenderLight(*cmd.light))
+            return false;
+        if (cmd.skinning && (!cmd.mesh || !IsValidRenderSkinning(*cmd.skinning, &*cmd.mesh)))
+            return false;
+        return true;
+    }
+
+    // All Set/Remove/Update/Resize revisions increase strictly per handle generation; zero is reserved for creation.
+    struct SetRenderTransform {
+        RenderEntityRef id;
+        Matrix4         world    = RenderIdentityMatrix();
+        uint64_t        revision = 0;
+    };
+    struct SetRenderVisibility {
+        RenderEntityRef      id;
+        RenderVisibilityDesc visibility = {};
+        uint64_t             revision   = 0;
+    };
+    struct SetRenderMesh {
+        RenderEntityRef id;
+        RenderMeshDesc  mesh;
+        uint64_t        revision = 0;
+    };
+    struct RemoveRenderMesh {
+        RenderEntityRef id;
+        uint64_t        revision = 0;
+    };
+    struct SetRenderSkinning {
+        RenderEntityRef                           id;
+        std::shared_ptr<const RenderSkinningData> skinning;
+        uint64_t                                  revision = 0;
+    };
+    struct RemoveRenderSkinning {
+        RenderEntityRef id;
+        uint64_t        revision = 0;
+    };
+    struct SetRenderLight {
+        RenderEntityRef id;
+        RenderLightDesc light;
+        uint64_t        revision = 0;
+    };
+    struct RemoveRenderLight {
+        RenderEntityRef id;
+        uint64_t        revision = 0;
     };
     struct DestroyRenderEntity {
         RenderEntityRef id;
@@ -161,7 +225,14 @@ namespace sky::aurora {
     using RenderCommand = std::variant<CreateScene,
                                        DestroyScene,
                                        CreateRenderEntity,
-                                       UpdateRenderEntity,
+                                       SetRenderTransform,
+                                       SetRenderVisibility,
+                                       SetRenderMesh,
+                                       RemoveRenderMesh,
+                                       SetRenderSkinning,
+                                       RemoveRenderSkinning,
+                                       SetRenderLight,
+                                       RemoveRenderLight,
                                        DestroyRenderEntity,
                                        CreateView,
                                        UpdateView,

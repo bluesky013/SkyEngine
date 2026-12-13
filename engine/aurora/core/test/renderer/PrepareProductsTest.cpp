@@ -1,5 +1,4 @@
 #include "frame/CpuRenderCoordinator.h"
-#include "prepare/RenderObjectPrepare.h"
 #include <core/async/Completion.h>
 #include <gtest/gtest.h>
 
@@ -32,8 +31,30 @@ namespace {
     {
         auto packet = Packet(1, {CreateScene{scene, {}}});
         for (uint32_t i = 0; i < count; ++i)
-            packet.commands.emplace_back(CreateRenderEntity{Entity(i), {}});
+            packet.commands.emplace_back(CreateRenderEntity{.id = Entity(i), .mesh = RenderMeshDesc{}});
         return packet;
+    }
+    SystemDesc DescribeMeshPrepare(SystemId id, SceneId owner)
+    {
+        SystemDesc desc{id, "PrepareMeshes"};
+        const auto key = SceneAccessOwner(owner);
+        desc.accesses  = {ComponentAccess<RenderTransform>("scene", key, AccessMode::READ),
+                          ComponentAccess<RenderVisibility>("scene", key, AccessMode::READ),
+                          ComponentAccess<RenderMesh>("scene", key, AccessMode::READ),
+                          ComponentAccess<PreparedMesh>("scene", key, AccessMode::WRITE)};
+        return desc;
+    }
+    void PrepareMeshObjects(const FrozenPrepareContext &context, SceneId owner)
+    {
+        context.Write<PreparedMesh, RenderTransform, RenderVisibility, RenderMesh>(owner).ForEachDirty(
+            [](RenderEntityId, PreparedMesh::Value &object, const RenderTransform &transform, const RenderVisibility &visibility,
+               const RenderMesh &mesh) {
+                object.world          = transform.world;
+                object.mesh           = mesh.mesh;
+                object.material       = mesh.material;
+                object.visibilityMask = visibility.mask;
+                object.tags           = visibility.tags;
+            });
     }
     SystemDesc Reader(SystemId id = 1)
     {
@@ -58,7 +79,7 @@ namespace {
         }
         return result;
     }
-    const RenderEntityState *Find(const CpuSceneStore &store, uint32_t index)
+    const RenderEntitySlot *Find(const CpuSceneStore &store, uint32_t index)
     {
         return store.FindScene(scene)->FindEntity(Entity(index).entity);
     }
@@ -245,14 +266,14 @@ TEST(PrepareProducts, AnyFailureDiscardsAllOutputsAndFailedSystemCandidates)
         auto             frame     = store.Freeze();
         std::atomic_uint calls     = 0;
         auto             submitted =
-            scheduler.scheduler->Submit(*frame, {DescribeRenderObjectPrepare(1, scene), Reader(2)},
+            scheduler.scheduler->Submit(*frame, {DescribeMeshPrepare(1, scene), Reader(2)},
                                         [&](const FrozenPrepareContext &context) {
                                             ++calls;
                                             EXPECT_TRUE(Emit(context, 1));
                                             EXPECT_TRUE(context.Defer(DestroyRenderEntity{Entity(context.Chunk() ? context.Chunk()->index : 0)}));
                                             if (context.Id() != 1)
                                                 return;
-                                            PrepareRenderObjects(context, scene);
+                                            PrepareMeshObjects(context, scene);
                                             if (context.Chunk()->index != 0)
                                                 return;
                                             if (failure == 0)
@@ -271,7 +292,7 @@ TEST(PrepareProducts, AnyFailureDiscardsAllOutputsAndFailedSystemCandidates)
         EXPECT_FALSE(result.products);
         EXPECT_EQ(calls.load(), 3u);
         for (uint32_t i = 0; i < 2; ++i)
-            EXPECT_FALSE(store.FindScene(scene)->registry.Get<RenderObjectData>(Find(store, i)->entity)->valid);
+            EXPECT_FALSE(store.FindScene(scene)->registry.Get<PreparedMesh>(Find(store, i)->entity)->valid);
     }
 }
 
@@ -321,13 +342,13 @@ TEST(PrepareProducts, DeferredValidationEnforcesChunkScopeRevisionAndFiniteValue
                 if (mode == 0)
                     EXPECT_FALSE(context.Defer(DestroyRenderEntity{Entity(1)}));
                 if (mode == 1)
-                    EXPECT_FALSE(context.Defer(CreateRenderEntity{{{1, 1}, {8, 1}}, {}}));
+                    EXPECT_FALSE(context.Defer(CreateRenderEntity{.id = {{1, 1}, {8, 1}}}));
                 if (mode == 2)
-                    EXPECT_FALSE(context.Defer(UpdateRenderEntity{Entity(0), {}, 0}));
+                    EXPECT_FALSE(context.Defer(SetRenderTransform{Entity(0), RenderIdentityMatrix(), 0}));
                 if (mode == 3) {
-                    RenderEntityDesc desc;
-                    desc.world.v[0] = std::numeric_limits<float>::quiet_NaN();
-                    EXPECT_FALSE(context.Defer(UpdateRenderEntity{Entity(0), desc, 1}));
+                    Matrix4 world = RenderIdentityMatrix();
+                    world.v[0]    = std::numeric_limits<float>::quiet_NaN();
+                    EXPECT_FALSE(context.Defer(SetRenderTransform{Entity(0), world, 1}));
                 }
                 if (mode == 4)
                     EXPECT_FALSE(context.Defer(DestroyRenderEntity{Entity(0)}));
@@ -347,9 +368,9 @@ TEST(PrepareProducts, DeferredActionsWaitForBoundaryAndHostCommandsRunAfterThem)
     auto frame     = store.Freeze();
     auto submitted = scheduler.scheduler->Submit(*frame, {Reader()},
                                                  [](const FrozenPrepareContext &context) {
-                                                     EXPECT_TRUE(context.Defer(UpdateRenderEntity{Entity(0), {}, 1}));
+                                                     EXPECT_TRUE(context.Defer(SetRenderTransform{Entity(0), RenderIdentityMatrix(), 1}));
                                                      EXPECT_TRUE(context.Defer(DestroyRenderEntity{Entity(1)}));
-                                                     EXPECT_TRUE(context.Defer(CreateRenderEntity{Entity(3), {}}));
+                                                     EXPECT_TRUE(context.Defer(CreateRenderEntity{.id = Entity(3)}));
                                                  },
                                                  {}, {{1, 0, 0, 3}});
     ASSERT_TRUE(submitted.Accepted());
@@ -359,7 +380,7 @@ TEST(PrepareProducts, DeferredActionsWaitForBoundaryAndHostCommandsRunAfterThem)
     EXPECT_EQ(Find(store, 0)->revision, 0u);
     EXPECT_NE(Find(store, 1), nullptr);
     EXPECT_EQ(Find(store, 3), nullptr);
-    auto next = Packet(2, {DestroyRenderEntity{Entity(0)}, UpdateRenderEntity{Entity(3), {}, 1}});
+    auto next = Packet(2, {DestroyRenderEntity{Entity(0)}, SetRenderTransform{Entity(3), RenderIdentityMatrix(), 1}});
     EXPECT_FALSE(store.Apply(next, &prepared.products->deferred).Succeeded());
     frame.reset();
     auto applied = store.Apply(next, &prepared.products->deferred);
@@ -379,10 +400,10 @@ TEST(PrepareProducts, BoundaryPreflightIsAtomicAndRevisionGuardsUseEntryState)
     CpuSceneStore store;
     ASSERT_TRUE(store.Apply(Initial()).Succeeded());
     DeferredSceneBatch deferred{1,
-                                {{{1, 0, 0}, UpdateRenderEntity{Entity(0), {}, 1}, 0},
+                                {{{1, 0, 0}, SetRenderTransform{Entity(0), RenderIdentityMatrix(), 1}, 0},
                                  {{1, 0, 1}, DestroyRenderEntity{Entity(0)}, 0},
-                                 {{1, 0, 2}, CreateRenderEntity{Entity(4), {}}, {}}}};
-    auto               invalid = store.Apply(Packet(2, {UpdateRenderEntity{{}, {}, 0}}), &deferred);
+                                 {{1, 0, 2}, CreateRenderEntity{.id = Entity(4)}, {}}}};
+    auto               invalid = store.Apply(Packet(2, {SetRenderTransform{{}, RenderIdentityMatrix(), 0}}), &deferred);
     EXPECT_FALSE(invalid.Succeeded());
     EXPECT_TRUE(invalid.retirements.empty());
     EXPECT_EQ(invalid.deferredCommands, 0u);
@@ -400,12 +421,12 @@ TEST(PrepareProducts, DeferredStaleRevisionGenerationAndRetirementAreDiagnosed)
 {
     CpuSceneStore store;
     ASSERT_TRUE(store.Apply(Initial()).Succeeded());
-    ASSERT_TRUE(store.Apply(Packet(2, {UpdateRenderEntity{Entity(0), {}, 2}, DestroyRenderEntity{Entity(1)}})).Succeeded());
+    ASSERT_TRUE(store.Apply(Packet(2, {SetRenderTransform{Entity(0), RenderIdentityMatrix(), 2}, DestroyRenderEntity{Entity(1)}})).Succeeded());
     DeferredSceneBatch deferred{2,
                                 {{{1, 0, 0}, DestroyRenderEntity{Entity(0)}, 0},
                                  {{1, 0, 1}, DestroyRenderEntity{{scene, {0, 2}}}, 2},
-                                 {{1, 0, 2}, CreateRenderEntity{{scene, {1, 2}}, {}}, {}}}};
-    auto               applied = store.Apply(Packet(3, {UpdateRenderEntity{Entity(0), {}, 1}}), &deferred);
+                                 {{1, 0, 2}, CreateRenderEntity{.id = {scene, {1, 2}}}, {}}}};
+    auto               applied = store.Apply(Packet(3, {SetRenderTransform{Entity(0), RenderIdentityMatrix(), 1}}), &deferred);
     ASSERT_TRUE(applied.Succeeded());
     ASSERT_EQ(applied.skipped.size(), 4u);
     for (size_t i = 0; i < 3; ++i) {
@@ -440,7 +461,7 @@ TEST(PrepareProducts, CoordinatorRetainsDeferredAcrossInvalidPacketAndConsumesOn
         };
         return program;
     }));
-    std::array packets{Initial(), Packet(2, {UpdateRenderEntity{{}, {}, 0}}), Packet(3)};
+    std::array packets{Initial(), Packet(2, {SetRenderTransform{{}, RenderIdentityMatrix(), 0}}), Packet(3)};
     for (auto &packet : packets) {
         auto owned = std::make_unique<FramePacket>(std::move(packet));
         ASSERT_EQ(coordinator.TrySubmit(owned).status, PacketSubmitStatus::ACCEPTED);
@@ -495,15 +516,17 @@ TEST(PrepareProducts, FreshHostInputOverridesDeferredRevisionButStaleInputDoesNo
 {
     CpuSceneStore store;
     ASSERT_TRUE(store.Apply(Initial()).Succeeded());
-    ASSERT_TRUE(store.Apply(Packet(2, {UpdateRenderEntity{Entity(0), {}, 2}, UpdateRenderEntity{Entity(1), {}, 2}})).Succeeded());
-    RenderEntityDesc deferredValue;
-    deferredValue.world.v[12] = 50;
-    RenderEntityDesc hostValue;
-    hostValue.world.v[12] = 7;
+    ASSERT_TRUE(
+        store.Apply(Packet(2, {SetRenderTransform{Entity(0), RenderIdentityMatrix(), 2}, SetRenderTransform{Entity(1), RenderIdentityMatrix(), 2}}))
+            .Succeeded());
+    Matrix4 deferredWorld = RenderIdentityMatrix();
+    deferredWorld.v[12]   = 50;
+    Matrix4 hostWorld     = RenderIdentityMatrix();
+    hostWorld.v[12]       = 7;
     DeferredSceneBatch deferred{
-        2, {{{1, 0, 0}, UpdateRenderEntity{Entity(0), deferredValue, 50}, 2}, {{1, 0, 1}, UpdateRenderEntity{Entity(1), deferredValue, 50}, 2}}};
-    auto applied = store.Apply(Packet(3, {UpdateRenderEntity{Entity(0), hostValue, 2}, UpdateRenderEntity{Entity(0), hostValue, 3},
-                                          UpdateRenderEntity{Entity(0), deferredValue, 3}, UpdateRenderEntity{Entity(1), hostValue, 2}}),
+        2, {{{1, 0, 0}, SetRenderTransform{Entity(0), deferredWorld, 50}, 2}, {{1, 0, 1}, SetRenderTransform{Entity(1), deferredWorld, 50}, 2}}};
+    auto applied = store.Apply(Packet(3, {SetRenderTransform{Entity(0), hostWorld, 2}, SetRenderTransform{Entity(0), hostWorld, 3},
+                                          SetRenderTransform{Entity(0), deferredWorld, 3}, SetRenderTransform{Entity(1), hostWorld, 2}}),
                                &deferred);
     ASSERT_TRUE(applied.Succeeded());
     ASSERT_EQ(applied.skipped.size(), 3u);

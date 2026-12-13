@@ -1,6 +1,7 @@
 #include "frame/FramePacketQueue.h"
 #include "prepare/SerialPrepareExecutor.h"
 #include "scene/CpuSceneStore.h"
+#include "scene/FrozenCpuFrame.h"
 #include <gtest/gtest.h>
 
 #include <array>
@@ -45,9 +46,10 @@ namespace {
         b.visibilityMask   = 2;
         ViewportDesc second;
         second.extent = {800, 600};
-        RenderEntityDesc desc;
-        desc.visibilityMask = 1;
-        return Packet(1, {CreateScene{scene, {}}, CreateRenderEntity{entity, desc}, CreateViewport{outputA, {}}, CreateViewport{outputB, second},
+        CreateRenderEntity created;
+        created.id              = entity;
+        created.visibility.mask = 1;
+        return Packet(1, {CreateScene{scene, {}}, created, CreateViewport{outputA, {}}, CreateViewport{outputB, second},
                           CreateView{viewA, a}, CreateView{viewB, b}});
     }
 
@@ -202,13 +204,14 @@ TEST(CpuSceneStore, RevisionsAndCommandOrderCannotResurrectDeletedEntities)
 {
     CpuSceneStore store;
     ASSERT_TRUE(store.Apply(InitialPacket()).Succeeded());
-    RenderEntityDesc updated;
-    updated.visibilityMask = 8;
-    updated.world.v[12]    = 42;
-    auto stale             = updated;
-    stale.visibilityMask   = 4;
-    auto result            = store.Apply(Packet(2, {UpdateRenderEntity{entity, updated, 4}, UpdateRenderEntity{entity, stale, 3}}));
-    ExpectSkipped(result, 1, CommandSkipReason::STALE_REVISION);
+    Matrix4 world = RenderIdentityMatrix();
+    world.v[12]   = 42;
+    RenderVisibilityDesc vis;
+    vis.mask       = 8;
+    auto staleVis  = vis;
+    staleVis.mask  = 4;
+    auto result    = store.Apply(Packet(2, {SetRenderVisibility{entity, vis, 3}, SetRenderTransform{entity, world, 4}, SetRenderVisibility{entity, staleVis, 3}}));
+    ExpectSkipped(result, 2, CommandSkipReason::STALE_REVISION);
     const auto *state  = store.FindScene(scene);
     const auto *record = state->FindEntity(entity.entity);
     ASSERT_NE(record, nullptr);
@@ -216,7 +219,7 @@ TEST(CpuSceneStore, RevisionsAndCommandOrderCannotResurrectDeletedEntities)
     EXPECT_EQ(state->registry.Get<RenderVisibility>(record->entity)->mask, 8u);
     EXPECT_EQ(state->registry.Get<RenderTransform>(record->entity)->world.v[12], 42);
     const auto internal = record->entity;
-    result              = store.Apply(Packet(3, {DestroyRenderEntity{entity}, UpdateRenderEntity{entity, stale, 5}}));
+    result              = store.Apply(Packet(3, {DestroyRenderEntity{entity}, SetRenderVisibility{entity, staleVis, 5}}));
     ExpectSkipped(result, 1, CommandSkipReason::STALE_HANDLE);
     EXPECT_EQ(result.retirements.size(), 1u);
     EXPECT_EQ(result.changedScenes.size(), 1u);
@@ -232,16 +235,16 @@ TEST(CpuSceneStore, EntityReuseWaitsForAcknowledgementAndRejectsOldGeneration)
     auto removed = store.Apply(Packet(2, {DestroyRenderEntity{entity}}));
     ASSERT_EQ(removed.retirements.size(), 1u);
     RenderEntityRef replacement{scene, {entity.entity.index, 2}};
-    ExpectSkipped(store.Apply(Packet(3, {CreateRenderEntity{replacement, {}}})), 0, CommandSkipReason::RETIREMENT_PENDING);
+    ExpectSkipped(store.Apply(Packet(3, {CreateRenderEntity{replacement}})), 0, CommandSkipReason::RETIREMENT_PENDING);
     EXPECT_FALSE(store.AcknowledgeRetirement(replacement));
     EXPECT_TRUE(store.AcknowledgeRetirement(removed.retirements[0]));
     EXPECT_FALSE(store.AcknowledgeRetirement(removed.retirements[0]));
-    ASSERT_TRUE(store.Apply(Packet(4, {CreateRenderEntity{replacement, {}}})).Succeeded());
-    auto late = store.Apply(Packet(5, {DestroyRenderEntity{entity}, CreateRenderEntity{entity, {}}, UpdateRenderEntity{entity, {}, 99}}));
+    ASSERT_TRUE(store.Apply(Packet(4, {CreateRenderEntity{replacement}})).Succeeded());
+    auto late = store.Apply(Packet(5, {DestroyRenderEntity{entity}, CreateRenderEntity{entity}, SetRenderTransform{entity, RenderIdentityMatrix(), 99}}));
     EXPECT_EQ(late.skipped.size(), 3u);
     EXPECT_TRUE(late.retirements.empty());
     ASSERT_NE(store.FindScene(scene)->FindEntity(replacement.entity), nullptr);
-    EXPECT_EQ(store.FindScene(scene)->entities.size(), 1u);
+    EXPECT_EQ(store.FindScene(scene)->liveEntityCount, 1u);
 }
 
 TEST(CpuSceneStore, SceneDestructionPreservesViewsAndOutputsUntilExplicitRebinding)
@@ -262,7 +265,7 @@ TEST(CpuSceneStore, SceneDestructionPreservesViewsAndOutputsUntilExplicitRebindi
     ViewDesc rebound = store.FindView(viewA)->desc;
     rebound.scene    = replacement;
     auto result =
-        store.Apply(Packet(5, {UpdateRenderEntity{entity, {}, 1}, UpdateView{viewB, store.FindView(viewB)->desc, 1}, UpdateView{viewA, rebound, 1}}));
+        store.Apply(Packet(5, {SetRenderTransform{entity, RenderIdentityMatrix(), 1}, UpdateView{viewB, store.FindView(viewB)->desc, 1}, UpdateView{viewA, rebound, 1}}));
     ASSERT_TRUE(result.Succeeded());
     EXPECT_EQ(result.skipped.size(), 2u);
     EXPECT_EQ(store.SelectPrepareInputs().views, (std::vector<ViewId>{viewA}));
@@ -323,9 +326,9 @@ TEST(CpuSceneStore, PreflightRejectsEntireMalformedPacketWithoutApplyingEarlierC
 {
     CpuSceneStore store;
     ASSERT_TRUE(store.Apply(InitialPacket()).Succeeded());
-    RenderEntityDesc invalid;
-    invalid.world.v[0] = std::numeric_limits<float>::quiet_NaN();
-    const auto result  = store.Apply(Packet(2, {DestroyView{viewA}, UpdateRenderEntity{entity, invalid, 1}}));
+    Matrix4 invalidWorld = RenderIdentityMatrix();
+    invalidWorld.v[0]    = std::numeric_limits<float>::quiet_NaN();
+    const auto result    = store.Apply(Packet(2, {DestroyView{viewA}, SetRenderTransform{entity, invalidWorld, 1}}));
     ASSERT_FALSE(result.Succeeded());
     EXPECT_EQ(result.error->code, RendererErrorCode::INVALID_PACKET);
     EXPECT_TRUE(result.retirements.empty());
@@ -362,7 +365,7 @@ TEST(CpuSceneStore, SparseHostIndicesAndMaximumGenerationNeverReviveOldHandles)
 {
     CpuSceneStore store;
     const SceneId last{std::numeric_limits<uint32_t>::max() - 1, std::numeric_limits<uint32_t>::max()};
-    ASSERT_TRUE(store.Apply(Packet(1, {CreateScene{last, {}}, CreateRenderEntity{{last, {77, 1}}, {}}})).Succeeded());
+    ASSERT_TRUE(store.Apply(Packet(1, {CreateScene{last, {}}, CreateRenderEntity{{last, {77, 1}}}})).Succeeded());
     ASSERT_NE(store.FindScene(last), nullptr);
     auto removed = store.Apply(Packet(2, {DestroyScene{last}}));
     ASSERT_EQ(removed.retirements.size(), 1u);
@@ -413,8 +416,8 @@ TEST(CpuSceneStore, QueueToStoreToSerialPrepareUsesSharedSceneAndSeparateViewRes
             output.clear();
             const auto &view  = *store.FindView(selection.views[id - 2]);
             const auto &state = *store.FindScene(view.desc.scene);
-            for (const auto &[index, record] : state.entities) {
-                if (state.registry.Get<RenderVisibility>(record.entity)->mask & view.desc.visibilityMask) {
+            for (const auto &record : state.entitySlots) {
+                if (record.alive && (state.registry.Get<RenderVisibility>(record.entity)->mask & view.desc.visibilityMask)) {
                     output.push_back(record.id);
                 }
             }
@@ -425,6 +428,63 @@ TEST(CpuSceneStore, QueueToStoreToSerialPrepareUsesSharedSceneAndSeparateViewRes
         EXPECT_TRUE(visible[1].empty());
     }
     EXPECT_FALSE(queue.WaitPop());
+}
+
+TEST(CpuSceneStore, OrthogonalArchetypesAndIncrementalCommandsIsolateDerivedPools)
+{
+    CpuSceneStore   store;
+    RenderEntityRef meshEntity{scene, {1, 1}};
+    RenderEntityRef lightEntity{scene, {2, 1}};
+    RenderMeshDesc  meshDesc;
+    meshDesc.mesh.resource.revision     = 1;
+    meshDesc.material.resource.revision = 1;
+    RenderLightDesc lightDesc;
+    lightDesc.intensity = 5.f;
+    lightDesc.range     = 10.f;
+    ASSERT_TRUE(store.Apply(Packet(1, {CreateScene{scene, {}},
+                                       CreateRenderEntity{.id = meshEntity, .mesh = meshDesc},
+                                       CreateRenderEntity{.id = lightEntity, .light = lightDesc}}))
+                    .Succeeded());
+    const auto *state = store.FindScene(scene);
+    ASSERT_NE(state, nullptr);
+    const auto meshEcs  = state->FindEntity(meshEntity.entity)->entity;
+    const auto lightEcs = state->FindEntity(lightEntity.entity)->entity;
+    EXPECT_NE(state->registry.Get<RenderMesh>(meshEcs), nullptr);
+    EXPECT_NE(state->registry.Get<PreparedMesh>(meshEcs), nullptr);
+    EXPECT_EQ(state->registry.Get<RenderLight>(meshEcs), nullptr);
+    EXPECT_EQ(state->registry.Get<PreparedLight>(meshEcs), nullptr);
+    EXPECT_NE(state->registry.Get<RenderLight>(lightEcs), nullptr);
+    EXPECT_NE(state->registry.Get<PreparedLight>(lightEcs), nullptr);
+    EXPECT_EQ(state->registry.Get<RenderMesh>(lightEcs), nullptr);
+    EXPECT_EQ(state->registry.Get<PreparedMesh>(lightEcs), nullptr);
+
+    ASSERT_TRUE(store.Apply(Packet(2, {RemoveRenderMesh{meshEntity, 1}, RemoveRenderLight{lightEntity, 1}})).Succeeded());
+    EXPECT_EQ(state->registry.Get<RenderMesh>(meshEcs), nullptr);
+    EXPECT_EQ(state->registry.Get<PreparedMesh>(meshEcs), nullptr);
+    EXPECT_EQ(state->registry.Get<RenderLight>(lightEcs), nullptr);
+    EXPECT_EQ(state->registry.Get<PreparedLight>(lightEcs), nullptr);
+
+    ASSERT_TRUE(store.Apply(Packet(3, {SetRenderLight{meshEntity, lightDesc, 2}, SetRenderMesh{lightEntity, meshDesc, 2}})).Succeeded());
+    EXPECT_NE(state->registry.Get<PreparedLight>(meshEcs), nullptr);
+    EXPECT_NE(state->registry.Get<PreparedMesh>(lightEcs), nullptr);
+
+    auto skin                = std::make_shared<RenderSkinningData>();
+    skin->binding            = {Uuid::CreateWithSeed(1), Uuid::CreateWithSeed(2), Uuid::CreateWithSeed(3), 1, 1, 1, 1,
+                                Uuid::CreateWithSeed(4), Uuid::CreateWithSeed(5), Uuid::CreateWithSeed(6)};
+    skin->worldEpoch         = Uuid::CreateWithSeed(7);
+    skin->instanceGeneration = Uuid::CreateWithSeed(8);
+    skin->poseRevision       = 1;
+    skin->matrices.assign(2, RenderIdentityMatrix());
+    skin->bounds = {{-1, -1, -1}, {1, 1, 1}};
+    ASSERT_TRUE(store.Apply(Packet(4, {SetRenderSkinning{lightEntity, skin, 3}})).Succeeded());
+    EXPECT_NE(state->registry.Get<RenderSkinning>(lightEcs), nullptr);
+    ASSERT_TRUE(store.Apply(Packet(5, {RemoveRenderMesh{lightEntity, 4}})).Succeeded());
+    EXPECT_EQ(state->registry.Get<RenderMesh>(lightEcs), nullptr);
+    EXPECT_EQ(state->registry.Get<PreparedMesh>(lightEcs), nullptr);
+    EXPECT_EQ(state->registry.Get<RenderSkinning>(lightEcs), nullptr);
+    const auto frozen = store.Freeze();
+    ASSERT_TRUE(frozen);
+    EXPECT_TRUE(frozen->Skinning()->empty());
 }
 
 int main(int argc, char **argv)

@@ -405,9 +405,10 @@ float4 FSMain(Varying input) : SV_Target { return input.color * material.tint; }
         packet.sequence = 1;
         packet.commands.emplace_back(CreateScene{scene, {}});
         for (uint32_t i = 0; i < 2; ++i) {
-            RenderEntityDesc object;
+            CreateRenderEntity object;
+            object.id          = {scene, {i, 1}};
             object.world.v[12] = static_cast<float>(seed + i * 7);
-            packet.commands.emplace_back(CreateRenderEntity{{scene, {i, 1}}, object});
+            packet.commands.emplace_back(std::move(object));
         }
         if (!store.Apply(packet).Succeeded())
             return {};

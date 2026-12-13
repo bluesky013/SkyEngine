@@ -11,6 +11,7 @@
 #include <tuple>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace sky::aurora {
 
@@ -18,6 +19,82 @@ namespace sky::aurora {
     {
         return {uint64_t{scene.index} + 1, scene.generation};
     }
+
+    // Marks an optional read component in FrozenReadView / FrozenWriteView (delivered as const T *).
+    template <typename T>
+    struct Optional {
+        using Type = T;
+    };
+
+    template <typename T>
+    struct ComponentDecay {
+        using Type                      = T;
+        static constexpr bool OPTIONAL  = false;
+    };
+    template <typename T>
+    struct ComponentDecay<Optional<T>> {
+        using Type                      = T;
+        static constexpr bool OPTIONAL  = true;
+    };
+    template <typename T>
+    using ComponentType = typename ComponentDecay<T>::Type;
+    template <typename T>
+    inline constexpr bool IsOptionalRead = ComponentDecay<T>::OPTIONAL;
+
+    // Single source of truth for Render ECS component capabilities and deterministic entity order.
+    template <typename T>
+    struct RenderComponentTraits {
+        static constexpr bool REGISTERED = false;
+        static constexpr bool DERIVED    = false;
+    };
+    template <>
+    struct RenderComponentTraits<RenderTransform> {
+        static constexpr bool REGISTERED = true;
+        static constexpr bool DERIVED    = false;
+        static std::span<const EntityId> Ordered(const CpuSceneState &s) noexcept { return s.orderedAll; }
+    };
+    template <>
+    struct RenderComponentTraits<RenderVisibility> {
+        static constexpr bool REGISTERED = true;
+        static constexpr bool DERIVED    = false;
+        static std::span<const EntityId> Ordered(const CpuSceneState &s) noexcept { return s.orderedAll; }
+    };
+    template <>
+    struct RenderComponentTraits<RenderMesh> {
+        static constexpr bool REGISTERED = true;
+        static constexpr bool DERIVED    = false;
+        static std::span<const EntityId> Ordered(const CpuSceneState &s) noexcept { return s.orderedMeshes; }
+    };
+    template <>
+    struct RenderComponentTraits<RenderSkinning> {
+        static constexpr bool REGISTERED = true;
+        static constexpr bool DERIVED    = false;
+        static std::span<const EntityId> Ordered(const CpuSceneState &s) noexcept { return s.orderedSkinned; }
+    };
+    template <>
+    struct RenderComponentTraits<RenderLight> {
+        static constexpr bool REGISTERED = true;
+        static constexpr bool DERIVED    = false;
+        static std::span<const EntityId> Ordered(const CpuSceneState &s) noexcept { return s.orderedLights; }
+    };
+    template <>
+    struct RenderComponentTraits<PreparedMesh> {
+        static constexpr bool REGISTERED = true;
+        static constexpr bool DERIVED    = true;
+        static std::span<const EntityId> Ordered(const CpuSceneState &s) noexcept { return s.orderedMeshes; }
+    };
+    template <>
+    struct RenderComponentTraits<PreparedLight> {
+        static constexpr bool REGISTERED = true;
+        static constexpr bool DERIVED    = true;
+        static std::span<const EntityId> Ordered(const CpuSceneState &s) noexcept { return s.orderedLights; }
+    };
+
+    using RenderComponentList =
+        std::tuple<RenderTransform, RenderVisibility, RenderMesh, RenderSkinning, RenderLight, PreparedMesh, PreparedLight>;
+
+    template <typename T>
+    inline constexpr bool IsDerivedComponent = RenderComponentTraits<T>::DERIVED;
 
     struct FrozenViewInput {
         CpuViewState view;
@@ -66,35 +143,108 @@ namespace sky::aurora {
         mutable std::string      diagnostic;
     };
 
-    struct FrozenEntityRow {
-        using Inputs = std::tuple<const RenderTransform *,
-                                  const RenderMeshBinding *,
-                                  const RenderMaterialBinding *,
-                                  const RenderVisibility *,
-                                  const RenderProperties *>;
-        RenderEntityId    id;
-        uint64_t          revision = 0;
-        Inputs            inputs;
-        RenderObjectData *object = nullptr;
-        RenderObjectData  staged;
-        bool              written = false;
+    // Type-erased dirty-only staging buffer so any derived component commits atomically on system success.
+    struct IStagedDerivedWrites {
+        virtual ~IStagedDerivedWrites()                                          = default;
+        virtual void Commit(CpuSceneState &scene, uint64_t sequence) noexcept    = 0;
+        virtual void Clear() noexcept                                            = 0;
+        virtual uint32_t ComponentTypeId() const noexcept                        = 0;
+    };
 
-        template <typename T>
-        const T *Read(bool stagedObject) const
+    template <typename DerivedT>
+    struct StagedDerivedWrites final : IStagedDerivedWrites {
+        struct Entry {
+            EntityId                 entity = INVALID_ENTITY;
+            typename DerivedT::Value value;
+            uint64_t                 sourceRevision = 0;
+        };
+        std::vector<Entry> entries;
+
+        void Commit(CpuSceneState &scene, uint64_t sequence) noexcept override
         {
-            if constexpr (std::is_same_v<T, RenderObjectData>) {
-                return stagedObject ? &staged : object;
-            } else {
-                return std::get<const T *>(inputs);
+            auto *pool = scene.registry.TryPool<DerivedT>();
+            if (!pool) {
+                entries.clear();
+                return;
             }
+            for (auto &entry : entries) {
+                if (auto *slot = pool->Get(entry.entity)) {
+                    slot->value            = std::move(entry.value);
+                    slot->sourceRevision   = entry.sourceRevision;
+                    slot->preparedSequence = sequence;
+                    slot->valid            = true;
+                }
+            }
+            entries.clear();
+        }
+        void Clear() noexcept override
+        {
+            entries.clear();
+        }
+        uint32_t ComponentTypeId() const noexcept override
+        {
+            return TypeId<DerivedT>();
         }
     };
 
     struct FrozenSceneBinding {
-        SceneId                      scene;
-        bool                         writeObject = false;
-        std::vector<FrozenEntityRow> rows;
+        SceneId                                            scene;
+        CpuSceneState                                     *state   = nullptr;
+        std::span<const EntityId>                          entities;
+        size_t                                             offset  = 0;
+        size_t                                             count   = 0;
+        bool                                               chunked = false;
+        std::vector<std::unique_ptr<IStagedDerivedWrites>> staged;
+
+        template <typename DerivedT>
+        StagedDerivedWrites<DerivedT> &StageFor()
+        {
+            const uint32_t id = TypeId<DerivedT>();
+            for (auto &item : staged) {
+                if (item->ComponentTypeId() == id)
+                    return *static_cast<StagedDerivedWrites<DerivedT> *>(item.get());
+            }
+            auto created = std::make_unique<StagedDerivedWrites<DerivedT>>();
+            auto *raw    = created.get();
+            staged.push_back(std::move(created));
+            return *raw;
+        }
     };
+
+    namespace detail {
+        template <typename T>
+        std::span<const EntityId> OrderedEntitiesFor(const CpuSceneState &state) noexcept
+        {
+            using Raw = ComponentType<T>;
+            static_assert(RenderComponentTraits<Raw>::REGISTERED, "Unregistered Render ECS component");
+            return RenderComponentTraits<Raw>::Ordered(state);
+        }
+
+        template <typename... Ts>
+        std::span<const EntityId> SmallestOrderedEntities(const CpuSceneState &state) noexcept
+        {
+            std::span<const EntityId> best = state.orderedAll;
+            bool                      set  = false;
+            const auto                pick = [&](std::span<const EntityId> candidate) {
+                if (!set || candidate.size() < best.size()) {
+                    best = candidate;
+                    set  = true;
+                }
+            };
+            ((IsOptionalRead<Ts> ? void() : pick(OrderedEntitiesFor<Ts>(state))), ...);
+            return best;
+        }
+
+        template <typename T>
+        decltype(auto) DerefComponentArg(const ComponentType<T> *ptr) noexcept
+        {
+            if constexpr (IsOptionalRead<T>) {
+                return ptr;
+            } else {
+                return *ptr;
+            }
+        }
+    } // namespace detail
 
     template <typename... Ts>
     class FrozenReadView {
@@ -102,19 +252,29 @@ namespace sky::aurora {
         template <typename Fn>
         bool ForEach(Fn &&fn) const
         {
-            if (!binding || (scope && ((requireActive && !scope->Check()) || scope->FailedWhileActive())))
+            if (!state || (scope && ((requireActive && !scope->Check()) || scope->FailedWhileActive())))
                 return false;
-            for (size_t i = offset; i < offset + count; ++i) {
-                const FrozenEntityRow &row = binding->rows[i];
-                fn(row.id, *row.Read<Ts>(binding->writeObject)...);
-                if (scope && scope->FailedWhileActive())
-                    return false;
-            }
-            return true;
+            const auto &registry = state->registry;
+            const auto  pools    = std::tuple{registry.TryPool<ComponentType<Ts>>()...};
+            const auto  run      = [&]<size_t... Is>(std::index_sequence<Is...>) {
+                if (!((IsOptionalRead<Ts> || std::get<Is>(pools) != nullptr) && ...))
+                    return true;
+                for (size_t i = offset; i < offset + count; ++i) {
+                    const EntityId entity = entities[i];
+                    const auto     ptrs   = std::tuple{(std::get<Is>(pools) ? std::get<Is>(pools)->Get(entity) : nullptr)...};
+                    if (!((IsOptionalRead<Ts> || std::get<Is>(ptrs) != nullptr) && ...))
+                        continue;
+                    fn(state->ExternalId(entity), detail::DerefComponentArg<Ts>(std::get<Is>(ptrs))...);
+                    if (scope && scope->FailedWhileActive())
+                        return false;
+                }
+                return true;
+            };
+            return run(std::index_sequence_for<Ts...>{});
         }
         explicit operator bool() const noexcept
         {
-            return binding != nullptr;
+            return state != nullptr;
         }
         size_t Size() const
         {
@@ -122,7 +282,7 @@ namespace sky::aurora {
         }
         FrozenReadView Slice(size_t first, size_t size) const
         {
-            if (!binding || first > count || size > count - first) {
+            if (!state || first > count || size > count - first) {
                 if (scope)
                     scope->Reject("Frozen read range exceeds its parent view");
                 return {};
@@ -136,7 +296,8 @@ namespace sky::aurora {
     private:
         friend class FrozenPrepareContext;
         std::shared_ptr<const FrozenCpuFrame>     frame;
-        std::shared_ptr<const FrozenSceneBinding> binding;
+        const CpuSceneState                      *state = nullptr;
+        std::span<const EntityId>                 entities;
         std::shared_ptr<const PrepareAccessScope> scope;
         size_t                                    offset        = 0;
         size_t                                    count         = 0;
@@ -145,7 +306,7 @@ namespace sky::aurora {
 
     template <typename T, typename... Reads>
     class FrozenWriteView {
-        static_assert(std::is_same_v<T, RenderObjectData>, "Only registered derived components are writable");
+        static_assert(IsDerivedComponent<T>, "Only registered derived components are writable");
 
     public:
         template <typename Fn>
@@ -190,24 +351,45 @@ namespace sky::aurora {
         template <typename Predicate, typename Fn>
         bool Visit(bool dirtyOnly, Predicate &&invalidated, Fn &&fn) const
         {
-            if (!binding || !scope || !scope->Check())
+            if (!binding || !binding->state || !scope || !scope->Check())
                 return false;
-            for (size_t i = offset; i < offset + count; ++i) {
-                FrozenEntityRow &row = binding->rows[i];
-                if (!dirtyOnly || !row.object->valid || row.object->sourceRevision != row.revision || invalidated(row.id, *row.object)) {
-                    auto value = row.staged.value;
-                    fn(row.id, value, *row.Read<Reads>(binding->writeObject)...);
-                    if (scope->Failed())
-                        return false;
-                    row.staged.value = value;
-                    row.staged.valid = false;
-                    row.written      = true;
+            const auto &state      = *binding->state;
+            const auto &registry   = state.registry;
+            const auto *targetPool = registry.TryPool<T>();
+            if (!targetPool)
+                return true;
+            const auto readPools = std::tuple{registry.TryPool<ComponentType<Reads>>()...};
+            const auto run       = [&]<size_t... Is>(std::index_sequence<Is...>) {
+                if (!((IsOptionalRead<Reads> || std::get<Is>(readPools) != nullptr) && ...))
+                    return true;
+                auto *staged = static_cast<StagedDerivedWrites<T> *>(nullptr);
+                for (size_t i = offset; i < offset + count; ++i) {
+                    const EntityId entity  = entities[i];
+                    const auto    *current = targetPool->Get(entity);
+                    if (!current)
+                        continue;
+                    const auto ptrs = std::tuple{(std::get<Is>(readPools) ? std::get<Is>(readPools)->Get(entity) : nullptr)...};
+                    if (!((IsOptionalRead<Reads> || std::get<Is>(ptrs) != nullptr) && ...))
+                        continue;
+                    const auto extId = state.ExternalId(entity);
+                    const auto rev   = state.EntityRevision(entity);
+                    if (!dirtyOnly || !current->valid || current->sourceRevision != rev || invalidated(extId, *current)) {
+                        auto candidate = current->value;
+                        fn(extId, candidate, detail::DerefComponentArg<Reads>(std::get<Is>(ptrs))...);
+                        if (scope->Failed())
+                            return false;
+                        if (!staged)
+                            staged = &binding->template StageFor<T>();
+                        staged->entries.push_back({entity, std::move(candidate), rev});
+                    }
                 }
-            }
-            return true;
+                return true;
+            };
+            return run(std::index_sequence_for<Reads...>{});
         }
         std::shared_ptr<const FrozenCpuFrame>     frame;
         std::shared_ptr<FrozenSceneBinding>       binding;
+        std::span<const EntityId>                 entities;
         std::shared_ptr<const PrepareAccessScope> scope;
         size_t                                    offset = 0;
         size_t                                    count  = 0;
@@ -275,20 +457,31 @@ namespace sky::aurora {
         FrozenReadView<Ts...> Read(SceneId scene) const
         {
             static_assert(sizeof...(Ts) != 0);
-            if (!(Require(ComponentAccess<Ts>("scene", SceneAccessOwner(scene), AccessMode::READ)) && ...))
+            if (!(Require(ComponentAccess<ComponentType<Ts>>("scene", SceneAccessOwner(scene), AccessMode::READ)) && ...))
                 return {};
-            FrozenReadView<Ts...> view;
-            view.frame   = frame;
-            view.binding = FindBinding(scene);
-            if (!view.binding) {
+            const auto binding = FindBinding(scene);
+            if (!binding || !binding->state) {
                 scope->Reject("Missing frozen scene binding");
                 return {};
             }
-            view.count = view.binding->rows.size();
-            view.scope = scope;
-            if constexpr ((std::is_same_v<Ts, RenderObjectData> || ...)) {
+            if constexpr ((IsDerivedComponent<ComponentType<Ts>> || ...)) {
                 if (!scope->Check())
                     return {};
+            }
+            FrozenReadView<Ts...> view;
+            view.frame = frame;
+            view.state = binding->state;
+            if (binding->chunked) {
+                view.entities = binding->entities;
+                view.offset   = binding->offset;
+                view.count    = binding->count;
+            } else {
+                view.entities = detail::SmallestOrderedEntities<Ts...>(*binding->state);
+                view.offset   = 0;
+                view.count    = view.entities.size();
+            }
+            view.scope = scope;
+            if constexpr ((IsDerivedComponent<ComponentType<Ts>> || ...)) {
                 view.requireActive = true;
             }
             return view;
@@ -298,17 +491,26 @@ namespace sky::aurora {
         FrozenWriteView<T, Reads...> Write(SceneId scene) const
         {
             if (!Require(ComponentAccess<T>("scene", SceneAccessOwner(scene), AccessMode::WRITE)) ||
-                !(Require(ComponentAccess<Reads>("scene", SceneAccessOwner(scene), AccessMode::READ)) && ...) || !scope->Check())
+                !(Require(ComponentAccess<ComponentType<Reads>>("scene", SceneAccessOwner(scene), AccessMode::READ)) && ...) || !scope->Check())
                 return {};
-            FrozenWriteView<T, Reads...> view;
-            view.frame   = frame;
-            view.binding = FindBinding(scene);
-            if (!view.binding) {
+            auto binding = FindBinding(scene);
+            if (!binding || !binding->state) {
                 scope->Reject("Missing frozen scene binding");
                 return {};
             }
+            FrozenWriteView<T, Reads...> view;
+            view.frame   = frame;
+            view.binding = binding;
+            if (binding->chunked) {
+                view.entities = binding->entities;
+                view.offset   = binding->offset;
+                view.count    = binding->count;
+            } else {
+                view.entities = detail::OrderedEntitiesFor<T>(*binding->state);
+                view.offset   = 0;
+                view.count    = view.entities.size();
+            }
             view.scope = scope;
-            view.count = view.binding->rows.size();
             return view;
         }
 

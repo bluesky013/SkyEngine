@@ -68,8 +68,18 @@ namespace sky::aurora {
         }
 
         template <typename T>
+        constexpr bool IsEntityCommand = std::is_same_v<T, CreateRenderEntity> || std::is_same_v<T, SetRenderTransform> ||
+                                         std::is_same_v<T, SetRenderVisibility> || std::is_same_v<T, SetRenderMesh> ||
+                                         std::is_same_v<T, RemoveRenderMesh> || std::is_same_v<T, SetRenderSkinning> ||
+                                         std::is_same_v<T, RemoveRenderSkinning> || std::is_same_v<T, SetRenderLight> ||
+                                         std::is_same_v<T, RemoveRenderLight> || std::is_same_v<T, DestroyRenderEntity>;
+
+        template <typename T>
         bool ValidCommand(const T &command)
         {
+            if constexpr (IsEntityCommand<T>) {
+                return IsValidRenderEntityCommand(command);
+            }
             if (!Valid(command.id)) {
                 return false;
             }
@@ -78,9 +88,7 @@ namespace sky::aurora {
                     return false;
                 }
             }
-            if constexpr (std::is_same_v<T, CreateRenderEntity> || std::is_same_v<T, UpdateRenderEntity>) {
-                return IsValidRenderEntityDesc(command.desc);
-            } else if constexpr (std::is_same_v<T, CreateView> || std::is_same_v<T, UpdateView>) {
+            if constexpr (std::is_same_v<T, CreateView> || std::is_same_v<T, UpdateView>) {
                 const auto &desc = command.desc;
                 return desc.depthMode < RenderDepthMode::END && Valid(desc.scene) && Valid(desc.output) && Finite(desc.view) &&
                        Finite(desc.projection) && std::isfinite(desc.cameraPosition.x) && std::isfinite(desc.cameraPosition.y) &&
@@ -182,23 +190,26 @@ namespace sky::aurora {
                                 if constexpr (IsDestroy<T>) {
                                     life.alive   = false;
                                     life.pending = true;
+                                    deferredUpdated.erase(Key(cmd.id));
                                     result.retirements.emplace_back(cmd.id);
-                                } else {
-                                    auto revision = life.revision;
-                                    if constexpr (std::is_same_v<T, UpdateRenderEntity>) {
-                                        // Host input is newer relative to boundary entry, not a speculative deferred revision.
-                                        if (source == CommandSource::PACKET && deferredUpdated.contains(Key(cmd.id)))
-                                            revision = current.at(Key(cmd.id)).revision;
-                                    }
-                                    if (cmd.revision <= revision) {
-                                        return skip(CommandSkipReason::STALE_REVISION);
-                                    }
-                                    life.revision = cmd.revision;
-                                    if constexpr (std::is_same_v<T, UpdateRenderEntity>) {
+                                } else if constexpr (requires { cmd.revision; }) {
+                                    const auto key = Key(cmd.id);
+                                    if (source == CommandSource::PACKET && deferredUpdated.contains(key)) {
+                                        const auto entry = current.find(key);
+                                        if (entry != current.end() && cmd.revision <= entry->second.revision) {
+                                            return skip(CommandSkipReason::STALE_REVISION);
+                                        }
+                                        life.revision = cmd.revision;
+                                        deferredUpdated.erase(key);
+                                    } else {
+                                        if (cmd.revision <= life.revision) {
+                                            return skip(CommandSkipReason::STALE_REVISION);
+                                        }
+                                        life.revision = cmd.revision;
                                         if (source == CommandSource::DEFERRED)
-                                            deferredUpdated.insert(Key(cmd.id));
+                                            deferredUpdated.insert(key);
                                         else
-                                            deferredUpdated.erase(Key(cmd.id));
+                                            deferredUpdated.erase(key);
                                     }
                                 }
                             }
@@ -223,7 +234,71 @@ namespace sky::aurora {
             const Lifetimes    &current;
             std::set<ObjectKey> deferredUpdated;
         };
+
+        void InvalidateDerived(CpuSceneState &scene, EntityId entity, bool mesh, bool light)
+        {
+            if (mesh) {
+                if (auto *prepared = scene.registry.Get<PreparedMesh>(entity))
+                    prepared->valid = false;
+            }
+            if (light) {
+                if (auto *prepared = scene.registry.Get<PreparedLight>(entity))
+                    prepared->valid = false;
+            }
+        }
     } // namespace
+
+    const RenderEntitySlot *CpuSceneState::FindEntity(RenderEntityId entity) const
+    {
+        if (entity.index >= entitySlots.size())
+            return nullptr;
+        const auto &slot = entitySlots[entity.index];
+        return slot.alive && slot.id == entity ? &slot : nullptr;
+    }
+
+    RenderEntityId CpuSceneState::ExternalId(EntityId entity) const
+    {
+        const uint32_t idx = GetEntityIndex(entity);
+        return idx < entityToExternal.size() ? entityToExternal[idx] : RenderEntityId{};
+    }
+
+    uint64_t CpuSceneState::EntityRevision(EntityId entity) const
+    {
+        const auto ext = ExternalId(entity);
+        if (ext.index >= entitySlots.size())
+            return 0;
+        const auto &slot = entitySlots[ext.index];
+        return slot.alive && slot.id == ext ? slot.revision : 0;
+    }
+
+    void CpuSceneState::RebuildOrderedCaches()
+    {
+        const auto sortPool = [&]<typename T>(std::vector<EntityId> &out) {
+            if (const auto *pool = registry.TryPool<T>()) {
+                const auto &source = pool->EntityArray();
+                out.assign(source.begin(), source.end());
+                std::sort(out.begin(), out.end(), [&](EntityId a, EntityId b) { return ExternalId(a).index < ExternalId(b).index; });
+            } else {
+                out.clear();
+            }
+        };
+        if (allDirty) {
+            sortPool.template operator()<RenderTransform>(orderedAll);
+            allDirty = false;
+        }
+        if (meshDirty) {
+            sortPool.template operator()<PreparedMesh>(orderedMeshes);
+            meshDirty = false;
+        }
+        if (lightDirty) {
+            sortPool.template operator()<PreparedLight>(orderedLights);
+            lightDirty = false;
+        }
+        if (skinningDirty) {
+            sortPool.template operator()<RenderSkinning>(orderedSkinned);
+            skinningDirty = false;
+        }
+    }
 
     struct CpuSceneStore::Storage {
         std::mutex                                         freezeMutex;
@@ -243,50 +318,142 @@ namespace sky::aurora {
                 [&](const auto &cmd) -> bool {
                     using T = std::decay_t<decltype(cmd)>;
                     if constexpr (std::is_same_v<T, CreateScene>) {
-                        std::unique_ptr<CpuSceneState> scene = std::make_unique<CpuSceneState>();
-                        scene->id                            = cmd.id;
-                        scene->desc                          = cmd.desc;
-                        scene->lastChangedSequence           = sequence;
+                        auto scene                 = std::make_unique<CpuSceneState>();
+                        scene->id                  = cmd.id;
+                        scene->desc                = cmd.desc;
+                        scene->lastChangedSequence = sequence;
                         scene->registry.Pool<RenderTransform>();
-                        scene->registry.Pool<RenderMeshBinding>();
-                        scene->registry.Pool<RenderMaterialBinding>();
                         scene->registry.Pool<RenderVisibility>();
-                        scene->registry.Pool<RenderProperties>();
-                        scene->registry.Pool<RenderObjectData>();
+                        scene->registry.Pool<RenderMesh>();
+                        scene->registry.Pool<RenderSkinning>();
+                        scene->registry.Pool<RenderLight>();
+                        scene->registry.Pool<PreparedMesh>();
+                        scene->registry.Pool<PreparedLight>();
                         scenes.emplace(cmd.id.index, std::move(scene));
                     } else if constexpr (std::is_same_v<T, DestroyScene>) {
                         scenes.erase(cmd.id.index);
-                    } else if constexpr (std::is_same_v<T, CreateRenderEntity> || std::is_same_v<T, UpdateRenderEntity> ||
-                                         std::is_same_v<T, DestroyRenderEntity>) {
+                    } else if constexpr (IsEntityCommand<T>) {
                         CpuSceneState &scene = *scenes.at(cmd.id.scene.index);
                         if constexpr (std::is_same_v<T, CreateRenderEntity>) {
                             const auto entity = scene.registry.CreateEntity();
                             if (!IsValidEntity(entity)) {
                                 return false;
                             }
-                            if (!scene.registry.Add<RenderTransform>(entity, {cmd.desc.world}) ||
-                                !scene.registry.Add<RenderMeshBinding>(entity, {cmd.desc.mesh}) ||
-                                !scene.registry.Add<RenderMaterialBinding>(entity, {cmd.desc.material}) ||
-                                !scene.registry.Add<RenderVisibility>(entity, {cmd.desc.visibilityMask}) ||
-                                !scene.registry.Add<RenderProperties>(entity, {cmd.desc.properties}) ||
-                                !scene.registry.Add<RenderObjectData>(entity, {})) {
+                            const bool ok =
+                                scene.registry.Add<RenderTransform>(entity, {cmd.world, 0}) != nullptr &&
+                                scene.registry.Add<RenderVisibility>(
+                                    entity, {cmd.visibility.mask, cmd.visibility.tags, cmd.visibility.temporalReset, 0}) != nullptr &&
+                                (!cmd.mesh || (scene.registry.Add<RenderMesh>(entity, {cmd.mesh->mesh, cmd.mesh->material, cmd.mesh->subMesh,
+                                                                                       cmd.mesh->castShadow, cmd.mesh->receiveShadow, 0}) != nullptr &&
+                                               scene.registry.Add<PreparedMesh>(entity, {}) != nullptr)) &&
+                                (!cmd.skinning || scene.registry.Add<RenderSkinning>(entity, {cmd.skinning, 0}) != nullptr) &&
+                                (!cmd.light || (scene.registry.Add<RenderLight>(entity, {*cmd.light, 0}) != nullptr &&
+                                                scene.registry.Add<PreparedLight>(entity, {}) != nullptr));
+                            if (!ok) {
                                 scene.registry.DestroyEntity(entity);
                                 return false;
                             }
-                            scene.entities.emplace(cmd.id.entity.index, RenderEntityState{cmd.id.entity, entity, 0});
+                            if (cmd.id.entity.index >= scene.entitySlots.size())
+                                scene.entitySlots.resize(cmd.id.entity.index + 1);
+                            scene.entitySlots[cmd.id.entity.index] = {cmd.id.entity, entity, 0, true};
+                            const uint32_t ecsIndex                = GetEntityIndex(entity);
+                            if (ecsIndex >= scene.entityToExternal.size())
+                                scene.entityToExternal.resize(ecsIndex + 1);
+                            scene.entityToExternal[ecsIndex] = cmd.id.entity;
+                            ++scene.liveEntityCount;
+                            scene.allDirty = true;
+                            if (cmd.mesh)
+                                scene.meshDirty = true;
+                            if (cmd.skinning)
+                                scene.skinningDirty = true;
+                            if (cmd.light)
+                                scene.lightDirty = true;
                         } else {
-                            auto &entity = scene.entities.at(cmd.id.entity.index);
+                            auto &slot = scene.entitySlots[cmd.id.entity.index];
                             if constexpr (std::is_same_v<T, DestroyRenderEntity>) {
-                                scene.registry.DestroyEntity(entity.entity);
-                                scene.entities.erase(cmd.id.entity.index);
-                            } else {
-                                scene.registry.Get<RenderTransform>(entity.entity)->world         = cmd.desc.world;
-                                scene.registry.Get<RenderMeshBinding>(entity.entity)->binding     = cmd.desc.mesh;
-                                scene.registry.Get<RenderMaterialBinding>(entity.entity)->binding = cmd.desc.material;
-                                scene.registry.Get<RenderVisibility>(entity.entity)->mask         = cmd.desc.visibilityMask;
-                                scene.registry.Get<RenderProperties>(entity.entity)->value        = cmd.desc.properties;
-                                entity.revision                                                   = cmd.revision;
-                                scene.registry.Get<RenderObjectData>(entity.entity)->valid        = false;
+                                if (scene.registry.Pool<PreparedMesh>().Contains(slot.entity))
+                                    scene.meshDirty = true;
+                                if (scene.registry.Pool<PreparedLight>().Contains(slot.entity))
+                                    scene.lightDirty = true;
+                                if (scene.registry.Pool<RenderSkinning>().Contains(slot.entity))
+                                    scene.skinningDirty = true;
+                                scene.allDirty = true;
+                                const uint32_t ecsIndex = GetEntityIndex(slot.entity);
+                                if (ecsIndex < scene.entityToExternal.size())
+                                    scene.entityToExternal[ecsIndex] = {};
+                                scene.registry.DestroyEntity(slot.entity);
+                                slot = {};
+                                --scene.liveEntityCount;
+                            } else if constexpr (std::is_same_v<T, SetRenderTransform>) {
+                                auto *transform     = scene.registry.Get<RenderTransform>(slot.entity);
+                                transform->world    = cmd.world;
+                                transform->revision = cmd.revision;
+                                slot.revision       = cmd.revision;
+                                InvalidateDerived(scene, slot.entity, true, true);
+                            } else if constexpr (std::is_same_v<T, SetRenderVisibility>) {
+                                auto *visibility          = scene.registry.Get<RenderVisibility>(slot.entity);
+                                visibility->mask          = cmd.visibility.mask;
+                                visibility->tags          = cmd.visibility.tags;
+                                visibility->temporalReset = cmd.visibility.temporalReset;
+                                visibility->revision      = cmd.revision;
+                                slot.revision             = cmd.revision;
+                                InvalidateDerived(scene, slot.entity, true, true);
+                            } else if constexpr (std::is_same_v<T, SetRenderMesh>) {
+                                const bool existed = scene.registry.Pool<RenderMesh>().Contains(slot.entity);
+                                if (!scene.registry.Add<RenderMesh>(slot.entity, {cmd.mesh.mesh, cmd.mesh.material, cmd.mesh.subMesh,
+                                                                                  cmd.mesh.castShadow, cmd.mesh.receiveShadow, cmd.revision}))
+                                    return false;
+                                if (!existed) {
+                                    if (!scene.registry.Add<PreparedMesh>(slot.entity, {}))
+                                        return false;
+                                    scene.meshDirty = true;
+                                }
+                                slot.revision = cmd.revision;
+                                InvalidateDerived(scene, slot.entity, true, false);
+                            } else if constexpr (std::is_same_v<T, RemoveRenderMesh>) {
+                                if (scene.registry.Pool<RenderMesh>().Contains(slot.entity)) {
+                                    scene.registry.Remove<RenderMesh>(slot.entity);
+                                    scene.registry.Remove<PreparedMesh>(slot.entity);
+                                    scene.meshDirty = true;
+                                }
+                                if (scene.registry.Pool<RenderSkinning>().Contains(slot.entity)) {
+                                    scene.registry.Remove<RenderSkinning>(slot.entity);
+                                    scene.skinningDirty = true;
+                                }
+                                slot.revision = cmd.revision;
+                            } else if constexpr (std::is_same_v<T, SetRenderSkinning>) {
+                                const bool existed = scene.registry.Pool<RenderSkinning>().Contains(slot.entity);
+                                if (!scene.registry.Add<RenderSkinning>(slot.entity, {cmd.skinning, cmd.revision}))
+                                    return false;
+                                if (!existed)
+                                    scene.skinningDirty = true;
+                                slot.revision = cmd.revision;
+                                InvalidateDerived(scene, slot.entity, true, false);
+                            } else if constexpr (std::is_same_v<T, RemoveRenderSkinning>) {
+                                if (scene.registry.Pool<RenderSkinning>().Contains(slot.entity)) {
+                                    scene.registry.Remove<RenderSkinning>(slot.entity);
+                                    scene.skinningDirty = true;
+                                }
+                                slot.revision = cmd.revision;
+                                InvalidateDerived(scene, slot.entity, true, false);
+                            } else if constexpr (std::is_same_v<T, SetRenderLight>) {
+                                const bool existed = scene.registry.Pool<RenderLight>().Contains(slot.entity);
+                                if (!scene.registry.Add<RenderLight>(slot.entity, {cmd.light, cmd.revision}))
+                                    return false;
+                                if (!existed) {
+                                    if (!scene.registry.Add<PreparedLight>(slot.entity, {}))
+                                        return false;
+                                    scene.lightDirty = true;
+                                }
+                                slot.revision = cmd.revision;
+                                InvalidateDerived(scene, slot.entity, false, true);
+                            } else if constexpr (std::is_same_v<T, RemoveRenderLight>) {
+                                if (scene.registry.Pool<RenderLight>().Contains(slot.entity)) {
+                                    scene.registry.Remove<RenderLight>(slot.entity);
+                                    scene.registry.Remove<PreparedLight>(slot.entity);
+                                    scene.lightDirty = true;
+                                }
+                                slot.revision = cmd.revision;
                             }
                         }
                         scene.lastChangedSequence = sequence;
@@ -310,12 +477,6 @@ namespace sky::aurora {
                 command);
         }
     };
-
-    const RenderEntityState *CpuSceneState::FindEntity(RenderEntityId entity) const
-    {
-        const auto it = entities.find(entity.index);
-        return it != entities.end() && it->second.id == entity ? &it->second : nullptr;
-    }
 
     CpuSceneStore::CpuSceneStore() : storage(std::make_shared<Storage>())
     {
@@ -446,6 +607,20 @@ namespace sky::aurora {
         return !storage->failed && it != storage->viewports.end() && it->second.id == id ? &it->second : nullptr;
     }
 
+    const RenderResourceBinding *
+    CpuSceneStore::FindMeshResourceBinding(RenderEntityRef entityRef, ResourceBindingSlot slot, uint64_t bindingRevision) const
+    {
+        const auto *scene  = FindScene(entityRef.scene);
+        const auto *entity = scene ? scene->FindEntity(entityRef.entity) : nullptr;
+        if (!entity || slot > ResourceBindingSlot::MATERIAL)
+            return nullptr;
+        const auto *mesh = scene->registry.Get<RenderMesh>(entity->entity);
+        if (!mesh)
+            return nullptr;
+        const auto *binding = slot == ResourceBindingSlot::MESH ? &mesh->mesh : &mesh->material;
+        return binding->bindingRevision == bindingRevision ? binding : nullptr;
+    }
+
     CpuPrepareSelection CpuSceneStore::SelectPrepareInputs() const
     {
         CpuPrepareSelection                     selection;
@@ -492,12 +667,13 @@ namespace sky::aurora {
         frame->selection = SelectPrepareInputs();
         auto skinning    = std::make_shared<std::vector<std::shared_ptr<const RenderSkinningData>>>();
         for (const auto &[index, scene] : storage->scenes) {
+            scene->RebuildOrderedCaches();
             frame->scenes.push_back(scene.get());
-            for (const auto &[entityIndex, entity] : scene->entities) {
-                const auto *properties = scene->registry.Get<RenderProperties>(entity.entity);
-                if (properties && properties->value.skinning &&
-                    std::find(skinning->begin(), skinning->end(), properties->value.skinning) == skinning->end()) {
-                    skinning->push_back(properties->value.skinning);
+            if (const auto *skinPool = scene->registry.TryPool<RenderSkinning>()) {
+                for (const auto &entry : skinPool->DataArray()) {
+                    if (entry.data && std::find(skinning->begin(), skinning->end(), entry.data) == skinning->end()) {
+                        skinning->push_back(entry.data);
+                    }
                 }
             }
         }

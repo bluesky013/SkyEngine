@@ -269,10 +269,10 @@ TEST(EnvironmentSource, CelestialBindingsOverrideExtractionWithoutChangingAuthor
     bool found = false;
     for (const auto &command : packet.commands)
         if (const auto *created = std::get_if<aurora::CreateRenderEntity>(&command)) {
-            if (created->desc.properties.light.kind == aurora::RenderLightKind::DIRECTIONAL) {
+            if (created->light && created->light->kind == aurora::RenderLightKind::DIRECTIONAL) {
                 found = true;
-                EXPECT_NEAR(created->desc.properties.light.direction.y, -1.f, 0.00001f);
-                EXPECT_FLOAT_EQ(created->desc.properties.light.color.x, 10.f * 0.318309886f);
+                EXPECT_NEAR(created->light->direction.y, -1.f, 0.00001f);
+                EXPECT_FLOAT_EQ(created->light->color.x, 10.f * 0.318309886f);
             }
         }
     EXPECT_TRUE(found);
@@ -296,8 +296,8 @@ TEST(EnvironmentSource, CelestialBindingsOverrideExtractionWithoutChangingAuthor
     config.celestial.sunIntensity = 120000.f;
     ASSERT_TRUE(settings->SetSettings(config));
     const auto physical = provider.Evaluate(world->GetRuntimeId(), sunId, {});
-    ASSERT_TRUE(std::holds_alternative<std::optional<aurora::RenderPointLight>>(physical));
-    const auto &physicalLight = *std::get<std::optional<aurora::RenderPointLight>>(physical);
+    ASSERT_TRUE(std::holds_alternative<std::optional<aurora::RenderLightDesc>>(physical));
+    const auto &physicalLight = *std::get<std::optional<aurora::RenderLightDesc>>(physical);
     EXPECT_EQ(physicalLight.unit, aurora::RenderLightUnit::PHOTOMETRIC);
     EXPECT_NEAR(physicalLight.intensity, 120000.f, .02f);
     EXPECT_NEAR(physicalLight.color.x * .2126f + physicalLight.color.y * .7152f + physicalLight.color.z * .0722f, 1.f, .00001f);
@@ -306,8 +306,8 @@ TEST(EnvironmentSource, CelestialBindingsOverrideExtractionWithoutChangingAuthor
     config.celestial.sunIntensity = 10.f;
     ASSERT_TRUE(settings->SetSettings(config));
     auto dark = provider.Evaluate(world->GetRuntimeId(), sunId, {});
-    ASSERT_TRUE(std::holds_alternative<std::optional<aurora::RenderPointLight>>(dark));
-    EXPECT_FLOAT_EQ(std::get<std::optional<aurora::RenderPointLight>>(dark)->color.x, 0.f);
+    ASSERT_TRUE(std::holds_alternative<std::optional<aurora::RenderLightDesc>>(dark));
+    EXPECT_FLOAT_EQ(std::get<std::optional<aurora::RenderLightDesc>>(dark)->color.x, 0.f);
     const auto old = world->GetRuntimeId();
     world->Reset();
     EXPECT_EQ(std::get<const CelestialLightSettings *>(CelestialLightRegistry::Get()->Find(old, sunId)), nullptr);

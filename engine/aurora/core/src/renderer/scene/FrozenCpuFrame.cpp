@@ -6,10 +6,26 @@
 
 namespace sky::aurora {
     namespace {
-        template <typename T>
-        bool Matches(const AccessDesc &access)
+        struct ResolvedAccess {
+            bool                      recognized = false;
+            bool                      derived    = false;
+            std::span<const EntityId> entities;
+        };
+
+        template <typename... Ts>
+        ResolvedAccess ResolveFromList(const CpuSceneState &state, const AccessDesc &access, std::tuple<Ts...> *) noexcept
         {
-            return access.key.identity == TypeId<T>() && access.tag == TypeTag<T>();
+            ResolvedAccess result;
+            (void)((access.key.identity == TypeId<Ts>() && access.tag == TypeTag<Ts>()
+                        ? (result = {true, RenderComponentTraits<Ts>::DERIVED, RenderComponentTraits<Ts>::Ordered(state)}, true)
+                        : false) ||
+                   ...);
+            return result;
+        }
+
+        ResolvedAccess ResolveSceneAccess(const CpuSceneState &state, const AccessDesc &access) noexcept
+        {
+            return ResolveFromList(state, access, static_cast<RenderComponentList *>(nullptr));
         }
     } // namespace
 
@@ -40,6 +56,7 @@ namespace sky::aurora {
     FrozenBindResult FrozenCpuFrame::Bind(const SystemDesc &system) const
     {
         FrozenPrepareContext context(shared_from_this(), system);
+        std::vector<bool> bindingHasWrite;
         for (const auto &access : system.accesses) {
             if (access.key.kind == AccessKind::RESOURCE) {
                 continue;
@@ -51,33 +68,36 @@ namespace sky::aurora {
                 return {{}, RendererError{RendererErrorCode::INVALID_ARGUMENT, "Frozen components require a valid scene declaration"}};
             }
             const SceneId scene{static_cast<uint32_t>(owner.instance - 1), static_cast<uint32_t>(owner.generation)};
-            auto         *state   = FindScene(scene);
-            const bool    derived = Matches<RenderObjectData>(access);
-            if (!state ||
-                !(derived || Matches<RenderTransform>(access) || Matches<RenderMeshBinding>(access) || Matches<RenderMaterialBinding>(access) ||
-                  Matches<RenderVisibility>(access) || Matches<RenderProperties>(access)) ||
-                (access.mode == AccessMode::WRITE && !derived)) {
+            auto         *state = FindScene(scene);
+            if (!state) {
+                return {{}, RendererError{RendererErrorCode::INVALID_ARGUMENT, "Frozen component declaration does not resolve to permitted storage"}};
+            }
+            const auto resolved = ResolveSceneAccess(*state, access);
+            if (!resolved.recognized || (access.mode == AccessMode::WRITE && !resolved.derived)) {
                 return {{}, RendererError{RendererErrorCode::INVALID_ARGUMENT, "Frozen component declaration does not resolve to permitted storage"}};
             }
             auto binding = context.FindBinding(scene);
             if (!binding) {
-                binding        = std::make_shared<FrozenSceneBinding>();
-                binding->scene = scene;
-                binding->rows.reserve(state->entities.size());
-                for (const auto &[index, entity] : state->entities) {
-                    const auto &registry = state->registry;
-                    auto  inputs = std::make_tuple(registry.Get<RenderTransform>(entity.entity), registry.Get<RenderMeshBinding>(entity.entity),
-                                                   registry.Get<RenderMaterialBinding>(entity.entity), registry.Get<RenderVisibility>(entity.entity),
-                                                   registry.Get<RenderProperties>(entity.entity));
-                    auto *object = state->registry.Get<RenderObjectData>(entity.entity);
-                    if (!object || !std::apply([](const auto *...values) { return ((values != nullptr) && ...); }, inputs)) {
-                        return {{}, RendererError{RendererErrorCode::INTERNAL_ERROR, "Frozen scene is missing precreated components"}};
-                    }
-                    binding->rows.push_back({entity.id, entity.revision, inputs, object});
-                }
+                binding           = std::make_shared<FrozenSceneBinding>();
+                binding->scene    = scene;
+                binding->state    = state;
+                binding->entities = resolved.entities;
+                binding->offset   = 0;
+                binding->count    = binding->entities.size();
                 context.bindings.push_back(binding);
+                bindingHasWrite.push_back(access.mode == AccessMode::WRITE);
+            } else {
+                const size_t idx = static_cast<size_t>(
+                    std::find(context.bindings.begin(), context.bindings.end(), binding) - context.bindings.begin());
+                if (access.mode == AccessMode::WRITE) {
+                    binding->entities    = resolved.entities;
+                    binding->count       = binding->entities.size();
+                    bindingHasWrite[idx] = true;
+                } else if (!bindingHasWrite[idx] && resolved.entities.size() < binding->entities.size()) {
+                    binding->entities = resolved.entities;
+                    binding->count    = binding->entities.size();
+                }
             }
-            binding->writeObject |= derived && access.mode == AccessMode::WRITE;
         }
         return {std::move(context), {}};
     }
@@ -139,89 +159,82 @@ namespace sky::aurora {
             Fail("Task deferred command budget exceeded");
             return false;
         }
-        std::optional<uint64_t> revision;
+        std::optional<uint64_t> expected;
         const bool              valid = std::visit(
-            [&](const auto &command) {
-                using T            = std::decay_t<decltype(command)>;
-                const auto binding = FindBinding(command.id.scene);
-                if (!binding || !command.id.entity.IsValid())
+            [&](const auto &cmd) -> bool {
+                using T = std::decay_t<decltype(cmd)>;
+                if (!IsValidRenderEntityCommand(cmd))
                     return false;
-                if constexpr (!std::is_same_v<T, DestroyRenderEntity>) {
-                    if (!IsValidRenderEntityDesc(command.desc))
-                        return false;
-                }
-                const auto row =
-                    std::find_if(binding->rows.begin(), binding->rows.end(), [&](const auto &row) { return row.id == command.id.entity; });
                 if constexpr (std::is_same_v<T, CreateRenderEntity>) {
-                    return row == binding->rows.end();
+                    return FindBinding(cmd.id.scene) != nullptr;
                 } else {
-                    if (row == binding->rows.end())
+                    const auto binding = FindBinding(cmd.id.scene);
+                    if (!binding || !binding->state)
                         return false;
-                    revision = row->revision;
-                    if constexpr (std::is_same_v<T, UpdateRenderEntity>)
-                        return command.revision > *revision;
+                    const auto *state = binding->state;
+                    const auto  slice = binding->entities.subspan(binding->offset, binding->count);
+                    const auto  it    = std::lower_bound(slice.begin(), slice.end(), cmd.id.entity.index,
+                                                         [&](EntityId e, uint32_t target) { return state->ExternalId(e).index < target; });
+                    if (it == slice.end() || state->ExternalId(*it) != cmd.id.entity)
+                        return false;
+                    expected = state->EntityRevision(*it);
                     return true;
                 }
             },
             action);
         if (!valid) {
-            Fail("Deferred entity command is invalid or outside the task's bound rows");
+            Fail("Invalid or out-of-range deferred scene command");
             return false;
         }
         auto &commands = products->data.deferred.commands;
-        commands.push_back({{system, chunk ? chunk->range.index : 0, commands.size()}, std::move(action), revision});
+        commands.push_back({{system, chunk ? chunk->range.index : 0, commands.size()}, std::move(action), expected});
         return true;
-    }
-
-    void FrozenPrepareContext::Begin()
-    {
-        // Copy candidates after predecessors publish, not when the plan is bound.
-        for (const auto &binding : bindings) {
-            if (binding->writeObject) {
-                for (auto &row : binding->rows) {
-                    row.staged = *row.object;
-                }
-            }
-        }
-        scope->owner = std::this_thread::get_id();
-        scope->active.store(true, std::memory_order_release);
     }
 
     std::optional<PrepareChunkRange> FrozenPrepareContext::Chunk() const
     {
-        return chunk ? std::optional{chunk->range} : std::nullopt;
+        return chunk ? std::optional<PrepareChunkRange>{chunk->range} : std::nullopt;
     }
 
     std::span<std::byte> FrozenPrepareContext::Scratch() const noexcept
     {
-        if (!chunk || !scope->active.load(std::memory_order_acquire) || scope->owner != std::this_thread::get_id()) {
+        if (!chunk || !scope->active.load(std::memory_order_acquire) || scope->owner != std::this_thread::get_id())
             return {};
-        }
         return chunk->scratch;
     }
 
-    void FrozenPrepareContext::End(bool success) noexcept
+    void FrozenPrepareContext::Begin()
+    {
+        scope->owner      = std::this_thread::get_id();
+        scope->failed     = false;
+        scope->diagnostic = {};
+        for (auto &binding : bindings)
+            for (auto &staged : binding->staged)
+                staged->Clear();
+        scope->active.store(true, std::memory_order_release);
+    }
+
+    void FrozenPrepareContext::End(bool publish) noexcept
     {
         scope->active.store(false, std::memory_order_release);
-        if (success) {
+        if (scope->failed) {
+            for (auto &binding : bindings)
+                for (auto &staged : binding->staged)
+                    staged->Clear();
+        } else if (publish) {
             Publish();
         }
     }
 
     void FrozenPrepareContext::Publish() noexcept
     {
-        static_assert(std::is_nothrow_copy_assignable_v<RenderObjectData>);
-        for (const auto &binding : bindings) {
-            if (binding->writeObject) {
-                for (auto &row : binding->rows) {
-                    if (row.written) {
-                        row.staged.sourceRevision   = row.revision;
-                        row.staged.preparedSequence = frame->Sequence();
-                        row.staged.valid            = true;
-                        *row.object                 = row.staged;
-                    }
-                }
-            }
+        if (scope->failed)
+            return;
+        for (auto &binding : bindings) {
+            if (!binding->state)
+                continue;
+            for (auto &staged : binding->staged)
+                staged->Commit(*binding->state, frame->Sequence());
         }
     }
 

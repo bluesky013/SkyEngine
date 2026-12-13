@@ -51,8 +51,8 @@ namespace sky::weather {
     public:
         explicit WeatherLightInputs(std::shared_ptr<EnvironmentFrameEvaluator> evaluator = {});
         std::variant<aurora::RendererError, std::unique_ptr<aurora::ISceneLightInputExtraction>> BeginExtraction(double timeSeconds) override;
-        std::variant<aurora::RendererError, std::optional<aurora::RenderPointLight>>
-        Evaluate(const Uuid &, const Uuid &, const aurora::RenderPointLight &) override;
+        std::variant<aurora::RendererError, std::optional<aurora::RenderLightDesc>>
+        Evaluate(const Uuid &, const Uuid &, const aurora::RenderLightDesc &) override;
 
     private:
         std::shared_ptr<EnvironmentFrameEvaluator> evaluator;

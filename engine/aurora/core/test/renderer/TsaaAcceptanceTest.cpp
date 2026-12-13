@@ -735,29 +735,25 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
                     RegisterRenderFeature{{61, 1}, Name("test.tsaa.reference-output"), std::make_shared<ReferenceOutput>()});
                 packet->featureCommands.push_back(RegisterSceneExtension{{62, 1}, {63, 1}, std::make_shared<HdrReference>()});
             }
-            const auto object = [&](uint32_t index, uint32_t material, Matrix4 transform) {
-                RenderEntityDesc value;
-                value.mesh     = {Key(1201), 1};
-                value.material = {Key(material), 1};
-                value.world    = transform;
-                packet->commands.push_back(CreateRenderEntity{{acceptanceScene, {index, 1}}, value});
-                return value;
+            const auto object = [&](uint32_t index, uint32_t material, Matrix4 transform,
+                                    uint32_t meshSeed = 1201, std::shared_ptr<const RenderSkinningData> skinning = nullptr) {
+                RenderMeshDesc meshDesc;
+                meshDesc.mesh     = {Key(meshSeed), 1};
+                meshDesc.material = {Key(material), 1};
+                packet->commands.push_back(CreateRenderEntity{{acceptanceScene, {index, 1}}, transform, {}, meshDesc, std::move(skinning)});
             };
             object(0, 9202, Transform(0, 0, .9f, 1.25f, 1.25f));
             for (uint32_t i = 0; i < 32; ++i)
                 object(10 + i, 9203, Transform(-.94f + float(i) * .043f, .1f, .65f, .0038f, .85f, .23f));
             object(2, 9204, Transform(.55f, .45f, .6f, .45f, .55f));
-            rigid                       = object(3, 9203, Transform(-.65f, -.5f, .35f, .18f, .13f, .35f));
-            occluder                    = object(4, 9202, Transform(-.55f, .1f, .2f, .4f, 1.2f));
-            skinned                     = object(5, 9205, Transform(.5f, -.55f, .4f, .18f, .3f));
-            skinned.mesh                = {Key(9201), 1};
-            skinned.properties.skinning = Pose(0);
-            packet->commands.push_back(UpdateRenderEntity{{acceptanceScene, {5, 1}}, skinned, sequence});
-            RenderEntityDesc light;
-            light.world                      = Transform(.6f, .4f, -.5f, 1, 1);
-            light.properties.light.intensity = 2;
-            light.properties.light.range     = 10;
-            packet->commands.push_back(CreateRenderEntity{{acceptanceScene, {6, 1}}, light});
+            object(3, 9203, Transform(-.65f, -.5f, .35f, .18f, .13f, .35f));
+            object(4, 9202, Transform(-.55f, .1f, .2f, .4f, 1.2f));
+            object(5, 9205, Transform(.5f, -.55f, .4f, .18f, .3f), 9201, Pose(0));
+            RenderLightDesc light;
+            light.intensity = 2;
+            light.range     = 10;
+            packet->commands.push_back(
+                CreateRenderEntity{{acceptanceScene, {6, 1}}, Transform(.6f, .4f, -.5f, 1, 1), {}, std::nullopt, nullptr, light});
             packet->commands.push_back(ResourceCpuReady{HostMesh(renderer->GetInfo())});
             packet->commands.push_back(ResourceCpuReady{SkinMesh()});
             packet->commands.push_back(ResourceCpuReady{Material(9202, {.025f, .025f, .025f, 1})});
@@ -799,13 +795,13 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
                     ++camera.temporalReset;
                 packet.commands.push_back(UpdateView{{i, 1}, camera, packet.sequence});
             }
-            rigid.world =
+            const Matrix4 rigidWorld =
                 Transform(-.65f + (scenario == 2 ? t * 4.f / qualityWidth : 0), -.5f, .35f, .18f, .13f, .35f + (scenario == 2 ? t * .012f : 0));
-            occluder.world              = Transform(-.55f + (scenario == 4 ? t * 8.f / qualityWidth : 0), .1f, .2f, .4f, 1.2f);
-            skinned.properties.skinning = Pose(scenario == 3 ? .3f * std::sin(t * .16f) : 0);
-            packet.commands.push_back(UpdateRenderEntity{{acceptanceScene, {3, 1}}, rigid, packet.sequence});
-            packet.commands.push_back(UpdateRenderEntity{{acceptanceScene, {4, 1}}, occluder, packet.sequence});
-            packet.commands.push_back(UpdateRenderEntity{{acceptanceScene, {5, 1}}, skinned, packet.sequence});
+            const Matrix4 occluderWorld = Transform(-.55f + (scenario == 4 ? t * 8.f / qualityWidth : 0), .1f, .2f, .4f, 1.2f);
+            packet.commands.push_back(SetRenderTransform{{acceptanceScene, {3, 1}}, rigidWorld, packet.sequence});
+            packet.commands.push_back(SetRenderTransform{{acceptanceScene, {4, 1}}, occluderWorld, packet.sequence});
+            packet.commands.push_back(
+                SetRenderSkinning{{acceptanceScene, {5, 1}}, Pose(scenario == 3 ? .3f * std::sin(t * .16f) : 0), packet.sequence});
         }
         std::string DeviceDescription() const
         {
@@ -951,7 +947,6 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
         std::set<Uuid>                           resident;
         std::vector<ViewDesc>                    cameras;
         std::vector<Extent2D>                    extents;
-        RenderEntityDesc                         rigid, skinned, occluder;
         uint64_t                                 sequence = 0, completedCount = 0, lastCompletedSequence = 0, failures = 0;
         bool                                     stopped = false, hdrReference = false;
     };

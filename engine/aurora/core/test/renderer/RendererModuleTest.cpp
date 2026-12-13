@@ -515,11 +515,11 @@ namespace {
             camera.output = output;
             packet->commands.push_back(CreateView{{0, 1}, camera});
             ASSERT_FALSE(RegisterScenePass(*packet, {0, 1}, sources, products));
-            RenderEntityDesc entity;
-            entity.mesh        = resources->parts.front().mesh;
-            entity.material    = resources->parts.front().material;
+            CreateRenderEntity entity;
+            entity.id          = {scene, {0, 1}};
             entity.world.v[14] = temporal ? .6f : .5f;
-            packet->commands.push_back(CreateRenderEntity{{scene, {0, 1}}, entity});
+            entity.mesh        = RenderMeshDesc{.mesh = resources->parts.front().mesh, .material = resources->parts.front().material};
+            packet->commands.push_back(std::move(entity));
             for (const auto &payload : resources->payloads) {
                 auto value = *payload;
                 if (temporal && value.material) {
@@ -792,11 +792,11 @@ namespace {
             view.output         = outputs[index];
             view.visibilityMask = uint64_t{1} << index;
             packet.commands.push_back(CreateView{{index, 1}, view});
-            RenderEntityDesc entity;
-            entity.mesh           = base->parts.front().mesh;
-            entity.material       = binding;
-            entity.visibilityMask = view.visibilityMask;
-            packet.commands.push_back(CreateRenderEntity{{scene, {index, 1}}, entity});
+            CreateRenderEntity entity;
+            entity.id              = {scene, {index, 1}};
+            entity.visibility.mask = view.visibilityMask;
+            entity.mesh            = RenderMeshDesc{.mesh = base->parts.front().mesh, .material = binding};
+            packet.commands.push_back(std::move(entity));
         };
         const auto finish = [&](std::unique_ptr<FramePacket> packet, std::span<const ViewportId> requested,
                                 std::map<uint32_t, ViewportReadback> &pixels) -> bool {
@@ -979,11 +979,11 @@ TEST(RendererModule, MetalSelectionOutlineUsesTypedParametersAndExactEntityGener
     camera.scene  = scene;
     camera.output = output;
     first->commands.push_back(CreateView{{0, 1}, camera});
-    RenderEntityDesc desc;
-    desc.mesh        = resources->parts.front().mesh;
-    desc.material    = resources->parts.front().material;
-    desc.world.v[14] = .5f;
-    first->commands.push_back(CreateRenderEntity{entity, desc});
+    CreateRenderEntity created;
+    created.id          = entity;
+    created.world.v[14] = .5f;
+    created.mesh        = RenderMeshDesc{.mesh = resources->parts.front().mesh, .material = resources->parts.front().material};
+    first->commands.push_back(std::move(created));
     for (const auto &payload : resources->payloads)
         first->commands.push_back(ResourceCpuReady{*payload});
     ASSERT_FALSE(RegisterScenePass(*first, {0, 1}, sources));

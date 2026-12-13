@@ -18,7 +18,7 @@ namespace sky::aurora {
         {
             return std::unique_ptr<ISceneLightInputExtraction>{};
         }
-        virtual std::variant<RendererError, std::optional<RenderPointLight>>
-        Evaluate(const Uuid &world, const Uuid &actor, const RenderPointLight &authored) = 0;
+        virtual std::variant<RendererError, std::optional<RenderLightDesc>>
+        Evaluate(const Uuid &world, const Uuid &actor, const RenderLightDesc &authored) = 0;
     };
 } // namespace sky::aurora

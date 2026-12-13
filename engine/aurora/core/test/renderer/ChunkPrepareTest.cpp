@@ -1,5 +1,4 @@
 #include "frame/CpuRenderCoordinator.h"
-#include "prepare/RenderObjectPrepare.h"
 #include <core/async/ThreadPool.h>
 #include <gtest/gtest.h>
 
@@ -26,22 +25,46 @@ namespace {
         packet.sequence = 1;
         packet.commands.emplace_back(CreateScene{scene, {}});
         for (uint32_t i = count; i != 0; --i) {
-            RenderEntityDesc desc;
-            desc.world.v[12] = static_cast<float>(i);
-            packet.commands.emplace_back(CreateRenderEntity{{scene, Entity(i - 1)}, desc});
+            CreateRenderEntity created;
+            created.id          = {scene, Entity(i - 1)};
+            created.world.v[12] = static_cast<float>(i);
+            created.mesh        = RenderMeshDesc{};
+            packet.commands.emplace_back(std::move(created));
         }
         return packet;
+    }
+    SystemDesc DescribeMeshPrepare(SystemId id, SceneId owner)
+    {
+        SystemDesc desc{id, "PrepareMeshes"};
+        const auto key = SceneAccessOwner(owner);
+        desc.accesses  = {ComponentAccess<RenderTransform>("scene", key, AccessMode::READ),
+                          ComponentAccess<RenderVisibility>("scene", key, AccessMode::READ),
+                          ComponentAccess<RenderMesh>("scene", key, AccessMode::READ),
+                          ComponentAccess<PreparedMesh>("scene", key, AccessMode::WRITE)};
+        return desc;
+    }
+    void PrepareMeshObjects(const FrozenPrepareContext &context, SceneId owner)
+    {
+        context.Write<PreparedMesh, RenderTransform, RenderVisibility, RenderMesh>(owner).ForEachDirty(
+            [](RenderEntityId, PreparedMesh::Value &object, const RenderTransform &transform, const RenderVisibility &visibility,
+               const RenderMesh &mesh) {
+                object.world          = transform.world;
+                object.mesh           = mesh.mesh;
+                object.material       = mesh.material;
+                object.visibilityMask = visibility.mask;
+                object.tags           = visibility.tags;
+            });
     }
     SystemDesc Reader(SystemId id = 2)
     {
         SystemDesc desc{id, "ReadObjects"};
-        desc.accesses = {ComponentAccess<RenderObjectData>("scene", SceneAccessOwner(scene), AccessMode::READ)};
+        desc.accesses = {ComponentAccess<PreparedMesh>("scene", SceneAccessOwner(scene), AccessMode::READ)};
         return desc;
     }
-    const RenderObjectData &Object(const CpuSceneStore &store, uint32_t index)
+    const PreparedMesh &Object(const CpuSceneStore &store, uint32_t index)
     {
         const auto *owner = store.FindScene(scene);
-        return *owner->registry.Get<RenderObjectData>(owner->FindEntity(Entity(index))->entity);
+        return *owner->registry.Get<PreparedMesh>(owner->FindEntity(Entity(index))->entity);
     }
     struct Gate {
         void Enter()
@@ -82,12 +105,12 @@ TEST(ChunkPrepare, RangesOverlapInTimeWithPrivateScratchAndPublishAtSystemJoin)
     std::array<std::vector<uint32_t>, 3> rows;
     std::optional<FrozenPrepareContext>  saved;
     std::atomic_bool                     readerRan = false;
-    auto                                 submitted = created.scheduler->Submit(*frame, {DescribeRenderObjectPrepare(1, scene), Reader()},
+    auto                                 submitted = created.scheduler->Submit(*frame, {DescribeMeshPrepare(1, scene), Reader()},
                                                                                [&](const FrozenPrepareContext &context) {
                                                    if (context.Id() == 2) {
                                                        EXPECT_FALSE(context.Chunk());
                                                        size_t index = 0;
-                                                       context.Read<RenderObjectData>(scene).ForEach([&](auto id, const auto &data) {
+                                                       context.Read<PreparedMesh>(scene).ForEach([&](auto id, const auto &data) {
                                                            EXPECT_EQ(id, Entity(static_cast<uint32_t>(index)));
                                                            EXPECT_TRUE(data.valid);
                                                            EXPECT_EQ(data.value.world.v[12], static_cast<float>(++index));
@@ -111,8 +134,8 @@ TEST(ChunkPrepare, RangesOverlapInTimeWithPrivateScratchAndPublishAtSystemJoin)
                                                    }
                                                    context.Read<RenderTransform>(scene).ForEach(
                                                        [&](auto id, const auto &) { rows[chunk.index].push_back(id.index); });
-                                                   EXPECT_EQ(context.Write<RenderObjectData>(scene).Size(), chunk.count);
-                                                   PrepareRenderObjects(context, scene);
+                                                   EXPECT_EQ(context.Write<PreparedMesh>(scene).Size(), chunk.count);
+                                                   PrepareMeshObjects(context, scene);
                                                    if (chunk.index == 0) {
                                                        saved = context;
                                                        std::thread other([&] { EXPECT_TRUE(context.Scratch().empty()); });
@@ -153,17 +176,17 @@ TEST(ChunkPrepare, FailedChunksDiscardWholeSystemAndChooseDiagnosticInChunkOrder
     ASSERT_TRUE(store.Apply(Initial(8)).Succeeded());
     auto created = ScenePrepareScheduler::Create({3});
     auto frame   = store.Freeze();
-    auto first   = created.scheduler->Submit(*frame, {DescribeRenderObjectPrepare(1, scene)},
-                                             [](const FrozenPrepareContext &context) { PrepareRenderObjects(context, scene); });
+    auto first   = created.scheduler->Submit(*frame, {DescribeMeshPrepare(1, scene)},
+                                             [](const FrozenPrepareContext &context) { PrepareMeshObjects(context, scene); });
     ASSERT_TRUE(first.Accepted());
     ASSERT_TRUE(first.group->Wait().Succeeded());
     frame.reset();
     FramePacket update;
     update.sequence = 2;
     for (uint32_t i = 0; i < 8; ++i) {
-        RenderEntityDesc desc;
-        desc.world.v[12] = 99;
-        update.commands.emplace_back(UpdateRenderEntity{{scene, Entity(i)}, desc, 1});
+        Matrix4 moved = RenderIdentityMatrix();
+        moved.v[12]   = 99;
+        update.commands.emplace_back(SetRenderTransform{{scene, Entity(i)}, moved, 1});
     }
     ASSERT_TRUE(store.Apply(update).Succeeded());
     frame = store.Freeze();
@@ -172,7 +195,7 @@ TEST(ChunkPrepare, FailedChunksDiscardWholeSystemAndChooseDiagnosticInChunkOrder
     auto                 secondReady = secondFailed.get_future();
     std::atomic_uint32_t calls       = 0;
     std::atomic_bool     independent = false;
-    auto submitted = created.scheduler->Submit(*frame, {DescribeRenderObjectPrepare(1, scene), Reader(), SystemDesc{3, "Independent"}},
+    auto submitted = created.scheduler->Submit(*frame, {DescribeMeshPrepare(1, scene), Reader(), SystemDesc{3, "Independent"}},
                                                [&](const FrozenPrepareContext &context) {
                                                    if (context.Id() == 3) {
                                                        independent.store(true);
@@ -183,7 +206,7 @@ TEST(ChunkPrepare, FailedChunksDiscardWholeSystemAndChooseDiagnosticInChunkOrder
                                                        return;
                                                    }
                                                    ++calls;
-                                                   PrepareRenderObjects(context, scene);
+                                                   PrepareMeshObjects(context, scene);
                                                    switch (context.Chunk()->index) {
                                                    case 0: slowFirst.Enter(); break;
                                                    case 1:
@@ -229,9 +252,9 @@ TEST(ChunkPrepare, SuccessivePartitionedWritersAndReadersRespectWholeSystemDepen
     ASSERT_TRUE(store.Apply(Initial(11)).Succeeded());
     auto       created  = ScenePrepareScheduler::Create({3});
     auto       frame    = store.Freeze();
-    auto       producer = DescribeRenderObjectPrepare(20, scene);
+    auto       producer = DescribeMeshPrepare(20, scene);
     SystemDesc modify{10, "Modify"};
-    modify.accesses              = {ComponentAccess<RenderObjectData>("scene", SceneAccessOwner(scene), AccessMode::WRITE)};
+    modify.accesses              = {ComponentAccess<PreparedMesh>("scene", SceneAccessOwner(scene), AccessMode::WRITE)};
     modify.after                 = {20};
     auto read                    = Reader(1);
     read.after                   = {10};
@@ -240,11 +263,11 @@ TEST(ChunkPrepare, SuccessivePartitionedWritersAndReadersRespectWholeSystemDepen
         created.scheduler->Submit(*frame, {read, modify, producer},
                                   [&](const FrozenPrepareContext &context) {
                                       if (context.Id() == 20)
-                                          PrepareRenderObjects(context, scene);
+                                          PrepareMeshObjects(context, scene);
                                       else if (context.Id() == 10)
-                                          context.Write<RenderObjectData>(scene).ForEach([](auto, auto &value) { value.world.v[12] += 10; });
+                                          context.Write<PreparedMesh>(scene).ForEach([](auto, auto &value) { value.world.v[12] += 10; });
                                       else
-                                          context.Read<RenderObjectData>(scene).ForEach([&](auto id, const auto &data) {
+                                          context.Read<PreparedMesh>(scene).ForEach([&](auto id, const auto &data) {
                                               EXPECT_TRUE(data.valid);
                                               EXPECT_EQ(data.value.world.v[12], static_cast<float>((id.index - 2) / 3 + 11));
                                               ++visited;
@@ -270,7 +293,7 @@ TEST(ChunkPrepare, SerialFallbackPreservesPartitionsScratchValuesAndFailureSeman
             const auto           caller  = std::this_thread::get_id();
             std::mutex           serialMutex;
             std::thread::id      serialThread;
-            auto                 submitted = created.scheduler->Submit(*frame, {DescribeRenderObjectPrepare(1, scene), Reader()},
+            auto                 submitted = created.scheduler->Submit(*frame, {DescribeMeshPrepare(1, scene), Reader()},
                                                                        [&](const FrozenPrepareContext &context) {
                                                            EXPECT_NE(std::this_thread::get_id(), caller);
                                                            if (mode == 0) {
@@ -283,7 +306,7 @@ TEST(ChunkPrepare, SerialFallbackPreservesPartitionsScratchValuesAndFailureSeman
                                                                ++chunks;
                                                                EXPECT_EQ(context.Chunk()->total, 4u);
                                                                EXPECT_EQ(context.Scratch().size(), 12u);
-                                                               PrepareRenderObjects(context, scene);
+                                                               PrepareMeshObjects(context, scene);
                                                                if (fail && context.Chunk()->index == 2)
                                                                    context.Fail("same failure");
                                                            }
@@ -326,7 +349,7 @@ TEST(ChunkPrepare, InvalidDeclarationsAndHardBudgetsRejectBeforeAnyKernel)
             info.maxScratchBytes = 48;
         auto                            created = ScenePrepareScheduler::Create(info);
         auto                            frame   = store.Freeze();
-        auto                            desc    = DescribeRenderObjectPrepare(1, scene);
+        auto                            desc    = DescribeMeshPrepare(1, scene);
         std::vector<ElementWisePrepare> options{{1, scene, 1, 8}};
         if (mode == 0)
             options[0].rowsPerChunk = 0;
@@ -344,7 +367,7 @@ TEST(ChunkPrepare, InvalidDeclarationsAndHardBudgetsRejectBeforeAnyKernel)
             options[0].scratchBytes = std::numeric_limits<size_t>::max() / 2 + 1;
         std::vector<SystemDesc> systems{desc};
         if (mode == 9) {
-            systems.push_back(DescribeRenderObjectPrepare(2, scene));
+            systems.push_back(DescribeMeshPrepare(2, scene));
             options.push_back({2, scene, 1, 8});
         }
         auto submitted = created.scheduler->Submit(*frame, std::move(systems), [](const auto &) { ADD_FAILURE(); }, std::move(options));
@@ -366,14 +389,14 @@ TEST(ChunkPrepare, EmptyAndSingleRangeExecuteOnceAndDoNotOverflow)
         auto     created   = ScenePrepareScheduler::Create({1});
         auto     frame     = store.Freeze();
         uint32_t calls     = 0;
-        auto     submitted = created.scheduler->Submit(*frame, {DescribeRenderObjectPrepare(1, scene)},
+        auto     submitted = created.scheduler->Submit(*frame, {DescribeMeshPrepare(1, scene)},
                                                        [&](const FrozenPrepareContext &context) {
                                                        ++calls;
                                                        EXPECT_EQ(context.Chunk()->total, 1u);
                                                        EXPECT_EQ(context.Chunk()->first, 0u);
                                                        EXPECT_EQ(context.Chunk()->count, count);
                                                        EXPECT_EQ(context.Read<RenderTransform>(scene).Size(), count);
-                                                       PrepareRenderObjects(context, scene);
+                                                       PrepareMeshObjects(context, scene);
                                                        },
                                                        {{1, scene, std::numeric_limits<size_t>::max()}});
         ASSERT_TRUE(submitted.Accepted());
@@ -391,10 +414,10 @@ TEST(ChunkPrepare, QueueBudgetCountsJoinNodeAndFallsBackAboveBoundary)
         auto                 created   = ScenePrepareScheduler::Create({1, 10000});
         auto                 frame     = store.Freeze();
         std::atomic_uint32_t calls     = 0;
-        auto                 submitted = created.scheduler->Submit(*frame, {DescribeRenderObjectPrepare(1, scene)},
+        auto                 submitted = created.scheduler->Submit(*frame, {DescribeMeshPrepare(1, scene)},
                                                                    [&](const FrozenPrepareContext &context) {
                                                        ++calls;
-                                                       PrepareRenderObjects(context, scene);
+                                                       PrepareMeshObjects(context, scene);
                                                                    },
                                                                    {{1, scene, 1}});
         ASSERT_TRUE(submitted.Accepted());
@@ -413,12 +436,12 @@ TEST(ChunkPrepare, RestrictedViewsCannotExpandAndRetainedInputPinsOnlyItsBoundRo
     auto                            created = ScenePrepareScheduler::Create({2});
     auto                            frame   = store.Freeze();
     FrozenReadView<RenderTransform> held;
-    auto                            submitted = created.scheduler->Submit(*frame, {DescribeRenderObjectPrepare(1, scene)},
+    auto                            submitted = created.scheduler->Submit(*frame, {DescribeMeshPrepare(1, scene)},
                                                                           [&](const FrozenPrepareContext &context) {
-                                                   PrepareRenderObjects(context, scene);
+                                                   PrepareMeshObjects(context, scene);
                                                    if (context.Chunk()->index == 0) {
                                                        held = context.Read<RenderTransform>(scene);
-                                                       context.Write<RenderObjectData>(scene).Slice(0, 3);
+                                                       context.Write<PreparedMesh>(scene).Slice(0, 3);
                                                    }
                                                                           },
                                                                           {{1, scene, 2}});
@@ -443,10 +466,10 @@ TEST(ChunkPrepare, CoordinatorShutdownDrainsChunksThenAppliesAcceptedPacket)
     std::atomic_uint32_t chunks = 0;
     CpuRenderCoordinator coordinator;
     ASSERT_FALSE(coordinator.Init({2, 2}, [&](const FrozenCpuFrame &) {
-        return CpuPrepareProgram{{DescribeRenderObjectPrepare(1, scene)},
+        return CpuPrepareProgram{{DescribeMeshPrepare(1, scene)},
                                  [&](const FrozenPrepareContext &context) {
                                      ++chunks;
-                                     PrepareRenderObjects(context, scene);
+                                     PrepareMeshObjects(context, scene);
                                      if (context.Sequence() == 1)
                                          gate.Enter();
                                  },

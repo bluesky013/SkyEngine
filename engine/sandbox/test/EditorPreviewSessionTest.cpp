@@ -242,19 +242,20 @@ TEST_F(PreviewSessions, GroundAndStudioLightsBelongOnlyToTheirPreview)
     size_t receivers = 0, key = 0, fill = 0;
     for (const auto &entity : entities) {
         EXPECT_EQ(entity.id.scene, scenes.front().id);
-        if (entity.desc.mesh.resource.product) {
+        if (entity.mesh && entity.mesh->mesh.resource.product) {
             ++receivers;
-            EXPECT_EQ(entity.desc.mesh.resource.product, ScenePrimitiveId(ScenePrimitive::PLANE));
-            EXPECT_EQ(entity.desc.material.resource.product, SceneLitMaterialId());
-            EXPECT_FLOAT_EQ(entity.desc.world.v[12], 5.f);
-            EXPECT_LT(entity.desc.world.v[13], -2.f);
-            EXPECT_GT(entity.desc.world.v[13], -2.01f);
-            EXPECT_FLOAT_EQ(entity.desc.world.v[14], -3.f);
-            EXPECT_FALSE(entity.desc.properties.castShadow);
-            EXPECT_TRUE(entity.desc.properties.receiveShadow);
+            EXPECT_EQ(entity.mesh->mesh.resource.product, ScenePrimitiveId(ScenePrimitive::PLANE));
+            EXPECT_EQ(entity.mesh->material.resource.product, SceneLitMaterialId());
+            EXPECT_FLOAT_EQ(entity.world.v[12], 5.f);
+            EXPECT_LT(entity.world.v[13], -2.f);
+            EXPECT_GT(entity.world.v[13], -2.01f);
+            EXPECT_FLOAT_EQ(entity.world.v[14], -3.f);
+            EXPECT_FALSE(entity.mesh->castShadow);
+            EXPECT_TRUE(entity.mesh->receiveShadow);
         } else {
-            EXPECT_EQ(entity.desc.properties.light.kind, RenderLightKind::DIRECTIONAL);
-            entity.desc.properties.light.castShadow ? ++key : ++fill;
+            ASSERT_TRUE(entity.light.has_value());
+            EXPECT_EQ(entity.light->kind, RenderLightKind::DIRECTIONAL);
+            entity.light->castShadow ? ++key : ++fill;
         }
     }
     EXPECT_EQ(receivers, 1u);
@@ -287,7 +288,7 @@ TEST_F(PreviewSessions, GroundFitsFirstSubjectBoundsOnceAndKeepsAuthoredLighting
     first.sequence = 1;
     ASSERT_FALSE(host.Append(first));
     const auto initial = Commands<CreateRenderEntity>(first);
-    EXPECT_EQ(std::count_if(initial.begin(), initial.end(), [](const auto &entity) { return !entity.desc.mesh.resource.product; }), 1);
+    EXPECT_EQ(std::count_if(initial.begin(), initial.end(), [](const auto &entity) { return !entity.mesh; }), 1);
     const auto bounds = std::get<AssetPreviewStatus>(host.Status(handle)).bounds;
     ASSERT_EQ(bounds.size(), 1u);
     EXPECT_FLOAT_EQ(bounds.front().min.y, 5.f);
@@ -296,13 +297,14 @@ TEST_F(PreviewSessions, GroundFitsFirstSubjectBoundsOnceAndKeepsAuthoredLighting
     ASSERT_FALSE(host.Append(settled));
     const auto created = Commands<CreateRenderEntity>(settled);
     ASSERT_EQ(created.size(), 1u);
-    EXPECT_EQ(created.front().desc.mesh.resource.product, ScenePrimitiveId(ScenePrimitive::PLANE));
-    EXPECT_NEAR(created.front().desc.world.v[13], 5.f, .01f);
+    ASSERT_TRUE(created.front().mesh.has_value());
+    EXPECT_EQ(created.front().mesh->mesh.resource.product, ScenePrimitiveId(ScenePrimitive::PLANE));
+    EXPECT_NEAR(created.front().world.v[13], 5.f, .01f);
     transform->SetLocalTranslation({0.f, 6.f, 0.f});
     FramePacket moved;
     moved.sequence = 3;
     ASSERT_FALSE(host.Append(moved));
-    for (const auto &update : Commands<UpdateRenderEntity>(moved))
+    for (const auto &update : Commands<SetRenderTransform>(moved))
         EXPECT_NE(update.id, created.front().id);
     EXPECT_EQ(world->GetActors().size(), 2u);
     EXPECT_EQ(std::get<AssetPreviewStatus>(host.Status(handle)).bounds.size(), 1u);

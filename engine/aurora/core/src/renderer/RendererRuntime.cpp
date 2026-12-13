@@ -477,23 +477,18 @@ namespace sky::aurora {
                 if (std::find(resourceScenes.begin(), resourceScenes.end(), id) == resourceScenes.end())
                     resourceScenes.push_back(id);
             for (const auto id : resourceScenes) {
-                const auto *scene = store.FindScene(id);
-                if (!scene)
-                    continue;
-                for (const auto &[index, entity] : scene->entities) {
-                    const auto *mesh     = scene->registry.Get<RenderMeshBinding>(entity.entity);
-                    const auto *material = scene->registry.Get<RenderMaterialBinding>(entity.entity);
+                store.ForEachMeshEntity(id, [&](RenderEntityId extId, const RenderMesh &mesh) {
                     for (const auto slot : {ResourceBindingSlot::MESH, ResourceBindingSlot::MATERIAL}) {
-                        const auto &binding = slot == ResourceBindingSlot::MESH ? mesh->binding : material->binding;
+                        const auto &binding = slot == ResourceBindingSlot::MESH ? mesh.mesh : mesh.material;
                         if (!binding.resource.product)
                             continue;
-                        const auto requested = catalog->Request(store, {{id, entity.id}, slot, binding.bindingRevision, sequence});
+                        const auto requested = catalog->Request(store, {{id, extId}, slot, binding.bindingRevision, sequence});
                         if (const auto *request = std::get_if<ResourceRequest>(&requested))
                             tickets[Key(request->ticket.resource)] = request->ticket;
                         else
                             events->Push(ResourceStateChanged{binding.resource, RenderResourceState::FAILED, 0, std::get<RendererError>(requested)});
                     }
-                }
+                });
             }
         }
 
@@ -594,9 +589,9 @@ namespace sky::aurora {
                 for (const auto &[system, scene] : scenePreparation->sceneSystems)
                     if (system == node.system)
                         id = scene;
-                for (size_t i = 0; i < scenePreparation->viewSystems.size(); ++i)
-                    if (scenePreparation->viewSystems[i] == node.system)
-                        id = scenePreparation->frame.views[i].view.scene;
+                for (const auto &[system, viewIndex] : scenePreparation->viewSystems)
+                    if (system == node.system)
+                        id = scenePreparation->frame.views[viewIndex].view.scene;
                 if (!id.IsValid())
                     return false;
                 if (std::find(pausedScenes.begin(), pausedScenes.end(), id) == pausedScenes.end())

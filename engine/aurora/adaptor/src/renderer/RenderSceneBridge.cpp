@@ -4,6 +4,7 @@
 #include <aurora/adaptor/components/CameraComponent.h>
 #include <aurora/adaptor/components/DirectLightComponent.h>
 #include <aurora/adaptor/components/EnvironmentComponent.h>
+#include <aurora/adaptor/components/LodGroupComponent.h>
 #include <aurora/adaptor/components/PointLightComponent.h>
 #include <aurora/adaptor/components/SkeletalMeshComponent.h>
 #include <aurora/adaptor/components/SpotLightComponent.h>
@@ -26,17 +27,14 @@ namespace sky::aurora {
         {
             return std::tuple{key.product, key.revision, key.usageVariant, key.deviceEpoch};
         }
-        bool Same(const RenderEntityDesc &a, const RenderEntityDesc &b)
+        bool SameMeshSemantics(const std::optional<RenderMeshDesc> &a, const std::optional<RenderMeshDesc> &b)
         {
-            const auto &x = a.properties.light;
-            const auto &y = b.properties.light;
-            return std::equal(std::begin(a.world.v), std::end(a.world.v), std::begin(b.world.v)) && a.mesh.resource == b.mesh.resource &&
-                   a.material.resource == b.material.resource && a.visibilityMask == b.visibilityMask && a.properties.tags == b.properties.tags &&
-                   a.properties.subMesh == b.properties.subMesh && a.properties.castShadow == b.properties.castShadow &&
-                   a.properties.receiveShadow == b.properties.receiveShadow && a.properties.temporalReset == b.properties.temporalReset &&
-                   a.properties.skinning == b.properties.skinning && x.color == y.color &&
-                   x.intensity == y.intensity && x.range == y.range && x.kind == y.kind && x.direction == y.direction &&
-                   x.innerConeAngle == y.innerConeAngle && x.outerConeAngle == y.outerConeAngle && x.castShadow == y.castShadow && x.unit == y.unit;
+            if (a.has_value() != b.has_value())
+                return false;
+            if (!a)
+                return true;
+            return a->mesh.resource == b->mesh.resource && a->material.resource == b->material.resource && a->subMesh == b->subMesh &&
+                   a->castShadow == b->castShadow && a->receiveShadow == b->receiveShadow;
         }
         Matrix4 WorldMatrix(Actor &actor)
         {
@@ -67,10 +65,10 @@ namespace sky::aurora {
         };
         std::map<std::pair<Uuid, Uuid>, SkeletalInstance> skeletal;
         struct Slot {
-            RenderEntityRef  id;
-            RenderEntityDesc desc;
-            uint64_t         revision = 0;
-            bool             occupied = false, retiring = false, destroyQueued = false;
+            RenderEntityRef    id;
+            CreateRenderEntity state;
+            uint64_t           revision = 0;
+            bool               occupied = false, retiring = false, destroyQueued = false;
         };
         struct TransformWatch final : ITransformEvent {
             explicit TransformWatch(Actor *actor, uint64_t &revision) : actor(actor), revision(revision)
@@ -172,22 +170,64 @@ namespace sky::aurora {
                 }
             }
         }
-        std::optional<RendererError> Upsert(FramePacket &packet, SceneId scene, const Key &key, RenderEntityDesc desc)
+        std::optional<RendererError> Upsert(FramePacket &packet, SceneId scene, const Key &key, CreateRenderEntity next)
         {
-            if (!IsValidRenderEntityDesc(desc)) {
+            if (!IsValidCreateRenderEntity(next)) {
                 return RendererError{.code = RendererErrorCode::INVALID_ARGUMENT, .message = "Scene component contains invalid render values"};
             }
             const auto found = active.find(key);
             if (found != active.end()) {
-                auto &slot = slots[found->second];
-                if (!Same(slot.desc, desc)) {
-                    if (slot.revision >= UINT64_MAX - 1) {
-                        return RendererError{.code = RendererErrorCode::OUT_OF_MEMORY, .message = "Scene binding revision exhausted"};
-                    }
+                auto      &slot              = slots[found->second];
+                const bool transformChanged  = !std::equal(std::begin(slot.state.world.v), std::end(slot.state.world.v), std::begin(next.world.v));
+                const bool visibilityChanged = slot.state.visibility != next.visibility;
+                const bool meshChanged       = !SameMeshSemantics(slot.state.mesh, next.mesh);
+                const bool skinningChanged   = slot.state.skinning != next.skinning;
+                const bool lightChanged      = slot.state.light != next.light;
+                if (!transformChanged && !visibilityChanged && !meshChanged && !skinningChanged && !lightChanged)
+                    return {};
+                if (slot.revision >= UINT64_MAX - 6) {
+                    return RendererError{.code = RendererErrorCode::OUT_OF_MEMORY, .message = "Scene binding revision exhausted"};
+                }
+                if (transformChanged) {
                     ++slot.revision;
-                    desc.mesh.bindingRevision = desc.material.bindingRevision = slot.revision + 1;
-                    slot.desc                                                 = desc;
-                    packet.commands.emplace_back(UpdateRenderEntity{.id = slot.id, .desc = desc, .revision = slot.revision});
+                    slot.state.world = next.world;
+                    packet.commands.emplace_back(SetRenderTransform{.id = slot.id, .world = next.world, .revision = slot.revision});
+                }
+                if (visibilityChanged) {
+                    ++slot.revision;
+                    slot.state.visibility = next.visibility;
+                    packet.commands.emplace_back(SetRenderVisibility{.id = slot.id, .visibility = next.visibility, .revision = slot.revision});
+                }
+                if (meshChanged) {
+                    ++slot.revision;
+                    if (next.mesh) {
+                        next.mesh->mesh.bindingRevision = next.mesh->material.bindingRevision = slot.revision + 1;
+                        slot.state.mesh                                                      = next.mesh;
+                        packet.commands.emplace_back(SetRenderMesh{.id = slot.id, .mesh = *next.mesh, .revision = slot.revision});
+                    } else {
+                        slot.state.mesh.reset();
+                        packet.commands.emplace_back(RemoveRenderMesh{.id = slot.id, .revision = slot.revision});
+                    }
+                }
+                if (skinningChanged) {
+                    ++slot.revision;
+                    if (next.skinning) {
+                        slot.state.skinning = next.skinning;
+                        packet.commands.emplace_back(SetRenderSkinning{.id = slot.id, .skinning = next.skinning, .revision = slot.revision});
+                    } else {
+                        slot.state.skinning.reset();
+                        packet.commands.emplace_back(RemoveRenderSkinning{.id = slot.id, .revision = slot.revision});
+                    }
+                }
+                if (lightChanged) {
+                    ++slot.revision;
+                    if (next.light) {
+                        slot.state.light = next.light;
+                        packet.commands.emplace_back(SetRenderLight{.id = slot.id, .light = *next.light, .revision = slot.revision});
+                    } else {
+                        slot.state.light.reset();
+                        packet.commands.emplace_back(RemoveRenderLight{.id = slot.id, .revision = slot.revision});
+                    }
                 }
                 return {};
             }
@@ -206,14 +246,17 @@ namespace sky::aurora {
             slot.occupied = true;
             slot.retiring = slot.destroyQueued = false;
             slot.revision                      = 0;
-            desc.mesh.bindingRevision = desc.material.bindingRevision = 1;
-            slot.desc                                                 = desc;
+            if (next.mesh) {
+                next.mesh->mesh.bindingRevision = next.mesh->material.bindingRevision = 1;
+            }
+            next.id    = slot.id;
+            slot.state = next;
             active.emplace(key, static_cast<uint32_t>(index));
-            packet.commands.emplace_back(CreateRenderEntity{.id = slot.id, .desc = desc});
+            packet.commands.emplace_back(std::move(next));
             return {};
         }
         std::shared_ptr<const SceneMeshResources>
-        ResolveSkeletal(Actor &actor, const Uuid &type, const SkeletalMeshComponentData &config, const Matrix4 &matrix, RenderEntityDesc &desc)
+        ResolveSkeletal(Actor &actor, const Uuid &type, const SkeletalMeshComponentData &config, const Matrix4 &matrix, CreateRenderEntity &state)
         {
             auto &instance = skeletal[{actor.GetUuid(), type}];
             if (instance.config != config) {
@@ -326,8 +369,8 @@ namespace sky::aurora {
             if (retained && !posePending) {
                 issues.push_back({RendererErrorCode::INVALID_ARGUMENT, "Skeletal instance retains its previous complete resource and pose tuple"});
             }
-            desc.world               = instance.world;
-            desc.properties.skinning = instance.skinning;
+            state.world    = instance.world;
+            state.skinning = instance.skinning;
             return instance.resources->geometry;
         }
         std::optional<RendererError> Append(FramePacket &packet, SceneId scene, ViewportId output, std::span<Actor *const> extraActors)
@@ -344,9 +387,9 @@ namespace sky::aurora {
             boundScene    = scene;
             std::set<Key>                                          seen;
             std::map<decltype(ResourceKey({})), RenderResourceKey> used;
-            const auto                                             add = [&](const Key &key, RenderEntityDesc desc) {
+            const auto                                             add = [&](const Key &key, CreateRenderEntity next) {
                 seen.insert(key);
-                if (const auto error = Upsert(packet, scene, key, desc)) {
+                if (const auto error = Upsert(packet, scene, key, std::move(next))) {
                     issues.push_back(*error);
                     return false;
                 }
@@ -362,13 +405,25 @@ namespace sky::aurora {
                     const auto watch  = watches.find(actor->GetUuid());
                     const auto matrix = watch != watches.end() ? watch->second->Read() : WorldMatrix(*actor);
                     for (const auto &[type, component] : actor->GetComponents()) {
-                        if (type == TypeInfo<StaticMeshComponent>::RegisteredId() || type == TypeInfo<SkeletalMeshComponent>::RegisteredId()) {
-                            const bool                       skinned = type == TypeInfo<SkeletalMeshComponent>::RegisteredId();
+                        const bool isStatic   = type == TypeInfo<StaticMeshComponent>::RegisteredId();
+                        const bool isSkeletal = type == TypeInfo<SkeletalMeshComponent>::RegisteredId();
+                        const bool isLodGroup = type == TypeInfo<LodGroupComponent>::RegisteredId();
+                        if (isStatic || isSkeletal || isLodGroup) {
+                            const bool                       skinned = isSkeletal;
                             StaticMeshComponentData          data;
                             const SkeletalMeshComponentData *skinConfig = nullptr;
                             if (skinned) {
                                 skinConfig = &static_cast<const SkeletalMeshComponent &>(*component).GetData();
                                 data       = {skinConfig->mesh, skinConfig->material, skinConfig->castShadow, skinConfig->receiveShadow};
+                            } else if (isLodGroup) {
+                                const auto &lodComp = static_cast<const LodGroupComponent &>(*component);
+                                const auto &lodData = lodComp.GetData();
+                                if (!lodData.lodGroup || !lodComp.IsLodGroupLoaded())
+                                    continue;
+                                const auto *asset = lodComp.GetLodGroupAsset();
+                                if (!asset || asset->Data().levels.empty() || !asset->Data().levels.front().mesh)
+                                    continue;
+                                data = {asset->Data().levels.front().mesh, {}, lodData.castShadow, lodData.receiveShadow};
                             } else {
                                 data = static_cast<const StaticMeshComponent &>(*component).GetData();
                             }
@@ -388,23 +443,23 @@ namespace sky::aurora {
                                 instance->material   = data.material;
                                 instance->world      = matrix;
                             }
-                            RenderEntityDesc    skeletalDesc;
+                            CreateRenderEntity  skeletalState;
                             SceneResourceResult result;
                             if (skinned) {
-                                result = ResolveSkeletal(*actor, type, *skinConfig, matrix, skeletalDesc);
+                                result = ResolveSkeletal(*actor, type, *skinConfig, matrix, skeletalState);
                             } else {
                                 result = resources->ResolveMesh(data.mesh, data.material, info);
                             }
                             if (instance) {
-                                instance->bounds = skinned && skeletalDesc.properties.skinning
-                                                       ? std::optional<AABB>{skeletalDesc.properties.skinning->bounds}
+                                instance->bounds = skinned && skeletalState.skinning
+                                                       ? std::optional<AABB>{skeletalState.skinning->bounds}
                                                        : resources->MeshBounds(data.mesh);
                                 if (skinned) {
                                     instance->state      = SceneGeometryState::UNSUPPORTED;
                                     instance->message    = "Skeletal geometry supports bounds only; exact picking and highlight are unsupported";
                                     instance->selectable = false;
                                     instance->occluder   = false;
-                                    instance->world      = skeletalDesc.world;
+                                    instance->world      = skeletalState.world;
                                 }
                             }
                             if (const auto *error = std::get_if<RendererError>(&result)) {
@@ -457,25 +512,25 @@ namespace sky::aurora {
                                 }
                             }
                             for (const auto &part : (*ready)->parts) {
-                                RenderEntityDesc desc = skinned ? skeletalDesc : RenderEntityDesc{};
+                                CreateRenderEntity next = skinned ? skeletalState : CreateRenderEntity{};
                                 if (!skinned) {
-                                    desc.world = matrix;
+                                    next.world = matrix;
                                 }
-                                desc.mesh                     = part.mesh;
-                                desc.material                 = part.material;
-                                desc.properties.subMesh       = part.part;
-                                desc.properties.castShadow    = data.castShadow;
-                                desc.properties.receiveShadow = data.receiveShadow;
-                                if (!add({actor->GetUuid(), type, part.part}, desc) && instance) {
+                                next.mesh = RenderMeshDesc{.mesh          = part.mesh,
+                                                           .material      = part.material,
+                                                           .subMesh       = part.part,
+                                                           .castShadow    = data.castShadow,
+                                                           .receiveShadow = data.receiveShadow};
+                                if (!add({actor->GetUuid(), type, part.part}, std::move(next)) && instance) {
                                     instance->state   = SceneGeometryState::ERROR;
                                     instance->message = issues.back().message;
                                 }
                             }
                         } else {
-                            RenderEntityDesc desc;
-                            desc.world           = matrix;
-                            desc.properties.tags = 0;
-                            auto &light          = desc.properties.light;
+                            CreateRenderEntity next;
+                            next.world           = matrix;
+                            next.visibility.tags = 0;
+                            RenderLightDesc light;
                             if (type == TypeInfo<PointLightComponent>::RegisteredId()) {
                                 const auto &data = static_cast<const PointLightComponent &>(*component).GetData();
                                 light.color      = data.color;
@@ -510,11 +565,12 @@ namespace sky::aurora {
                                         seen.insert({actor->GetUuid(), type, 0});
                                         continue;
                                     }
-                                    if (const auto &overrideValue = std::get<std::optional<RenderPointLight>>(input))
+                                    if (const auto &overrideValue = std::get<std::optional<RenderLightDesc>>(input))
                                         light = *overrideValue;
                                 }
                             }
-                            add({actor->GetUuid(), type, 0}, desc);
+                            next.light = light;
+                            add({actor->GetUuid(), type, 0}, std::move(next));
                         }
                     }
                 }

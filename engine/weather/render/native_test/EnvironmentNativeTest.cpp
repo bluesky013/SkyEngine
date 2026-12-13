@@ -623,12 +623,11 @@ FragmentOut FSMain(VertexOut input) {
         groundParameters  = {groundGrid ? 0.02f : 0.f, groundSkyRadiance.x, groundSkyRadiance.y, groundSkyRadiance.z};
         groundLastTint    = groundTint;
         material.material->techniques.front().parameters.values[1].value = MakeShaderData(groundParameters);
-        RenderEntityDesc entity;
-        entity.mesh     = {mesh.resource, 1};
-        entity.material = {material.resource, 1};
-        entity.world    = RenderIdentityMatrix();
-        packet.commands.push_back(CreateRenderEntity{{{0, 1}, {1, 1}}, entity});
-        groundEntity   = entity;
+        RenderMeshDesc entityMesh;
+        entityMesh.mesh     = {mesh.resource, 1};
+        entityMesh.material = {material.resource, 1};
+        packet.commands.push_back(CreateRenderEntity{{{0, 1}, {1, 1}}, RenderIdentityMatrix(), {}, entityMesh});
+        groundMesh     = entityMesh;
         groundMaterial = material;
         packet.commands.push_back(ResourceCpuReady{std::move(mesh)});
         packet.commands.push_back(ResourceCpuReady{std::move(material)});
@@ -640,23 +639,23 @@ FragmentOut FSMain(VertexOut input) {
         ASSERT_TRUE(std::holds_alternative<CelestialFrame>(evaluated));
         const auto &celestial = std::get<CelestialFrame>(evaluated);
         for (uint32_t i = 0; i < 2; ++i) {
-            RenderEntityDesc light;
-            light.properties.light.kind      = RenderLightKind::DIRECTIONAL;
-            light.properties.light.direction = -(i ? celestial.moonDirection : celestial.sunDirection);
-            light.properties.light.color     = i ? celestial.moonRadiance : celestial.sunRadiance;
-            light.properties.light.intensity = 1.f;
+            RenderLightDesc light;
+            light.kind      = RenderLightKind::DIRECTIONAL;
+            light.direction = -(i ? celestial.moonDirection : celestial.sunDirection);
+            light.color     = i ? celestial.moonRadiance : celestial.sunRadiance;
+            light.intensity = 1.f;
             if (celestial.unit == CelestialLightUnit::LUX) {
-                light.properties.light.unit      = RenderLightUnit::PHOTOMETRIC;
-                const auto &beam                 = light.properties.light.color;
-                light.properties.light.intensity = 0.2126f * beam.x + 0.7152f * beam.y + 0.0722f * beam.z;
-                light.properties.light.color     = light.properties.light.intensity > 0.f ? beam / light.properties.light.intensity : Vector3{};
+                light.unit      = RenderLightUnit::PHOTOMETRIC;
+                const auto &beam = light.color;
+                light.intensity = 0.2126f * beam.x + 0.7152f * beam.y + 0.0722f * beam.z;
+                light.color     = light.intensity > 0.f ? beam / light.intensity : Vector3{};
             } else if (productionGround)
-                light.properties.light.color *= 0.318309886f;
+                light.color *= 0.318309886f;
             const RenderEntityRef id{{0, 1}, {2 + i, 1}};
             if (create)
-                packet.commands.push_back(CreateRenderEntity{id, light});
+                packet.commands.push_back(CreateRenderEntity{id, RenderIdentityMatrix(), {}, std::nullopt, nullptr, light});
             else
-                packet.commands.push_back(UpdateRenderEntity{id, light, packet.sequence});
+                packet.commands.push_back(SetRenderLight{id, light, packet.sequence});
         }
         const Vector4 parameters{groundGrid ? 0.02f : 0.f, groundSkyRadiance.x, groundSkyRadiance.y, groundSkyRadiance.z};
         const bool    paramsChanged = parameters.x != groundParameters.x || parameters.y != groundParameters.y ||
@@ -670,8 +669,8 @@ FragmentOut FSMain(VertexOut input) {
             groundLastTint                                                         = groundTint;
             groundMaterial.material->techniques.front().parameters.values[0].value = MakeShaderData(groundTint);
             groundMaterial.material->techniques.front().parameters.values[1].value = MakeShaderData(parameters);
-            groundEntity.material                                                  = {groundMaterial.resource, packet.sequence};
-            packet.commands.push_back(UpdateRenderEntity{{{0, 1}, {1, 1}}, groundEntity, packet.sequence});
+            groundMesh.material                                                    = {groundMaterial.resource, packet.sequence};
+            packet.commands.push_back(SetRenderMesh{{{0, 1}, {1, 1}}, groundMesh, packet.sequence});
             packet.commands.push_back(ResourceCpuReady{groundMaterial});
         }
     }
@@ -687,29 +686,30 @@ FragmentOut FSMain(VertexOut input) {
             geometryMaterial.resource.revision                                       = packet.sequence;
             geometryLastColor                                                        = geometryColor;
             geometryMaterial.material->techniques.front().parameters.values[0].value = MakeShaderData(geometryColor);
-            geometryEntity.material                                                  = {geometryMaterial.resource, packet.sequence};
-            thinForegroundEntity.material                                            = {geometryMaterial.resource, packet.sequence};
+            geometryMesh.material                                                    = {geometryMaterial.resource, packet.sequence};
+            thinForegroundMesh.material                                              = {geometryMaterial.resource, packet.sequence};
+            packet.commands.push_back(SetRenderMesh{{{0, 1}, {0, 1}}, geometryMesh, packet.sequence * 2});
+            if (thinGeometryCreated)
+                packet.commands.push_back(SetRenderMesh{{{0, 1}, {1, 1}}, thinForegroundMesh, packet.sequence * 2});
             packet.commands.push_back(ResourceCpuReady{geometryMaterial});
         }
         const float targetDepth = geometryDepth.value_or(thinGeometry ? 0.9f : 0.5f);
         auto        world       = RenderIdentityMatrix();
         world.v[12]             = geometryVisible ? 0.f : 100.f;
         world.v[14]             = targetDepth;
-        const bool mainMoved =
-            colorChanged || world.v[12] != geometryEntity.world.v[12] || world.v[14] != geometryEntity.world.v[14];
-        if (mainMoved) {
-            geometryEntity.world = world;
-            packet.commands.push_back(UpdateRenderEntity{{{0, 1}, {0, 1}}, geometryEntity, packet.sequence});
+        if (world.v[12] != geometryWorld.v[12] || world.v[14] != geometryWorld.v[14]) {
+            geometryWorld = world;
+            packet.commands.push_back(SetRenderTransform{{{0, 1}, {0, 1}}, geometryWorld, packet.sequence * 2 + 1});
         }
         if (thinGeometryCreated) {
-            auto thinWorld = RenderIdentityMatrix();
-            thinWorld.v[0] = 1.f / (0.8f * outputExtent.width);
+            auto thinWorld  = RenderIdentityMatrix();
+            thinWorld.v[0]  = 1.f / (0.8f * outputExtent.width);
             thinWorld.v[12] = thinGeometry ? (2.f * 31.5f / outputExtent.width - 1.f) : 100.f;
             thinWorld.v[14] = thinForegroundDepth;
-            if (colorChanged || thinWorld.v[12] != thinForegroundEntity.world.v[12] || thinWorld.v[14] != thinForegroundEntity.world.v[14] ||
-                thinWorld.v[0] != thinForegroundEntity.world.v[0]) {
-                thinForegroundEntity.world = thinWorld;
-                packet.commands.push_back(UpdateRenderEntity{{{0, 1}, {1, 1}}, thinForegroundEntity, packet.sequence});
+            if (thinWorld.v[12] != thinForegroundWorld.v[12] || thinWorld.v[14] != thinForegroundWorld.v[14] ||
+                thinWorld.v[0] != thinForegroundWorld.v[0]) {
+                thinForegroundWorld = thinWorld;
+                packet.commands.push_back(SetRenderTransform{{{0, 1}, {1, 1}}, thinForegroundWorld, packet.sequence * 2 + 1});
             }
         }
     }
@@ -801,25 +801,27 @@ FragmentOut FSMain(VertexOut input) {
             auto mesh = HostMesh(renderer->GetInfo()), material = HostMaterial(renderer->GetInfo());
             material.material->techniques.front().parameters.values.front().value = MakeShaderData(geometryColor);
             material.material->techniques.front().program.depth                   = {true, true, CompareOp::LESS_OR_EQUAL};
-            RenderEntityDesc entity;
-            entity.mesh        = {mesh.resource, 1};
-            entity.material    = {material.resource, 1};
-            entity.world       = RenderIdentityMatrix();
-            entity.world.v[12] = geometryVisible ? 0.f : 100.f;
-            entity.world.v[14] = geometryDepth.value_or(thinGeometry ? 0.9f : 0.5f);
-            packet->commands.push_back(CreateRenderEntity{{{0, 1}, {0, 1}}, entity});
+            RenderMeshDesc entityMesh;
+            entityMesh.mesh     = {mesh.resource, 1};
+            entityMesh.material = {material.resource, 1};
+            auto world          = RenderIdentityMatrix();
+            world.v[12]         = geometryVisible ? 0.f : 100.f;
+            world.v[14]         = geometryDepth.value_or(thinGeometry ? 0.9f : 0.5f);
+            packet->commands.push_back(CreateRenderEntity{{{0, 1}, {0, 1}}, world, {}, entityMesh});
             geometryCreated   = true;
-            geometryEntity    = entity;
+            geometryWorld     = world;
+            geometryMesh      = entityMesh;
             geometryMaterial  = material;
             geometryLastColor = geometryColor;
             if (thinGeometry || createThinGeometry) {
-                auto thin = entity;
-                thin.world.v[0]  = 1.f / (0.8f * outputExtent.width);
-                thin.world.v[12] = thinGeometry ? (2.f * 31.5f / outputExtent.width - 1.f) : 100.f;
-                thin.world.v[14] = thinForegroundDepth;
-                packet->commands.push_back(CreateRenderEntity{{{0, 1}, {1, 1}}, thin});
-                thinGeometryCreated  = true;
-                thinForegroundEntity = thin;
+                auto thinWorld  = world;
+                thinWorld.v[0]  = 1.f / (0.8f * outputExtent.width);
+                thinWorld.v[12] = thinGeometry ? (2.f * 31.5f / outputExtent.width - 1.f) : 100.f;
+                thinWorld.v[14] = thinForegroundDepth;
+                packet->commands.push_back(CreateRenderEntity{{{0, 1}, {1, 1}}, thinWorld, {}, entityMesh});
+                thinGeometryCreated = true;
+                thinForegroundWorld = thinWorld;
+                thinForegroundMesh  = entityMesh;
             }
             packet->commands.push_back(ResourceCpuReady{std::move(mesh)});
             packet->commands.push_back(ResourceCpuReady{std::move(material)});
@@ -1203,12 +1205,14 @@ FragmentOut FSMain(VertexOut input) {
     Vector4               groundParameters{};
     Vector4               groundLastTint{};
     RenderResourcePayload groundMaterial;
-    RenderEntityDesc      groundEntity;
+    RenderMeshDesc        groundMesh;
     bool                  geometryCreated     = false;
     bool                  thinGeometryCreated = false;
     RenderResourcePayload geometryMaterial;
-    RenderEntityDesc      geometryEntity;
-    RenderEntityDesc      thinForegroundEntity;
+    Matrix4               geometryWorld       = RenderIdentityMatrix();
+    RenderMeshDesc        geometryMesh;
+    Matrix4               thinForegroundWorld = RenderIdentityMatrix();
+    RenderMeshDesc        thinForegroundMesh;
     Vector4               geometryLastColor{};
     Vector4               groundTint{0.18f, 0.22f, 0.14f, 1.f};
     Vector4               geometryColor{1, 0, 0, 1};

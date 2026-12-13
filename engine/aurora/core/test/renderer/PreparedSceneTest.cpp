@@ -22,14 +22,14 @@ namespace {
     {
         return {Uuid::CreateWithSeed(product), revision, 1, 81};
     }
-    RenderEntityDesc Entity(float x = 0, float z = 0.5f)
+    CreateRenderEntity Entity(RenderEntityRef id, float x = 0, float z = 0.5f)
     {
-        RenderEntityDesc desc;
-        desc.world.v[12] = x;
-        desc.world.v[14] = z;
-        desc.mesh        = {Resource(1), 1};
-        desc.material    = {Resource(2), 1};
-        return desc;
+        CreateRenderEntity cmd;
+        cmd.id          = id;
+        cmd.world.v[12] = x;
+        cmd.world.v[14] = z;
+        cmd.mesh        = RenderMeshDesc{.mesh = {Resource(1), 1}, .material = {Resource(2), 1}};
+        return cmd;
     }
     ViewDesc View(SceneId scene = a, float x = 0)
     {
@@ -99,7 +99,7 @@ namespace {
                 return {};
             }
             auto program = std::move(std::get<PreparedSceneProgram>(built));
-            EXPECT_EQ(program.work.systems.size(), frame->Scenes().size() + frame->Views().size());
+            EXPECT_EQ(program.work.systems.size(), frame->Scenes().size() * 2 + frame->Views().size() * 2);
             ScenePrepareInit info;
             info.workers          = workers;
             info.maxParallelNodes = serial ? 0 : 256;
@@ -139,7 +139,7 @@ namespace {
         uint64_t PreparedSequence(RenderEntityRef id)
         {
             const auto *scene = store.FindScene(id.scene);
-            return scene->registry.Get<RenderObjectData>(scene->FindEntity(id.entity)->entity)->preparedSequence;
+            return scene->registry.Get<PreparedMesh>(scene->FindEntity(id.entity)->entity)->preparedSequence;
         }
         CpuSceneStore                    store;
         std::unique_ptr<ResourceCatalog> catalog;
@@ -149,9 +149,9 @@ namespace {
 
 TEST_F(PreparedSceneTest, SceneGeometryAndLightsRemainUnculledOnlyWhenRequested)
 {
-    auto outside             = Entity(20);
-    outside.properties.light = {{1, 0, 0}, 2, .25f};
-    Apply({CreateRenderEntity{{a, {0, 1}}, outside}});
+    auto outside  = Entity({a, {0, 1}}, 20);
+    outside.light = RenderLightDesc{{1, 0, 0}, 2, .25f};
+    Apply({outside});
     Bind({a, {0, 1}});
     const auto ordinary = Run();
     ASSERT_TRUE(ordinary);
@@ -171,9 +171,11 @@ TEST_F(PreparedSceneTest, SceneGeometryAndLightsRemainUnculledOnlyWhenRequested)
 
 TEST_F(PreparedSceneTest, SharedSceneTwoCamerasAndAnotherSceneAreIsolated)
 {
-    auto lit             = Entity();
-    lit.properties.light = {{0.5f, 1, 0}, 3, 0.25f};
-    Apply({CreateRenderEntity{{a, {0, 1}}, lit}, CreateRenderEntity{{a, {1, 1}}, Entity(4)}, CreateRenderEntity{{b, {0, 1}}, lit}});
+    auto litA  = Entity({a, {0, 1}});
+    litA.light = RenderLightDesc{{0.5f, 1, 0}, 3, 0.25f};
+    auto litB  = Entity({b, {0, 1}});
+    litB.light = litA.light;
+    Apply({litA, Entity({a, {1, 1}}, 4), litB});
     Bind({a, {0, 1}});
     Bind({a, {1, 1}});
     Bind({b, {0, 1}});
@@ -194,9 +196,9 @@ TEST_F(PreparedSceneTest, SharedSceneTwoCamerasAndAnotherSceneAreIsolated)
 
 TEST_F(PreparedSceneTest, ViewOnlyChangeReusesObjectsButSelectsLodAndTags)
 {
-    auto other            = Entity();
-    other.properties.tags = 2;
-    Apply({CreateRenderEntity{{a, {0, 1}}, Entity()}, CreateRenderEntity{{a, {1, 1}}, other}});
+    auto other            = Entity({a, {1, 1}});
+    other.visibility.tags = 2;
+    Apply({Entity({a, {0, 1}}), other});
     Bind({a, {0, 1}});
     Bind({a, {1, 1}});
     ASSERT_TRUE(Run());
@@ -216,16 +218,17 @@ TEST_F(PreparedSceneTest, ViewOnlyChangeReusesObjectsButSelectsLodAndTags)
 
 TEST_F(PreparedSceneTest, ShadowCastersSurviveCameraCullingAndKeepOwnedFlags)
 {
-    auto hidden                      = Entity(4);
-    hidden.properties.castShadow     = true;
-    hidden.properties.receiveShadow  = true;
-    hidden.properties.subMesh        = 3;
-    auto visible                     = Entity();
-    visible.properties.castShadow    = true;
-    visible.properties.receiveShadow = false;
-    auto masked                      = hidden;
-    masked.visibilityMask            = 0;
-    Apply({CreateRenderEntity{{a, {0, 1}}, hidden}, CreateRenderEntity{{a, {1, 1}}, visible}, CreateRenderEntity{{a, {2, 1}}, masked}});
+    auto hidden                 = Entity({a, {0, 1}}, 4);
+    hidden.mesh->castShadow     = true;
+    hidden.mesh->receiveShadow  = true;
+    hidden.mesh->subMesh        = 3;
+    auto visible                = Entity({a, {1, 1}});
+    visible.mesh->castShadow    = true;
+    visible.mesh->receiveShadow = false;
+    auto masked                 = hidden;
+    masked.id                   = {a, {2, 1}};
+    masked.visibility.mask      = 0;
+    Apply({hidden, visible, masked});
     for (uint32_t i = 0; i < 3; ++i)
         Bind({a, {i, 1}});
     const auto serial   = Run(1, 1, true);
@@ -251,11 +254,11 @@ TEST_F(PreparedSceneTest, SerialParallelAndShuffledChunksHaveIdenticalStablePack
 {
     std::vector<RenderCommand> commands;
     for (uint32_t i = 0; i != 61; ++i) {
-        auto desc            = Entity(i % 2 ? 4.0f : 0.0f);
-        desc.properties.tags = 1 + i % 3;
+        auto cmd            = Entity({a, {60 - i, 1}}, i % 2 ? 4.0f : 0.0f);
+        cmd.visibility.tags = 1 + i % 3;
         if (i % 3 == 0)
-            desc.properties.light = {{.25f, .5f, 1}, float(i + 1), .5f};
-        commands.emplace_back(CreateRenderEntity{{a, {60 - i, 1}}, desc});
+            cmd.light = RenderLightDesc{{.25f, .5f, 1}, float(i + 1), .5f};
+        commands.emplace_back(std::move(cmd));
     }
     Apply(std::move(commands));
     for (uint32_t i = 0; i != 61; ++i)
@@ -290,13 +293,12 @@ TEST_F(PreparedSceneTest, SerialParallelAndShuffledChunksHaveIdenticalStablePack
 
 TEST_F(PreparedSceneTest, ResidentVersionChangeInvalidatesBoundsWithoutEntityUpdate)
 {
-    Apply({CreateRenderEntity{{a, {0, 1}}, Entity()}});
+    Apply({Entity({a, {0, 1}})});
     Bind({a, {0, 1}});
     auto old = Run();
     ASSERT_TRUE(old);
-    auto desc = Entity();
-    desc.mesh = {Resource(1, 2), 2};
-    Apply({UpdateRenderEntity{{a, {0, 1}}, desc, 1}});
+    RenderMeshDesc mesh{.mesh = {Resource(1, 2), 2}, .material = {Resource(2), 1}};
+    Apply({SetRenderMesh{{a, {0, 1}}, mesh, 1}});
     auto ticket   = Request({a, {0, 1}}, ResourceBindingSlot::MESH, 2);
     auto fallback = Run();
     ASSERT_TRUE(fallback);
@@ -318,12 +320,12 @@ TEST_F(PreparedSceneTest, ResidentVersionChangeInvalidatesBoundsWithoutEntityUpd
 
 TEST_F(PreparedSceneTest, DeletionAndGenerationReplacementDoNotReuseOldBindings)
 {
-    Apply({CreateRenderEntity{{a, {0, 1}}, Entity()}});
+    Apply({Entity({a, {0, 1}})});
     Bind({a, {0, 1}});
     auto old = Run();
     ASSERT_TRUE(old);
     Apply({DestroyRenderEntity{{a, {0, 1}}}});
-    Apply({CreateRenderEntity{{a, {0, 2}}, Entity()}});
+    Apply({Entity({a, {0, 2}})});
     auto empty = Run();
     ASSERT_TRUE(empty);
     EXPECT_TRUE(empty->views[0].draws.empty());
@@ -337,9 +339,9 @@ TEST_F(PreparedSceneTest, DeletionAndGenerationReplacementDoNotReuseOldBindings)
 
 TEST_F(PreparedSceneTest, MissingResourcesSkipDrawButStillPrepareLight)
 {
-    auto desc             = Entity();
-    desc.properties.light = {{1, 1, 1}, 1, 1};
-    Apply({CreateRenderEntity{{a, {0, 1}}, desc}});
+    auto cmd  = Entity({a, {0, 1}});
+    cmd.light = RenderLightDesc{{1, 1, 1}, 1, 1};
+    Apply({cmd});
     auto frame = Run();
     ASSERT_TRUE(frame);
     EXPECT_TRUE(frame->views[0].draws.empty());
@@ -355,9 +357,9 @@ TEST_F(PreparedSceneTest, SixClipPlanesRejectOutsideAndKeepTouchingBounds)
     std::vector<RenderCommand> commands;
     const Vector3 positions[] = {{-2, 0, .5f}, {2, 0, .5f}, {0, -2, .5f}, {0, 2, .5f}, {0, 0, -1}, {0, 0, 2}, {1.1f, 0, .5f}, {0, 0, .5f}};
     for (uint32_t i = 0; i != std::size(positions); ++i) {
-        auto desc        = Entity(positions[i].x, positions[i].z);
-        desc.world.v[13] = positions[i].y;
-        commands.emplace_back(CreateRenderEntity{{a, {i, 1}}, desc});
+        auto cmd        = Entity({a, {i, 1}}, positions[i].x, positions[i].z);
+        cmd.world.v[13] = positions[i].y;
+        commands.emplace_back(std::move(cmd));
     }
     Apply(std::move(commands));
     for (uint32_t i = 0; i != std::size(positions); ++i)
@@ -380,7 +382,7 @@ TEST_F(PreparedSceneTest, SixClipPlanesRejectOutsideAndKeepTouchingBounds)
 
 TEST_F(PreparedSceneTest, InvalidSnapshotAndMetadataFailExplicitly)
 {
-    Apply({CreateRenderEntity{{a, {0, 1}}, Entity()}});
+    Apply({Entity({a, {0, 1}})});
     Bind({a, {0, 1}});
     auto frozen    = catalog->Freeze(store);
     auto frame     = store.Freeze();
@@ -389,9 +391,8 @@ TEST_F(PreparedSceneTest, InvalidSnapshotAndMetadataFailExplicitly)
     EXPECT_TRUE(std::holds_alternative<RendererError>(BuildPreparedSceneProgram(*frame, duplicate)));
     EXPECT_TRUE(std::holds_alternative<RendererError>(BuildPreparedSceneProgram(*frame, frozen.cpu, 0)));
     frame.reset();
-    auto desc = Entity();
-    desc.mesh = {Resource(1, 2), 2};
-    Apply({UpdateRenderEntity{{a, {0, 1}}, desc, 1}});
+    RenderMeshDesc mesh{.mesh = {Resource(1, 2), 2}, .material = {Resource(2), 1}};
+    Apply({SetRenderMesh{{a, {0, 1}}, mesh, 1}});
     auto                  ticket = Request({a, {0, 1}}, ResourceBindingSlot::MESH, 2);
     RenderResourcePayload bad{ticket.resource, Name("prepare-test"), std::vector<uint8_t>(16), {{}, {4, 2}}};
     EXPECT_TRUE(catalog->Supply(ticket, bad));
@@ -399,12 +400,11 @@ TEST_F(PreparedSceneTest, InvalidSnapshotAndMetadataFailExplicitly)
 
 TEST_F(PreparedSceneTest, StaleSnapshotFailsAndDoesNotPublishDrawProducts)
 {
-    Apply({CreateRenderEntity{{a, {0, 1}}, Entity()}});
+    Apply({Entity({a, {0, 1}})});
     Bind({a, {0, 1}});
     auto frozen = catalog->Freeze(store);
-    auto desc   = Entity();
-    desc.mesh   = {Resource(1, 2), 2};
-    Apply({UpdateRenderEntity{{a, {0, 1}}, desc, 1}});
+    RenderMeshDesc mesh{.mesh = {Resource(1, 2), 2}, .material = {Resource(2), 1}};
+    Apply({SetRenderMesh{{a, {0, 1}}, mesh, 1}});
     auto frame     = store.Freeze();
     auto program   = std::get<PreparedSceneProgram>(BuildPreparedSceneProgram(*frame, frozen.cpu));
     auto scheduler = ScenePrepareScheduler::Create();
@@ -418,7 +418,7 @@ TEST_F(PreparedSceneTest, StaleSnapshotFailsAndDoesNotPublishDrawProducts)
 
 TEST_F(PreparedSceneTest, TwoSceneProducersActuallyOverlapBeforeViewsReadTheirResults)
 {
-    Apply({CreateRenderEntity{{a, {0, 1}}, Entity()}, CreateRenderEntity{{b, {0, 1}}, Entity()}});
+    Apply({Entity({a, {0, 1}}), Entity({b, {0, 1}})});
     Bind({a, {0, 1}});
     Bind({b, {0, 1}});
     auto                    resources = catalog->Freeze(store);
@@ -430,7 +430,7 @@ TEST_F(PreparedSceneTest, TwoSceneProducersActuallyOverlapBeforeViewsReadTheirRe
     uint32_t                entered    = 0;
     std::atomic_bool        overlapped = true;
     auto kernel = [original = std::move(program.work.kernel), &mutex, &gate, &entered, &overlapped](const FrozenPrepareContext &context) {
-        if (context.Id() <= 2) {
+        if (context.Id() == 1 || context.Id() == 3) {
             std::unique_lock lock(mutex);
             ++entered;
             gate.notify_all();
@@ -455,11 +455,11 @@ TEST_F(PreparedSceneTest, TwoSceneProducersActuallyOverlapBeforeViewsReadTheirRe
 
 TEST_F(PreparedSceneTest, AffineScaleAndShearUseConservativeWorldBounds)
 {
-    auto desc       = Entity();
-    desc.world.v[0] = -2;
-    desc.world.v[4] = .5f;
-    desc.world.v[5] = 3;
-    Apply({CreateRenderEntity{{a, {0, 1}}, desc}});
+    auto cmd       = Entity({a, {0, 1}});
+    cmd.world.v[0] = -2;
+    cmd.world.v[4] = .5f;
+    cmd.world.v[5] = 3;
+    Apply({cmd});
     Bind({a, {0, 1}});
     auto prepared = Run();
     ASSERT_TRUE(prepared);
@@ -475,10 +475,10 @@ TEST_F(PreparedSceneTest, AffineScaleAndShearUseConservativeWorldBounds)
 
 TEST_F(PreparedSceneTest, UnknownBoundsStayVisibleAndVisibilityMasksFilterLightsAndDraws)
 {
-    auto desc             = Entity(20);
-    desc.properties.light = {{1, 1, 1}, 1, 100};
-    desc.visibilityMask   = 2;
-    Apply({CreateRenderEntity{{a, {0, 1}}, desc}});
+    auto cmd            = Entity({a, {0, 1}}, 20);
+    cmd.light           = RenderLightDesc{{1, 1, 1}, 1, 100};
+    cmd.visibility.mask = 2;
+    Apply({cmd});
     Ready(Request({a, {0, 1}}, ResourceBindingSlot::MESH), {});
     Ready(Request({a, {0, 1}}, ResourceBindingSlot::MATERIAL), {}, {});
     auto prepared = Run();
@@ -496,24 +496,27 @@ TEST_F(PreparedSceneTest, UnknownBoundsStayVisibleAndVisibilityMasksFilterLights
 TEST_F(PreparedSceneTest, InvalidLightAndProjectiveWorldAreRejectedBeforeMutation)
 {
     for (uint32_t fault = 0; fault != 2; ++fault) {
-        auto desc = Entity();
+        auto cmd = Entity({a, {0, 1}});
         if (fault)
-            desc.world.v[15] = 2;
-        else
-            desc.properties.light.intensity = std::numeric_limits<float>::quiet_NaN();
+            cmd.world.v[15] = 2;
+        else {
+            RenderLightDesc bad;
+            bad.intensity = std::numeric_limits<float>::quiet_NaN();
+            cmd.light     = bad;
+        }
         FramePacket packet;
         packet.sequence = ++sequence;
-        packet.commands = {CreateRenderEntity{{a, {0, 1}}, desc}};
+        packet.commands = {cmd};
         EXPECT_FALSE(store.Apply(packet).Succeeded());
-        EXPECT_TRUE(store.FindScene(a)->entities.empty());
+        EXPECT_EQ(store.FindScene(a)->liveEntityCount, 0u);
     }
 }
 
 TEST_F(PreparedSceneTest, BoundsOverflowFailsWithoutPublishingPartialSceneOrProducts)
 {
-    auto desc       = Entity();
-    desc.world.v[0] = 4;
-    Apply({CreateRenderEntity{{a, {0, 1}}, desc}});
+    auto cmd       = Entity({a, {0, 1}});
+    cmd.world.v[0] = 4;
+    Apply({cmd});
     Ready(Request({a, {0, 1}}, ResourceBindingSlot::MESH),
           AABB{Vector3(-std::numeric_limits<float>::max() * .5f), Vector3(std::numeric_limits<float>::max() * .5f)});
     Ready(Request({a, {0, 1}}, ResourceBindingSlot::MATERIAL), {}, {});
@@ -539,7 +542,7 @@ TEST_F(PreparedSceneTest, RepresentativeWorkloadReportsBuildDispatchWaitAndMerge
     Apply({DestroyView{{2, 1}}, UpdateView{{1, 1}, View(), 1}});
     std::vector<RenderCommand> commands;
     for (uint32_t i = 0; i != count; ++i)
-        commands.emplace_back(CreateRenderEntity{{a, {i, 1}}, Entity()});
+        commands.emplace_back(Entity({a, {i, 1}}));
     Apply(std::move(commands));
     for (uint32_t i = 0; i != count; ++i)
         Bind({a, {i, 1}});
@@ -550,8 +553,10 @@ TEST_F(PreparedSceneTest, RepresentativeWorkloadReportsBuildDispatchWaitAndMerge
             for (bool dirty : {true, false}) {
                 if (dirty) {
                     std::vector<RenderCommand> updates;
+                    Matrix4                    moved = RenderIdentityMatrix();
+                    moved.v[14]                      = 0.5f;
                     for (uint32_t i = 0; i != count; ++i)
-                        updates.emplace_back(UpdateRenderEntity{{a, {i, 1}}, Entity(), sequence + 1});
+                        updates.emplace_back(SetRenderTransform{{a, {i, 1}}, moved, sequence + 1});
                     Apply(std::move(updates));
                 }
                 auto       frame   = store.Freeze();
@@ -581,18 +586,18 @@ TEST_F(PreparedSceneTest, RepresentativeWorkloadReportsBuildDispatchWaitAndMerge
 
 TEST_F(PreparedSceneTest, SkinningSnapshotsDriveBoundsAndOutliveSceneMutation)
 {
-    auto desc = Entity(5.f);
-    auto skin = std::make_shared<RenderSkinningData>();
-    skin->binding = {desc.mesh.resource.product, Uuid::Create(), Uuid::Create(), 1, 1, 1, 123, Uuid::Create(), Uuid::Create(), Uuid::Create()};
-    skin->worldEpoch = Uuid::Create();
+    auto cmd       = Entity({a, {0, 1}}, 5.f);
+    auto skin      = std::make_shared<RenderSkinningData>();
+    skin->binding  = {cmd.mesh->mesh.resource.product, Uuid::Create(), Uuid::Create(), 1, 1, 1, 123, Uuid::Create(), Uuid::Create(), Uuid::Create()};
+    skin->worldEpoch         = Uuid::Create();
     skin->instanceGeneration = Uuid::Create();
-    skin->poseRevision = 1;
-    skin->matrices = {Matrix4::Identity(), Matrix4::Identity()};
-    skin->matrices[0][3].x = -5.f;
-    skin->bounds = {{-5.1f, -.1f, -.1f}, {-4.9f, .1f, .1f}};
-    desc.properties.skinning = skin;
-    desc.properties.castShadow = true;
-    Apply({CreateRenderEntity{{a, {0, 1}}, desc}});
+    skin->poseRevision       = 1;
+    skin->matrices           = {Matrix4::Identity(), Matrix4::Identity()};
+    skin->matrices[0][3].x   = -5.f;
+    skin->bounds             = {{-5.1f, -.1f, -.1f}, {-4.9f, .1f, .1f}};
+    cmd.skinning             = skin;
+    cmd.mesh->castShadow     = true;
+    Apply({cmd});
     Bind({a, {0, 1}});
     const auto first = Run();
     ASSERT_NE(first, nullptr);
@@ -603,12 +608,11 @@ TEST_F(PreparedSceneTest, SkinningSnapshotsDriveBoundsAndOutliveSceneMutation)
     EXPECT_EQ((*first->views[0].skinning)[draw.skinning], skin);
     EXPECT_NEAR(draw.worldBounds->min.x, -.1f, 1e-5f);
     EXPECT_EQ(first->views[0].shadowCasters[0].skinning, draw.skinning);
-    auto next = std::make_shared<RenderSkinningData>(*skin);
-    next->poseRevision = 2;
-    next->bounds = {{-.1f, -.1f, -.1f}, {.1f, .1f, .1f}};
+    auto next              = std::make_shared<RenderSkinningData>(*skin);
+    next->poseRevision     = 2;
+    next->bounds           = {{-.1f, -.1f, -.1f}, {.1f, .1f, .1f}};
     next->matrices[0][3].x = 0.f;
-    desc.properties.skinning = next;
-    Apply({UpdateRenderEntity{{a, {0, 1}}, desc, 1}});
+    Apply({SetRenderSkinning{{a, {0, 1}}, next, 1}});
     const auto second = Run();
     ASSERT_NE(second, nullptr);
     EXPECT_TRUE(second->views[0].draws.empty());
@@ -618,8 +622,7 @@ TEST_F(PreparedSceneTest, SkinningSnapshotsDriveBoundsAndOutliveSceneMutation)
 
 TEST_F(PreparedSceneTest, TemporalCullingRetainsEdgeGuardWithoutDrawingDistantOrBehindObjects)
 {
-    Apply({ResizeViewport{output, {100, 50}, 1}, CreateRenderEntity{{a, {0, 1}}, Entity(1.12f)}, CreateRenderEntity{{a, {1, 1}}, Entity(20)},
-           CreateRenderEntity{{a, {2, 1}}, Entity(0, -1)}});
+    Apply({ResizeViewport{output, {100, 50}, 1}, Entity({a, {0, 1}}, 1.12f), Entity({a, {1, 1}}, 20), Entity({a, {2, 1}}, 0, -1)});
     for (uint32_t index = 0; index < 3; ++index)
         Bind({a, {index, 1}});
     const auto ordinary = Run();
@@ -657,7 +660,7 @@ TEST_F(PreparedSceneTest, TemporalNativeOutputKeepsScreenCoverageUntilAcquire)
     auto             camera = View();
     camera.output           = native;
     Apply({CreateViewport{native, {ViewportKind::NATIVE_WINDOW, {100, 50}, PixelFormat::RGBA8_UNORM, 1}}, CreateView{{3, 1}, camera},
-           CreateRenderEntity{{a, {0, 1}}, Entity(20)}, CreateRenderEntity{{a, {1, 1}}, Entity(20, -1)}});
+           Entity({a, {0, 1}}, 20), Entity({a, {1, 1}}, 20, -1)});
     Bind({a, {0, 1}});
     Bind({a, {1, 1}});
     const auto ordinary = Run();

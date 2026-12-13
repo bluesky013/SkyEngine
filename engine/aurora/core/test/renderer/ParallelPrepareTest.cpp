@@ -1,5 +1,4 @@
 #include "frame/CpuRenderCoordinator.h"
-#include "prepare/RenderObjectPrepare.h"
 #include <core/async/ThreadPool.h>
 #include <gtest/gtest.h>
 
@@ -21,17 +20,41 @@ namespace {
         FramePacket packet;
         packet.sequence = sequence;
         for (auto id : {scene, secondScene}) {
-            RenderEntityDesc entity;
+            CreateRenderEntity entity;
+            entity.id          = {id, {0, 1}};
             entity.world.v[12] = static_cast<float>(id.index + 4);
+            entity.mesh        = RenderMeshDesc{};
             packet.commands.emplace_back(CreateScene{id, {}});
-            packet.commands.emplace_back(CreateRenderEntity{{id, {0, 1}}, entity});
+            packet.commands.emplace_back(std::move(entity));
         }
         return packet;
+    }
+    SystemDesc DescribeMeshPrepare(SystemId id, SceneId owner)
+    {
+        SystemDesc desc{id, "PrepareMeshes"};
+        const auto key = SceneAccessOwner(owner);
+        desc.accesses  = {ComponentAccess<RenderTransform>("scene", key, AccessMode::READ),
+                          ComponentAccess<RenderVisibility>("scene", key, AccessMode::READ),
+                          ComponentAccess<RenderMesh>("scene", key, AccessMode::READ),
+                          ComponentAccess<PreparedMesh>("scene", key, AccessMode::WRITE)};
+        return desc;
+    }
+    void PrepareMeshObjects(const FrozenPrepareContext &context, SceneId owner)
+    {
+        context.Write<PreparedMesh, RenderTransform, RenderVisibility, RenderMesh>(owner).ForEachDirty(
+            [](RenderEntityId, PreparedMesh::Value &object, const RenderTransform &transform, const RenderVisibility &visibility,
+               const RenderMesh &mesh) {
+                object.world          = transform.world;
+                object.mesh           = mesh.mesh;
+                object.material       = mesh.material;
+                object.visibilityMask = visibility.mask;
+                object.tags           = visibility.tags;
+            });
     }
     SystemDesc Reader(SystemId id, SceneId owner)
     {
         SystemDesc result{id, "ReadObjects"};
-        result.accesses = {ComponentAccess<RenderObjectData>("scene", SceneAccessOwner(owner), AccessMode::READ)};
+        result.accesses = {ComponentAccess<PreparedMesh>("scene", SceneAccessOwner(owner), AccessMode::READ)};
         return result;
     }
     struct Gate {
@@ -72,15 +95,15 @@ TEST(ParallelPrepare, IndependentScenesOverlapAndConsumersObservePublishedData)
     std::array<float, 3>           values{};
     auto                           submission = created.scheduler->Submit(
         *frame,
-        {DescribeRenderObjectPrepare(1, scene), DescribeRenderObjectPrepare(2, secondScene), Reader(3, scene), Reader(4, scene),
+        {DescribeMeshPrepare(1, scene), DescribeMeshPrepare(2, secondScene), Reader(3, scene), Reader(4, scene),
          Reader(5, secondScene)},
         [&](const FrozenPrepareContext &context) {
             if (context.Id() <= 2) {
                 threads[context.Id() - 1] = std::this_thread::get_id();
                 gate.Enter();
-                PrepareRenderObjects(context, context.Id() == 1 ? scene : secondScene);
+                PrepareMeshObjects(context, context.Id() == 1 ? scene : secondScene);
             } else {
-                context.Read<RenderObjectData>(context.Id() == 5 ? secondScene : scene).ForEach([&](auto, const auto &object) {
+                context.Read<PreparedMesh>(context.Id() == 5 ? secondScene : scene).ForEach([&](auto, const auto &object) {
                     EXPECT_TRUE(object.valid);
                     values[context.Id() - 3] = object.value.world.v[12];
                 });
@@ -106,10 +129,10 @@ TEST(ParallelPrepare, FailureDiscardsCandidatesAndWaitsForIndependentNode)
     auto             frame   = store.Freeze();
     Gate             gate;
     std::atomic_bool failed = false;
-    auto submission = created.scheduler->Submit(*frame, {DescribeRenderObjectPrepare(1, scene), Reader(2, scene), SystemDesc{3, "Independent"}},
+    auto submission = created.scheduler->Submit(*frame, {DescribeMeshPrepare(1, scene), Reader(2, scene), SystemDesc{3, "Independent"}},
                                                 [&](const FrozenPrepareContext &context) {
                                                     if (context.Id() == 1) {
-                                                        PrepareRenderObjects(context, scene);
+                                                        PrepareMeshObjects(context, scene);
                                                         EXPECT_TRUE(context.Fail("injected failure"));
                                                         failed.store(true);
                                                     } else if (context.Id() == 2) {
@@ -131,7 +154,7 @@ TEST(ParallelPrepare, FailureDiscardsCandidatesAndWaitsForIndependentNode)
     frame.reset();
     EXPECT_FALSE(store.IsFrozen());
     const auto *state = store.FindScene(scene);
-    EXPECT_FALSE(state->registry.Get<RenderObjectData>(state->FindEntity({0, 1})->entity)->valid);
+    EXPECT_FALSE(state->registry.Get<PreparedMesh>(state->FindEntity({0, 1})->entity)->valid);
 }
 
 TEST(ParallelPrepare, QueueBoundaryFanOutAndOversizeSerialFallbackBothFinish)
@@ -182,11 +205,11 @@ TEST(ParallelPrepare, SerialAndParallelPlansProduceEqualValuesAndStamps)
         auto created = ScenePrepareScheduler::Create({2, mode == 0 ? 0u : 256u});
         auto frame   = store.Freeze();
         auto submission =
-            created.scheduler->Submit(*frame, {DescribeRenderObjectPrepare(1, scene), Reader(2, scene)}, [&](const FrozenPrepareContext &context) {
+            created.scheduler->Submit(*frame, {DescribeMeshPrepare(1, scene), Reader(2, scene)}, [&](const FrozenPrepareContext &context) {
                 if (context.Id() == 1)
-                    PrepareRenderObjects(context, scene);
+                    PrepareMeshObjects(context, scene);
                 else
-                    context.Read<RenderObjectData>(scene).ForEach([&](auto, const auto &object) {
+                    context.Read<PreparedMesh>(scene).ForEach([&](auto, const auto &object) {
                         observations[mode] = {static_cast<uint64_t>(object.value.world.v[12]), object.sourceRevision, object.preparedSequence};
                     });
             });
@@ -207,7 +230,7 @@ TEST(ParallelPrepare, InvalidPlansBindingsAndRowBudgetStartNoKernels)
         ASSERT_TRUE(store.Apply(Initial()).Succeeded());
         auto created = ScenePrepareScheduler::Create({2, 256, 1});
         auto frame   = store.Freeze();
-        auto a       = DescribeRenderObjectPrepare(1, scene);
+        auto a       = DescribeMeshPrepare(1, scene);
         auto b       = Reader(2, mode == 1 ? SceneId{0, 7} : scene);
         if (mode == 0) {
             a.after = {2};
@@ -267,6 +290,49 @@ TEST(ParallelPrepare, EmptyPlansReuseAndFailuresHaveExplicitOutcomes)
     EXPECT_FALSE(result.Succeeded());
     EXPECT_EQ(result.nodes[0].state, PrepareNodeState::FAILED);
     EXPECT_FALSE(result.nodes[0].diagnostic.empty());
+}
+
+TEST(ParallelPrepare, MeshAndLightArchetypeSystemsOverlapWithinSameScene)
+{
+    CpuSceneStore   store;
+    RenderLightDesc light;
+    light.intensity = 3.f;
+    light.range     = 8.f;
+    FramePacket packet;
+    packet.sequence = 1;
+    packet.commands = {CreateScene{scene, {}},
+                       CreateRenderEntity{.id = {scene, {0, 1}}, .mesh = RenderMeshDesc{}},
+                       CreateRenderEntity{.id = {scene, {1, 1}}, .light = light}};
+    ASSERT_TRUE(store.Apply(packet).Succeeded());
+    auto created = ScenePrepareScheduler::Create({2});
+    ASSERT_TRUE(created.scheduler);
+    auto       frame = store.Freeze();
+    Gate       gate;
+    SystemDesc prepareLight{2, "PrepareLights"};
+    const auto owner      = SceneAccessOwner(scene);
+    prepareLight.accesses = {ComponentAccess<RenderTransform>("scene", owner, AccessMode::READ),
+                             ComponentAccess<RenderVisibility>("scene", owner, AccessMode::READ),
+                             ComponentAccess<RenderLight>("scene", owner, AccessMode::READ),
+                             ComponentAccess<PreparedLight>("scene", owner, AccessMode::WRITE)};
+    std::array<std::thread::id, 2> threads;
+    auto submission = created.scheduler->Submit(*frame, {DescribeMeshPrepare(1, scene), prepareLight}, [&](const FrozenPrepareContext &context) {
+        threads[context.Id() - 1] = std::this_thread::get_id();
+        gate.Enter();
+        if (context.Id() == 1) {
+            PrepareMeshObjects(context, scene);
+        } else {
+            context.Write<PreparedLight, RenderTransform, RenderLight>(scene).ForEachDirty(
+                [](RenderEntityId, PreparedLight::Value &out, const RenderTransform &t, const RenderLight &l) {
+                    out.position = {t.world.v[12], t.world.v[13], t.world.v[14]};
+                    out.light    = l.value;
+                });
+        }
+    });
+    ASSERT_TRUE(submission.Accepted());
+    EXPECT_TRUE(gate.Await(2));
+    gate.Release();
+    EXPECT_TRUE(submission.group->Wait().Succeeded());
+    EXPECT_NE(threads[0], threads[1]);
 }
 
 int main(int argc, char **argv)

@@ -5,6 +5,7 @@
 #include <aurora/adaptor/components/CameraComponent.h>
 #include <aurora/adaptor/components/DirectLightComponent.h>
 #include <aurora/adaptor/components/EnvironmentComponent.h>
+#include <aurora/adaptor/components/LodGroupComponent.h>
 #include <aurora/adaptor/components/SkeletalMeshComponent.h>
 #include <aurora/adaptor/components/StaticMeshComponent.h>
 #include <aurora/adaptor/renderer/RenderSceneBridge.h>
@@ -17,7 +18,10 @@
 #include <content/assets/WorldSource.h>
 #include <core/math/Vector2.h>
 #include <cstring>
+#include <filesystem>
 #include <framework/asset/AssetEvent.h>
+#include <framework/asset/AssetManager.h>
+#include <framework/asset/AssetProductBundle.h>
 #include <framework/interface/Interface.h>
 #include <framework/world/TransformComponent.h>
 #include <framework/world/World.h>
@@ -109,13 +113,13 @@ TEST_F(SceneBridgeTest, ParentTransformAndMaterialRevisionReachOwnedPacket)
     ASSERT_EQ(Commands<CreateRenderEntity>(first).size(), 1u);
     parent->GetComponent<TransformComponent>()->SetLocalTranslation({2, 3, 4});
     const auto changed = Sync();
-    const auto updates = Commands<UpdateRenderEntity>(changed);
+    const auto updates = Commands<SetRenderTransform>(changed);
     ASSERT_EQ(updates.size(), 1u);
-    EXPECT_EQ(updates[0].desc.world.v[12], 2);
-    EXPECT_EQ(updates[0].desc.world.v[13], 3);
-    EXPECT_EQ(updates[0].desc.world.v[14], 4);
+    EXPECT_TRUE(Commands<SetRenderMesh>(changed).empty());
+    EXPECT_EQ(updates[0].world.v[12], 2);
+    EXPECT_EQ(updates[0].world.v[13], 3);
+    EXPECT_EQ(updates[0].world.v[14], 4);
     EXPECT_EQ(updates[0].revision, 1u);
-    EXPECT_EQ(updates[0].desc.mesh.bindingRevision, 2u);
     EXPECT_TRUE(Sync().commands.empty());
     bridge.SetWorld(nullptr);
     world.Reset(nullptr);
@@ -169,7 +173,9 @@ TEST_F(SceneBridgeTest, CameraAndDirectionalLightUseWorldTransform)
     bridge.SetWorld(world.Get());
     const auto light = Commands<CreateRenderEntity>(Sync());
     ASSERT_EQ(light.size(), 1u);
-    EXPECT_EQ(light[0].desc.properties.light.kind, RenderLightKind::DIRECTIONAL);
+    ASSERT_TRUE(light[0].light.has_value());
+    EXPECT_EQ(light[0].light->kind, RenderLightKind::DIRECTIONAL);
+    EXPECT_FALSE(light[0].mesh.has_value());
     const auto camera = bridge.Camera(SCENE, {0, 1}, {640, 360});
     ASSERT_TRUE(camera);
     EXPECT_EQ(camera->view.v[14], -5);
@@ -185,13 +191,14 @@ TEST_F(SceneBridgeTest, PhysicalLightUnitsAndExposureRoundTripAndTriggerExtracti
     bridge.SetWorld(world.Get());
     const auto initial = Commands<CreateRenderEntity>(Sync());
     ASSERT_EQ(initial.size(), 1u);
-    EXPECT_EQ(initial.front().desc.properties.light.unit, RenderLightUnit::LEGACY_RELATIVE);
+    ASSERT_TRUE(initial.front().light.has_value());
+    EXPECT_EQ(initial.front().light->unit, RenderLightUnit::LEGACY_RELATIVE);
     light->SetUnit(RenderLightUnit::PHOTOMETRIC);
     light->SetIntensity(120000.f);
-    const auto updated = Commands<UpdateRenderEntity>(Sync());
+    const auto updated = Commands<SetRenderLight>(Sync());
     ASSERT_EQ(updated.size(), 1u);
-    EXPECT_EQ(updated.front().desc.properties.light.unit, RenderLightUnit::PHOTOMETRIC);
-    EXPECT_FLOAT_EQ(updated.front().desc.properties.light.intensity, 120000.f);
+    EXPECT_EQ(updated.front().light.unit, RenderLightUnit::PHOTOMETRIC);
+    EXPECT_FLOAT_EQ(updated.front().light.intensity, 120000.f);
     std::stringstream stream;
     StreamArchive     storage(stream);
     {
@@ -924,13 +931,13 @@ TEST_F(SceneBridgeTest, BusyAndRejectedKeepTheSameOwnedSnapshot)
     renderer.next = PacketSubmitStatus::REJECTED;
     EXPECT_EQ(renderer.TrySubmit(packet).status, PacketSubmitStatus::REJECTED);
     EXPECT_EQ(packet.get(), identity);
-    EXPECT_EQ(Commands<CreateRenderEntity>(*packet).front().desc.world.v[12], 0);
+    EXPECT_EQ(Commands<CreateRenderEntity>(*packet).front().world.v[12], 0);
     renderer.next = PacketSubmitStatus::ACCEPTED;
     EXPECT_EQ(renderer.TrySubmit(packet).status, PacketSubmitStatus::ACCEPTED);
     EXPECT_FALSE(packet);
-    const auto updates = Commands<UpdateRenderEntity>(Sync());
+    const auto updates = Commands<SetRenderTransform>(Sync());
     ASSERT_EQ(updates.size(), 1u);
-    EXPECT_EQ(updates.front().desc.world.v[12], 9);
+    EXPECT_EQ(updates.front().world.v[12], 9);
 }
 
 TEST(SceneMeshConversion, PendingAndWrongTypeAssetsReturnExplicitly)
@@ -1109,7 +1116,7 @@ TEST_F(SceneBridgeTest, SkeletalReferencePoseOwnsTupleAndFailedReloadFreezesIt)
     const auto first   = Sync();
     const auto created = Commands<CreateRenderEntity>(first);
     ASSERT_EQ(created.size(), 1u);
-    const auto retained = created[0].desc.properties.skinning;
+    const auto retained = created[0].skinning;
     ASSERT_NE(retained, nullptr);
     ASSERT_EQ(retained->matrices.size(), 2u);
     EXPECT_EQ(retained->binding, binding->key);
@@ -1121,7 +1128,8 @@ TEST_F(SceneBridgeTest, SkeletalReferencePoseOwnsTupleAndFailedReloadFreezesIt)
     source->pending = true;
     actor->GetComponent<TransformComponent>()->SetLocalTranslation({5, 0, 0});
     const auto pending = Sync();
-    EXPECT_TRUE(Commands<UpdateRenderEntity>(pending).empty());
+    EXPECT_TRUE(Commands<SetRenderTransform>(pending).empty());
+    EXPECT_TRUE(Commands<SetRenderSkinning>(pending).empty());
     EXPECT_FALSE(bridge.GetIssues().empty());
     EXPECT_FLOAT_EQ(bridge.GeometrySnapshot()->instances[0].world[3].x, 0.f);
     component->SetSkinUuid(Uuid::Create());
@@ -1214,7 +1222,7 @@ TEST_F(SceneBridgeTest, PendingAnimationStartupDefersEntityUntilReadyWithoutIssu
     poses.pose         = ready;
     const auto created = Commands<CreateRenderEntity>(Sync());
     ASSERT_EQ(created.size(), 1u);
-    EXPECT_EQ(created[0].desc.properties.skinning->poseRevision, ready.revision);
+    EXPECT_EQ(created[0].skinning->poseRevision, ready.revision);
     EXPECT_TRUE(bridge.GetIssues().empty());
 }
 
@@ -1226,7 +1234,7 @@ TEST_F(SceneBridgeTest, PendingAnimationRetainsWholeTupleAndTransformUntilReady)
     bridge.EnableGeometrySnapshots(true);
     const auto created = Commands<CreateRenderEntity>(Sync());
     ASSERT_EQ(created.size(), 1u);
-    const auto retained          = created[0].desc.properties.skinning;
+    const auto retained          = created[0].skinning;
     const auto readyPose         = poses.pose;
     const auto originalResources = source->skeletal;
     auto       candidate         = std::make_shared<SceneSkeletalResources>(*source->skeletal);
@@ -1241,7 +1249,8 @@ TEST_F(SceneBridgeTest, PendingAnimationRetainsWholeTupleAndTransformUntilReady)
     poses.pose.revision = 0;
     poses.pose.models.clear();
     const auto pending = Sync();
-    EXPECT_TRUE(Commands<UpdateRenderEntity>(pending).empty());
+    EXPECT_TRUE(Commands<SetRenderTransform>(pending).empty());
+    EXPECT_TRUE(Commands<SetRenderSkinning>(pending).empty());
     EXPECT_TRUE(Commands<DestroyRenderEntity>(pending).empty());
     EXPECT_TRUE(bridge.GetIssues().empty());
     ASSERT_EQ(bridge.GeometrySnapshot()->instances.size(), 1u);
@@ -1250,11 +1259,14 @@ TEST_F(SceneBridgeTest, PendingAnimationRetainsWholeTupleAndTransformUntilReady)
     EXPECT_EQ(retained->binding.skinRevision + 1, binding->key.skinRevision);
     poses.pose = readyPose;
     ++poses.pose.revision;
-    const auto updates = Commands<UpdateRenderEntity>(Sync());
-    ASSERT_EQ(updates.size(), 1u);
-    EXPECT_FLOAT_EQ(updates[0].desc.world[3].x, 5.f);
-    EXPECT_EQ(updates[0].desc.properties.skinning->binding, binding->key);
-    EXPECT_NE(updates[0].desc.properties.skinning, retained);
+    const auto resumed     = Sync();
+    const auto transforms  = Commands<SetRenderTransform>(resumed);
+    const auto skinUpdates = Commands<SetRenderSkinning>(resumed);
+    ASSERT_EQ(transforms.size(), 1u);
+    ASSERT_EQ(skinUpdates.size(), 1u);
+    EXPECT_FLOAT_EQ(transforms[0].world[3].x, 5.f);
+    EXPECT_EQ(skinUpdates[0].skinning->binding, binding->key);
+    EXPECT_NE(skinUpdates[0].skinning, retained);
     EXPECT_EQ(bridge.GeometrySnapshot()->instances[0].resources, candidate->geometry);
     EXPECT_TRUE(bridge.GetIssues().empty());
 }
@@ -1300,7 +1312,7 @@ TEST_F(SceneBridgeTest, ModelNormalsFollowSkinSlotMappingAndInverseBindThenFallb
     bridge.SetWorld(world.Get());
     const auto created = Commands<CreateRenderEntity>(Sync());
     ASSERT_EQ(created.size(), 1u);
-    const auto published = created[0].desc.properties.skinning;
+    const auto published = created[0].skinning;
     ASSERT_EQ(published->matrices.size(), 4u);
     const auto   &binding        = *source->skeletal->binding;
     const Matrix4 expectedFirst  = (gradient * binding.inverseBindMatrices[0]).InverseTranspose();
@@ -1311,9 +1323,9 @@ TEST_F(SceneBridgeTest, ModelNormalsFollowSkinSlotMappingAndInverseBindThenFallb
     }
     poses.pose.modelNormals.clear();
     ++poses.pose.revision;
-    const auto updates = Commands<UpdateRenderEntity>(Sync());
+    const auto updates = Commands<SetRenderSkinning>(Sync());
     ASSERT_EQ(updates.size(), 1u);
-    const auto fallback = updates[0].desc.properties.skinning;
+    const auto fallback = updates[0].skinning;
     for (size_t slot = 0; slot < binding.slotToBone.size(); ++slot) {
         const auto normal = fallback->matrices[slot * 2].InverseTranspose();
         for (uint32_t i = 0; i < 16; ++i) {
@@ -1332,7 +1344,7 @@ TEST_F(SceneBridgeTest, InvalidNormalCountValuesAndInvertibilityRetainWholeCandi
     bridge.EnableGeometrySnapshots(true);
     const auto created = Commands<CreateRenderEntity>(Sync());
     ASSERT_EQ(created.size(), 1u);
-    const auto retained = created[0].desc.properties.skinning;
+    const auto retained = created[0].skinning;
     actor->GetComponent<TransformComponent>()->SetLocalTranslation({5, 0, 0});
     for (uint32_t failure = 0; failure < 3; ++failure) {
         poses.pose.modelNormals = {Matrix4::Identity(), Matrix4::Identity()};
@@ -1344,16 +1356,21 @@ TEST_F(SceneBridgeTest, InvalidNormalCountValuesAndInvertibilityRetainWholeCandi
             poses.pose.modelNormals[0][0].x = 0.f;
         }
         ++poses.pose.revision;
-        EXPECT_TRUE(Commands<UpdateRenderEntity>(Sync()).empty());
+        const auto failed = Sync();
+        EXPECT_TRUE(Commands<SetRenderTransform>(failed).empty());
+        EXPECT_TRUE(Commands<SetRenderSkinning>(failed).empty());
         EXPECT_FALSE(bridge.GetIssues().empty());
         EXPECT_FLOAT_EQ(bridge.GeometrySnapshot()->instances[0].world[3].x, 0.f);
     }
     poses.pose.modelNormals = {Matrix4::Identity(), Matrix4::Identity()};
     ++poses.pose.revision;
-    const auto updates = Commands<UpdateRenderEntity>(Sync());
-    ASSERT_EQ(updates.size(), 1u);
-    EXPECT_FLOAT_EQ(updates[0].desc.world[3].x, 5.f);
-    EXPECT_NE(updates[0].desc.properties.skinning, retained);
+    const auto recovered   = Sync();
+    const auto transforms  = Commands<SetRenderTransform>(recovered);
+    const auto skinUpdates = Commands<SetRenderSkinning>(recovered);
+    ASSERT_EQ(transforms.size(), 1u);
+    ASSERT_EQ(skinUpdates.size(), 1u);
+    EXPECT_FLOAT_EQ(transforms[0].world[3].x, 5.f);
+    EXPECT_NE(skinUpdates[0].skinning, retained);
     EXPECT_EQ(retained->poseRevision, 1u);
 }
 
@@ -1442,4 +1459,56 @@ TEST(ScenePhysicalLightingJson, TsaaLegacyDefaultsAndRawEnumBoundariesAreTransac
     legacy.LoadJson(reader);
     EXPECT_TRUE(reader.GetError().empty()) << reader.GetError();
     EXPECT_EQ(legacy.GetTsaaSettings(), SceneTsaaSettings{});
+}
+
+TEST_F(SceneBridgeTest, LodGroupComponentResolvesLevelZeroMeshAndEmitsIncrementalTransformUpdates)
+{
+    std::error_code error;
+    const auto      root = std::filesystem::temp_directory_path(error) / ("sky-lod-bridge-" + Uuid::Create().ToString());
+    ASSERT_FALSE(error);
+    auto               *manager    = AssetManager::Get();
+    const auto          bundle     = "lod-bridge-" + Uuid::Create().ToString();
+    NativeFileSystemPtr filesystem = new NativeFileSystem(FilePath(root));
+    manager->AddAssetProductBundle(new HashedAssetBundle(filesystem, bundle));
+
+    const Uuid lodUuid  = Uuid::Create();
+    const Uuid meshUuid = Uuid::CreateWithSeed(904);
+    {
+        auto asset = std::static_pointer_cast<Asset<aurora::LodGroup>>(
+            manager->CreateBuildAsset(lodUuid, Name(AssetTraits<aurora::LodGroup>::ASSET_TYPE.data())));
+        ASSERT_NE(asset, nullptr);
+        asset->Data().levels.push_back({1.0f, meshUuid});
+        ASSERT_TRUE(manager->SaveAsset(asset, bundle));
+    }
+
+    auto *actor = world->CreateActor();
+    auto *lod   = actor->AddComponent<LodGroupComponent>();
+    lod->SetCastShadow(true);
+    lod->SetReceiveShadow(true);
+    lod->SetLodGroupUuid(lodUuid);
+    ASSERT_NE(lod->GetLodGroupAsset(), nullptr);
+    lod->GetLodGroupAsset()->BlockUntilLoaded();
+    ASSERT_TRUE(lod->IsLodGroupLoaded());
+
+    bridge.SetWorld(world.Get());
+    const auto createdPacket = Sync();
+    const auto created       = Commands<CreateRenderEntity>(createdPacket);
+    ASSERT_EQ(created.size(), 1u);
+    ASSERT_TRUE(created.front().mesh.has_value());
+    EXPECT_EQ(created.front().mesh->mesh.resource.product, meshUuid);
+    EXPECT_TRUE(created.front().mesh->castShadow);
+    EXPECT_TRUE(created.front().mesh->receiveShadow);
+
+    actor->GetComponent<TransformComponent>()->SetWorldTranslation({2.0f, 3.0f, 4.0f});
+    const auto movedPacket = Sync();
+    EXPECT_TRUE(Commands<CreateRenderEntity>(movedPacket).empty());
+    EXPECT_TRUE(Commands<SetRenderMesh>(movedPacket).empty());
+    EXPECT_TRUE(Commands<SetRenderVisibility>(movedPacket).empty());
+    const auto moved = Commands<SetRenderTransform>(movedPacket);
+    ASSERT_EQ(moved.size(), 1u);
+    EXPECT_FLOAT_EQ(moved.front().world.v[12], 2.0f);
+    EXPECT_FLOAT_EQ(moved.front().world.v[13], 3.0f);
+    EXPECT_FLOAT_EQ(moved.front().world.v[14], 4.0f);
+
+    std::filesystem::remove_all(root, error);
 }

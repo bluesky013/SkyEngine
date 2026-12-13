@@ -124,8 +124,8 @@ namespace sky::weather {
         return std::unique_ptr<aurora::ISceneLightInputExtraction>(std::make_unique<Extraction>(evaluator));
     }
 
-    std::variant<aurora::RendererError, std::optional<aurora::RenderPointLight>>
-    WeatherLightInputs::Evaluate(const Uuid &world, const Uuid &actor, const aurora::RenderPointLight &authored)
+    std::variant<aurora::RendererError, std::optional<aurora::RenderLightDesc>>
+    WeatherLightInputs::Evaluate(const Uuid &world, const Uuid &actor, const aurora::RenderLightDesc &authored)
     {
         const auto fail    = [](const std::string &s) { return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT, s}; };
         auto       binding = CelestialLightRegistry::Get()->Find(world, actor);
@@ -133,12 +133,12 @@ namespace sky::weather {
             return fail(*error);
         const auto *role = std::get<const CelestialLightSettings *>(binding);
         if (!role)
-            return std::optional<aurora::RenderPointLight>{};
+            return std::optional<aurora::RenderLightDesc>{};
         const auto evaluated = evaluator->Evaluate(world, 0.0);
         if (!evaluated.attachment)
             return fail("Celestial binding requires a World environment");
         if (!evaluated.celestialEnabled)
-            return std::optional<aurora::RenderPointLight>{};
+            return std::optional<aurora::RenderLightDesc>{};
         if (evaluated.error)
             return fail(evaluated.error->message);
         const auto &frame   = evaluated.frame->celestial;
@@ -154,6 +154,6 @@ namespace sky::weather {
             if (light.intensity > 0)
                 light.color *= 1.f / light.intensity;
         }
-        return std::optional<aurora::RenderPointLight>{light};
+        return std::optional<aurora::RenderLightDesc>{light};
     }
 } // namespace sky::weather

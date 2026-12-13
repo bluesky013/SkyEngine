@@ -1,7 +1,7 @@
 #include "prepare/FrozenPrepareExecutor.h"
 
+#include <limits>
 #include <map>
-#include <set>
 
 namespace sky::aurora {
 
@@ -29,26 +29,17 @@ namespace sky::aurora {
         }
         contexts.reserve(plan.systems.size());
         for (const auto &system : plan.systems) {
-            std::set<AccessOwner> owners;
-            for (const auto &access : system.accesses) {
-                const auto owner = access.key.owner;
-                if (access.key.kind != AccessKind::COMPONENT || !owners.insert(owner).second || owner.instance == 0 ||
-                    owner.instance > std::numeric_limits<uint32_t>::max() || owner.generation == 0 ||
-                    owner.generation > std::numeric_limits<uint32_t>::max())
-                    continue;
-                const auto *scene = frame.FindScene({static_cast<uint32_t>(owner.instance - 1), static_cast<uint32_t>(owner.generation)});
-                if (scene) {
-                    if (scene->entities.size() > maxRows) {
-                        contexts.clear();
-                        return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Prepare binding row budget exceeded"};
-                    }
-                    maxRows -= scene->entities.size();
-                }
-            }
             auto bound = frame.Bind(system);
             if (!bound.context) {
                 contexts.clear();
                 return std::move(bound.error);
+            }
+            for (const auto &binding : bound.context->bindings) {
+                if (binding->count > maxRows) {
+                    contexts.clear();
+                    return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Prepare binding row budget exceeded"};
+                }
+                maxRows -= binding->count;
             }
             contexts.push_back(std::move(*bound.context));
         }
@@ -63,7 +54,7 @@ namespace sky::aurora {
             if (access.key.kind == AccessKind::RESOURCE && access.mode == AccessMode::WRITE)
                 return {};
         }
-        return context.bindings.front()->rows.size();
+        return context.bindings.front()->count;
     }
 
     FrozenPrepareContext FrozenPrepareExecutor::MakeChunk(const FrozenPrepareContext &context, PrepareChunkRange range, size_t scratchBytes)
@@ -75,8 +66,11 @@ namespace sky::aurora {
         const auto          &source  = *context.bindings.front();
         auto                 binding = std::make_shared<FrozenSceneBinding>();
         binding->scene               = source.scene;
-        binding->writeObject         = source.writeObject;
-        binding->rows.assign(source.rows.begin() + range.first, source.rows.begin() + range.first + range.count);
+        binding->state               = source.state;
+        binding->entities            = source.entities;
+        binding->offset              = source.offset + range.first;
+        binding->count               = range.count;
+        binding->chunked             = true;
         result.bindings.push_back(std::move(binding));
         result.chunk        = std::make_shared<PrepareChunkStorage>();
         result.chunk->range = range;

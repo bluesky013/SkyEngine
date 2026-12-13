@@ -38,9 +38,9 @@ namespace {
     {
         return {entity, ResourceBindingSlot::MESH, revision, sequence};
     }
-    RenderEntityDesc Desc(RenderResourceKey key = Key(), uint64_t revision = 1)
+    RenderMeshDesc Desc(RenderResourceKey key = Key(), uint64_t revision = 1)
     {
-        RenderEntityDesc desc;
+        RenderMeshDesc desc;
         desc.mesh     = {key, revision};
         desc.material = {key, revision};
         return desc;
@@ -54,7 +54,8 @@ namespace {
         void SetUp() override
         {
             Init({epoch});
-            Apply({CreateScene{sceneA, {}}, CreateScene{sceneB, {}}, CreateRenderEntity{entityA, Desc()}, CreateRenderEntity{entityB, Desc()}});
+            Apply({CreateScene{sceneA, {}}, CreateScene{sceneB, {}}, CreateRenderEntity{.id = entityA, .mesh = Desc()},
+                   CreateRenderEntity{.id = entityB, .mesh = Desc()}});
         }
         void Init(ResourceCatalogInit info)
         {
@@ -164,7 +165,7 @@ TEST_F(ResourceCatalogTest, ImageCandidateDoesNotSelectBufferBackingFromSameForm
     Ready();
     const auto old = catalog->Freeze(store);
     ASSERT_TRUE(old.cpu->front().selected);
-    Apply({UpdateRenderEntity{entityA, Desc(Key(8), 2), 1}});
+    Apply({SetRenderMesh{entityA, Desc(Key(8), 2), 1}});
     const auto request     = Request(Subscriber(entityA, 2, 2));
     auto       payload     = Payload(Key(8), 64);
     payload.metadata.image = RenderImageLayout{4, 4};
@@ -282,7 +283,7 @@ TEST_F(ResourceCatalogTest, BindingRevisionAndSequencePreventLateRebinding)
 {
     const auto a = Request();
     Request(Subscriber(entityB));
-    Apply({UpdateRenderEntity{entityA, Desc(Key(8), 2), 1}});
+    Apply({SetRenderMesh{entityA, Desc(Key(8), 2), 1}});
     EXPECT_TRUE(std::holds_alternative<RendererError>(catalog->Request(store, Subscriber())));
     EXPECT_TRUE(std::holds_alternative<RendererError>(catalog->Request(store, Subscriber(entityA, 2, 1))));
     const auto next    = Request(Subscriber(entityA, 2, 2));
@@ -303,7 +304,7 @@ TEST_F(ResourceCatalogTest, ReusedEntityAndSceneGenerationsInvalidateSubscriptio
     const auto old = Request();
     Apply({DestroyRenderEntity{entityA}});
     const RenderEntityRef replacement{sceneA, {0, 2}};
-    Apply({CreateRenderEntity{replacement, Desc(Key(8))}});
+    Apply({CreateRenderEntity{.id = replacement, .mesh = Desc(Key(8))}});
     EXPECT_TRUE(catalog->Freeze(store).cpu->empty());
     EXPECT_EQ(Status(old.ticket).state, RenderResourceState::CANCELLED);
     EXPECT_TRUE(std::holds_alternative<RendererError>(catalog->Request(store, Subscriber())));
@@ -313,7 +314,7 @@ TEST_F(ResourceCatalogTest, ReusedEntityAndSceneGenerationsInvalidateSubscriptio
     Apply({DestroyScene{sceneA}});
     const SceneId         newScene{0, 2};
     const RenderEntityRef newEntity{newScene, {0, 1}};
-    Apply({CreateScene{newScene, {}}, CreateRenderEntity{newEntity, Desc(Key(9))}});
+    Apply({CreateScene{newScene, {}}, CreateRenderEntity{.id = newEntity, .mesh = Desc(Key(9))}});
     EXPECT_TRUE(catalog->Freeze(store).cpu->empty());
     EXPECT_EQ(Status(next.ticket).state, RenderResourceState::CANCELLED);
     EXPECT_TRUE(Request(Subscriber(newEntity)).needsCpuData);
@@ -325,7 +326,7 @@ TEST_F(ResourceCatalogTest, StaleEcsBindingsArePrunedWithoutReceivingANewRequest
     const auto requested = Request();
     auto       payload   = Payload();
     ASSERT_FALSE(catalog->Supply(requested.ticket, payload));
-    Apply({UpdateRenderEntity{entityA, Desc(Key(8), 2), 1}});
+    Apply({SetRenderMesh{entityA, Desc(Key(8), 2), 1}});
     EXPECT_TRUE(catalog->Freeze(store).cpu->empty());
     EXPECT_EQ(Status(requested.ticket).state, RenderResourceState::CANCELLED);
     EXPECT_EQ(catalog->CpuBytes(), 0u);
@@ -340,7 +341,7 @@ TEST_F(ResourceCatalogTest, FrozenFallbackPinsMatchingBoundsAndBackingThroughRet
     std::weak_ptr<const void> weakBacking = old.pins.front()->backing;
     const auto                cpuBorrow   = old.cpu;
     auto                      gpuBorrow   = old.pins;
-    Apply({UpdateRenderEntity{entityA, Desc(Key(8), 2), 1}});
+    Apply({SetRenderMesh{entityA, Desc(Key(8), 2), 1}});
     const auto next    = Request(Subscriber(entityA, 2, 2));
     auto       payload = Payload(Key(8), 16, 80);
     ASSERT_FALSE(catalog->Supply(next.ticket, payload));
@@ -372,20 +373,20 @@ TEST_F(ResourceCatalogTest, FallbackCannotCrossProductUsageOrUseAFutureRevision)
     Ready();
     auto other    = Key(8);
     other.product = Uuid::CreateWithSeed(42);
-    Apply({UpdateRenderEntity{entityA, Desc(other, 2), 1}});
+    Apply({SetRenderMesh{entityA, Desc(other, 2), 1}});
     Request(Subscriber(entityA, 2, 2));
     EXPECT_FALSE(catalog->Freeze(store).cpu->front().selected);
     other = Key(8);
     ++other.usageVariant;
-    Apply({UpdateRenderEntity{entityA, Desc(other, 3), 2}});
+    Apply({SetRenderMesh{entityA, Desc(other, 3), 2}});
     Request(Subscriber(entityA, 3, 3));
     EXPECT_FALSE(catalog->Freeze(store).cpu->front().selected);
-    Apply({UpdateRenderEntity{entityA, Desc(Key(6), 4), 3}});
+    Apply({SetRenderMesh{entityA, Desc(Key(6), 4), 3}});
     Request(Subscriber(entityA, 4, 4));
     EXPECT_FALSE(catalog->Freeze(store).cpu->front().selected);
     auto wrongEpoch = Key(8);
     ++wrongEpoch.deviceEpoch;
-    Apply({UpdateRenderEntity{entityA, Desc(wrongEpoch, 5), 4}});
+    Apply({SetRenderMesh{entityA, Desc(wrongEpoch, 5), 4}});
     EXPECT_TRUE(std::holds_alternative<RendererError>(catalog->Request(store, Subscriber(entityA, 5, 5))));
     EXPECT_TRUE(catalog->Freeze(store).cpu->empty());
 }
@@ -393,7 +394,7 @@ TEST_F(ResourceCatalogTest, FallbackCannotCrossProductUsageOrUseAFutureRevision)
 TEST_F(ResourceCatalogTest, KnownIncompatibleFormatRemainsIneligibleAfterFailureAndRetry)
 {
     Ready();
-    Apply({UpdateRenderEntity{entityA, Desc(Key(8), 2), 1}});
+    Apply({SetRenderMesh{entityA, Desc(Key(8), 2), 1}});
     const auto next    = Request(Subscriber(entityA, 2, 2));
     auto       payload = Payload(Key(8));
     payload.format     = Name("mesh-v2");
@@ -438,7 +439,7 @@ TEST_F(ResourceCatalogTest, BudgetsRejectWithoutConsumingPayloadOrReplacingSubsc
     EXPECT_EQ(catalog->CpuBytes(), 0u);
     payload.bytes.resize(16);
     ASSERT_FALSE(catalog->Supply(first.ticket, payload));
-    Apply({UpdateRenderEntity{entityA, Desc(Key(8), 2), 1}});
+    Apply({SetRenderMesh{entityA, Desc(Key(8), 2), 1}});
     EXPECT_TRUE(std::holds_alternative<RendererError>(catalog->Request(store, Subscriber(entityA, 2, 2))));
     EXPECT_EQ(Status(first.ticket).state, RenderResourceState::CPU_READY);
     EXPECT_EQ(catalog->Prune(store), 1u);
@@ -497,7 +498,7 @@ TEST_F(ResourceCatalogTest, InvalidMetadataAndBackingNeverBecomeResident)
 TEST_F(ResourceCatalogTest, CpuBudgetIsAggregateAndPromotionReleasesOnlyCatalogOwnership)
 {
     Init({epoch, 24});
-    Apply({UpdateRenderEntity{entityB, Desc(Key(8), 2), 1}});
+    Apply({SetRenderMesh{entityB, Desc(Key(8), 2), 1}});
     const auto a       = Request();
     const auto b       = Request(Subscriber(entityB, 2));
     auto       payload = Payload();
@@ -526,7 +527,7 @@ TEST_F(ResourceCatalogTest, PrepareWorkersRetainFrozenCpuVersionWhileNextVersion
     Ready();
     auto unavailable    = Key();
     unavailable.product = Uuid::CreateWithSeed(42);
-    Apply({UpdateRenderEntity{entityA, Desc(Key(8), 2), 1}, UpdateRenderEntity{entityB, Desc(unavailable, 2), 1}});
+    Apply({SetRenderMesh{entityA, Desc(Key(8), 2), 1}, SetRenderMesh{entityB, Desc(unavailable, 2), 1}});
     const auto next = Request(Subscriber(entityA, 2, 2));
     Request(Subscriber(entityB, 2));
     auto payload = Payload(Key(8), 16, 80);
@@ -543,7 +544,7 @@ TEST_F(ResourceCatalogTest, PrepareWorkersRetainFrozenCpuVersionWhileNextVersion
     std::promise<void> resume;
     const auto         released = resume.get_future().share();
     SystemDesc         reader{1, "ReadFrozenMesh"};
-    reader.accesses = {ComponentAccess<RenderMeshBinding>("scene", SceneAccessOwner(sceneA), AccessMode::READ)};
+    reader.accesses = {ComponentAccess<RenderMesh>("scene", SceneAccessOwner(sceneA), AccessMode::READ)};
     float bounds    = 0;
     auto  jobs =
         scheduler.scheduler->Submit(*frame, {reader}, [cpu = resources.cpu, &started, released, &bounds](const FrozenPrepareContext &context) {
@@ -552,8 +553,8 @@ TEST_F(ResourceCatalogTest, PrepareWorkersRetainFrozenCpuVersionWhileNextVersion
                 context.Fail("Timed out waiting for version promotion");
                 return;
             }
-            context.Read<RenderMeshBinding>(sceneA).ForEach([&](auto, const auto &binding) {
-                EXPECT_EQ(binding.binding.resource, Key(8));
+            context.Read<RenderMesh>(sceneA).ForEach([&](auto, const auto &mesh) {
+                EXPECT_EQ(mesh.mesh.resource, Key(8));
                 ASSERT_EQ(cpu->front().selected->resource, Key());
                 bounds = cpu->front().selected->metadata.bounds->max.x;
             });

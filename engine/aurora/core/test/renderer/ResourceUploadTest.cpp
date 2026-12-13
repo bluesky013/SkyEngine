@@ -32,9 +32,9 @@ namespace {
     {
         return {{scene, {index, 1}}, ResourceBindingSlot::MESH, revision, sequence};
     }
-    RenderEntityDesc Desc(uint64_t version, uint64_t binding = 1)
+    RenderMeshDesc MeshDesc(uint64_t version, uint64_t binding = 1)
     {
-        RenderEntityDesc desc;
+        RenderMeshDesc desc;
         desc.mesh = {Key(version), binding};
         return desc;
     }
@@ -179,7 +179,8 @@ namespace {
             ASSERT_TRUE(std::holds_alternative<std::unique_ptr<ResourceCatalog>>(created));
             catalog = std::move(std::get<std::unique_ptr<ResourceCatalog>>(created));
             ResetUploader();
-            Apply({CreateScene{scene, {}}, CreateRenderEntity{Subscriber().entity, Desc(1)}, CreateRenderEntity{Subscriber(1).entity, Desc(2)}});
+            Apply({CreateScene{scene, {}}, CreateRenderEntity{Subscriber().entity, RenderIdentityMatrix(), {}, MeshDesc(1)},
+                   CreateRenderEntity{Subscriber(1).entity, RenderIdentityMatrix(), {}, MeshDesc(2)}});
         }
         void TearDown() override
         {
@@ -828,7 +829,7 @@ TEST_P(ResourceUploads, TwoInflightVersionsPreserveFrozenMetadataAndOldGpuBytes)
     auto old = catalog->Freeze(store);
     ASSERT_EQ(old.pins.size(), 1u);
     std::weak_ptr<const ResourceBacking> weak = old.pins.front()->backing;
-    Apply({UpdateRenderEntity{Subscriber().entity, Desc(3, 2), 1}});
+    Apply({SetRenderMesh{Subscriber().entity, MeshDesc(3, 2), 1}});
     const auto latest = Supply(0, 3, 2, 2);
     const auto second = Supply(1, 2);
     for (const auto &ticket : {latest, second}) {
@@ -1921,7 +1922,7 @@ TEST_P(SampledRaster, TwoInflightVersionsRetainTexturesSamplersAndDescriptorsAft
     upload(Supply());
     auto old = catalog->Freeze(store);
     ASSERT_EQ(old.pins.size(), 1u);
-    Apply({UpdateRenderEntity{Subscriber().entity, Desc(3, 2), 1}});
+    Apply({SetRenderMesh{Subscriber().entity, MeshDesc(3, 2), 1}});
     upload(Supply(0, 3, 2, 2));
     auto current = catalog->Freeze(store);
     ASSERT_EQ(current.pins.size(), 1u);
@@ -2350,7 +2351,7 @@ TEST_P(TrackedUploads, ResidentAndFrozenPinsOwnTrackingAfterUploaderAndCatalogEx
 TEST_P(TrackedUploads, LedgerCapacityDefersUntilResidentAndSnapshotOwnersRetire)
 {
     TrackingLimit(1);
-    Apply({UpdateRenderEntity{Subscriber().entity, Desc(3, 2), 1}});
+    Apply({SetRenderMesh{Subscriber().entity, MeshDesc(3, 2), 1}});
     const auto a = Supply(0, 3, 2, 2), b = Supply(1, 2);
     Advance(a);
     auto frozen = catalog->Freeze(store);

@@ -41,9 +41,7 @@ namespace sky::aurora {
             for (size_t i = 0; i < view.sceneLights.size(); ++i) {
                 const auto      &source = view.sceneLights[i];
                 const auto      &light  = source.light;
-                RenderEntityDesc validated;
-                validated.properties.light = light;
-                if (!IsValidRenderEntityDesc(validated))
+                if (!IsValidRenderLight(light))
                     return FrameError{FrameErrorCode::INVALID_ARGUMENT, "GI light is invalid"};
                 auto direction = light.direction;
                 if (light.kind != RenderLightKind::POINT) {
