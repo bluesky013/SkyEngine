@@ -8,8 +8,12 @@
 #include <core/util/Uuid.h>
 
 #include <string>
+#include <string_view>
 
 namespace sky {
+
+    inline constexpr std::string_view kAudioSourceComponentName   = "AudioSourceComponent";
+    inline constexpr std::string_view kAudioListenerComponentName = "AudioListenerComponent";
 
     struct AudioSourceData {
         Uuid        clip;

@@ -20,6 +20,10 @@ namespace sky::aurora {
         {
             Notify(false);
         }
+        void OnDataChanged(std::string_view) override
+        {
+            Notify(true);
+        }
 
     private:
         void Notify(bool attached)

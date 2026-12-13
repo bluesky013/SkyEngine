@@ -6,6 +6,8 @@
 #include <core/file/FileSystem.h>
 #include <editor/core/asset/AssetCookService.h>
 #include <content/editor/WorldDocument.h>
+#include <editor/core/extension/ComponentEditorRegistry.h>
+#include <editor/core/property/PropertyUiMetaRegistry.h>
 #include <editor/widgets/ReflectedFormView.h>
 #include <framework/asset/AssetBuilderManager.h>
 #include <framework/asset/AssetDataBase.h>
@@ -278,7 +280,9 @@ TEST_P(WeatherPrecipitationAuthoring, SaveCookReloadAndRestartFromDisk)
     ASSERT_TRUE(actor);
     auto *particle = actor->AddComponent<ParticleComponent>();
     ASSERT_TRUE(particle);
-    form.Bind({particle, GetTypeNode(TypeInfo<ParticleComponent>::RegisteredId())});
+    form.Bind({particle->GetPersistentData(), GetTypeNode(particle->GetPersistentDataType()->registeredId)});
+    form.Form().SetEditCommandFactory(
+        [particle](const PropertyDescriptor &property, Any value) { return MakePersistentDataEditCommand(*particle, property, value); });
     form.SetOnEdited([&] { document.MarkDirty(); });
     ASSERT_NO_FATAL_FAILURE(Edit(form, "effect", Any(id)));
     ASSERT_NO_FATAL_FAILURE(Edit(form, "externalInputs", Any(true)));
@@ -289,9 +293,11 @@ TEST_P(WeatherPrecipitationAuthoring, SaveCookReloadAndRestartFromDisk)
     form.Commands().Clear();
     auto *precipitation = actor->AddComponent<PrecipitationComponent>();
     ASSERT_TRUE(precipitation);
-    form.Bind({precipitation, GetTypeNode(TypeInfo<PrecipitationComponent>::RegisteredId())});
-    ASSERT_NO_FATAL_FAILURE(Edit(form, "precipitation.snow", Any(snow)));
-    ASSERT_NO_FATAL_FAILURE(Edit(form, "precipitation.referenceRate", Any(0.003f)));
+    form.Bind({precipitation->GetPersistentData(), GetTypeNode(precipitation->GetPersistentDataType()->registeredId)});
+    form.Form().SetEditCommandFactory(
+        [precipitation](const PropertyDescriptor &property, Any value) { return MakePersistentDataEditCommand(*precipitation, property, value); });
+    ASSERT_NO_FATAL_FAILURE(Edit(form, "snow", Any(snow)));
+    ASSERT_NO_FATAL_FAILURE(Edit(form, "referenceRate", Any(0.003f)));
     ASSERT_TRUE(document.Save());
     form.Unbind();
     form.Commands().Clear();
@@ -330,7 +336,9 @@ TEST(WeatherPrecipitationEditing, InvalidParametersPreserveInspectorValuesAndHis
     PrecipitationComponent component;
     ReflectedFormView      view(nullptr, "Precipitation");
     view.Commands().Clear();
-    view.Bind({&component, GetTypeNode(TypeInfo<PrecipitationComponent>::RegisteredId())});
+    view.Bind({component.GetPersistentData(), GetTypeNode(component.GetPersistentDataType()->registeredId)});
+    view.Form().SetEditCommandFactory(
+        [&component](const PropertyDescriptor &property, Any value) { return MakePersistentDataEditCommand(component, property, value); });
     uint32_t edits = 0;
     view.SetOnEdited([&] { ++edits; });
     const auto reject = [&](const char *path, float value) {
@@ -340,9 +348,9 @@ TEST(WeatherPrecipitationEditing, InvalidParametersPreserveInspectorValuesAndHis
         EXPECT_FALSE(view.Form().Edit(*field, Any(value), view.Commands()));
     };
     const auto initial = component.GetSettings();
-    ASSERT_NO_FATAL_FAILURE(reject("precipitation.exposure", -1.f));
-    ASSERT_NO_FATAL_FAILURE(reject("precipitation.referenceRate", 0.f));
-    ASSERT_NO_FATAL_FAILURE(reject("precipitation.windInfluence", -1.f));
+    ASSERT_NO_FATAL_FAILURE(reject("exposure", -1.f));
+    ASSERT_NO_FATAL_FAILURE(reject("referenceRate", 0.f));
+    ASSERT_NO_FATAL_FAILURE(reject("windInfluence", -1.f));
     EXPECT_FLOAT_EQ(component.GetSettings().exposure, initial.exposure);
     EXPECT_FLOAT_EQ(component.GetSettings().referenceRate, initial.referenceRate);
     EXPECT_FLOAT_EQ(component.GetSettings().windInfluence, initial.windInfluence);
@@ -350,12 +358,12 @@ TEST(WeatherPrecipitationEditing, InvalidParametersPreserveInspectorValuesAndHis
     EXPECT_EQ(view.Commands().GetUndoCount(), 0u);
     EXPECT_EQ(view.Commands().GetRedoCount(), 0u);
 
-    ASSERT_NO_FATAL_FAILURE(Edit(view, "precipitation.exposure", Any(0.5f)));
+    ASSERT_NO_FATAL_FAILURE(Edit(view, "exposure", Any(0.5f)));
     EXPECT_FLOAT_EQ(component.GetSettings().exposure, 0.5f);
     ASSERT_TRUE(view.Commands().Undo());
     EXPECT_FLOAT_EQ(component.GetSettings().exposure, initial.exposure);
     const auto undoCount = view.Commands().GetUndoCount();
-    ASSERT_NO_FATAL_FAILURE(reject("precipitation.referenceRate", 0.f));
+    ASSERT_NO_FATAL_FAILURE(reject("referenceRate", 0.f));
     EXPECT_EQ(view.Commands().GetUndoCount(), undoCount);
     EXPECT_EQ(view.Commands().GetRedoCount(), 1u);
     EXPECT_EQ(edits, 1u);
@@ -369,7 +377,18 @@ TEST(WeatherPrecipitationEditing, ParticleRateScaleTextPreservesValuesAboveOneAn
     component.SetRateScale(2.5f);
     ReflectedFormView view(nullptr, "Particle");
     view.Commands().Clear();
-    view.Bind({&component, GetTypeNode(TypeInfo<ParticleComponent>::RegisteredId())});
+    PropertyUiMetaRegistry::Get()
+        ->ForType<ParticleComponentData>()
+        .Member("rateScale", PropertyUiMeta{.rangeMin = 0.0});
+    struct UiMetaScope {
+        ~UiMetaScope()
+        {
+            PropertyUiMetaRegistry::Get()->UnregisterType(TypeInfo<ParticleComponentData>::RegisteredId());
+        }
+    } uiMetaScope;
+    view.Bind({component.GetPersistentData(), GetTypeNode(component.GetPersistentDataType()->registeredId)});
+    view.Form().SetEditCommandFactory(
+        [&component](const PropertyDescriptor &property, Any value) { return MakePersistentDataEditCommand(component, property, value); });
     uint32_t edits = 0;
     view.SetOnEdited([&] { ++edits; });
 

@@ -28,10 +28,12 @@ namespace sky::editor {
         bool Edit(const PropertyDescriptor &descriptor, Any value, CommandService &commands) const;
 
         static std::vector<PropertyDescriptor> BuildDescriptors(void *object, const TypeNode *type);
+        static std::vector<PropertyDescriptor> BuildDescriptors(const PropertyObject &object);
 
     private:
         void *object = nullptr;
         const TypeNode *type = nullptr;
+        std::shared_ptr<void> viewStorage;
         std::vector<PropertyDescriptor> descriptors;
     };
 

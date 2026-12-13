@@ -14,7 +14,9 @@
 #include <core/logger/Logger.h>
 #include <editor/core/actor/EditorActorCreation.h>
 #include <editor/core/asset/AssetPreviewProvider.h>
+#include <editor/core/extension/ComponentEditorRegistry.h>
 #include <editor/core/preferences/ProjectEditorSettings.h>
+#include <editor/core/property/PropertyUiMetaRegistry.h>
 #include <framework/asset/AssetDataBase.h>
 #include <framework/serialization/SerializationContext.h>
 #include <framework/world/TransformComponent.h>
@@ -110,11 +112,46 @@ namespace sky::aurora::editor {
             actor.SetName("Environment");
             return actor.AddComponent<EnvironmentComponent>() != nullptr;
         });
+
+        using sky::editor::PropertyUiMeta;
+        sky::editor::PropertyUiMetaRegistry::Get()
+            ->ForType<EnvironmentData>()
+            .Member("intensity", PropertyUiMeta{.rangeMin = 0.0, .rangeMax = 64.0})
+            .Member("exposure", PropertyUiMeta{.rangeMin = -16.0, .rangeMax = 32.0})
+            .Member("lensTransmittance", PropertyUiMeta{.rangeMin = 0.01, .rangeMax = 1.0})
+            .Member("atmosphereMultipleScattering", PropertyUiMeta{.label = "Atmosphere Multiple Scattering"})
+            .Member("cloudMultipleScattering", PropertyUiMeta{.label = "Cloud Multiple Scattering"})
+            .Member("groundAlbedo", PropertyUiMeta{.label = "Average Ground Albedo", .rangeMin = 0.0, .rangeMax = 1.0})
+            .Member("gi", PropertyUiMeta{.label = "Dynamic Diffuse GI"});
+
+        auto      *compRegistry = sky::editor::ComponentEditorRegistry::Get();
+        const auto registerComp = [&](std::string_view name, int32_t order) {
+            const Uuid id = MakeComponentTypeId(name);
+            if (compRegistry->Register({.componentTypeId = id, .menuCategory = "Aurora", .menuOrder = order})) {
+                registeredComponentEditors.push_back(id);
+            }
+        };
+        registerComp("StaticMeshComponent", 0);
+        registerComp("SkeletalMeshComponent", 1);
+        registerComp("LodGroupComponent", 2);
+        registerComp("DirectLightComponent", 3);
+        registerComp("PointLightComponent", 4);
+        registerComp("SpotLightComponent", 5);
+        registerComp("CameraComponent", 6);
+        registerComp("EnvironmentComponent", 7);
+
         RegisterAuroraAssetViews();
     }
 
     void AuroraEditorExtension::Unregister()
     {
+        auto *compRegistry = sky::editor::ComponentEditorRegistry::Get();
+        for (const auto &id : registeredComponentEditors) {
+            compRegistry->Unregister(id);
+        }
+        registeredComponentEditors.clear();
+        sky::editor::PropertyUiMetaRegistry::Get()->UnregisterType(TypeInfo<EnvironmentData>::RegisteredId());
+
         sky::editor::AssetPreviewProviderRegistry::Get()->SetGroundAssets({}, {});
         creationLifetime.reset();
         for (const auto &id : creators)

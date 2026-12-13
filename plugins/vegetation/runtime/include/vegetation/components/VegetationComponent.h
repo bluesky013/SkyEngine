@@ -4,8 +4,10 @@
 
 #pragma once
 
+#include <framework/world/AsyncAssetSlot.h>
 #include <framework/world/Component.h>
 
+#include <vegetation/VegetationAsset.h>
 #include <vegetation/VegetationTypes.h>
 
 #include <core/util/Uuid.h>
@@ -40,12 +42,23 @@ namespace sky::vegetation {
         static void Reflect(SerializationContext *context);
         COMPONENT_RUNTIME_INFO(VegetationComponent)
 
+        ComponentPreparation PrepareForWorld(World &world, std::string &error) override;
+        ComponentPreparation PollWorldPreparation(std::string &error) override;
+        void                 CancelPreparation() override;
+        void                 OnDataChanged(std::string_view fieldName) override;
+
     private:
         void OnAttachToWorld() override;
         void OnDetachFromWorld() override;
+        ComponentTickFlags GetTickFlags() const override
+        {
+            return ComponentTickFlags::Tick;
+        }
         void Tick(float time) override;
 
-        VegetationSystem *GetSystem() const;
+        VegetationSystem               *GetSystem() const;
+        void                            PollVegetationAsset();
+        AsyncAssetSlot<VegetationAsset> assetSlot;
     };
 
 } // namespace sky::vegetation

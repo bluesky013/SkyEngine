@@ -27,6 +27,8 @@ namespace sky::editor {
         double                   rangeMin       = 0.0;
         double                   rangeMax       = 0.0;
         double                   rangeStep      = 0.0;
+        int32_t                  order          = 0;
+        bool                     hasOrder       = false;
         uint32_t                 componentCount = 1;
         std::string              label;
         std::string              tooltip;
@@ -62,6 +64,7 @@ namespace sky::editor {
     };
 
     PropertyAttributes ReadPropertyAttributes(const serialize::TypeMemberNode &member);
+    PropertyAttributes ReadPropertyAttributes(const Uuid &ownerTypeId, std::string_view memberName, const serialize::TypeMemberNode &member);
 
     // Editor-side appearance override for a reflected member (label / sort order),
     // declared by the editor without touching the data type's registration.

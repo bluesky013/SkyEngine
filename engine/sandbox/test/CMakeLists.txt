@@ -32,6 +32,7 @@ sky_add_test(TARGET EditorCoreTest
         EditorAssetCatalogTest.cpp
         AssetSettingsHistoryTest.cpp
         AssetGeneratorRegistryTest.cpp
+        ComponentEditorRegistryTest.cpp
         main.cpp
     WORKING_DIR
         ${CMAKE_SOURCE_DIR}

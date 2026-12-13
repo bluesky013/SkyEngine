@@ -3,6 +3,7 @@
 #include <core/logger/Logger.h>
 #include <editor/core/EditorCore.h>
 #include <editor/core/actor/EditorActorCreation.h>
+#include <editor/core/extension/ComponentEditorRegistry.h>
 #include <editor/core/extension/EditorExtensionHost.h>
 #include <framework/world/ComponentFactory.h>
 #include <framework/world/TransformComponent.h>
@@ -367,10 +368,9 @@ namespace sky::editor {
         }
         std::vector<PropertyObject> result;
         const auto                  append = [&](ComponentBase *component) {
-            if (component && component->GetReflectedObject()) {
-                if (const auto *type = GetTypeNode(component->GetTypeId())) {
-                    result.push_back({component->GetReflectedObject(), type});
-                }
+            PropertyObject object;
+            if (component && ComponentEditorRegistry::Get()->ResolveComponentPropertyObject(*actor, *component, object)) {
+                result.push_back(std::move(object));
             }
         };
         append(actor->GetComponent<TransformComponent>());
@@ -462,23 +462,51 @@ namespace sky::editor {
         auto *actor = world->GetActorByUuid(owner);
         if (!actor)
             return {};
-        ComponentBase *bound = nullptr;
+        ComponentBase *bound                   = nullptr;
+        bool           boundToPersistentData   = false;
+        const auto     memberBelongsToTypeNode = [&](const TypeNode *node) {
+            return node != nullptr &&
+                   std::ranges::any_of(node->members, [&](const auto &entry) { return &entry.second == property.GetMember(); });
+        };
         for (const auto &[type, component] : actor->GetComponents()) {
-            const auto *node = GetTypeNode(type);
-            if (node && property.IsBoundTo(component->GetReflectedObject()) &&
-                std::ranges::any_of(node->members, [&](const auto &entry) { return &entry.second == property.GetMember(); })) {
-                bound = component.get();
+            const auto *compNode = GetTypeNode(type);
+            if (compNode && property.IsBoundTo(component->GetReflectedObject()) && memberBelongsToTypeNode(compNode)) {
+                bound                 = component.get();
+                boundToPersistentData = false;
+                break;
+            }
+            if (const auto *dataType = component->GetPersistentDataType(); dataType != nullptr && component->GetPersistentData() != nullptr) {
+                const auto *dataNode = GetTypeNode(dataType->registeredId);
+                if (dataNode && property.IsBoundTo(component->GetPersistentData()) && memberBelongsToTypeNode(dataNode)) {
+                    bound                 = component.get();
+                    boundToPersistentData = true;
+                    break;
+                }
+            }
+            if (property.GetComponentTypeId() == type) {
+                bound                 = component.get();
+                boundToPersistentData = false;
                 break;
             }
         }
         if (!bound)
             return {};
-        auto prepared = extensions ? extensions->MakePropertyEdit(*actor, property, value) : EditorEditResult{};
+        auto prepared = ComponentEditorRegistry::Get()->MakePropertyEdit(*actor, *bound, property, value);
+        if (prepared.state == EditorEditState::Unhandled && extensions) {
+            prepared = extensions->MakePropertyEdit(*actor, property, value);
+        }
         if (prepared.state == EditorEditState::Error) {
             LOG_E("WorldEditor", "%s", prepared.error.c_str());
             return {};
         }
-        auto edit = prepared.state == EditorEditState::Ready ? std::move(prepared.command) : property.MakeEditCommand(std::move(value));
+        UndoCommandPtr edit;
+        if (prepared.state == EditorEditState::Ready) {
+            edit = std::move(prepared.command);
+        } else if (boundToPersistentData) {
+            edit = MakePersistentDataEditCommand(*bound, property, value);
+        } else {
+            edit = property.MakeEditCommand(std::move(value));
+        }
         if (!edit)
             return {};
         return std::make_unique<WorldPropertyCommand>(std::move(edit), EditContext(*document, bindingLifetime), *actor, *bound);
@@ -603,7 +631,8 @@ namespace sky::editor {
     bool WorldEditorState::CanAddComponent(const Uuid &type) const
     {
         if (!world || !document || documentLifetime.expired() || selection.GetSelection().size() != 1 ||
-            selection.GetSelection().front().type != SelectionType::ENTITY || !RegisteredComponent(type))
+            selection.GetSelection().front().type != SelectionType::ENTITY || !RegisteredComponent(type) ||
+            !ComponentEditorRegistry::Get()->AllowsEditorAdd(type))
             return false;
         if (!document->AllowsDirectWorldEditing()) {
             SceneComponentRequest request;
@@ -635,11 +664,15 @@ namespace sky::editor {
     }
     bool WorldEditorState::CanRemoveComponent(const Uuid &type) const
     {
+        if (!ComponentEditorRegistry::Get()->AllowsEditorRemove(type))
+            return false;
         SceneComponentRequest request;
         return BuildComponentRequest(type, SceneComponentOperation::REMOVE, request) && document->CanComponent(request);
     }
     bool WorldEditorState::RequestRemoveComponent(const Uuid &type)
     {
+        if (!ComponentEditorRegistry::Get()->AllowsEditorRemove(type))
+            return false;
         SceneComponentRequest request;
         return BuildComponentRequest(type, SceneComponentOperation::REMOVE, request) && document->CanComponent(request) &&
                EditorCore::GetCommandService().RequestExecute(document->MakeComponentCommand(request)) != CommandSubmission::REJECTED;
@@ -665,7 +698,10 @@ namespace sky::editor {
                 LOG_E("WorldEditor", "Registered component could not be constructed");
                 continue;
             }
-            auto prepared = extensions ? extensions->PrepareComponentAddition(*actor, *component) : EditorEditResult{};
+            auto prepared = ComponentEditorRegistry::Get()->PrepareComponentAddition(*actor, *component);
+            if (prepared.state == EditorEditState::Unhandled && extensions) {
+                prepared = extensions->PrepareComponentAddition(*actor, *component);
+            }
             if (prepared.state == EditorEditState::Error) {
                 LOG_E("WorldEditor", "%s", prepared.error.c_str());
                 continue;

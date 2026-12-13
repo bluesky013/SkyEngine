@@ -1,15 +1,10 @@
 //
-// Runtime component metadata; persistent schemas are owned by Aurora.Metadata.
+// Runtime component registration; persistent schemas are owned by Aurora.Metadata
+// and editor UI metadata is registered by Aurora.Render.Editor.
 //
 
 #include <aurora/adaptor/AuroraReflection.h>
 
-#include <aurora/adaptor/assets/ImageAsset.h>
-#include <aurora/adaptor/assets/LodGroupAsset.h>
-#include <aurora/adaptor/assets/MaterialAsset.h>
-#include <aurora/adaptor/assets/MeshAsset.h>
-#include <aurora/adaptor/assets/SkeletonAsset.h>
-#include <aurora/adaptor/assets/SkinAsset.h>
 #include <aurora/adaptor/components/CameraComponent.h>
 #include <aurora/adaptor/components/DirectLightComponent.h>
 #include <aurora/adaptor/components/EnvironmentComponent.h>
@@ -19,8 +14,6 @@
 #include <aurora/adaptor/components/SpotLightComponent.h>
 #include <aurora/adaptor/components/StaticMeshComponent.h>
 
-#include <framework/serialization/Any.h>
-#include <framework/serialization/PropertyCommon.h>
 #include <framework/serialization/SerializationContext.h>
 #include <framework/world/ComponentFactory.h>
 
@@ -29,79 +22,22 @@
 namespace sky {
     void aurora::EnvironmentComponent::Reflect(SerializationContext *context)
     {
-        context->Register<aurora::EnvironmentComponent>("EnvironmentComponent")
-            .Member<&aurora::EnvironmentComponent::SetDiffuseIrradiance, &aurora::EnvironmentComponent::GetDiffuseIrradiance>("diffuseIrradiance")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<aurora::Texture>::ASSET_TYPE))
-            .Member<&aurora::EnvironmentComponent::SetSpecularEnvironment, &aurora::EnvironmentComponent::GetSpecularEnvironment>(
-                "specularEnvironment")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<aurora::Texture>::ASSET_TYPE))
-            .Member<&aurora::EnvironmentComponent::SetBrdfIntegration, &aurora::EnvironmentComponent::GetBrdfIntegration>("brdfIntegration")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<aurora::Texture>::ASSET_TYPE))
-            .Member<&aurora::EnvironmentComponent::SetIntensity, &aurora::EnvironmentComponent::GetIntensity>("intensity")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MIN), Any(0.f))
-            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MAX), Any(64.f))
-            .Member<&aurora::EnvironmentComponent::SetExposure, &aurora::EnvironmentComponent::GetExposure>("exposure")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MIN), Any(-16.f))
-            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MAX), Any(32.f))
-            .Member<&aurora::EnvironmentComponent::SetExposureMode, &aurora::EnvironmentComponent::GetExposureMode>("exposureMode")
-            .Member<&aurora::EnvironmentComponent::SetLensTransmittance, &aurora::EnvironmentComponent::GetLensTransmittance>("lensTransmittance")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MIN), Any(0.01f))
-            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MAX), Any(1.f))
-            .Member<&aurora::EnvironmentComponent::SetToneMap, &aurora::EnvironmentComponent::GetToneMap>("toneMap")
-            .Member<&aurora::EnvironmentComponent::SetAtmosphereMultipleScattering, &aurora::EnvironmentComponent::GetAtmosphereMultipleScattering>(
-                "atmosphereMultipleScattering")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::LABEL), Any(std::string("Atmosphere Multiple Scattering")))
-            .Member<&aurora::EnvironmentComponent::SetCloudMultipleScattering, &aurora::EnvironmentComponent::GetCloudMultipleScattering>(
-                "cloudMultipleScattering")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::LABEL), Any(std::string("Cloud Multiple Scattering")))
-            .Member<&aurora::EnvironmentComponent::SetGroundAlbedo, &aurora::EnvironmentComponent::GetGroundAlbedo>("groundAlbedo")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::LABEL), Any(std::string("Average Ground Albedo")))
-            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MIN), Any(0.f))
-            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MAX), Any(1.f))
-            .Member<&aurora::EnvironmentComponent::SetEnabled, &aurora::EnvironmentComponent::GetEnabled>("enabled")
-            .Member<&aurora::EnvironmentComponent::SetHdr, &aurora::EnvironmentComponent::GetHdr>("hdr")
-            .Member<&aurora::EnvironmentComponent::SetTsaaSettings, &aurora::EnvironmentComponent::GetTsaaSettings>("tsaa")
-            .Member<&aurora::EnvironmentComponent::SetGiSettings, &aurora::EnvironmentComponent::GetGiSettings>("gi")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::LABEL), Any(std::string("Dynamic Diffuse GI")));
+        context->Register<aurora::EnvironmentComponent>("EnvironmentComponent");
     }
 
     void aurora::SkeletalMeshComponent::Reflect(SerializationContext *context)
     {
-        using namespace aurora;
-        context->Register<SkeletalMeshComponent>("SkeletalMeshComponent")
-            .Member<&SkeletalMeshComponent::SetMeshUuid, &SkeletalMeshComponent::GetMeshUuid>("mesh")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<Mesh>::ASSET_TYPE))
-            .Member<&SkeletalMeshComponent::SetSkinUuid, &SkeletalMeshComponent::GetSkinUuid>("skin")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<Skin>::ASSET_TYPE))
-            .Member<&SkeletalMeshComponent::SetSkeletonUuid, &SkeletalMeshComponent::GetSkeletonUuid>("skeleton")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<Skeleton>::ASSET_TYPE))
-            .Member<&SkeletalMeshComponent::SetMaterialUuid, &SkeletalMeshComponent::GetMaterialUuid>("material")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<Material>::ASSET_TYPE))
-            .Member<&SkeletalMeshComponent::SetPoseMode, &SkeletalMeshComponent::GetPoseMode>("pose")
-            .Member<&SkeletalMeshComponent::SetCastShadow, &SkeletalMeshComponent::GetCastShadow>("castShadow")
-            .Member<&SkeletalMeshComponent::SetReceiveShadow, &SkeletalMeshComponent::GetReceiveShadow>("receiveShadow");
+        context->Register<aurora::SkeletalMeshComponent>("SkeletalMeshComponent");
     }
 
     void aurora::StaticMeshComponent::Reflect(SerializationContext *context)
     {
-
-        context->Register<aurora::StaticMeshComponent>("StaticMeshComponent")
-            .Member<&aurora::StaticMeshComponent::SetMeshUuid, &aurora::StaticMeshComponent::GetMeshUuid>("mesh")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<aurora::Mesh>::ASSET_TYPE))
-            .Member<&aurora::StaticMeshComponent::SetMaterialUuid, &aurora::StaticMeshComponent::GetMaterialUuid>("material")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<aurora::Material>::ASSET_TYPE))
-            .Member<&aurora::StaticMeshComponent::SetCastShadow, &aurora::StaticMeshComponent::GetCastShadow>("castShadow")
-            .Member<&aurora::StaticMeshComponent::SetReceiveShadow, &aurora::StaticMeshComponent::GetReceiveShadow>("receiveShadow");
+        context->Register<aurora::StaticMeshComponent>("StaticMeshComponent");
     }
 
     void aurora::LodGroupComponent::Reflect(SerializationContext *context)
     {
-
-        context->Register<aurora::LodGroupComponent>("LodGroupComponent")
-            .Member<&aurora::LodGroupComponent::SetLodGroupUuid, &aurora::LodGroupComponent::GetLodGroupUuid>("lodGroup")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<aurora::LodGroup>::ASSET_TYPE))
-            .Member<&aurora::LodGroupComponent::SetCastShadow, &aurora::LodGroupComponent::GetCastShadow>("castShadow")
-            .Member<&aurora::LodGroupComponent::SetReceiveShadow, &aurora::LodGroupComponent::GetReceiveShadow>("receiveShadow");
+        context->Register<aurora::LodGroupComponent>("LodGroupComponent");
     }
 
     void aurora::LodGroupComponent::OnAssetLoaded(const Uuid & /*uuid*/, const std::string_view & /*type*/)
@@ -112,43 +48,22 @@ namespace sky {
 
     void aurora::CameraComponent::Reflect(SerializationContext *context)
     {
-
-        context->Register<aurora::CameraComponent>("CameraComponent")
-            .Member<&aurora::CameraComponent::SetFov, &aurora::CameraComponent::GetFov>("fov")
-            .Member<&aurora::CameraComponent::SetNearZ, &aurora::CameraComponent::GetNearZ>("nearZ")
-            .Member<&aurora::CameraComponent::SetFarZ, &aurora::CameraComponent::GetFarZ>("farZ");
+        context->Register<aurora::CameraComponent>("CameraComponent");
     }
 
     void aurora::DirectLightComponent::Reflect(SerializationContext *context)
     {
-
-        context->Register<aurora::DirectLightComponent>("DirectLightComponent")
-            .Member<&aurora::DirectLightComponent::SetColor, &aurora::DirectLightComponent::GetColor>("color")
-            .Member<&aurora::DirectLightComponent::SetIntensity, &aurora::DirectLightComponent::GetIntensity>("intensity")
-            .Member<&aurora::DirectLightComponent::SetUnit, &aurora::DirectLightComponent::GetUnit>("unit")
-            .Member<&aurora::DirectLightComponent::SetCastShadow, &aurora::DirectLightComponent::GetCastShadow>("castShadow");
+        context->Register<aurora::DirectLightComponent>("DirectLightComponent");
     }
 
     void aurora::PointLightComponent::Reflect(SerializationContext *context)
     {
-
-        context->Register<aurora::PointLightComponent>("PointLightComponent")
-            .Member<&aurora::PointLightComponent::SetColor, &aurora::PointLightComponent::GetColor>("color")
-            .Member<&aurora::PointLightComponent::SetIntensity, &aurora::PointLightComponent::GetIntensity>("intensity")
-            .Member<&aurora::PointLightComponent::SetUnit, &aurora::PointLightComponent::GetUnit>("unit")
-            .Member<&aurora::PointLightComponent::SetRange, &aurora::PointLightComponent::GetRange>("range");
+        context->Register<aurora::PointLightComponent>("PointLightComponent");
     }
 
     void aurora::SpotLightComponent::Reflect(SerializationContext *context)
     {
-
-        context->Register<aurora::SpotLightComponent>("SpotLightComponent")
-            .Member<&aurora::SpotLightComponent::SetColor, &aurora::SpotLightComponent::GetColor>("color")
-            .Member<&aurora::SpotLightComponent::SetIntensity, &aurora::SpotLightComponent::GetIntensity>("intensity")
-            .Member<&aurora::SpotLightComponent::SetUnit, &aurora::SpotLightComponent::GetUnit>("unit")
-            .Member<&aurora::SpotLightComponent::SetRange, &aurora::SpotLightComponent::GetRange>("range")
-            .Member<&aurora::SpotLightComponent::SetInnerConeAngle, &aurora::SpotLightComponent::GetInnerConeAngle>("innerConeAngle")
-            .Member<&aurora::SpotLightComponent::SetOuterConeAngle, &aurora::SpotLightComponent::GetOuterConeAngle>("outerConeAngle");
+        context->Register<aurora::SpotLightComponent>("SpotLightComponent");
     }
 
     namespace aurora {

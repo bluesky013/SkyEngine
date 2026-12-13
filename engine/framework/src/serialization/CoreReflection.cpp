@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <framework/serialization/BinaryArchive.h>
 #include <framework/serialization/JsonArchive.h>
 #include <framework/serialization/SerializationContext.h>
 #include <framework/world/SimpleRotateComponent.h>

@@ -1,5 +1,6 @@
 #include <animation/assets/AnimationComponentData.h>
 
+#include <framework/serialization/PropertyCommon.h>
 #include <framework/serialization/SerializationContext.h>
 #include <framework/world/ComponentFactory.h>
 #include <framework/world/WorldSubSystemRegistry.h>
@@ -23,14 +24,16 @@ namespace sky::animation {
             .Member<&AnimationComponentData::parameters>("parameters")
             .Member<&AnimationComponentData::mode>("mode")
             .Member<&AnimationComponentData::skeleton>("skeleton")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(std::string("AuroraSkeleton")))
             .Member<&AnimationComponentData::clip>("clip")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(std::string("AnimationClip")))
             .Member<&AnimationComponentData::graph>("graph")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(std::string("AnimationGraph")))
             .Member<&AnimationComponentData::autoplay>("autoplay")
             .Member<&AnimationComponentData::loop>("loop")
             .Member<&AnimationComponentData::playRate>("playRate")
             .Member<&AnimationComponentData::rootPolicy>("rootPolicy");
-        const bool registered = ComponentFactory::Get()->RegisterPersistentDataType(Uuid::CreateWithSeed(Fnv1a32("AnimationComponent")),
-                                                                                    TypeInfoObj<AnimationComponentData>::Get()->RtInfo());
+        const bool registered = ComponentFactory::Get()->RegisterPersistentDataType<AnimationComponentData>(kAnimationComponentName);
         SKY_ASSERT(registered);
         const bool subsystem = WorldSubSystemRegistry::Get().RegisterPersistentSchema(Name("Animation"), {});
         SKY_ASSERT(subsystem);

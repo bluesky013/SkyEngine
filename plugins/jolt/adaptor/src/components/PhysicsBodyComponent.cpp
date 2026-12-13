@@ -63,7 +63,9 @@ namespace sky::phy {
         context->Register<PhysicsBodyData>("PhysicsBodyData")
             .Member<&PhysicsBodyData::shapeSource>("shapeSource")
             .Member<&PhysicsBodyData::collisionAsset>("collisionAsset")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(std::string("PhysicsCollision")))
             .Member<&PhysicsBodyData::materialAsset>("materialAsset")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(std::string("PhysicsMaterial")))
             .Member<&PhysicsBodyData::linearDamping>("linearDamping")
             .Member<&PhysicsBodyData::angularDamping>("angularDamping")
             .Member<&PhysicsBodyData::mass>("mass")
@@ -75,19 +77,37 @@ namespace sky::phy {
             .Member<&PhysicsBodyData::shape>("shape")
             .Member<&PhysicsBodyData::filter>("filter");
 
-        REGISTER_BEGIN(PhysicsBodyComponent, context)
-        REGISTER_MEMBER(mass, SetMass, GetMass)
-        REGISTER_MEMBER(kind, SetKind, GetKind)
-        REGISTER_MEMBER(shape, SetShape, GetShape)
-            .Member<&PhysicsBodyComponent::SetShapeSource, &PhysicsBodyComponent::GetShapeSource>("shapeSource")
-            .Member<&PhysicsBodyComponent::SetCollisionAsset, &PhysicsBodyComponent::GetCollisionAsset>("collisionAsset")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(std::string("PhysicsCollision")))
-            .Member<&PhysicsBodyComponent::SetMaterialAsset, &PhysicsBodyComponent::GetMaterialAsset>("materialAsset")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(std::string("PhysicsMaterial")))
-            .Member<&PhysicsBodyComponent::SetLinearDamping, &PhysicsBodyComponent::GetLinearDamping>("linearDamping")
-            .Member<&PhysicsBodyComponent::SetAngularDamping, &PhysicsBodyComponent::GetAngularDamping>("angularDamping");
-
+        context->Register<PhysicsBodyComponent>("PhysicsBodyComponent");
         ComponentFactory::Get()->RegisterComponent<PhysicsBodyComponent>("PhysicsBody", {Name(PHYSICS_SYSTEM_NAME.data())});
+    }
+
+    bool PhysicsBodyComponent::ValidatePersistentData(const void *candidate, std::string &error) const
+    {
+        if (!candidate) {
+            error = "Physics body data is null";
+            return false;
+        }
+        const auto &next = *static_cast<const PhysicsBodyData *>(candidate);
+        if (!std::isfinite(next.mass) || next.mass <= 0 || next.kind > BodyKind::Kinematic ||
+            next.shapeSource > PhysicsShapeSource::Asset || !std::isfinite(next.linearDamping) || next.linearDamping < 0 ||
+            !std::isfinite(next.angularDamping) || next.angularDamping < 0) {
+            error = "Invalid body authoring properties";
+            return false;
+        }
+        return true;
+    }
+
+    bool PhysicsBodyComponent::ApplyPersistentData(const void *candidate, std::string &error, std::string_view fieldName)
+    {
+        if (!ValidatePersistentData(candidate, error)) {
+            return false;
+        }
+        if (!Apply(*static_cast<const PhysicsBodyData *>(candidate))) {
+            error = status.message;
+            return false;
+        }
+        NotifyDataChanged(fieldName);
+        return true;
     }
 
     IPhysicsWorld *PhysicsBodyComponent::GetPhysicsWorld() const

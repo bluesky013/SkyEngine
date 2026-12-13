@@ -12,9 +12,7 @@ namespace sky {
 
     void AudioListenerComponent::Reflect(SerializationContext *context)
     {
-        REGISTER_BEGIN(AudioListenerComponent, context)
-        REGISTER_MEMBER(active, SetActive, IsActive);
-
+        context->Register<AudioListenerComponent>(kAudioListenerComponentName);
         ComponentFactory::Get()->RegisterComponent<AudioListenerComponent>("Audio", {Name(AudioSystem::NAME.data())});
     }
 

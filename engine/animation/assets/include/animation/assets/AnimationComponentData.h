@@ -1,6 +1,7 @@
 #pragma once
 
 #include <animation/IAnimationInstanceControl.h>
+#include <string_view>
 #include <vector>
 
 namespace sky {
@@ -8,6 +9,7 @@ namespace sky {
 }
 
 namespace sky::animation {
+    inline constexpr std::string_view kAnimationComponentName = "AnimationComponent";
     struct AnimationParameterOverride {
         Uuid  parameter;
         bool  isBoolean                                            = false;

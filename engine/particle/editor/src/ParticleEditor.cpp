@@ -296,20 +296,13 @@ namespace sky::particle::editor {
         const TypeNode *ParticleComponentType()
         {
             const auto *node = SerializationContext::Get()->FindType("ParticleComponent");
-            if (!node || !node->info)
+            if (!node || !node->info || !ComponentFactory::Get()->Contains(node->info->registeredId))
                 return nullptr;
-            for (const auto &[group, types] : ComponentFactory::Get()->GetTypes())
-                for (const auto &type : types)
-                    if (type.typeId == node->info->registeredId)
-                        return node;
-            return nullptr;
+            return node;
         }
-        bool SetParticleField(ComponentBase *component, const TypeNode &type, std::string_view name, const Any &value)
+        bool SetParticleField(ComponentBase *component, const TypeNode &, std::string_view name, const Any &value)
         {
-            const auto field = type.members.find(name);
-            return component && field != type.members.end() && field->second.info && value.Info() &&
-                   field->second.info->registeredId == value.Info()->registeredId && field->second.setterFn &&
-                   field->second.setterFn(component, value.Data());
+            return component && component->SetPersistentField(name, value);
         }
     } // namespace
 

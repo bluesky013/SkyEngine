@@ -418,6 +418,17 @@ TEST(EnvironmentBindingWorld, RealWorldTransitionsPauseSeekAndRenderingRetiremen
     EXPECT_FALSE(EnvironmentRegistry::Get()->Find(oldId));
 }
 
+namespace {
+    bool ApplyCelestialField(CelestialLightComponent &component, std::string_view name, bool value)
+    {
+        auto candidate = component.GetData();
+        if (!SetValue(candidate, name, value))
+            return false;
+        std::string error;
+        return component.ApplyPersistentData(&candidate, error, name);
+    }
+} // namespace
+
 TEST(CelestialLightEditing, ReflectedConflictingRolePreservesBothBindings)
 {
     WorldPtr world(World::CreateWorld());
@@ -436,9 +447,9 @@ TEST(CelestialLightEditing, ReflectedConflictingRolePreservesBothBindings)
     const auto moonId = moonActor->GetUuid();
     ASSERT_TRUE(world->TryAttachToWorld(moonActor));
 
-    EXPECT_TRUE(SetValue(*sun, "moon", false));
-    EXPECT_FALSE(SetValue(*sun, "moon", true));
-    EXPECT_FALSE(SetValue(*moon, "moon", false));
+    EXPECT_TRUE(ApplyCelestialField(*sun, "moon", false));
+    EXPECT_FALSE(ApplyCelestialField(*sun, "moon", true));
+    EXPECT_FALSE(ApplyCelestialField(*moon, "moon", false));
     EXPECT_FALSE(sun->IsMoon());
     EXPECT_TRUE(moon->IsMoon());
     const auto sunBinding  = CelestialLightRegistry::Get()->Find(world->GetRuntimeId(), sunId);
@@ -518,8 +529,8 @@ TEST(CelestialLightEditing, RolesAreWorldScopedAndCanChangeAfterDetach)
     ASSERT_TRUE(secondRole->SetMoon(true));
     ASSERT_TRUE(second->TryAttachToWorld(secondActor));
 
-    EXPECT_TRUE(SetValue(*firstRole, "moon", true));
-    EXPECT_TRUE(SetValue(*secondRole, "moon", false));
+    EXPECT_TRUE(ApplyCelestialField(*firstRole, "moon", true));
+    EXPECT_TRUE(ApplyCelestialField(*secondRole, "moon", false));
     EXPECT_TRUE(firstRole->IsMoon());
     EXPECT_FALSE(secondRole->IsMoon());
     auto detached = firstActorPtr->DetachComponent(firstRole->GetTypeId());
@@ -531,11 +542,11 @@ TEST(CelestialLightEditing, RolesAreWorldScopedAndCanChangeAfterDetach)
     ASSERT_TRUE(replacementActor->AddComponent<aurora::DirectLightComponent>());
     ASSERT_TRUE(replacementActor->AddComponent<CelestialLightComponent>());
     ASSERT_TRUE(first->TryAttachToWorld(replacementActor));
-    EXPECT_TRUE(SetValue(*firstRole, "moon", false));
+    EXPECT_TRUE(ApplyCelestialField(*firstRole, "moon", false));
     EXPECT_FALSE(firstRole->IsMoon());
     EXPECT_FALSE(firstActorPtr->AttachComponent(detached));
     EXPECT_TRUE(detached);
-    EXPECT_TRUE(SetValue(*firstRole, "moon", true));
+    EXPECT_TRUE(ApplyCelestialField(*firstRole, "moon", true));
     EXPECT_TRUE(firstActorPtr->AttachComponent(detached));
     EXPECT_FALSE(detached);
 }

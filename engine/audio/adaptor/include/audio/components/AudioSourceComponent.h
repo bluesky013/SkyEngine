@@ -5,12 +5,15 @@
 #pragma once
 
 #include <audio/AudioClip.h>
+#include <audio/AudioClipAsset.h>
 #include <audio/AudioComponentData.h>
 #include <core/template/ReferenceObject.h>
 #include <core/util/Uuid.h>
+#include <framework/world/AsyncAssetSlot.h>
 #include <framework/world/Component.h>
 
 #include <string>
+#include <string_view>
 
 namespace sky {
 
@@ -80,7 +83,15 @@ namespace sky {
             return data.bus;
         }
 
+        ComponentPreparation PrepareForWorld(World &world, std::string &error) override;
+        ComponentPreparation PollWorldPreparation(std::string &error) override;
+        void                 CancelPreparation() override;
+        void                 OnDataChanged(std::string_view fieldName) override;
+
         void SyncTransform();
+        void PollClipAsset();
+        void OnSimulationStart();
+        void OnSimulationStop();
 
         AudioSource *GetSource() const
         {
@@ -96,15 +107,16 @@ namespace sky {
         bool TryAttachToWorld(std::string &error) override;
         void OnAttachToWorld() override;
         void OnDetachFromWorld() override;
-        void Tick(float time) override;
 
         void ApplySourceParams();
         void LoadClipResource();
         void ReleasePlayback();
 
-        AudioSource          *source = nullptr;
-        AudioSystem          *system = nullptr;
-        CounterPtr<AudioClip> clip;
+        AudioSource              *source = nullptr;
+        AudioSystem              *system = nullptr;
+        CounterPtr<AudioClip>     clip;
+        AsyncAssetSlot<AudioClip> clipSlot;
+        bool                      pendingPlayOnLoad = false;
     };
 
 } // namespace sky

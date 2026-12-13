@@ -4,10 +4,12 @@
 
 #pragma once
 
-#include <editor/core/command/UndoCommand.h>
+#include <core/util/Uuid.h>
 #include <cstdint>
+#include <editor/core/command/UndoCommand.h>
 #include <framework/serialization/Any.h>
 #include <framework/serialization/SerializationFactory.h>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -20,8 +22,13 @@ namespace sky::editor {
 
     // An object instance plus its reflected type; the unit a PropertyModel inspects.
     struct PropertyObject {
-        void *object = nullptr;
-        const TypeNode *type = nullptr;
+        void           *object = nullptr;
+        const TypeNode *type   = nullptr;
+        // Optional canonical component name (e.g. "TerrainComponent") and UI section title override.
+        std::string           category;
+        std::string           displayName;
+        Uuid                  ownerTypeId;
+        std::shared_ptr<void> viewStorage;
     };
 
     // A single editable reflected member, independent of any view.
@@ -32,12 +39,19 @@ namespace sky::editor {
     class PropertyDescriptor {
     public:
         PropertyDescriptor() = default;
-        PropertyDescriptor(void *object, const serialize::TypeMemberNode *member, std::string name, std::string category);
+        PropertyDescriptor(void                            *object,
+                           const serialize::TypeMemberNode *member,
+                           std::string                      name,
+                           std::string                      category,
+                           Uuid                             ownerTypeId     = {},
+                           Uuid                             componentTypeId = {});
 
         const std::string &GetName() const { return name; }
         const std::string &GetDisplayName() const { return displayName; }
         const std::string &GetCategory() const { return category; }
         const TypeInfoRT *GetType() const { return type; }
+        const Uuid &GetOwnerTypeId() const { return ownerTypeId; }
+        const Uuid &GetComponentTypeId() const { return componentTypeId; }
         const serialize::TypeMemberNode *GetMember() const { return member; }
         bool IsBoundTo(const void *value) const { return object == value; }
 
@@ -79,6 +93,8 @@ namespace sky::editor {
         std::string name;
         std::string displayName;
         std::string category;
+        Uuid ownerTypeId;
+        Uuid componentTypeId;
     };
 
 } // namespace sky::editor

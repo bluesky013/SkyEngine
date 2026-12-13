@@ -27,6 +27,10 @@ namespace sky {
         void SetSpeed(float speed) { data.speed = speed; }
         float GetSpeed() const { return data.speed; }
 
+        ComponentTickFlags GetTickFlags() const override
+        {
+            return ComponentTickFlags::Tick;
+        }
         void Tick(float time) override;
 
         float angle = 0.f;

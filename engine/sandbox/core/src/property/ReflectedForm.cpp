@@ -35,36 +35,36 @@ namespace sky::editor {
             }
         };
 
-        std::pair<int, bool> EffectiveOrder(const serialize::TypeMemberNode &member, const MemberAppearance *appearance)
-        {
-            if (appearance != nullptr && appearance->hasOrder) {
-                return {appearance->order, true};
-            }
-            const auto attributes = ReadPropertyAttributes(member);
-            return {attributes.order, attributes.hasOrder};
-        }
-
         // Sort reflection metadata before constructing fields. Moving/sorting a
         // built field also moves an inline Any, invalidating child descriptors
         // bound to that Any's old address even if parent pointers are repaired.
         std::vector<const serialize::MemberMap::value_type *>
         OrderedMembers(const TypeNode &node, const PropertyEditorRegistry &registry, bool visibleOnly)
         {
-            std::vector<const serialize::MemberMap::value_type *> members;
-            members.reserve(node.members.size());
-            for (const auto &entry : node.members) {
-                if (!visibleOnly || ReadPropertyAttributes(entry.second).visible) {
-                    members.push_back(&entry);
-                }
-            }
             const Uuid ownerTypeId = node.info != nullptr ? node.info->registeredId : Uuid{};
-            const auto order       = [&](const auto *entry) {
-                const auto *appearance = registry.GetMemberAppearance(ownerTypeId, std::string(entry->first));
-                return EffectiveOrder(entry->second, appearance).first;
+            struct OrderedEntry {
+                const serialize::MemberMap::value_type *entry = nullptr;
+                int32_t                                 order = 0;
             };
+            std::vector<OrderedEntry> ranked;
+            ranked.reserve(node.members.size());
+            for (const auto &entry : node.members) {
+                const auto attributes = ReadPropertyAttributes(ownerTypeId, entry.first, entry.second);
+                if (visibleOnly && !attributes.visible) {
+                    continue;
+                }
+                const auto *appearance = registry.GetMemberAppearance(ownerTypeId, std::string(entry.first));
+                const int32_t order    = (appearance != nullptr && appearance->hasOrder) ? appearance->order : attributes.order;
+                ranked.push_back({&entry, order});
+            }
             // Equal/default order retains reflection iteration order (currently
             // MemberMap's lexical order), not registration call order.
-            std::stable_sort(members.begin(), members.end(), [&](const auto *a, const auto *b) { return order(a) < order(b); });
+            std::stable_sort(ranked.begin(), ranked.end(), [](const OrderedEntry &a, const OrderedEntry &b) { return a.order < b.order; });
+            std::vector<const serialize::MemberMap::value_type *> members;
+            members.reserve(ranked.size());
+            for (const auto &item : ranked) {
+                members.push_back(item.entry);
+            }
             return members;
         }
 
@@ -157,20 +157,20 @@ namespace sky::editor {
             const auto &root = binding.object;
             sections.emplace_back();
             FormSection &section = sections.back();
-            if (root.type->info != nullptr) {
-                section.title = std::string(root.type->info->name);
-            }
+            const std::string fallbackName = root.type->info != nullptr ? std::string(root.type->info->name) : std::string();
+            const std::string descriptorCategory = !root.category.empty() ? root.category : fallbackName;
+            section.title = !root.displayName.empty() ? root.displayName : descriptorCategory;
 
             const Uuid ownerTypeId = (root.type->info != nullptr) ? root.type->info->registeredId : Uuid{};
             const auto members     = OrderedMembers(*root.type, *registry, true);
             section.fields.reserve(members.size());
             for (const auto *entry : members) {
-                PropertyDescriptor descriptor(root.object, &entry->second, std::string(entry->first), section.title);
+                PropertyDescriptor descriptor(root.object, &entry->second, std::string(entry->first), descriptorCategory, ownerTypeId,
+                                              root.ownerTypeId);
                 section.fields.emplace_back();
                 PropertyField &field  = section.fields.back();
                 const bool     denied = editPermission && !editPermission(descriptor);
                 BuildField(std::move(descriptor), *registry, binding.prefix + std::string(entry->first), field, denied);
-                ApplyAppearance(field, ownerTypeId, std::string(entry->first));
             }
 
             for (auto &field : section.fields) {
@@ -188,6 +188,8 @@ namespace sky::editor {
         out.kind             = out.control.kind;
         out.path             = path;
         out.label            = out.control.label.empty() ? out.descriptor.GetDisplayName() : out.control.label;
+        out.order            = out.control.order;
+        out.hasOrder         = out.control.hasOrder;
 
         if (out.kind == PropertyEditorKind::Sequence) {
             out.isSequence = true;
@@ -212,29 +214,13 @@ namespace sky::editor {
                 const auto members     = OrderedMembers(*node, inRegistry, true);
                 out.children.reserve(members.size());
                 for (const auto *entry : members) {
-                    PropertyDescriptor child(out.ownedValue.Data(), &entry->second, std::string(entry->first), out.descriptor.GetCategory());
+                    PropertyDescriptor child(out.ownedValue.Data(), &entry->second, std::string(entry->first), out.descriptor.GetCategory(),
+                                             ownerTypeId, out.descriptor.GetComponentTypeId());
                     out.children.emplace_back();
                     PropertyField &childField = out.children.back();
                     childField.parent         = &out;
                     BuildField(std::move(child), inRegistry, path + "." + std::string(entry->first), childField, out.control.readOnly);
-                    ApplyAppearance(childField, ownerTypeId, std::string(entry->first));
                 }
-            }
-        }
-    }
-
-    void ReflectedForm::ApplyAppearance(PropertyField &field, const Uuid &ownerTypeId, const std::string &memberName)
-    {
-        if (registry == nullptr) {
-            return;
-        }
-        const auto *appearance = registry->GetMemberAppearance(ownerTypeId, memberName);
-        const auto  order      = EffectiveOrder(*field.descriptor.GetMember(), appearance);
-        field.order            = order.first;
-        field.hasOrder         = order.second;
-        if (appearance != nullptr) {
-            if (!appearance->label.empty()) {
-                field.label = appearance->label;
             }
         }
     }

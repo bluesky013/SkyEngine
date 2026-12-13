@@ -26,6 +26,7 @@ namespace sky::softbody {
         phy::PhysicsStatus   Reset();
         phy::PhysicsStatus   GetSnapshot(phy::SoftBodySnapshot &out) const;
         void                 CollectAssetReferences(std::vector<ComponentAssetReference> &out) const override;
+        bool                 ApplyPersistentData(const void *candidate, std::string &error, std::string_view fieldName = {}) override;
         ComponentPreparation PrepareForWorld(World &world, std::string &error) override;
         ComponentPreparation PollWorldPreparation(std::string &error) override;
         void                 CancelPreparation() override;
@@ -37,6 +38,10 @@ namespace sky::softbody {
     private:
         bool TryAttachToWorld(std::string &error) override;
         void OnDetachFromWorld() override;
+        ComponentTickFlags GetTickFlags() const override
+        {
+            return ComponentTickFlags::All;
+        }
         void Tick(float time) override;
         void PostTick(float time) override;
         struct State;

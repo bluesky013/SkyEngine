@@ -38,6 +38,7 @@ namespace sky::weather {
         bool        CanRemoveSibling(const Uuid &, std::string &) const override;
         void        OnDetachFromWorld() override;
         void        LoadJson(JsonInputArchive &) override;
+        bool        ValidatePersistentData(const void *candidate, std::string &error) const override;
         bool        SetMoon(bool value);
         bool        IsMoon() const
         {

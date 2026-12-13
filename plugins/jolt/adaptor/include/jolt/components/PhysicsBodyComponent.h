@@ -72,6 +72,8 @@ namespace sky::phy {
             return status;
         }
         void                 CollectAssetReferences(std::vector<ComponentAssetReference> &out) const override;
+        bool                 ValidatePersistentData(const void *candidate, std::string &error) const override;
+        bool                 ApplyPersistentData(const void *candidate, std::string &error, std::string_view fieldName = {}) override;
         ComponentPreparation PrepareForWorld(World &world, std::string &error) override;
         ComponentPreparation PollWorldPreparation(std::string &error) override;
         void                 CancelPreparation() override;
@@ -114,6 +116,10 @@ namespace sky::phy {
     private:
         bool TryAttachToWorld(std::string &error) override;
         void OnDetachFromWorld() override;
+        ComponentTickFlags GetTickFlags() const override
+        {
+            return ComponentTickFlags::All;
+        }
         void PostTick(float time) override;
         void Tick(float time) override;
         void OnTransformChanged(const Transform &global, const Transform &local) override;

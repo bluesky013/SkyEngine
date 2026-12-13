@@ -3,6 +3,7 @@
 #include <core/file/FileSystem.h>
 #include <editor/core/command/UndoCommand.h>
 #include <editor/core/document/SceneDocumentBackendRegistry.h>
+#include <editor/core/extension/ComponentEditorRegistry.h>
 #include <framework/serialization/SerializationContext.h>
 #include <framework/world/ComponentFactory.h>
 #include <framework/world/TransformComponent.h>
@@ -843,7 +844,7 @@ namespace sky::usd {
             return false;
         const bool hasComponent = actor->GetComponent(request.componentType) != nullptr;
         if (request.operation == editor::SceneComponentOperation::ADD) {
-            if (hasComponent)
+            if (hasComponent || !editor::ComponentEditorRegistry::Get()->AllowsEditorAdd(request.componentType))
                 return false;
             if (const auto *info = factory->Find(request.componentType)) {
                 for (const auto &reqSub : info->requiredSubSystems) {
@@ -853,7 +854,7 @@ namespace sky::usd {
             }
             return true;
         }
-        return hasComponent;
+        return hasComponent && editor::ComponentEditorRegistry::Get()->AllowsEditorRemove(request.componentType);
     }
 
     editor::UndoCommandPtr UsdSceneDocument::MakeComponentCommand(const editor::SceneComponentRequest &request)
@@ -1121,8 +1122,9 @@ namespace sky::usd {
         for (const auto &[typeId, comp] : actor->GetComponents()) {
             if (!comp)
                 continue;
-            if (const auto *node = GetTypeNode(typeId)) {
-                objects.push_back({comp.get(), node});
+            editor::PropertyObject object;
+            if (editor::ComponentEditorRegistry::Get()->ResolveComponentPropertyObject(*actor, *comp, object)) {
+                objects.push_back(std::move(object));
             }
         }
         return objects;

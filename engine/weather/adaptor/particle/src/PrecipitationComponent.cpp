@@ -36,8 +36,7 @@ namespace sky::weather {
     }
     void PrecipitationComponent::Reflect(SerializationContext *context)
     {
-        context->Register<PrecipitationComponent>("WeatherPrecipitationComponent")
-            .Member<&PrecipitationComponent::SetSettings, &PrecipitationComponent::GetSettings>("precipitation");
+        context->Register<PrecipitationComponent>("WeatherPrecipitationComponent");
         ComponentFactory::Get()->RegisterComponent<PrecipitationComponent>(
             "Weather", {Name("Weather"), Name("Particle")}, [](const void *value, std::string &error) {
                 if (const auto invalid = ValidatePrecipitation(*static_cast<const PrecipitationSettings *>(value))) {

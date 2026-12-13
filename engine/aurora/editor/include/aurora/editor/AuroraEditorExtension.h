@@ -26,6 +26,7 @@ namespace sky::aurora::editor {
     private:
         MeshCreationSettings     creationSettings;
         std::vector<std::string> creators;
+        std::vector<Uuid>        registeredComponentEditors;
         std::shared_ptr<void>    creationLifetime;
         uint64_t                 settingsRegistration = 0;
     };

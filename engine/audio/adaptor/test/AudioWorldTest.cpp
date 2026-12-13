@@ -2,6 +2,7 @@
 // Created on 2026/11/26.
 //
 
+#include <audio/AudioAssetReflection.h>
 #include <audio/AudioBus.h>
 #include <audio/AudioEngine.h>
 #include <audio/AudioListener.h>
@@ -10,6 +11,7 @@
 #include <audio/AudioSystem.h>
 #include <audio/AudioWorldHost.h>
 #include <audio/components/AudioSourceComponent.h>
+#include <framework/serialization/SerializationContext.h>
 #include <framework/world/TransformComponent.h>
 #include <gtest/gtest.h>
 
@@ -17,10 +19,13 @@ using namespace sky;
 
 namespace {
     struct PlaybackState {
-        bool device              = false;
-        bool releasedAfterDevice = false;
-        int  sources             = 0;
-        int  positionUpdates     = 0;
+        bool  device              = false;
+        bool  releasedAfterDevice = false;
+        int   sources             = 0;
+        int   positionUpdates     = 0;
+        int   playCalls           = 0;
+        int   stopCalls           = 0;
+        float lastVolume          = 1.f;
     };
 
     class TestSource final : public AudioSource {
@@ -36,22 +41,30 @@ namespace {
         }
         void Play() override
         {
+            playing = true;
+            ++state.playCalls;
         }
         void Pause() override
         {
+            playing = false;
         }
         void Stop() override
         {
+            if (playing) {
+                playing = false;
+                ++state.stopCalls;
+            }
         }
         bool IsPlaying() const override
         {
-            return false;
+            return playing;
         }
         void SetClip(AudioClip *) override
         {
         }
-        void SetVolume(float) override
+        void SetVolume(float value) override
         {
+            state.lastVolume = value;
         }
         void SetPitch(float) override
         {
@@ -81,6 +94,7 @@ namespace {
 
     private:
         PlaybackState &state;
+        bool           playing = false;
     };
 
     class TestEngine final : public AudioEngine {
@@ -130,6 +144,7 @@ namespace {
 
     private:
         PlaybackState &state;
+        bool           playing = false;
     };
 } // namespace
 
@@ -206,4 +221,48 @@ TEST(AudioWorldTest, ForeignSubsystemUnderAudioNameCannotAcquireSource)
     EXPECT_EQ(AudioSystem::Find(*world), nullptr);
     auto *actor = world->CreateActor();
     EXPECT_EQ(actor->AddComponent<AudioSourceComponent>(), nullptr);
+}
+
+TEST(AudioWorldTest, PlayOnStartDefersUntilSimulationAndDataChangesPushParams)
+{
+    PlaybackState state;
+    auto         *registry = AudioRegistry::Get();
+    registry->Register(new TestFactory(state));
+    ASSERT_TRUE(registry->CreateEngine());
+    AudioWorldHost host;
+    WorldPtr       world = World::CreateWorld();
+    world->AddSubSystem(Name(AudioSystem::NAME.data()), host.CreateSystem().release());
+
+    auto *source = world->CreateActor()->AddComponent<AudioSourceComponent>();
+    ASSERT_NE(source, nullptr);
+    ASSERT_NE(source->GetSource(), nullptr);
+    // In editor/non-simulating worlds, playOnStart must not auto-play on attach.
+    EXPECT_EQ(state.playCalls, 0);
+    EXPECT_FALSE(source->GetSource()->IsPlaying());
+
+    // Single-source persistent data updates flow through OnDataChanged into the live AudioSource.
+    AudioSourceData updated = source->GetData();
+    updated.volume          = 0.35f;
+    std::string error;
+    ASSERT_TRUE(source->ApplyPersistentData(&updated, error, "volume"));
+    EXPECT_FLOAT_EQ(state.lastVolume, 0.35f);
+
+    world->StartSimulation();
+    EXPECT_EQ(state.playCalls, 1);
+    EXPECT_TRUE(source->GetSource()->IsPlaying());
+
+    // Components attached while simulating auto-start immediately.
+    auto *runtimeSource = world->CreateActor()->AddComponent<AudioSourceComponent>();
+    ASSERT_NE(runtimeSource, nullptr);
+    EXPECT_EQ(state.playCalls, 2);
+    EXPECT_TRUE(runtimeSource->GetSource()->IsPlaying());
+
+    world->StopSimulation();
+    EXPECT_EQ(state.stopCalls, 2);
+    EXPECT_FALSE(source->GetSource()->IsPlaying());
+    EXPECT_FALSE(runtimeSource->GetSource()->IsPlaying());
+
+    host.Drain();
+    registry->UnRegister();
+    world.Reset(nullptr);
 }

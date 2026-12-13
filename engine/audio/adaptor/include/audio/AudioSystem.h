@@ -40,6 +40,8 @@ namespace sky {
         void Stop();
         void OnAttachToWorld(World &inWorld) override;
         void OnDetachFromWorld(World &inWorld) override;
+        void StartSimulation() override;
+        void StopSimulation() override;
         void Tick(float time) override;
 
         void UpdateListener(World &inWorld);

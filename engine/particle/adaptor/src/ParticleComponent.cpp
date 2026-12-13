@@ -10,6 +10,7 @@ namespace sky::particle {
         const ParticleComponentData defaults;
         context->Register<ParticleComponentData>("ParticleComponentData")
             .Member<&ParticleComponentData::effect>("effect")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(std::string("ParticleEffect")))
             .Member<&ParticleComponentData::autoplay>("autoplay")
             .Member<&ParticleComponentData::loop>("loop")
             .Member<&ParticleComponentData::visible>("visible")
@@ -23,19 +24,7 @@ namespace sky::particle {
             .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(defaults.cameraOffset))
             .Member<&ParticleComponentData::spawnHalfExtent>("spawnHalfExtent")
             .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(defaults.spawnHalfExtent));
-        context->Register<ParticleComponent>("ParticleComponent")
-            .Member<&ParticleComponent::SetEffect, &ParticleComponent::GetEffect>("effect")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(std::string("ParticleEffect")))
-            .Member<&ParticleComponent::SetAutoplay, &ParticleComponent::GetAutoplay>("autoplay")
-            .Member<&ParticleComponent::SetLoop, &ParticleComponent::GetLoop>("loop")
-            .Member<&ParticleComponent::SetVisible, &ParticleComponent::GetVisible>("visible")
-            .Member<&ParticleComponent::SetRateScale, &ParticleComponent::GetRateScale>("rateScale")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MIN), Any(0.f))
-            .Member<&ParticleComponent::SetBudget, &ParticleComponent::GetBudget>("budget")
-            .Member<&ParticleComponent::SetExternalInputs, &ParticleComponent::GetExternalInputs>("externalInputs")
-            .Member<&ParticleComponent::SetCameraRelative, &ParticleComponent::GetCameraRelative>("cameraRelative")
-            .Member<&ParticleComponent::SetCameraOffset, &ParticleComponent::GetCameraOffset>("cameraOffset")
-            .Member<&ParticleComponent::SetSpawnHalfExtent, &ParticleComponent::GetSpawnHalfExtent>("spawnHalfExtent");
+        context->Register<ParticleComponent>(kParticleComponentName);
         ComponentFactory::Get()->RegisterComponent<ParticleComponent>("Particle", {Name(ParticleSystem::NAME.data())});
     }
 } // namespace sky::particle

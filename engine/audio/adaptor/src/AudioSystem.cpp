@@ -139,6 +139,30 @@ namespace sky {
         stopped = true;
     }
 
+    void AudioSystem::StartSimulation()
+    {
+        if (world == nullptr || stopped) {
+            return;
+        }
+        for (const auto &actor : world->GetActors()) {
+            if (auto *component = actor->GetComponent<AudioSourceComponent>(); component != nullptr) {
+                component->OnSimulationStart();
+            }
+        }
+    }
+
+    void AudioSystem::StopSimulation()
+    {
+        if (world != nullptr) {
+            for (const auto &actor : world->GetActors()) {
+                if (auto *component = actor->GetComponent<AudioSourceComponent>(); component != nullptr) {
+                    component->OnSimulationStop();
+                }
+            }
+        }
+        sources.clear();
+    }
+
     void AudioSystem::Tick(float time)
     {
         if (world == nullptr) {
@@ -149,6 +173,7 @@ namespace sky {
 
         for (const auto &actor : world->GetActors()) {
             if (auto *component = actor->GetComponent<AudioSourceComponent>(); component != nullptr) {
+                component->PollClipAsset();
                 component->SyncTransform();
             }
         }

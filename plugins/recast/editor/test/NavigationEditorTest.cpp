@@ -35,6 +35,10 @@ namespace {
             }
             return ComponentPreparation::Ready;
         }
+        ComponentTickFlags GetTickFlags() const override
+        {
+            return ComponentTickFlags::Tick;
+        }
         void Tick(float) override
         {
             ++ticks;

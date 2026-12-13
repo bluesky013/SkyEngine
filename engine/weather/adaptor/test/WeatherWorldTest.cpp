@@ -35,7 +35,11 @@ namespace {
         std::shared_ptr<IWeatherSession> session;
         std::vector<int>                *order    = nullptr;
         uint64_t                         revision = 0;
-        void                             Tick(float) override
+        ComponentTickFlags GetTickFlags() const override
+        {
+            return ComponentTickFlags::All;
+        }
+        void Tick(float) override
         {
             revision = session->AcquireSnapshot()->stamp.revision;
             order->push_back(1);

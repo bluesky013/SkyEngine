@@ -6,6 +6,7 @@
 
 #include <cmath>
 #include <core/type/TypeInfo.h>
+#include <editor/core/property/PropertyUiMetaRegistry.h>
 #include <framework/serialization/PropertyCommon.h>
 #include <framework/serialization/SerializationContext.h>
 #include <limits>
@@ -144,6 +145,17 @@ namespace sky::editor {
         return attrs;
     }
 
+    PropertyAttributes ReadPropertyAttributes(const Uuid &ownerTypeId, std::string_view memberName, const serialize::TypeMemberNode &member)
+    {
+        PropertyAttributes attrs = ReadPropertyAttributes(member);
+        if (ownerTypeId && !memberName.empty()) {
+            if (const PropertyUiMeta *overlay = PropertyUiMetaRegistry::Get()->Find(ownerTypeId, memberName)) {
+                ApplyPropertyUiMeta(attrs, *overlay);
+            }
+        }
+        return attrs;
+    }
+
     bool EditorControl::HasSliderRange() const
     {
         return hasRangeMin && hasRangeMax && std::isfinite(rangeMin) && std::isfinite(rangeMax) && rangeMin < rangeMax &&
@@ -183,7 +195,9 @@ namespace sky::editor {
         }
 
         const serialize::TypeMemberNode *member = descriptor.GetMember();
-        const PropertyAttributes         attrs  = ReadPropertyAttributes(*member);
+        const PropertyAttributes         attrs  = descriptor.IsSequenceElement()
+                                                      ? ReadPropertyAttributes(*member)
+                                                      : ReadPropertyAttributes(descriptor.GetOwnerTypeId(), descriptor.GetName(), *member);
 
         control.readOnly    = attrs.readOnly;
         control.multiline   = attrs.multiline;
@@ -194,8 +208,24 @@ namespace sky::editor {
         control.rangeStep   = attrs.rangeStep;
         control.editorHint  = attrs.editorHint;
         control.assetType   = attrs.assetType;
-        control.label       = attrs.label;
         control.tooltip     = attrs.tooltip;
+        if (!descriptor.IsSequenceElement()) {
+            control.label    = attrs.label;
+            control.order    = attrs.order;
+            control.hasOrder = attrs.hasOrder;
+        }
+
+        if (!descriptor.IsSequenceElement() && descriptor.GetOwnerTypeId()) {
+            if (const MemberAppearance *appearance = GetMemberAppearance(descriptor.GetOwnerTypeId(), descriptor.GetName())) {
+                if (!appearance->label.empty()) {
+                    control.label = appearance->label;
+                }
+                if (appearance->hasOrder) {
+                    control.order    = appearance->order;
+                    control.hasOrder = true;
+                }
+            }
+        }
 
         if (attrs.hasKindOverride) {
             control.kind = attrs.kindOverride;

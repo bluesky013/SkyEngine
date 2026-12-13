@@ -8,6 +8,7 @@
 #include <audio/AudioComponentData.h>
 #include <core/hash/Fnv1a.h>
 #include <framework/asset/AssetManager.h>
+#include <framework/serialization/PropertyCommon.h>
 #include <framework/serialization/SerializationContext.h>
 #include <framework/world/ComponentFactory.h>
 #include <framework/world/WorldSubSystemRegistry.h>
@@ -40,6 +41,7 @@ namespace sky {
 
         context->Register<AudioSourceData>("AudioSourceData")
             .Member<&AudioSourceData::clip>("clip")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<AudioClip>::ASSET_TYPE))
             .Member<&AudioSourceData::volume>("volume")
             .Member<&AudioSourceData::pitch>("pitch")
             .Member<&AudioSourceData::loop>("loop")
@@ -50,11 +52,9 @@ namespace sky {
             .Member<&AudioSourceData::bus>("bus");
         context->Register<AudioListenerData>("AudioListenerData").Member<&AudioListenerData::active>("active");
 
-        const bool source = ComponentFactory::Get()->RegisterPersistentDataType(Uuid::CreateWithSeed(Fnv1a32("AudioSourceComponent")),
-                                                                                TypeInfoObj<AudioSourceData>::Get()->RtInfo());
+        const bool source = ComponentFactory::Get()->RegisterPersistentDataType<AudioSourceData>(kAudioSourceComponentName);
         SKY_ASSERT(source);
-        const bool listener = ComponentFactory::Get()->RegisterPersistentDataType(Uuid::CreateWithSeed(Fnv1a32("AudioListenerComponent")),
-                                                                                  TypeInfoObj<AudioListenerData>::Get()->RtInfo());
+        const bool listener = ComponentFactory::Get()->RegisterPersistentDataType<AudioListenerData>(kAudioListenerComponentName);
         SKY_ASSERT(listener);
         const bool subsystem = WorldSubSystemRegistry::Get().RegisterPersistentSchema(Name("Audio"), {});
         SKY_ASSERT(subsystem);

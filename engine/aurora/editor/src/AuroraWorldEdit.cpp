@@ -54,11 +54,14 @@ namespace sky::aurora::editor {
                 auto *component = owner ? owner->GetComponent<SkeletalMeshComponent>() : nullptr;
                 if (!component || owner->GetIncarnation() != actorIncarnation || component->GetIncarnation() != expected)
                     return false;
-                if (poseOnly)
-                    component->SetPoseMode(value.pose);
-                else
-                    component->SetConfig(value);
-                return true;
+                if (poseOnly) {
+                    auto next = component->GetData();
+                    next.pose = value.pose;
+                    std::string err;
+                    return component->ApplyPersistentData(&next, err, "pose");
+                }
+                std::string err;
+                return component->ApplyPersistentData(&value, err);
             }
             WorldPtr                     world;
             Uuid                         actor, actorIncarnation, expected, worldRuntime;
@@ -72,9 +75,15 @@ namespace sky::aurora::editor {
     {
         using sky::editor::EditorEditState;
         auto       *component = actor.GetComponent<SkeletalMeshComponent>();
-        const auto *type      = component ? GetTypeNode(component->GetTypeId()) : nullptr;
-        if (!component || !type || !property.IsBoundTo(component->GetReflectedObject()) || !type->members.contains("mesh") ||
-            property.GetMember() != &type->members.at("mesh"))
+        const auto *dataNode  = component && component->GetPersistentDataType()
+                                    ? GetTypeNode(component->GetPersistentDataType()->registeredId)
+                                    : nullptr;
+        const auto *compNode  = component ? GetTypeNode(component->GetTypeId()) : nullptr;
+        const bool  matchesData = dataNode && property.IsBoundTo(component->GetPersistentData()) && dataNode->members.contains("mesh") &&
+                                  property.GetMember() == &dataNode->members.at("mesh");
+        const bool  matchesComp = compNode && property.IsBoundTo(component->GetReflectedObject()) && compNode->members.contains("mesh") &&
+                                  property.GetMember() == &compNode->members.at("mesh");
+        if (!component || (!matchesData && !matchesComp))
             return {};
         const auto *mesh = value.GetAsConst<Uuid>();
         if (!mesh || !property.CanEdit() || !actor.GetWorld())
@@ -102,11 +111,17 @@ namespace sky::aurora::editor {
         auto *skeletal = control && control->GetComponentType() == component.GetTypeId() ? actor.GetComponent<SkeletalMeshComponent>() : nullptr;
         if (!skeletal)
             return {};
-        const auto *type = GetTypeNode(component.GetTypeId());
-        if (component.GetActor() || !actor.GetWorld() || !type || !component.GetReflectedObject() || !type->members.contains("skeleton"))
+        const auto *type   = GetTypeNode(component.GetTypeId());
+        void       *target = component.GetReflectedObject();
+        if (!type || !type->members.contains("skeleton")) {
+            const auto *dataType = component.GetPersistentDataType();
+            type                 = dataType ? GetTypeNode(dataType->registeredId) : nullptr;
+            target               = component.GetPersistentData();
+        }
+        if (component.GetActor() || !actor.GetWorld() || !type || !target || !type->members.contains("skeleton"))
             return {EditorEditState::Error, {}, "Animation authoring requires a detached component with a Skeleton UUID"};
         const auto                     &member = type->members.at("skeleton");
-        sky::editor::PropertyDescriptor skeleton(component.GetReflectedObject(), &member, "skeleton", "");
+        sky::editor::PropertyDescriptor skeleton(target, &member, "skeleton", "");
         if (!skeleton.GetType() || skeleton.GetType()->registeredId != TypeInfo<Uuid>::RegisteredId() || !skeleton.CanEdit() ||
             !skeleton.SetValue(Any(skeletal->GetSkeletonUuid())))
             return {EditorEditState::Error, {}, "Animation authoring component has no writable Skeleton UUID"};

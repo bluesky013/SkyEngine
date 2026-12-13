@@ -27,19 +27,36 @@ namespace sky {
 
     void AudioSourceComponent::Reflect(SerializationContext *context)
     {
-        REGISTER_BEGIN(AudioSourceComponent, context)
-        REGISTER_MEMBER(clip, SetClip, GetClip)
-        SET_ASSET_TYPE(std::string_view("AudioClip"))
-        REGISTER_MEMBER(volume, SetVolume, GetVolume)
-        REGISTER_MEMBER(pitch, SetPitch, GetPitch)
-        REGISTER_MEMBER(loop, SetLoop, GetLoop)
-        REGISTER_MEMBER(playOnStart, SetPlayOnStart, GetPlayOnStart)
-        REGISTER_MEMBER(spatialBlend, SetSpatialBlend, GetSpatialBlend)
-        REGISTER_MEMBER(minDistance, SetMinDistance, GetMinDistance)
-        REGISTER_MEMBER(maxDistance, SetMaxDistance, GetMaxDistance)
-        REGISTER_MEMBER(bus, SetBus, GetBus);
-
+        context->Register<AudioSourceComponent>(kAudioSourceComponentName);
         ComponentFactory::Get()->RegisterComponent<AudioSourceComponent>("Audio", {Name(AudioSystem::NAME.data())});
+    }
+
+    void AudioSourceComponent::OnDataChanged(std::string_view fieldName)
+    {
+        ApplySourceParams();
+        if (fieldName.empty() || fieldName == "clip") {
+            LoadClipResource();
+        }
+    }
+
+    ComponentPreparation AudioSourceComponent::PrepareForWorld(World &, std::string &error)
+    {
+        return clipSlot.Prepare(data.clip, error);
+    }
+
+    ComponentPreparation AudioSourceComponent::PollWorldPreparation(std::string &error)
+    {
+        const auto result = clipSlot.Poll(data.clip, error);
+        if (result == ComponentPreparation::Ready && source != nullptr && !clip) {
+            PollClipAsset();
+        }
+        return result;
+    }
+
+    void AudioSourceComponent::CancelPreparation()
+    {
+        clipSlot.Reset();
+        pendingPlayOnLoad = false;
     }
 
     void AudioSourceComponent::SetClip(const Uuid &id)
@@ -132,21 +149,60 @@ namespace sky {
         if (source != nullptr) {
             source->SetClip(nullptr);
         }
-        clip = nullptr;
-        if (!data.clip || system == nullptr || system->GetEngine() == nullptr) {
+        clip              = nullptr;
+        pendingPlayOnLoad = false;
+        if (!data.clip) {
+            clipSlot.Reset();
             return;
         }
-
-        auto asset = AssetManager::Get()->LoadAsset<AudioClip>(data.clip);
-        if (asset == nullptr) {
+        if (system == nullptr || system->GetEngine() == nullptr) {
             return;
         }
+        clipSlot.Request(data.clip);
+        clipSlot.InvalidateApplied();
+        PollClipAsset();
+    }
 
-        asset->BlockUntilLoaded();
-        clip = CreateAudioClipFromAsset(asset);
+    void AudioSourceComponent::PollClipAsset()
+    {
+        if (clip || source == nullptr || system == nullptr || system->GetEngine() == nullptr) {
+            return;
+        }
+        clipSlot.ConsumeIfReady([this](const AudioClipAssetPtr &loaded) {
+            clip = CreateAudioClipFromAsset(loaded);
+            if (clip) {
+                source->SetClip(clip.Get());
+                if (pendingPlayOnLoad && actor != nullptr && actor->GetWorld() != nullptr && actor->GetWorld()->IsSimulating()) {
+                    source->Play();
+                }
+            }
+            pendingPlayOnLoad = false;
+        });
+        if (!clipSlot.HasPending() && !clip) {
+            pendingPlayOnLoad = false;
+        }
+    }
 
-        if (source != nullptr && clip) {
-            source->SetClip(clip.Get());
+    void AudioSourceComponent::OnSimulationStart()
+    {
+        if (!data.playOnStart || source == nullptr) {
+            return;
+        }
+        PollClipAsset();
+        if (data.clip && !clip && clipSlot.HasPending()) {
+            pendingPlayOnLoad = true;
+            return;
+        }
+        if (!source->IsPlaying()) {
+            source->Play();
+        }
+    }
+
+    void AudioSourceComponent::OnSimulationStop()
+    {
+        pendingPlayOnLoad = false;
+        if (source != nullptr) {
+            source->Stop();
         }
     }
 
@@ -191,19 +247,22 @@ namespace sky {
         LoadClipResource();
         SyncTransform();
 
-        if (data.playOnStart) {
-            source->Play();
+        if (actor != nullptr && actor->GetWorld() != nullptr && actor->GetWorld()->IsSimulating()) {
+            OnSimulationStart();
         }
     }
 
     void AudioSourceComponent::OnDetachFromWorld()
     {
         ReleasePlayback();
-        system = nullptr;
+        clipSlot.Reset();
+        pendingPlayOnLoad = false;
+        system            = nullptr;
     }
 
     void AudioSourceComponent::ReleasePlayback()
     {
+        pendingPlayOnLoad = false;
         if (source != nullptr) {
             source->Stop();
             delete source;
@@ -211,11 +270,6 @@ namespace sky {
         }
         clip   = nullptr;
         system = nullptr;
-    }
-
-    void AudioSourceComponent::Tick(float time)
-    {
-        // Transform sync is driven by AudioSystem so every source is updated once per world tick.
     }
 
 } // namespace sky

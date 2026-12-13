@@ -6,6 +6,8 @@
 
 namespace sky::particle {
 
+    inline constexpr std::string_view kParticleComponentName = "ParticleComponent";
+
     struct ParticleComponentData {
         Uuid     effect;
         bool     autoplay       = true;

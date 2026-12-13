@@ -48,9 +48,21 @@ namespace sky::weather {
     void CelestialLightComponent::Reflect(SerializationContext *context)
     {
         context->Register<CelestialLightSettings>("CelestialLightSettings").Member<&CelestialLightSettings::moon>("moon");
-        context->Register<CelestialLightComponent>("WeatherCelestialLightComponent")
-            .Member<&CelestialLightComponent::SetMoon, &CelestialLightComponent::IsMoon>("moon");
+        context->Register<CelestialLightComponent>("WeatherCelestialLightComponent");
         ComponentFactory::Get()->RegisterComponent<CelestialLightComponent>("Weather");
+    }
+    bool CelestialLightComponent::ValidatePersistentData(const void *candidate, std::string &error) const
+    {
+        if (!candidate) {
+            error = "Celestial light data is null";
+            return false;
+        }
+        const auto &next = *static_cast<const CelestialLightSettings *>(candidate);
+        if (attachedWorld && !CelestialLightRegistry::Get()->CanChangeRole(attachedWorld, attachedActor, *this, next.moon)) {
+            error = "World permits one explicitly bound sun and one moon";
+            return false;
+        }
+        return true;
     }
     void CelestialLightComponent::LoadJson(JsonInputArchive &archive)
     {

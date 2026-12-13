@@ -762,12 +762,8 @@ namespace sky {
 
         bool ComponentType(const Uuid &id)
         {
-            if (ComponentFactory::Get()->GetPersistentDataType(id))
-                return true;
-            for (const auto &[group, types] : ComponentFactory::Get()->GetTypes())
-                if (std::any_of(types.begin(), types.end(), [&](const auto &entry) { return entry.typeId == id; }))
-                    return true;
-            return false;
+            const auto *factory = ComponentFactory::Get();
+            return factory->GetPersistentDataType(id) != nullptr || factory->Contains(id);
         }
 
         std::unique_ptr<ComponentBase> CreateComponent(const Uuid &id, std::string &error)

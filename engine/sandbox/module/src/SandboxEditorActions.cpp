@@ -11,10 +11,14 @@
 #include <editor/core/asset/AssetMutationService.h>
 #include <editor/core/asset/EditorAssetCatalog.h>
 #include <editor/core/document/SceneDocumentBackendRegistry.h>
+#include <editor/core/extension/ComponentEditorRegistry.h>
 #include <editor/core/extension/EditorActionRegistry.h>
 #include <framework/asset/AssetDataBase.h>
 #include <framework/platform/PlatformBase.h>
 #include <framework/world/ComponentFactory.h>
+
+#include <algorithm>
+#include <vector>
 
 namespace sky::editor {
     namespace {
@@ -93,20 +97,50 @@ namespace sky::editor {
         actions->Add({.id = "file.quit", .label = "Quit", .menu = EditorMenu::File, .order = 9, .invoke = [this]() { Quit(); }});
         RefreshActorCreationActions();
         RefreshLayerActions();
-        for (const auto &[group, types] : ComponentFactory::Get()->GetTypes()) {
-            for (const auto &component : types) {
-                const auto type = component.typeId;
+        struct ComponentMenuItem {
+            Uuid        type;
+            std::string category;
+            int32_t     order = 0;
+            std::string label;
+            bool        allowAdd    = true;
+            bool        allowRemove = true;
+        };
+        std::vector<ComponentMenuItem> componentItems;
+        auto                          *editorRegistry = ComponentEditorRegistry::Get();
+        for (const auto &[typeId, component] : ComponentFactory::Get()->GetAll()) {
+            const auto       *editorDesc = editorRegistry->Find(typeId);
+            ComponentMenuItem item;
+            item.type        = typeId;
+            item.category    = (editorDesc && !editorDesc->menuCategory.empty()) ? editorDesc->menuCategory : component.defaultGroup;
+            item.order       = editorDesc ? editorDesc->menuOrder : 0;
+            item.label       = (editorDesc && !editorDesc->displayName.empty()) ? editorDesc->displayName : std::string(component.name);
+            item.allowAdd    = editorRegistry->AllowsEditorAdd(typeId);
+            item.allowRemove = editorRegistry->AllowsEditorRemove(typeId);
+            componentItems.push_back(std::move(item));
+        }
+        std::sort(componentItems.begin(), componentItems.end(), [](const ComponentMenuItem &a, const ComponentMenuItem &b) {
+            if (a.category != b.category)
+                return a.category < b.category;
+            if (a.order != b.order)
+                return a.order < b.order;
+            return a.label < b.label;
+        });
+        for (const auto &item : componentItems) {
+            const auto type = item.type;
+            if (item.allowAdd) {
                 actions->Add(
                     {.id      = "scene.component.add." + type.ToString(),
-                     .label   = std::string(component.name),
+                     .label   = item.label,
                      .menu    = EditorMenu::Edit,
                      .submenu = "Add Component",
                      .order   = 29,
                      .enabled = [this, type]() { return playSession.GetState() == PlayState::Editing && worldEditor->CanAddComponent(type); },
                      .invoke  = [this, type]() { worldEditor->RequestAddComponent(type); }});
+            }
+            if (item.allowRemove) {
                 actions->Add(
                     {.id      = "scene.component.remove." + type.ToString(),
-                     .label   = std::string(component.name),
+                     .label   = item.label,
                      .menu    = EditorMenu::Edit,
                      .submenu = "Remove Component",
                      .order   = 29,

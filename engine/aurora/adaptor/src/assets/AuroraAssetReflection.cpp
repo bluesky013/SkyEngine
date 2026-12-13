@@ -10,6 +10,7 @@
 #include <aurora/adaptor/assets/MaterialInstanceAsset.h>
 #include <aurora/adaptor/assets/MaterialReflection.h>
 #include <aurora/adaptor/assets/MeshAsset.h>
+#include <aurora/adaptor/assets/SkeletonAsset.h>
 #include <aurora/adaptor/assets/SkinAsset.h>
 #include <aurora/adaptor/components/AuroraComponentData.h>
 #include <core/hash/Fnv1a.h>
@@ -43,7 +44,7 @@ namespace sky::aurora {
         void RegisterPersistentComponent(const char *name, ComponentFactory::PersistentReferenceCollector collect = nullptr)
         {
             const bool registered =
-                ComponentFactory::Get()->RegisterPersistentDataType(Uuid::CreateWithSeed(Fnv1a32(name)), TypeInfoObj<Data>::Get()->RtInfo(), collect);
+                ComponentFactory::Get()->RegisterPersistentDataType(MakeComponentTypeId(name), TypeInfoObj<Data>::Get()->RtInfo(), collect);
             SKY_ASSERT(registered);
         }
     } // namespace
@@ -183,8 +184,11 @@ namespace sky::aurora {
             .Member<&SceneGiSettings::debug>("debug");
         context->Register<EnvironmentData>("EnvironmentData")
             .Member<&EnvironmentData::diffuseIrradiance>("diffuseIrradiance")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<aurora::Texture>::ASSET_TYPE))
             .Member<&EnvironmentData::specularEnvironment>("specularEnvironment")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<aurora::Texture>::ASSET_TYPE))
             .Member<&EnvironmentData::brdfIntegration>("brdfIntegration")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<aurora::Texture>::ASSET_TYPE))
             .Member<&EnvironmentData::intensity>("intensity")
             .Member<&EnvironmentData::exposure>("exposure")
             .Member<&EnvironmentData::exposureMode>("exposureMode")
@@ -209,19 +213,26 @@ namespace sky::aurora {
             .Enum(SkeletalPoseMode::SameActorAnimation, "SameActorAnimation");
         context->Register<SkeletalMeshComponentData>("SkeletalMeshComponentData")
             .Member<&SkeletalMeshComponentData::mesh>("mesh")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<Mesh>::ASSET_TYPE))
             .Member<&SkeletalMeshComponentData::skin>("skin")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<Skin>::ASSET_TYPE))
             .Member<&SkeletalMeshComponentData::skeleton>("skeleton")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<Skeleton>::ASSET_TYPE))
             .Member<&SkeletalMeshComponentData::material>("material")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<Material>::ASSET_TYPE))
             .Member<&SkeletalMeshComponentData::pose>("pose")
             .Member<&SkeletalMeshComponentData::castShadow>("castShadow")
             .Member<&SkeletalMeshComponentData::receiveShadow>("receiveShadow");
         context->Register<StaticMeshComponentData>("StaticMeshComponentData")
             .Member<&StaticMeshComponentData::mesh>("mesh")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<aurora::Mesh>::ASSET_TYPE))
             .Member<&StaticMeshComponentData::material>("material")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<aurora::Material>::ASSET_TYPE))
             .Member<&StaticMeshComponentData::castShadow>("castShadow")
             .Member<&StaticMeshComponentData::receiveShadow>("receiveShadow");
         context->Register<LodGroupComponentData>("LodGroupComponentData")
             .Member<&LodGroupComponentData::lodGroup>("lodGroup")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<aurora::LodGroup>::ASSET_TYPE))
             .Member<&LodGroupComponentData::castShadow>("castShadow")
             .Member<&LodGroupComponentData::receiveShadow>("receiveShadow");
         context->Register<CameraComponentData>("CameraComponentData")

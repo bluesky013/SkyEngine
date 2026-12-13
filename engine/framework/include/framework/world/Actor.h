@@ -10,8 +10,9 @@
 #include <framework/serialization/SerializationContext.h>
 #include <framework/world/Component.h>
 
-#include <map>
 #include <memory>
+#include <utility>
+#include <vector>
 
 namespace sky {
 
@@ -50,7 +51,9 @@ namespace sky {
             return incarnation;
         }
 
-        using ComponentPtr = std::unique_ptr<ComponentBase>;
+        using ComponentPtr   = std::unique_ptr<ComponentBase>;
+        using ComponentEntry = std::pair<Uuid, ComponentPtr>;
+        using ComponentList  = std::vector<ComponentEntry>;
 
         template <typename T, typename... Args>
         T *AddComponent(Args &&...args)
@@ -78,6 +81,22 @@ namespace sky {
         }
 
         template <typename T>
+        const T *GetComponent() const
+        {
+            static_assert(std::is_base_of_v<ComponentBase, T>);
+            const auto &id = TypeInfoObj<T>::Get()->RtInfo()->registeredId;
+            SKY_ASSERT(static_cast<bool>(id));
+
+            return static_cast<const T *>(GetComponent(id));
+        }
+
+        template <typename T>
+        bool HasComponent() const
+        {
+            return GetComponent<T>() != nullptr;
+        }
+
+        template <typename T>
         bool RemoveComponent()
         {
             static_assert(std::is_base_of_v<ComponentBase, T>);
@@ -87,11 +106,13 @@ namespace sky {
             return RemoveComponent(id);
         }
 
-        ComponentBase *GetComponent(const Uuid &typeId);
-        ComponentBase *AddComponent(const Uuid &typeId);
-        bool           RemoveComponent(const Uuid &typeId);
-        ComponentPtr   DetachComponent(const Uuid &typeId);
-        bool           AttachComponent(ComponentPtr &component);
+        ComponentBase       *GetComponent(const Uuid &typeId);
+        const ComponentBase *GetComponent(const Uuid &typeId) const;
+        bool                 HasComponent(const Uuid &typeId) const;
+        ComponentBase       *AddComponent(const Uuid &typeId);
+        bool                 RemoveComponent(const Uuid &typeId);
+        ComponentPtr         DetachComponent(const Uuid &typeId);
+        bool                 AttachComponent(ComponentPtr &component);
 
         void SaveJson(JsonOutputArchive &archive);
         bool LoadJson(JsonInputArchive &archive, std::string *error = nullptr);
@@ -118,7 +139,7 @@ namespace sky {
             return world;
         }
 
-        const std::map<Uuid, ComponentPtr> &GetComponents() const
+        const ComponentList &GetComponents() const
         {
             return storage;
         }
@@ -134,8 +155,8 @@ namespace sky {
         friend class World;
         bool EmplaceComponent(const Uuid &typeId, ComponentBase *component);
 
-        // Ordered by component type id: deterministic, stable iteration for Tick and serialization.
-        std::map<Uuid, ComponentPtr> storage;
+        // Kept sorted by component type id: deterministic order without tree-node allocations.
+        ComponentList storage;
 
         const Uuid  incarnation = Uuid::Create();
         Uuid        uuid;

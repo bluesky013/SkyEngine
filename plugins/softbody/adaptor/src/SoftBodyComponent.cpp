@@ -520,11 +520,21 @@ namespace sky::softbody {
         state->Present();
         return status = {};
     }
+    bool SoftBodyComponent::ApplyPersistentData(const void *candidate, std::string &error, std::string_view fieldName)
+    {
+        if (!ValidatePersistentData(candidate, error))
+            return false;
+        const auto &next = *static_cast<const SoftBodyComponentData *>(candidate);
+        if (!SetRig(next.rig)) {
+            error = status.message;
+            return false;
+        }
+        NotifyDataChanged(fieldName);
+        return true;
+    }
     void SoftBodyComponent::Reflect(SerializationContext *context)
     {
-        context->Register<SoftBodyComponent>("SoftBodyComponent")
-            .Member<&SoftBodyComponent::SetRig, &SoftBodyComponent::GetRig>("rig")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(std::string(SOFT_BODY_ASSET_TYPE)));
+        context->Register<SoftBodyComponent>("SoftBodyComponent");
         ComponentFactory::Get()->RegisterComponent<SoftBodyComponent>("SoftBody", {Name(phy::PHYSICS_SYSTEM_NAME.data()), Name("Animation")});
     }
 } // namespace sky::softbody

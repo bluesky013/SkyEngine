@@ -964,7 +964,7 @@ TEST(EngineSceneAssets, LegacyIdentitiesAreRepositoryAssetsWithPathsHintsAndDepe
             }
         } scope;
         StaticMeshComponent component;
-        auto               *node = GetTypeNode(TypeInfo<StaticMeshComponent>::RegisteredId());
+        auto               *node = GetTypeNode(component.GetPersistentDataType()->registeredId);
         ASSERT_TRUE(node);
         AssetReflectedWidget widget;
         for (size_t i = 0; i < paths.size(); ++i) {
@@ -982,7 +982,7 @@ TEST(EngineSceneAssets, LegacyIdentitiesAreRepositoryAssetsWithPathsHintsAndDepe
             EXPECT_EQ(item.mount, "Engine");
             EXPECT_FALSE(item.writable);
             PropertyField field;
-            field.descriptor        = PropertyDescriptor(&component, &node->members.at(member), member, "");
+            field.descriptor        = PropertyDescriptor(component.GetPersistentData(), &node->members.at(member), member, "");
             field.control.assetType = mesh ? "AuroraMesh" : "AuroraMaterial";
             std::string hint;
             ASSERT_TRUE(widget.BuildTooltip(field, 1, hint));

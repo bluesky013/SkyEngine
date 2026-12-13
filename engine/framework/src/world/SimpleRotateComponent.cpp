@@ -7,6 +7,7 @@
 #include <framework/world/ComponentFactory.h>
 #include <framework/world/SimpleRotateComponent.h>
 #include <framework/world/TransformComponent.h>
+#include <framework/world/World.h>
 
 #include <cmath>
 
@@ -14,10 +15,11 @@ namespace sky {
 
     void SimpleRotateComponent::Reflect(SerializationContext *context)
     {
-        context->Register<SimpleRotateData>("SimpleRotateData").Member<&SimpleRotateData::speed>("Speed");
+        context->Register<SimpleRotateData>("SimpleRotateData")
+            .Member<&SimpleRotateData::speed>("Speed")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::REPLICATED), Any(true));
 
-        REGISTER_BEGIN(SimpleRotateComponent, context)
-        REGISTER_MEMBER(Speed, SetSpeed, GetSpeed) SET_REPLICATED();
+        context->Register<SimpleRotateComponent>("SimpleRotateComponent");
 
         const bool persistent = ComponentFactory::Get()->RegisterPersistentDataType(
             TypeInfo<SimpleRotateComponent>::RegisteredId(), TypeInfoObj<SimpleRotateData>::Get()->RtInfo(),
@@ -35,6 +37,9 @@ namespace sky {
 
     void SimpleRotateComponent::Tick(float time)
     {
+        if (actor == nullptr || (actor->GetWorld() != nullptr && !actor->GetWorld()->IsSimulating())) {
+            return;
+        }
         angle += time * data.speed;
 
         auto *trans = actor->GetComponent<TransformComponent>();

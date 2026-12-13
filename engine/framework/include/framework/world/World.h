@@ -154,13 +154,22 @@ namespace sky {
         // IWorldSubSystem hook (used to start/stop a runtime world).
         void StartSimulation();
         void StopSimulation();
+        bool IsSimulating() const
+        {
+            return simulating;
+        }
 
     private:
+        friend class Actor;
         World() = default;
+        void RegisterComponentTick(ComponentBase &component);
+        void UnregisterComponentTick(ComponentBase &component);
 
         std::vector<std::unique_ptr<Actor>>                        actors;
         std::unordered_map<Uuid, size_t>                           actorIndex;
         std::unordered_map<Name, std::unique_ptr<IWorldSubSystem>> subSystems;
+        std::vector<ComponentBase *>                               tickComponents;
+        std::vector<ComponentBase *>                               postTickComponents;
 
         Uuid persistID;
         Uuid runtimeId = Uuid::Create();
@@ -168,6 +177,7 @@ namespace sky {
         std::unique_ptr<WorldDesc>      worldDesc;
         bool                            membershipLocked = false;
         bool                            built            = false;
+        bool                            simulating       = false;
         std::string                     lastError;
         std::unique_ptr<WorldStreaming> streaming;
     };

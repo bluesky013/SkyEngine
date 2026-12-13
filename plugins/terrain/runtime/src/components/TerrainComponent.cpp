@@ -9,6 +9,7 @@
 #include <terrain/TerrainSystem.h>
 
 #include <framework/asset/AssetManager.h>
+#include <framework/serialization/PropertyCommon.h>
 #include <framework/serialization/SerializationContext.h>
 #include <framework/world/Actor.h>
 #include <framework/world/ComponentFactory.h>
@@ -49,8 +50,10 @@ namespace sky::terrain {
             .Member<&TerrainComponentData::originY>("originY")
             .Member<&TerrainComponentData::originZ>("originZ")
             .Member<&TerrainComponentData::terrainAsset>("terrainAsset")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<TerrainAsset>::ASSET_TYPE))
             .Member<&TerrainComponentData::source>("source")
             .Member<&TerrainComponentData::material>("material")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(std::string("AuroraMaterial")))
             .Member<&TerrainComponentData::loadRadius>("loadRadius")
             .Member<&TerrainComponentData::unloadRadius>("unloadRadius")
             .Member<&TerrainComponentData::loadBudget>("loadBudget")
@@ -61,6 +64,7 @@ namespace sky::terrain {
     void TerrainComponent::Reflect(SerializationContext *context)
     {
         TerrainComponentData::Reflect(context);
+        context->Register<TerrainComponent>("TerrainComponent");
         ComponentFactory::Get()->RegisterComponent<TerrainComponent>("Terrain");
     }
 
@@ -73,26 +77,27 @@ namespace sky::terrain {
         return static_cast<TerrainSystem *>(world->GetSubSystem(Name(TerrainSystem::NAME.data())));
     }
 
-    void TerrainComponent::OnAttachToWorld()
+    ComponentPreparation TerrainComponent::PrepareForWorld(World &, std::string &error)
+    {
+        return assetSlot.Prepare(data.terrainAsset, error);
+    }
+
+    ComponentPreparation TerrainComponent::PollWorldPreparation(std::string &error)
+    {
+        return assetSlot.Poll(data.terrainAsset, error);
+    }
+
+    void TerrainComponent::CancelPreparation()
+    {
+        assetSlot.Reset();
+    }
+
+    void TerrainComponent::ApplyToSystem(const TerrainAssetData &assetData)
     {
         auto *system = GetSystem();
         if (system == nullptr) {
             return;
         }
-
-        TerrainAssetData assetData;
-        assetData.meta = data.ToMeta();
-        if (data.terrainAsset) {
-            auto asset = AssetManager::Get()->LoadAsset<TerrainAsset>(data.terrainAsset);
-            if (asset != nullptr) {
-                asset->BlockUntilLoaded();
-                assetData = asset->Data();
-            }
-        } else if (data.generationEnabled == 0) {
-            // No cooked asset and no generation: nothing to page from.
-            return;
-        }
-
         system->Setup(assetData);
         system->SetStreamingRadii(data.loadRadius, data.unloadRadius);
         system->SetLoadBudget(data.loadBudget);
@@ -107,6 +112,43 @@ namespace sky::terrain {
             config.layerCount   = data.layerCount;
             system->SetGenerateConfig(config);
             system->SetGenerationEnabled(true);
+        } else {
+            system->SetGenerationEnabled(false);
+        }
+    }
+
+    void TerrainComponent::PollTerrainAsset()
+    {
+        assetSlot.ConsumeIfReady([this](const TerrainAssetPtr &loaded) { ApplyToSystem(loaded->Data()); });
+    }
+
+    void TerrainComponent::OnDataChanged(std::string_view)
+    {
+        assetSlot.InvalidateApplied();
+        if (GetSystem() != nullptr) {
+            OnAttachToWorld();
+        }
+    }
+
+    void TerrainComponent::OnAttachToWorld()
+    {
+        auto *system = GetSystem();
+        if (system == nullptr) {
+            return;
+        }
+
+        assetSlot.InvalidateApplied();
+        if (data.terrainAsset) {
+            assetSlot.Request(data.terrainAsset);
+            PollTerrainAsset();
+        } else if (data.generationEnabled != 0) {
+            assetSlot.Reset();
+            TerrainAssetData assetData;
+            assetData.meta = data.ToMeta();
+            ApplyToSystem(assetData);
+        } else {
+            assetSlot.Reset();
+            return;
         }
 
         Tick(0.f);
@@ -114,6 +156,7 @@ namespace sky::terrain {
 
     void TerrainComponent::OnDetachFromWorld()
     {
+        assetSlot.Reset();
         if (auto *system = GetSystem()) {
             system->SetStreamingEnabled(false);
             system->OnTerrainChanged();
@@ -122,6 +165,7 @@ namespace sky::terrain {
 
     void TerrainComponent::Tick(float time)
     {
+        PollTerrainAsset();
         auto *system = GetSystem();
         if (system == nullptr || actor == nullptr) {
             return;

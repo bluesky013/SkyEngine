@@ -19,25 +19,25 @@ namespace sky::animation::editor {
         const TypeNode *ComponentType(std::string_view name)
         {
             const auto *node = SerializationContext::Get()->FindType(name);
-            if (!node || !node->info)
+            if (!node || !node->info || !ComponentFactory::Get()->Contains(node->info->registeredId))
                 return nullptr;
-            for (const auto &[group, types] : ComponentFactory::Get()->GetTypes())
-                for (const auto &type : types)
-                    if (type.typeId == node->info->registeredId)
-                        return node;
-            return nullptr;
+            return node;
         }
-        bool Set(ComponentBase *component, const TypeNode &type, std::string_view name, const Any &value)
+        bool Set(ComponentBase *component, const TypeNode &, std::string_view name, const Any &value)
         {
-            const auto field = type.members.find(name);
-            return component && field != type.members.end() && field->second.info && value.Info() &&
-                   field->second.info->registeredId == value.Info()->registeredId && field->second.setterFn &&
-                   field->second.setterFn(component, value.Data());
+            return component && component->SetPersistentField(name, value);
         }
         bool SetEnum(ComponentBase *component, const TypeNode &type, std::string_view name, std::string_view entry)
         {
-            const auto field = type.members.find(name);
-            if (field == type.members.end() || !field->second.info || !field->second.info->staticInfo || !field->second.info->staticInfo->isEnum ||
+            const TypeNode *owner = &type;
+            auto            field = owner->members.find(name);
+            if (field == owner->members.end() && component && component->GetPersistentDataType()) {
+                if (const auto *dataNode = GetTypeNode(component->GetPersistentDataType()->registeredId)) {
+                    owner = dataNode;
+                    field = owner->members.find(name);
+                }
+            }
+            if (field == owner->members.end() || !field->second.info || !field->second.info->staticInfo || !field->second.info->staticInfo->isEnum ||
                 field->second.info->staticInfo->size > sizeof(uint64_t))
                 return false;
             const auto *enumeration = GetTypeNode(field->second.info);

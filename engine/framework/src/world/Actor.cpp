@@ -7,7 +7,22 @@
 #include <framework/world/TransformComponent.h>
 #include <framework/world/World.h>
 
+#include <algorithm>
+
 namespace sky {
+    namespace {
+        auto LowerBoundComponent(Actor::ComponentList &storage, const Uuid &typeId)
+        {
+            return std::lower_bound(storage.begin(), storage.end(), typeId,
+                                    [](const Actor::ComponentEntry &entry, const Uuid &id) { return entry.first < id; });
+        }
+
+        auto LowerBoundComponent(const Actor::ComponentList &storage, const Uuid &typeId)
+        {
+            return std::lower_bound(storage.begin(), storage.end(), typeId,
+                                    [](const Actor::ComponentEntry &entry, const Uuid &id) { return entry.first < id; });
+        }
+    } // namespace
 
     Actor::~Actor()
     {
@@ -16,27 +31,44 @@ namespace sky {
 
     ComponentBase *Actor::GetComponent(const Uuid &typeId)
     {
-        auto iter = storage.find(typeId);
-        return iter != storage.end() ? iter->second.get() : nullptr;
+        auto iter = LowerBoundComponent(storage, typeId);
+        return iter != storage.end() && iter->first == typeId ? iter->second.get() : nullptr;
+    }
+
+    const ComponentBase *Actor::GetComponent(const Uuid &typeId) const
+    {
+        auto iter = LowerBoundComponent(storage, typeId);
+        return iter != storage.end() && iter->first == typeId ? iter->second.get() : nullptr;
+    }
+
+    bool Actor::HasComponent(const Uuid &typeId) const
+    {
+        return GetComponent(typeId) != nullptr;
     }
 
     bool Actor::EmplaceComponent(const Uuid &typeId, ComponentBase *component)
     {
-        if (!component || component->GetTypeId() != typeId || storage.contains(typeId))
+        if (!component || component->GetTypeId() != typeId)
+            return false;
+        auto pos = LowerBoundComponent(storage, typeId);
+        if (pos != storage.end() && pos->first == typeId)
             return false;
         component->actor = this;
-        auto res         = storage.emplace(typeId, component);
-        if (!res.second) {
-            return false;
-        }
+        storage.emplace(pos, typeId, component);
 
         lastError.clear();
-        if (world != nullptr && !component->TryAttachToWorld(lastError)) {
-            component->OnDetachFromWorld();
-            component->actor = nullptr;
-            res.first->second.release();
-            storage.erase(res.first);
-            return false;
+        if (world != nullptr) {
+            if (!component->TryAttachToWorld(lastError)) {
+                component->OnDetachFromWorld();
+                component->actor = nullptr;
+                auto found       = LowerBoundComponent(storage, typeId);
+                if (found != storage.end() && found->first == typeId) {
+                    found->second.release();
+                    storage.erase(found);
+                }
+                return false;
+            }
+            world->RegisterComponentTick(*component);
         }
         return true;
     }
@@ -63,8 +95,8 @@ namespace sky {
     Actor::ComponentPtr Actor::DetachComponent(const Uuid &typeId)
     {
         lastError.clear();
-        auto iter = storage.find(typeId);
-        if (iter == storage.end()) {
+        auto iter = LowerBoundComponent(storage, typeId);
+        if (iter == storage.end() || iter->first != typeId) {
             lastError = "Component to remove is not present";
             return {};
         }
@@ -76,6 +108,7 @@ namespace sky {
         }
 
         if (world != nullptr) {
+            world->UnregisterComponentTick(*iter->second);
             iter->second->OnDetachFromWorld();
         }
         auto component = std::move(iter->second);
@@ -86,19 +119,28 @@ namespace sky {
 
     bool Actor::AttachComponent(ComponentPtr &component)
     {
-        if (!component || component->GetActor() || storage.contains(component->GetTypeId()))
+        if (!component || component->GetActor())
+            return false;
+        const Uuid typeId = component->GetTypeId();
+        auto       pos    = LowerBoundComponent(storage, typeId);
+        if (pos != storage.end() && pos->first == typeId)
             return false;
         auto *raw = component.get();
-        storage.emplace(raw->GetTypeId(), std::move(component));
+        storage.emplace(pos, typeId, std::move(component));
         raw->actor = this;
         lastError.clear();
-        if (world && !raw->TryAttachToWorld(lastError)) {
-            raw->OnDetachFromWorld();
-            raw->actor = nullptr;
-            auto found = storage.find(raw->GetTypeId());
-            component  = std::move(found->second);
-            storage.erase(found);
-            return false;
+        if (world) {
+            if (!raw->TryAttachToWorld(lastError)) {
+                raw->OnDetachFromWorld();
+                raw->actor = nullptr;
+                auto found = LowerBoundComponent(storage, typeId);
+                if (found != storage.end() && found->first == typeId) {
+                    component = std::move(found->second);
+                    storage.erase(found);
+                }
+                return false;
+            }
+            world->RegisterComponentTick(*raw);
         }
         return true;
     }
@@ -150,7 +192,7 @@ namespace sky {
 
             archive.Start("data");
             auto component = ComponentFactory::Get()->Create(typeId);
-            if (component && !storage.contains(typeId)) {
+            if (component && !HasComponent(typeId)) {
                 component->LoadJson(archive);
                 if (!archive.GetError().empty()) {
                     if (error)
@@ -207,7 +249,9 @@ namespace sky {
     void Actor::Tick(float time)
     {
         for (auto &[id, component] : storage) {
-            component->Tick(time);
+            if (HasTickFlag(component->GetTickFlags(), ComponentTickFlags::Tick)) {
+                component->Tick(time);
+            }
         }
     }
 
@@ -225,13 +269,16 @@ namespace sky {
         for (auto &[id, component] : storage) {
             if (!component->TryAttachToWorld(lastError)) {
                 component->OnDetachFromWorld();
-                for (auto it = attached.rbegin(); it != attached.rend(); ++it)
+                for (auto it = attached.rbegin(); it != attached.rend(); ++it) {
+                    world->UnregisterComponentTick(**it);
                     (*it)->OnDetachFromWorld();
+                }
                 world = nullptr;
                 if (error)
                     *error = lastError;
                 return false;
             }
+            world->RegisterComponentTick(*component);
             attached.push_back(component.get());
         }
         if (notify)
@@ -241,8 +288,11 @@ namespace sky {
 
     void Actor::PostTick(float time)
     {
-        for (auto &[id, component] : storage)
-            component->PostTick(time);
+        for (auto &[id, component] : storage) {
+            if (HasTickFlag(component->GetTickFlags(), ComponentTickFlags::PostTick)) {
+                component->PostTick(time);
+            }
+        }
     }
 
     void Actor::DetachFromWorld(bool notify)
@@ -254,6 +304,7 @@ namespace sky {
             ActorEvent::BroadCast(this, &IActorEvent::OnDetachFromWorld, world);
 
         for (auto &[id, component] : storage) {
+            world->UnregisterComponentTick(*component);
             component->OnDetachFromWorld();
         }
         world = nullptr;

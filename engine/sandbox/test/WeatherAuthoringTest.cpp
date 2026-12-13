@@ -5,6 +5,7 @@
 
 #include <aurora/adaptor/components/DirectLightComponent.h>
 #include <content/editor/WorldDocument.h>
+#include <editor/core/extension/ComponentEditorRegistry.h>
 #include <editor/widgets/ReflectedFormView.h>
 #include <filesystem>
 #include <weather/adaptor/CelestialLightComponent.h>
@@ -34,6 +35,13 @@ namespace {
                 return found;
         }
         return nullptr;
+    }
+
+    void BindComponent(ReflectedFormView &view, ComponentBase &component)
+    {
+        view.Bind({component.GetPersistentData(), GetTypeNode(component.GetPersistentDataType()->registeredId)});
+        view.Form().SetEditCommandFactory(
+            [&component](const PropertyDescriptor &property, Any value) { return MakePersistentDataEditCommand(component, property, value); });
     }
 
     void Edit(ReflectedFormView &view, const std::string &path, Any value)
@@ -69,19 +77,19 @@ TEST_F(WeatherAuthoring, ReflectedEnvironmentEditsUndoSaveReloadAndPreviewRestar
     const auto        id = actor->GetUuid();
     ReflectedFormView view(nullptr, "Environment");
     view.Commands().Clear();
-    view.Bind({environment, GetTypeNode(TypeInfo<EnvironmentComponent>::RegisteredId())});
+    BindComponent(view, *environment);
     view.SetOnEdited([&] { document.MarkDirty(); });
-    ASSERT_NO_FATAL_FAILURE(Edit(view, "environment.values.physical.steps", Any(uint32_t{32})));
-    ASSERT_NO_FATAL_FAILURE(Edit(view, "environment.values.physical.ambient", Any(0.f)));
-    ASSERT_NO_FATAL_FAILURE(Edit(view, "environment.celestial.enabled", Any(true)));
-    ASSERT_NO_FATAL_FAILURE(Edit(view, "environment.values.clouds.coverage", Any(0.6f)));
+    ASSERT_NO_FATAL_FAILURE(Edit(view, "values.physical.steps", Any(uint32_t{32})));
+    ASSERT_NO_FATAL_FAILURE(Edit(view, "values.physical.ambient", Any(0.f)));
+    ASSERT_NO_FATAL_FAILURE(Edit(view, "celestial.enabled", Any(true)));
+    ASSERT_NO_FATAL_FAILURE(Edit(view, "values.clouds.coverage", Any(0.6f)));
     EXPECT_FLOAT_EQ(environment->GetSettings().values.clouds.coverage, 0.6f);
     ASSERT_TRUE(view.Commands().Undo());
     EXPECT_FLOAT_EQ(environment->GetSettings().values.clouds.coverage, 0.f);
     ASSERT_TRUE(view.Commands().Redo());
     EXPECT_FLOAT_EQ(environment->GetSettings().values.clouds.coverage, 0.6f);
-    ASSERT_NO_FATAL_FAILURE(Edit(view, "environment.values.fog.extinction", Any(0.0005f)));
-    ASSERT_NO_FATAL_FAILURE(Edit(view, "environment.celestial.hour", Any(17.5f)));
+    ASSERT_NO_FATAL_FAILURE(Edit(view, "values.fog.extinction", Any(0.0005f)));
+    ASSERT_NO_FATAL_FAILURE(Edit(view, "celestial.hour", Any(17.5f)));
     EXPECT_TRUE(document.IsDirty());
     ASSERT_TRUE(document.Save());
     view.Unbind();
@@ -153,7 +161,7 @@ TEST_F(WeatherAuthoring, InvalidEnvironmentEditsPreserveLiveFrameAndHistory)
 
     ReflectedFormView view(nullptr, "Environment");
     view.Commands().Clear();
-    view.Bind({environment, GetTypeNode(TypeInfo<EnvironmentComponent>::RegisteredId())});
+    BindComponent(view, *environment);
     uint32_t edits = 0;
     view.SetOnEdited([&] {
         ++edits;
@@ -162,7 +170,7 @@ TEST_F(WeatherAuthoring, InvalidEnvironmentEditsPreserveLiveFrameAndHistory)
     const bool                wasDirty = document.IsDirty();
     EnvironmentFrameEvaluator evaluator;
     const auto                reject = [&](uint32_t steps) {
-        auto *field = FindField(view.Form().GetSections().front().fields, "environment.values.physical.steps");
+        auto *field = FindField(view.Form().GetSections().front().fields, "values.physical.steps");
         ASSERT_NE(field, nullptr);
         EXPECT_FALSE(view.Form().Edit(*field, Any(steps), view.Commands()));
         const auto evaluated = evaluator.Evaluate(document.GetWorld()->GetRuntimeId(), 0);
@@ -183,14 +191,14 @@ TEST_F(WeatherAuthoring, InvalidEnvironmentEditsPreserveLiveFrameAndHistory)
     EXPECT_EQ(document.IsDirty(), wasDirty);
     EXPECT_FALSE(view.Commands().CanUndo());
 
-    auto *lightSteps = FindField(view.Form().GetSections().front().fields, "environment.values.physical.lightSteps");
+    auto *lightSteps = FindField(view.Form().GetSections().front().fields, "values.physical.lightSteps");
     ASSERT_NE(lightSteps, nullptr);
     ASSERT_TRUE(view.Form().Edit(*lightSteps, Any(uint32_t{8}), view.Commands()));
     EXPECT_EQ(environment->GetSettings().values.physical.steps, 32u);
     EXPECT_EQ(environment->GetSettings().values.physical.lightSteps, 8u);
 
     for (const uint32_t steps : {0u, 8u, 96u}) {
-        ASSERT_NO_FATAL_FAILURE(Edit(view, "environment.values.physical.steps", Any(steps)));
+        ASSERT_NO_FATAL_FAILURE(Edit(view, "values.physical.steps", Any(steps)));
         EXPECT_EQ(environment->GetSettings().values.physical.steps, steps);
     }
     ASSERT_TRUE(view.Commands().Undo());
@@ -223,7 +231,7 @@ TEST_F(WeatherAuthoring, ConflictingCelestialRoleEditPreservesValueDirtyStateAnd
 
     ReflectedFormView view(nullptr, "Moon");
     view.Commands().Clear();
-    view.Bind({moon, GetTypeNode(TypeInfo<CelestialLightComponent>::RegisteredId())});
+    BindComponent(view, *moon);
     uint32_t edits = 0;
     view.SetOnEdited([&] {
         ++edits;
@@ -253,7 +261,7 @@ TEST_F(WeatherAuthoring, UnoccupiedCelestialRoleEditSupportsUndoAndRedo)
 
     ReflectedFormView view(nullptr, "Celestial Light");
     view.Commands().Clear();
-    view.Bind({role, GetTypeNode(TypeInfo<CelestialLightComponent>::RegisteredId())});
+    BindComponent(view, *role);
     uint32_t edits = 0;
     view.SetOnEdited([&] {
         ++edits;

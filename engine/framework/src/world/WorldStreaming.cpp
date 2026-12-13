@@ -1,4 +1,5 @@
 #include <core/archive/MemoryStreamArchive.h>
+#include <framework/world/ComponentFactory.h>
 #include <framework/world/TransformComponent.h>
 #include <framework/world/World.h>
 #include <framework/world/WorldStreaming.h>
@@ -6,6 +7,49 @@
 #include <algorithm>
 
 namespace sky {
+    namespace {
+        bool CloneActorDefinition(const Actor &source, std::unique_ptr<Actor> &out, std::string &error)
+        {
+            auto actor = std::make_unique<Actor>(source.GetUuid());
+            actor->SetName(source.GetName());
+            for (const auto &[typeId, srcComp] : source.GetComponents()) {
+                auto dstComp = ComponentFactory::Get()->Create(typeId);
+                if (!dstComp) {
+                    error = "Unknown component type: " + typeId.ToString();
+                    return false;
+                }
+                const auto *srcType = srcComp->GetPersistentDataType();
+                const auto *dstType = dstComp->GetPersistentDataType();
+                if (srcType && srcType == dstType && srcComp->GetPersistentData() && dstComp->GetPersistentData()) {
+                    if (!CopyPersistentDataValue(srcType, srcComp->GetPersistentData(), dstComp->GetPersistentData())) {
+                        error = "Failed to copy component persistent data: " + typeId.ToString();
+                        return false;
+                    }
+                } else {
+                    OMemoryArchive memory;
+                    {
+                        JsonOutputArchive output(memory);
+                        srcComp->SaveJson(output);
+                    }
+                    IMemoryArchive   stream(memory.Data(), memory.Size());
+                    JsonInputArchive input(stream);
+                    dstComp->LoadJson(input);
+                    if (!input.GetError().empty()) {
+                        error = input.GetError();
+                        return false;
+                    }
+                }
+                auto *attached = dstComp.get();
+                if (!actor->AttachComponent(dstComp)) {
+                    error = "Failed to attach cloned component: " + typeId.ToString();
+                    return false;
+                }
+                attached->OnSerialized();
+            }
+            out = std::move(actor);
+            return true;
+        }
+    } // namespace
     WorldStreaming::~WorldStreaming()
     {
         for (auto &[id, cell] : cells)
@@ -99,16 +143,8 @@ namespace sky {
             cell.state     = WorldCellState::Preparing;
             const auto end = std::min(cell.definitions.size(), cell.preparing.size() + 8);
             for (size_t index = cell.preparing.size(); index < end; ++index) {
-                const auto    &source = cell.definitions[index];
-                OMemoryArchive memory;
-                {
-                    JsonOutputArchive output(memory);
-                    source->SaveJson(output);
-                }
-                IMemoryArchive   stream(memory.Data(), memory.Size());
-                JsonInputArchive input(stream);
-                auto             actor = std::make_unique<Actor>();
-                if (!actor->LoadJson(input, &cell.error))
+                std::unique_ptr<Actor> actor;
+                if (!CloneActorDefinition(*cell.definitions[index], actor, cell.error))
                     return false;
                 cell.preparing.push_back(std::move(actor));
             }

@@ -10,7 +10,12 @@
 
 namespace sky::editor {
 
-    PropertyDescriptor::PropertyDescriptor(void *object, const serialize::TypeMemberNode *member, std::string name, std::string category)
+    PropertyDescriptor::PropertyDescriptor(void                            *object,
+                                           const serialize::TypeMemberNode *member,
+                                           std::string                      name,
+                                           std::string                      category,
+                                           Uuid                             ownerTypeId,
+                                           Uuid                             componentTypeId)
         : object(object)
         , member(member)
         , type(member != nullptr ? member->info : nullptr)
@@ -18,6 +23,8 @@ namespace sky::editor {
         , name(std::move(name))
         , displayName(this->name)
         , category(std::move(category))
+        , ownerTypeId(ownerTypeId)
+        , componentTypeId(componentTypeId)
     {
         displayName = this->name;
     }

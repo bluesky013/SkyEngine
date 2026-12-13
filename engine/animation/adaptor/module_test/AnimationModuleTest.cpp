@@ -416,7 +416,11 @@ TEST(AnimationModules, RealProvidersUnregisterAndRequestsOutliveModuleManager)
     ASSERT_NE(meshComponent, nullptr);
     ASSERT_NE(previewActor->GetComponent(animationType->info->registeredId), nullptr);
     {
-        const auto configuredSkin = PropertyDescriptor(meshComponent, &meshType->members.at("skin"), "skin", {}).GetValue();
+        const auto *dataType = meshComponent->GetPersistentDataType();
+        ASSERT_NE(dataType, nullptr);
+        const auto *dataNode = GetTypeNode(dataType->registeredId);
+        ASSERT_NE(dataNode, nullptr);
+        const auto configuredSkin = PropertyDescriptor(meshComponent->GetPersistentData(), &dataNode->members.at("skin"), "skin", {}).GetValue();
         ASSERT_NE(configuredSkin.GetAsConst<Uuid>(), nullptr);
         EXPECT_EQ(*configuredSkin.GetAsConst<Uuid>(), skin);
     }

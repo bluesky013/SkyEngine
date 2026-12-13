@@ -1,5 +1,4 @@
 #include <animation/world/AnimationComponent.h>
-#include <framework/serialization/PropertyCommon.h>
 #include <framework/world/ComponentFactory.h>
 
 namespace sky::animation {
@@ -43,20 +42,7 @@ namespace sky::animation {
 
     void AnimationComponent::Reflect(SerializationContext *context)
     {
-        context->Register<AnimationComponent>("AnimationComponent")
-            .Member<&AnimationComponent::SetParameters, &AnimationComponent::GetParameters>("parameters")
-            .Member<&AnimationComponent::SetMode, &AnimationComponent::GetMode>("mode")
-            .Member<&AnimationComponent::SetSkeleton, &AnimationComponent::GetSkeleton>("skeleton")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(std::string("AuroraSkeleton")))
-            .Member<&AnimationComponent::SetClip, &AnimationComponent::GetClip>("clip")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(std::string("AnimationClip")))
-            .Member<&AnimationComponent::SetGraph, &AnimationComponent::GetGraph>("graph")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(std::string("AnimationGraph")))
-            .Member<&AnimationComponent::SetAutoplay, &AnimationComponent::GetAutoplay>("autoplay")
-            .Member<&AnimationComponent::SetLoop, &AnimationComponent::GetLoop>("loop")
-            .Member<&AnimationComponent::SetPlayRate, &AnimationComponent::GetPlayRate>("playRate")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MIN), Any(0.f))
-            .Member<&AnimationComponent::SetRootPolicy, &AnimationComponent::GetRootPolicy>("rootPolicy");
+        context->Register<AnimationComponent>(kAnimationComponentName);
         ComponentFactory::Get()->RegisterComponent<AnimationComponent>("Animation", {Name("Animation")});
     }
 } // namespace sky::animation

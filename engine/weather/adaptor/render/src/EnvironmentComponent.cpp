@@ -33,8 +33,7 @@ namespace sky::weather {
     }
     void EnvironmentComponent::Reflect(SerializationContext *context)
     {
-        context->Register<EnvironmentComponent>("WeatherEnvironmentComponent")
-            .Member<&EnvironmentComponent::SetSettings, &EnvironmentComponent::GetSettings>("environment");
+        context->Register<EnvironmentComponent>("WeatherEnvironmentComponent");
         ComponentFactory::Get()->RegisterComponent<EnvironmentComponent>("Weather", {}, [](const void *value, std::string &error) {
             if (const auto invalid = ValidateEnvironment(*static_cast<const EnvironmentSettings *>(value))) {
                 error = *invalid;

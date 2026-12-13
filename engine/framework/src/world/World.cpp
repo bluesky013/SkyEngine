@@ -29,6 +29,9 @@ namespace sky {
         }
         actors.clear();
         actorIndex.clear();
+        tickComponents.clear();
+        postTickComponents.clear();
+        simulating = false;
 
         for (auto &sub : subSystems) {
             sub.second->OnDetachFromWorld(*this);
@@ -178,8 +181,8 @@ namespace sky {
         }
         {
             SKY_PROFILE_NAME("Actors Tick")
-            for (auto &actor : actors) {
-                actor->Tick(time);
+            for (auto *component : tickComponents) {
+                component->Tick(time);
             }
         }
 
@@ -189,8 +192,12 @@ namespace sky {
                 sys.second->Tick(time);
             }
         }
-        for (auto &actor : actors)
-            actor->PostTick(time);
+        {
+            SKY_PROFILE_NAME("Actors PostTick")
+            for (auto *component : postTickComponents) {
+                component->PostTick(time);
+            }
+        }
     }
 
     Actor *World::CreateActor(const char *name, bool withTrans)
@@ -288,12 +295,15 @@ namespace sky {
             return;
         }
         streaming.reset();
-        runtimeId = Uuid::Create();
+        simulating = false;
+        runtimeId  = Uuid::Create();
         for (auto &actor : actors) {
             actor->DetachFromWorld();
         }
         actors.clear();
         actorIndex.clear();
+        tickComponents.clear();
+        postTickComponents.clear();
         for (auto &sub : subSystems) {
             sub.second->OnWorldReset(*this);
         }
@@ -441,8 +451,31 @@ namespace sky {
         return true;
     }
 
+    void World::RegisterComponentTick(ComponentBase &component)
+    {
+        const auto flags = component.GetTickFlags();
+        if (HasTickFlag(flags, ComponentTickFlags::Tick)) {
+            tickComponents.push_back(&component);
+        }
+        if (HasTickFlag(flags, ComponentTickFlags::PostTick)) {
+            postTickComponents.push_back(&component);
+        }
+    }
+
+    void World::UnregisterComponentTick(ComponentBase &component)
+    {
+        const auto flags = component.GetTickFlags();
+        if (HasTickFlag(flags, ComponentTickFlags::Tick)) {
+            std::erase(tickComponents, &component);
+        }
+        if (HasTickFlag(flags, ComponentTickFlags::PostTick)) {
+            std::erase(postTickComponents, &component);
+        }
+    }
+
     void World::StartSimulation()
     {
+        simulating = true;
         for (auto &sub : subSystems) {
             sub.second->StartSimulation();
         }
@@ -450,6 +483,7 @@ namespace sky {
 
     void World::StopSimulation()
     {
+        simulating = false;
         for (auto &sub : subSystems) {
             sub.second->StopSimulation();
         }

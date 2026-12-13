@@ -341,7 +341,7 @@ TEST_F(WorldSkinDefaultsTest, MeshSelectionIsOneUndoableExplicitBindingAndAmbigu
     auto         *actor     = document.GetWorld()->CreateActor("Character");
     auto         *component = actor->AddComponent<aurora::SkeletalMeshComponent>();
     const auto    id        = actor->GetUuid();
-    PropertyModel model(PropertyObject{component->GetReflectedObject(), GetTypeNode(component->GetTypeId())});
+    PropertyModel model(PropertyObject{component->GetPersistentData(), GetTypeNode(component->GetPersistentDataType()->registeredId)});
     const auto   &fields = model.GetDescriptors();
     const auto    mesh   = std::find_if(fields.begin(), fields.end(), [](const auto &field) { return field.GetName() == "mesh"; });
     ASSERT_NE(mesh, fields.end());
@@ -467,7 +467,7 @@ TEST_F(RepositoryCreationTest, ActorHierarchyAndGroupedInspectorKeepSelectionAnd
     EXPECT_EQ(rows[2].id, other->GetUuid());
     EXPECT_EQ(rows[2].depth, 0u);
     ASSERT_EQ(editor.Resolve(parentId).size(), 2u);
-    EXPECT_EQ(editor.Resolve(parentId).front().type, GetTypeNode(TypeInfo<TransformComponent>::RegisteredId()));
+    EXPECT_EQ(editor.Resolve(parentId).front().ownerTypeId, TypeInfo<TransformComponent>::RegisteredId());
     EXPECT_TRUE(editor.Resolve(plane->uuid).empty());
     {
         ReflectedInspectorPanel inspector(nullptr, &editor, &selection, "Inspector");
@@ -517,7 +517,7 @@ TEST(WorldEditorState, EnvironmentReflectedEditUndoAndReopenPreserveInputs)
     const auto id        = actor->GetUuid();
     auto      *component = actor->GetComponent<aurora::EnvironmentComponent>();
     ASSERT_TRUE(component);
-    PropertyModel model(PropertyObject{component->GetReflectedObject(), GetTypeNode(component->GetTypeId())});
+    PropertyModel model(PropertyObject{component->GetPersistentData(), GetTypeNode(component->GetPersistentDataType()->registeredId)});
     const auto   &descriptors = model.GetDescriptors();
     const auto    edit        = [&](const char *name, Any value) {
         const auto found = std::find_if(descriptors.begin(), descriptors.end(), [&](const auto &field) { return field.GetName() == name; });
@@ -699,7 +699,7 @@ TEST_F(WorldSkinDefaultsTest, FailedPreparationAndConflictingOwnersDoNotFallback
     editor.Bind(&document);
     auto         *actor    = document.GetWorld()->CreateActor("Skeletal");
     auto         *skeletal = actor->AddComponent<aurora::SkeletalMeshComponent>();
-    PropertyModel model(PropertyObject{skeletal->GetReflectedObject(), GetTypeNode(skeletal->GetTypeId())});
+    PropertyModel model(PropertyObject{skeletal->GetPersistentData(), GetTypeNode(skeletal->GetPersistentDataType()->registeredId)});
     const auto   &fields = model.GetDescriptors();
     const auto    mesh   = std::ranges::find_if(fields, [](const auto &field) { return field.GetName() == "mesh"; });
     ASSERT_NE(mesh, fields.end());
@@ -730,7 +730,7 @@ TEST_F(WorldSkinDefaultsTest, UnregisteredExtensionLeavesGenericEditingAndComman
     auto         *actor    = document.GetWorld()->CreateActor("Skeletal");
     auto         *skeletal = actor->AddComponent<aurora::SkeletalMeshComponent>();
     const auto    id       = actor->GetUuid();
-    PropertyModel model(PropertyObject{skeletal->GetReflectedObject(), GetTypeNode(skeletal->GetTypeId())});
+    PropertyModel model(PropertyObject{skeletal->GetPersistentData(), GetTypeNode(skeletal->GetPersistentDataType()->registeredId)});
     const auto   &fields = model.GetDescriptors();
     const auto    mesh   = std::ranges::find_if(fields, [](const auto &field) { return field.GetName() == "mesh"; });
     ASSERT_NE(mesh, fields.end());
