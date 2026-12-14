@@ -56,6 +56,7 @@ namespace sky::net {
     struct AsioControlServer::Impl {
         ControlPlaneService                     &service;
         asio::io_context                         io;
+        asio::steady_timer                       pollTimer{io};
         std::unique_ptr<asio::ip::tcp::acceptor> acceptor;
         NetworkAddress                           boundAddress;
         bool                                     running = false;
@@ -189,7 +190,7 @@ namespace sky::net {
             return 0;
         }
         impl->io.restart();
-        return static_cast<uint32_t>(asio_detail::RunIoWithTimeoutNoThrow(impl->io, waitMs));
+        return static_cast<uint32_t>(asio_detail::RunIoWithTimeoutNoThrow(impl->io, impl->pollTimer, waitMs));
     }
 
     void AsioControlServer::Stop()

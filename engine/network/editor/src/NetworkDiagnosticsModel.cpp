@@ -6,6 +6,7 @@
 
 #include <network/NetworkHost.h>
 #include <network/prediction/PredictionHost.h>
+#include <network/world/NetworkRpcHost.h>
 
 #include <framework/serialization/PropertyCommon.h>
 #include <framework/serialization/SerializationContext.h>
@@ -100,7 +101,8 @@ namespace sky::net::editor {
     }
 
     void NetworkDiagnosticsModel::SampleFrom(const NetworkHost &host, double deltaSeconds, double replTickMs,
-                                             uint32_t replicatedEntities, const PredictionHost *prediction)
+                                             uint32_t replicatedEntities, const PredictionHost *prediction,
+                                             const NetworkRpcHost *rpc)
     {
         if (!config.autoSampleEnabled) {
             return;
@@ -121,6 +123,9 @@ namespace sky::net::editor {
         sample.poolMisses         = stats.poolMisses;
         sample.replTickMs         = replTickMs;
         sample.replicatedEntities = replicatedEntities;
+        for (uint32_t l = 0; l < stats.laneCount; ++l) {
+            sample.maxLaneQueueDepth = std::max(sample.maxLaneQueueDepth, stats.lanes[l].queuedInbound);
+        }
 
         const uint64_t poolTotal = stats.poolHits + stats.poolMisses;
         sample.poolHitRatio = poolTotal > 0u ? static_cast<double>(stats.poolHits) / static_cast<double>(poolTotal) : 0.0;
@@ -139,6 +144,12 @@ namespace sky::net::editor {
             const PredictionStats &predStats = prediction->GetStats();
             sample.predictionReconciliations = predStats.reconciliations;
             sample.predictionSnaps           = predStats.snapCorrections;
+        }
+        if (rpc != nullptr) {
+            const NetworkRpcStats &rpcStats = rpc->GetStats();
+            sample.rpcSent     = rpcStats.sent;
+            sample.rpcReceived = rpcStats.received;
+            sample.rpcRejected = rpcStats.rejected;
         }
 
         PushSample(sample);
@@ -195,15 +206,49 @@ namespace sky::net::editor {
         return NetworkHealthLevel::Healthy;
     }
 
+    std::vector<double> NetworkDiagnosticsModel::GetRttSeries() const
+    {
+        std::vector<double> series;
+        series.reserve(history.size());
+        for (const auto &s : history) {
+            series.push_back(static_cast<double>(s.rttMs));
+        }
+        return series;
+    }
+
+    std::vector<double> NetworkDiagnosticsModel::GetThroughputOutSeries() const
+    {
+        std::vector<double> series;
+        series.reserve(history.size());
+        for (const auto &s : history) {
+            series.push_back(s.bytesOutPerSec);
+        }
+        return series;
+    }
+
+    std::vector<double> NetworkDiagnosticsModel::GetReplTickMsSeries() const
+    {
+        std::vector<double> series;
+        series.reserve(history.size());
+        for (const auto &s : history) {
+            series.push_back(s.replTickMs);
+        }
+        return series;
+    }
+
     std::string NetworkDiagnosticsModel::FormatSummaryText() const
     {
-        char buf[512] = {};
+        char buf[640] = {};
         std::snprintf(buf, sizeof(buf),
-                      "Health=%s Lifecycle=%s Conns=%u Lanes=%u RTT=%ums(avg %.1f) "
-                      "In=%.1fB/s Out=%.1fB/s PoolHit=%.1f%% Repl=%.2fms(%u) Drops=%llu ProtoErr=%llu",
+                      "Health=%s Lifecycle=%s Conns=%u Lanes=%u(maxQ=%u) RTT=%ums(avg %.1f) "
+                      "In=%.1fB/s Out=%.1fB/s PoolHit=%.1f%% Repl=%.2fms(%u) RPC=%llu/%llu(rej=%llu) "
+                      "Drops=%llu ProtoErr=%llu",
                       HealthToString(HealthLevel()), LifecycleToString(latest.lifecycle), latest.activeConnections,
-                      latest.laneCount, latest.rttMs, smoothedRttMs, smoothedBytesInPerSec, smoothedBytesOutPerSec,
-                      latest.poolHitRatio * 100.0, latest.replTickMs, latest.replicatedEntities,
+                      latest.laneCount, latest.maxLaneQueueDepth, latest.rttMs, smoothedRttMs, smoothedBytesInPerSec,
+                      smoothedBytesOutPerSec, latest.poolHitRatio * 100.0, latest.replTickMs,
+                      latest.replicatedEntities, static_cast<unsigned long long>(latest.rpcSent),
+                      static_cast<unsigned long long>(latest.rpcReceived),
+                      static_cast<unsigned long long>(latest.rpcRejected),
                       static_cast<unsigned long long>(latest.messagesDropped),
                       static_cast<unsigned long long>(latest.protocolErrors));
         return std::string(buf);

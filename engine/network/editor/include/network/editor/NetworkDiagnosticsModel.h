@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <deque>
 #include <string>
+#include <vector>
 
 namespace sky {
     class SerializationContext;
@@ -17,6 +18,7 @@ namespace sky {
 
 namespace sky::net {
     class NetworkHost;
+    class NetworkRpcHost;
     class PredictionHost;
 } // namespace sky::net
 
@@ -62,6 +64,10 @@ namespace sky::net::editor {
         uint32_t         replicatedEntities        = 0;
         uint64_t         predictionReconciliations = 0;
         uint64_t         predictionSnaps           = 0;
+        uint64_t         rpcSent                   = 0;
+        uint64_t         rpcReceived               = 0;
+        uint64_t         rpcRejected               = 0;
+        uint32_t         maxLaneQueueDepth         = 0;
     };
 
     // Toolkit-independent rolling diagnostics model for real-time network monitoring in Sandbox/EditorCore.
@@ -70,7 +76,8 @@ namespace sky::net::editor {
         explicit NetworkDiagnosticsModel(const NetworkDiagnosticsConfig &cfg = {});
 
         void SampleFrom(const NetworkHost &host, double deltaSeconds, double replTickMs = 0.0,
-                        uint32_t replicatedEntities = 0, const PredictionHost *prediction = nullptr);
+                        uint32_t replicatedEntities = 0, const PredictionHost *prediction = nullptr,
+                        const NetworkRpcHost *rpc = nullptr);
         void PushSample(const NetworkDiagnosticsSample &sample);
         void Reset();
 
@@ -87,6 +94,11 @@ namespace sky::net::editor {
         double             SmoothedBytesInPerSec() const { return smoothedBytesInPerSec; }
         double             SmoothedBytesOutPerSec() const { return smoothedBytesOutPerSec; }
         NetworkHealthLevel HealthLevel() const;
+
+        // Time-series helpers for Sandbox chart widgets.
+        std::vector<double> GetRttSeries() const;
+        std::vector<double> GetThroughputOutSeries() const;
+        std::vector<double> GetReplTickMsSeries() const;
 
         std::string FormatSummaryText() const;
 

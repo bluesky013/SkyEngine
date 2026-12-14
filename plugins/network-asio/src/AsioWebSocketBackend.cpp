@@ -144,43 +144,79 @@ namespace sky::net {
     struct AsioWebSocketBackend::Impl {
         using PendingEvent = asio_detail::PendingNetEvent;
 
+        struct LaneWorker {
+            asio::io_context         io;
+            asio::steady_timer       pollTimer{io};
+            std::mutex               eventMutex;
+            std::deque<PendingEvent> events;
+            std::atomic<bool>        wakeupPending{false};
+        };
+
         struct ConnRecord;
         using ListenerImpl = asio_detail::TcpListenerImpl<Impl, ConnRecord>;
 
         AsioWebSocketConfig                      config;
         NetworkBackendCaps                       caps;
-        asio::io_context                         io;
+        std::vector<std::unique_ptr<LaneWorker>> laneWorkers;
         std::unique_ptr<asio::ssl::context>      serverSsl;
         std::unique_ptr<asio::ssl::context>      clientSsl;
         std::unique_ptr<asio::ip::tcp::acceptor> acceptor;
         std::unique_ptr<ListenerImpl>            listener;
         uint32_t                                 maxConnections = DEFAULT_MAX_CONNS;
-        uint64_t                                 nextIndex      = 1;
-        std::atomic<bool>                        wakeupPending{false};
-        bool                                     shuttingDown   = false;
+        std::atomic<uint64_t>                    nextIndex{1};
+        std::atomic<bool>                        shuttingDown{false};
         mutable std::mutex                       connectionsMutex;
         std::unordered_map<uint64_t, std::shared_ptr<ConnRecord>> connections;
-        std::deque<PendingEvent>                 events;
 
         explicit Impl(const AsioWebSocketConfig &cfg) : config(cfg)
         {
-            caps.reliable                     = true;
-            caps.unreliable                   = false;
-            caps.ordered                      = true;
-            caps.encryption                   = cfg.tls.enabled;
-            caps.client                       = true;
-            caps.server                       = true;
-            caps.peerToPeer                   = false;
-            caps.realSendSequence             = false;
-            caps.defaultMode                  = DeliveryMode::ReliableOrdered;
-            caps.threading.supportsCallerPump = true;
-            caps.threading.supportsHostThread = true;
-            caps.threading.backendOwnsThreads = false;
-            caps.threading.threadSafeSend     = false;
-            caps.threading.wakeupSupport      = true;
-            caps.maxChannels                  = 1;
-            caps.maxPayload                   = cfg.maxPayload > 0 ? cfg.maxPayload : 16384u;
-            caps.mtu                          = 1500;
+            const uint32_t reqLanes  = cfg.ioLaneCount > 1u ? cfg.ioLaneCount : cfg.tls.ioLaneCount;
+            const uint32_t laneCount = std::clamp<uint32_t>(reqLanes, 1u, 16u);
+            laneWorkers.reserve(laneCount);
+            for (uint32_t i = 0; i < laneCount; ++i) {
+                laneWorkers.push_back(std::make_unique<LaneWorker>());
+            }
+
+            caps.reliable                      = true;
+            caps.unreliable                    = false;
+            caps.ordered                       = true;
+            caps.encryption                    = cfg.tls.enabled;
+            caps.client                        = true;
+            caps.server                        = true;
+            caps.peerToPeer                    = false;
+            caps.realSendSequence              = false;
+            caps.defaultMode                   = DeliveryMode::ReliableOrdered;
+            caps.threading.supportsCallerPump  = true;
+            caps.threading.supportsHostThread  = true;
+            caps.threading.backendOwnsThreads  = false;
+            caps.threading.threadSafeSend      = false;
+            caps.threading.wakeupSupport       = true;
+            caps.threading.supportsPerLanePump = laneCount > 1u;
+            caps.threading.ioThreadCount       = laneCount;
+            caps.maxChannels                   = 1;
+            caps.maxPayload                    = cfg.maxPayload > 0 ? cfg.maxPayload : 16384u;
+            caps.mtu                           = 1500;
+        }
+
+        uint32_t LaneForId(ConnectionId id) const
+        {
+            return laneWorkers.size() > 1u ? static_cast<uint32_t>(ConnectionIdHash{}(id) % laneWorkers.size()) : 0u;
+        }
+
+        void PushLaneEvent(uint32_t laneIndex, PendingEvent &&ev)
+        {
+            LaneWorker &worker = *laneWorkers[laneIndex];
+            std::lock_guard<std::mutex> lock(worker.eventMutex);
+            worker.events.push_back(std::move(ev));
+        }
+
+        void WakeupLaneInternal(uint32_t laneIndex)
+        {
+            if (laneIndex >= laneWorkers.size()) {
+                return;
+            }
+            laneWorkers[laneIndex]->wakeupPending.store(true);
+            asio::post(laneWorkers[laneIndex]->io, []() {});
         }
 
         void StartAccept();
@@ -191,14 +227,15 @@ namespace sky::net {
                                                     public std::enable_shared_from_this<ConnRecord> {
         Impl                                                 *owner = nullptr;
         ConnectionId                                          id;
+        uint32_t                                              laneIndex = 0;
         std::unique_ptr<asio::ip::tcp::socket>                plainSocket;
         std::unique_ptr<asio::ssl::stream<asio::ip::tcp::socket>> tlsStream;
         bool                                                  isTls             = false;
         bool                                                  isServerSide      = false;
         bool                                                  handshakeComplete = false;
         bool                                                  connectedEmitted  = false;
-        bool                                                  disconnected      = false;
-        bool                                                  closed            = false;
+        std::atomic<bool>                                     disconnected{false};
+        std::atomic<bool>                                     closed{false};
         bool                                                  closingAfterWrite = false;
         bool                                                  writeInFlight     = false;
         uint32_t                                              recvSeq           = 0;
@@ -206,9 +243,24 @@ namespace sky::net {
         std::string                                           hostHeader;
         std::array<uint8_t, 4096>                             readScratch{};
         std::vector<uint8_t>                                  readBuffer;
+        size_t                                                readOffset        = 0;
         std::vector<uint8_t>                                  fragmentBuffer;
         bool                                                  inFragment        = false;
         std::deque<std::vector<uint8_t>>                      writeQueue;
+
+        size_t         ReadableSize() const noexcept { return readBuffer.size() - readOffset; }
+        const uint8_t *ReadableData() const noexcept { return readBuffer.data() + readOffset; }
+        void           ConsumeRead(size_t n)
+        {
+            readOffset += n;
+            if (readOffset >= readBuffer.size()) {
+                readBuffer.clear();
+                readOffset = 0;
+            } else if (readOffset >= 4096u && readOffset * 2u >= readBuffer.size()) {
+                readBuffer.erase(readBuffer.begin(), readBuffer.begin() + static_cast<ptrdiff_t>(readOffset));
+                readOffset = 0;
+            }
+        }
 
         ConnectionId GetId() const override { return id; }
         uint32_t     GetRttMs() const override { return 0; }
@@ -221,14 +273,14 @@ namespace sky::net {
         void QueueRawWrite(std::vector<uint8_t> &&raw)
         {
             writeQueue.push_back(std::move(raw));
-            if (!writeInFlight && !closed) {
+            if (!writeInFlight && !closed.load()) {
                 StartWrite();
             }
         }
 
         NetResult Send(ChannelId /*channel*/, std::span<const uint8_t> payload, DeliveryMode mode) override
         {
-            if (closed || disconnected || owner == nullptr) {
+            if (closed.load() || disconnected.load() || owner == nullptr) {
                 return NetResult::NotConnected;
             }
             if (static_cast<uint8_t>(mode) >= static_cast<uint8_t>(DeliveryMode::Count) || !owner->caps.Supports(mode)) {
@@ -239,30 +291,52 @@ namespace sky::net {
             }
             // RFC 6455: client frames MUST be masked; server frames MUST NOT be masked.
             std::vector<uint8_t> frame = BuildWsFrame(OP_BINARY, payload, !isServerSide);
-            if (handshakeComplete) {
-                QueueRawWrite(std::move(frame));
+            if (owner->laneWorkers.size() == 1u) {
+                if (handshakeComplete) {
+                    QueueRawWrite(std::move(frame));
+                } else {
+                    writeQueue.push_back(std::move(frame));
+                }
             } else {
-                writeQueue.push_back(std::move(frame));
+                auto self = shared_from_this();
+                asio::post(owner->laneWorkers[laneIndex]->io,
+                           [self, buf = std::move(frame)]() mutable {
+                               if (self->closed.load() || self->disconnected.load()) {
+                                   return;
+                               }
+                               if (self->handshakeComplete) {
+                                   self->QueueRawWrite(std::move(buf));
+                               } else {
+                                   self->writeQueue.push_back(std::move(buf));
+                               }
+                           });
+                owner->laneWorkers[laneIndex]->wakeupPending.store(true);
             }
             return NetResult::Ok;
         }
 
         void Close(DisconnectReason /*reason*/) override
         {
-            if (closed) {
+            if (closed.exchange(true)) {
                 return;
             }
-            closed = true;
-            asio_detail::CloseSocketNoThrow(LowestSocket());
             if (owner != nullptr) {
                 std::lock_guard<std::mutex> lock(owner->connectionsMutex);
                 owner->connections.erase(id.index);
+            }
+            if (owner != nullptr && owner->laneWorkers.size() > 1u && !owner->shuttingDown.load()) {
+                auto self = shared_from_this();
+                asio::post(owner->laneWorkers[laneIndex]->io,
+                           [self]() { asio_detail::CloseSocketNoThrow(self->LowestSocket()); });
+                owner->laneWorkers[laneIndex]->wakeupPending.store(true);
+            } else {
+                asio_detail::CloseSocketNoThrow(LowestSocket());
             }
         }
 
         void StartTransportHandshake()
         {
-            if (closed || owner == nullptr) {
+            if (closed.load() || owner == nullptr) {
                 return;
             }
             auto self = shared_from_this();
@@ -282,7 +356,7 @@ namespace sky::net {
 
         void StartWsHandshake()
         {
-            if (closed || owner == nullptr) {
+            if (closed.load() || owner == nullptr) {
                 return;
             }
             if (!isServerSide) {
@@ -304,7 +378,7 @@ namespace sky::net {
                 std::vector<uint8_t> reqBytes(req.begin(), req.end());
                 // Put upgrade request at the front before any early queued frames.
                 writeQueue.push_front(std::move(reqBytes));
-                if (!writeInFlight && !closed) {
+                if (!writeInFlight && !closed.load()) {
                     StartWrite();
                 }
             }
@@ -313,7 +387,7 @@ namespace sky::net {
 
         void StartWrite()
         {
-            if (closed || writeInFlight || writeQueue.empty()) {
+            if (closed.load() || writeInFlight || writeQueue.empty()) {
                 return;
             }
             writeInFlight = true;
@@ -328,9 +402,9 @@ namespace sky::net {
                 if (!self->writeQueue.empty()) {
                     self->writeQueue.pop_front();
                 }
-                if (!self->writeQueue.empty() && !self->closed) {
+                if (!self->writeQueue.empty() && !self->closed.load()) {
                     self->StartWrite();
-                } else if (self->closingAfterWrite && !self->closed) {
+                } else if (self->closingAfterWrite && !self->closed.load()) {
                     self->HandleIoFailure(DisconnectReason::RemoteClose);
                 }
             };
@@ -343,7 +417,7 @@ namespace sky::net {
 
         void StartReadMore()
         {
-            if (closed) {
+            if (closed.load()) {
                 return;
             }
             auto self = shared_from_this();
@@ -358,7 +432,7 @@ namespace sky::net {
                 if (!self->ProcessBuffer()) {
                     return;
                 }
-                if (!self->closed) {
+                if (!self->closed.load()) {
                     self->StartReadMore();
                 }
             };
@@ -372,10 +446,10 @@ namespace sky::net {
         bool ProcessBuffer()
         {
             if (!handshakeComplete) {
-                const std::string_view view(reinterpret_cast<const char *>(readBuffer.data()), readBuffer.size());
+                const std::string_view view(reinterpret_cast<const char *>(ReadableData()), ReadableSize());
                 const size_t endPos = view.find("\r\n\r\n");
                 if (endPos == std::string_view::npos) {
-                    if (readBuffer.size() > MAX_HTTP_HEADER_BYTES) {
+                    if (ReadableSize() > MAX_HTTP_HEADER_BYTES) {
                         HandleIoFailure(DisconnectReason::ProtocolError);
                         return false;
                     }
@@ -407,7 +481,7 @@ namespace sky::net {
                                                "Upgrade: websocket\r\n"
                                                "Connection: Upgrade\r\n"
                                                "Sec-WebSocket-Accept: " + accept + "\r\n\r\n";
-                    readBuffer.erase(readBuffer.begin(), readBuffer.begin() + static_cast<ptrdiff_t>(consumed));
+                    ConsumeRead(consumed);
                     handshakeComplete = true;
                     QueueRawWrite(std::vector<uint8_t>(resp.begin(), resp.end()));
                     MarkConnected();
@@ -422,16 +496,17 @@ namespace sky::net {
                         HandleIoFailure(DisconnectReason::ProtocolError);
                         return false;
                     }
-                    readBuffer.erase(readBuffer.begin(), readBuffer.begin() + static_cast<ptrdiff_t>(consumed));
+                    ConsumeRead(consumed);
                     handshakeComplete = true;
                     MarkConnected();
                 }
             }
 
-            // Parse RFC 6455 frames from readBuffer.
-            while (readBuffer.size() >= 2u && !closed && !closingAfterWrite) {
-                const uint8_t b0     = readBuffer[0];
-                const uint8_t b1     = readBuffer[1];
+            // Parse RFC 6455 frames from readBuffer via readOffset cursor.
+            while (ReadableSize() >= 2u && !closed.load() && !closingAfterWrite) {
+                const uint8_t *cur   = ReadableData();
+                const uint8_t b0     = cur[0];
+                const uint8_t b1     = cur[1];
                 const bool    fin    = (b0 & 0x80u) != 0u;
                 const uint8_t rsv    = b0 & 0x70u;
                 const uint8_t opcode = b0 & 0x0Fu;
@@ -457,18 +532,18 @@ namespace sky::net {
 
                 size_t headerLen = 2u;
                 if (len == 126u) {
-                    if (readBuffer.size() < 4u) {
+                    if (ReadableSize() < 4u) {
                         return true;
                     }
-                    len       = (static_cast<uint64_t>(readBuffer[2]) << 8u) | static_cast<uint64_t>(readBuffer[3]);
+                    len       = (static_cast<uint64_t>(cur[2]) << 8u) | static_cast<uint64_t>(cur[3]);
                     headerLen = 4u;
                 } else if (len == 127u) {
-                    if (readBuffer.size() < 10u) {
+                    if (ReadableSize() < 10u) {
                         return true;
                     }
                     len = 0;
                     for (int i = 0; i < 8; ++i) {
-                        len = (len << 8u) | static_cast<uint64_t>(readBuffer[2u + static_cast<size_t>(i)]);
+                        len = (len << 8u) | static_cast<uint64_t>(cur[2u + static_cast<size_t>(i)]);
                     }
                     headerLen = 10u;
                 }
@@ -479,23 +554,22 @@ namespace sky::net {
                 }
                 const size_t maskLen  = masked ? 4u : 0u;
                 const size_t totalLen = headerLen + maskLen + static_cast<size_t>(len);
-                if (readBuffer.size() < totalLen) {
+                if (ReadableSize() < totalLen) {
                     return true;
                 }
 
                 uint8_t maskKey[4] = {};
                 if (masked) {
-                    std::memcpy(maskKey, readBuffer.data() + headerLen, 4u);
+                    std::memcpy(maskKey, cur + headerLen, 4u);
                 }
 
-                std::vector<uint8_t> payload(readBuffer.begin() + static_cast<ptrdiff_t>(headerLen + maskLen),
-                                             readBuffer.begin() + static_cast<ptrdiff_t>(totalLen));
+                std::vector<uint8_t> payload(cur + headerLen + maskLen, cur + totalLen);
                 if (masked) {
                     for (size_t i = 0; i < payload.size(); ++i) {
                         payload[i] ^= maskKey[i & 3u];
                     }
                 }
-                readBuffer.erase(readBuffer.begin(), readBuffer.begin() + static_cast<ptrdiff_t>(totalLen));
+                ConsumeRead(totalLen);
 
                 if (opcode == OP_PING) {
                     QueueRawWrite(BuildWsFrame(OP_PONG, payload, !isServerSide));
@@ -532,7 +606,7 @@ namespace sky::net {
                         ev.channel  = 0;
                         ev.sequence = ++recvSeq;
                         ev.payload  = std::move(payload);
-                        owner->events.push_back(std::move(ev));
+                        owner->PushLaneEvent(laneIndex, std::move(ev));
                     } else {
                         fragmentBuffer.insert(fragmentBuffer.end(), payload.begin(), payload.end());
                         if (fin) {
@@ -544,7 +618,7 @@ namespace sky::net {
                             ev.sequence = ++recvSeq;
                             ev.payload  = std::move(fragmentBuffer);
                             fragmentBuffer.clear();
-                            owner->events.push_back(std::move(ev));
+                            owner->PushLaneEvent(laneIndex, std::move(ev));
                         }
                     }
                 } else {
@@ -557,7 +631,7 @@ namespace sky::net {
 
         void MarkConnected()
         {
-            if (closed || disconnected || owner == nullptr) {
+            if (closed.load() || disconnected.load() || owner == nullptr) {
                 return;
             }
             if (!connectedEmitted) {
@@ -565,7 +639,7 @@ namespace sky::net {
                 PendingEvent ev;
                 ev.kind = PendingEvent::Kind::Connected;
                 ev.id   = id;
-                owner->events.push_back(std::move(ev));
+                owner->PushLaneEvent(laneIndex, std::move(ev));
             }
             if (!writeQueue.empty()) {
                 StartWrite();
@@ -574,7 +648,7 @@ namespace sky::net {
 
         void HandleIoFailure(DisconnectReason reason)
         {
-            if (owner == nullptr || owner->shuttingDown || closed || disconnected) {
+            if (owner == nullptr || owner->shuttingDown.load() || closed.load() || disconnected.load()) {
                 return;
             }
             owner->EmitDisconnect(shared_from_this(), reason);
@@ -583,12 +657,15 @@ namespace sky::net {
 
     void AsioWebSocketBackend::Impl::StartAccept()
     {
-        if (!acceptor || !acceptor->is_open() || shuttingDown) {
+        if (!acceptor || !acceptor->is_open() || shuttingDown.load()) {
             return;
         }
-        auto socket = std::make_shared<asio::ip::tcp::socket>(io);
-        acceptor->async_accept(*socket, [this, socket](const asio::error_code &ec) {
-            if (shuttingDown) {
+        const ConnectionId candidateId{nextIndex.fetch_add(1), 1};
+        const uint32_t     targetLane = LaneForId(candidateId);
+        auto socket = std::make_shared<asio::ip::tcp::socket>(laneWorkers[targetLane]->io);
+
+        acceptor->async_accept(*socket, [this, socket, candidateId, targetLane](const asio::error_code &ec) {
+            if (shuttingDown.load()) {
                 return;
             }
             if (!ec) {
@@ -599,7 +676,8 @@ namespace sky::net {
                     if (connections.size() < maxConnections) {
                         rec               = std::make_shared<ConnRecord>();
                         rec->owner        = this;
-                        rec->id           = ConnectionId{nextIndex++, 1};
+                        rec->id           = candidateId;
+                        rec->laneIndex    = targetLane;
                         rec->isServerSide = true;
                         rec->isTls        = config.tls.enabled;
                         asio::error_code nodelayEc;
@@ -617,11 +695,14 @@ namespace sky::net {
                 if (!accepted) {
                     asio::error_code closeEc;
                     socket->close(closeEc);
-                } else {
+                } else if (targetLane == 0u || laneWorkers.size() == 1u) {
                     rec->StartTransportHandshake();
+                } else {
+                    asio::post(laneWorkers[targetLane]->io, [rec]() { rec->StartTransportHandshake(); });
+                    laneWorkers[targetLane]->wakeupPending.store(true);
                 }
             }
-            if (acceptor && acceptor->is_open() && !shuttingDown) {
+            if (acceptor && acceptor->is_open() && !shuttingDown.load()) {
                 StartAccept();
             }
         });
@@ -629,11 +710,10 @@ namespace sky::net {
 
     void AsioWebSocketBackend::Impl::EmitDisconnect(const std::shared_ptr<ConnRecord> &rec, DisconnectReason reason)
     {
-        if (!rec || rec->disconnected) {
+        if (!rec || rec->disconnected.exchange(true)) {
             return;
         }
-        rec->disconnected = true;
-        rec->closed       = true;
+        rec->closed.store(true);
         asio_detail::CloseSocketNoThrow(rec->LowestSocket(), false);
         {
             std::lock_guard<std::mutex> lock(connectionsMutex);
@@ -644,7 +724,7 @@ namespace sky::net {
             ev.kind   = PendingEvent::Kind::Disconnected;
             ev.id     = rec->id;
             ev.reason = reason;
-            events.push_back(std::move(ev));
+            PushLaneEvent(rec->laneIndex, std::move(ev));
         }
     }
 
@@ -665,7 +745,7 @@ namespace sky::net {
 
     bool AsioWebSocketBackend::Init()
     {
-        impl->shuttingDown = false;
+        impl->shuttingDown.store(false);
         return asio_detail::InitSslContexts(impl->config.tls, impl->serverSsl, impl->clientSsl);
     }
 
@@ -674,7 +754,7 @@ namespace sky::net {
         if (!impl) {
             return;
         }
-        impl->shuttingDown = true;
+        impl->shuttingDown.store(true);
         if (impl->acceptor) {
             asio::error_code ec;
             impl->acceptor->close(ec);
@@ -688,8 +768,11 @@ namespace sky::net {
         for (auto &entry : conns) {
             entry.second->Close(DisconnectReason::ServerShutdown);
         }
-        impl->io.stop();
-        impl->events.clear();
+        for (auto &worker : impl->laneWorkers) {
+            worker->io.stop();
+            std::lock_guard<std::mutex> lock(worker->eventMutex);
+            worker->events.clear();
+        }
         impl->listener.reset();
     }
 
@@ -697,7 +780,7 @@ namespace sky::net {
     {
         impl->maxConnections = desc.maxConnections > 0 ? desc.maxConnections : DEFAULT_MAX_CONNS;
         NetworkAddress reported;
-        if (!asio_detail::BindTcpAcceptor(impl->io, desc.address, impl->acceptor, reported)) {
+        if (!asio_detail::BindTcpAcceptor(impl->laneWorkers[0]->io, desc.address, impl->acceptor, reported)) {
             return nullptr;
         }
         impl->listener          = std::make_unique<Impl::ListenerImpl>();
@@ -717,53 +800,95 @@ namespace sky::net {
 
         auto rec          = std::make_shared<Impl::ConnRecord>();
         rec->owner        = impl.get();
-        rec->id           = ConnectionId{impl->nextIndex++, 1};
+        rec->id           = ConnectionId{impl->nextIndex.fetch_add(1), 1};
+        rec->laneIndex    = impl->LaneForId(rec->id);
         rec->isServerSide = false;
         rec->isTls        = impl->config.tls.enabled;
         rec->hostHeader   = desc.address.ToString();
+        auto &laneIo      = impl->laneWorkers[rec->laneIndex]->io;
         if (impl->config.tls.enabled) {
-            rec->tlsStream =
-                std::make_unique<asio::ssl::stream<asio::ip::tcp::socket>>(impl->io, *impl->clientSsl);
+            rec->tlsStream = std::make_unique<asio::ssl::stream<asio::ip::tcp::socket>>(laneIo, *impl->clientSsl);
         } else {
-            rec->plainSocket = std::make_unique<asio::ip::tcp::socket>(impl->io);
+            rec->plainSocket = std::make_unique<asio::ip::tcp::socket>(laneIo);
         }
         {
             std::lock_guard<std::mutex> lock(impl->connectionsMutex);
             impl->connections[rec->id.index] = rec;
         }
 
-        rec->LowestSocket().async_connect(ep, [rec](const asio::error_code &ec) {
-            if (ec) {
-                rec->HandleIoFailure(DisconnectReason::RemoteClose);
-                return;
-            }
-            asio::error_code nodelayEc;
-            rec->LowestSocket().set_option(asio::ip::tcp::no_delay(true), nodelayEc);
-            rec->StartTransportHandshake();
-        });
+        auto startConnect = [rec, ep]() {
+            rec->LowestSocket().async_connect(ep, [rec](const asio::error_code &ec) {
+                if (ec) {
+                    rec->HandleIoFailure(DisconnectReason::RemoteClose);
+                    return;
+                }
+                asio::error_code nodelayEc;
+                rec->LowestSocket().set_option(asio::ip::tcp::no_delay(true), nodelayEc);
+                rec->StartTransportHandshake();
+            });
+        };
+        if (impl->laneWorkers.size() == 1u) {
+            startConnect();
+        } else {
+            asio::post(laneIo, std::move(startConnect));
+            impl->laneWorkers[rec->laneIndex]->wakeupPending.store(true);
+        }
         return rec->id;
     }
 
-    uint32_t AsioWebSocketBackend::Pump(INetEventSink &sink, uint32_t maxEvents, uint32_t waitMs)
+    uint32_t AsioWebSocketBackend::PumpLane(uint32_t laneIndex, INetEventSink &sink, uint32_t maxEvents, uint32_t waitMs)
     {
-        impl->io.restart();
-        const bool woke = impl->wakeupPending.exchange(false);
-        asio_detail::RunIoWithTimeoutNoThrow(impl->io, (waitMs == 0 || woke || !impl->events.empty()) ? 0u : waitMs);
+        if (laneIndex >= impl->laneWorkers.size() || maxEvents == 0u) {
+            return 0u;
+        }
+        Impl::LaneWorker &worker = *impl->laneWorkers[laneIndex];
+        worker.io.restart();
+
+        bool hasQueued = false;
+        {
+            std::lock_guard<std::mutex> lock(worker.eventMutex);
+            hasQueued = !worker.events.empty();
+        }
+        const bool woke = worker.wakeupPending.exchange(false);
+        asio_detail::RunIoWithTimeoutNoThrow(worker.io, worker.pollTimer,
+                                             (waitMs == 0 || woke || hasQueued) ? 0u : waitMs);
+
+        std::deque<Impl::PendingEvent> local;
+        {
+            std::lock_guard<std::mutex> lock(worker.eventMutex);
+            while (local.size() < maxEvents && !worker.events.empty()) {
+                local.push_back(std::move(worker.events.front()));
+                worker.events.pop_front();
+            }
+        }
 
         uint32_t delivered = 0;
-        while (delivered < maxEvents && !impl->events.empty()) {
-            Impl::PendingEvent ev = std::move(impl->events.front());
-            impl->events.pop_front();
+        for (const auto &ev : local) {
             asio_detail::DispatchNetEvent(sink, ev);
             ++delivered;
         }
         return delivered;
     }
 
+    uint32_t AsioWebSocketBackend::Pump(INetEventSink &sink, uint32_t maxEvents, uint32_t waitMs)
+    {
+        uint32_t delivered = 0;
+        for (uint32_t i = 0; i < static_cast<uint32_t>(impl->laneWorkers.size()) && delivered < maxEvents; ++i) {
+            delivered += PumpLane(i, sink, maxEvents - delivered, i == 0u ? waitMs : 0u);
+        }
+        return delivered;
+    }
+
     void AsioWebSocketBackend::Wakeup()
     {
-        impl->wakeupPending.store(true);
-        asio::post(impl->io, []() {});
+        for (uint32_t i = 0; i < static_cast<uint32_t>(impl->laneWorkers.size()); ++i) {
+            impl->WakeupLaneInternal(i);
+        }
+    }
+
+    void AsioWebSocketBackend::WakeupLane(uint32_t laneIndex)
+    {
+        impl->WakeupLaneInternal(laneIndex);
     }
 
     INetConnection *AsioWebSocketBackend::GetConnection(ConnectionId id)

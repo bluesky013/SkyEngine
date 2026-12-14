@@ -5,7 +5,12 @@
 #include <network/replication/ReplicationHost.h>
 #include <network/replication/ReplicationSnapshot.h>
 #include <network/world/ActorReplicationSource.h>
+#include <network/world/DynamicReplicatedComponent.h>
+#include <network/world/NetIdentityComponent.h>
+#include <network/world/NetworkRpcHost.h>
+#include <network/world/NetworkScriptFacade.h>
 #include <network/world/NetworkWorldHost.h>
+#include <network/world/NetworkWorldSession.h>
 #include <network/world/NetworkWorldSubSystem.h>
 
 #include <framework/serialization/SerializationContext.h>
@@ -561,4 +566,447 @@ TEST(ActorReplicationSourceTest, QuantizedFieldSpecShrinksWirePayloadAndRoundTri
     EXPECT_FALSE(serverSource.SetFieldQuantization(REPL_TYPE, {"X", FieldQuantizeKind::QuatSmallestThree48, 0.0f, 0.0f}));
     EXPECT_FALSE(serverSource.SetFieldQuantization(REPL_TYPE, {"X", FieldQuantizeKind::BoundedFloat16, 10.0f, 10.0f}));
     EXPECT_FALSE(serverSource.SetFieldQuantization(REPL_TYPE, {"X", FieldQuantizeKind::BoundedFloat16, 20.0f, 10.0f}));
+}
+
+TEST(NetworkPhase4WorldTest, NetIdentityRolesAndOnRepFireOnClientSpawnAndUpdate)
+{
+    test::LoopbackBackend srvBackend;
+    test::LoopbackBackend cliBackend;
+    srvBackend.Init();
+    cliBackend.Init();
+
+    std::unique_ptr<World> srvWorld(World::CreateWorld());
+    std::unique_ptr<World> cliWorld(World::CreateWorld());
+
+    NetworkWorldSessionConfig srvCfg;
+    srvCfg.server      = true;
+    srvCfg.bindAddress = "127.0.0.1:42101";
+    NetworkWorldSession srvSession;
+    ASSERT_TRUE(srvSession.Start(*srvWorld, srvCfg, &srvBackend, true));
+
+    NetworkWorldSessionConfig cliCfg;
+    cliCfg.server         = false;
+    cliCfg.connectAddress = "127.0.0.1:42101";
+    NetworkWorldSession cliSession;
+    ASSERT_TRUE(cliSession.Start(*cliWorld, cliCfg, &cliBackend, false));
+
+    const Uuid replTypeId = TypeInfoObj<ReplComponent>::Get()->RtInfo()->registeredId;
+    srvSession.GetSource()->RegisterComponent(replTypeId, REPL_TYPE);
+    cliSession.GetSource()->RegisterComponent(replTypeId, REPL_TYPE);
+
+    std::vector<std::string> onRepFields;
+    bool                     sawApplyingScope = false;
+    cliSession.GetSource()->SetOnRepCallback([&](ReplicatedEntityId, const Uuid &, std::string_view fieldName) {
+        onRepFields.emplace_back(fieldName);
+        if (IsApplyingReplication()) {
+            sawApplyingScope = true;
+        }
+    });
+
+    // Establish session handshake so client learns localSession.
+    for (int i = 0; i < 6; ++i) {
+        srvSession.PreWorldTick();
+        cliSession.PreWorldTick();
+    }
+    const SessionId cliSessionId = cliSession.GetWorldHost()->GetLocalSession();
+    ASSERT_TRUE(IsValid(cliSessionId));
+
+    const Uuid ownedUuid  = Uuid::CreateWithSeed(1001);
+    const Uuid remoteUuid = Uuid::CreateWithSeed(1002);
+    auto      *ownedComp  = srvWorld->CreateActor(ownedUuid)->AddComponent<ReplComponent>();
+    ownedComp->SetX(42.0f);
+    srvWorld->CreateActor(remoteUuid)->AddComponent<ReplComponent>();
+
+    srvSession.GetWorldHost()->BroadcastActorSpawn(ownedUuid, 77u, cliSessionId);
+    srvSession.GetWorldHost()->BroadcastActorSpawn(remoteUuid, 88u, SessionId{99999});
+
+    for (int i = 0; i < 4; ++i) {
+        srvSession.PreWorldTick();
+        cliSession.PreWorldTick();
+        cliSession.PostTickApply();
+        srvSession.PostWorldTick(1.0 / 30.0);
+        cliSession.PostWorldTick(1.0 / 30.0);
+    }
+
+    Actor *cliOwned  = cliWorld->GetActorByUuid(ownedUuid);
+    Actor *cliRemote = cliWorld->GetActorByUuid(remoteUuid);
+    ASSERT_NE(cliOwned, nullptr);
+    ASSERT_NE(cliRemote, nullptr);
+
+    const auto *ownedId = cliOwned->GetComponent<NetIdentityComponent>();
+    const auto *remId   = cliRemote->GetComponent<NetIdentityComponent>();
+    ASSERT_NE(ownedId, nullptr);
+    ASSERT_NE(remId, nullptr);
+    EXPECT_EQ(ownedId->GetNetRole(), NetAuthorityRole::AutonomousProxy);
+    EXPECT_TRUE(ownedId->IsLocallyOwned(cliSessionId));
+    EXPECT_EQ(ownedId->GetArchetypeTag(), 77u);
+    EXPECT_EQ(remId->GetNetRole(), NetAuthorityRole::SimulatedProxy);
+    EXPECT_FALSE(remId->IsLocallyOwned(cliSessionId));
+    EXPECT_EQ(remId->GetArchetypeTag(), 88u);
+
+    EXPECT_TRUE(sawApplyingScope);
+    EXPECT_FALSE(onRepFields.empty());
+    ASSERT_NE(cliOwned->GetComponent<ReplComponent>(), nullptr);
+    EXPECT_FLOAT_EQ(cliOwned->GetComponent<ReplComponent>()->GetX(), 42.0f);
+}
+
+TEST(NetworkPhase4WorldTest, GameplayRpcEnforcesOwnershipAndRoutesServerClientMulticast)
+{
+    test::LoopbackBackend srvBackend;
+    test::LoopbackBackend cliABackend;
+    test::LoopbackBackend cliBBackend;
+    srvBackend.Init();
+    cliABackend.Init();
+    cliBBackend.Init();
+
+    std::unique_ptr<World> srvWorld(World::CreateWorld());
+    std::unique_ptr<World> cliAWorld(World::CreateWorld());
+    std::unique_ptr<World> cliBWorld(World::CreateWorld());
+
+    NetworkWorldSession srvSession;
+    NetworkWorldSession cliASession;
+    NetworkWorldSession cliBSession;
+
+    NetworkWorldSessionConfig srvCfg;
+    srvCfg.server      = true;
+    srvCfg.bindAddress = "127.0.0.1:42102";
+    ASSERT_TRUE(srvSession.Start(*srvWorld, srvCfg, &srvBackend, true));
+
+    NetworkWorldSessionConfig cliCfg;
+    cliCfg.server         = false;
+    cliCfg.connectAddress = "127.0.0.1:42102";
+    ASSERT_TRUE(cliASession.Start(*cliAWorld, cliCfg, &cliABackend, false));
+    ASSERT_TRUE(cliBSession.Start(*cliBWorld, cliCfg, &cliBBackend, false));
+
+    auto pumpAll = [&]() {
+        for (int i = 0; i < 4; ++i) {
+            srvSession.PreWorldTick();
+            cliASession.PreWorldTick();
+            cliBSession.PreWorldTick();
+        }
+    };
+    pumpAll();
+
+    const SessionId sessionA = cliASession.GetWorldHost()->GetLocalSession();
+    const SessionId sessionB = cliBSession.GetWorldHost()->GetLocalSession();
+    ASSERT_TRUE(IsValid(sessionA));
+    ASSERT_TRUE(IsValid(sessionB));
+    ASSERT_NE(sessionA, sessionB);
+
+    const Uuid actorUuid = Uuid::CreateWithSeed(2001);
+    Actor     *srvActor  = srvWorld->CreateActor(actorUuid);
+    auto      *srvIdent  = srvActor->AddComponent<NetIdentityComponent>();
+    srvIdent->SetOwnerSession(sessionA);
+    srvIdent->SetNetRole(NetAuthorityRole::Authority);
+    const ReplicatedEntityId entityId = ActorReplicationSource::EntityIdFor(actorUuid);
+
+    uint32_t srvFireCalls   = 0;
+    uint32_t cliADmgCalls   = 0;
+    uint32_t cliBDmgCalls   = 0;
+    uint32_t cliAVfxCalls   = 0;
+    uint32_t cliBVfxCalls   = 0;
+    uint8_t  lastServerByte = 0;
+
+    srvSession.GetRpcHost()->RegisterHandler("Weapon.Fire", RpcKind::Server, true,
+                                             [&](const RpcContext &ctx, std::span<const uint8_t> body) {
+                                                 ++srvFireCalls;
+                                                 EXPECT_EQ(ctx.senderSession, sessionA);
+                                                 if (!body.empty()) {
+                                                     lastServerByte = body[0];
+                                                 }
+                                             });
+    cliASession.GetRpcHost()->RegisterHandler("Hud.Damage", RpcKind::Client, false,
+                                              [&](const RpcContext &, std::span<const uint8_t>) { ++cliADmgCalls; });
+    cliBSession.GetRpcHost()->RegisterHandler("Hud.Damage", RpcKind::Client, false,
+                                              [&](const RpcContext &, std::span<const uint8_t>) { ++cliBDmgCalls; });
+    cliASession.GetRpcHost()->RegisterHandler("Vfx.Burst", RpcKind::Multicast, false,
+                                              [&](const RpcContext &, std::span<const uint8_t>) { ++cliAVfxCalls; });
+    cliBSession.GetRpcHost()->RegisterHandler("Vfx.Burst", RpcKind::Multicast, false,
+                                              [&](const RpcContext &, std::span<const uint8_t>) { ++cliBVfxCalls; });
+
+    // Non-owner client B calling owner-required Server RPC must be rejected.
+    const std::vector<uint8_t> badPayload{0x11};
+    ASSERT_EQ(cliBSession.GetRpcHost()->CallServerRpc(entityId, "Weapon.Fire", badPayload), NetResult::Ok);
+    pumpAll();
+    EXPECT_EQ(srvFireCalls, 0u);
+    EXPECT_EQ(srvSession.GetRpcHost()->GetStats().rejected, 1u);
+
+    // Owner client A calling Server RPC succeeds.
+    const std::vector<uint8_t> goodPayload{0x5A};
+    ASSERT_EQ(cliASession.GetRpcHost()->CallServerRpc(entityId, "Weapon.Fire", goodPayload), NetResult::Ok);
+    pumpAll();
+    EXPECT_EQ(srvFireCalls, 1u);
+    EXPECT_EQ(lastServerByte, 0x5Au);
+
+    // Owner Client RPC routes strictly to client A.
+    ASSERT_EQ(srvSession.GetRpcHost()->CallOwnerClientRpc(entityId, NetworkRpcHost::RpcIdFor("Hud.Damage"), goodPayload),
+              NetResult::Ok);
+    // Multicast RPC delivers to both A and B.
+    EXPECT_EQ(srvSession.GetRpcHost()->CallMulticastRpc(entityId, NetworkRpcHost::RpcIdFor("Vfx.Burst"), goodPayload),
+              2u);
+    pumpAll();
+    EXPECT_EQ(cliADmgCalls, 1u);
+    EXPECT_EQ(cliBDmgCalls, 0u);
+    EXPECT_EQ(cliAVfxCalls, 1u);
+    EXPECT_EQ(cliBVfxCalls, 1u);
+}
+
+TEST(NetworkPhase4WorldTest, DynamicComponentReplicatesFieldDeltasAndScriptFacadePollsEvents)
+{
+    test::LoopbackBackend srvBackend;
+    test::LoopbackBackend cliBackend;
+    srvBackend.Init();
+    cliBackend.Init();
+
+    std::unique_ptr<World> srvWorld(World::CreateWorld());
+    std::unique_ptr<World> cliWorld(World::CreateWorld());
+
+    NetworkWorldSession srvSession;
+    NetworkWorldSession cliSession;
+
+    NetworkWorldSessionConfig srvCfg;
+    srvCfg.server      = true;
+    srvCfg.bindAddress = "127.0.0.1:42103";
+    ASSERT_TRUE(srvSession.Start(*srvWorld, srvCfg, &srvBackend, true));
+
+    NetworkWorldSessionConfig cliCfg;
+    cliCfg.server         = false;
+    cliCfg.connectAddress = "127.0.0.1:42103";
+    ASSERT_TRUE(cliSession.Start(*cliWorld, cliCfg, &cliBackend, false));
+
+    constexpr ReplicationTypeId DYN_REPL_TYPE = 333;
+    srvSession.GetSource()->RegisterDynamicComponent(DYN_REPL_TYPE);
+    cliSession.GetSource()->RegisterDynamicComponent(DYN_REPL_TYPE);
+
+    NetworkScriptFacade srvFacade;
+    NetworkScriptFacade cliFacade;
+    ASSERT_TRUE(srvFacade.Attach(srvSession));
+    ASSERT_TRUE(cliFacade.Attach(cliSession));
+    ASSERT_TRUE(srvFacade.RegisterScriptRpc("Script.Ping", static_cast<uint8_t>(RpcKind::Server), false));
+
+    for (int i = 0; i < 6; ++i) {
+        srvSession.PreWorldTick();
+        cliSession.PreWorldTick();
+    }
+    const auto cliConnectEvents = cliFacade.PollEvents();
+    const auto srvConnectEvents = srvFacade.PollEvents();
+    ASSERT_FALSE(cliConnectEvents.empty());
+    ASSERT_FALSE(srvConnectEvents.empty());
+    const uint64_t cliHandle = cliConnectEvents.front().connectionHandle;
+    ASSERT_NE(cliHandle, 0u);
+
+    const Uuid actorUuid = Uuid::CreateWithSeed(3001);
+    const ReplicatedEntityId entityId = ActorReplicationSource::EntityIdFor(actorUuid);
+
+    auto *srvDyn = srvWorld->CreateActor(actorUuid)->AddComponent<DynamicReplicatedComponent>();
+    auto *cliDyn = cliWorld->CreateActor(actorUuid)->AddComponent<DynamicReplicatedComponent>();
+    ASSERT_NE(srvDyn, nullptr);
+    ASSERT_NE(cliDyn, nullptr);
+
+    const uint32_t hpSlot   = srvDyn->DeclareSlot("hp", DynamicFieldType::Float);
+    const uint32_t nameSlot = srvDyn->DeclareSlot("name", DynamicFieldType::String);
+    const uint32_t posSlot  = srvDyn->DeclareSlot("pos", DynamicFieldType::Vec3);
+    ASSERT_EQ(cliDyn->DeclareSlot("hp", DynamicFieldType::Float), hpSlot);
+    ASSERT_EQ(cliDyn->DeclareSlot("name", DynamicFieldType::String), nameSlot);
+    ASSERT_EQ(cliDyn->DeclareSlot("pos", DynamicFieldType::Vec3), posSlot);
+
+    ASSERT_TRUE(srvDyn->SetFloat(hpSlot, 85.5f));
+    ASSERT_TRUE(srvDyn->SetString(nameSlot, "Hero"));
+    ASSERT_TRUE(srvDyn->SetVec3(posSlot, Vector3{1.0f, 2.0f, 3.0f}));
+
+    // Replicate dynamic fields and send user-channel bytes + script RPC through the value-handle facade.
+    ASSERT_TRUE(cliFacade.SendBytes(cliHandle, CHANNEL_USER_BASE, {0xDE, 0xAD}, true));
+    ASSERT_TRUE(cliFacade.CallServerRpc(entityId, "Script.Ping", {0x42}));
+
+    for (int i = 0; i < 4; ++i) {
+        srvSession.PreWorldTick();
+        cliSession.PreWorldTick();
+        srvSession.PostWorldTick(1.0 / 30.0);
+        cliSession.PostWorldTick(1.0 / 30.0);
+    }
+
+    float       gotHp   = 0.0f;
+    std::string gotName;
+    Vector3     gotPos{};
+    ASSERT_TRUE(cliDyn->GetFloat(hpSlot, gotHp));
+    ASSERT_TRUE(cliDyn->GetString(nameSlot, gotName));
+    ASSERT_TRUE(cliDyn->GetVec3(posSlot, gotPos));
+    EXPECT_FLOAT_EQ(gotHp, 85.5f);
+    EXPECT_EQ(gotName, "Hero");
+    EXPECT_FLOAT_EQ(gotPos.z, 3.0f);
+
+    const auto srvEvents = srvFacade.PollEvents();
+    bool sawUserMsg = false;
+    bool sawRpc     = false;
+    for (const auto &ev : srvEvents) {
+        if (ev.kind == static_cast<uint8_t>(ScriptNetworkEventKind::Message) && ev.channel == CHANNEL_USER_BASE &&
+            ev.payload == std::vector<uint8_t>{0xDE, 0xAD}) {
+            sawUserMsg = true;
+        }
+        if (ev.kind == static_cast<uint8_t>(ScriptNetworkEventKind::Rpc) &&
+            ev.rpcId == NetworkRpcHost::RpcIdFor("Script.Ping") && ev.payload == std::vector<uint8_t>{0x42}) {
+            sawRpc = true;
+        }
+    }
+    EXPECT_TRUE(sawUserMsg);
+    EXPECT_TRUE(sawRpc);
+
+    // Mutate only hp and verify OnRep fires for "hp" via NetworkScriptFacade::PollEvents().
+    (void)cliFacade.PollEvents();
+    ASSERT_TRUE(srvDyn->SetFloat(hpSlot, 50.0f));
+    for (int i = 0; i < 3; ++i) {
+        srvSession.PreWorldTick();
+        cliSession.PreWorldTick();
+        srvSession.PostWorldTick(1.0 / 30.0);
+        cliSession.PostWorldTick(1.0 / 30.0);
+    }
+    ASSERT_TRUE(cliDyn->GetFloat(hpSlot, gotHp));
+    EXPECT_FLOAT_EQ(gotHp, 50.0f);
+    bool sawHpOnRep = false;
+    for (const auto &ev : cliFacade.PollEvents()) {
+        if (ev.kind == static_cast<uint8_t>(ScriptNetworkEventKind::OnRep) && ev.fieldName == "hp") {
+            sawHpOnRep = true;
+        }
+    }
+    EXPECT_TRUE(sawHpOnRep);
+    EXPECT_NE(cliFacade.GetLocalSessionId(), 0u);
+    EXPECT_TRUE(srvFacade.IsServer());
+    EXPECT_FALSE(cliFacade.IsServer());
+}
+
+TEST(NetworkPhase4WorldTest, LateJoinInitialSyncAutoAoIAndInterestedMulticastRpc)
+{
+    test::LoopbackBackend srvBackend;
+    test::LoopbackBackend cliNearBackend;
+    test::LoopbackBackend cliFarBackend;
+    ASSERT_TRUE(srvBackend.Init());
+    ASSERT_TRUE(cliNearBackend.Init());
+    ASSERT_TRUE(cliFarBackend.Init());
+
+    std::unique_ptr<World> srvWorld(World::CreateWorld());
+    std::unique_ptr<World> cliNearWorld(World::CreateWorld());
+    std::unique_ptr<World> cliFarWorld(World::CreateWorld());
+
+    NetworkWorldSessionConfig srvCfg;
+    srvCfg.server         = true;
+    srvCfg.bindAddress    = "127.0.0.1:42105";
+    srvCfg.aoiCellSize    = 20.0f;
+    srvCfg.aoiEnterRadius = 30.0f;
+    srvCfg.aoiExitRadius  = 40.0f;
+    NetworkWorldSession srvSession;
+    ASSERT_TRUE(srvSession.Start(*srvWorld, srvCfg, &srvBackend, true));
+
+    // Spawn an authoritative actor BEFORE clients join -> late-joining clients must receive it automatically.
+    const Uuid worldBeaconId = Uuid::CreateWithSeed(4001);
+    Actor     *beaconActor   = srvWorld->CreateActor(worldBeaconId);
+    auto      *beaconTrans   = beaconActor->GetComponent<TransformComponent>();
+    ASSERT_NE(beaconTrans, nullptr);
+    beaconTrans->SetLocalTranslation(Vector3{0.0f, 0.0f, 0.0f});
+    srvSession.GetWorldHost()->BroadcastActorSpawn(worldBeaconId, 77u);
+
+    NetworkWorldSessionConfig cliCfg;
+    cliCfg.server         = false;
+    cliCfg.connectAddress = "127.0.0.1:42105";
+    NetworkWorldSession cliNearSession;
+    NetworkWorldSession cliFarSession;
+    ASSERT_TRUE(cliNearSession.Start(*cliNearWorld, cliCfg, &cliNearBackend, false));
+    ASSERT_TRUE(cliFarSession.Start(*cliFarWorld, cliCfg, &cliFarBackend, false));
+
+    auto pump = [&](int count) {
+        for (int i = 0; i < count; ++i) {
+            srvSession.PreWorldTick();
+            cliNearSession.PreWorldTick();
+            cliFarSession.PreWorldTick();
+            srvWorld->Tick(1.0f / 30.0f);
+            srvSession.PostWorldTick(1.0 / 30.0, true);
+            cliNearSession.PostWorldTick(1.0 / 30.0, true);
+            cliFarSession.PostWorldTick(1.0 / 30.0, true);
+        }
+    };
+    pump(4);
+
+    // Both late-joining clients automatically received worldBeaconId with archetypeTag == 77.
+    Actor *nearBeacon = cliNearWorld->GetActorByUuid(worldBeaconId);
+    Actor *farBeacon  = cliFarWorld->GetActorByUuid(worldBeaconId);
+    ASSERT_NE(nearBeacon, nullptr);
+    ASSERT_NE(farBeacon, nullptr);
+    ASSERT_NE(nearBeacon->GetComponent<NetIdentityComponent>(), nullptr);
+    EXPECT_EQ(nearBeacon->GetComponent<NetIdentityComponent>()->GetArchetypeTag(), 77u);
+
+    // Give near client an owned actor at x=5 and far client an owned actor at x=500 for automatic AoI tracking.
+    const SessionId nearSess = cliNearSession.GetWorldHost()->GetLocalSession();
+    const SessionId farSess  = cliFarSession.GetWorldHost()->GetLocalSession();
+    ASSERT_TRUE(IsValid(nearSess));
+    ASSERT_TRUE(IsValid(farSess));
+
+    auto *nearAvatar = srvWorld->CreateActor(Uuid::CreateWithSeed(4002));
+    nearAvatar->GetComponent<TransformComponent>()->SetLocalTranslation(Vector3{5.0f, 0.0f, 0.0f});
+    nearAvatar->AddComponent<NetIdentityComponent>()->SetOwnerSession(nearSess);
+
+    auto *farAvatar = srvWorld->CreateActor(Uuid::CreateWithSeed(4003));
+    farAvatar->GetComponent<TransformComponent>()->SetLocalTranslation(Vector3{500.0f, 0.0f, 0.0f});
+    farAvatar->AddComponent<NetIdentityComponent>()->SetOwnerSession(farSess);
+
+    // Tick once so autoSyncViewerInterest + spatialIndex populate visibleEntities per connection.
+    pump(3);
+
+    uint32_t nearMulticastHits = 0;
+    uint32_t farMulticastHits  = 0;
+    cliNearSession.GetRpcHost()->RegisterHandler("Beacon.Pulse", RpcKind::Multicast, false,
+                                                 [&](const RpcContext &, std::span<const uint8_t>) { ++nearMulticastHits; });
+    cliFarSession.GetRpcHost()->RegisterHandler("Beacon.Pulse", RpcKind::Multicast, false,
+                                                [&](const RpcContext &, std::span<const uint8_t>) { ++farMulticastHits; });
+
+    const ReplicatedEntityId beaconEntity = ActorReplicationSource::EntityIdFor(worldBeaconId);
+    const std::vector<uint8_t> pulse{0x7F};
+    const uint32_t sent = srvSession.GetRpcHost()->CallMulticastRpcForInterested(
+        beaconEntity, "Beacon.Pulse", pulse, *srvSession.GetReplicationHost());
+    EXPECT_EQ(sent, 1u);
+    pump(3);
+
+    EXPECT_EQ(nearMulticastHits, 1u);
+    EXPECT_EQ(farMulticastHits, 0u);
+}
+
+TEST(NetworkPhase4WorldTest, CaptureAndRestoreActorStatePreservesReflectedAndDynamicComponents)
+{
+    std::unique_ptr<World> worldA(World::CreateWorld());
+    std::unique_ptr<World> worldB(World::CreateWorld());
+
+    const Uuid replTypeId = TypeInfoObj<ReplComponent>::Get()->RtInfo()->registeredId;
+    constexpr ReplicationTypeId DYN_TYPE = 444;
+
+    ActorReplicationSource sourceA(*worldA);
+    sourceA.RegisterComponent(replTypeId, REPL_TYPE);
+    sourceA.RegisterDynamicComponent(DYN_TYPE);
+
+    ActorReplicationSource sourceB(*worldB);
+    sourceB.RegisterComponent(replTypeId, REPL_TYPE);
+    sourceB.RegisterDynamicComponent(DYN_TYPE);
+
+    const Uuid actorId = Uuid::CreateWithSeed(5005);
+    Actor     *actorA  = worldA->CreateActor(actorId);
+    auto      *compA   = actorA->AddComponent<ReplComponent>();
+    compA->SetX(13.5f);
+    compA->SetY(-7.25f);
+    auto *dynA = actorA->AddComponent<DynamicReplicatedComponent>();
+    const uint32_t scoreSlot = dynA->DeclareSlot("score", DynamicFieldType::Int64);
+    ASSERT_TRUE(dynA->SetInt64(scoreSlot, 9999));
+
+    std::vector<uint8_t> blob;
+    ASSERT_TRUE(sourceA.CaptureActorState(actorId, blob));
+    ASSERT_FALSE(blob.empty());
+
+    Actor *actorB = worldB->CreateActor(actorId);
+    auto  *dynB   = actorB->AddComponent<DynamicReplicatedComponent>();
+    ASSERT_EQ(dynB->DeclareSlot("score", DynamicFieldType::Int64), scoreSlot);
+    ASSERT_TRUE(sourceB.RestoreActorState(actorId, blob));
+
+    auto *compB = actorB->GetComponent<ReplComponent>();
+    ASSERT_NE(compB, nullptr);
+    EXPECT_FLOAT_EQ(compB->GetX(), 13.5f);
+    EXPECT_FLOAT_EQ(compB->GetY(), -7.25f);
+    int64_t restoredScore = 0;
+    ASSERT_TRUE(dynB->GetInt64(scoreSlot, restoredScore));
+    EXPECT_EQ(restoredScore, 9999);
 }

@@ -472,6 +472,31 @@ namespace sky::net {
             noAuth.SetInt32(k_ESteamNetworkingConfig_IP_AllowWithoutAuth, 2);
             opts.push_back(noAuth);
         }
+        if (config.sendRateMinBytesPerSec > 0u) {
+            SteamNetworkingConfigValue_t rateMin;
+            rateMin.SetInt32(k_ESteamNetworkingConfig_SendRateMin, static_cast<int32_t>(config.sendRateMinBytesPerSec));
+            opts.push_back(rateMin);
+        }
+        if (config.sendRateMaxBytesPerSec > 0u) {
+            SteamNetworkingConfigValue_t rateMax;
+            rateMax.SetInt32(k_ESteamNetworkingConfig_SendRateMax, static_cast<int32_t>(config.sendRateMaxBytesPerSec));
+            opts.push_back(rateMax);
+        }
+        if (config.mtuPacketSize > 0u) {
+            SteamNetworkingConfigValue_t mtu;
+            mtu.SetInt32(k_ESteamNetworkingConfig_MTU_PacketSize, static_cast<int32_t>(config.mtuPacketSize));
+            opts.push_back(mtu);
+        }
+        if (config.enableSymmetricMode) {
+            SteamNetworkingConfigValue_t sym;
+            sym.SetInt32(k_ESteamNetworkingConfig_SymmetricConnect, 1);
+            opts.push_back(sym);
+        }
+        if (!config.stunServers.empty()) {
+            SteamNetworkingConfigValue_t stun;
+            stun.SetString(k_ESteamNetworkingConfig_P2P_STUN_ServerList, config.stunServers.c_str());
+            opts.push_back(stun);
+        }
     }
 
     bool GnsBackend::Impl::PrepareEndpoint(const NetworkAddress &addr, SteamNetworkingIPAddr &ipOut,

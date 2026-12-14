@@ -6,6 +6,11 @@
 
 #include <framework/serialization/SerializationContext.h>
 #include <framework/world/WorldSubSystemRegistry.h>
+#include <network/world/DynamicReplicatedComponent.h>
+#include <network/world/NetIdentityComponent.h>
+#include <network/world/NetworkScriptFacade.h>
+
+#include <memory>
 
 namespace sky::net {
 
@@ -23,6 +28,20 @@ namespace sky::net {
             .Member<&NetworkWorldConfig::aoiExitRadius>("aoiExitRadius")
             .Member<&NetworkWorldConfig::bindAddress>("bindAddress")
             .Member<&NetworkWorldConfig::connectAddress>("connectAddress");
+
+        context->Register<ScriptNetworkEvent>("ScriptNetworkEvent")
+            .Member<&ScriptNetworkEvent::kind>("kind")
+            .Member<&ScriptNetworkEvent::connectionHandle>("connectionHandle")
+            .Member<&ScriptNetworkEvent::sessionId>("sessionId")
+            .Member<&ScriptNetworkEvent::entityId>("entityId")
+            .Member<&ScriptNetworkEvent::channel>("channel")
+            .Member<&ScriptNetworkEvent::rpcId>("rpcId")
+            .Member<&ScriptNetworkEvent::reason>("reason")
+            .Member<&ScriptNetworkEvent::fieldName>("fieldName")
+            .Member<&ScriptNetworkEvent::payload>("payload");
+
+        NetIdentityComponent::Reflect(context);
+        DynamicReplicatedComponent::Reflect(context);
     }
 
     bool RegisterNetworkWorldSubSystem()

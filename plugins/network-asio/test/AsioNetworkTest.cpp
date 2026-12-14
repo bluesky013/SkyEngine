@@ -617,3 +617,190 @@ TEST(AsioNetworkTest, WebSocketRejectsMalformedRfc6455ControlFramesAndRsvBits)
     server.Stop();
     wsServer.Shutdown();
 }
+
+TEST(AsioNetworkTest, WebSocketCoalescedBurstMaintainsOrderAndCursorCompaction)
+{
+    AsioWebSocketBackend serverBackend;
+    AsioWebSocketBackend clientBackend;
+    ASSERT_TRUE(serverBackend.Init());
+    ASSERT_TRUE(clientBackend.Init());
+
+    NetworkHostConfig srvCfg;
+    srvCfg.role = NetworkRole::Server;
+    NetworkHost server(srvCfg);
+    server.SetServer(true);
+    ASSERT_TRUE(server.AttachBackend(NetworkRole::Server, &serverBackend));
+    ASSERT_NE(server.Listen(NetworkAddress::Parse("127.0.0.1:39671"), 8), nullptr);
+    ASSERT_TRUE(server.Start());
+
+    NetworkHostConfig cliCfg;
+    cliCfg.role = NetworkRole::Client;
+    NetworkHost client(cliCfg);
+    ASSERT_TRUE(client.AttachBackend(NetworkRole::Client, &clientBackend));
+    ASSERT_TRUE(client.Start());
+
+    ConnectionId clientConn = INVALID_CONNECTION_ID;
+    client.AddConnectObserver([&](ConnectionId id) { clientConn = id; });
+
+    constexpr uint32_t BURST_COUNT = 80;
+    std::vector<uint32_t> received;
+    received.reserve(BURST_COUNT);
+    server.RegisterChannelHandler(
+        CHANNEL_USER_BASE, [&](ConnectionId, ChannelId, MessageSequence, std::span<const uint8_t> payload) {
+            if (payload.size() >= sizeof(uint32_t)) {
+                uint32_t seq = 0;
+                std::memcpy(&seq, payload.data(), sizeof(seq));
+                received.push_back(seq);
+            }
+        });
+
+    ASSERT_TRUE(IsValid(client.Connect(NetworkAddress::Parse("127.0.0.1:39671"))));
+    const auto connectDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < connectDeadline && !IsValid(clientConn)) {
+        server.Update();
+        client.Update();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(IsValid(clientConn));
+
+    // Send 80 frames of 512B back-to-back (>40KB total) to exercise coalesced frames and readOffset compaction.
+    std::vector<uint8_t> framePayload(512, 0xAB);
+    for (uint32_t i = 0; i < BURST_COUNT; ++i) {
+        std::memcpy(framePayload.data(), &i, sizeof(i));
+        ASSERT_EQ(client.Send(clientConn, CHANNEL_USER_BASE, framePayload, DeliveryMode::ReliableOrdered),
+                  NetResult::Ok);
+    }
+
+    const auto recvDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < recvDeadline && received.size() < BURST_COUNT) {
+        server.Update();
+        client.Update();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    ASSERT_EQ(received.size(), BURST_COUNT);
+    for (uint32_t i = 0; i < BURST_COUNT; ++i) {
+        EXPECT_EQ(received[i], i);
+    }
+
+    client.Stop();
+    server.Stop();
+    clientBackend.Shutdown();
+    serverBackend.Shutdown();
+}
+
+TEST(AsioNetworkTest, WebSocketMultiLaneOwnedThreadPreservesPerConnectionOrder)
+{
+    AsioWebSocketConfig serverWsCfg;
+    serverWsCfg.ioLaneCount = 4;
+    AsioWebSocketBackend serverBackend(serverWsCfg);
+    ASSERT_TRUE(serverBackend.Init());
+    EXPECT_TRUE(serverBackend.GetCaps().threading.supportsPerLanePump);
+    EXPECT_EQ(serverBackend.GetCaps().threading.ioThreadCount, 4u);
+
+    NetworkHostConfig srvCfg;
+    srvCfg.role      = NetworkRole::Server;
+    srvCfg.laneCount = 4;
+    srvCfg.ioWaitMs  = 2;
+    NetworkHost serverHost(srvCfg);
+    serverHost.SetServer(true);
+    serverHost.SetThreadingModel(NetworkThreading::OwnedThread);
+    ASSERT_TRUE(serverHost.AttachBackend(NetworkRole::Server, &serverBackend));
+    ASSERT_NE(serverHost.Listen(NetworkAddress::Parse("127.0.0.1:39672"), 16), nullptr);
+    ASSERT_TRUE(serverHost.Start());
+
+    const std::thread::id callerThreadId = std::this_thread::get_id();
+    std::unordered_map<uint64_t, std::vector<uint32_t>> perConnOrder;
+    bool wrongThread = false;
+    serverHost.RegisterChannelHandler(
+        CHANNEL_USER_BASE, [&](ConnectionId id, ChannelId, MessageSequence, std::span<const uint8_t> payload) {
+            if (std::this_thread::get_id() != callerThreadId) {
+                wrongThread = true;
+            }
+            if (payload.size() == sizeof(uint32_t)) {
+                uint32_t v = 0;
+                std::memcpy(&v, payload.data(), sizeof(v));
+                perConnOrder[id.index].push_back(v);
+            }
+        });
+
+    constexpr int CLIENT_COUNT = 6;
+    constexpr int MSGS         = 8;
+    std::vector<std::unique_ptr<AsioWebSocketBackend>> cliBackends;
+    std::vector<std::unique_ptr<NetworkHost>>          cliHosts;
+    std::vector<ConnectionId>                          cliConns(CLIENT_COUNT, INVALID_CONNECTION_ID);
+    for (int i = 0; i < CLIENT_COUNT; ++i) {
+        auto cb = std::make_unique<AsioWebSocketBackend>();
+        ASSERT_TRUE(cb->Init());
+        NetworkHostConfig cc;
+        cc.role = NetworkRole::Client;
+        auto ch = std::make_unique<NetworkHost>(cc);
+        ASSERT_TRUE(ch->AttachBackend(NetworkRole::Client, cb.get()));
+        ASSERT_TRUE(ch->Start());
+        ch->AddConnectObserver([&cliConns, i](ConnectionId id) { cliConns[static_cast<size_t>(i)] = id; });
+        ASSERT_TRUE(IsValid(ch->Connect(NetworkAddress::Parse("127.0.0.1:39672"))));
+        cliBackends.push_back(std::move(cb));
+        cliHosts.push_back(std::move(ch));
+    }
+
+    const auto connectDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < connectDeadline) {
+        serverHost.Update();
+        bool allReady = (serverHost.GetStats().activeConnections == static_cast<uint32_t>(CLIENT_COUNT));
+        for (size_t i = 0; i < cliHosts.size(); ++i) {
+            cliHosts[i]->Update();
+            if (!IsValid(cliConns[i])) {
+                allReady = false;
+            }
+        }
+        if (allReady) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(serverHost.GetStats().activeConnections, static_cast<uint32_t>(CLIENT_COUNT));
+
+    for (int m = 0; m < MSGS; ++m) {
+        const uint32_t seq = static_cast<uint32_t>(m + 1);
+        const std::span<const uint8_t> bytes(reinterpret_cast<const uint8_t *>(&seq), sizeof(seq));
+        for (int i = 0; i < CLIENT_COUNT; ++i) {
+            ASSERT_EQ(cliHosts[static_cast<size_t>(i)]->Send(cliConns[static_cast<size_t>(i)], CHANNEL_USER_BASE, bytes,
+                                                             DeliveryMode::ReliableOrdered),
+                      NetResult::Ok);
+        }
+    }
+
+    const auto recvDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < recvDeadline) {
+        serverHost.Update();
+        for (auto &ch : cliHosts) {
+            ch->Update();
+        }
+        size_t total = 0;
+        for (const auto &kv : perConnOrder) {
+            total += kv.second.size();
+        }
+        if (total == static_cast<size_t>(CLIENT_COUNT * MSGS)) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    EXPECT_FALSE(wrongThread);
+    ASSERT_EQ(perConnOrder.size(), static_cast<size_t>(CLIENT_COUNT));
+    for (const auto &kv : perConnOrder) {
+        ASSERT_EQ(kv.second.size(), static_cast<size_t>(MSGS));
+        for (int m = 0; m < MSGS; ++m) {
+            EXPECT_EQ(kv.second[static_cast<size_t>(m)], static_cast<uint32_t>(m + 1));
+        }
+    }
+
+    for (auto &ch : cliHosts) {
+        ch->Stop();
+    }
+    for (auto &cb : cliBackends) {
+        cb->Shutdown();
+    }
+    serverHost.Stop();
+    serverBackend.Shutdown();
+}

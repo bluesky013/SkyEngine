@@ -18,9 +18,10 @@ namespace sky::net {
     // Asynchronous request/response and push-event cluster node layered over NetworkHost (no exceptions).
     class ClusterNode {
     public:
-        using RequestHandler   = std::function<ClusterStatus(ConnectionId, std::span<const uint8_t>, std::vector<uint8_t> &)>;
-        using EventHandler     = std::function<void(ConnectionId, std::span<const uint8_t>)>;
-        using ResponseCallback = std::function<void(ClusterStatus, std::span<const uint8_t>)>;
+        using RequestHandler        = std::function<ClusterStatus(ConnectionId, std::span<const uint8_t>, std::vector<uint8_t> &)>;
+        using EventHandler          = std::function<void(ConnectionId, std::span<const uint8_t>)>;
+        using ResponseCallback      = std::function<void(ClusterStatus, std::span<const uint8_t>)>;
+        using EntityHandoverHandler = std::function<ClusterStatus(ConnectionId, const EntityHandoverPacket &)>;
 
         explicit ClusterNode(NetworkHost &host);
         ~ClusterNode();
@@ -44,6 +45,12 @@ namespace sky::net {
         void      UnbindSessionRevocation();
         NetResult SendKeyRingPush(ConnectionId target, const ResumeKeyRing &ring);
         NetResult SendSessionRevoke(ConnectionId target, SessionId session, uint64_t expiresAtMs = 0);
+
+        // Seamless zone handover: transfers authoritative entity state with explicit server-to-server ACK.
+        void     BindEntityHandover(EntityHandoverHandler handler);
+        void     UnbindEntityHandover();
+        uint64_t SendEntityHandover(ConnectionId target, const EntityHandoverPacket &packet, uint32_t timeoutMs,
+                                    ResponseCallback onReply);
 
         size_t PendingRequestCount() const { return pending.size(); }
 

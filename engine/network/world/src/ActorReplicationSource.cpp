@@ -6,6 +6,7 @@
 
 #include <network/detail/ByteCodec.h>
 #include <network/replication/NetQuantize.h>
+#include <network/world/DynamicReplicatedComponent.h>
 
 #include <framework/serialization/BinaryArchive.h>
 #include <framework/world/Actor.h>
@@ -174,32 +175,33 @@ namespace sky::net {
             }
         }
 
-        void DecodeMember(const ReplicatedMember &member, ComponentBase *component, std::span<const uint8_t> blob)
+        bool DecodeMember(const ReplicatedMember &member, ComponentBase *component, std::span<const uint8_t> blob)
         {
             if (member.getter == nullptr || member.setter == nullptr || member.info == nullptr ||
                 component == nullptr) {
-                return;
+                return false;
             }
             void *target = member.fromPersistentData ? component->GetPersistentData() : static_cast<void *>(component);
             if (target == nullptr) {
-                return;
+                return false;
             }
             if (blob.size() < sizeof(uint32_t)) {
-                return;
+                return false;
             }
 
             uint32_t size = 0;
             std::memcpy(&size, blob.data(), sizeof(uint32_t));
             if (size > blob.size() - sizeof(uint32_t)) {
-                return;
+                return false;
             }
 
             Any value = member.getter(target);
             if (member.quantize.kind != FieldQuantizeKind::None && IsQuantizeCompatible(member, member.quantize)) {
                 if (TryDecodeQuantized(member, blob.subspan(sizeof(uint32_t), size), value)) {
                     member.setter(target, value.Data());
+                    return true;
                 }
-                return;
+                return false;
             }
 
             IMemoryArchive     iarchive(blob.data() + sizeof(uint32_t), size);
@@ -207,6 +209,7 @@ namespace sky::net {
 
             archive.LoadObject(value.Data(), member.info->registeredId);
             member.setter(target, value.Data());
+            return true;
         }
     } // namespace
 
@@ -225,17 +228,47 @@ namespace sky::net {
         g_applyingReplication = previous;
     }
 
+    FieldMask ActorReplicationRecord::DirtyMask() const
+    {
+        if (type != nullptr && type->isDynamic && component != nullptr) {
+            return static_cast<const DynamicReplicatedComponent *>(component)->DirtyMask();
+        }
+        return ~static_cast<FieldMask>(0);
+    }
+
+    uint32_t ActorReplicationRecord::Revision() const
+    {
+        if (type != nullptr && type->isDynamic && component != nullptr) {
+            return static_cast<const DynamicReplicatedComponent *>(component)->Revision();
+        }
+        return revision;
+    }
+
+    uint32_t ActorReplicationRecord::FieldCount() const
+    {
+        if (type == nullptr) {
+            return 0u;
+        }
+        if (type->isDynamic) {
+            return component != nullptr ? static_cast<const DynamicReplicatedComponent *>(component)->SlotCount() : 0u;
+        }
+        return static_cast<uint32_t>(type->members.size());
+    }
+
     void ActorReplicationRecord::Encode(std::vector<uint8_t> &out) const
     {
         out.clear();
         if (type == nullptr || component == nullptr) {
             return;
         }
+        if (type->isDynamic) {
+            static_cast<const DynamicReplicatedComponent *>(component)->EncodeAll(out);
+            return;
+        }
 
-        std::vector<uint8_t> field;
         for (const auto &member : type->members) {
-            EncodeMember(member, component, field);
-            out.insert(out.end(), field.begin(), field.end());
+            EncodeMember(member, component, fieldScratch);
+            out.insert(out.end(), fieldScratch.begin(), fieldScratch.end());
         }
     }
 
@@ -246,6 +279,16 @@ namespace sky::net {
         }
 
         ReplicationApplyScope scope;
+
+        if (type->isDynamic) {
+            auto *dyn = static_cast<DynamicReplicatedComponent *>(component);
+            if (dyn->ApplyAll(data) && onRep != nullptr && *onRep) {
+                for (uint32_t i = 0; i < dyn->SlotCount(); ++i) {
+                    (*onRep)(entity, type->componentTypeId, dyn->SlotName(i));
+                }
+            }
+            return;
+        }
 
         size_t offset = 0;
         for (const auto &member : type->members) {
@@ -258,7 +301,9 @@ namespace sky::net {
                 break;
             }
             const size_t blobSize = sizeof(uint32_t) + static_cast<size_t>(size);
-            DecodeMember(member, component, data.subspan(offset, blobSize));
+            if (DecodeMember(member, component, data.subspan(offset, blobSize)) && onRep != nullptr && *onRep) {
+                (*onRep)(entity, type->componentTypeId, member.name);
+            }
             offset += blobSize;
         }
     }
@@ -266,7 +311,14 @@ namespace sky::net {
     void ActorReplicationRecord::EncodeField(uint32_t index, std::vector<uint8_t> &out) const
     {
         out.clear();
-        if (type == nullptr || component == nullptr || index >= type->members.size()) {
+        if (type == nullptr || component == nullptr) {
+            return;
+        }
+        if (type->isDynamic) {
+            static_cast<const DynamicReplicatedComponent *>(component)->EncodeSlot(index, out);
+            return;
+        }
+        if (index >= type->members.size()) {
             return;
         }
         EncodeMember(type->members[index], component, out);
@@ -274,11 +326,23 @@ namespace sky::net {
 
     void ActorReplicationRecord::ApplyField(uint32_t index, std::span<const uint8_t> data)
     {
-        if (type == nullptr || component == nullptr || index >= type->members.size()) {
+        if (type == nullptr || component == nullptr) {
             return;
         }
         ReplicationApplyScope scope;
-        DecodeMember(type->members[index], component, data);
+        if (type->isDynamic) {
+            auto *dyn = static_cast<DynamicReplicatedComponent *>(component);
+            if (dyn->ApplySlot(index, data) && onRep != nullptr && *onRep) {
+                (*onRep)(entity, type->componentTypeId, dyn->SlotName(index));
+            }
+            return;
+        }
+        if (index >= type->members.size()) {
+            return;
+        }
+        if (DecodeMember(type->members[index], component, data) && onRep != nullptr && *onRep) {
+            (*onRep)(entity, type->componentTypeId, type->members[index].name);
+        }
     }
 
     void ActorReplicationSource::RegisterComponent(const Uuid &componentTypeId, ReplicationTypeId replicationTypeId)
@@ -321,6 +385,19 @@ namespace sky::net {
         types.push_back(std::move(entry));
     }
 
+    void ActorReplicationSource::RegisterDynamicComponent(ReplicationTypeId replicationTypeId)
+    {
+        const Uuid componentTypeId = TypeInfo<DynamicReplicatedComponent>::RegisteredId();
+        ActorReplicationType entry;
+        entry.componentTypeId = componentTypeId;
+        entry.type            = replicationTypeId;
+        entry.isDynamic       = true;
+
+        typeIndex[replicationTypeId]         = types.size();
+        componentTypeLookup[componentTypeId] = types.size();
+        types.push_back(std::move(entry));
+    }
+
     bool ActorReplicationSource::SetFieldQuantization(ReplicationTypeId replicationTypeId, const QuantizedFieldSpec &spec)
     {
         if (static_cast<uint8_t>(spec.kind) >= static_cast<uint8_t>(FieldQuantizeKind::Count)) {
@@ -350,9 +427,13 @@ namespace sky::net {
 
     ActorReplicationSource::ActorReplicationSource(World &world) : world(world)
     {
+        sortedActors.reserve(world.GetActors().size());
         for (const auto &actor : world.GetActors()) {
             actorIndex[EntityIdFor(actor->GetUuid())] = actor.get();
+            sortedActors.push_back(actor.get());
         }
+        std::sort(sortedActors.begin(), sortedActors.end(),
+                  [](const Actor *a, const Actor *b) { return a->GetUuid() < b->GetUuid(); });
         WorldEvent::Connect(&world, this);
     }
 
@@ -415,11 +496,32 @@ namespace sky::net {
         }
     }
 
+    void ActorReplicationSource::InsertSortedActor(Actor *actor)
+    {
+        const auto pos = std::lower_bound(sortedActors.begin(), sortedActors.end(), actor,
+                                          [](const Actor *a, const Actor *b) { return a->GetUuid() < b->GetUuid(); });
+        if (pos == sortedActors.end() || *pos != actor) {
+            sortedActors.insert(pos, actor);
+        }
+    }
+
+    void ActorReplicationSource::RemoveSortedActor(Actor *actor)
+    {
+        const auto pos = std::lower_bound(sortedActors.begin(), sortedActors.end(), actor,
+                                          [](const Actor *a, const Actor *b) { return a->GetUuid() < b->GetUuid(); });
+        if (pos != sortedActors.end() && *pos == actor) {
+            sortedActors.erase(pos);
+        } else {
+            sortedActors.erase(std::remove(sortedActors.begin(), sortedActors.end(), actor), sortedActors.end());
+        }
+    }
+
     void ActorReplicationSource::OnActorAttached(Actor *actor)
     {
         if (actor != nullptr) {
             const ReplicatedEntityId entity = EntityIdFor(actor->GetUuid());
             actorIndex[entity] = actor;
+            InsertSortedActor(actor);
             if (revisionTracking && actorRevisions.find(entity) == actorRevisions.end()) {
                 actorRevisions[entity] = 1;
             }
@@ -431,6 +533,7 @@ namespace sky::net {
         if (actor != nullptr) {
             const ReplicatedEntityId entity = EntityIdFor(actor->GetUuid());
             actorIndex.erase(entity);
+            RemoveSortedActor(actor);
             actorRevisions.erase(entity);
             if (spatialIndex != nullptr) {
                 spatialIndex->Remove(entity);
@@ -453,12 +556,15 @@ namespace sky::net {
 
     void ActorReplicationSource::ForEachRecord(const std::function<void(IReplicationRecord &)> &fn)
     {
-        // Group replicated components by type (dense buckets), independent of actor storage layout.
+        // Group replicated components by type; iterating Uuid-sorted actors keeps every bucket deterministic without sorting.
         for (auto &entry : types) {
             entry.bucket.clear();
         }
 
-        for (const auto &actor : world.GetActors()) {
+        for (Actor *actor : sortedActors) {
+            if (actor == nullptr) {
+                continue;
+            }
             for (const auto &[storageId, component] : actor->GetComponents()) {
                 auto lookup = componentTypeLookup.find(component->GetTypeId());
                 if (lookup != componentTypeLookup.end()) {
@@ -468,9 +574,6 @@ namespace sky::net {
         }
 
         for (auto &entry : types) {
-            std::sort(entry.bucket.begin(), entry.bucket.end(),
-                      [](const ComponentBase *a, const ComponentBase *b) { return a->GetActor()->GetUuid() < b->GetActor()->GetUuid(); });
-
             for (auto *component : entry.bucket) {
                 if (component == nullptr || component->GetActor() == nullptr) {
                     continue;
@@ -479,6 +582,7 @@ namespace sky::net {
                 scratch.component = component;
                 scratch.entity    = EntityIdFor(component->GetActor()->GetUuid());
                 scratch.revision  = GetRevision(component->GetActor()->GetUuid());
+                scratch.onRep     = &onRepCallback;
                 fn(scratch);
             }
         }
@@ -507,6 +611,7 @@ namespace sky::net {
         scratch.type      = entry;
         scratch.component = component;
         scratch.entity    = entity;
+        scratch.onRep     = &onRepCallback;
         return &scratch;
     }
 
@@ -540,7 +645,78 @@ namespace sky::net {
         scratch.type      = entry;
         scratch.component = component;
         scratch.entity    = entity;
+        scratch.onRep     = &onRepCallback;
         return &scratch;
+    }
+
+    bool ActorReplicationSource::CaptureActorState(const Uuid &actorUuid, std::vector<uint8_t> &out) const
+    {
+        Actor *actor = world.GetActorByUuid(actorUuid);
+        if (actor == nullptr) {
+            return false;
+        }
+        const ReplicatedEntityId entity = EntityIdFor(actorUuid);
+        struct EncodedEntry {
+            ReplicationTypeId    typeId = 0;
+            std::vector<uint8_t> blob;
+        };
+        std::vector<EncodedEntry> entries;
+        for (const auto &typeEntry : types) {
+            auto *component = actor->GetComponent(typeEntry.componentTypeId);
+            if (component == nullptr) {
+                continue;
+            }
+            ActorReplicationRecord rec;
+            rec.type      = &typeEntry;
+            rec.component = component;
+            rec.entity    = entity;
+            EncodedEntry item;
+            item.typeId = typeEntry.type;
+            rec.Encode(item.blob);
+            entries.push_back(std::move(item));
+        }
+
+        out.clear();
+        ByteWriter writer(out);
+        writer.U16(static_cast<uint16_t>(entries.size()));
+        for (const auto &item : entries) {
+            writer.U32(item.typeId);
+            writer.U32(static_cast<uint32_t>(item.blob.size()));
+            writer.Bytes(item.blob);
+        }
+        return true;
+    }
+
+    bool ActorReplicationSource::RestoreActorState(const Uuid &actorUuid, std::span<const uint8_t> data)
+    {
+        Actor *actor = world.GetActorByUuid(actorUuid);
+        if (actor == nullptr) {
+            return false;
+        }
+        ByteReader reader(data);
+        uint16_t   count = 0;
+        if (!reader.U16(count)) {
+            return false;
+        }
+        const ReplicatedEntityId entity = EntityIdFor(actorUuid);
+        for (uint16_t i = 0; i < count; ++i) {
+            uint32_t                 typeId   = 0;
+            uint32_t                 blobSize = 0;
+            std::span<const uint8_t> blobSpan;
+            if (!reader.U32(typeId) || !reader.U32(blobSize) || !reader.Bytes(blobSize, blobSpan)) {
+                return false;
+            }
+            IReplicationRecord *rec = CreateReplica(entity, typeId);
+            if (rec == nullptr) {
+                return false;
+            }
+            rec->Apply(blobSpan);
+        }
+        if (!reader.Rest().empty()) {
+            return false;
+        }
+        MarkDirty(actorUuid);
+        return true;
     }
 
 } // namespace sky::net

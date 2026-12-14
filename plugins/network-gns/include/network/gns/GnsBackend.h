@@ -8,6 +8,8 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
+#include <string>
 
 namespace sky::net {
 
@@ -17,7 +19,13 @@ namespace sky::net {
         int32_t  nagleTimeUs         = 0;
         uint32_t connectionTimeoutMs = 15000;
         // Open-source GNS uses ephemeral X25519 + AES-256-GCM encryption without Steam CA certs.
-        bool     allowWithoutAuth    = true;
+        bool        allowWithoutAuth       = true;
+        // Optional bandwidth/MTU/NAT tuning (0 / empty keeps GNS defaults).
+        uint32_t    sendRateMinBytesPerSec = 0;
+        uint32_t    sendRateMaxBytesPerSec = 0;
+        uint32_t    mtuPacketSize          = 0;
+        bool        enableSymmetricMode    = false;
+        std::string stunServers;
     };
 
     // Encrypted reliable/unreliable UDP transport backed by Valve GameNetworkingSockets.

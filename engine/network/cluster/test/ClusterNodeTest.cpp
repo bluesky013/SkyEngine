@@ -168,3 +168,69 @@ TEST(NetworkClusterTest, CrossPeerSpoofedResponseAndMalformedSessionRevokeAreRej
     validWire.push_back(0xEE);
     EXPECT_FALSE(ClusterFrameCodec::Decode(validWire, parsed));
 }
+
+TEST(ClusterNodeTest, EntityHandoverTransfersPacketAndAcksOverCluster)
+{
+    LoopbackBackend serverBackend;
+    LoopbackBackend clientBackend;
+    ASSERT_TRUE(serverBackend.Init());
+    ASSERT_TRUE(clientBackend.Init());
+
+    NetworkHostConfig srvCfg;
+    srvCfg.role = NetworkRole::Server;
+    NetworkHost server(srvCfg);
+    server.SetServer(true);
+    ASSERT_TRUE(server.AttachBackend(NetworkRole::Server, &serverBackend));
+    ASSERT_TRUE(server.Start());
+    ASSERT_NE(server.Listen(NetworkAddress::Parse("127.0.0.1:42030")), nullptr);
+
+    NetworkHostConfig cliCfg;
+    cliCfg.role = NetworkRole::Client;
+    NetworkHost client(cliCfg);
+    ASSERT_TRUE(client.AttachBackend(NetworkRole::Client, &clientBackend));
+    ASSERT_TRUE(client.Start());
+
+    ClusterNode srvCluster(server);
+    ClusterNode cliCluster(client);
+
+    EntityHandoverPacket received;
+    srvCluster.BindEntityHandover([&](ConnectionId, const EntityHandoverPacket &pkt) -> ClusterStatus {
+        received = pkt;
+        return ClusterStatus::Ok;
+    });
+
+    ConnectionId cliConn = client.Connect(NetworkAddress::Parse("127.0.0.1:42030"));
+    ASSERT_TRUE(IsValid(cliConn));
+    for (int i = 0; i < 6; ++i) {
+        server.Update();
+        client.Update();
+    }
+
+    EntityHandoverPacket sent;
+    sent.uuidWord0    = 0xAABBCCDDEEFF0011ull;
+    sent.uuidWord1    = 0x1122334455667788ull;
+    sent.archetypeTag = 42u;
+    sent.ownerSession = SessionId{9001};
+    sent.stateBlob    = {0xDE, 0xAD, 0xBE, 0xEF};
+
+    ClusterStatus replyStatus = ClusterStatus::Timeout;
+    bool          gotReply    = false;
+    ASSERT_NE(cliCluster.SendEntityHandover(cliConn, sent, 2000,
+                                            [&](ClusterStatus st, std::span<const uint8_t>) {
+                                                replyStatus = st;
+                                                gotReply    = true;
+                                            }),
+              0u);
+    for (int i = 0; i < 6; ++i) {
+        server.Update();
+        client.Update();
+        cliCluster.Update();
+    }
+    EXPECT_TRUE(gotReply);
+    EXPECT_EQ(replyStatus, ClusterStatus::Ok);
+    EXPECT_EQ(received.uuidWord0, sent.uuidWord0);
+    EXPECT_EQ(received.uuidWord1, sent.uuidWord1);
+    EXPECT_EQ(received.archetypeTag, 42u);
+    EXPECT_EQ(received.ownerSession, SessionId{9001});
+    EXPECT_EQ(received.stateBlob, sent.stateBlob);
+}

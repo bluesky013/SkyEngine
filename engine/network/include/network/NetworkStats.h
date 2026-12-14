@@ -9,9 +9,10 @@
 namespace sky::net {
 
     struct NetworkLaneStats {
-        uint32_t connections = 0;
-        uint64_t bytesIn     = 0;
-        uint64_t bytesOut    = 0;
+        uint32_t connections   = 0;
+        uint32_t queuedInbound = 0;
+        uint64_t bytesIn       = 0;
+        uint64_t bytesOut      = 0;
     };
 
     inline constexpr uint32_t NETWORK_MAX_LANES = 64;

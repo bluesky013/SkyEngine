@@ -57,9 +57,11 @@ namespace sky::net {
 
         const uint32_t laneCount = config.laneCount == 0 ? 1 : config.laneCount;
         lanes.resize(laneCount);
+        laneInbounds.reserve(laneCount);
         laneOutbounds.reserve(laneCount);
         for (uint32_t i = 0; i < laneCount; ++i) {
             lanes[i].id = i;
+            laneInbounds.push_back(std::make_unique<LaneInboundQueue>());
             laneOutbounds.push_back(std::make_unique<LaneOutboundQueue>());
         }
     }
@@ -205,19 +207,23 @@ namespace sky::net {
     void NetworkHost::RemoveLifecycleObserver(ObserverToken token) { lifecycleObservers.Remove(token); }
 
     struct NetworkHost::BackendEventSink final : public INetEventSink {
-        NetworkHost *host    = nullptr;
-        INetBackend *backend = nullptr;
+        NetworkHost *host      = nullptr;
+        INetBackend *backend   = nullptr;
+        uint32_t     laneIndex = 0;
 
-        BackendEventSink(NetworkHost *h, INetBackend *b) : host(h), backend(b) {}
+        BackendEventSink(NetworkHost *h, INetBackend *b, uint32_t lane = 0) : host(h), backend(b), laneIndex(lane) {}
 
-        void OnConnected(ConnectionId id) override { host->EnqueueConnected(backend, id); }
-        void OnDisconnected(ConnectionId id, DisconnectReason reason) override { host->EnqueueDisconnected(id, reason); }
+        void OnConnected(ConnectionId id) override { host->EnqueueConnected(laneIndex, backend, id); }
+        void OnDisconnected(ConnectionId id, DisconnectReason reason) override
+        {
+            host->EnqueueDisconnected(laneIndex, id, reason);
+        }
         void OnMessage(ConnectionId id, ChannelId channel, MessageSequence sequence,
                        std::span<const uint8_t> payload) override
         {
-            host->EnqueueMessage(id, channel, sequence, payload);
+            host->EnqueueMessage(laneIndex, id, channel, sequence, payload);
         }
-        void OnError(ConnectionId id, NetResult error) override { host->EnqueueError(id, error); }
+        void OnError(ConnectionId id, NetResult error) override { host->EnqueueError(laneIndex, id, error); }
     };
 
     bool NetworkHost::Start()
@@ -255,7 +261,7 @@ namespace sky::net {
                                 continue;
                             }
                             const auto &tc = backend->GetCaps().threading;
-                            BackendEventSink sink{this, backend};
+                            BackendEventSink sink{this, backend, laneIdx};
                             if (tc.supportsPerLanePump) {
                                 const uint32_t backendLanes = std::max<uint32_t>(1u, tc.ioThreadCount);
                                 const bool     singleOwnedLane =
@@ -307,10 +313,13 @@ namespace sky::net {
         }
         ioThreads.clear();
         activeIoWorkers = 0;
-        {
-            std::lock_guard<std::mutex> lock(queueMutex);
-            eventQueue.clear();
-            queuedPerConnection.clear();
+        for (auto &q : laneInbounds) {
+            if (q) {
+                std::lock_guard<std::mutex> lock(q->mutex);
+                q->events.clear();
+                q->queuedPerConnection.clear();
+                q->overflowConnections.clear();
+            }
         }
         for (auto &q : laneOutbounds) {
             if (q) {
@@ -357,13 +366,14 @@ namespace sky::net {
             if (backend == nullptr) {
                 continue;
             }
-            BackendEventSink sink{this, backend};
             const auto &tc = backend->GetCaps().threading;
             if (tc.supportsPerLanePump && tc.ioThreadCount > 1u) {
                 for (uint32_t l = 0; l < tc.ioThreadCount; ++l) {
+                    BackendEventSink sink{this, backend, l};
                     backend->PumpLane(l, sink, config.pumpEventBudget, l == 0u ? waitMs : 0u);
                 }
             } else {
+                BackendEventSink sink{this, backend, 0u};
                 backend->Pump(sink, config.pumpEventBudget, waitMs);
             }
         }
@@ -505,6 +515,10 @@ namespace sky::net {
             stats.lanes[i].connections = static_cast<uint32_t>(lanes[i].connections.size());
             stats.lanes[i].bytesIn     = lanes[i].bytesIn;
             stats.lanes[i].bytesOut    = lanes[i].bytesOut;
+            if (i < laneInbounds.size() && laneInbounds[i]) {
+                std::lock_guard<std::mutex> lock(laneInbounds[i]->mutex);
+                stats.lanes[i].queuedInbound = static_cast<uint32_t>(laneInbounds[i]->events.size());
+            }
         }
         return stats;
     }
@@ -621,8 +635,8 @@ namespace sky::net {
             return NetResult::PayloadTooLarge;
         }
 
-        // Prepend the 2-byte host frame header using the tiered buffer pool.
-        PooledNetBuffer framed = bufferPool.FrameWithHeader(channel, 0, payload);
+        // Prepend the 2-byte host frame header using the connection's buffer pool shard.
+        PooledNetBuffer framed = bufferPool.FrameWithHeader(channel, 0, payload, LaneIndexFor(id));
 
         if (NeedsDefer(backend)) {
             Outbound command;
@@ -721,32 +735,44 @@ namespace sky::net {
         return !laneOutbounds[laneIndex]->commands.empty();
     }
 
-    void NetworkHost::PushEvent(QueuedEvent &&event)
+    void NetworkHost::PushEvent(uint32_t laneIndex, QueuedEvent &&event)
     {
-        std::lock_guard<std::mutex> lock(queueMutex);
+        const uint32_t slot = laneInbounds.empty() ? 0u : (laneIndex % static_cast<uint32_t>(laneInbounds.size()));
+        LaneInboundQueue &lane = *laneInbounds[slot];
+        std::lock_guard<std::mutex> lock(lane.mutex);
         const uint32_t perConnCap =
             config.perConnectionQueueCapacity == 0 ? queueCapacity : std::min(queueCapacity, config.perConnectionQueueCapacity);
-        const uint32_t connQueued = queuedPerConnection[event.connection];
-        if (eventQueue.size() >= queueCapacity || connQueued >= perConnCap) {
+        const uint32_t connQueued = lane.queuedPerConnection[event.connection];
+        if (lane.events.size() >= queueCapacity || connQueued >= perConnCap) {
             messagesDropped++;
             if (IsValid(event.connection) &&
-                std::find(overflowConnections.begin(), overflowConnections.end(), event.connection) ==
-                    overflowConnections.end()) {
-                overflowConnections.push_back(event.connection);
+                std::find(lane.overflowConnections.begin(), lane.overflowConnections.end(), event.connection) ==
+                    lane.overflowConnections.end()) {
+                lane.overflowConnections.push_back(event.connection);
             }
             return;
         }
-        queuedPerConnection[event.connection] = connQueued + 1;
-        eventQueue.emplace_back(std::move(event));
+        lane.queuedPerConnection[event.connection] = connQueued + 1;
+        lane.events.emplace_back(std::move(event));
     }
 
     void NetworkHost::DrainEvents()
     {
         std::deque<QueuedEvent> local;
-        {
-            std::lock_guard<std::mutex> lock(queueMutex);
-            local.swap(eventQueue);
-            queuedPerConnection.clear();
+        for (auto &q : laneInbounds) {
+            std::deque<QueuedEvent> laneLocal;
+            {
+                std::lock_guard<std::mutex> lock(q->mutex);
+                laneLocal.swap(q->events);
+                q->queuedPerConnection.clear();
+            }
+            if (local.empty()) {
+                local.swap(laneLocal);
+            } else {
+                for (auto &ev : laneLocal) {
+                    local.push_back(std::move(ev));
+                }
+            }
         }
 
         for (auto &event : local) {
@@ -884,9 +910,13 @@ namespace sky::net {
     void NetworkHost::HandleOverflow()
     {
         std::vector<ConnectionId> overflowed;
-        {
-            std::lock_guard<std::mutex> lock(queueMutex);
-            overflowed.swap(overflowConnections);
+        for (auto &q : laneInbounds) {
+            std::vector<ConnectionId> laneOverflow;
+            {
+                std::lock_guard<std::mutex> lock(q->mutex);
+                laneOverflow.swap(q->overflowConnections);
+            }
+            overflowed.insert(overflowed.end(), laneOverflow.begin(), laneOverflow.end());
         }
         for (const ConnectionId id : overflowed) {
             if (!IsValid(id)) {
@@ -1124,25 +1154,25 @@ namespace sky::net {
         lifecycleObservers.Notify(lifecycle);
     }
 
-    void NetworkHost::EnqueueConnected(INetBackend *backend, ConnectionId id)
+    void NetworkHost::EnqueueConnected(uint32_t laneIndex, INetBackend *backend, ConnectionId id)
     {
         QueuedEvent event;
         event.type       = NetEventType::Connected;
         event.connection = id;
         event.backend    = backend;
-        PushEvent(std::move(event));
+        PushEvent(laneIndex, std::move(event));
     }
 
-    void NetworkHost::EnqueueDisconnected(ConnectionId id, DisconnectReason reason)
+    void NetworkHost::EnqueueDisconnected(uint32_t laneIndex, ConnectionId id, DisconnectReason reason)
     {
         QueuedEvent event;
         event.type       = NetEventType::Disconnected;
         event.connection = id;
         event.reason     = reason;
-        PushEvent(std::move(event));
+        PushEvent(laneIndex, std::move(event));
     }
 
-    void NetworkHost::EnqueueMessage(ConnectionId id, ChannelId channel, MessageSequence sequence,
+    void NetworkHost::EnqueueMessage(uint32_t laneIndex, ConnectionId id, ChannelId channel, MessageSequence sequence,
                                      std::span<const uint8_t> payload)
     {
         QueuedEvent event;
@@ -1150,17 +1180,17 @@ namespace sky::net {
         event.connection = id;
         event.channel    = channel;
         event.sequence   = sequence;
-        event.payload    = bufferPool.CopyFrom(payload);
-        PushEvent(std::move(event));
+        event.payload    = bufferPool.CopyFrom(payload, laneIndex);
+        PushEvent(laneIndex, std::move(event));
     }
 
-    void NetworkHost::EnqueueError(ConnectionId id, NetResult error)
+    void NetworkHost::EnqueueError(uint32_t laneIndex, ConnectionId id, NetResult error)
     {
         QueuedEvent event;
         event.type       = NetEventType::Error;
         event.connection = id;
         event.error      = error;
-        PushEvent(std::move(event));
+        PushEvent(laneIndex, std::move(event));
     }
 
 } // namespace sky::net

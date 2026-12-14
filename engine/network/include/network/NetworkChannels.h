@@ -16,6 +16,7 @@ namespace sky::net {
     inline constexpr ChannelId LOCKSTEP_CHANNEL          = 4;
     inline constexpr ChannelId CHANNEL_WORLD_LIFECYCLE   = 5;
     inline constexpr ChannelId CHANNEL_CLUSTER_RPC       = 6;
+    inline constexpr ChannelId CHANNEL_GAMEPLAY_RPC      = 7;
     inline constexpr ChannelId CHANNEL_USER_BASE         = 16;
 
 } // namespace sky::net

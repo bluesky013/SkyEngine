@@ -13,9 +13,14 @@
 #include <network/NetworkHost.h>
 
 #include <cstdint>
+#include <deque>
 #include <span>
 #include <unordered_map>
 #include <vector>
+
+namespace sky {
+    class ThreadPool;
+} // namespace sky
 
 namespace sky::net {
 
@@ -31,6 +36,16 @@ namespace sky::net {
         void SetSpatialIndex(ISpatialInterestIndex *index) { spatialIndex = index; }
         void SetViewerInterest(ConnectionId connection, const ViewerInterest &viewer) { viewers[connection] = viewer; }
         void ClearViewerInterest(ConnectionId connection) { viewers.erase(connection); }
+
+        // Returns connected clients currently observing `entity` (all clients without an active AoI filter included).
+        std::vector<ConnectionId> GetConnectionsViewing(ReplicatedEntityId entity) const;
+
+        // Optional Core ThreadPool to parallelize Stage 2 per-connection snapshot building.
+        void SetWorkerPool(sky::ThreadPool *pool, uint32_t minParallelConnections = 8)
+        {
+            workerPool            = pool;
+            parallelThreshold     = minParallelConnections > 0u ? minParallelConnections : 1u;
+        }
 
         void Update(double deltaSeconds);
 
@@ -67,6 +82,8 @@ namespace sky::net {
         NetworkHost::ObserverToken connectObserver    = 0;
         NetworkHost::ObserverToken disconnectObserver = 0;
         ISpatialInterestIndex     *spatialIndex       = nullptr;
+        sky::ThreadPool           *workerPool         = nullptr;
+        uint32_t                   parallelThreshold  = 8;
         std::unordered_map<ConnectionId, ViewerInterest, ConnectionIdHash> viewers;
         std::unordered_map<ConnectionId, SnapshotCodec::ConnectionState, ConnectionIdHash> connections;
         std::deque<DeferredSnapshot> deferredSnapshots;

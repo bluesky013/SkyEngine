@@ -4,11 +4,55 @@
 
 #include <network/replication/ReplicationSnapshot.h>
 
+#if defined(SKY_NETWORK_LZ4)
+#include <lz4.h>
+#endif
+
 #include <algorithm>
+#include <cstring>
+#include <optional>
 
 namespace sky::net {
 
     namespace {
+
+        constexpr uint8_t  SNAPSHOT_FLAG_FULL              = 0x01u;
+        constexpr uint8_t  SNAPSHOT_FLAG_COMPRESSED        = 0x02u;
+        constexpr uint8_t  SNAPSHOT_VALID_FLAGS            = SNAPSHOT_FLAG_FULL | SNAPSHOT_FLAG_COMPRESSED;
+        constexpr uint32_t MAX_SNAPSHOT_UNCOMPRESSED_BYTES = 1u * 1024u * 1024u;
+
+        void TryCompressSnapshotBody(std::vector<uint8_t> &msg, size_t headerSize, uint32_t thresholdBytes)
+        {
+#if defined(SKY_NETWORK_LZ4)
+            if (msg.size() <= headerSize) {
+                return;
+            }
+            const size_t rawSize = msg.size() - headerSize;
+            if (rawSize < thresholdBytes || rawSize > MAX_SNAPSHOT_UNCOMPRESSED_BYTES) {
+                return;
+            }
+            const int maxDst = LZ4_compressBound(static_cast<int>(rawSize));
+            if (maxDst <= 0) {
+                return;
+            }
+            std::vector<uint8_t> compressed(static_cast<size_t>(maxDst));
+            const int written = LZ4_compress_default(
+                reinterpret_cast<const char *>(msg.data() + headerSize),
+                reinterpret_cast<char *>(compressed.data()), static_cast<int>(rawSize), maxDst);
+            if (written <= 0 || static_cast<size_t>(written) + 4u >= rawSize) {
+                return;
+            }
+            msg[1] |= SNAPSHOT_FLAG_COMPRESSED;
+            msg.resize(headerSize);
+            ByteWriter writer(msg);
+            writer.U32(static_cast<uint32_t>(rawSize));
+            writer.Bytes(std::span<const uint8_t>(compressed.data(), static_cast<size_t>(written)));
+#else
+            (void)msg;
+            (void)headerSize;
+            (void)thresholdBytes;
+#endif
+        }
 
         // Lightweight read-only record view for per-connection interest/priority hooks without re-iterating the source.
         class GatheredRecordView final : public IReplicationRecord {
@@ -17,7 +61,11 @@ namespace sky::net {
 
             ReplicatedEntityId Entity() const override { return rec.key.entity; }
             ReplicationTypeId  Type() const override { return rec.key.type; }
-            void               Encode(std::vector<uint8_t> &out) const override { out = rec.Full(); }
+            void               Encode(std::vector<uint8_t> &out) const override
+            {
+                const auto span = rec.Full().Span();
+                out.assign(span.begin(), span.end());
+            }
             FieldMask          DirtyMask() const override { return rec.dirty; }
             uint32_t           Revision() const override { return rec.revision; }
             void               Apply(std::span<const uint8_t>) override {}
@@ -42,22 +90,32 @@ namespace sky::net {
                     cached = &cache->Create(key, out.revision);
                     if (out.fieldCount > 0) {
                         cached->fields.resize(out.fieldCount);
+                        std::vector<uint8_t> tmp;
                         for (uint32_t f = 0; f < out.fieldCount; ++f) {
-                            record.EncodeField(f, cached->fields[f]);
+                            tmp.clear();
+                            record.EncodeField(f, tmp);
+                            cached->fields[f] = NetByteBlob::FromVector(std::move(tmp));
                         }
                     } else {
-                        record.Encode(cached->full);
+                        std::vector<uint8_t> tmp;
+                        record.Encode(tmp);
+                        cached->full = NetByteBlob::FromVector(std::move(tmp));
                     }
                 }
                 out.cachedFull   = &cached->full;
                 out.cachedFields = &cached->fields;
             } else if (out.fieldCount > 0) {
                 out.ownedFields.resize(out.fieldCount);
+                std::vector<uint8_t> tmp;
                 for (uint32_t f = 0; f < out.fieldCount; ++f) {
-                    record.EncodeField(f, out.ownedFields[f]);
+                    tmp.clear();
+                    record.EncodeField(f, tmp);
+                    out.ownedFields[f] = NetByteBlob::FromVector(std::move(tmp));
                 }
             } else {
-                record.Encode(out.ownedFull);
+                std::vector<uint8_t> tmp;
+                record.Encode(tmp);
+                out.ownedFull = NetByteBlob::FromVector(std::move(tmp));
             }
         }
 
@@ -151,6 +209,9 @@ namespace sky::net {
             std::vector<uint8_t> &msg = outMessages.back();
             msg[10] = static_cast<uint8_t>(currentCount & 0xFFu);
             msg[11] = static_cast<uint8_t>((currentCount >> 8u) & 0xFFu);
+            if (config.enableCompression) {
+                TryCompressSnapshotBody(msg, SNAPSHOT_HEADER_SIZE, config.compressionThresholdBytes);
+            }
         };
 
         for (size_t idx = 0; idx < candidates.size(); ++idx) {
@@ -185,20 +246,22 @@ namespace sky::net {
                 ByteWriter payloadWriter(payload);
                 for (uint32_t f = 0; f < entry.fieldCount; ++f) {
                     if ((mask >> f) & 1u) {
-                        if (fields[f].size() > MAX_WIRE_BLOB_SIZE) {
+                        const auto span = fields[f].Span();
+                        if (span.size() > MAX_WIRE_BLOB_SIZE) {
                             fieldOversized = true;
                             break;
                         }
-                        payloadWriter.U16(static_cast<uint16_t>(fields[f].size()));
-                        payloadWriter.Bytes(fields[f]);
+                        payloadWriter.U16(static_cast<uint16_t>(span.size()));
+                        payloadWriter.Bytes(span);
                     }
                 }
                 if (fieldOversized) {
                     continue;
                 }
             } else {
-                const auto &full = entry.Full();
-                if (full.size() > MAX_WIRE_BLOB_SIZE) {
+                const NetByteBlob &full = entry.Full();
+                const auto         span = full.Span();
+                if (span.size() > MAX_WIRE_BLOB_SIZE) {
                     continue;
                 }
                 const auto it = state.baseline.find(key);
@@ -207,10 +270,10 @@ namespace sky::net {
                     continue;
                 }
                 mask = repair ? ~static_cast<FieldMask>(0) : entry.dirty;
-                payload.reserve(2 + full.size());
+                payload.reserve(2 + span.size());
                 ByteWriter payloadWriter(payload);
-                payloadWriter.U16(static_cast<uint16_t>(full.size()));
-                payloadWriter.Bytes(full);
+                payloadWriter.U16(static_cast<uint16_t>(span.size()));
+                payloadWriter.Bytes(span);
             }
 
             const uint32_t recordSize = static_cast<uint32_t>(8 + 4 + 8 + payload.size());
@@ -332,16 +395,45 @@ namespace sky::net {
         uint32_t sequence     = 0;
         uint32_t baseSequence = 0;
         uint16_t count        = 0;
-        if (!reader.U8(flags) || !reader.U32(sequence) || !reader.U32(baseSequence) || !reader.U16(count)) {
+        if (!reader.U8(flags) || (flags & ~SNAPSHOT_VALID_FLAGS) != 0u || !reader.U32(sequence) ||
+            !reader.U32(baseSequence) || !reader.U16(count)) {
             return false;
         }
         (void)baseSequence;
+
+        std::vector<uint8_t> decompressedBody;
+        ByteReader          *bodyReader = &reader;
+        std::optional<ByteReader> decompressedReader;
+        if ((flags & SNAPSHOT_FLAG_COMPRESSED) != 0u) {
+#if defined(SKY_NETWORK_LZ4)
+            uint32_t rawSize = 0;
+            if (!reader.U32(rawSize) || rawSize == 0u || rawSize > MAX_SNAPSHOT_UNCOMPRESSED_BYTES) {
+                return false;
+            }
+            const auto compressedSpan = reader.Rest();
+            if (compressedSpan.empty()) {
+                return false;
+            }
+            decompressedBody.resize(rawSize);
+            const int decoded = LZ4_decompress_safe(
+                reinterpret_cast<const char *>(compressedSpan.data()),
+                reinterpret_cast<char *>(decompressedBody.data()),
+                static_cast<int>(compressedSpan.size()), static_cast<int>(rawSize));
+            if (decoded != static_cast<int>(rawSize)) {
+                return false;
+            }
+            decompressedReader.emplace(decompressedBody);
+            bodyReader = &(*decompressedReader);
+#else
+            return false;
+#endif
+        }
 
         for (uint16_t i = 0; i < count; ++i) {
             uint64_t entity = 0;
             uint32_t typeId = 0;
             uint64_t mask   = 0;
-            if (!reader.U64(entity) || !reader.U32(typeId) || !reader.U64(mask)) {
+            if (!bodyReader->U64(entity) || !bodyReader->U32(typeId) || !bodyReader->U64(mask)) {
                 return false;
             }
             IReplicationRecord *record = source.FindReplica(entity, typeId);
@@ -361,11 +453,11 @@ namespace sky::net {
                 for (uint32_t f = 0; f < fieldCount; ++f) {
                     if ((mask >> f) & 1u) {
                         uint16_t size = 0;
-                        if (!reader.U16(size)) {
+                        if (!bodyReader->U16(size)) {
                             return false;
                         }
                         std::span<const uint8_t> fieldData;
-                        if (!reader.Bytes(size, fieldData)) {
+                        if (!bodyReader->Bytes(size, fieldData)) {
                             return false;
                         }
                         record->ApplyField(f, fieldData);
@@ -373,18 +465,18 @@ namespace sky::net {
                 }
             } else {
                 uint16_t size = 0;
-                if (!reader.U16(size)) {
+                if (!bodyReader->U16(size)) {
                     return false;
                 }
                 std::span<const uint8_t> payload;
-                if (!reader.Bytes(size, payload)) {
+                if (!bodyReader->Bytes(size, payload)) {
                     return false;
                 }
                 record->Apply(payload);
             }
         }
 
-        if (!reader.Ok()) {
+        if (!bodyReader->Ok() || !bodyReader->Rest().empty()) {
             return false;
         }
         sequenceOut = sequence;
@@ -412,12 +504,13 @@ namespace sky::net {
             messageType != ReplicationMessage::Snapshot) {
             return false;
         }
-        if (!reader.U8(flags) || !reader.U32(sequence) || !reader.U32(baseSequence)) {
+        if (!reader.U8(flags) || (flags & ~SNAPSHOT_VALID_FLAGS) != 0u || !reader.U32(sequence) ||
+            !reader.U32(baseSequence)) {
             return false;
         }
         sequenceOut     = sequence;
         baseSequenceOut = baseSequence;
-        fullOut         = (flags & 1u) != 0;
+        fullOut         = (flags & SNAPSHOT_FLAG_FULL) != 0u;
         return true;
     }
 
@@ -484,7 +577,7 @@ namespace sky::net {
                         if (ackIt != state.ackedFieldBaseline.end() && f < ackIt->second.size()) {
                             sent[f] = ackIt->second[f];
                         } else {
-                            sent[f].clear();
+                            sent[f].Clear();
                         }
                     }
                 } else {
@@ -608,6 +701,15 @@ namespace sky::net {
         sequenceOut    = sequence;
         ackBitfieldOut = bitfield;
         return true;
+    }
+
+    bool SnapshotCodec::IsCompressionAvailable()
+    {
+#if defined(SKY_NETWORK_LZ4)
+        return true;
+#else
+        return false;
+#endif
     }
 
 } // namespace sky::net

@@ -30,6 +30,11 @@ namespace sky::net {
     struct ControlAppMetrics {
         double   tickDurationMs     = 0.0;
         uint32_t replicatedEntities = 0;
+        uint64_t rpcSent            = 0;
+        uint64_t rpcReceived        = 0;
+        uint64_t rpcRejected        = 0;
+        uint32_t workerThreads      = 1;
+        uint32_t maxLaneQueueDepth  = 0;
     };
 
     // Framework-free orchestrator control plane: health/ready probes, Prometheus metrics, and admin drain/redirect.
