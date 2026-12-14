@@ -1509,7 +1509,7 @@ namespace {
             PyGetSetDef def{};
             def.name    = const_cast<char *>(closure->memberName.c_str());
             def.get     = MemberGet;
-            def.set     = (!member.isConst && (member.setterFn != nullptr || member.addressFn != nullptr)) ? MemberSet : nullptr;
+            def.set     = (member.setterFn != nullptr || (!member.isConst && member.addressFn != nullptr)) ? MemberSet : nullptr;
             def.closure = closure;
             getset->push_back(def);
         }

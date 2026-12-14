@@ -602,7 +602,8 @@ namespace {
                                            "member '" + std::string(memberName) + "' not found");
         }
         const auto &member = iter->second;
-        if (member.isConst || member.setterFn == nullptr) {
+        // Getter/setter bindings whose getter returns const T& set isConst while still providing setterFn.
+        if (member.setterFn == nullptr) {
             return ScriptDiagnostic::Error(ScriptErrorCode::READ_ONLY,
                                            "member '" + std::string(memberName) + "' is read-only");
         }

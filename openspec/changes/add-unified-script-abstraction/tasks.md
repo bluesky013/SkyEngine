@@ -26,8 +26,9 @@
 - [ ] 3.4 Build managed bridge assembly `SkyEngine.Script.dll` binding `SkyScriptHostApiV1` (with `SafeHandle` wrapper for `SkyScriptObjectHandle`) plus metadata-driven C# binding generation for high-frequency engine types.
 - [ ] 3.5 Verify `CSharpRuntimeTest` covering assembly loading, C ABI object/member/method round-trips, hot-reload cycle, and clean shutdown without handle leaks.
 
-## 4. Phase 3 -- World/Component and Editor integration (planned)
+## 4. Phase 3 -- World/Component integration (delivered for backend-neutral core and Python; C# cross-language test deferred with Phase 2)
 
-- [ ] 4.1 Add backend-neutral `IScriptInstance`, `ScriptComponentData`, and `ScriptWorldSubSystem` contracts in `engine/script` (or `Script.World` / `Script.Metadata` split per repository metadata-owner rules).
-- [ ] 4.2 Wire main-thread safe-point script tick and deferred hot-reload draining into World lifecycle and Editor `ReflectedFormView` inspector.
-- [ ] 4.3 Add end-to-end integration tests running Python and C# scripts side-by-side in a single World.
+- [x] 4.1 Add backend-neutral `IScriptInstance`, `ScriptComponentData`, `ScriptComponent`, and `ScriptWorldSubSystem` in `engine/script` with reflection UI properties (`CATEGORY`/`LABEL`/`ORDER`) and `WorldSubSystemRegistry` registration.
+- [x] 4.2 Wire main-thread safe-point script tick, simulation start/stop, `tickInEditor` handling, deferred reload draining, and `PythonScriptInstance` (`on_create`/`on_start`/`on_tick`/`on_destroy` + borrowed `TransformComponent` + property get/set + session-generation teardown safety).
+- [x] 4.3 Add World/Actor integration tests in `ScriptTest` (`ScriptWorldTest.MultiBackendLifecycleReloadAndSimulationControl`, `ReentrantActorRemovalDuringTickIsSafe`, `7/7` passed) and `PythonRuntimeTest` (`WorldActorScriptComponentLifecycleAndTransformMutation`, `16/16` passed).
+- [ ] 4.4 Add cross-language World integration test running Python and C# Mono scripts side-by-side once Phase 2 (`plugins/script-csharp`) is resumed.

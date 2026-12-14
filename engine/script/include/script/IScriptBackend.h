@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <script/IScriptInstance.h>
 #include <script/ScriptStatus.h>
 
 #include <memory>
@@ -81,6 +82,14 @@ namespace sky::script {
             (void)name;
             (void)outValue;
             return ScriptDiagnostic::Error(ScriptErrorCode::UNSUPPORTED, "GetGlobal is not supported by this backend");
+        }
+
+        virtual ScriptDiagnostic CreateInstance(const ScriptInstanceDesc         &desc,
+                                                std::unique_ptr<IScriptInstance> &outInstance)
+        {
+            (void)desc;
+            (void)outInstance;
+            return ScriptDiagnostic::Error(ScriptErrorCode::UNSUPPORTED, "CreateInstance is not supported by this backend");
         }
 
         virtual void CollectGarbage()

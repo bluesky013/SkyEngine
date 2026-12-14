@@ -6,10 +6,16 @@
 
 #include <core/environment/Environment.h>
 #include <framework/serialization/SerializationContext.h>
+#include <framework/world/Actor.h>
+#include <framework/world/TransformComponent.h>
+#include <framework/world/World.h>
+#include <framework/world/WorldSubSystemRegistry.h>
 #include <python/PythonApi.h>
 #include <python/PythonEngine.h>
 #include <script/ScriptBackendRegistry.h>
+#include <script/ScriptComponent.h>
 #include <script/ScriptValue.h>
+#include <script/ScriptWorldSubSystem.h>
 
 #include <array>
 #include <cstdint>
@@ -87,6 +93,8 @@ static void RegisterBindTestTypes()
         .Member<&BindObject::uniqueTags>("uniqueTags")
         .MemberFunction<&BindObject::Add>("Add")
         .MemberFunction<&BindObject::Scale>("Scale");
+    ScriptComponent::Reflect(context);
+    ScriptWorldSubSystem::RegisterWorldSubSystem();
 }
 
 int main(int argc, char *argv[])
@@ -521,6 +529,91 @@ TEST(PythonRuntimeTest, UnregisteredTypeAccessFailsSafely)
     EXPECT_FALSE(PythonRunString("tmp_obj.value = 9"));
     EXPECT_FALSE(PythonRunString("tmp_type()"));
 
+    PythonShutdown();
+}
+
+TEST(PythonRuntimeTest, WorldActorScriptComponentLifecycleAndTransformMutation)
+{
+    if (!PythonInit()) {
+        GTEST_SKIP() << "python interpreter unavailable";
+    }
+
+    auto         &registry = ScriptBackendRegistry::Get();
+    PythonBackend backend;
+    registry.Unregister("python");
+    ASSERT_TRUE(registry.Register("python", &backend));
+
+    ASSERT_TRUE(PythonRunString("destroyed_count = 0"));
+
+    const std::string scriptPath = "python_actor_script_test.py";
+    {
+        std::ofstream file(scriptPath, std::ios::binary);
+        ASSERT_TRUE(file.is_open());
+        file << "class MoverScript:\n"
+                "    def on_create(self):\n"
+                "        self.speed = 3.0\n"
+                "        self.ticks = 0\n"
+                "        self.seen_name = self.actor_name\n"
+                "    def on_start(self):\n"
+                "        self.started = True\n"
+                "    def on_tick(self, dt):\n"
+                "        self.ticks += 1\n"
+                "        pos = self.transform.translation\n"
+                "        pos.x = pos.x + self.speed * dt\n"
+                "        self.transform.translation = pos\n"
+                "    def on_destroy(self):\n"
+                "        global destroyed_count\n"
+                "        destroyed_count += 1\n";
+    }
+
+    WorldPtr world(World::CreateWorld());
+    world->Init();
+    auto sub = WorldSubSystemRegistry::Get().Create(Name(ScriptWorldSubSystem::SUBSYSTEM_NAME), *world, Any());
+    ASSERT_NE(sub, nullptr);
+    world->AddSubSystem(Name(ScriptWorldSubSystem::SUBSYSTEM_NAME), sub.release());
+
+    auto *actor = world->CreateActor("Hero");
+    ASSERT_NE(actor, nullptr);
+    auto *comp = actor->AddComponent<ScriptComponent>();
+    ASSERT_NE(comp, nullptr);
+    // Leave languageId empty to verify automatic routing via .py extension.
+    ASSERT_TRUE(comp->EditData([&scriptPath](ScriptComponentData &d) {
+        d.scriptPath = scriptPath;
+        d.className  = "MoverScript";
+        d.enabled    = true;
+    }));
+
+    world->StartSimulation();
+    for (int i = 0; i < 4; ++i) {
+        world->Tick(0.25f);
+    }
+
+    ASSERT_TRUE(comp->GetLastDiagnostic().Ok()) << comp->GetLastDiagnostic().message;
+    ASSERT_NE(comp->GetInstance(), nullptr);
+    EXPECT_FLOAT_EQ(actor->GetComponent<TransformComponent>()->GetLocalTranslation().x, 3.0f);
+
+    Any seenName;
+    ASSERT_TRUE(comp->GetInstance()->GetProperty("seen_name", seenName).Ok());
+    ASSERT_NE(seenName.GetAsConst<std::string>(), nullptr);
+    EXPECT_EQ(*seenName.GetAsConst<std::string>(), "Hero");
+
+    ASSERT_TRUE(comp->GetInstance()->SetProperty("speed", Any(10.0f)).Ok());
+    world->Tick(0.5f);
+    EXPECT_FLOAT_EQ(actor->GetComponent<TransformComponent>()->GetLocalTranslation().x, 8.0f);
+
+    // Reload destroys old instance and recreates fresh state on next Tick.
+    comp->RequestReload();
+    world->Tick(0.5f);
+    EXPECT_FLOAT_EQ(actor->GetComponent<TransformComponent>()->GetLocalTranslation().x, 9.5f);
+    EXPECT_TRUE(PythonRunString("assert destroyed_count == 1"));
+
+    world->StopSimulation();
+    world->Reset();
+
+    EXPECT_TRUE(PythonRunString("assert destroyed_count == 2"));
+    std::remove(scriptPath.c_str());
+
+    registry.Unregister("python");
     PythonShutdown();
 }
 

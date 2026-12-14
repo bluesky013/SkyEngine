@@ -7,6 +7,8 @@
 #include <core/environment/Environment.h>
 #include <core/logger/Logger.h>
 #include <framework/platform/PlatformBase.h>
+#include <framework/world/Actor.h>
+#include <framework/world/TransformComponent.h>
 #include <python/PythonApi.h>
 #include <python/PythonBinding.h>
 
@@ -507,6 +509,7 @@ namespace {
 
         // Release main-thread GIL so worker threads calling PyGILState_Ensure never deadlock.
         savedThreadState = PyEval_SaveThread();
+        sessionGeneration.fetch_add(1, std::memory_order_acq_rel);
         isInited.store(true, std::memory_order_release);
         return script::ScriptDiagnostic::Success();
     }
@@ -521,6 +524,7 @@ namespace {
         if (!isInited.exchange(false, std::memory_order_acq_rel)) {
             return;
         }
+        sessionGeneration.fetch_add(1, std::memory_order_acq_rel);
 
         if (savedThreadState != nullptr) {
             PyEval_RestoreThread(savedThreadState);
@@ -756,6 +760,269 @@ namespace {
         if (!PythonToInferredAny(borrowedItem, outValue)) {
             return CapturePythonError("get global infer", nameOwned, script::ScriptErrorCode::TYPE_MISMATCH);
         }
+        return script::ScriptDiagnostic::Success();
+    }
+
+    class PythonScriptInstance final : public script::IScriptInstance {
+    public:
+        PythonScriptInstance(PythonEngine *inEngine, uint64_t inGeneration, PyObject *inInstance, std::string inClassName)
+            : engine(inEngine), generation(inGeneration), instance(inInstance), className(std::move(inClassName))
+        {
+        }
+
+        ~PythonScriptInstance() override
+        {
+            OnDestroy();
+        }
+
+        std::string_view GetLanguageId() const override
+        {
+            return "python";
+        }
+
+        bool IsValid() const override
+        {
+            return IsSessionAlive() && instance != nullptr && !destroyed;
+        }
+
+        script::ScriptDiagnostic OnCreate(World *, Actor *actor) override
+        {
+            if (!IsValid()) {
+                return script::ScriptDiagnostic::Error(script::ScriptErrorCode::NOT_INITIALIZED,
+                                                       "python script instance is not valid");
+            }
+            ScopedGil gil;
+            if (actor != nullptr) {
+                const std::string uuidStr = actor->GetUuid().ToString();
+                PyObject         *pyUuid  = PyUnicode_FromStringAndSize(uuidStr.data(), static_cast<Py_ssize_t>(uuidStr.size()));
+                if (pyUuid != nullptr) {
+                    PyObject_SetAttrString(instance, "actor_uuid", pyUuid);
+                    Py_DECREF(pyUuid);
+                }
+                const auto &actorName = actor->GetName();
+                PyObject   *pyName    = PyUnicode_FromStringAndSize(actorName.data(), static_cast<Py_ssize_t>(actorName.size()));
+                if (pyName != nullptr) {
+                    PyObject_SetAttrString(instance, "actor_name", pyName);
+                    Py_DECREF(pyName);
+                }
+                if (auto *trans = actor->GetComponent<TransformComponent>(); trans != nullptr) {
+                    PyObject *pyTrans = ScriptObjectToPython(script::ScriptObject::Borrow(*trans));
+                    if (pyTrans != nullptr) {
+                        PyObject_SetAttrString(instance, "transform", pyTrans);
+                        Py_DECREF(pyTrans);
+                    }
+                }
+                // Tolerate classes with __slots__ that omit optional host attributes.
+                PyErr_Clear();
+            }
+            return InvokeOptionalNoArgs("on_create");
+        }
+
+        script::ScriptDiagnostic OnStart() override
+        {
+            if (!IsValid()) {
+                return script::ScriptDiagnostic::Error(script::ScriptErrorCode::NOT_INITIALIZED,
+                                                       "python script instance is not valid");
+            }
+            ScopedGil gil;
+            return InvokeOptionalNoArgs("on_start");
+        }
+
+        script::ScriptDiagnostic OnTick(float deltaTime) override
+        {
+            if (!IsValid()) {
+                return script::ScriptDiagnostic::Error(script::ScriptErrorCode::NOT_INITIALIZED,
+                                                       "python script instance is not valid");
+            }
+            ScopedGil gil;
+            PyObject *method = PyObject_GetAttrString(instance, "on_tick");
+            if (method == nullptr) {
+                if (PyErr_ExceptionMatches(PyExc_AttributeError) != 0) {
+                    PyErr_Clear();
+                    return script::ScriptDiagnostic::Success();
+                }
+                return CapturePythonError("python on_tick lookup", className, script::ScriptErrorCode::RUNTIME_ERROR);
+            }
+            PyObject *pyDt = PyFloat_FromDouble(static_cast<double>(deltaTime));
+            if (pyDt == nullptr) {
+                Py_DECREF(method);
+                return CapturePythonError("python on_tick arg", className, script::ScriptErrorCode::INTERNAL_ERROR);
+            }
+            PyObject *ret = PyObject_CallOneArg(method, pyDt);
+            Py_DECREF(pyDt);
+            Py_DECREF(method);
+            if (ret == nullptr) {
+                return CapturePythonError("python on_tick", className, script::ScriptErrorCode::RUNTIME_ERROR);
+            }
+            Py_DECREF(ret);
+            return script::ScriptDiagnostic::Success();
+        }
+
+        void OnDestroy() override
+        {
+            if (destroyed) {
+                return;
+            }
+            destroyed = true;
+            if (instance == nullptr) {
+                return;
+            }
+            if (!IsSessionAlive()) {
+                // Interpreter was already finalized; do not call CPython C-API on stale PyObject pointers.
+                instance = nullptr;
+                return;
+            }
+            ScopedGil gil;
+            (void)InvokeOptionalNoArgs("on_destroy");
+            // Clear borrowed engine component references before releasing the Python instance.
+            if (PyObject_HasAttrString(instance, "transform") != 0) {
+                PyObject_SetAttrString(instance, "transform", Py_None);
+            }
+            PyErr_Clear();
+            Py_CLEAR(instance);
+        }
+
+        script::ScriptDiagnostic SetProperty(std::string_view name, const Any &value) override
+        {
+            if (!IsValid()) {
+                return script::ScriptDiagnostic::Error(script::ScriptErrorCode::NOT_INITIALIZED,
+                                                       "python script instance is not valid");
+            }
+            if (name.empty()) {
+                return script::ScriptDiagnostic::Error(script::ScriptErrorCode::INVALID_ARGUMENT, "property name is empty");
+            }
+            const std::string nameOwned(name);
+            ScopedGil         gil;
+            PyObject         *pyVal = AnyToPython(value);
+            if (pyVal == nullptr) {
+                return CapturePythonError("python set property convert", className, script::ScriptErrorCode::TYPE_MISMATCH);
+            }
+            const int rc = PyObject_SetAttrString(instance, nameOwned.c_str(), pyVal);
+            Py_DECREF(pyVal);
+            if (rc != 0) {
+                return CapturePythonError("python set property", className, script::ScriptErrorCode::RUNTIME_ERROR);
+            }
+            return script::ScriptDiagnostic::Success();
+        }
+
+        script::ScriptDiagnostic GetProperty(std::string_view name, Any &outValue) const override
+        {
+            if (!IsValid()) {
+                return script::ScriptDiagnostic::Error(script::ScriptErrorCode::NOT_INITIALIZED,
+                                                       "python script instance is not valid");
+            }
+            if (name.empty()) {
+                return script::ScriptDiagnostic::Error(script::ScriptErrorCode::INVALID_ARGUMENT, "property name is empty");
+            }
+            const std::string nameOwned(name);
+            ScopedGil         gil;
+            PyObject         *attr = PyObject_GetAttrString(instance, nameOwned.c_str());
+            if (attr == nullptr) {
+                return CapturePythonError("python get property", className, script::ScriptErrorCode::MEMBER_NOT_FOUND);
+            }
+            if (attr == Py_None) {
+                Py_DECREF(attr);
+                outValue = Any();
+                return script::ScriptDiagnostic::Success();
+            }
+            if (outValue.Info() != nullptr) {
+                Any converted;
+                if (!PythonToAny(attr, outValue.Info(), converted)) {
+                    Py_DECREF(attr);
+                    return CapturePythonError("python get property convert", className, script::ScriptErrorCode::TYPE_MISMATCH);
+                }
+                Py_DECREF(attr);
+                outValue = std::move(converted);
+                return script::ScriptDiagnostic::Success();
+            }
+            if (!PythonToInferredAny(attr, outValue)) {
+                Py_DECREF(attr);
+                return CapturePythonError("python get property infer", className, script::ScriptErrorCode::TYPE_MISMATCH);
+            }
+            Py_DECREF(attr);
+            return script::ScriptDiagnostic::Success();
+        }
+
+    private:
+        bool IsSessionAlive() const
+        {
+            return engine != nullptr && engine->IsInited() && engine->GetSessionGeneration() == generation;
+        }
+
+        script::ScriptDiagnostic InvokeOptionalNoArgs(const char *methodName)
+        {
+            PyObject *method = PyObject_GetAttrString(instance, methodName);
+            if (method == nullptr) {
+                if (PyErr_ExceptionMatches(PyExc_AttributeError) != 0) {
+                    PyErr_Clear();
+                    return script::ScriptDiagnostic::Success();
+                }
+                return CapturePythonError(methodName, className, script::ScriptErrorCode::RUNTIME_ERROR);
+            }
+            PyObject *ret = PyObject_CallNoArgs(method);
+            Py_DECREF(method);
+            if (ret == nullptr) {
+                return CapturePythonError(methodName, className, script::ScriptErrorCode::RUNTIME_ERROR);
+            }
+            Py_DECREF(ret);
+            return script::ScriptDiagnostic::Success();
+        }
+
+        PythonEngine *engine     = nullptr;
+        uint64_t      generation = 0;
+        PyObject     *instance   = nullptr;
+        std::string   className;
+        bool          destroyed  = false;
+    };
+
+    script::ScriptDiagnostic PythonEngine::CreateInstance(const script::ScriptInstanceDesc         &desc,
+                                                          std::unique_ptr<script::IScriptInstance> &outInstance)
+    {
+        if (!isInited.load(std::memory_order_acquire)) {
+            return script::ScriptDiagnostic::Error(script::ScriptErrorCode::NOT_INITIALIZED,
+                                                   "interpreter is not initialized");
+        }
+        if (desc.className.empty()) {
+            return script::ScriptDiagnostic::Error(script::ScriptErrorCode::INVALID_ARGUMENT, "className is empty");
+        }
+
+        if (!desc.scriptPath.empty()) {
+            const auto runDiag = RunFile(desc.scriptPath);
+            if (!runDiag) {
+                return runDiag;
+            }
+        }
+
+        ScopedGil gil;
+        PyObject *targetMod = nullptr;
+        if (!desc.moduleName.empty()) {
+            targetMod = PyImport_ImportModule(desc.moduleName.c_str());
+            if (targetMod == nullptr) {
+                return CapturePythonError("create instance import", desc.moduleName, script::ScriptErrorCode::RUNTIME_ERROR);
+            }
+        } else {
+            targetMod = PyImport_AddModule("__main__");
+            Py_XINCREF(targetMod);
+        }
+
+        if (targetMod == nullptr) {
+            return CapturePythonError("create instance module", desc.className, script::ScriptErrorCode::RUNTIME_ERROR);
+        }
+
+        PyObject *cls = PyObject_GetAttrString(targetMod, desc.className.c_str());
+        Py_DECREF(targetMod);
+        if (cls == nullptr) {
+            return CapturePythonError("create instance lookup", desc.className, script::ScriptErrorCode::TYPE_NOT_FOUND);
+        }
+
+        PyObject *created = PyObject_CallNoArgs(cls);
+        Py_DECREF(cls);
+        if (created == nullptr) {
+            return CapturePythonError("create instance call", desc.className, script::ScriptErrorCode::RUNTIME_ERROR);
+        }
+
+        outInstance = std::make_unique<PythonScriptInstance>(
+            this, sessionGeneration.load(std::memory_order_acquire), created, desc.className);
         return script::ScriptDiagnostic::Success();
     }
 

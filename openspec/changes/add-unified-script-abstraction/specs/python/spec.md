@@ -156,3 +156,12 @@ After `PythonEngine::Init` completes, the plugin SHALL release the main thread G
 
 - **WHEN** Python inspects a reflected instance with `repr()`, `==`/`!=`, `dir()`, and `sky.describe()`
 - **THEN** value equality SHALL reflect underlying C++ field values, `dir()` SHALL list reflected members and functions, and unbound subclasses skipping `super().__init__()` SHALL fail cleanly without crashing
+
+### Requirement: Python script instances implement World component lifecycle
+
+`PythonEngine::CreateInstance` SHALL instantiate Python classes (loaded via `scriptPath` and/or `moduleName`) as `IScriptInstance` handles, inject `actor_uuid`, `actor_name`, and a borrowed `TransformComponent` (`transform`) during `OnCreate`, dispatch optional `on_create`, `on_start`, `on_tick(dt)`, and `on_destroy` hooks, expose `SetProperty`/`GetProperty`, clear borrowed component references on teardown, and guard all `PyObject` operations against post-finalization interpreter teardown via a session generation counter.
+
+#### Scenario: Actor script mutates TransformComponent and survives reload cleanly
+
+- **WHEN** an `Actor` carries a `ScriptComponent` pointing to a `.py` file and class name and the `World` runs `StartSimulation`, `Tick`, `RequestReload`, and `StopSimulation`
+- **THEN** `ScriptWorldSubSystem` SHALL route the `.py` extension to the Python backend, `on_tick` SHALL mutate the actor's `TransformComponent` in-place, `RequestReload` SHALL tear down the previous instance and instantiate a fresh one on the next `Tick`, and `on_destroy` SHALL run cleanly without dangling `TransformComponent` or stale `PyObject` references

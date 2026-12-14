@@ -1,4 +1,4 @@
-> Status (2026-12-15): **active**; owner: `add-unified-script-abstraction`. Phase 1 (`engine/script` core abstraction, reflection bridge, flat C ABI, `plugins/python` hardening/ergonomics, and Win32 static CPython 3.13.9 provisioning) is implemented and live-verified (`ScriptTest` 5/5, `PythonRuntimeTest` 13/13, `CMakeSourceOwnership` 26/26 pass); Phase 2 (`plugins/script-csharp`) and Phase 3 (World/Component integration) remain deferred for follow-up.
+> Status (2026-12-15): **active**; owner: `add-unified-script-abstraction`. Phase 1 (`engine/script` core abstraction, reflection bridge, flat C ABI, `plugins/python` hardening/ergonomics, Win32 static CPython 3.13.9 provisioning) and Phase 3 (`IScriptInstance`, `ScriptComponent`, `ScriptWorldSubSystem`, `PythonScriptInstance`, and World/Actor integration tests) are implemented and live-verified; Phase 2 (`plugins/script-csharp`) remains explicitly deferred until requested.
 
 ## Why
 

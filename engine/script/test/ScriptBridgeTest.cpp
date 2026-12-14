@@ -5,13 +5,19 @@
 #include <gtest/gtest.h>
 
 #include <framework/serialization/SerializationContext.h>
+#include <framework/world/Actor.h>
+#include <framework/world/World.h>
+#include <framework/world/WorldSubSystemRegistry.h>
 #include <script/IScriptBackend.h>
 #include <script/ScriptBackendRegistry.h>
+#include <script/ScriptComponent.h>
 #include <script/ScriptHostApi.h>
 #include <script/ScriptReflectionBridge.h>
+#include <script/ScriptWorldSubSystem.h>
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -68,9 +74,98 @@ namespace {
         }
     };
 
+    struct DummyLifecycleCounters {
+        int                                   created          = 0;
+        int                                   started          = 0;
+        int                                   ticks            = 0;
+        int                                   destroyed        = 0;
+        float                                 totalDt          = 0.0f;
+        bool                                  failOnTick       = false;
+        std::function<void(World *, Actor *)> onTickSideEffect;
+    };
+
+    class DummyInstance final : public IScriptInstance {
+    public:
+        DummyInstance(std::string inLang, DummyLifecycleCounters *inCounters)
+            : languageId(std::move(inLang)), counters(inCounters)
+        {
+        }
+
+        std::string_view GetLanguageId() const override
+        {
+            return languageId;
+        }
+
+        bool IsValid() const override
+        {
+            return valid;
+        }
+
+        ScriptDiagnostic OnCreate(World *inWorld, Actor *inActor) override
+        {
+            world = inWorld;
+            actor = inActor;
+            if (counters != nullptr) {
+                ++counters->created;
+            }
+            return ScriptDiagnostic::Success();
+        }
+
+        ScriptDiagnostic OnStart() override
+        {
+            if (counters != nullptr) {
+                ++counters->started;
+            }
+            return ScriptDiagnostic::Success();
+        }
+
+        ScriptDiagnostic OnTick(float deltaTime) override
+        {
+            const bool returnError = counters != nullptr && counters->failOnTick;
+            if (counters != nullptr) {
+                ++counters->ticks;
+                counters->totalDt += deltaTime;
+                if (counters->onTickSideEffect) {
+                    auto effect = counters->onTickSideEffect;
+                    effect(world, actor);
+                }
+            }
+            return returnError ? ScriptDiagnostic::Error(ScriptErrorCode::RUNTIME_ERROR, "tick failed after detach")
+                               : ScriptDiagnostic::Success();
+        }
+
+        void OnDestroy() override
+        {
+            if (valid) {
+                valid = false;
+                if (counters != nullptr) {
+                    ++counters->destroyed;
+                }
+            }
+        }
+
+        ScriptDiagnostic SetProperty(std::string_view, const Any &) override
+        {
+            return ScriptDiagnostic::Success();
+        }
+
+        ScriptDiagnostic GetProperty(std::string_view, Any &) const override
+        {
+            return ScriptDiagnostic::Error(ScriptErrorCode::UNSUPPORTED, "not implemented");
+        }
+
+    private:
+        std::string             languageId;
+        DummyLifecycleCounters *counters = nullptr;
+        World                  *world    = nullptr;
+        Actor                  *actor    = nullptr;
+        bool                    valid    = true;
+    };
+
     class DummyRuntime final : public IScriptRuntime {
     public:
-        explicit DummyRuntime(ScriptBackendDesc inDesc) : desc(std::move(inDesc))
+        explicit DummyRuntime(ScriptBackendDesc inDesc, DummyLifecycleCounters *inCounters = nullptr)
+            : desc(std::move(inDesc)), counters(inCounters)
         {
         }
 
@@ -95,14 +190,22 @@ namespace {
             initialized = false;
         }
 
+        ScriptDiagnostic CreateInstance(const ScriptInstanceDesc &, std::unique_ptr<IScriptInstance> &outInstance) override
+        {
+            outInstance = std::make_unique<DummyInstance>(desc.languageId, counters);
+            return ScriptDiagnostic::Success();
+        }
+
     private:
-        ScriptBackendDesc desc;
-        bool              initialized = false;
+        ScriptBackendDesc       desc;
+        DummyLifecycleCounters *counters    = nullptr;
+        bool                    initialized = false;
     };
 
     class DummyBackend final : public IScriptBackend {
     public:
-        explicit DummyBackend(ScriptBackendDesc inDesc) : runtime(std::move(inDesc))
+        explicit DummyBackend(ScriptBackendDesc inDesc, DummyLifecycleCounters *inCounters = nullptr)
+            : runtime(std::move(inDesc), inCounters)
         {
         }
 
@@ -148,6 +251,8 @@ namespace {
             .Member<&TestOuter::scores>("scores")
             .MemberFunction<&TestOuter::SumWith>("SumWith")
             .MemberFunction<&TestOuter::ScaleInner>("ScaleInner");
+        ScriptComponent::Reflect(ctx);
+        ScriptWorldSubSystem::RegisterWorldSubSystem();
     }
 
 } // namespace
@@ -457,4 +562,123 @@ TEST(ScriptHostApiTest, FlatCAbiForManagedAndNativeBackends)
 
     ASSERT_EQ(api->DestroyObject(innerHandle), static_cast<uint32_t>(ScriptErrorCode::OK));
     ASSERT_EQ(api->DestroyObject(outerHandle), static_cast<uint32_t>(ScriptErrorCode::OK));
+}
+
+TEST(ScriptWorldTest, MultiBackendLifecycleReloadAndSimulationControl)
+{
+    auto &registry = ScriptBackendRegistry::Get();
+    registry.Clear();
+
+    DummyLifecycleCounters alphaCounters;
+    DummyLifecycleCounters betaCounters;
+    DummyBackend           alphaBackend(
+        ScriptBackendDesc{"alpha", "Alpha", ScriptExecutionModel::INTERPRETED, ScriptCapabilities::NONE, {".alpha"}},
+        &alphaCounters);
+    DummyBackend betaBackend(
+        ScriptBackendDesc{"beta", "Beta", ScriptExecutionModel::JIT_MANAGED, ScriptCapabilities::NONE, {".beta"}},
+        &betaCounters);
+    ASSERT_TRUE(registry.Register("alpha", &alphaBackend));
+    ASSERT_TRUE(registry.Register("beta", &betaBackend));
+
+    WorldPtr world(World::CreateWorld());
+    world->Init();
+    auto sub = WorldSubSystemRegistry::Get().Create(Name(ScriptWorldSubSystem::SUBSYSTEM_NAME), *world, Any());
+    ASSERT_NE(sub, nullptr);
+    world->AddSubSystem(Name(ScriptWorldSubSystem::SUBSYSTEM_NAME), sub.release());
+
+    auto *actorA = world->CreateActor("ActorA");
+    auto *compA  = actorA->AddComponent<ScriptComponent>();
+    ASSERT_NE(compA, nullptr);
+    ASSERT_TRUE(compA->EditData([](ScriptComponentData &d) {
+        d.languageId   = "alpha";
+        d.className    = "AlphaBehavior";
+        d.enabled      = true;
+        d.tickInEditor = false;
+    }));
+
+    auto *actorB = world->CreateActor("ActorB");
+    auto *compB  = actorB->AddComponent<ScriptComponent>();
+    ASSERT_NE(compB, nullptr);
+    ASSERT_TRUE(compB->EditData([](ScriptComponentData &d) {
+        d.scriptPath   = "scripts/hero.beta";
+        d.className    = "BetaBehavior";
+        d.enabled      = true;
+        d.tickInEditor = true;
+    }));
+
+    // Before StartSimulation: only tickInEditor component runs.
+    world->Tick(0.1f);
+    EXPECT_EQ(alphaCounters.ticks, 0);
+    EXPECT_EQ(betaCounters.ticks, 1);
+
+    // During simulation: both backends run concurrently in the same World.
+    world->StartSimulation();
+    world->Tick(0.25f);
+    world->Tick(0.25f);
+    EXPECT_EQ(alphaCounters.created, 1);
+    EXPECT_EQ(alphaCounters.started, 1);
+    EXPECT_EQ(alphaCounters.ticks, 2);
+    EXPECT_FLOAT_EQ(alphaCounters.totalDt, 0.5f);
+    EXPECT_EQ(betaCounters.ticks, 3);
+
+    // Deferred reload tears down old instance and creates a fresh one on Tick safe point.
+    compA->RequestReload();
+    world->Tick(0.5f);
+    EXPECT_EQ(alphaCounters.destroyed, 1);
+    EXPECT_EQ(alphaCounters.created, 2);
+    EXPECT_EQ(alphaCounters.ticks, 3);
+    EXPECT_FLOAT_EQ(alphaCounters.totalDt, 1.0f);
+
+    // StopSimulation tears down non-editor component while preserving tickInEditor.
+    world->StopSimulation();
+    EXPECT_EQ(alphaCounters.destroyed, 2);
+    EXPECT_EQ(betaCounters.destroyed, 0);
+
+    world->Reset();
+    EXPECT_EQ(betaCounters.destroyed, 1);
+    registry.Clear();
+}
+
+TEST(ScriptWorldTest, ReentrantActorRemovalDuringTickIsSafe)
+{
+    auto &registry = ScriptBackendRegistry::Get();
+    registry.Clear();
+
+    DummyLifecycleCounters counters;
+    counters.failOnTick       = true;
+    counters.onTickSideEffect = [](World *w, Actor *a) {
+        if (w != nullptr && a != nullptr) {
+            w->DetachFromWorld(a);
+        }
+    };
+    DummyBackend backend(
+        ScriptBackendDesc{"reent", "Reentrant", ScriptExecutionModel::INTERPRETED, ScriptCapabilities::NONE, {".re"}},
+        &counters);
+    ASSERT_TRUE(registry.Register("reent", &backend));
+
+    WorldPtr world(World::CreateWorld());
+    world->Init();
+    auto sub = WorldSubSystemRegistry::Get().Create(Name(ScriptWorldSubSystem::SUBSYSTEM_NAME), *world, Any());
+    ASSERT_NE(sub, nullptr);
+    world->AddSubSystem(Name(ScriptWorldSubSystem::SUBSYSTEM_NAME), sub.release());
+
+    auto *actor = world->CreateActor("SelfDestruct");
+    auto *comp  = actor->AddComponent<ScriptComponent>();
+    ASSERT_NE(comp, nullptr);
+    ASSERT_TRUE(comp->EditData([](ScriptComponentData &d) {
+        d.languageId = "reent";
+        d.className  = "SelfDestructBehavior";
+        d.enabled    = true;
+    }));
+
+    world->StartSimulation();
+    world->Tick(0.1f);
+
+    EXPECT_EQ(counters.created, 1);
+    EXPECT_EQ(counters.ticks, 1);
+    EXPECT_EQ(counters.destroyed, 1);
+
+    world->StopSimulation();
+    world->Reset();
+    registry.Clear();
 }
