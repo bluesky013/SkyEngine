@@ -34,8 +34,13 @@ else()
 		"$<$<NOT:$<CONFIG:Debug>>:${${LIB_NAME}_LIBRARY_RELEASE}>"
 		"$<$<CONFIG:Debug>:${${LIB_NAME}_LIBRARY_DEBUG}>"
 		${FT_EXT_LIBS})
-	set(${LIB_NAME}_DYNAMIC_LIBRARY
-		"${${LIB_NAME}_LIBS_DIR}/$<IF:$<CONFIG:Debug>,Debug,Release>/${CMAKE_SHARED_LIBRARY_PREFIX}assimp${CMAKE_SHARED_LIBRARY_SUFFIX}")
+	if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+		set(${LIB_NAME}_DYNAMIC_LIBRARY
+			"${${LIB_NAME}_LIBS_DIR}/$<IF:$<CONFIG:Debug>,Debug,Release>/libassimp.so.6")
+	else()
+		set(${LIB_NAME}_DYNAMIC_LIBRARY
+			"${${LIB_NAME}_LIBS_DIR}/$<IF:$<CONFIG:Debug>,Debug,Release>/${CMAKE_SHARED_LIBRARY_PREFIX}assimp${CMAKE_SHARED_LIBRARY_SUFFIX}")
+	endif()
 endif()
 
 add_library(${TARGET_WITH_NAMESPACE} INTERFACE IMPORTED GLOBAL)

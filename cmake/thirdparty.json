@@ -216,6 +216,13 @@
 			"header_only": false,
 			"options": {
 				"FT_DISABLE_BZIP2": "ON"
+			},
+			"options_Linux": {
+				"CMAKE_POSITION_INDEPENDENT_CODE": "ON",
+				"FT_DISABLE_ZLIB": "ON",
+				"FT_DISABLE_PNG": "ON",
+				"FT_DISABLE_BROTLI": "ON",
+				"FT_DISABLE_HARFBUZZ": "ON"
 			}
 		},
 		{
@@ -342,7 +349,8 @@
 			"platforms": [
 				"Win32",
 				"MacOS-x86",
-				"MacOS-arm"
+				"MacOS-arm",
+				"Linux"
 			]
 		},
 		{

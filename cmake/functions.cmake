@@ -78,13 +78,30 @@ function(sky_add_library)
                 endif()
 
                 get_target_property(tmpDlls ${dep} INTERFACE_DYN_LIBS)
-                if (tmpDlls)
+                if (tmpDlls AND CMAKE_RUNTIME_OUTPUT_DIRECTORY)
+                    get_property(_sky_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+                    set(_sky_dyn_dir "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
+                    if (_sky_multi_config)
+                        string(APPEND _sky_dyn_dir "/$<CONFIG>")
+                        foreach(_cfg IN LISTS CMAKE_CONFIGURATION_TYPES)
+                            string(TOUPPER "${_cfg}" _cfg_upper)
+                            if (CMAKE_RUNTIME_OUTPUT_DIRECTORY_${_cfg_upper})
+                                set(_sky_dyn_dir "$<IF:$<CONFIG:${_cfg}>,${CMAKE_RUNTIME_OUTPUT_DIRECTORY_${_cfg_upper}},${_sky_dyn_dir}>")
+                            endif()
+                        endforeach()
+                    elseif (CMAKE_BUILD_TYPE)
+                        string(TOUPPER "${CMAKE_BUILD_TYPE}" _cfg_upper)
+                        if (CMAKE_RUNTIME_OUTPUT_DIRECTORY_${_cfg_upper})
+                            set(_sky_dyn_dir "${CMAKE_RUNTIME_OUTPUT_DIRECTORY_${_cfg_upper}}")
+                        endif()
+                    endif()
                     foreach(dll ${tmpDlls})
                         get_filename_component(dllName ${dll} NAME)
                         add_custom_command(TARGET ${TMP_TARGET} POST_BUILD
-                                COMMAND ${CMAKE_COMMAND} -E copy
-                                ${dll}
-                                ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/$<CONFIG>/${dllName}
+                                COMMAND ${CMAKE_COMMAND} -E make_directory "${_sky_dyn_dir}"
+                                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                                "${dll}"
+                                "${_sky_dyn_dir}/${dllName}"
                                 )
                     endforeach()
                 endif()

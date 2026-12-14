@@ -42,11 +42,11 @@ GitHub Actions workflows run on pushes and pull requests to `main`, and can also
 | --- | --- | --- | --- | --- |
 | Windows (`Win32`, x86_64) | `cmake.yml` / `windows-debug` | `windows-2022`, VS 2022, Debug | Full build (`SandboxEditor` + tests; USD/Python/Tracy off) + headless CTest (`-LE '^(gpu\|locale)$'`) | Enabled |
 | macOS Intel (`MacOS-x86`, x86_64) | `cmake.yml` / `macos-x86-debug` | `macos-15-intel`, Xcode, Debug | Full build (`SandboxEditor` + tests; USD/Python/Tracy off) + headless CTest (`-LE '^(gpu\|locale)$'`) | Enabled |
+| Linux (`Linux`, x86_64) | `cmake.yml` / `linux-debug` | `ubuntu-latest`, GCC + Ninja, Debug | Full build (`SandboxEditor` + tests; USD/Python/Tracy off) + headless CTest (`-LE '^(gpu\|locale)$'`) | Enabled |
 | Android (`Android`, arm64-v8a) | `cmake.yml` / `android-debug` | `ubuntu-latest`, Android NDK + Ninja (API 31), Debug | Runtime cross-compile (`SKY_BUILD_SANDBOX=OFF`, `SKY_BUILD_TOOL=OFF`, `SKY_BUILD_TEST=OFF`) | Enabled |
 | iOS (`IOS`, OS64 arm64) | `cmake.yml` / `ios-debug` | `macos-15`, Xcode + `ios-cmake` (iOS 13.0+), Debug | Unsigned runtime cross-compile (`SKY_BUILD_SANDBOX=OFF`, `SKY_BUILD_TOOL=OFF`, `SKY_BUILD_TEST=OFF`, `CODE_SIGNING_ALLOWED=NO`) | Enabled |
 | Build contracts (`source-ownership`) | `build-contracts.yml` / `source-ownership` | `windows-latest`, Python 3 | CMake source-ownership contract tests without third-party SDKs | Enabled |
 | macOS Apple Silicon (`MacOS-arm`, arm64) | — | — | Local Xcode build supported; no CI job or prebuilt archive yet | Not in CI |
-| Linux (`Linux`, x86_64) | — | — | Local Ninja build supported | Not in CI |
 | HarmonyOS (`HarmonyOS`, arm64-v8a) | — | — | Local build via Huawei OHOS Native SDK (API 26) | Not in CI |
 
 ## Repository Layout

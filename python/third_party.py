@@ -491,10 +491,11 @@ def run_cmake(build_dir: str, source_dir: str, build_type, options: dict[str, st
     Path(build_dir).mkdir(parents=True, exist_ok=True)
 
     # 准备CMake命令
+    generator = resolve_cmake_generator(args.platform)
     if cache:
-        cmake_cmd = ["cmake", "-S", source_dir, "-C", cache, "-B", build_dir, "-G", tool_chain[args.platform]]
+        cmake_cmd = ["cmake", "-S", source_dir, "-C", cache, "-B", build_dir, "-G", generator]
     else:
-        cmake_cmd = ["cmake", "-S", source_dir, "-B", build_dir, "-G", tool_chain[args.platform]]
+        cmake_cmd = ["cmake", "-S", source_dir, "-B", build_dir, "-G", generator]
 
     # 添加选项
     if options:
@@ -705,6 +706,33 @@ def package_options(package, platform):
     return options
 
 
+def resolve_linux_ninja():
+    found = shutil.which('ninja')
+    if found:
+        return found
+    for candidate in (
+        Path(sys.executable).parent / 'ninja',
+        Path(sys.executable).resolve().parent / 'ninja',
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate.as_posix()
+    return None
+
+
+def resolve_cmake_generator(platform):
+    generator = tool_chain[platform]
+    if platform == 'Linux' and generator == 'Ninja' and not resolve_linux_ninja():
+        return 'Unix Makefiles'
+    return generator
+
+
+def fill_linux_config(options):
+    options.setdefault('CMAKE_POSITION_INDEPENDENT_CODE', 'ON')
+    ninja = resolve_linux_ninja()
+    if ninja and not shutil.which('ninja'):
+        options.setdefault('CMAKE_MAKE_PROGRAM', ninja)
+
+
 def fill_common_options(options, build_type, install_dir):
     cmake_modules_path = os.path.join(args.engine, 'cmake', 'thirdparty').replace('\\', '/')
     options['3RD_PATH'] = get_platform_output_root()
@@ -723,6 +751,8 @@ def fill_common_options(options, build_type, install_dir):
         fill_ios_config(options)
     elif args.platform in MACOS_ARCHITECTURES:
         options.update(apple_target_options(args.platform))
+    elif args.platform == 'Linux':
+        fill_linux_config(options)
 
 def slang_build_identity(source_dir, options):
     try:
@@ -804,9 +834,10 @@ def build_package_type(name, source_dir, build_type, options, cache, components,
         # header-only: configure + install only, skip build
         Path(build_dir).mkdir(parents=True, exist_ok=True)
 
-        cmake_cmd = ["cmake", "-S", source_dir, "-B", build_dir, "-G", tool_chain[args.platform]]
+        generator = resolve_cmake_generator(args.platform)
+        cmake_cmd = ["cmake", "-S", source_dir, "-B", build_dir, "-G", generator]
         if cache:
-            cmake_cmd = ["cmake", "-S", source_dir, "-C", cache, "-B", build_dir, "-G", tool_chain[args.platform]]
+            cmake_cmd = ["cmake", "-S", source_dir, "-C", cache, "-B", build_dir, "-G", generator]
         if options:
             for key, value in options.items():
                 cmake_cmd.extend([f"-D{key}={value}"])

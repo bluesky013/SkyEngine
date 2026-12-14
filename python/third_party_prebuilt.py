@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -188,6 +189,18 @@ def should_include_package_file(pkg_name, rel_path, platform, build_config, inst
     return True
 
 
+def _validate_package_symlink(entry_path, root_dir, label):
+    link_target = os.readlink(entry_path)
+    if not link_target or Path(link_target).is_absolute():
+        return f'unsafe symlink in {label}: {entry_path} -> {link_target}'
+    resolved = entry_path.resolve()
+    if not resolved.exists():
+        return f'broken symlink in {label}: {entry_path} -> {link_target}'
+    if not resolved.is_relative_to(root_dir.resolve()):
+        return f'symlink escapes {label}: {entry_path} -> {link_target}'
+    return None
+
+
 def collect_package_files(platform_root, package, platform, build_config, include_pdb=False, intermediate_root=None):
     """Return list of (source_path, archive_rel_posix) for one package."""
     name = package['name']
@@ -197,10 +210,16 @@ def collect_package_files(platform_root, package, platform, build_config, includ
             return [], f'tool directory missing: {tool_root}'
         collected = []
         for file_path in sorted(tool_root.rglob('*')):
-            if not file_path.is_file():
-                continue
             rel = file_path.relative_to(tool_root)
             if '.git' in rel.parts:
+                continue
+            if file_path.is_symlink():
+                err = _validate_package_symlink(file_path, tool_root, name)
+                if err:
+                    return [], err
+                if file_path.resolve().is_dir():
+                    continue
+            elif not file_path.is_file():
                 continue
             collected.append((file_path, (Path('_tools') / name / rel).as_posix()))
         return collected, None
@@ -212,10 +231,11 @@ def collect_package_files(platform_root, package, platform, build_config, includ
     install_layout = package.get('install_layout')
     collected = []
     for file_path in sorted(pkg_dir.rglob('*')):
-        if not file_path.is_file():
+        is_link = file_path.is_symlink()
+        if not is_link and not file_path.is_file():
             continue
         rel = file_path.relative_to(pkg_dir)
-        if should_include_package_file(
+        if not should_include_package_file(
             name,
             rel,
             platform,
@@ -223,7 +243,14 @@ def collect_package_files(platform_root, package, platform, build_config, includ
             install_layout=install_layout,
             include_pdb=include_pdb,
         ):
-            collected.append((file_path, (Path(name) / rel).as_posix()))
+            continue
+        if is_link:
+            err = _validate_package_symlink(file_path, pkg_dir, name)
+            if err:
+                return [], err
+            if file_path.resolve().is_dir():
+                continue
+        collected.append((file_path, (Path(name) / rel).as_posix()))
 
     if not collected:
         return [], f'no files matched for {name} ({build_config}) under {pkg_dir}'
@@ -373,6 +400,8 @@ def resolve_strip_tool(platform, ohos_sdk=None):
 def classify_strippable_binary(file_path, strip_mode):
     """Return 'archive' or 'shared' if file_path is a real binary matching strip_mode, else None."""
     path = Path(file_path)
+    if path.is_symlink():
+        return None
     name = path.name.lower()
     if strip_mode == 'apple':
         is_archive = name.endswith('.a')
@@ -535,25 +564,33 @@ def pack_platform_archive(
                 raw_bytes = 0
                 comp_bytes = 0
                 for src_path, arc_name in files:
-                    write_path = src_path
-                    if strip_mode:
-                        binary_kind = classify_strippable_binary(src_path, strip_mode)
-                        if binary_kind:
-                            staged_copy = strip_root / arc_name
-                            orig_size = Path(src_path).stat().st_size
-                            write_path = strip_debug_copy(
-                                src_path,
-                                staged_copy,
-                                strip_mode,
-                                binary_kind,
-                                strip_exe,
-                                codesign_exe=codesign_exe,
-                            )
-                            stripped_files += 1
-                            saved_raw_bytes += max(0, orig_size - write_path.stat().st_size)
-                    zf.write(write_path, arc_name)
-                    if write_path != src_path and write_path.exists():
-                        write_path.unlink()
+                    if src_path.is_symlink():
+                        link_target = os.readlink(src_path)
+                        link_info = zipfile.ZipInfo(arc_name)
+                        link_info.create_system = 3
+                        link_info.external_attr = (stat.S_IFLNK | 0o777) << 16
+                        link_info.compress_type = zipfile.ZIP_DEFLATED
+                        zf.writestr(link_info, link_target.encode('utf-8'))
+                    else:
+                        write_path = src_path
+                        if strip_mode:
+                            binary_kind = classify_strippable_binary(src_path, strip_mode)
+                            if binary_kind:
+                                staged_copy = strip_root / arc_name
+                                orig_size = Path(src_path).stat().st_size
+                                write_path = strip_debug_copy(
+                                    src_path,
+                                    staged_copy,
+                                    strip_mode,
+                                    binary_kind,
+                                    strip_exe,
+                                    codesign_exe=codesign_exe,
+                                )
+                                stripped_files += 1
+                                saved_raw_bytes += max(0, orig_size - write_path.stat().st_size)
+                        zf.write(write_path, arc_name)
+                        if write_path != src_path and write_path.exists():
+                            write_path.unlink()
                     info = zf.getinfo(arc_name)
                     raw_bytes += info.file_size
                     comp_bytes += info.compress_size
@@ -595,6 +632,7 @@ def extract_archive_safely(archive_path, platform_root, intermediate_root=None):
     staging_root.mkdir(parents=True, exist_ok=True)
 
     try:
+        staging_resolved = staging_root.resolve()
         with zipfile.ZipFile(archive_path, 'r') as zf:
             for member in zf.infolist():
                 rel = Path(member.filename)
@@ -603,18 +641,41 @@ def extract_archive_safely(archive_path, platform_root, intermediate_root=None):
                 if member.is_dir():
                     continue
                 if rel.parts and rel.parts[0] == '_tools':
-                    target = (intermediate_root / Path(*rel.parts[1:])).resolve()
-                    if not target.is_relative_to(intermediate_root):
-                        raise RuntimeError(f'unsafe tool entry: {member.filename}')
+                    base_root = intermediate_root
+                    rel_under_base = Path(*rel.parts[1:])
                 else:
-                    target = (staging_root / rel).resolve()
-                    if not target.is_relative_to(staging_root.resolve()):
-                        raise RuntimeError(f'unsafe archive entry: {member.filename}')
+                    base_root = staging_resolved
+                    rel_under_base = rel
+                target = Path(os.path.normpath(base_root / rel_under_base))
+                if not target.is_relative_to(base_root):
+                    raise RuntimeError(f'unsafe archive entry: {member.filename}')
+                # Reject traversal through any pre-existing symlinked parent directory.
+                cursor = base_root
+                for parent_part in target.relative_to(base_root).parts[:-1]:
+                    cursor = cursor / parent_part
+                    if cursor.is_symlink():
+                        raise RuntimeError(f'unsafe symlinked directory in archive: {member.filename}')
                 target.parent.mkdir(parents=True, exist_ok=True)
+                mode_bits = member.external_attr >> 16
+                if stat.S_ISLNK(mode_bits):
+                    link_target = zf.read(member).decode('utf-8')
+                    if not link_target or Path(link_target).is_absolute():
+                        raise RuntimeError(f'unsafe symlink target in archive: {member.filename} -> {link_target}')
+                    link_dest = Path(os.path.normpath(target.parent / link_target))
+                    if not link_dest.is_relative_to(base_root):
+                        raise RuntimeError(f'unsafe symlink target escapes root: {member.filename} -> {link_target}')
+                    if os.name == 'nt':
+                        raise RuntimeError(f'cannot extract POSIX symlink on Windows: {member.filename}')
+                    if target.exists() or target.is_symlink():
+                        target.unlink()
+                    os.symlink(link_target, target)
+                    continue
+                if target.is_symlink():
+                    target.unlink()
                 with zf.open(member, 'r') as src, open(target, 'wb') as dst:
                     shutil.copyfileobj(src, dst, length=1024 * 1024)
                 if os.name != 'nt':
-                    mode = (member.external_attr >> 16) & 0o777
+                    mode = mode_bits & 0o777
                     if mode:
                         os.chmod(target, mode)
 

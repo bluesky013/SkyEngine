@@ -179,6 +179,84 @@ jobs:
           path: build/Testing/Temporary/LastTest.log
           if-no-files-found: ignore
 
+  linux-debug:
+    name: Linux (x86_64 Debug)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      SCCACHE_CACHE_SIZE: 2G
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libx11-dev libxcb1-dev
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: Configure sccache directory
+        run: echo "SCCACHE_DIR=${{ runner.temp }}/sccache" >> "$GITHUB_ENV"
+
+      - name: Cache sccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: sccache-Linux-Debug-${{ github.sha }}
+          restore-keys: |
+            sccache-Linux-Debug-
+
+      - name: Cache prebuilt Linux Debug third-party SDK
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/sky_3rd/Linux
+          key: sky-3rd-Linux-Debug-${{ hashFiles('cmake/thirdparty_prebuilt.json', 'cmake/thirdparty.json') }}
+
+      - name: Fetch and verify prebuilt Linux Debug third-party SDK
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 python/third_party_fetch.py -p Linux -o "${{ runner.temp }}/sky_3rd" --config Debug
+
+      - name: Configure CMake
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+            -D3RD_PATH="${{ runner.temp }}/sky_3rd/Linux" \
+            -DSKY_BUILD_SANDBOX=ON \
+            -DSKY_BUILD_TEST=ON \
+            -DSKY_BUILD_USD=OFF \
+            -DSKY_BUILD_PYTHON=OFF \
+            -DSKY_USE_TRACY=OFF
+
+      - name: Build (Debug)
+        run: cmake --build build --parallel
+
+      - name: Show sccache stats and stop server
+        if: always()
+        run: |
+          if command -v sccache >/dev/null 2>&1; then
+            sccache --show-stats
+            sccache --stop-server
+          fi
+
+      - name: Run headless tests
+        run: |
+          ctest --test-dir build --output-on-failure --timeout 180 \
+            -LE '^(gpu|locale)$'
+
+      - name: Upload CTest log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-debug-ctest-log
+          path: build/Testing/Temporary/LastTest.log
+          if-no-files-found: ignore
+
   android-debug:
     name: Android (arm64-v8a Debug)
     runs-on: ubuntu-latest

@@ -368,6 +368,10 @@ class ThirdPartyPrebuiltTest(unittest.TestCase):
             self.assertEqual(PREBUILT.classify_strippable_binary(ar_lib, 'elf'), 'archive')
             self.assertEqual(PREBUILT.classify_strippable_binary(elf, 'elf'), 'shared')
             self.assertIsNone(PREBUILT.classify_strippable_binary(macho, 'elf'))
+            if os.name != 'nt':
+                elf_link = root / 'libfoo.so'
+                os.symlink('libfoo.so.1', elf_link)
+                self.assertIsNone(PREBUILT.classify_strippable_binary(elf_link, 'elf'))
 
     def test_pack_strips_debug_copy_without_mutating_source(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -435,6 +439,108 @@ class ThirdPartyPrebuiltTest(unittest.TestCase):
                 self.assertFalse(unstripped['manifest']['strip_debug'])
                 with zipfile.ZipFile(unstripped['archive_path'], 'r') as zf:
                     self.assertEqual(zf.read('sfmt/lib/Debug/libSFMT.a'), orig_bytes)
+
+    def test_linux_package_selection_and_upload_build_mode(self):
+        cfg = PREBUILT.load_prebuilt_config(ROOT)
+        packages = PREBUILT.load_thirdparty_packages(ROOT)
+        excluded = PREBUILT.resolve_exclude_set(cfg)
+        selected = {pkg['name'] for pkg in PREBUILT.select_prebuilt_packages(packages, 'Linux', excluded=excluded)}
+        for required in ('sfmt', 'slang', 'jolt', 'recast', 'miniaudio', 'enet', 'tracy', 'freetype', 'assimp', 'meshoptimizer', 'stb', 'nanosvg', 'astc'):
+            self.assertIn(required, selected)
+        for omitted in ('usd', 'onetbb', 'cpython', 'openssl', 'GKlib', 'metis', 'dxcompiler', 'd3d12ma', 'ispc_texcomp', 'ios-cmake'):
+            self.assertNotIn(omitted, selected)
+        self.assertEqual(UPLOAD.main(['-p', 'Linux', '-o', '/tmp/sky_3rd', '--build', '--config', 'Debug', '--dry-run']), 0)
+
+    def test_linux_config_sets_pic_and_resolves_generator(self):
+        bootstrap = _load_third_party_module()
+        with mock.patch.object(bootstrap.shutil, 'which', return_value=None), \
+                mock.patch.object(bootstrap, 'resolve_linux_ninja', return_value='/venv/bin/ninja'):
+            opts = {}
+            bootstrap.fill_linux_config(opts)
+            self.assertEqual(opts['CMAKE_POSITION_INDEPENDENT_CODE'], 'ON')
+            self.assertEqual(opts['CMAKE_MAKE_PROGRAM'], '/venv/bin/ninja')
+            self.assertEqual(bootstrap.resolve_cmake_generator('Linux'), 'Ninja')
+
+        with mock.patch.object(bootstrap, 'resolve_linux_ninja', return_value=None):
+            self.assertEqual(bootstrap.resolve_cmake_generator('Linux'), 'Unix Makefiles')
+
+    def test_extract_preserves_posix_symlinks_and_rejects_escape(self):
+        if os.name == 'nt':
+            self.skipTest('POSIX symlinks require a POSIX platform')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            engine, _ = self._create_fake_engine_and_3rd(root)
+            packages = json.loads((engine / 'cmake/thirdparty.json').read_text(encoding='utf-8'))['packages']
+            definitions = {item['name']: item for item in packages}
+            src_3rd = root / 'src_linux_3rd'
+            linux_dir = src_3rd / 'Linux'
+            metadata = {
+                pkg['name']: {
+                    'key': PREBUILT.compute_package_key(pkg, 'Linux', definitions=definitions, engine_root=engine),
+                    'platform': 'Linux',
+                }
+                for pkg in packages[:2]
+            }
+            linux_dir.mkdir(parents=True)
+            (linux_dir / 'build_metadata.json').write_text(json.dumps(metadata), encoding='utf-8')
+            lib_dir = linux_dir / 'sfmt/lib/Debug'
+            lib_dir.mkdir(parents=True, exist_ok=True)
+            payload = b'\x7fELF' + b'D' * 1024
+            stripped_payload = b'\x7fELFSTRIPPED'
+            (lib_dir / 'libassimp.so.6.0.2').write_bytes(payload)
+            os.symlink('libassimp.so.6.0.2', lib_dir / 'libassimp.so.6')
+            os.symlink('libassimp.so.6', lib_dir / 'libassimp.so')
+            rj = linux_dir / 'rapidjson/include/rapidjson.h'
+            rj.parent.mkdir(parents=True, exist_ok=True)
+            rj.write_text('rj', encoding='utf-8')
+
+            def fake_strip(src_path, dst_path, strip_mode, binary_kind, strip_exe, codesign_exe=None):
+                dst_path.parent.mkdir(parents=True, exist_ok=True)
+                dst_path.write_bytes(stripped_payload)
+                return dst_path
+
+            archive = root / 'stage/sky_3rd_v1.0.0_Linux_Debug.zip'
+            with mock.patch.object(PREBUILT, 'resolve_strip_tool', return_value=('elf', '/usr/bin/strip', None)), \
+                    mock.patch.object(PREBUILT, 'strip_debug_copy', side_effect=fake_strip) as strip_mock:
+                result = PREBUILT.pack_platform_archive(
+                    output_root=src_3rd,
+                    platform='Linux',
+                    archive_path=archive,
+                    version='v1.0.0',
+                    build_config='Debug',
+                    engine_root=engine,
+                    excluded={'usd'},
+                )
+                # Only the real shared object is stripped; symlinks are stored verbatim.
+                self.assertEqual(strip_mock.call_count, 1)
+                self.assertEqual(result['stripped_files'], 1)
+            with zipfile.ZipFile(archive, 'r') as zf:
+                link_info = zf.getinfo('sfmt/lib/Debug/libassimp.so')
+                self.assertTrue(stat.S_ISLNK(link_info.external_attr >> 16))
+                self.assertEqual(zf.read(link_info), b'libassimp.so.6')
+
+            dst_3rd = root / 'dst_linux_3rd'
+            rc = FETCH.main([
+                '-p', 'Linux',
+                '-o', str(dst_3rd),
+                '-e', str(engine),
+                '--config', 'Debug',
+                '--local-archive', str(archive),
+            ])
+            self.assertEqual(rc, 0)
+            extracted_link = dst_3rd / 'Linux/sfmt/lib/Debug/libassimp.so'
+            self.assertTrue(extracted_link.is_symlink())
+            self.assertEqual(os.readlink(extracted_link), 'libassimp.so.6')
+            self.assertEqual(extracted_link.read_bytes(), stripped_payload)
+
+            bad_archive = root / 'stage/bad_symlink.zip'
+            with zipfile.ZipFile(bad_archive, 'w') as zf:
+                bad_info = zipfile.ZipInfo('sfmt/lib/Debug/escape.so')
+                bad_info.create_system = 3
+                bad_info.external_attr = (stat.S_IFLNK | 0o777) << 16
+                zf.writestr(bad_info, b'../../../../etc/passwd')
+            with self.assertRaisesRegex(RuntimeError, 'unsafe symlink target escapes root'):
+                PREBUILT.extract_archive_safely(bad_archive, root / 'dst_escape/Linux')
 
 
 if __name__ == '__main__':

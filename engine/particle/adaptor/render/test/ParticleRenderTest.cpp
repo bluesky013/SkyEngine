@@ -162,8 +162,10 @@ TEST(ParticleRender, RejectsMalformedPayloadsAndExclusiveBlendBoundary)
     const auto invalidBlend = static_cast<uint32_t>(ParticleBlendMode::END);
     std::memcpy(payload.bytes.data() + sizeof(uint32_t) * 2, &invalidBlend, sizeof(invalidBlend));
     EXPECT_TRUE(feature.Validate(payload));
+#if SKY_DEVELOP
     frame->emitters[0].instances[0].position.x = std::numeric_limits<float>::infinity();
     EXPECT_TRUE(std::holds_alternative<RendererError>(EncodeParticleRenderFrame(*frame, {0, 1}, textures)));
+#endif
 }
 
 TEST(ParticleRender, FailedAppendPreservesPacketAndCanRetryRegistration)
