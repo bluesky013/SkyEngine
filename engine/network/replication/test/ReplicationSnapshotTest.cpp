@@ -8,6 +8,7 @@
 #include <network/replication/SpatialInterest.h>
 
 #include <algorithm>
+#include <cmath>
 #include <gtest/gtest.h>
 #include <limits>
 #include <memory>

@@ -6,6 +6,7 @@
 
 #include <network/replication/ReplicationTypes.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <unordered_map>
