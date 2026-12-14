@@ -2,13 +2,20 @@
 // Created on 2026/10/03.
 //
 
+#include <network/replication/ReplicationHost.h>
 #include <network/replication/ReplicationSnapshot.h>
 #include <network/world/ActorReplicationSource.h>
+#include <network/world/NetworkWorldHost.h>
+#include <network/world/NetworkWorldSubSystem.h>
 
 #include <framework/serialization/SerializationContext.h>
 #include <framework/world/Actor.h>
 #include <framework/world/Component.h>
 #include <framework/world/ComponentFactory.h>
+#include <framework/world/TransformComponent.h>
+#include <framework/world/WorldSubSystemRegistry.h>
+
+#include "LoopbackBackend.h"
 
 #include <gtest/gtest.h>
 
@@ -97,6 +104,7 @@ namespace {
             ReplComponent::Reflect(SerializationContext::Get());
             ComponentFactory::Get()->RegisterComponent<ReplComponent>("NetworkWorldTest");
             SerializationContext::Get()->Register<ReplicaRemovalGuard>("ReplicaRemovalGuard");
+            RegisterNetworkWorldMeta(SerializationContext::Get());
         }
     };
 
@@ -309,4 +317,248 @@ TEST(ActorReplicationSourceTest, FieldEncodeApply)
     comp->SetY(0.f);
     record->ApplyField(1, fieldY);
     EXPECT_FLOAT_EQ(comp->GetY(), 2.f);
+}
+
+TEST(ActorReplicationSourceTest, DormantTickEmitsNoEmptySnapshotAndKeepsSequenceContiguous)
+{
+    std::unique_ptr<World> server(World::CreateWorld());
+    std::unique_ptr<World> client(World::CreateWorld());
+
+    const Uuid idA = Uuid::CreateWithSeed(101);
+    const Uuid idB = Uuid::CreateWithSeed(202);
+    auto      *compA = server->CreateActor(idA)->AddComponent<ReplComponent>();
+    auto      *compB = server->CreateActor(idB)->AddComponent<ReplComponent>();
+    ASSERT_NE(compA, nullptr);
+    ASSERT_NE(compB, nullptr);
+    compA->SetX(1.f);
+    compB->SetX(2.f);
+
+    const Uuid typeId = TypeInfoObj<ReplComponent>::Get()->RtInfo()->registeredId;
+    ActorReplicationSource serverSource(*server);
+    serverSource.RegisterComponent(typeId, REPL_TYPE);
+
+    client->CreateActor(idA);
+    client->CreateActor(idB);
+    ActorReplicationSource clientSource(*client);
+    clientSource.RegisterComponent(typeId, REPL_TYPE);
+
+    ReplicationConfig config;
+    SnapshotCodec::ConnectionState state;
+    EncodedRecordCache cache;
+    std::vector<std::vector<uint8_t>> messages;
+
+    SnapshotCodec::BuildStateMessages(serverSource, state, config, 1, ConnectionId{1, 1}, messages, &cache);
+    ASSERT_EQ(messages.size(), 1u);
+    SnapshotSequence applied = 0;
+    ASSERT_TRUE(SnapshotCodec::ApplyState(clientSource, messages[0], applied));
+    EXPECT_EQ(applied, 1u);
+    SnapshotCodec::Acknowledge(state, applied);
+
+    // Idle tick produces no message and preserves lastSent == 1.
+    SnapshotCodec::BuildStateMessages(serverSource, state, config, state.lastSent + 1, ConnectionId{1, 1}, messages,
+                                      &cache);
+    EXPECT_TRUE(messages.empty());
+    EXPECT_EQ(state.lastSent, 1u);
+
+    // Subsequent change emits contiguous delta sequence 2.
+    compA->SetX(7.f);
+    SnapshotCodec::BuildStateMessages(serverSource, state, config, state.lastSent + 1, ConnectionId{1, 1}, messages,
+                                      &cache);
+    ASSERT_EQ(messages.size(), 1u);
+    bool full = true;
+    ASSERT_TRUE(SnapshotCodec::ParseState(messages[0], applied, full));
+    EXPECT_EQ(applied, 2u);
+    EXPECT_FALSE(full);
+    ASSERT_TRUE(SnapshotCodec::ApplyState(clientSource, messages[0], applied));
+    EXPECT_FLOAT_EQ(client->GetActorByUuid(idA)->GetComponent<ReplComponent>()->GetX(), 7.f);
+    EXPECT_FLOAT_EQ(client->GetActorByUuid(idB)->GetComponent<ReplComponent>()->GetX(), 2.f);
+}
+
+TEST(ActorReplicationSourceTest, RevisionTrackingAndSpatialPositionSync)
+{
+    std::unique_ptr<World> world(World::CreateWorld());
+    const Uuid id    = Uuid::CreateWithSeed(808);
+    auto      *actor = world->CreateActor(id);
+    actor->AddComponent<ReplComponent>()->SetX(4.f);
+    actor->GetComponent<TransformComponent>()->SetLocalTranslation(Vector3{50.0f, 0.0f, 0.0f});
+
+    UniformGridInterestIndex grid(16.0f);
+    ActorReplicationSource   source(*world);
+    source.EnableRevisionTracking(true);
+    source.SetSpatialIndex(&grid);
+    source.RegisterComponent(TypeInfoObj<ReplComponent>::Get()->RtInfo()->registeredId, REPL_TYPE);
+    source.SyncSpatialPositions();
+
+    const uint32_t rev1 = source.GetRevision(id);
+    EXPECT_GE(rev1, 1u);
+    source.MarkDirty(id);
+    EXPECT_EQ(source.GetRevision(id), rev1 + 1u);
+
+    std::unordered_set<ReplicatedEntityId> prev;
+    std::unordered_set<ReplicatedEntityId> visible;
+    grid.Query(ViewerInterest{{0.0f, 0.0f, 0.0f}, 30.0f, 40.0f}, prev, visible);
+    EXPECT_TRUE(visible.empty());
+
+    grid.Query(ViewerInterest{{45.0f, 0.0f, 0.0f}, 10.0f, 15.0f}, prev, visible);
+    EXPECT_EQ(visible.count(ActorReplicationSource::EntityIdFor(id)), 1u);
+}
+
+TEST(NetworkWorldHostTest, ActorSpawnDespawnBufferedUntilPostTickApply)
+{
+    sky::net::test::LoopbackBackend serverBackend;
+    sky::net::test::LoopbackBackend clientBackend;
+    ASSERT_TRUE(serverBackend.Init());
+    ASSERT_TRUE(clientBackend.Init());
+
+    NetworkHostConfig sCfg;
+    sCfg.role = NetworkRole::Server;
+    NetworkHost serverHost(sCfg);
+    serverHost.SetServer(true);
+    serverHost.AttachBackend(NetworkRole::Server, &serverBackend);
+    serverHost.Listen(NetworkAddress::Parse("loopback:9610"));
+
+    NetworkHostConfig cCfg;
+    cCfg.role = NetworkRole::Client;
+    NetworkHost clientHost(cCfg);
+    clientHost.AttachBackend(NetworkRole::Client, &clientBackend);
+
+    std::unique_ptr<World> serverWorld(World::CreateWorld());
+    std::unique_ptr<World> clientWorld(World::CreateWorld());
+
+    const Uuid typeId = TypeInfoObj<ReplComponent>::Get()->RtInfo()->registeredId;
+    ActorReplicationSource serverSource(*serverWorld);
+    serverSource.RegisterComponent(typeId, REPL_TYPE);
+    ActorReplicationSource clientSource(*clientWorld);
+    clientSource.RegisterComponent(typeId, REPL_TYPE);
+
+    ReplicationHost serverRepl(serverHost, serverSource);
+    serverRepl.SetServer(true);
+    ReplicationHost clientRepl(clientHost, clientSource);
+
+    NetworkWorldHost serverWorldHost(serverHost, *serverWorld);
+    serverWorldHost.SetServer(true);
+    NetworkWorldHost clientWorldHost(clientHost, *clientWorld);
+
+    clientHost.Connect(NetworkAddress::Parse("loopback:9610"));
+    for (int i = 0; i < 10; ++i) {
+        clientHost.Update();
+        serverHost.Update();
+    }
+
+    const Uuid actorId = Uuid::CreateWithSeed(9001);
+    auto      *sActor  = serverWorld->CreateActor(actorId);
+    sActor->AddComponent<ReplComponent>()->SetX(12.5f);
+    serverWorldHost.BroadcastActorSpawn(actorId, 42u, SessionId{7});
+
+    // Deliver the spawn message during network update: actor MUST NOT be created yet.
+    for (int i = 0; i < 4; ++i) {
+        serverHost.Update();
+        clientHost.Update();
+    }
+    EXPECT_EQ(clientWorld->GetActorByUuid(actorId), nullptr);
+    EXPECT_EQ(clientWorldHost.PendingOpCount(), 1u);
+
+    // Apply safely after World::Tick(); actor now exists with exact authoritative UUID.
+    EXPECT_EQ(clientWorldHost.PostTickApply(), 1u);
+    ASSERT_NE(clientWorld->GetActorByUuid(actorId), nullptr);
+
+    // State snapshot now replicates component fields onto the spawned replica actor.
+    serverRepl.Update(1.0 / 30.0);
+    for (int i = 0; i < 4; ++i) {
+        serverHost.Update();
+        clientHost.Update();
+    }
+    auto *cComp = clientWorld->GetActorByUuid(actorId)->GetComponent<ReplComponent>();
+    ASSERT_NE(cComp, nullptr);
+    EXPECT_FLOAT_EQ(cComp->GetX(), 12.5f);
+
+    // Despawn is also deferred until PostTickApply.
+    serverWorldHost.BroadcastActorDespawn(actorId);
+    for (int i = 0; i < 4; ++i) {
+        serverHost.Update();
+        clientHost.Update();
+    }
+    EXPECT_NE(clientWorld->GetActorByUuid(actorId), nullptr);
+    EXPECT_EQ(clientWorldHost.PostTickApply(), 1u);
+    EXPECT_EQ(clientWorld->GetActorByUuid(actorId), nullptr);
+}
+
+TEST(NetworkWorldSubSystemTest, RegistersValidatesAndAttachesToWorld)
+{
+    ASSERT_TRUE(RegisterNetworkWorldSubSystem());
+    const auto *reg = WorldSubSystemRegistry::Get().GetRegistration(Name(NETWORK_WORLD_SUBSYSTEM_NAME.data()));
+    ASSERT_NE(reg, nullptr);
+
+    NetworkWorldConfig badCfg;
+    badCfg.tickRateHz = 0;
+    std::string error;
+    EXPECT_FALSE(reg->validate(Any(badCfg), error));
+    EXPECT_FALSE(error.empty());
+
+    NetworkWorldConfig okCfg;
+    okCfg.server     = true;
+    okCfg.tickRateHz = 30;
+    error.clear();
+    EXPECT_TRUE(reg->validate(Any(okCfg), error));
+
+    std::unique_ptr<World> world(World::CreateWorld());
+    auto sub = WorldSubSystemRegistry::Get().Create(Name(NETWORK_WORLD_SUBSYSTEM_NAME.data()), *world, Any(okCfg));
+    ASSERT_NE(sub, nullptr);
+    auto *rawSub = static_cast<NetworkWorldSubSystem *>(sub.get());
+    world->AddSubSystem(Name(NETWORK_WORLD_SUBSYSTEM_NAME.data()), sub.release());
+    EXPECT_NE(rawSub->GetHost(), nullptr);
+    EXPECT_NE(rawSub->GetSource(), nullptr);
+    EXPECT_NE(rawSub->GetReplicationHost(), nullptr);
+    EXPECT_NE(rawSub->GetWorldHost(), nullptr);
+    world->Tick(1.0f / 30.0f);
+    EXPECT_EQ(rawSub->PostTickApply(), 0u);
+
+    world.reset();
+    UnregisterNetworkWorldSubSystem();
+}
+
+TEST(ActorReplicationSourceTest, QuantizedFieldSpecShrinksWirePayloadAndRoundTrips)
+{
+    std::unique_ptr<World> server(World::CreateWorld());
+    std::unique_ptr<World> client(World::CreateWorld());
+
+    const Uuid id = Uuid::CreateWithSeed(909);
+    auto      *sComp = server->CreateActor(id)->AddComponent<ReplComponent>();
+    ASSERT_NE(sComp, nullptr);
+    sComp->SetX(12.75f);
+    sComp->SetY(-3.5f);
+    client->CreateActor(id)->AddComponent<ReplComponent>();
+
+    const Uuid typeId = TypeInfoObj<ReplComponent>::Get()->RtInfo()->registeredId;
+    ActorReplicationSource rawSource(*server);
+    rawSource.RegisterComponent(typeId, REPL_TYPE);
+    std::vector<uint8_t> rawBytes;
+    rawSource.FindReplica(ActorReplicationSource::EntityIdFor(id), REPL_TYPE)->Encode(rawBytes);
+
+    ActorReplicationSource serverSource(*server);
+    serverSource.RegisterComponent(typeId, REPL_TYPE);
+    ASSERT_TRUE(serverSource.SetFieldQuantization(REPL_TYPE, {"X", FieldQuantizeKind::BoundedFloat16, -100.0f, 100.0f}));
+    ASSERT_TRUE(serverSource.SetFieldQuantization(REPL_TYPE, {"Y", FieldQuantizeKind::HalfFloat16, 0.0f, 0.0f}));
+    EXPECT_FALSE(serverSource.SetFieldQuantization(REPL_TYPE, {"NoSuchField", FieldQuantizeKind::HalfFloat16, 0.0f, 0.0f}));
+
+    ActorReplicationSource clientSource(*client);
+    clientSource.RegisterComponent(typeId, REPL_TYPE);
+    ASSERT_TRUE(clientSource.SetFieldQuantization(REPL_TYPE, {"X", FieldQuantizeKind::BoundedFloat16, -100.0f, 100.0f}));
+    ASSERT_TRUE(clientSource.SetFieldQuantization(REPL_TYPE, {"Y", FieldQuantizeKind::HalfFloat16, 0.0f, 0.0f}));
+
+    std::vector<uint8_t> quantBytes;
+    serverSource.FindReplica(ActorReplicationSource::EntityIdFor(id), REPL_TYPE)->Encode(quantBytes);
+    EXPECT_LT(quantBytes.size(), rawBytes.size());
+
+    clientSource.FindReplica(ActorReplicationSource::EntityIdFor(id), REPL_TYPE)->Apply(quantBytes);
+    auto *cComp = client->GetActorByUuid(id)->GetComponent<ReplComponent>();
+    ASSERT_NE(cComp, nullptr);
+    EXPECT_NEAR(cComp->GetX(), 12.75f, 0.01f);
+    EXPECT_NEAR(cComp->GetY(), -3.5f, 0.01f);
+
+    // Type mismatch or invalid bounds must be rejected by SetFieldQuantization.
+    EXPECT_FALSE(serverSource.SetFieldQuantization(REPL_TYPE, {"X", FieldQuantizeKind::BoundedVec3_16, -10.0f, 10.0f}));
+    EXPECT_FALSE(serverSource.SetFieldQuantization(REPL_TYPE, {"X", FieldQuantizeKind::QuatSmallestThree48, 0.0f, 0.0f}));
+    EXPECT_FALSE(serverSource.SetFieldQuantization(REPL_TYPE, {"X", FieldQuantizeKind::BoundedFloat16, 10.0f, 10.0f}));
+    EXPECT_FALSE(serverSource.SetFieldQuantization(REPL_TYPE, {"X", FieldQuantizeKind::BoundedFloat16, 20.0f, 10.0f}));
 }

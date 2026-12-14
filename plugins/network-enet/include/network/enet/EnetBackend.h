@@ -24,6 +24,7 @@ namespace sky::net {
         ConnectionId  Connect(const ConnectDesc &desc) override;
         uint32_t Pump(INetEventSink &sink, uint32_t maxEvents, uint32_t waitMs) override;
         INetConnection *GetConnection(ConnectionId id) override;
+        uint32_t GetConnectionRttMs(ConnectionId id) override;
 
     private:
         struct Impl;

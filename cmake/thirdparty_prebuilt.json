@@ -8,6 +8,9 @@
     "onetbb",
     "cpython",
     "openssl",
+    "asio",
+    "protobuf",
+    "gns",
     "GKlib",
     "metis"
   ]

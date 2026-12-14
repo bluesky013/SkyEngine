@@ -7,6 +7,7 @@
 #include <network/detail/ByteCodec.h>
 
 #include <algorithm>
+#include <chrono>
 
 namespace sky::net {
 
@@ -16,15 +17,22 @@ namespace sky::net {
         if (playerCount > 0) {
             lastKnownInputs.resize(playerCount);
         }
-        host.SetConnectHandler([this](ConnectionId id) { HandleConnect(id); });
-        host.SetDisconnectHandler([this](ConnectionId id, DisconnectReason) { HandleDisconnect(id); });
-        host.SetMessageHandler([this](ConnectionId id, ChannelId channel, MessageSequence sequence,
-                                      std::span<const uint8_t> payload) {
-            HandleMessage(id, channel, sequence, payload);
-        });
+        connectObserver = host.AddConnectObserver([this](ConnectionId id) { HandleConnect(id); });
+        disconnectObserver =
+            host.AddDisconnectObserver([this](ConnectionId id, DisconnectReason) { HandleDisconnect(id); });
+        host.RegisterChannelHandler(LOCKSTEP_CHANNEL,
+                                    [this](ConnectionId id, ChannelId channel, MessageSequence sequence,
+                                           std::span<const uint8_t> payload) {
+                                        HandleMessage(id, channel, sequence, payload);
+                                    });
     }
 
-    LockstepHost::~LockstepHost() = default;
+    LockstepHost::~LockstepHost()
+    {
+        host.UnregisterChannelHandler(LOCKSTEP_CHANNEL);
+        host.RemoveConnectObserver(connectObserver);
+        host.RemoveDisconnectObserver(disconnectObserver);
+    }
 
     LockstepResult LockstepHost::Start()
     {
@@ -42,6 +50,9 @@ namespace sky::net {
         localInputs[frame] = bytes;
 
         if (authority) {
+            if (localPlayer >= playerCount) {
+                return;
+            }
             auto &slot = collected[frame];
             slot.resize(playerCount);
             auto &present = collectedPresent[frame];
@@ -158,6 +169,9 @@ namespace sky::net {
         sim.Advance(frame, inputs);
         record.hashAfter = sim.StateHash();
         lastStateHash = record.hashAfter;
+        if (traceRecorder != nullptr) {
+            traceRecorder->Record(frame, lastStateHash);
+        }
 
         if (!authority) {
             auto hashIt = authoritativeHashes.find(frame);
@@ -172,6 +186,20 @@ namespace sky::net {
 
         ring.push_back(std::move(record));
         TrimRing();
+        PruneLocalInputs();
+    }
+
+    LockstepStats LockstepHost::GetStats() const
+    {
+        LockstepStats s;
+        s.rollbackCount           = rollbackCount;
+        s.rollbackFramesSimulated = rollbackFramesSimulated;
+        s.lastRollbackMs          = lastRollbackMs;
+        s.maxRollbackMs           = maxRollbackMs;
+        s.budgetExceededResyncs   = budgetExceededResyncs;
+        s.desyncCount             = desyncCount;
+        s.resyncCount             = resyncCount;
+        return s;
     }
 
     LockstepResult LockstepHost::RollbackTo(LockstepFrame frame, const std::vector<std::vector<uint8_t>> &correctedInputs)
@@ -188,40 +216,113 @@ namespace sky::net {
             return LockstepResult::InvalidArgument;
         }
 
+        std::vector<uint8_t> preRollbackState;
+        sim.CaptureState(preRollbackState);
+
+        struct StagedReplay {
+            FrameRecord                       *target = nullptr;
+            std::vector<std::vector<uint8_t>>  inputs;
+            std::vector<uint8_t>               stateBefore;
+            uint64_t                           hashAfter = 0;
+        };
+        std::vector<StagedReplay> staged;
+        staged.reserve(static_cast<size_t>(currentFrame - frame));
+
+        const auto rollbackStart = std::chrono::steady_clock::now();
+        ++rollbackCount;
         sim.RestoreState(record->stateBefore);
         for (LockstepFrame f = frame; f < currentFrame; ++f) {
             FrameRecord *r = FindFrame(f);
             std::vector<std::vector<uint8_t>> inputs = (f == frame) ? correctedInputs : (r ? r->inputs : correctedInputs);
+            StagedReplay entry;
+            entry.target = r;
+            entry.inputs = inputs;
+            if (f == frame && r != nullptr) {
+                entry.stateBefore = r->stateBefore;
+            } else {
+                sim.CaptureState(entry.stateBefore);
+            }
             sim.Advance(f, inputs);
-            if (r != nullptr) {
-                r->inputs    = inputs;
-                r->hashAfter = sim.StateHash();
+            ++rollbackFramesSimulated;
+            entry.hashAfter = sim.StateHash();
+            staged.push_back(std::move(entry));
+
+            if (config.rollbackBudgetMs > 0.0) {
+                const double elapsedMs =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rollbackStart).count();
+                if (elapsedMs > config.rollbackBudgetMs) {
+                    // Restore pre-rollback state atomically so sim remains aligned with currentFrame until resync.
+                    sim.RestoreState(preRollbackState);
+                    lastRollbackMs = elapsedMs;
+                    maxRollbackMs  = std::max(maxRollbackMs, elapsedMs);
+                    ++budgetExceededResyncs;
+                    RequestResync();
+                    return LockstepResult::RollbackBudgetExceeded;
+                }
             }
         }
+
+        for (size_t i = 0; i < staged.size(); ++i) {
+            auto &entry = staged[i];
+            if (entry.target != nullptr) {
+                entry.target->inputs      = std::move(entry.inputs);
+                entry.target->stateBefore = std::move(entry.stateBefore);
+                entry.target->hashAfter   = entry.hashAfter;
+            }
+            if (traceRecorder != nullptr) {
+                traceRecorder->Record(frame + i, entry.hashAfter);
+            }
+        }
+        lastRollbackMs =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rollbackStart).count();
+        maxRollbackMs = std::max(maxRollbackMs, lastRollbackMs);
         lastStateHash = sim.StateHash();
         return LockstepResult::Ok;
     }
 
     void LockstepHost::HandleMessage(ConnectionId id, ChannelId channel, MessageSequence, std::span<const uint8_t> payload)
     {
-        if (channel != LOCKSTEP_CHANNEL || payload.empty()) {
+        if (channel != LOCKSTEP_CHANNEL) {
             return;
         }
-        switch (static_cast<LockstepMessage>(payload[0])) {
+        ByteReader reader(payload);
+        LockstepMessage msgType = LockstepMessage::Input;
+        if (!ReadEnumChecked(reader, msgType, LockstepMessage::Input)) {
+            return;
+        }
+        const std::span<const uint8_t> body = reader.Rest();
+        switch (msgType) {
         case LockstepMessage::Input:
-            HandleInputMessage(id, payload.subspan(1));
+            if (authority) {
+                HandleInputMessage(id, body);
+            }
             break;
         case LockstepMessage::Frame:
-            HandleFrameMessage(payload.subspan(1));
+            if (!authority) {
+                HandleFrameMessage(body);
+            }
             break;
         case LockstepMessage::Hash:
-            HandleHashMessage(payload.subspan(1));
+            if (!authority) {
+                HandleHashMessage(body);
+            }
             break;
         case LockstepMessage::ResyncRequest:
-            SendResyncState(id);
+            if (authority) {
+                SendResyncState(id);
+            }
             break;
         case LockstepMessage::ResyncState:
-            HandleResyncState(payload.subspan(1));
+            if (!authority) {
+                HandleResyncState(body);
+            }
+            break;
+        case LockstepMessage::ResyncChunk:
+            if (!authority) {
+                HandleResyncChunk(body);
+            }
+            break;
+        case LockstepMessage::Count:
             break;
         }
     }
@@ -229,9 +330,22 @@ namespace sky::net {
     void LockstepHost::HandleConnect(ConnectionId id)
     {
         if (authority) {
-            const LockstepPlayerId player = nextAssignedPlayer++;
-            playerOf[id] = player;
-            playerConn[player] = id;
+            LockstepPlayerId assigned = playerCount;
+            for (LockstepPlayerId candidate = 0; candidate < playerCount; ++candidate) {
+                if (candidate == localPlayer) {
+                    continue;
+                }
+                if (playerConn.find(candidate) == playerConn.end()) {
+                    assigned = candidate;
+                    break;
+                }
+            }
+            if (assigned >= playerCount) {
+                host.Disconnect(id, DisconnectReason::Backpressure);
+                return;
+            }
+            playerOf[id]         = assigned;
+            playerConn[assigned] = id;
         } else {
             authorityConn = id;
         }
@@ -251,6 +365,7 @@ namespace sky::net {
 
     void LockstepHost::HandleInputMessage(ConnectionId id, std::span<const uint8_t> payload)
     {
+        constexpr LockstepFrame MAX_FUTURE_INPUT_FRAMES = 256u;
         ByteReader reader(payload);
         uint64_t frame = 0;
         uint16_t size = 0;
@@ -258,7 +373,10 @@ namespace sky::net {
             return;
         }
         std::span<const uint8_t> bytes;
-        if (!reader.Bytes(size, bytes)) {
+        if (!reader.Bytes(size, bytes) || !reader.Rest().empty()) {
+            return;
+        }
+        if (frame < currentFrame || frame > currentFrame + MAX_FUTURE_INPUT_FRAMES) {
             return;
         }
         auto playerIt = playerOf.find(id);
@@ -266,6 +384,9 @@ namespace sky::net {
             return;
         }
         const LockstepPlayerId player = playerIt->second;
+        if (player >= playerCount) {
+            return;
+        }
         auto &slot = collected[frame];
         slot.resize(playerCount);
         auto &present = collectedPresent[frame];
@@ -326,13 +447,73 @@ namespace sky::net {
         ByteReader reader(payload);
         uint64_t frame = 0;
         uint32_t size = 0;
-        if (!reader.U64(frame) || !reader.U32(size)) {
+        if (!reader.U64(frame) || !reader.U32(size) || size > LOCKSTEP_MAX_RESYNC_BYTES) {
             return;
         }
         std::span<const uint8_t> state;
         if (!reader.Bytes(size, state)) {
             return;
         }
+        pendingResync = {};
+        ApplyResyncState(frame, state);
+    }
+
+    void LockstepHost::HandleResyncChunk(std::span<const uint8_t> payload)
+    {
+        ByteReader reader(payload);
+        uint64_t frame      = 0;
+        uint32_t transferId = 0;
+        uint32_t totalSize  = 0;
+        uint16_t chunkIndex = 0;
+        uint16_t chunkCount = 0;
+        uint16_t chunkLen   = 0;
+        if (!reader.U64(frame) || !reader.U32(transferId) || !reader.U32(totalSize) ||
+            !reader.U16(chunkIndex) || !reader.U16(chunkCount) || !reader.U16(chunkLen)) {
+            return;
+        }
+        if (chunkCount == 0 || chunkIndex >= chunkCount || totalSize == 0 || totalSize > LOCKSTEP_MAX_RESYNC_BYTES ||
+            chunkLen == 0 || chunkLen > totalSize) {
+            return;
+        }
+        std::span<const uint8_t> chunkData;
+        if (!reader.Bytes(chunkLen, chunkData)) {
+            return;
+        }
+
+        if (!pendingResync.active || pendingResync.transferId != transferId) {
+            if (chunkIndex != 0) {
+                return;
+            }
+            pendingResync = {};
+            pendingResync.active     = true;
+            pendingResync.frame      = frame;
+            pendingResync.transferId = transferId;
+            pendingResync.totalSize  = totalSize;
+            pendingResync.chunkCount = chunkCount;
+            pendingResync.buffer.reserve(totalSize);
+        } else if (pendingResync.frame != frame || pendingResync.totalSize != totalSize ||
+                   pendingResync.chunkCount != chunkCount || chunkIndex != pendingResync.receivedChunks) {
+            pendingResync = {};
+            return;
+        }
+
+        if (chunkData.size() > pendingResync.totalSize - pendingResync.buffer.size()) {
+            pendingResync = {};
+            return;
+        }
+        pendingResync.buffer.insert(pendingResync.buffer.end(), chunkData.begin(), chunkData.end());
+        ++pendingResync.receivedChunks;
+
+        if (pendingResync.receivedChunks == pendingResync.chunkCount) {
+            if (pendingResync.buffer.size() == pendingResync.totalSize) {
+                ApplyResyncState(pendingResync.frame, pendingResync.buffer);
+            }
+            pendingResync = {};
+        }
+    }
+
+    void LockstepHost::ApplyResyncState(LockstepFrame frame, std::span<const uint8_t> state)
+    {
         sim.RestoreState(state);
         currentFrame = frame;
         ring.clear();
@@ -384,19 +565,70 @@ namespace sky::net {
     {
         std::vector<uint8_t> state;
         sim.CaptureState(state);
-        std::vector<uint8_t> message;
-        ByteWriter writer(message);
-        writer.U8(static_cast<uint8_t>(LockstepMessage::ResyncState));
-        writer.U64(currentFrame);
-        writer.U32(static_cast<uint32_t>(state.size()));
-        writer.Bytes(state);
-        host.Send(id, LOCKSTEP_CHANNEL, message, DeliveryMode::ReliableOrdered);
+        if (state.size() > LOCKSTEP_MAX_RESYNC_BYTES) {
+            return;
+        }
+
+        constexpr uint32_t SINGLE_HEADER_SIZE = 1u + 8u + 4u;
+        constexpr uint32_t CHUNK_HEADER_SIZE  = 1u + 8u + 4u + 4u + 2u + 2u + 2u;
+        const uint32_t maxPayload = host.GetMaxUserPayload(id);
+
+        if (maxPayload == 0 || SINGLE_HEADER_SIZE + state.size() <= maxPayload) {
+            std::vector<uint8_t> message;
+            ByteWriter writer(message);
+            writer.U8(static_cast<uint8_t>(LockstepMessage::ResyncState));
+            writer.U64(currentFrame);
+            writer.U32(static_cast<uint32_t>(state.size()));
+            writer.Bytes(state);
+            host.Send(id, LOCKSTEP_CHANNEL, message, DeliveryMode::ReliableOrdered);
+            return;
+        }
+
+        if (maxPayload <= CHUNK_HEADER_SIZE || state.empty()) {
+            return;
+        }
+        const uint32_t maxChunkBytes = maxPayload - CHUNK_HEADER_SIZE;
+        const uint32_t totalSize     = static_cast<uint32_t>(state.size());
+        const uint32_t chunkCount    = (totalSize + maxChunkBytes - 1u) / maxChunkBytes;
+        if (chunkCount > 0xFFFFu) {
+            return;
+        }
+
+        const uint32_t transferId = ++nextResyncTransferId;
+        for (uint32_t index = 0; index < chunkCount; ++index) {
+            const uint32_t offset   = index * maxChunkBytes;
+            const uint32_t chunkLen = std::min(maxChunkBytes, totalSize - offset);
+            std::vector<uint8_t> message;
+            message.reserve(CHUNK_HEADER_SIZE + chunkLen);
+            ByteWriter writer(message);
+            writer.U8(static_cast<uint8_t>(LockstepMessage::ResyncChunk));
+            writer.U64(currentFrame);
+            writer.U32(transferId);
+            writer.U32(totalSize);
+            writer.U16(static_cast<uint16_t>(index));
+            writer.U16(static_cast<uint16_t>(chunkCount));
+            writer.U16(static_cast<uint16_t>(chunkLen));
+            writer.Bytes(std::span<const uint8_t>(state.data() + offset, chunkLen));
+            host.Send(id, LOCKSTEP_CHANNEL, message, DeliveryMode::ReliableOrdered);
+        }
     }
 
     void LockstepHost::TrimRing()
     {
         while (ring.size() > static_cast<size_t>(config.rollbackMaxFrames) + 1) {
             ring.pop_front();
+        }
+    }
+
+    void LockstepHost::PruneLocalInputs()
+    {
+        const LockstepFrame keepWindow = static_cast<LockstepFrame>(config.rollbackMaxFrames) + 2u;
+        if (currentFrame <= keepWindow) {
+            return;
+        }
+        const LockstepFrame cutoff = currentFrame - keepWindow;
+        for (auto it = localInputs.begin(); it != localInputs.end();) {
+            it = (it->first < cutoff) ? localInputs.erase(it) : std::next(it);
         }
     }
 

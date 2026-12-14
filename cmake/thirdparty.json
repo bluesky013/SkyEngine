@@ -496,6 +496,72 @@
 				"HarmonyOS",
 				"Linux"
 			]
+		},
+		{
+			"name": "asio",
+			"url": "https://github.com/chriskohlhoff/asio.git",
+			"tag": "asio-1-30-2",
+			"header_only": true,
+			"platforms": [
+				"Win32",
+				"MacOS-x86",
+				"MacOS-arm",
+				"Linux"
+			]
+		},
+		{
+			"name": "protobuf",
+			"url": "https://github.com/protocolbuffers/protobuf.git",
+			"tag": "v21.12",
+			"header_only": false,
+			"platforms": [
+				"Win32",
+				"MacOS-x86",
+				"MacOS-arm",
+				"Linux"
+			],
+			"options": {
+				"protobuf_BUILD_TESTS": "OFF",
+				"protobuf_BUILD_EXAMPLES": "OFF",
+				"protobuf_BUILD_SHARED_LIBS": "OFF",
+				"protobuf_MSVC_STATIC_RUNTIME": "OFF",
+				"protobuf_WITH_ZLIB": "OFF"
+			},
+			"options_Linux": {
+				"CMAKE_POSITION_INDEPENDENT_CODE": "ON"
+			}
+		},
+		{
+			"name": "gns",
+			"url": "https://github.com/ValveSoftware/GameNetworkingSockets.git",
+			"tag": "v1.6.1",
+			"header_only": false,
+			"dependencies": [
+				"openssl",
+				"protobuf"
+			],
+			"platforms": [
+				"Win32",
+				"MacOS-x86",
+				"MacOS-arm",
+				"Linux"
+			],
+			"options": {
+				"USE_CRYPTO": "OpenSSL",
+				"USE_CRYPTO25519": "OpenSSL",
+				"OPENSSL_USE_STATIC_LIBS": "ON",
+				"Protobuf_USE_STATIC_LIBS": "ON",
+				"ENABLE_ICE": "OFF",
+				"USE_STEAMWEBRTC": "OFF",
+				"BUILD_STATIC_LIB": "ON",
+				"BUILD_SHARED_LIB": "OFF",
+				"BUILD_EXAMPLES": "OFF",
+				"BUILD_TESTS": "OFF",
+				"BUILD_TOOLS": "OFF"
+			},
+			"options_Linux": {
+				"CMAKE_POSITION_INDEPENDENT_CODE": "ON"
+			}
 		}
 	]
 }

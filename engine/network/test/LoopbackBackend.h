@@ -34,6 +34,7 @@ namespace sky::net::test {
 
         // Capability tuning for tests (for example disabling unreliable delivery).
         void SetUnreliableSupported(bool value) { caps.unreliable = value; }
+        void SetMaxPayload(uint32_t value) { caps.maxPayload = value; }
 
         // Returns true when the next send should be dropped (deterministic loss).
         bool ShouldDropNextSend();

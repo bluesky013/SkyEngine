@@ -55,6 +55,18 @@
             "enabled": true
         },
         {
+            "name": "network-asio",
+            "dir": "network-asio",
+            "cmake_var": "SKY_BUILD_NETWORK_ASIO",
+            "enabled": true
+        },
+        {
+            "name": "network-gns",
+            "dir": "network-gns",
+            "cmake_var": "SKY_BUILD_NETWORK_GNS",
+            "enabled": true
+        },
+        {
             "name": "softbody",
             "dir": "softbody",
             "cmake_var": "SKY_BUILD_SOFTBODY",

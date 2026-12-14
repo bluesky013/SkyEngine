@@ -5,6 +5,7 @@
 #pragma once
 
 #include <network/replication/IReplicationSource.h>
+#include <network/replication/SpatialInterest.h>
 
 #include <framework/serialization/SerializationContext.h>
 #include <framework/world/World.h>
@@ -31,11 +32,31 @@ namespace sky::net {
         bool previous;
     };
 
+    enum class FieldQuantizeKind : uint8_t {
+        None = 0,
+        BoundedFloat16,
+        HalfFloat16,
+        BoundedVec3_16,
+        OctahedralNormal32,
+        QuatSmallestThree48,
+        Count
+    };
+
+    struct QuantizedFieldSpec {
+        std::string       fieldName;
+        FieldQuantizeKind kind     = FieldQuantizeKind::None;
+        float             minBound = -1024.0f;
+        float             maxBound = 1024.0f;
+    };
+
     // One reflected member selected for replication.
     struct ReplicatedMember {
-        const TypeInfoRT        *info   = nullptr;
-        serialize::SetterFn      setter = nullptr;
-        serialize::GetterConstFn getter = nullptr;
+        std::string              name;
+        const TypeInfoRT        *info               = nullptr;
+        serialize::SetterFn      setter             = nullptr;
+        serialize::GetterConstFn getter             = nullptr;
+        bool                     fromPersistentData = false;
+        QuantizedFieldSpec       quantize;
     };
 
     // A component type and its replicated members (from REPLICATED reflection flags).
@@ -54,6 +75,7 @@ namespace sky::net {
         const ActorReplicationType *type      = nullptr;
         ComponentBase              *component = nullptr;
         ReplicatedEntityId          entity    = 0;
+        uint32_t                    revision  = 0;
 
         ReplicatedEntityId Entity() const override
         {
@@ -64,8 +86,9 @@ namespace sky::net {
             return type != nullptr ? type->type : 0;
         }
 
-        void Encode(std::vector<uint8_t> &out) const override;
-        void Apply(std::span<const uint8_t> data) override;
+        void     Encode(std::vector<uint8_t> &out) const override;
+        uint32_t Revision() const override { return revision; }
+        void     Apply(std::span<const uint8_t> data) override;
 
         uint32_t FieldCount() const override
         {
@@ -75,15 +98,24 @@ namespace sky::net {
         void ApplyField(uint32_t index, std::span<const uint8_t> data) override;
     };
 
-    // Replication source over the framework Actor/Component model. Field selection comes from the
-    // component's reflection metadata (REPLICATED flag); encoding reuses reflection + binary archive.
-    // Maintains an O(1) entity-id -> actor index driven by world attach/detach events.
+    // Reflection-driven replication source over World Actors/Components with O(1) entity lookup.
     class ActorReplicationSource : public IReplicationSource, public IWorldEvent {
     public:
         explicit ActorReplicationSource(World &world);
         ~ActorReplicationSource() override;
 
         void RegisterComponent(const Uuid &componentTypeId, ReplicationTypeId replicationTypeId);
+        // Configures compact quantized serialization for a specific reflected replicated field.
+        bool SetFieldQuantization(ReplicationTypeId replicationTypeId, const QuantizedFieldSpec &spec);
+
+        // Enables monotonic revision tracking so unchanged components skip reflection encoding.
+        void     EnableRevisionTracking(bool enabled);
+        void     MarkDirty(const Uuid &actorUuid);
+        uint32_t GetRevision(const Uuid &actorUuid) const;
+
+        // Updates an attached spatial interest index from TransformComponent world translations.
+        void SetSpatialIndex(ISpatialInterestIndex *index) { spatialIndex = index; }
+        void SyncSpatialPositions();
 
         void                ForEachRecord(const std::function<void(IReplicationRecord &)> &fn) override;
         IReplicationRecord *CreateReplica(ReplicatedEntityId entity, ReplicationTypeId type) override;
@@ -103,6 +135,9 @@ namespace sky::net {
 
         World                                          &world;
         std::unordered_map<ReplicatedEntityId, Actor *> actorIndex;
+        std::unordered_map<ReplicatedEntityId, uint32_t> actorRevisions;
+        bool                                            revisionTracking = false;
+        ISpatialInterestIndex                          *spatialIndex     = nullptr;
         std::vector<ActorReplicationType>               types;
         std::unordered_map<ReplicationTypeId, size_t>   typeIndex;
         std::unordered_map<Uuid, size_t>                componentTypeLookup;

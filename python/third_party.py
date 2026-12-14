@@ -818,6 +818,32 @@ def build_package_type(name, source_dir, build_type, options, cache, components,
     fill_common_options(options, build_type, install_dir)
     if name == 'usd':
         options['TBB_DIR'] = normalize_cmake_path(Path(get_platform_output_root()) / 'onetbb' / build_type / 'lib/cmake/TBB')
+    elif name == 'gns':
+        platform_root = Path(get_platform_output_root())
+        ext = '.lib' if args.platform == 'Win32' else '.a'
+        openssl_root = platform_root / 'openssl'
+        protobuf_root = platform_root / 'protobuf'
+        pb_suffix = 'd' if build_type == 'Debug' else ''
+        pb_lib = protobuf_root / 'lib' / build_type / f'libprotobuf{pb_suffix}{ext}'
+        pb_lite = protobuf_root / 'lib' / build_type / f'libprotobuf-lite{pb_suffix}{ext}'
+        exe_ext = '.exe' if args.platform == 'Win32' else ''
+        protoc = protobuf_root / 'bin' / f'protoc{exe_ext}'
+        if not protoc.is_file():
+            protoc = protobuf_root / 'bin' / f'protoc{pb_suffix}{exe_ext}'
+        options['OPENSSL_ROOT_DIR'] = normalize_cmake_path(openssl_root)
+        options['OPENSSL_INCLUDE_DIR'] = normalize_cmake_path(openssl_root / 'include')
+        options['OPENSSL_CRYPTO_LIBRARY'] = normalize_cmake_path(openssl_root / 'lib' / f'libcrypto{ext}')
+        options['OPENSSL_SSL_LIBRARY'] = normalize_cmake_path(openssl_root / 'lib' / f'libssl{ext}')
+        options['Protobuf_INCLUDE_DIR'] = normalize_cmake_path(protobuf_root / 'include')
+        options['Protobuf_LIBRARY'] = normalize_cmake_path(pb_lib)
+        if build_type == 'Debug':
+            options['Protobuf_LIBRARY_DEBUG'] = normalize_cmake_path(pb_lib)
+        else:
+            options['Protobuf_LIBRARY_RELEASE'] = normalize_cmake_path(pb_lib)
+        if pb_lite.is_file():
+            options['Protobuf_LITE_LIBRARY'] = normalize_cmake_path(pb_lite)
+        if protoc.is_file():
+            options['Protobuf_PROTOC_EXECUTABLE'] = normalize_cmake_path(protoc)
 
     # Reusing Slang's build tree across a tag/option change can keep generated
     # modules from the previous version; rebuild from scratch when it changes.

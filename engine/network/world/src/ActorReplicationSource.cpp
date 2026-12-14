@@ -4,13 +4,21 @@
 
 #include <network/world/ActorReplicationSource.h>
 
+#include <network/detail/ByteCodec.h>
+#include <network/replication/NetQuantize.h>
+
 #include <framework/serialization/BinaryArchive.h>
 #include <framework/world/Actor.h>
 #include <framework/world/Component.h>
+#include <framework/world/ComponentFactory.h>
+#include <framework/world/TransformComponent.h>
 
 #include <core/archive/MemoryStreamArchive.h>
+#include <core/math/Quaternion.h>
+#include <core/math/Vector3.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace sky::net {
@@ -18,16 +26,141 @@ namespace sky::net {
     namespace {
         thread_local bool g_applyingReplication = false;
 
+        bool IsQuantizeCompatible(const ReplicatedMember &member, const QuantizedFieldSpec &spec)
+        {
+            if (spec.kind == FieldQuantizeKind::None) {
+                return true;
+            }
+            if (member.info == nullptr) {
+                return false;
+            }
+            const Uuid &typeId = member.info->registeredId;
+            if (spec.kind == FieldQuantizeKind::BoundedFloat16) {
+                return typeId == TypeInfo<float>::RegisteredId() && std::isfinite(spec.minBound) &&
+                       std::isfinite(spec.maxBound) && spec.minBound < spec.maxBound;
+            }
+            if (spec.kind == FieldQuantizeKind::HalfFloat16) {
+                return typeId == TypeInfo<float>::RegisteredId();
+            }
+            if (spec.kind == FieldQuantizeKind::BoundedVec3_16) {
+                return typeId == TypeInfo<Vector3>::RegisteredId() && std::isfinite(spec.minBound) &&
+                       std::isfinite(spec.maxBound) && spec.minBound < spec.maxBound;
+            }
+            if (spec.kind == FieldQuantizeKind::OctahedralNormal32) {
+                return typeId == TypeInfo<Vector3>::RegisteredId();
+            }
+            if (spec.kind == FieldQuantizeKind::QuatSmallestThree48) {
+                return typeId == TypeInfo<Quaternion>::RegisteredId();
+            }
+            return false;
+        }
+
+        bool TryEncodeQuantized(const ReplicatedMember &member, const Any &value, std::vector<uint8_t> &payload)
+        {
+            const FieldQuantizeKind kind = member.quantize.kind;
+            if (kind == FieldQuantizeKind::None || member.info == nullptr) {
+                return false;
+            }
+            const Uuid &typeId = member.info->registeredId;
+            payload.clear();
+            ByteWriter writer(payload);
+            if (kind == FieldQuantizeKind::BoundedFloat16 && typeId == TypeInfo<float>::RegisteredId()) {
+                const float v = *static_cast<const float *>(value.Data());
+                writer.U16(NetQuantize::QuantizeFloat16(v, member.quantize.minBound, member.quantize.maxBound));
+                return true;
+            }
+            if (kind == FieldQuantizeKind::HalfFloat16 && typeId == TypeInfo<float>::RegisteredId()) {
+                const float v = *static_cast<const float *>(value.Data());
+                writer.U16(NetQuantize::EncodeHalfFloat(v));
+                return true;
+            }
+            if (kind == FieldQuantizeKind::BoundedVec3_16 && typeId == TypeInfo<Vector3>::RegisteredId()) {
+                const auto &v = *static_cast<const Vector3 *>(value.Data());
+                NetQuantize::WriteVec3Quantized16(writer, v.x, v.y, v.z, member.quantize.minBound,
+                                                  member.quantize.maxBound);
+                return true;
+            }
+            if (kind == FieldQuantizeKind::OctahedralNormal32 && typeId == TypeInfo<Vector3>::RegisteredId()) {
+                const auto &v = *static_cast<const Vector3 *>(value.Data());
+                NetQuantize::WriteOctahedralNormal32(writer, v.x, v.y, v.z);
+                return true;
+            }
+            if (kind == FieldQuantizeKind::QuatSmallestThree48 && typeId == TypeInfo<Quaternion>::RegisteredId()) {
+                const auto &q = *static_cast<const Quaternion *>(value.Data());
+                NetQuantize::WriteQuat48(writer, q.x, q.y, q.z, q.w);
+                return true;
+            }
+            return false;
+        }
+
+        bool TryDecodeQuantized(const ReplicatedMember &member, std::span<const uint8_t> payload, Any &value)
+        {
+            const FieldQuantizeKind kind = member.quantize.kind;
+            if (kind == FieldQuantizeKind::None || member.info == nullptr) {
+                return false;
+            }
+            const Uuid &typeId = member.info->registeredId;
+            ByteReader  reader(payload);
+            if (kind == FieldQuantizeKind::BoundedFloat16 && typeId == TypeInfo<float>::RegisteredId()) {
+                uint16_t q = 0;
+                if (!reader.U16(q) || !reader.Rest().empty()) {
+                    return false;
+                }
+                *static_cast<float *>(value.Data()) =
+                    NetQuantize::DequantizeFloat16(q, member.quantize.minBound, member.quantize.maxBound);
+                return true;
+            }
+            if (kind == FieldQuantizeKind::HalfFloat16 && typeId == TypeInfo<float>::RegisteredId()) {
+                uint16_t h = 0;
+                if (!reader.U16(h) || !reader.Rest().empty()) {
+                    return false;
+                }
+                *static_cast<float *>(value.Data()) = NetQuantize::DecodeHalfFloat(h);
+                return true;
+            }
+            if (kind == FieldQuantizeKind::BoundedVec3_16 && typeId == TypeInfo<Vector3>::RegisteredId()) {
+                auto &v = *static_cast<Vector3 *>(value.Data());
+                return NetQuantize::ReadVec3Quantized16(reader, v.x, v.y, v.z, member.quantize.minBound,
+                                                        member.quantize.maxBound) &&
+                       reader.Rest().empty();
+            }
+            if (kind == FieldQuantizeKind::OctahedralNormal32 && typeId == TypeInfo<Vector3>::RegisteredId()) {
+                auto &v = *static_cast<Vector3 *>(value.Data());
+                return NetQuantize::ReadOctahedralNormal32(reader, v.x, v.y, v.z) && reader.Rest().empty();
+            }
+            if (kind == FieldQuantizeKind::QuatSmallestThree48 && typeId == TypeInfo<Quaternion>::RegisteredId()) {
+                auto &q = *static_cast<Quaternion *>(value.Data());
+                return NetQuantize::ReadQuat48(reader, q.x, q.y, q.z, q.w) && reader.Rest().empty();
+            }
+            return false;
+        }
+
         // Encode a member value with a 4-byte length prefix so a whole-record buffer can be split
         // back into fields without knowing each field's serialized size up front.
         void EncodeMember(const ReplicatedMember &member, const ComponentBase *component, std::vector<uint8_t> &out)
         {
             out.clear();
-            if (member.getter == nullptr || member.info == nullptr) {
+            if (member.getter == nullptr || member.info == nullptr || component == nullptr) {
+                return;
+            }
+            const void *target = member.fromPersistentData ? component->GetPersistentData()
+                                                           : static_cast<const void *>(component);
+            if (target == nullptr) {
                 return;
             }
 
-            Any value = member.getter(component);
+            Any value = member.getter(target);
+
+            std::vector<uint8_t> quantizedPayload;
+            if (TryEncodeQuantized(member, value, quantizedPayload)) {
+                const uint32_t size = static_cast<uint32_t>(quantizedPayload.size());
+                out.resize(sizeof(uint32_t) + size);
+                std::memcpy(out.data(), &size, sizeof(uint32_t));
+                if (size > 0) {
+                    std::memcpy(out.data() + sizeof(uint32_t), quantizedPayload.data(), size);
+                }
+                return;
+            }
 
             OMemoryArchive      oarchive;
             BinaryOutputArchive archive(oarchive);
@@ -43,7 +176,12 @@ namespace sky::net {
 
         void DecodeMember(const ReplicatedMember &member, ComponentBase *component, std::span<const uint8_t> blob)
         {
-            if (member.getter == nullptr || member.setter == nullptr || member.info == nullptr) {
+            if (member.getter == nullptr || member.setter == nullptr || member.info == nullptr ||
+                component == nullptr) {
+                return;
+            }
+            void *target = member.fromPersistentData ? component->GetPersistentData() : static_cast<void *>(component);
+            if (target == nullptr) {
                 return;
             }
             if (blob.size() < sizeof(uint32_t)) {
@@ -52,16 +190,23 @@ namespace sky::net {
 
             uint32_t size = 0;
             std::memcpy(&size, blob.data(), sizeof(uint32_t));
-            if (blob.size() < sizeof(uint32_t) + size) {
+            if (size > blob.size() - sizeof(uint32_t)) {
+                return;
+            }
+
+            Any value = member.getter(target);
+            if (member.quantize.kind != FieldQuantizeKind::None && IsQuantizeCompatible(member, member.quantize)) {
+                if (TryDecodeQuantized(member, blob.subspan(sizeof(uint32_t), size), value)) {
+                    member.setter(target, value.Data());
+                }
                 return;
             }
 
             IMemoryArchive     iarchive(blob.data() + sizeof(uint32_t), size);
             BinaryInputArchive archive(iarchive);
 
-            Any value = member.getter(component);
             archive.LoadObject(value.Data(), member.info->registeredId);
-            member.setter(component, value.Data());
+            member.setter(target, value.Data());
         }
     } // namespace
 
@@ -109,10 +254,10 @@ namespace sky::net {
             }
             uint32_t size = 0;
             std::memcpy(&size, data.data() + offset, sizeof(uint32_t));
-            const size_t blobSize = sizeof(uint32_t) + size;
-            if (offset + blobSize > data.size()) {
+            if (size > data.size() - offset - sizeof(uint32_t)) {
                 break;
             }
+            const size_t blobSize = sizeof(uint32_t) + static_cast<size_t>(size);
             DecodeMember(member, component, data.subspan(offset, blobSize));
             offset += blobSize;
         }
@@ -138,7 +283,8 @@ namespace sky::net {
 
     void ActorReplicationSource::RegisterComponent(const Uuid &componentTypeId, ReplicationTypeId replicationTypeId)
     {
-        auto *node = SerializationContext::Get()->FindTypeById(componentTypeId);
+        auto *context = SerializationContext::Get();
+        auto *node    = context->FindTypeById(componentTypeId);
         if (node == nullptr) {
             return;
         }
@@ -147,19 +293,53 @@ namespace sky::net {
         entry.componentTypeId = componentTypeId;
         entry.type            = replicationTypeId;
 
-        for (const auto &[name, member] : node->members) {
-            if (!IsReplicated(member)) {
-                continue;
+        auto appendMembers = [&](const TypeNode *typeNode, bool fromPersistentData) {
+            if (typeNode == nullptr) {
+                return;
             }
-            if (member.setterFn == nullptr || member.getterConstFn == nullptr) {
-                continue;
+            for (const auto &[name, member] : typeNode->members) {
+                if (!IsReplicated(member) || member.setterFn == nullptr || member.getterConstFn == nullptr) {
+                    continue;
+                }
+                ReplicatedMember repMember;
+                repMember.name               = name;
+                repMember.info               = member.info;
+                repMember.setter             = member.setterFn;
+                repMember.getter             = member.getterConstFn;
+                repMember.fromPersistentData = fromPersistentData;
+                entry.members.push_back(std::move(repMember));
             }
-            entry.members.push_back(ReplicatedMember{member.info, member.setterFn, member.getterConstFn});
+        };
+
+        appendMembers(node, false);
+        if (const TypeInfoRT *persistentType = ComponentFactory::Get()->GetPersistentDataType(componentTypeId)) {
+            appendMembers(context->FindTypeById(persistentType->registeredId), true);
         }
 
         typeIndex[replicationTypeId]         = types.size();
         componentTypeLookup[componentTypeId] = types.size();
         types.push_back(std::move(entry));
+    }
+
+    bool ActorReplicationSource::SetFieldQuantization(ReplicationTypeId replicationTypeId, const QuantizedFieldSpec &spec)
+    {
+        if (static_cast<uint8_t>(spec.kind) >= static_cast<uint8_t>(FieldQuantizeKind::Count)) {
+            return false;
+        }
+        ActorReplicationType *type = FindType(replicationTypeId);
+        if (type == nullptr) {
+            return false;
+        }
+        for (auto &member : type->members) {
+            if (member.name == spec.fieldName) {
+                if (!IsQuantizeCompatible(member, spec)) {
+                    return false;
+                }
+                member.quantize = spec;
+                return true;
+            }
+        }
+        return false;
     }
 
     ActorReplicationType *ActorReplicationSource::FindType(ReplicationTypeId type)
@@ -181,17 +361,80 @@ namespace sky::net {
         WorldEvent::DisConnect(this);
     }
 
+    void ActorReplicationSource::EnableRevisionTracking(bool enabled)
+    {
+        revisionTracking = enabled;
+        if (enabled) {
+            for (const auto &entry : actorIndex) {
+                if (actorRevisions.find(entry.first) == actorRevisions.end()) {
+                    actorRevisions[entry.first] = 1;
+                }
+            }
+        }
+    }
+
+    void ActorReplicationSource::MarkDirty(const Uuid &actorUuid)
+    {
+        const ReplicatedEntityId entity = EntityIdFor(actorUuid);
+        const auto it = actorRevisions.find(entity);
+        if (it == actorRevisions.end()) {
+            actorRevisions[entity] = 2;
+            return;
+        }
+        ++it->second;
+        if (it->second == 0) {
+            it->second = 1;
+        }
+    }
+
+    uint32_t ActorReplicationSource::GetRevision(const Uuid &actorUuid) const
+    {
+        if (!revisionTracking) {
+            return 0;
+        }
+        const auto it = actorRevisions.find(EntityIdFor(actorUuid));
+        return it == actorRevisions.end() ? 1u : it->second;
+    }
+
+    void ActorReplicationSource::SyncSpatialPositions()
+    {
+        if (spatialIndex == nullptr) {
+            return;
+        }
+        for (const auto &entry : actorIndex) {
+            Actor *actor = entry.second;
+            if (actor == nullptr) {
+                continue;
+            }
+            const auto *trans = actor->GetComponent<TransformComponent>();
+            if (trans == nullptr) {
+                continue;
+            }
+            const Vector3 &pos = trans->GetWorldTransform().translation;
+            spatialIndex->Upsert(entry.first, SpatialPosition{pos.x, pos.y, pos.z});
+        }
+    }
+
     void ActorReplicationSource::OnActorAttached(Actor *actor)
     {
         if (actor != nullptr) {
-            actorIndex[EntityIdFor(actor->GetUuid())] = actor;
+            const ReplicatedEntityId entity = EntityIdFor(actor->GetUuid());
+            actorIndex[entity] = actor;
+            if (revisionTracking && actorRevisions.find(entity) == actorRevisions.end()) {
+                actorRevisions[entity] = 1;
+            }
         }
     }
 
     void ActorReplicationSource::OnActorDetached(Actor *actor)
     {
         if (actor != nullptr) {
-            actorIndex.erase(EntityIdFor(actor->GetUuid()));
+            const ReplicatedEntityId entity = EntityIdFor(actor->GetUuid());
+            actorIndex.erase(entity);
+            actorRevisions.erase(entity);
+            if (spatialIndex != nullptr) {
+                spatialIndex->Remove(entity);
+            }
         }
     }
 
@@ -235,6 +478,7 @@ namespace sky::net {
                 scratch.type      = &entry;
                 scratch.component = component;
                 scratch.entity    = EntityIdFor(component->GetActor()->GetUuid());
+                scratch.revision  = GetRevision(component->GetActor()->GetUuid());
                 fn(scratch);
             }
         }

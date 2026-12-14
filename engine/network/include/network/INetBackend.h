@@ -61,7 +61,42 @@ namespace sky::net {
 
         virtual uint32_t Pump(INetEventSink &sink, uint32_t maxEvents, uint32_t waitMs) = 0;
 
+        // Per-lane pump used by multi-lane OwnedThread hosts when threading.supportsPerLanePump is true.
+        virtual uint32_t PumpLane(uint32_t laneIndex, INetEventSink &sink, uint32_t maxEvents, uint32_t waitMs)
+        {
+            return laneIndex == 0u ? Pump(sink, maxEvents, waitMs) : 0u;
+        }
+
+        // Optional low-latency wake hook for OwnedThread mode when threading.wakeupSupport is true.
+        virtual void Wakeup() {}
+        virtual void WakeupLane(uint32_t laneIndex)
+        {
+            (void)laneIndex;
+            Wakeup();
+        }
+
         virtual INetConnection *GetConnection(ConnectionId id) = 0;
+
+        // Value-based operations avoid holding raw INetConnection* pointers across thread boundaries.
+        virtual NetResult SendById(ConnectionId id, ChannelId channel, std::span<const uint8_t> payload,
+                                   DeliveryMode mode)
+        {
+            INetConnection *conn = GetConnection(id);
+            return conn != nullptr ? conn->Send(channel, payload, mode) : NetResult::NotConnected;
+        }
+
+        virtual void CloseById(ConnectionId id, DisconnectReason reason)
+        {
+            if (INetConnection *conn = GetConnection(id)) {
+                conn->Close(reason);
+            }
+        }
+
+        virtual uint32_t GetConnectionRttMs(ConnectionId id)
+        {
+            INetConnection *conn = GetConnection(id);
+            return conn != nullptr ? conn->GetRttMs() : 0u;
+        }
     };
 
 } // namespace sky::net

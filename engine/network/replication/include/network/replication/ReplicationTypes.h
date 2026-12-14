@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <network/NetworkChannels.h>
+
 #include <cstdint>
 
 namespace sky::net {
@@ -20,15 +22,12 @@ namespace sky::net {
     using FieldMask = uint64_t;
     inline constexpr uint32_t MAX_FIELD_COUNT = 64;
 
-    // Channels reserved by the replication layer on the core host.
-    inline constexpr uint8_t REPLICATION_STATE_CHANNEL = 1;
-    inline constexpr uint8_t REPLICATION_EVENT_CHANNEL = 2;
-
     enum class ReplicationMessage : uint8_t {
         Snapshot = 1,
         Spawn    = 2,
         Despawn  = 3,
-        Ack      = 4
+        Ack      = 4,
+        Count
     };
 
     struct ReplicationConfig {
@@ -38,6 +37,10 @@ namespace sky::net {
         uint32_t baselineRepairTicks     = 60;
         // Per-message cap; snapshots larger than this are split across messages.
         uint32_t maxMessageBytes         = 1200;
+        // Per-tick priority multiplier added for deferred records to prevent starvation.
+        float    starvationBoostPerTick  = 0.25f;
+        // Maximum in-flight snapshots tracked per connection for selective-ack baseline recovery.
+        uint32_t pendingSnapshotWindow   = 64;
     };
 
 } // namespace sky::net

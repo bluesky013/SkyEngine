@@ -16,13 +16,18 @@ Markdown, and grounded in the current repository state.
 
 ### Modules
 
-- [Network Module](modules/network.md) - backend-swappable multiplayer transport, sessions, and data-oriented
-  replication (`Network`, `NetworkReplication`, `NetworkEcs`).
+- [Network Module](modules/network.md) - backend-swappable multiplayer transport, multi-lane I/O & buffer pooling,
+  sessions, replication v2, client prediction & lag compensation, world sync, lockstep, control plane, cluster RPC,
+  and editor diagnostics (`Network`, `NetworkControl`, `NetworkCluster`, `NetworkReplication`, `NetworkPrediction`,
+  `NetworkEcs`, `NetworkWorld`, `NetworkLockstep`, `Network.Editor`).
 
 ### Plugins
 
-- [ENet Network Backend](plugins/network-enet.md) - first real transport backend: reliable/unreliable UDP channels
-  over ENet.
+- [Asio Network Backend](plugins/network-asio.md) - standalone Asio multi-lane TCP/mTLS (`AsioTcpTlsBackend`),
+  RFC 6455 WebSocket `ws`/`wss` (`AsioWebSocketBackend`), and HTTP/1.1 control server (`AsioControlServer`).
+- [ENet Network Backend](plugins/network-enet.md) - reliable/unreliable UDP channels over ENet.
+- [GNS Network Backend](plugins/network-gns.md) - encrypted reliable/unreliable UDP transport over Valve
+  GameNetworkingSockets (X25519 + AES-256-GCM).
 - [PVS Plugin](plugins/pvs.md) - precomputed visibility: render-independent core, runtime culling glue, streaming,
   visibility queries and serialization.
 

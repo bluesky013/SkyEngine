@@ -1,10 +1,8 @@
 //
 // Created on 2026/09/25.
 //
-// Benchmark suite for the replication / security paths. Run NetworkBenchmark (Release recommended) and
-// compare the printed table across refactors. Sections: scale, field delta, dormancy, split, AoI,
-// multi-connection, resume token. Not part of the test suite.
-//
+
+// Replication and resume-token benchmark suite (Release recommended; excluded from unit tests).
 
 #include <network/replication/ReplicationSnapshot.h>
 
@@ -307,9 +305,10 @@ int main()
     }
     std::printf("\n");
 
-    // --- 6. Multi-connection aggregate: with and without the shared encoding cache ---
+    // --- 6. Multi-connection aggregate: per-conn, cached, and shared gather ---
     std::printf("[multi-connection] 1000 entities, all change, per tick\n");
-    std::printf("  %-12s %-16s %-16s %-10s\n", "connections", "no-cache ms/tick", "cache ms/tick", "speedup");
+    std::printf("  %-12s %-16s %-16s %-18s %-10s\n", "connections", "no-cache ms/tick", "cache ms/tick",
+                "shared-gather ms", "speedup");
     {
         constexpr uint32_t MC_ENTITIES = 1000;
         for (uint32_t connectionCount : {4u, 16u, 64u}) {
@@ -322,9 +321,10 @@ int main()
             config.bandwidthBudgetBytes   = 1u << 30;
             config.maxEntitiesPerSnapshot = MC_ENTITIES;
 
-            auto run = [&](bool useCache) -> double {
+            auto run = [&](int mode) -> double {
                 std::vector<SnapshotCodec::ConnectionState> states(connectionCount);
                 EncodedRecordCache cache;
+                TickSnapshotFrame  frame;
                 std::vector<std::vector<uint8_t>> messages;
                 const double ms = TimeMs([&]() {
                     for (uint32_t i = 0; i < 200; ++i) {
@@ -332,19 +332,28 @@ int main()
                             record->state[0] = static_cast<uint8_t>(i);
                             ++record->revision;
                         }
-                        for (uint32_t c = 0; c < connectionCount; ++c) {
-                            SnapshotCodec::BuildStateMessages(server, states[c], config, i + 1, ConnectionId{c + 1, 1},
-                                                              messages, useCache ? &cache : nullptr);
+                        if (mode == 2) {
+                            SnapshotCodec::GatherFrame(server, frame, &cache);
+                            for (uint32_t c = 0; c < connectionCount; ++c) {
+                                SnapshotCodec::BuildStateMessagesFromFrame(frame, server, states[c], config, i + 1,
+                                                                           ConnectionId{c + 1, 1}, messages);
+                            }
+                        } else {
+                            for (uint32_t c = 0; c < connectionCount; ++c) {
+                                SnapshotCodec::BuildStateMessages(server, states[c], config, i + 1, ConnectionId{c + 1, 1},
+                                                                  messages, mode == 1 ? &cache : nullptr);
+                            }
                         }
                     }
                 });
                 return ms / 200.0;
             };
 
-            const double noCache  = run(false);
-            const double withCache = run(true);
-            std::printf("  %-12u %-16.3f %-16.3f %-10.2f\n", connectionCount, noCache, withCache,
-                        noCache / withCache);
+            const double noCache      = run(0);
+            const double withCache    = run(1);
+            const double sharedGather = run(2);
+            std::printf("  %-12u %-16.3f %-16.3f %-18.3f %-10.2f\n", connectionCount, noCache, withCache,
+                        sharedGather, noCache / sharedGather);
         }
     }
     std::printf("\n");

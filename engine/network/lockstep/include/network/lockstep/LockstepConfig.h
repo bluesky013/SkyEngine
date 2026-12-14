@@ -19,7 +19,18 @@ namespace sky::net {
         NonDeterministicMathMode,
         RollbackUnavailable,
         RollbackDepthExceeded,
+        RollbackBudgetExceeded,
         InvalidArgument
+    };
+
+    struct LockstepStats {
+        uint64_t rollbackCount           = 0;
+        uint64_t rollbackFramesSimulated = 0;
+        double   lastRollbackMs          = 0.0;
+        double   maxRollbackMs           = 0.0;
+        uint32_t budgetExceededResyncs   = 0;
+        uint32_t desyncCount             = 0;
+        uint32_t resyncCount             = 0;
     };
 
     struct LockstepConfig {
@@ -27,6 +38,8 @@ namespace sky::net {
         uint32_t               inputDelayFrames = 2;
         uint32_t               rollbackMaxFrames = 8;
         uint32_t               hashCadenceFrames = 30;
+        // Optional rollback CPU budget in milliseconds (0 disables budget cutoff).
+        double                 rollbackBudgetMs = 0.0;
         DeterministicMathMode  mathMode = DeterministicMathMode::Exact;
         // Enables local prediction with rollback reconciliation; otherwise the peer waits for the
         // authoritative frame before advancing.

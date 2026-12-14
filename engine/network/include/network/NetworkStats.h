@@ -25,6 +25,9 @@ namespace sky::net {
         uint64_t bytesOut          = 0;
         uint64_t messagesDropped   = 0;
         uint64_t reconnectAttempts = 0;
+        uint64_t protocolErrors    = 0;
+        uint64_t poolHits          = 0;
+        uint64_t poolMisses        = 0;
 
         NetworkLaneStats lanes[NETWORK_MAX_LANES] = {};
     };

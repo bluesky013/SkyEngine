@@ -6,16 +6,39 @@
 
 #include <network/replication/IReplicationSource.h>
 #include <network/replication/ReplicationTypes.h>
+#include <network/replication/SpatialInterest.h>
 
 #include <network/ConnectionId.h>
 #include <network/detail/ByteCodec.h>
 
 #include <cstdint>
+#include <deque>
+#include <functional>
 #include <span>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace sky::net {
+
+    // Full (entity, type) composite key preserving all 64 bits of ReplicatedEntityId.
+    struct RecordKey {
+        ReplicatedEntityId entity = 0;
+        ReplicationTypeId  type   = 0;
+
+        constexpr bool operator==(const RecordKey &rhs) const
+        {
+            return entity == rhs.entity && type == rhs.type;
+        }
+    };
+
+    struct RecordKeyHash {
+        size_t operator()(const RecordKey &key) const noexcept
+        {
+            const uint64_t mixed = key.entity ^ (static_cast<uint64_t>(key.type) * 0x9E3779B97F4A7C15ull);
+            return std::hash<uint64_t>{}(mixed ^ (mixed >> 33));
+        }
+    };
 
     // Encoded bytes for one record, cached per server and validated by revision.
     struct EncodedRecord {
@@ -24,26 +47,24 @@ namespace sky::net {
         std::vector<std::vector<uint8_t>> fields;
     };
 
-    // Per-server cache keyed by (entity,type). Enables one encode per record per tick to be reused across
-    // all connections instead of encoding once per connection. Pointers to entries remain valid across
-    // insertions of other keys (node-based container), so callers may hold references during a build.
+    // Per-server cache keyed by (entity,type) reusing one encode per tick; node-based storage keeps pointers stable.
     class EncodedRecordCache {
     public:
-        static uint64_t MakeKey(ReplicatedEntityId entity, ReplicationTypeId type)
+        static RecordKey MakeKey(ReplicatedEntityId entity, ReplicationTypeId type)
         {
-            return (entity << 32) ^ static_cast<uint64_t>(type);
+            return RecordKey{entity, type};
         }
 
-        EncodedRecord *Find(uint64_t key, uint32_t revision)
+        EncodedRecord *Find(const RecordKey &key, uint32_t revision)
         {
-            auto it = entries.find(key);
+            const auto it = entries.find(key);
             if (it != entries.end() && it->second.revision == revision) {
                 return &it->second;
             }
             return nullptr;
         }
 
-        EncodedRecord &Create(uint64_t key, uint32_t revision)
+        EncodedRecord &Create(const RecordKey &key, uint32_t revision)
         {
             EncodedRecord &entry = entries[key];
             entry.revision = revision;
@@ -52,35 +73,88 @@ namespace sky::net {
             return entry;
         }
 
-        void   Erase(uint64_t key) { entries.erase(key); }
+        void   Erase(const RecordKey &key) { entries.erase(key); }
         void   Clear() { entries.clear(); }
         size_t Size() const { return entries.size(); }
 
     private:
-        std::unordered_map<uint64_t, EncodedRecord> entries;
+        std::unordered_map<RecordKey, EncodedRecord, RecordKeyHash> entries;
     };
 
-    // Encodes/decodes replication messages and manages the per-connection delta baseline.
+    // One record gathered once per server tick and shared across all connections.
+    struct GatheredRecord {
+        RecordKey                                key{};
+        FieldMask                                dirty        = 0;
+        uint32_t                                 fieldCount   = 0;
+        uint32_t                                 revision     = 0;
+        const std::vector<uint8_t>              *cachedFull   = nullptr;
+        const std::vector<std::vector<uint8_t>> *cachedFields = nullptr;
+        std::vector<uint8_t>                     ownedFull;
+        std::vector<std::vector<uint8_t>>        ownedFields;
+
+        const std::vector<uint8_t> &Full() const
+        {
+            return cachedFull != nullptr ? *cachedFull : ownedFull;
+        }
+        const std::vector<std::vector<uint8_t>> &Fields() const
+        {
+            return cachedFields != nullptr ? *cachedFields : ownedFields;
+        }
+    };
+
+    struct TickSnapshotFrame {
+        std::vector<GatheredRecord> records;
+
+        void Clear() { records.clear(); }
+    };
+
+    // Encodes/decodes replication messages and manages the per-connection ack-driven baseline.
     class SnapshotCodec {
     public:
+        struct PendingRecord {
+            RecordKey                         key{};
+            uint32_t                          fieldCount = 0;
+            FieldMask                         mask       = 0;
+            uint32_t                          revision   = 0;
+            std::vector<uint8_t>              full;
+            std::vector<std::vector<uint8_t>> fields;
+        };
+
+        struct PendingSnapshot {
+            SnapshotSequence           sequence = 0;
+            std::vector<PendingRecord> records;
+        };
+
         struct ConnectionState {
             SnapshotSequence lastAck       = 0;
             SnapshotSequence lastSent      = 0;
             uint32_t         ticksSinceAck = 0;
             bool             hasBaseline   = false;
-            // key = entity<<32 | type
-            std::unordered_map<uint64_t, std::vector<uint8_t>> baseline;                 // opaque records
-            std::unordered_map<uint64_t, std::vector<std::vector<uint8_t>>> fieldBaseline; // field records
-            std::unordered_map<uint64_t, uint32_t> baselineRevision;                       // record revisions
+            // Latest transmitted values (avoid redundant sends during RTT) and confirmed acked baseline.
+            std::unordered_map<RecordKey, std::vector<uint8_t>, RecordKeyHash>              baseline;
+            std::unordered_map<RecordKey, std::vector<std::vector<uint8_t>>, RecordKeyHash> fieldBaseline;
+            std::unordered_map<RecordKey, uint32_t, RecordKeyHash>                          baselineRevision;
+            std::unordered_map<RecordKey, std::vector<uint8_t>, RecordKeyHash>              ackedBaseline;
+            std::unordered_map<RecordKey, std::vector<std::vector<uint8_t>>, RecordKeyHash> ackedFieldBaseline;
+            std::unordered_map<RecordKey, uint32_t, RecordKeyHash>                          deferredTicks;
+            std::deque<PendingSnapshot>                                                     pendingSnapshots;
+            std::unordered_set<ReplicatedEntityId>                                          visibleEntities;
         };
 
-        // Server: build a (possibly delta) snapshot message for one connection.
+        // Stage 1 (shared per tick): gather and encode all records once for reuse across connections.
+        static void GatherFrame(IReplicationSource &source, TickSnapshotFrame &frame, EncodedRecordCache *cache = nullptr);
+
+        // Stage 2 (per connection): filter, prioritize with anti-starvation, delta-encode, and split.
+        static void BuildStateMessagesFromFrame(const TickSnapshotFrame &frame, IReplicationSource &source,
+                                                ConnectionState &state, const ReplicationConfig &config,
+                                                SnapshotSequence firstSequence, ConnectionId viewer,
+                                                std::vector<std::vector<uint8_t>> &outMessages,
+                                                const std::unordered_set<ReplicatedEntityId> *visibleFilter = nullptr);
+
+        // Single-connection convenience wrappers.
         static void BuildState(IReplicationSource &source, ConnectionState &state, const ReplicationConfig &config,
                                SnapshotSequence sequence, std::vector<uint8_t> &out);
 
-        // Server: build snapshots, split across messages within the per-message byte cap. Each message
-        // carries its own sequence (firstSequence, firstSequence+1, ...). `viewer` supplies per-connection
-        // interest/priority.
         static void BuildStateMessages(IReplicationSource &source, ConnectionState &state, const ReplicationConfig &config,
                                        SnapshotSequence firstSequence, ConnectionId viewer,
                                        std::vector<std::vector<uint8_t>> &outMessages, EncodedRecordCache *cache = nullptr);
@@ -88,20 +162,25 @@ namespace sky::net {
         // Client: apply a snapshot message, creating replicas as needed.
         static bool ApplyState(IReplicationSource &source, std::span<const uint8_t> data, SnapshotSequence &sequenceOut);
 
-        // Client: read a snapshot header without applying (sequence + full/repair flag), for gap detection.
+        // Client: read snapshot header metadata (sequence, baseSequence, full flag) without applying.
         static bool ParseState(std::span<const uint8_t> data, SnapshotSequence &sequenceOut, bool &fullOut);
+        static bool ParseState(std::span<const uint8_t> data, SnapshotSequence &sequenceOut,
+                               SnapshotSequence &baseSequenceOut, bool &fullOut);
 
-        // Server: acknowledge a snapshot sequence, advancing the baseline.
-        static void Acknowledge(ConnectionState &state, SnapshotSequence sequence);
+        // Server: acknowledge snapshot sequence + optional 32-bit prior bitfield; promotes acked entries
+        // and rolls back explicitly dropped in-flight records so they re-emit on the next tick.
+        static void Acknowledge(ConnectionState &state, SnapshotSequence sequence, uint32_t ackBitfield = 0xFFFFFFFFu);
 
         // Events.
         static void BuildSpawn(ReplicatedEntityId entity, ReplicationTypeId type, std::span<const uint8_t> full,
                                std::vector<uint8_t> &out);
         static void BuildDespawn(ReplicatedEntityId entity, ReplicationTypeId type, std::vector<uint8_t> &out);
         static void BuildAck(SnapshotSequence sequence, std::vector<uint8_t> &out);
+        static void BuildAck(SnapshotSequence sequence, uint32_t ackBitfield, std::vector<uint8_t> &out);
         static bool ParseEvent(std::span<const uint8_t> data, ReplicationMessage &typeOut, ReplicatedEntityId &entityOut,
                                ReplicationTypeId &typeIdOut, std::span<const uint8_t> &payloadOut);
         static bool ParseAck(std::span<const uint8_t> data, SnapshotSequence &sequenceOut);
+        static bool ParseAck(std::span<const uint8_t> data, SnapshotSequence &sequenceOut, uint32_t &ackBitfieldOut);
     };
 
 } // namespace sky::net

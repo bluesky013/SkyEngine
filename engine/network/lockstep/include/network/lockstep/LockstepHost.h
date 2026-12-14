@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <network/lockstep/DeterministicTrace.h>
 #include <network/lockstep/ILockstepSimulation.h>
 #include <network/lockstep/LockstepConfig.h>
 #include <network/lockstep/LockstepTypes.h>
@@ -20,10 +21,7 @@
 
 namespace sky::net {
 
-    // Host-authoritative deterministic lockstep over a NetworkHost. Peers exchange per-frame inputs on a
-    // reliable-ordered channel; the authority assembles and broadcasts the authoritative input frame and
-    // peers advance a fixed deterministic tick. Supports configurable input delay, predicted-input rollback,
-    // and hash-based divergence detection with resynchronization.
+    // Host-authoritative deterministic lockstep over NetworkHost with input delay, rollback, and resync.
     class LockstepHost {
     public:
         LockstepHost(NetworkHost &host, ILockstepSimulation &sim, const LockstepConfig &config);
@@ -48,6 +46,9 @@ namespace sky::net {
         uint32_t      ResyncCount() const { return resyncCount; }
         bool          RollbackEnabled() const { return config.enablePrediction; }
         bool          IsWaitingForInputs() const { return waitingForInputs; }
+        LockstepStats GetStats() const;
+
+        void SetTraceRecorder(DeterministicTraceRecorder *recorder) { traceRecorder = recorder; }
 
         // Correct a past frame's input: roll back, apply, and resimulate to the present. Used for predicted
         // input reconciliation and late corrections.
@@ -61,6 +62,16 @@ namespace sky::net {
             uint64_t                          hashAfter = 0;
         };
 
+        struct PendingResync {
+            bool                 active         = false;
+            LockstepFrame        frame          = 0;
+            uint32_t             transferId     = 0;
+            uint32_t             totalSize      = 0;
+            uint16_t             chunkCount     = 0;
+            uint16_t             receivedChunks = 0;
+            std::vector<uint8_t> buffer;
+        };
+
         void HandleConnect(ConnectionId id);
         void HandleDisconnect(ConnectionId id);
         void HandleMessage(ConnectionId id, ChannelId channel, MessageSequence sequence, std::span<const uint8_t> payload);
@@ -68,6 +79,8 @@ namespace sky::net {
         void HandleFrameMessage(std::span<const uint8_t> payload);
         void HandleHashMessage(std::span<const uint8_t> payload);
         void HandleResyncState(std::span<const uint8_t> payload);
+        void HandleResyncChunk(std::span<const uint8_t> payload);
+        void ApplyResyncState(LockstepFrame frame, std::span<const uint8_t> state);
 
         void AdvanceFrame(LockstepFrame frame, const std::vector<std::vector<uint8_t>> &inputs);
         void BroadcastFrame(LockstepFrame frame, const std::vector<std::vector<uint8_t>> &inputs);
@@ -75,6 +88,7 @@ namespace sky::net {
         void RequestResync();
         void SendResyncState(ConnectionId id);
         void TrimRing();
+        void PruneLocalInputs();
 
         FrameRecord   *FindFrame(LockstepFrame frame);
         bool           ReadyToAdvance(LockstepFrame frame) const;
@@ -90,13 +104,18 @@ namespace sky::net {
         bool             waitingForInputs = false;
         uint32_t         playerCount = 1;
         LockstepPlayerId localPlayer = 0;
-        LockstepPlayerId nextAssignedPlayer = 1;
 
         LockstepFrame currentFrame = 0;
         LockstepFrame nextSubmitFrame = 0;
         uint64_t      lastStateHash = 0;
         uint32_t      desyncCount = 0;
         uint32_t      resyncCount = 0;
+        uint64_t      rollbackCount = 0;
+        uint64_t      rollbackFramesSimulated = 0;
+        double        lastRollbackMs = 0.0;
+        double        maxRollbackMs = 0.0;
+        uint32_t      budgetExceededResyncs = 0;
+        DeterministicTraceRecorder *traceRecorder = nullptr;
 
         std::unordered_map<ConnectionId, LockstepPlayerId, ConnectionIdHash> playerOf;      // authority
         std::unordered_map<LockstepPlayerId, ConnectionId>                   playerConn;    // authority
@@ -109,7 +128,11 @@ namespace sky::net {
         std::vector<std::vector<uint8_t>>                                    lastKnownInputs;     // client
         ConnectionId                                                         authorityConn = INVALID_CONNECTION_ID; // client
 
-        std::deque<FrameRecord> ring;
+        NetworkHost::ObserverToken connectObserver    = 0;
+        NetworkHost::ObserverToken disconnectObserver = 0;
+        uint32_t                   nextResyncTransferId = 0;
+        PendingResync              pendingResync;
+        std::deque<FrameRecord>    ring;
     };
 
 } // namespace sky::net

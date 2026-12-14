@@ -18,7 +18,8 @@ namespace sky::net {
         ReliableOrdered = 0,
         ReliableUnordered,
         UnreliableSequenced,
-        Unreliable
+        Unreliable,
+        Count
     };
 
     enum class DisconnectReason : uint8_t {
@@ -29,7 +30,8 @@ namespace sky::net {
         ProtocolError,
         Backpressure,
         ServerShutdown,
-        Redirect
+        Redirect,
+        Count
     };
 
     enum class NetResult : uint8_t {
@@ -44,7 +46,8 @@ namespace sky::net {
         AlreadyExists,
         InvalidArgument,
         NotAccepting,
-        Closed
+        Closed,
+        Count
     };
 
     constexpr const char *ToString(DeliveryMode mode)
@@ -54,6 +57,7 @@ namespace sky::net {
         case DeliveryMode::ReliableUnordered:  return "ReliableUnordered";
         case DeliveryMode::UnreliableSequenced:return "UnreliableSequenced";
         case DeliveryMode::Unreliable:         return "Unreliable";
+        case DeliveryMode::Count:              break;
         }
         return "Unknown";
     }
@@ -69,6 +73,7 @@ namespace sky::net {
         case DisconnectReason::Backpressure:   return "Backpressure";
         case DisconnectReason::ServerShutdown: return "ServerShutdown";
         case DisconnectReason::Redirect:       return "Redirect";
+        case DisconnectReason::Count:          break;
         }
         return "Unknown";
     }
@@ -88,6 +93,7 @@ namespace sky::net {
         case NetResult::InvalidArgument:         return "InvalidArgument";
         case NetResult::NotAccepting:            return "NotAccepting";
         case NetResult::Closed:                  return "Closed";
+        case NetResult::Count:                   break;
         }
         return "Unknown";
     }

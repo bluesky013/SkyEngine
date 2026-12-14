@@ -1,6 +1,11 @@
 set(LIB_NAME "openssl")
 set(TARGET_WITH_NAMESPACE "3rdParty::${LIB_NAME}")
 
+if (TARGET ${TARGET_WITH_NAMESPACE})
+    set(${LIB_NAME}_FOUND True)
+    return()
+endif ()
+
 set(${LIB_NAME}_INCLUDE_DIR ${${LIB_NAME}_PATH}/include)
 set(${LIB_NAME}_LIB_DIR ${${LIB_NAME}_PATH}/lib)
 
@@ -42,8 +47,16 @@ endif ()
 
 add_library(${TARGET_WITH_NAMESPACE} INTERFACE IMPORTED GLOBAL)
 target_include_directories(${TARGET_WITH_NAMESPACE} INTERFACE ${${LIB_NAME}_INCLUDE_DIR})
-target_link_libraries(${TARGET_WITH_NAMESPACE} INTERFACE
-        ${${LIB_NAME}_LIBRARIES}
-        ${${LIB_NAME}_SYSTEM_LIBS})
+if (UNIX AND NOT APPLE)
+    target_link_libraries(${TARGET_WITH_NAMESPACE} INTERFACE
+            -Wl,--start-group
+            ${${LIB_NAME}_LIBRARIES}
+            -Wl,--end-group
+            ${${LIB_NAME}_SYSTEM_LIBS})
+else ()
+    target_link_libraries(${TARGET_WITH_NAMESPACE} INTERFACE
+            ${${LIB_NAME}_LIBRARIES}
+            ${${LIB_NAME}_SYSTEM_LIBS})
+endif ()
 
 set(${LIB_NAME}_FOUND True)
