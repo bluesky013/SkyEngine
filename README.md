@@ -161,6 +161,9 @@ python3 python/third_party.py -p Linux -o <thirdparty_root> -t sfmt
 
 # Check a shared Windows installation against this checkout's dependency list
 python3 python/third_party.py -p Win32 -o D:/Code/Engine/sky_3rd --check --strict
+
+# Or fetch a pinned prebuilt Debug SDK archive (Win32 / MacOS-x86 / Linux / Android / IOS)
+python3 python/third_party_fetch.py -p Linux -o ../sky_3rd --config Debug
 ```
 
 ### 2. Configure CMake
@@ -212,6 +215,27 @@ cmake -S . -B build-win32 ^
   -G "Visual Studio 17 2022" ^
   -D3RD_PATH=D:/Code/Engine/sky_3rd/Win32 ^
   -DSKY_BUILD_SANDBOX=ON
+```
+
+```bash
+# Linux (requires ninja-build, libx11-dev, libxcb1-dev)
+cmake -S . -B build-linux \
+  -G Ninja \
+  -DCMAKE_BUILD_TYPE=Debug \
+  -D3RD_PATH=$PWD/../sky_3rd/Linux \
+  -DSKY_BUILD_SANDBOX=ON \
+  -DSKY_BUILD_TEST=ON
+
+# iOS (OS64 arm64, unsigned cross-compile)
+cmake -S . -B build-ios \
+  -G Xcode \
+  -DCMAKE_TOOLCHAIN_FILE=$PWD/../sky_3rd/intermediate/ios-cmake/ios.toolchain.cmake \
+  -DPLATFORM=OS64 \
+  -DDEPLOYMENT_TARGET=13.0 \
+  -D3RD_PATH=$PWD/../sky_3rd/IOS \
+  -DSKY_BUILD_SANDBOX=OFF \
+  -DSKY_BUILD_TOOL=OFF \
+  -DSKY_BUILD_TEST=OFF
 ```
 
 ### 3. Build targets

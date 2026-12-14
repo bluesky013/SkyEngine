@@ -14,16 +14,16 @@ caveats** that repeatedly bite when adding platform-specific code. It is grounde
 
 ## Platform support matrix
 
-| Concern | Windows | macOS | Android | iOS |
-|---|---|---|---|---|
-| Window | `platform/windows/Win32Window.cpp` | `platform/macos/CocoaWindow.mm` | `platform/android/AndroidWindow.cpp` | `platform/ios/IOSWindow.mm` |
-| Platform (app/services) | `platform/windows/Win32Platform.cpp` | `platform/macos/MacosPlatform.mm` | `platform/android/AndroidPlatform.cpp` | `platform/ios/IOSPlatform.mm` |
-| Process | `platform/windows/Win32Process.cpp` | `platform/posix/PosixProcess.cpp` | explicit Unsupported | explicit Unsupported |
-| Asset/bundle filesystem | native | app `Contents/Resources`; loose executable directory | APK asset filesystem | native app bundle |
-| Timing | performance counter | Mach clock | monotonic nanosecond clock | Mach clock |
-| RHI backend | DX12 (`aurora/rhi/dx12`), Vulkan | Metal (`aurora/rhi/metal`), Vulkan | Vulkan | Metal |
-| Editor (`SandboxEditor` / `SandboxModule`) | main baseline | builds; native platform tests pass | not a mobile editor target | not a mobile editor target |
-| GitHub Actions CI (`build-*.yml`) | `build-windows.yml` (build + headless CTest) | `build-macos-x86.yml` (build + headless CTest); `MacOS-arm` not in CI | `build-android.yml` (arm64-v8a APK compile) | `build-ios.yml` (OS64 arm64 unsigned compile) |
+| Concern | Windows | macOS | Linux | Android | iOS |
+|---|---|---|---|---|---|
+| Window | `platform/windows/Win32Window.cpp` | `platform/macos/CocoaWindow.mm` | `platform/linux/LinuxWindow.cpp` | `platform/android/AndroidWindow.cpp` | `platform/ios/IOSWindow.mm` |
+| Platform (app/services) | `platform/windows/Win32Platform.cpp` | `platform/macos/MacosPlatform.mm` | `platform/linux/LinuxPlatform.cpp` | `platform/android/AndroidPlatform.cpp` | `platform/ios/IOSPlatform.mm` |
+| Process | `platform/windows/Win32Process.cpp` | `platform/posix/PosixProcess.cpp` | `platform/posix/PosixProcess.cpp` | explicit Unsupported | explicit Unsupported |
+| Asset/bundle filesystem | native | app `Contents/Resources`; loose executable directory | native (`/proc/self/exe` dir; XDG config/cache) | APK asset filesystem | native app bundle |
+| Timing | performance counter | Mach clock | `steady_clock` (ns) | monotonic nanosecond clock | Mach clock |
+| RHI backend | DX12 (`aurora/rhi/dx12`), Vulkan | Metal (`aurora/rhi/metal`), Vulkan | Vulkan (X11/XCB) | Vulkan | Metal |
+| Editor (`SandboxEditor` / `SandboxModule`) | main baseline | builds; native platform tests pass | builds; headless tests pass (`libx11-dev` / `libxcb1-dev`) | not a mobile editor target | not a mobile editor target |
+| GitHub Actions CI (`build-*.yml`) | `build-windows.yml` (build + headless CTest) | `build-macos-x86.yml` (build + headless CTest); `MacOS-arm` not in CI | `build-linux.yml` (build + headless CTest) | `build-android.yml` (arm64-v8a APK compile) | `build-ios.yml` (OS64 arm64 unsigned compile) |
 
 Platform selection is done in `engine/framework/CMakeLists.txt`: Windows, Darwin (Cocoa + POSIX),
 Android (GameActivity), iOS (UIKit + POSIX), Linux (X11 + POSIX) and OHOS (XComponent).
@@ -147,6 +147,7 @@ the defect was leaving coordinates unset rather than reporting the actual client
 |---|---|---|
 | Windows | Implemented | `WM_MOUSEWHEEL`, `ScreenToClient` for cursor, `GET_WHEEL_DELTA_WPARAM` for delta |
 | macOS | Implemented + native tests | cursor converted from points to backing pixels; trackpad fractions retained |
+| Linux | Implemented | X11 `Button4`/`Button5` (`±120.0f`) with `ev.xbutton.x`/`y` |
 | Android | Implemented + policy tests/SDK compilation | GameActivity input pump; fractional scroll, buttons, primary touch and keyboard |
 | iOS | Touch mapping + native tests | primary contact maps to mouse events in framebuffer pixels; secondary contacts do not duplicate drags |
 
