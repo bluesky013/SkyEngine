@@ -224,7 +224,8 @@
     "vulkan-device-configuration": "aurora-rhi",
     "world-entity-ownership": "world",
     "world-subsystem-registry": "world",
-    "weather": "weather"
+    "weather": "weather",
+    "script": "script"
   },
   "renamedRequirements": [
     {
@@ -424,6 +425,13 @@
       "requirements": 6,
       "status": "pending-archive",
       "change": "add-weather-system"
+    },
+    "script": {
+      "spec": "specs/script/spec.md",
+      "sourceCapabilities": 1,
+      "requirements": 6,
+      "status": "pending-archive",
+      "change": "add-unified-script-abstraction"
     }
   },
   "migrationProof": {

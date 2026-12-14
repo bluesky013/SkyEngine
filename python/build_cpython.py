@@ -227,8 +227,10 @@ def build_windows(major, minor):
     if not build_bat.exists():
         raise RuntimeError(f"PCbuild/build.bat not found at {build_bat}")
 
+    # _tkinter and _ctypes are excluded on Windows static; _ssl/_hashlib link SkyEngine's static OpenSSL separately.
     for config in ("Release", "Debug"):
-        run(["cmd", "/c", str(build_bat), "-p", "x64", "-c", config], cwd=SOURCE_DIR)
+        run(["cmd", "/c", str(build_bat), "-p", "x64", "-c", config,
+             "--no-tkinter", "--no-ctypes", "--no-ssl"], cwd=SOURCE_DIR)
 
     arch_dir = SOURCE_DIR / "PCbuild" / "amd64"
     tag = f"{major}{minor}"

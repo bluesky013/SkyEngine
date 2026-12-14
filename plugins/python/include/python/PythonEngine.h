@@ -5,28 +5,61 @@
 #pragma once
 
 #include <core/environment/Singleton.h>
+#include <script/IScriptBackend.h>
+
+#include <atomic>
 #include <string>
 #include <string_view>
 
+struct _ts;
+typedef struct _ts PyThreadState;
+
 namespace sky::py {
 
-    class PythonEngine : public Singleton<PythonEngine> {
+    class PythonEngine : public Singleton<PythonEngine>, public script::IScriptRuntime {
     public:
-        PythonEngine() = default;
+        PythonEngine();
         ~PythonEngine() override = default;
 
-        bool Init();
-        void Shutdown();
+        const script::ScriptBackendDesc &GetDesc() const override;
+        bool                             IsInitialized() const override
+        {
+            return isInited.load(std::memory_order_acquire);
+        }
+
+        script::ScriptDiagnostic Init(const script::ScriptRuntimeConfig &config) override;
+        bool                     Init();
+        void                     Shutdown() override;
+
+        script::ScriptDiagnostic EvalString(std::string_view source, std::string_view sourceName = "<string>") override;
+        script::ScriptDiagnostic RunFile(std::string_view path) override;
+        script::ScriptDiagnostic LoadModule(std::string_view moduleName) override;
+        script::ScriptDiagnostic InvokeGlobal(std::string_view     entryPoint,
+                                              std::span<const Any> args,
+                                              Any                 *outResult = nullptr) override;
+        script::ScriptDiagnostic SetGlobal(std::string_view name, const script::ScriptObject &value) override;
+        script::ScriptDiagnostic GetGlobal(std::string_view name, Any &outValue) override;
+        void                     CollectGarbage() override;
 
         bool RunString(std::string_view source);
-        bool RunFile(const std::string &path);
 
-        bool IsInited() const { return isInited; }
+        bool IsInited() const
+        {
+            return isInited.load(std::memory_order_acquire);
+        }
 
     private:
-        static std::string ResolveHome();
+        static std::string ResolveHome(std::string_view configHome);
 
-        bool isInited = false;
+        script::ScriptBackendDesc desc;
+        PyThreadState            *savedThreadState = nullptr;
+        std::atomic<bool>         isInited{false};
+    };
+
+    class PythonBackend final : public script::IScriptBackend {
+    public:
+        const script::ScriptBackendDesc &GetDesc() const override;
+        script::IScriptRuntime          *GetDefaultRuntime() override;
     };
 
 } // namespace sky::py
