@@ -10,6 +10,8 @@ This directory contains project-local GitHub-facing skills for SkyEngine.
   - Recommended build order and command templates for third-party setup, CMake configure, build, and optional tests
 - `skyengine-commit-format/`
   - Repository-aligned commit prefix guidance for `feat`, `fix`, `3rd`, `build`, and related commit styles
+- `skyengine-github-pr/`
+  - Unified branch creation from `origin/main` (`<type>/<kebab-case-topic>`), PR submission to `main`, and fail-fast CI watching (auto-cancel sibling runs on failure, fix locally, re-push until green)
 - `skyengine-coding-rules/`
   - General SkyEngine C++ conventions and prohibited patterns that are broader than clang tooling (e.g., no `dynamic_cast`, ASCII-only source, member naming)
 - `skyengine-clang-style/`

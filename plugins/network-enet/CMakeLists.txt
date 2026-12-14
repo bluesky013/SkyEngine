@@ -21,13 +21,12 @@ sky_add_library(TARGET EnetNetwork.Static STATIC
         include
     LINK_LIBS
         Network
-        Framework
         3rdParty::enet
 )
 set_target_properties(EnetNetwork.Static PROPERTIES POSITION_INDEPENDENT_CODE ON)
 sky_add_module(TARGET EnetNetwork
     SOURCES EnetModule.cpp
-    LINK_LIBS EnetNetwork.Static
+    LINK_LIBS EnetNetwork.Static Framework
 )
 
 sky_plugin_apply_target_dependencies(CONFIG "${CMAKE_CURRENT_LIST_DIR}/plugin.json")

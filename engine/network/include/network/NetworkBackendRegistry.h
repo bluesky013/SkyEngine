@@ -13,11 +13,7 @@
 
 namespace sky::net {
 
-    // Registry of active backends keyed by role. Unlike the physics registry, several backends may be
-    // active at once (for example Server and Cluster), so registration is per role.
-    //
-    // Process-wide (cross-DLL): engine/network is a static lib linked into the backend plugin and the
-    // hosts, so the instance lives in the shared Environment (Singleton), not a function-local static.
+    // Cross-DLL process-wide backend registry keyed by NetworkRole (owned via Singleton/Environment).
     class NetworkBackendRegistry : public Singleton<NetworkBackendRegistry> {
     public:
         static NetworkBackendRegistry &Get();

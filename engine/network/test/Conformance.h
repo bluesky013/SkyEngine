@@ -50,6 +50,7 @@ namespace sky::net::test {
 
         NetworkHost server(ServerHostConfig());
         server.SetServer(true);
+        server.SetTokenCodec(ResumeTokenCodec(0x51A7E2026ull));
         ASSERT_TRUE(server.AttachBackend(NetworkRole::Server, serverBackend.get()));
         ASSERT_NE(server.Listen(NetworkAddress::Parse(address)), nullptr);
 
@@ -69,6 +70,9 @@ namespace sky::net::test {
             clientConn = id;
         });
 
+        SessionId clientSession = INVALID_SESSION_ID;
+        client.AddSessionObserver([&](ConnectionId, SessionId session) { clientSession = session; });
+
         std::vector<std::string> received;
         server.SetMessageHandler([&](ConnectionId, ChannelId, MessageSequence, std::span<const uint8_t> payload) {
             received.emplace_back(reinterpret_cast<const char *>(payload.data()), payload.size());
@@ -77,9 +81,21 @@ namespace sky::net::test {
         server.SetDisconnectHandler([&](ConnectionId, DisconnectReason) { ++serverDisconnected; });
 
         client.Connect(NetworkAddress::Parse(address));
-        ASSERT_TRUE(PumpUntil(client, server, [&]() { return serverConnected == 1 && clientConnected == 1; }));
+        ASSERT_TRUE(PumpUntil(client, server, [&]() {
+            return serverConnected == 1 && clientConnected == 1 && IsValid(clientSession);
+        }));
         ASSERT_EQ(serverConnected, 1);
         ASSERT_EQ(clientConnected, 1);
+
+        // Session handshake (Hello/HelloAck) completed over the backend.
+        EXPECT_TRUE(IsValid(clientSession));
+        EXPECT_EQ(server.GetSession(serverConn), clientSession);
+        EXPECT_FALSE(client.GetResumeToken().IsZero());
+
+        // Mismatched generation handle must not resolve to the live connection.
+        const ConnectionId staleHandle{serverConn.index, serverConn.generation + 1};
+        EXPECT_EQ(serverBackend->GetConnection(staleHandle), nullptr);
+        EXPECT_NE(serverBackend->GetConnection(serverConn), nullptr);
 
         auto send = [&](DeliveryMode mode, const std::string &text) {
             return client.Send(clientConn, 1,
@@ -114,9 +130,26 @@ namespace sky::net::test {
             EXPECT_EQ(send(DeliveryMode::Unreliable, "x"), NetResult::UnsupportedDeliveryMode);
         }
 
-        // Close surfaces a disconnect to the peer.
-        client.Disconnect(clientConn, DisconnectReason::LocalClose);
-        EXPECT_TRUE(PumpUntil(client, server, [&]() { return serverDisconnected == 1; }, 2000));
+        // Redirect delivers target address + verifiable resume token and closes the connection.
+        const NetworkAddress redirectTarget = NetworkAddress::Parse("127.0.0.1:40001");
+        bool redirected = false;
+        NetworkAddress receivedTarget;
+        SessionId redirectSession = INVALID_SESSION_ID;
+        ResumeToken redirectToken;
+        client.AddRedirectObserver([&](const NetworkAddress &target, SessionId session, const ResumeToken &token) {
+            redirected      = true;
+            receivedTarget  = target;
+            redirectSession = session;
+            redirectToken   = token;
+        });
+        ASSERT_EQ(server.RedirectTo(serverConn, redirectTarget), NetResult::Ok);
+        ASSERT_TRUE(PumpUntil(client, server, [&]() { return redirected && serverDisconnected == 1; }, 2000));
+        EXPECT_TRUE(redirected);
+        EXPECT_EQ(receivedTarget, redirectTarget);
+        EXPECT_EQ(redirectSession, clientSession);
+        EXPECT_FALSE(redirectToken.IsZero());
+        EXPECT_EQ(server.GetStats().protocolErrors, 0u);
+        EXPECT_EQ(client.GetStats().protocolErrors, 0u);
     }
 
 } // namespace sky::net::test

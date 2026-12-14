@@ -2,11 +2,15 @@
 // Created on 2026/09/25.
 //
 
+#include <network/replication/NetQuantize.h>
 #include <network/replication/ReplicationSnapshot.h>
 #include <network/replication/ReplicationTick.h>
+#include <network/replication/SpatialInterest.h>
 
 #include <algorithm>
+#include <cmath>
 #include <gtest/gtest.h>
+#include <limits>
 #include <memory>
 
 using namespace sky::net;
@@ -123,11 +127,9 @@ TEST(ReplicationSnapshotTest, DeltaOmitsUnchangedRecords)
     std::vector<uint8_t> second;
     SnapshotCodec::BuildState(server, state, config, 2, second);
 
-    SnapshotSequence sequence = 0;
-    MockSource client;
-    ASSERT_TRUE(SnapshotCodec::ApplyState(client, second, sequence));
-    // No record emitted, so nothing is created on the client.
-    EXPECT_EQ(client.FindReplica(1, 100), nullptr);
+    // Idle ticks emit no snapshot and do not advance lastSent.
+    EXPECT_TRUE(second.empty());
+    EXPECT_EQ(state.lastSent, 1u);
 }
 
 TEST(ReplicationSnapshotTest, ChangeReemitsRecord)
@@ -601,4 +603,401 @@ TEST(ReplicationSnapshotTest, SharedCacheProducesCorrectSnapshots)
     ASSERT_NE(client.FindReplica(2, 100), nullptr);
     EXPECT_EQ(client.FindReplica(1, 100)->state[0], 0xAA);
     EXPECT_EQ(client.FindReplica(2, 100)->state[0], 0xBB);
+}
+
+TEST(ReplicationSnapshotTest, Full64BitEntityIdsDoNotCollideInCacheOrBaseline)
+{
+    const ReplicatedEntityId entityA = (static_cast<uint64_t>(0x11111111u) << 32) | 0x0000002Au;
+    const ReplicatedEntityId entityB = (static_cast<uint64_t>(0x22222222u) << 32) | 0x0000002Au;
+    constexpr ReplicationTypeId TYPE = 100;
+
+    struct TrackedRecord : IReplicationRecord {
+        ReplicatedEntityId   entity = 0;
+        std::vector<uint8_t> state;
+        uint32_t             revision = 1;
+
+        ReplicatedEntityId Entity() const override { return entity; }
+        ReplicationTypeId  Type() const override { return TYPE; }
+        void Encode(std::vector<uint8_t> &out) const override { out = state; }
+        uint32_t Revision() const override { return revision; }
+        void Apply(std::span<const uint8_t> data) override { state.assign(data.begin(), data.end()); }
+    };
+
+    struct TrackedSource : IReplicationSource {
+        std::vector<std::unique_ptr<TrackedRecord>> records;
+        TrackedRecord *Add(ReplicatedEntityId entity, std::vector<uint8_t> state)
+        {
+            auto rec = std::make_unique<TrackedRecord>();
+            rec->entity = entity;
+            rec->state  = std::move(state);
+            auto *ptr = rec.get();
+            records.push_back(std::move(rec));
+            return ptr;
+        }
+        void ForEachRecord(const std::function<void(IReplicationRecord &)> &fn) override
+        {
+            for (const auto &r : records) {
+                fn(*r);
+            }
+        }
+        IReplicationRecord *CreateReplica(ReplicatedEntityId entity, ReplicationTypeId) override
+        {
+            return Add(entity, {});
+        }
+        bool DestroyReplica(ReplicatedEntityId, ReplicationTypeId) override { return true; }
+        TrackedRecord *FindReplica(ReplicatedEntityId entity, ReplicationTypeId) override
+        {
+            for (const auto &r : records) {
+                if (r->entity == entity) {
+                    return r.get();
+                }
+            }
+            return nullptr;
+        }
+    };
+
+    TrackedSource server;
+    auto *recA = server.Add(entityA, {0x11});
+    auto *recB = server.Add(entityB, {0x22});
+
+    ReplicationConfig config;
+    EncodedRecordCache cache;
+    SnapshotCodec::ConnectionState state;
+    std::vector<std::vector<uint8_t>> messages;
+    SnapshotCodec::BuildStateMessages(server, state, config, 1, ConnectionId{1, 1}, messages, &cache);
+    ASSERT_EQ(cache.Size(), 2u);
+
+    TrackedSource client;
+    for (const auto &msg : messages) {
+        SnapshotSequence seq = 0;
+        ASSERT_TRUE(SnapshotCodec::ApplyState(client, msg, seq));
+    }
+    ASSERT_NE(client.FindReplica(entityA, TYPE), nullptr);
+    ASSERT_NE(client.FindReplica(entityB, TYPE), nullptr);
+    EXPECT_EQ(client.FindReplica(entityA, TYPE)->state[0], 0x11);
+    EXPECT_EQ(client.FindReplica(entityB, TYPE)->state[0], 0x22);
+
+    // Mutate only entityA; entityB's cache entry and baseline must remain untouched.
+    SnapshotCodec::Acknowledge(state, 1);
+    recA->state    = {0x33};
+    recA->revision = 2;
+    (void)recB;
+    SnapshotCodec::BuildStateMessages(server, state, config, 2, ConnectionId{1, 1}, messages, &cache);
+    ASSERT_EQ(messages.size(), 1u);
+    SnapshotSequence seq = 0;
+    ASSERT_TRUE(SnapshotCodec::ApplyState(client, messages[0], seq));
+    EXPECT_EQ(client.FindReplica(entityA, TYPE)->state[0], 0x33);
+    EXPECT_EQ(client.FindReplica(entityB, TYPE)->state[0], 0x22);
+}
+
+TEST(ReplicationSnapshotTest, InvalidWireMessageEnumsRejectedWithoutMutatingOutput)
+{
+    const uint8_t invalidTypes[] = {0u, static_cast<uint8_t>(ReplicationMessage::Count), 255u};
+    for (const uint8_t raw : invalidTypes) {
+        const uint8_t buf[16] = {raw, 0, 1, 0, 0, 0, 0, 0};
+
+        SnapshotSequence seq = 77;
+        bool full = true;
+        EXPECT_FALSE(SnapshotCodec::ParseState(buf, seq, full));
+        EXPECT_EQ(seq, 77u);
+        EXPECT_TRUE(full);
+
+        MockSource source;
+        EXPECT_FALSE(SnapshotCodec::ApplyState(source, buf, seq));
+        EXPECT_EQ(seq, 77u);
+
+        ReplicationMessage eventType = ReplicationMessage::Spawn;
+        ReplicatedEntityId entity    = 99;
+        ReplicationTypeId  typeId    = 55;
+        std::span<const uint8_t> payload;
+        EXPECT_FALSE(SnapshotCodec::ParseEvent(buf, eventType, entity, typeId, payload));
+        EXPECT_EQ(eventType, ReplicationMessage::Spawn);
+        EXPECT_EQ(entity, 99u);
+        EXPECT_EQ(typeId, 55u);
+
+        EXPECT_FALSE(SnapshotCodec::ParseAck(buf, seq));
+        EXPECT_EQ(seq, 77u);
+    }
+}
+
+TEST(ReplicationSnapshotTest, SharedGatherCallsSourceOnceAcrossConnections)
+{
+    struct CountingSource : MockSource {
+        int gatherCalls = 0;
+        void ForEachRecord(const std::function<void(IReplicationRecord &)> &fn) override
+        {
+            ++gatherCalls;
+            MockSource::ForEachRecord(fn);
+        }
+    };
+
+    CountingSource server;
+    server.Add(1, 100, {0x10});
+    server.Add(2, 100, {0x20});
+
+    EncodedRecordCache cache;
+    TickSnapshotFrame  frame;
+    SnapshotCodec::GatherFrame(server, frame, &cache);
+    EXPECT_EQ(server.gatherCalls, 1);
+
+    ReplicationConfig config;
+    std::vector<SnapshotCodec::ConnectionState> states(4);
+    for (uint32_t c = 0; c < 4; ++c) {
+        std::vector<std::vector<uint8_t>> messages;
+        SnapshotCodec::BuildStateMessagesFromFrame(frame, server, states[c], config, 1, ConnectionId{c + 1, 1},
+                                                   messages);
+        ASSERT_EQ(messages.size(), 1u);
+        MockSource client;
+        SnapshotSequence seq = 0;
+        ASSERT_TRUE(SnapshotCodec::ApplyState(client, messages[0], seq));
+        ASSERT_NE(client.FindReplica(1, 100), nullptr);
+        ASSERT_NE(client.FindReplica(2, 100), nullptr);
+        EXPECT_EQ(client.FindReplica(1, 100)->state[0], 0x10);
+        EXPECT_EQ(client.FindReplica(2, 100)->state[0], 0x20);
+    }
+    EXPECT_EQ(server.gatherCalls, 1);
+}
+
+TEST(ReplicationSnapshotTest, StarvationBoostEventuallyEmitsDeferredEntity)
+{
+    struct PrioSource : MockSource {
+        float PriorityFor(const IReplicationRecord &record, ConnectionId) const override
+        {
+            return record.Entity() == 1 ? 1.5f : 1.0f;
+        }
+    };
+
+    PrioSource server;
+    auto *highRec = server.Add(1, 100, {0x01});
+    auto *lowRec  = server.Add(2, 100, {0x02});
+
+    ReplicationConfig config;
+    config.maxEntitiesPerSnapshot = 1;
+    config.starvationBoostPerTick = 0.5f;
+
+    SnapshotCodec::ConnectionState state;
+    MockSource client;
+    bool lowEmitted = false;
+    for (uint32_t t = 1; t <= 5; ++t) {
+        highRec->state[0] = static_cast<uint8_t>(t);
+        lowRec->state[0]  = static_cast<uint8_t>(100 + t);
+        std::vector<uint8_t> msg;
+        SnapshotCodec::BuildState(server, state, config, t, msg);
+        SnapshotSequence seq = 0;
+        ASSERT_TRUE(SnapshotCodec::ApplyState(client, msg, seq));
+        SnapshotCodec::Acknowledge(state, seq);
+        if (client.FindReplica(2, 100) != nullptr) {
+            lowEmitted = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(lowEmitted);
+}
+
+TEST(ReplicationSnapshotTest, SelectiveAckRollsBackDroppedPacketForNextTickRecovery)
+{
+    MockSource server;
+    auto *rec1 = server.Add(1, 100, {0x11});
+    auto *rec2 = server.Add(2, 100, {0x22});
+
+    ReplicationConfig config;
+    config.baselineRepairTicks = 60; // high threshold so recovery must come from NACK rollback, not repair
+    SnapshotCodec::ConnectionState state;
+
+    // Seq 1 carries both rec1 and rec2; simulate seq 1 LOST in transit.
+    std::vector<uint8_t> seq1;
+    SnapshotCodec::BuildState(server, state, config, 1, seq1);
+    ASSERT_FALSE(seq1.empty());
+
+    // Seq 2 modifies only rec1; client receives seq 2 (not seq 1) and acks (last=2, bitfield=0 -> seq 1 missing).
+    rec1->state = {0x19};
+    std::vector<uint8_t> seq2;
+    SnapshotCodec::BuildState(server, state, config, 2, seq2);
+    ASSERT_FALSE(seq2.empty());
+
+    MockSource client;
+    SnapshotSequence applied = 0;
+    ASSERT_TRUE(SnapshotCodec::ApplyState(client, seq2, applied));
+    EXPECT_EQ(applied, 2u);
+    ASSERT_NE(client.FindReplica(1, 100), nullptr);
+    EXPECT_EQ(client.FindReplica(1, 100)->state[0], 0x19);
+    EXPECT_EQ(client.FindReplica(2, 100), nullptr);
+
+    // Server processes selective ack showing seq 2 confirmed and seq 1 dropped (bit 0 == 0).
+    SnapshotCodec::Acknowledge(state, 2, 0u);
+
+    // Very next tick (seq 3) must automatically re-emit dropped rec2 without waiting for repair.
+    std::vector<uint8_t> seq3;
+    SnapshotCodec::BuildState(server, state, config, 3, seq3);
+    ASSERT_FALSE(seq3.empty());
+    SnapshotSequence baseSeq = 999;
+    bool full = true;
+    ASSERT_TRUE(SnapshotCodec::ParseState(seq3, applied, baseSeq, full));
+    EXPECT_EQ(applied, 3u);
+    EXPECT_EQ(baseSeq, 2u);
+    EXPECT_FALSE(full);
+
+    ASSERT_TRUE(SnapshotCodec::ApplyState(client, seq3, applied));
+    ASSERT_NE(client.FindReplica(2, 100), nullptr);
+    EXPECT_EQ(client.FindReplica(2, 100)->state[0], 0x22);
+    (void)rec2;
+}
+
+TEST(ReplicationSnapshotTest, OscillationAToBToAStaysConsistentAcrossInFlightPackets)
+{
+    MockSource server;
+    auto *rec = server.Add(1, 100, {0xAA});
+
+    ReplicationConfig config;
+    SnapshotCodec::ConnectionState state;
+
+    // Seq 1: A (acked)
+    std::vector<uint8_t> seq1;
+    SnapshotCodec::BuildState(server, state, config, 1, seq1);
+    MockSource client;
+    SnapshotSequence applied = 0;
+    ASSERT_TRUE(SnapshotCodec::ApplyState(client, seq1, applied));
+    SnapshotCodec::Acknowledge(state, 1);
+
+    // Seq 2: A -> B (in flight, client applies it before server receives ack)
+    rec->state = {0xBB};
+    std::vector<uint8_t> seq2;
+    SnapshotCodec::BuildState(server, state, config, 2, seq2);
+    ASSERT_TRUE(SnapshotCodec::ApplyState(client, seq2, applied));
+    EXPECT_EQ(client.FindReplica(1, 100)->state[0], 0xBB);
+
+    // Seq 3: B -> A before ack 2 arrives; must still emit A so client reverts from B to A.
+    rec->state = {0xAA};
+    std::vector<uint8_t> seq3;
+    SnapshotCodec::BuildState(server, state, config, 3, seq3);
+    ASSERT_FALSE(seq3.empty());
+    ASSERT_TRUE(SnapshotCodec::ApplyState(client, seq3, applied));
+    EXPECT_EQ(client.FindReplica(1, 100)->state[0], 0xAA);
+}
+
+TEST(SpatialInterestTest, UniformGridHysteresisAndAlwaysRelevant)
+{
+    UniformGridInterestIndex grid(16.0f);
+    grid.Upsert(1, {5.0f, 0.0f, 0.0f});
+    grid.Upsert(2, {12.0f, 0.0f, 0.0f});
+    grid.Upsert(3, {500.0f, 0.0f, 0.0f});
+    grid.SetAlwaysRelevant(3, true);
+
+    const ViewerInterest viewer{{0.0f, 0.0f, 0.0f}, 10.0f, 15.0f};
+    std::unordered_set<ReplicatedEntityId> prev;
+    std::unordered_set<ReplicatedEntityId> visible;
+
+    // Initial query: 1 is inside enterRadius(10), 2 is outside enterRadius(12), 3 is always relevant.
+    grid.Query(viewer, prev, visible);
+    EXPECT_TRUE(visible.count(1) == 1u);
+    EXPECT_TRUE(visible.count(2) == 0u);
+    EXPECT_TRUE(visible.count(3) == 1u);
+
+    // Move entity 1 to 13 (between enter=10 and exit=15): hysteresis keeps it visible.
+    prev = visible;
+    grid.Upsert(1, {13.0f, 0.0f, 0.0f});
+    grid.Query(viewer, prev, visible);
+    EXPECT_TRUE(visible.count(1) == 1u);
+    EXPECT_TRUE(visible.count(2) == 0u);
+
+    // Move entity 1 beyond exitRadius(15): now culled.
+    prev = visible;
+    grid.Upsert(1, {16.0f, 0.0f, 0.0f});
+    grid.Query(viewer, prev, visible);
+    EXPECT_TRUE(visible.count(1) == 0u);
+    EXPECT_TRUE(visible.count(3) == 1u);
+}
+
+TEST(NetQuantizeTest, Vec3AndSmallestThreeQuaternionRoundTrip)
+{
+    std::vector<uint8_t> buf;
+    ByteWriter writer(buf);
+    NetQuantize::WriteVec3Quantized16(writer, -123.45f, 67.89f, 450.25f, -512.0f, 512.0f);
+    NetQuantize::WriteQuat48(writer, 0.270598f, 0.653281f, -0.270598f, 0.653281f);
+    EXPECT_EQ(buf.size(), 12u);
+
+    ByteReader reader(buf);
+    float x = 0.0f, y = 0.0f, z = 0.0f;
+    ASSERT_TRUE(NetQuantize::ReadVec3Quantized16(reader, x, y, z, -512.0f, 512.0f));
+    EXPECT_NEAR(x, -123.45f, 0.02f);
+    EXPECT_NEAR(y, 67.89f, 0.02f);
+    EXPECT_NEAR(z, 450.25f, 0.02f);
+
+    float qx = 0.0f, qy = 0.0f, qz = 0.0f, qw = 0.0f;
+    ASSERT_TRUE(NetQuantize::ReadQuat48(reader, qx, qy, qz, qw));
+    const float dot = std::fabs(qx * 0.270598f + qy * 0.653281f + qz * (-0.270598f) + qw * 0.653281f);
+    EXPECT_NEAR(dot, 1.0f, 1e-4f);
+}
+
+TEST(NetQuantizeTest, HalfFloatAndOctahedralNormal32RoundTrip)
+{
+    const float samples[] = {0.0f, -0.0f, 1.0f, -3.5f, 42.25f, 0.0005f, -1024.0f};
+    for (const float v : samples) {
+        const uint16_t half = NetQuantize::EncodeHalfFloat(v);
+        const float    dec  = NetQuantize::DecodeHalfFloat(half);
+        EXPECT_NEAR(dec, v, std::max(1e-3f, std::fabs(v) * 2e-3f));
+    }
+
+    const float normals[][3] = {
+        {0.0f, 1.0f, 0.0f},
+        {0.0f, 0.0f, -1.0f},
+        {0.57735027f, 0.57735027f, 0.57735027f},
+        {-0.40824829f, 0.81649658f, -0.40824829f},
+    };
+    for (const auto &n : normals) {
+        std::vector<uint8_t> buf;
+        ByteWriter writer(buf);
+        NetQuantize::WriteOctahedralNormal32(writer, n[0], n[1], n[2]);
+        EXPECT_EQ(buf.size(), 4u);
+
+        ByteReader reader(buf);
+        float rx = 0.0f, ry = 0.0f, rz = 0.0f;
+        ASSERT_TRUE(NetQuantize::ReadOctahedralNormal32(reader, rx, ry, rz));
+        const float dot = rx * n[0] + ry * n[1] + rz * n[2];
+        EXPECT_NEAR(dot, 1.0f, 1e-4f);
+    }
+}
+
+TEST(NetQuantizeTest, HalfFloatOverflowClampsFiniteAndNonFiniteInputsAreSafe)
+{
+    // 65520.0f has exp==15 with mantissa rounding carry -> must clamp to max finite 0x7BFF, NOT +Inf (0x7C00).
+    const uint16_t posMax = NetQuantize::EncodeHalfFloat(65520.0f);
+    EXPECT_EQ(posMax, 0x7BFFu);
+    EXPECT_TRUE(std::isfinite(NetQuantize::DecodeHalfFloat(posMax)));
+    const uint16_t negMax = NetQuantize::EncodeHalfFloat(-65520.0f);
+    EXPECT_EQ(negMax, 0xFBFFu);
+    EXPECT_TRUE(std::isfinite(NetQuantize::DecodeHalfFloat(negMax)));
+
+    // NaN/Inf inputs to bounded quantizer, quaternion, and normal must not produce UB or NaN.
+    const float nanVal = std::numeric_limits<float>::quiet_NaN();
+    const float infVal = std::numeric_limits<float>::infinity();
+    EXPECT_EQ(NetQuantize::QuantizeFloat16(nanVal, -10.0f, 10.0f), 0u);
+    EXPECT_EQ(NetQuantize::QuantizeFloat16(infVal, -10.0f, 10.0f), 65535u);
+    EXPECT_EQ(NetQuantize::QuantizeFloat16(-infVal, -10.0f, 10.0f), 0u);
+
+    float qx = 0.0f, qy = 0.0f, qz = 0.0f, qw = 0.0f;
+    NetQuantize::UnpackQuatSmallestThree48(NetQuantize::PackQuatSmallestThree48(infVal, 0.0f, 0.0f, 1.0f), qx, qy, qz, qw);
+    EXPECT_TRUE(std::isfinite(qx) && std::isfinite(qy) && std::isfinite(qz) && std::isfinite(qw));
+
+    float nx = 0.0f, ny = 0.0f, nz = 0.0f;
+    NetQuantize::UnpackOctahedralNormal32(NetQuantize::PackOctahedralNormal32(infVal, nanVal, 1.0f), nx, ny, nz);
+    EXPECT_TRUE(std::isfinite(nx) && std::isfinite(ny) && std::isfinite(nz));
+}
+
+TEST(SpatialInterestTest, NonFiniteAndHugeRadiusQueriesStayFastAndSafe)
+{
+    UniformGridInterestIndex grid(10.0f);
+    grid.Upsert(1, {5.0f, 0.0f, 0.0f});
+    grid.Upsert(2, {std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f});
+    EXPECT_EQ(grid.EntityCount(), 1u);
+
+    std::unordered_set<ReplicatedEntityId> prev;
+    std::unordered_set<ReplicatedEntityId> visible;
+    ViewerInterest hugeViewer;
+    hugeViewer.position    = {0.0f, 0.0f, 0.0f};
+    hugeViewer.enterRadius = 1e7f;
+    hugeViewer.exitRadius  = 1e7f;
+    grid.Query(hugeViewer, prev, visible);
+    EXPECT_EQ(visible.size(), 1u);
+    EXPECT_EQ(visible.count(1), 1u);
 }

@@ -21,16 +21,36 @@ namespace sky::net {
         void Start() override
         {
             auto &registry = NetworkBackendRegistry::Get();
-            registry.Register(NetworkRole::Client, new EnetBackend());
-            registry.Register(NetworkRole::Server, new EnetBackend());
+            if (!registry.Has(NetworkRole::Client)) {
+                clientBackend = new EnetBackend();
+                if (!registry.Register(NetworkRole::Client, clientBackend)) {
+                    clientBackend = nullptr;
+                }
+            }
+            if (!registry.Has(NetworkRole::Server)) {
+                serverBackend = new EnetBackend();
+                if (!registry.Register(NetworkRole::Server, serverBackend)) {
+                    serverBackend = nullptr;
+                }
+            }
         }
 
         void Shutdown() override
         {
             auto &registry = NetworkBackendRegistry::Get();
-            registry.Unregister(NetworkRole::Client);
-            registry.Unregister(NetworkRole::Server);
+            if (clientBackend != nullptr && registry.Get(NetworkRole::Client) == clientBackend) {
+                registry.Unregister(NetworkRole::Client);
+            }
+            if (serverBackend != nullptr && registry.Get(NetworkRole::Server) == serverBackend) {
+                registry.Unregister(NetworkRole::Server);
+            }
+            clientBackend = nullptr;
+            serverBackend = nullptr;
         }
+
+    private:
+        INetBackend *clientBackend = nullptr;
+        INetBackend *serverBackend = nullptr;
     };
 
 } // namespace sky::net

@@ -12,6 +12,12 @@
 - 提交前缀按改动性质取一个（`feat` / `fix` / `refactor` / `build` 等），不要因含 spec 就改写成 `doc`。
 - 仅纯规则/文档本身的修改（如本文件）可用 `doc`。
 
+## GitHub 提交与 PR 监控规范
+
+- **统一分支命名与基线**：发起 GitHub 提交 / PR（MR）时，必须先 `git fetch origin main`，从最新 `origin/main` 新建 `<type>/<kebab-case-topic>` 分支（`<type>` 取 `feat|fix|refactor|build|doc|ci|3rd|tool|perf`，如 `feat/network-stack-v2`、`fix/network-msvc-includes`），再向 `main` 发起 PR；不得把无关新改动堆到已合入的历史分支。
+- **PR 状态监控与 Fail-Fast 止损修复**：创建或更新 PR 后，使用 `.agents/skills/skyengine-github-pr/scripts/pr_watch.py watch --pr <num>` 后台监控 GitHub Actions；任一检查失败时立即自动 `gh run cancel` 停止同 commit 仍在运行的其他 workflow 并拉取 `--log-failed`，本地修复并验证后重新提交推送触发新一轮 CI，直至全绿（单轮最多自动重试 3 次，超限上报用户）。
+- 完整操作流程见 `.agents/skills/skyengine-github-pr/SKILL.md`（同步镜像至 `.opencode/skills/` 与 `.github/skills/`）。
+
 ## Review 与目录调整
 
 - **功能修改与既有目录搬迁分开 review**：除用户明确要求同批实施，不在功能 change 中混入大范围移动、目录重命名或纯结构整理；先保留原路径，让 diff 展示实际代码修改，结构调整后续单独起 change。

@@ -1,0 +1,10 @@
+# Standalone Asio (header-only, no Boost dependency).
+sky_3rd_header_only(asio)
+if (TARGET 3rdParty::asio)
+    target_compile_definitions(3rdParty::asio INTERFACE ASIO_STANDALONE)
+    if (WIN32)
+        target_link_libraries(3rdParty::asio INTERFACE ws2_32 mswsock)
+    else ()
+        target_link_libraries(3rdParty::asio INTERFACE pthread)
+    endif ()
+endif ()

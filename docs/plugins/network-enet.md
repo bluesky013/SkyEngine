@@ -2,7 +2,7 @@
 title: "ENet Network Backend"
 description: "First real network transport backend: reliable/unreliable UDP channels over ENet."
 module: "network-enet"
-updated: "2026-10-17"
+updated: "2026-12-13"
 ---
 
 ## Overview
@@ -19,27 +19,31 @@ and `Server` roles. Consumers resolve it through `NetworkBackendRegistry` and ne
 
 | Target | Type | Links | Contents |
 |---|---|---|---|
-| `EnetNetwork` | SHARED | `Network`, `Framework`, `3rdParty::enet` | `EnetBackend`, `EnetNetworkModule`, `plugin.json` |
-| `EnetNetworkTest` | TEST | `Network`, `Framework`, `3rdParty::enet`, googletest | shared conformance suite over real UDP |
+| `EnetNetwork.Static` | STATIC | `Network`, `3rdParty::enet` | `EnetBackend` implementation (single source ownership owner) |
+| `EnetNetwork` | MODULE | `EnetNetwork.Static`, `Framework` | `EnetNetworkModule`, `plugin.json` |
+| `EnetNetworkTest` | TEST | `EnetNetwork.Static`, googletest | shared conformance suite + control/heartbeat checks over real UDP |
 
-The plugin recompiles its sources into `EnetNetworkTest` rather than linking the shared library, matching the
-existing plugin test pattern.
+`EnetNetworkTest` links `EnetNetwork.Static` rather than recompiling production sources. The plugin is skipped on
+`SKY_MOBILE` builds due to ENet `clock_gettime` conflicts with the modern iOS SDK.
 
 ## Backend contract
 
-`EnetBackend` maps the engine delivery modes onto ENet channels and reliability flags:
+`EnetBackend` maps engine delivery modes strictly onto ENet physical channels and reliability flags (upper-layer
+logical channels are carried in the `NetworkHost` 2-byte frame header):
 
 | `DeliveryMode` | ENet channel | Flags |
 |---|---|---|
 | `ReliableOrdered` | 0 | `ENET_PACKET_FLAG_RELIABLE` |
-| `ReliableUnordered` | 1 | `RELIABLE | UNSEQUENCED` |
+| `ReliableUnordered` | 1 | `RELIABLE \| UNSEQUENCED` |
 | `UnreliableSequenced` | 2 | (none) |
 | `Unreliable` | 3 | `UNSEQUENCED` |
 
-Its capability descriptor reports `reliable`, `unreliable`, `ordered`, client/server roles, `maxPayload = 1024`,
-`wakeupSupport = false`, no backend-owned threads, and `realSendSequence = false` (ENet does not expose the
-sender's packet sequence, so the reported sequence is synthesized on receive and must not be used for loss
-detection).
+Its capability descriptor reports `reliable`, `unreliable`, `ordered`, client/server roles, `maxPayload = 1024`
+(`NetworkHost::GetMaxUserPayload()` reports `1022` after host framing), `wakeupSupport = false`, no backend-owned
+threads, and `realSendSequence = false` (ENet does not expose the sender's packet sequence, so the reported
+sequence is synthesized on receive and must not be used for loss detection). `Listen()` honors
+`ListenDesc::maxConnections` (default `64` when `0`), `GetConnection()` validates both `index` and `generation`,
+and `GetRttMs()` reflects ENet `peer->roundTripTime`.
 
 ## Listening and macOS IPv4 binding
 
@@ -71,4 +75,6 @@ python3 python/third_party.py -p Win32 -o build_3rd -t enet
 ## Tests
 
 `EnetNetworkTest` runs the shared `RunBackendConformance` suite from `engine/network/test/Conformance.h` against
-the ENet backend over real UDP loopback connections, covering both `127.0.0.1` and `[::1]`.
+the ENet backend over real UDP loopback connections (`127.0.0.1` and `[::1]`), covering delivery modes, session
+handshake (`Hello`/`HelloAck`), handle generation validation, `RedirectTo`, heartbeat keep-alive, and configured
+`maxConnections`.

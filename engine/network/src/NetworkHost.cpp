@@ -6,12 +6,8 @@
 
 #include <network/detail/ByteCodec.h>
 
-#include <core/logger/Logger.h>
-
 #include <algorithm>
 #include <chrono>
-
-static const char *TAG = "NetworkHost";
 
 namespace sky::net {
 
@@ -21,6 +17,34 @@ namespace sky::net {
         {
             using namespace std::chrono;
             return static_cast<uint64_t>(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+        }
+
+        uint32_t MaxUserPayloadFor(const INetBackend *backend)
+        {
+            if (backend == nullptr) {
+                return 0;
+            }
+            const uint32_t maxPayload = backend->GetCaps().maxPayload;
+            return maxPayload > HOST_FRAME_HEADER_SIZE ? maxPayload - HOST_FRAME_HEADER_SIZE : 0;
+        }
+
+        void AppendResumeToken(ByteWriter &writer, const ResumeToken &token)
+        {
+            uint8_t tokenBytes[ResumeToken::SERIALIZED_SIZE] = {};
+            token.Serialize(tokenBytes, sizeof(tokenBytes));
+            writer.Bytes(std::span<const uint8_t>(tokenBytes, sizeof(tokenBytes)));
+        }
+
+        template <typename MapT>
+        void PruneExpiredMap(MapT &entries, uint64_t nowMs, bool zeroMeansNever)
+        {
+            for (auto it = entries.begin(); it != entries.end();) {
+                if ((!zeroMeansNever || it->second != 0u) && nowMs > it->second) {
+                    it = entries.erase(it);
+                } else {
+                    ++it;
+                }
+            }
         }
 
     } // namespace
@@ -33,8 +57,10 @@ namespace sky::net {
 
         const uint32_t laneCount = config.laneCount == 0 ? 1 : config.laneCount;
         lanes.resize(laneCount);
+        laneOutbounds.reserve(laneCount);
         for (uint32_t i = 0; i < laneCount; ++i) {
             lanes[i].id = i;
+            laneOutbounds.push_back(std::make_unique<LaneOutboundQueue>());
         }
     }
 
@@ -79,7 +105,45 @@ namespace sky::net {
     uint64_t NetworkHost::Now() const { return clock ? clock() : DefaultNowMs(); }
 
     void NetworkHost::SetTokenCodec(const ResumeTokenCodec &codec) { tokenCodec = codec; }
+    void NetworkHost::SetKeyRing(const ResumeKeyRing &ring) { tokenCodec = ResumeTokenCodec(ring); }
     void NetworkHost::SetServer(bool isServer) { server = isServer; }
+
+    void NetworkHost::RevokeSession(SessionId session, uint64_t expiresAtMs)
+    {
+        if (!IsValid(session)) {
+            return;
+        }
+        revokedSessions[session.value] = expiresAtMs;
+        const auto it = sessionConnections.find(session.value);
+        if (it != sessionConnections.end()) {
+            const std::vector<ConnectionId> conns = it->second;
+            for (const ConnectionId id : conns) {
+                Disconnect(id, DisconnectReason::ProtocolError);
+            }
+        }
+    }
+
+    bool NetworkHost::IsSessionRevoked(SessionId session, uint64_t nowMs) const
+    {
+        if (!IsValid(session)) {
+            return false;
+        }
+        const auto it = revokedSessions.find(session.value);
+        if (it == revokedSessions.end()) {
+            return false;
+        }
+        return it->second == 0 || nowMs <= it->second;
+    }
+
+    std::vector<ConnectionId> NetworkHost::GetActiveConnections() const
+    {
+        std::vector<ConnectionId> result;
+        result.reserve(connections.size());
+        for (const auto &entry : connections) {
+            result.push_back(entry.first);
+        }
+        return result;
+    }
 
     void NetworkHost::SetConnectHandler(ConnectHandler handler) { connectHandler = std::move(handler); }
     void NetworkHost::SetDisconnectHandler(DisconnectHandler handler) { disconnectHandler = std::move(handler); }
@@ -88,30 +152,134 @@ namespace sky::net {
     void NetworkHost::SetRedirectHandler(RedirectHandler handler) { redirectHandler = std::move(handler); }
     void NetworkHost::SetSessionHandler(SessionHandler handler) { sessionHandler = std::move(handler); }
 
+    NetResult NetworkHost::RegisterChannelHandler(ChannelId channel, MessageHandler handler)
+    {
+        if (channel == CONTROL_CHANNEL || !handler) {
+            return NetResult::InvalidArgument;
+        }
+        if (channelHandlers.find(channel) != channelHandlers.end()) {
+            return NetResult::AlreadyExists;
+        }
+        channelHandlers.emplace(channel, std::move(handler));
+        return NetResult::Ok;
+    }
+
+    void NetworkHost::UnregisterChannelHandler(ChannelId channel)
+    {
+        channelHandlers.erase(channel);
+    }
+
+    NetworkHost::ObserverToken NetworkHost::AddConnectObserver(ConnectHandler handler)
+    {
+        return connectObservers.Add(nextObserverToken, std::move(handler));
+    }
+
+    void NetworkHost::RemoveConnectObserver(ObserverToken token) { connectObservers.Remove(token); }
+
+    NetworkHost::ObserverToken NetworkHost::AddDisconnectObserver(DisconnectHandler handler)
+    {
+        return disconnectObservers.Add(nextObserverToken, std::move(handler));
+    }
+
+    void NetworkHost::RemoveDisconnectObserver(ObserverToken token) { disconnectObservers.Remove(token); }
+
+    NetworkHost::ObserverToken NetworkHost::AddSessionObserver(SessionHandler handler)
+    {
+        return sessionObservers.Add(nextObserverToken, std::move(handler));
+    }
+
+    void NetworkHost::RemoveSessionObserver(ObserverToken token) { sessionObservers.Remove(token); }
+
+    NetworkHost::ObserverToken NetworkHost::AddRedirectObserver(RedirectHandler handler)
+    {
+        return redirectObservers.Add(nextObserverToken, std::move(handler));
+    }
+
+    void NetworkHost::RemoveRedirectObserver(ObserverToken token) { redirectObservers.Remove(token); }
+
+    NetworkHost::ObserverToken NetworkHost::AddLifecycleObserver(LifecycleHandler handler)
+    {
+        return lifecycleObservers.Add(nextObserverToken, std::move(handler));
+    }
+
+    void NetworkHost::RemoveLifecycleObserver(ObserverToken token) { lifecycleObservers.Remove(token); }
+
+    struct NetworkHost::BackendEventSink final : public INetEventSink {
+        NetworkHost *host    = nullptr;
+        INetBackend *backend = nullptr;
+
+        BackendEventSink(NetworkHost *h, INetBackend *b) : host(h), backend(b) {}
+
+        void OnConnected(ConnectionId id) override { host->EnqueueConnected(backend, id); }
+        void OnDisconnected(ConnectionId id, DisconnectReason reason) override { host->EnqueueDisconnected(id, reason); }
+        void OnMessage(ConnectionId id, ChannelId channel, MessageSequence sequence,
+                       std::span<const uint8_t> payload) override
+        {
+            host->EnqueueMessage(id, channel, sequence, payload);
+        }
+        void OnError(ConnectionId id, NetResult error) override { host->EnqueueError(id, error); }
+    };
+
     bool NetworkHost::Start()
     {
+        if (config.requireEncryption) {
+            for (const NetworkRole role : {NetworkRole::Client, NetworkRole::Server}) {
+                const auto *backend = backends[static_cast<size_t>(role)];
+                if (backend != nullptr && !backend->GetCaps().encryption) {
+                    return false;
+                }
+            }
+        }
         if (threading == NetworkThreading::OwnedThread && !running.exchange(true)) {
-            ioThread = std::thread([this]() {
-                while (running.load()) {
-                    FlushOutbound();
-                    uint32_t pumped = 0;
-                    for (auto *backend : backends) {
-                        if (backend != nullptr) {
-                            pumpingBackend = backend;
-                            pumped += backend->Pump(*this, config.pumpEventBudget, config.ioWaitMs);
+            uint32_t maxBackendLanes = 1u;
+            bool     anyPerLane      = false;
+            for (auto *backend : backends) {
+                if (backend != nullptr && backend->GetCaps().threading.supportsPerLanePump) {
+                    anyPerLane      = true;
+                    maxBackendLanes = std::max<uint32_t>(
+                        maxBackendLanes, std::max<uint32_t>(1u, backend->GetCaps().threading.ioThreadCount));
+                }
+            }
+            activeIoWorkers = (anyPerLane && lanes.size() > 1u)
+                                  ? std::min<uint32_t>(static_cast<uint32_t>(lanes.size()), maxBackendLanes)
+                                  : 1u;
+            ioThreads.reserve(activeIoWorkers);
+            for (uint32_t laneIdx = 0; laneIdx < activeIoWorkers; ++laneIdx) {
+                ioThreads.emplace_back([this, laneIdx]() {
+                    while (running.load()) {
+                        FlushOutbound(laneIdx);
+                        uint32_t pumped            = 0;
+                        bool     waitedOnWakeup    = false;
+                        for (auto *backend : backends) {
+                            if (backend == nullptr) {
+                                continue;
+                            }
+                            const auto &tc = backend->GetCaps().threading;
+                            BackendEventSink sink{this, backend};
+                            if (tc.supportsPerLanePump) {
+                                const uint32_t backendLanes = std::max<uint32_t>(1u, tc.ioThreadCount);
+                                const bool     singleOwnedLane =
+                                    laneIdx < backendLanes && (laneIdx + activeIoWorkers >= backendLanes);
+                                for (uint32_t l = laneIdx; l < backendLanes; l += activeIoWorkers) {
+                                    const uint32_t wait = singleOwnedLane ? config.ioWaitMs : 0u;
+                                    pumped += backend->PumpLane(l, sink, config.pumpEventBudget, wait);
+                                }
+                                if (singleOwnedLane && tc.wakeupSupport) {
+                                    waitedOnWakeup = true;
+                                }
+                            } else if (laneIdx == 0u) {
+                                if (tc.wakeupSupport) {
+                                    waitedOnWakeup = true;
+                                }
+                                pumped += backend->Pump(sink, config.pumpEventBudget, config.ioWaitMs);
+                            }
+                        }
+                        if (pumped == 0u && !HasPendingOutbound(laneIdx) && !waitedOnWakeup) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(1));
                         }
                     }
-                    pumpingBackend = nullptr;
-                    bool outboundEmpty = false;
-                    {
-                        std::lock_guard<std::mutex> lock(outboundMutex);
-                        outboundEmpty = outbound.empty();
-                    }
-                    if (pumped == 0 && outboundEmpty) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                    }
-                }
-            });
+                });
+            }
         }
         return true;
     }
@@ -119,18 +287,56 @@ namespace sky::net {
     void NetworkHost::Stop()
     {
         running = false;
-        if (ioThread.joinable()) {
-            ioThread.join();
+        for (auto *backend : backends) {
+            if (backend == nullptr || !backend->GetCaps().threading.wakeupSupport) {
+                continue;
+            }
+            if (backend->GetCaps().threading.supportsPerLanePump) {
+                const uint32_t count = std::max<uint32_t>(1u, backend->GetCaps().threading.ioThreadCount);
+                for (uint32_t l = 0; l < count; ++l) {
+                    backend->WakeupLane(l);
+                }
+            } else {
+                backend->Wakeup();
+            }
         }
-        if (lifecycle != NetworkLifecycle::Closed) {
-            lifecycle = NetworkLifecycle::Closed;
+        for (auto &worker : ioThreads) {
+            if (worker.joinable()) {
+                worker.join();
+            }
         }
+        ioThreads.clear();
+        activeIoWorkers = 0;
+        {
+            std::lock_guard<std::mutex> lock(queueMutex);
+            eventQueue.clear();
+            queuedPerConnection.clear();
+        }
+        for (auto &q : laneOutbounds) {
+            if (q) {
+                std::lock_guard<std::mutex> lock(q->mutex);
+                for (auto &command : q->commands) {
+                    if (command.sync) {
+                        std::lock_guard<std::mutex> syncLock(command.sync->mutex);
+                        command.sync->done = true;
+                        command.sync->cv.notify_all();
+                    }
+                }
+                q->commands.clear();
+            }
+        }
+        TransitionLifecycle(NetworkLifecycle::Closed);
     }
 
-    void NetworkHost::DrainToClosed()
+    void NetworkHost::DrainToClosed(uint32_t timeoutMs)
     {
-        if (lifecycle == NetworkLifecycle::Accepting) {
-            lifecycle = NetworkLifecycle::Draining;
+        if (lifecycle != NetworkLifecycle::Accepting) {
+            return;
+        }
+        drainDeadlineMs = timeoutMs > 0 ? Now() + timeoutMs : 0;
+        TransitionLifecycle(NetworkLifecycle::Draining);
+        if (connections.empty()) {
+            TransitionLifecycle(NetworkLifecycle::Closed);
         }
     }
 
@@ -148,21 +354,28 @@ namespace sky::net {
     void NetworkHost::PumpAll(uint32_t waitMs)
     {
         for (auto *backend : backends) {
-            if (backend != nullptr) {
-                pumpingBackend = backend;
-                backend->Pump(*this, config.pumpEventBudget, waitMs);
+            if (backend == nullptr) {
+                continue;
+            }
+            BackendEventSink sink{this, backend};
+            const auto &tc = backend->GetCaps().threading;
+            if (tc.supportsPerLanePump && tc.ioThreadCount > 1u) {
+                for (uint32_t l = 0; l < tc.ioThreadCount; ++l) {
+                    backend->PumpLane(l, sink, config.pumpEventBudget, l == 0u ? waitMs : 0u);
+                }
+            } else {
+                backend->Pump(sink, config.pumpEventBudget, waitMs);
             }
         }
-        pumpingBackend = nullptr;
     }
 
-    INetListener *NetworkHost::Listen(const NetworkAddress &address)
+    INetListener *NetworkHost::Listen(const NetworkAddress &address, uint32_t maxConnections)
     {
         auto *backend = backends[static_cast<size_t>(NetworkRole::Server)];
         if (backend == nullptr) {
             return nullptr;
         }
-        return backend->Listen(ListenDesc{address, 0});
+        return DeliverListen(backend, ListenDesc{address, maxConnections});
     }
 
     ConnectionId NetworkHost::Connect(const NetworkAddress &address, const ResumeToken *resume)
@@ -175,7 +388,7 @@ namespace sky::net {
         hasConnectTarget    = true;
         lastResumeToken     = resume != nullptr ? *resume : ResumeToken{};
 
-        ConnectionId id = backend->Connect(ConnectDesc{address, 0});
+        const ConnectionId id = DeliverConnect(backend, ConnectDesc{address, 0});
         if (IsValid(id) && resume != nullptr) {
             pendingTokens[id] = *resume;
         }
@@ -184,7 +397,20 @@ namespace sky::net {
 
     NetResult NetworkHost::Send(ConnectionId id, ChannelId channel, std::span<const uint8_t> payload, DeliveryMode mode)
     {
+        if (channel == CONTROL_CHANNEL) {
+            return NetResult::InvalidArgument;
+        }
         return DeliverSend(id, channel, payload, mode);
+    }
+
+    uint32_t NetworkHost::GetMaxUserPayload(NetworkRole role) const
+    {
+        return MaxUserPayloadFor(GetBackend(role));
+    }
+
+    uint32_t NetworkHost::GetMaxUserPayload(ConnectionId id) const
+    {
+        return MaxUserPayloadFor(BackendFor(id));
     }
 
     void NetworkHost::Disconnect(ConnectionId id, DisconnectReason reason)
@@ -209,9 +435,7 @@ namespace sky::net {
         ByteWriter writer(body);
         writer.U16(static_cast<uint16_t>(addressText.size()));
         writer.Bytes(std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(addressText.data()), addressText.size()));
-        uint8_t tokenBytes[ResumeToken::SERIALIZED_SIZE] = {};
-        token.Serialize(tokenBytes, sizeof(tokenBytes));
-        writer.Bytes(std::span<const uint8_t>(tokenBytes, sizeof(tokenBytes)));
+        AppendResumeToken(writer, token);
 
         SendControl(id, NetControlType::Redirect, body);
         return NetResult::Ok;
@@ -240,10 +464,21 @@ namespace sky::net {
         if (!IsValid(session)) {
             session.value = ++sessionCounter;
         }
+        const auto existingIt = connectionSessions.find(id);
+        if (existingIt != connectionSessions.end() && existingIt->second != session) {
+            const auto oldConnsIt = sessionConnections.find(existingIt->second.value);
+            if (oldConnsIt != sessionConnections.end()) {
+                auto &oldConns = oldConnsIt->second;
+                oldConns.erase(std::remove(oldConns.begin(), oldConns.end(), id), oldConns.end());
+                if (oldConns.empty()) {
+                    sessionConnections.erase(oldConnsIt);
+                }
+            }
+        }
         connectionSessions[id] = session;
-        auto &connections = sessionConnections[session.value];
-        if (std::find(connections.begin(), connections.end(), id) == connections.end()) {
-            connections.push_back(id);
+        auto &conns = sessionConnections[session.value];
+        if (std::find(conns.begin(), conns.end(), id) == conns.end()) {
+            conns.push_back(id);
         }
         return true;
     }
@@ -251,17 +486,19 @@ namespace sky::net {
     NetworkHostStats NetworkHost::GetStats() const
     {
         NetworkHostStats stats;
-        stats.activeConnections = static_cast<uint32_t>(connected.size());
+        stats.activeConnections = static_cast<uint32_t>(connections.size());
         stats.laneCount         = static_cast<uint32_t>(lanes.size());
         stats.bytesIn           = bytesIn;
         stats.bytesOut          = bytesOut;
-        stats.messagesDropped   = messagesDropped;
+        stats.messagesDropped   = messagesDropped.load();
         stats.reconnectAttempts = reconnectAttempts;
-        for (auto id : connected) {
-            if (auto *backend = BackendFor(id)) {
-                if (auto *connection = backend->GetConnection(id)) {
-                    stats.rttMs = std::max(stats.rttMs, connection->GetRttMs());
-                }
+        stats.protocolErrors    = protocolErrors;
+        const NetBufferPoolStats poolStats = bufferPool.GetStats();
+        stats.poolHits          = poolStats.hits;
+        stats.poolMisses        = poolStats.misses;
+        for (const auto &[id, entry] : connections) {
+            if (entry.backend != nullptr) {
+                stats.rttMs = std::max(stats.rttMs, entry.backend->GetConnectionRttMs(id));
             }
         }
         for (size_t i = 0; i < lanes.size() && i < NETWORK_MAX_LANES; ++i) {
@@ -274,8 +511,8 @@ namespace sky::net {
 
     INetBackend *NetworkHost::BackendFor(ConnectionId id) const
     {
-        auto it = connectionBackends.find(id);
-        return it == connectionBackends.end() ? nullptr : it->second;
+        const auto it = connections.find(id);
+        return it == connections.end() ? nullptr : it->second.backend;
     }
 
     uint32_t NetworkHost::LaneIndexFor(ConnectionId id) const
@@ -305,6 +542,70 @@ namespace sky::net {
                !backend->GetCaps().threading.threadSafeSend;
     }
 
+    void NetworkHost::EnqueueDeferredOutbound(INetBackend *backend, ConnectionId id, Outbound &&command)
+    {
+        const auto    &caps         = backend->GetCaps();
+        const uint32_t backendLanes =
+            caps.threading.supportsPerLanePump ? std::max<uint32_t>(1u, caps.threading.ioThreadCount) : 1u;
+        const bool     routeByConn  = IsValid(id) && caps.threading.supportsPerLanePump;
+        const uint32_t backendLane  = routeByConn ? static_cast<uint32_t>(ConnectionIdHash{}(id) % backendLanes) : 0u;
+        const uint32_t targetLane   = activeIoWorkers > 1u ? (backendLane % activeIoWorkers) : 0u;
+        {
+            std::lock_guard<std::mutex> lock(laneOutbounds[targetLane]->mutex);
+            laneOutbounds[targetLane]->commands.push_back(std::move(command));
+        }
+        if (caps.threading.wakeupSupport) {
+            if (caps.threading.supportsPerLanePump) {
+                backend->WakeupLane(backendLane);
+            } else {
+                backend->Wakeup();
+            }
+        }
+    }
+
+    INetListener *NetworkHost::DeliverListen(INetBackend *backend, const ListenDesc &desc)
+    {
+        if (backend == nullptr) {
+            return nullptr;
+        }
+        if (!NeedsDefer(backend) || !running.load()) {
+            return backend->Listen(desc);
+        }
+        auto     sync = std::make_shared<SyncOp>();
+        Outbound command;
+        command.kind           = Outbound::Kind::Listen;
+        command.backend        = backend;
+        command.address        = desc.address;
+        command.maxConnections = desc.maxConnections;
+        command.sync           = sync;
+        EnqueueDeferredOutbound(backend, INVALID_CONNECTION_ID, std::move(command));
+
+        std::unique_lock<std::mutex> lock(sync->mutex);
+        sync->cv.wait(lock, [&sync]() { return sync->done; });
+        return sync->listenerResult;
+    }
+
+    ConnectionId NetworkHost::DeliverConnect(INetBackend *backend, const ConnectDesc &desc)
+    {
+        if (backend == nullptr) {
+            return INVALID_CONNECTION_ID;
+        }
+        if (!NeedsDefer(backend) || !running.load()) {
+            return backend->Connect(desc);
+        }
+        auto     sync = std::make_shared<SyncOp>();
+        Outbound command;
+        command.kind    = Outbound::Kind::Connect;
+        command.backend = backend;
+        command.address = desc.address;
+        command.sync    = sync;
+        EnqueueDeferredOutbound(backend, INVALID_CONNECTION_ID, std::move(command));
+
+        std::unique_lock<std::mutex> lock(sync->mutex);
+        sync->cv.wait(lock, [&sync]() { return sync->done; });
+        return sync->connectionResult;
+    }
+
     NetResult NetworkHost::DeliverSend(ConnectionId id, ChannelId channel, std::span<const uint8_t> payload,
                                        DeliveryMode mode)
     {
@@ -313,30 +614,29 @@ namespace sky::net {
             return NetResult::NotConnected;
         }
         const auto &caps = backend->GetCaps();
-        if (!caps.Supports(mode)) {
+        if (static_cast<uint8_t>(mode) >= static_cast<uint8_t>(DeliveryMode::Count) || !caps.Supports(mode)) {
             return NetResult::UnsupportedDeliveryMode;
         }
-        if (payload.size() > caps.maxPayload) {
+        if (caps.maxPayload <= HOST_FRAME_HEADER_SIZE || payload.size() > caps.maxPayload - HOST_FRAME_HEADER_SIZE) {
             return NetResult::PayloadTooLarge;
         }
+
+        // Prepend the 2-byte host frame header using the tiered buffer pool.
+        PooledNetBuffer framed = bufferPool.FrameWithHeader(channel, 0, payload);
 
         if (NeedsDefer(backend)) {
             Outbound command;
             command.kind       = Outbound::Kind::Send;
             command.backend    = backend;
             command.connection = id;
-            command.channel    = channel;
+            command.channel    = 0;
             command.mode       = mode;
-            command.payload.assign(payload.begin(), payload.end());
-            std::lock_guard<std::mutex> lock(outboundMutex);
-            outbound.push_back(std::move(command));
+            command.payload    = std::move(framed);
+            EnqueueDeferredOutbound(backend, id, std::move(command));
         } else {
-            auto *connection = backend->GetConnection(id);
-            if (connection == nullptr) {
-                return NetResult::NotConnected;
-            }
-            if (connection->Send(channel, payload, mode) != NetResult::Ok) {
-                return NetResult::NotConnected;
+            const NetResult sendRes = backend->SendById(id, 0, framed.Span(), mode);
+            if (sendRes != NetResult::Ok) {
+                return sendRes;
             }
         }
 
@@ -347,9 +647,8 @@ namespace sky::net {
         return NetResult::Ok;
     }
 
-    void NetworkHost::DeliverClose(ConnectionId id, DisconnectReason reason)
+    void NetworkHost::DeliverCloseOn(INetBackend *backend, ConnectionId id, DisconnectReason reason)
     {
-        auto *backend = BackendFor(id);
         if (backend == nullptr) {
             return;
         }
@@ -359,44 +658,85 @@ namespace sky::net {
             command.backend    = backend;
             command.connection = id;
             command.reason     = reason;
-            std::lock_guard<std::mutex> lock(outboundMutex);
-            outbound.push_back(std::move(command));
-        } else if (auto *connection = backend->GetConnection(id)) {
-            connection->Close(reason);
+            EnqueueDeferredOutbound(backend, id, std::move(command));
+        } else {
+            backend->CloseById(id, reason);
         }
     }
 
-    void NetworkHost::FlushOutbound()
+    void NetworkHost::DeliverClose(ConnectionId id, DisconnectReason reason)
     {
+        DeliverCloseOn(BackendFor(id), id, reason);
+    }
+
+    void NetworkHost::FlushOutbound(uint32_t laneIndex)
+    {
+        if (laneIndex >= laneOutbounds.size()) {
+            return;
+        }
         std::deque<Outbound> local;
         {
-            std::lock_guard<std::mutex> lock(outboundMutex);
-            local.swap(outbound);
+            std::lock_guard<std::mutex> lock(laneOutbounds[laneIndex]->mutex);
+            local.swap(laneOutbounds[laneIndex]->commands);
         }
+        auto completeSync = [](const std::shared_ptr<SyncOp> &sync, ConnectionId connRes, INetListener *listenRes) {
+            if (!sync) {
+                return;
+            }
+            std::lock_guard<std::mutex> syncLock(sync->mutex);
+            sync->connectionResult = connRes;
+            sync->listenerResult   = listenRes;
+            sync->done             = true;
+            sync->cv.notify_all();
+        };
         for (auto &command : local) {
             if (command.backend == nullptr) {
+                completeSync(command.sync, INVALID_CONNECTION_ID, nullptr);
                 continue;
             }
-            auto *connection = command.backend->GetConnection(command.connection);
-            if (connection == nullptr) {
-                continue;
-            }
-            if (command.kind == Outbound::Kind::Close) {
-                connection->Close(command.reason);
-            } else {
-                connection->Send(command.channel, command.payload, command.mode);
+            switch (command.kind) {
+            case Outbound::Kind::Send:
+                command.backend->SendById(command.connection, command.channel, command.payload.Span(), command.mode);
+                break;
+            case Outbound::Kind::Close:
+                command.backend->CloseById(command.connection, command.reason);
+                break;
+            case Outbound::Kind::Connect:
+                completeSync(command.sync, command.backend->Connect(ConnectDesc{command.address, 0}), nullptr);
+                break;
+            case Outbound::Kind::Listen:
+                completeSync(command.sync, INVALID_CONNECTION_ID,
+                             command.backend->Listen(ListenDesc{command.address, command.maxConnections}));
+                break;
             }
         }
+    }
+
+    bool NetworkHost::HasPendingOutbound(uint32_t laneIndex) const
+    {
+        if (laneIndex >= laneOutbounds.size()) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(laneOutbounds[laneIndex]->mutex);
+        return !laneOutbounds[laneIndex]->commands.empty();
     }
 
     void NetworkHost::PushEvent(QueuedEvent &&event)
     {
         std::lock_guard<std::mutex> lock(queueMutex);
-        if (eventQueue.size() >= queueCapacity) {
+        const uint32_t perConnCap =
+            config.perConnectionQueueCapacity == 0 ? queueCapacity : std::min(queueCapacity, config.perConnectionQueueCapacity);
+        const uint32_t connQueued = queuedPerConnection[event.connection];
+        if (eventQueue.size() >= queueCapacity || connQueued >= perConnCap) {
             messagesDropped++;
-            overflowConnection = event.connection;
+            if (IsValid(event.connection) &&
+                std::find(overflowConnections.begin(), overflowConnections.end(), event.connection) ==
+                    overflowConnections.end()) {
+                overflowConnections.push_back(event.connection);
+            }
             return;
         }
+        queuedPerConnection[event.connection] = connQueued + 1;
         eventQueue.emplace_back(std::move(event));
     }
 
@@ -406,83 +746,107 @@ namespace sky::net {
         {
             std::lock_guard<std::mutex> lock(queueMutex);
             local.swap(eventQueue);
+            queuedPerConnection.clear();
         }
 
         for (auto &event : local) {
             switch (event.type) {
             case NetEventType::Connected: {
-                connectionBackends[event.connection] = event.backend;
                 if (server && lifecycle != NetworkLifecycle::Accepting) {
-                    // Reject new incoming connections while draining/closing.
-                    connectionBackends.erase(event.connection);
-                    DeliverClose(event.connection, DisconnectReason::ServerShutdown);
-                    if (disconnectHandler) {
-                        disconnectHandler(event.connection, DisconnectReason::ServerShutdown);
-                    }
+                    // Close directly on the backend so the peer observes the rejection without tracking state.
+                    DeliverCloseOn(event.backend, event.connection, DisconnectReason::ServerShutdown);
+                    NotifyDisconnected(event.connection, DisconnectReason::ServerShutdown);
                     break;
                 }
-                connected.insert(event.connection);
-                lastActivityMs[event.connection]  = Now();
-                lastHeartbeatMs[event.connection] = Now();
+                const uint64_t now = Now();
+                ConnectionEntry entry;
+                entry.backend         = event.backend;
+                entry.connectTimeMs   = now;
+                entry.lastActivityMs  = now;
+                entry.lastHeartbeatMs = now;
+                connections[event.connection] = entry;
                 if (auto *lane = LaneFor(event.connection)) {
                     lane->Add(event.connection);
                 }
                 if (!server) {
                     // Client announces itself (with a resume token when reconnecting).
-                    auto it = pendingTokens.find(event.connection);
-                    ResumeToken token = it != pendingTokens.end() ? it->second : lastResumeToken;
+                    const auto it = pendingTokens.find(event.connection);
+                    const ResumeToken token = it != pendingTokens.end() ? it->second : lastResumeToken;
                     std::vector<uint8_t> body;
                     if (!token.IsZero()) {
-                        uint8_t tokenBytes[ResumeToken::SERIALIZED_SIZE] = {};
-                        token.Serialize(tokenBytes, sizeof(tokenBytes));
-                        body.insert(body.end(), tokenBytes, tokenBytes + ResumeToken::SERIALIZED_SIZE);
+                        ByteWriter writer(body);
+                        AppendResumeToken(writer, token);
                     }
                     SendControl(event.connection, NetControlType::Hello, body);
                 }
-                if (connectHandler) {
-                    connectHandler(event.connection);
-                }
+                NotifyConnected(event.connection);
                 break;
             }
             case NetEventType::Disconnected: {
-                connected.erase(event.connection);
-                if (auto *lane = LaneFor(event.connection)) {
-                    lane->Remove(event.connection);
+                if (connections.find(event.connection) == connections.end()) {
+                    break;
                 }
-                lastActivityMs.erase(event.connection);
-                lastHeartbeatMs.erase(event.connection);
-                pendingTokens.erase(event.connection);
-
-                auto sessionIt = connectionSessions.find(event.connection);
-                if (sessionIt != connectionSessions.end()) {
-                    auto connectionsIt = sessionConnections.find(sessionIt->second.value);
-                    if (connectionsIt != sessionConnections.end()) {
-                        auto &connections = connectionsIt->second;
-                        connections.erase(std::remove(connections.begin(), connections.end(), event.connection),
-                                          connections.end());
-                    }
-                }
-                connectionBackends.erase(event.connection);
+                CleanupConnection(event.connection);
 
                 if (!server && config.autoReconnect && hasConnectTarget &&
                     event.reason != DisconnectReason::LocalClose && event.reason != DisconnectReason::Redirect) {
                     nextReconnectAtMs = Now();
                 }
-                if (disconnectHandler) {
-                    disconnectHandler(event.connection, event.reason);
+                NotifyDisconnected(event.connection, event.reason);
+                if (lifecycle == NetworkLifecycle::Draining && connections.empty()) {
+                    TransitionLifecycle(NetworkLifecycle::Closed);
                 }
                 break;
             }
             case NetEventType::Message: {
-                lastActivityMs[event.connection] = Now();
-                bytesIn += event.payload.size();
-                if (auto *lane = LaneFor(event.connection)) {
-                    lane->bytesIn += event.payload.size();
+                const auto connIt = connections.find(event.connection);
+                if (connIt == connections.end()) {
+                    break;
                 }
-                if (event.channel == CONTROL_CHANNEL) {
-                    HandleControl(event.connection, event.payload);
-                } else if (messageHandler) {
-                    messageHandler(event.connection, event.channel, event.sequence, event.payload);
+                if (event.payload.Size() < HOST_FRAME_HEADER_SIZE || event.payload[1] != 0) {
+                    ++protocolErrors;
+                    break;
+                }
+                const ChannelId logicalChannel = event.payload[0];
+                const std::span<const uint8_t> body(event.payload.Data() + HOST_FRAME_HEADER_SIZE,
+                                                    event.payload.Size() - HOST_FRAME_HEADER_SIZE);
+
+                const uint64_t now = Now();
+                if (config.maxPacketsPerSec > 0 || config.maxBytesPerSec > 0) {
+                    auto &bucket = connIt->second.rate;
+                    if (bucket.windowStartMs == 0 || now < bucket.windowStartMs || now - bucket.windowStartMs >= 1000u) {
+                        bucket.windowStartMs = now;
+                        bucket.packets       = 0;
+                        bucket.bytes         = 0;
+                    }
+                    ++bucket.packets;
+                    bucket.bytes += event.payload.Size();
+                    const bool overPps = config.maxPacketsPerSec > 0 && bucket.packets > config.maxPacketsPerSec;
+                    const bool overBps = config.maxBytesPerSec > 0 && bucket.bytes > config.maxBytesPerSec;
+                    if (overPps || overBps) {
+                        ++messagesDropped;
+                        DeliverClose(event.connection, DisconnectReason::Backpressure);
+                        CleanupConnection(event.connection);
+                        NotifyDisconnected(event.connection, DisconnectReason::Backpressure);
+                        break;
+                    }
+                }
+
+                connIt->second.lastActivityMs = now;
+                bytesIn += body.size();
+                if (auto *lane = LaneFor(event.connection)) {
+                    lane->bytesIn += body.size();
+                }
+                if (logicalChannel == CONTROL_CHANNEL) {
+                    HandleControl(event.connection, body);
+                } else {
+                    const auto handlerIt = channelHandlers.find(logicalChannel);
+                    if (handlerIt != channelHandlers.end()) {
+                        const MessageHandler handler = handlerIt->second;
+                        handler(event.connection, logicalChannel, event.sequence, body);
+                    } else if (messageHandler) {
+                        messageHandler(event.connection, logicalChannel, event.sequence, body);
+                    }
                 }
                 break;
             }
@@ -495,42 +859,82 @@ namespace sky::net {
         }
     }
 
+    void NetworkHost::CleanupConnection(ConnectionId id)
+    {
+        connections.erase(id);
+        if (auto *lane = LaneFor(id)) {
+            lane->Remove(id);
+        }
+        pendingTokens.erase(id);
+
+        const auto sessionIt = connectionSessions.find(id);
+        if (sessionIt != connectionSessions.end()) {
+            const auto connectionsIt = sessionConnections.find(sessionIt->second.value);
+            if (connectionsIt != sessionConnections.end()) {
+                auto &conns = connectionsIt->second;
+                conns.erase(std::remove(conns.begin(), conns.end(), id), conns.end());
+                if (conns.empty()) {
+                    sessionConnections.erase(connectionsIt);
+                }
+            }
+            connectionSessions.erase(sessionIt);
+        }
+    }
+
     void NetworkHost::HandleOverflow()
     {
-        if (!IsValid(overflowConnection)) {
-            return;
+        std::vector<ConnectionId> overflowed;
+        {
+            std::lock_guard<std::mutex> lock(queueMutex);
+            overflowed.swap(overflowConnections);
         }
-        ConnectionId id = overflowConnection;
-        overflowConnection = INVALID_CONNECTION_ID;
-        DeliverClose(id, DisconnectReason::Backpressure);
-        if (disconnectHandler) {
-            disconnectHandler(id, DisconnectReason::Backpressure);
+        for (const ConnectionId id : overflowed) {
+            if (!IsValid(id)) {
+                continue;
+            }
+            DeliverClose(id, DisconnectReason::Backpressure);
+            CleanupConnection(id);
+            NotifyDisconnected(id, DisconnectReason::Backpressure);
         }
     }
 
     void NetworkHost::RunTimers()
     {
         const uint64_t now = Now();
-
-        for (auto id : connected) {
-            if (config.heartbeatIntervalMs > 0) {
-                auto &lastBeat = lastHeartbeatMs[id];
-                if (now - lastBeat >= config.heartbeatIntervalMs) {
-                    lastBeat = now;
-                    SendControl(id, NetControlType::Heartbeat, {});
-                }
-            }
-        }
+        PruneExpiredMap(usedNonces, now, false);
+        PruneExpiredMap(revokedSessions, now, true);
+        tokenCodec.MutableKeyRing().PruneExpired(now);
 
         std::vector<ConnectionId> timedOut;
-        for (auto id : connected) {
-            auto it = lastActivityMs.find(id);
-            if (config.timeoutMs > 0 && it != lastActivityMs.end() && now - it->second > config.timeoutMs) {
+        for (auto &[id, entry] : connections) {
+            if (config.heartbeatIntervalMs > 0 && now >= entry.lastHeartbeatMs &&
+                now - entry.lastHeartbeatMs >= config.heartbeatIntervalMs) {
+                entry.lastHeartbeatMs = now;
+                SendControl(id, NetControlType::Heartbeat, {});
+            }
+            if (config.timeoutMs > 0 && now >= entry.lastActivityMs && now - entry.lastActivityMs > config.timeoutMs) {
+                timedOut.push_back(id);
+                continue;
+            }
+            if (server && config.handshakeTimeoutMs > 0 && connectionSessions.find(id) == connectionSessions.end() &&
+                now >= entry.connectTimeMs && now - entry.connectTimeMs > config.handshakeTimeoutMs) {
                 timedOut.push_back(id);
             }
         }
-        for (auto id : timedOut) {
+        for (const ConnectionId id : timedOut) {
             Disconnect(id, DisconnectReason::Timeout);
+        }
+
+        if (lifecycle == NetworkLifecycle::Draining) {
+            if (connections.empty()) {
+                TransitionLifecycle(NetworkLifecycle::Closed);
+            } else if (drainDeadlineMs != 0 && now >= drainDeadlineMs) {
+                const std::vector<ConnectionId> remaining = GetActiveConnections();
+                for (const ConnectionId id : remaining) {
+                    Disconnect(id, DisconnectReason::ServerShutdown);
+                }
+                TransitionLifecycle(NetworkLifecycle::Closed);
+            }
         }
     }
 
@@ -539,7 +943,7 @@ namespace sky::net {
         if (server || !config.autoReconnect || !hasConnectTarget) {
             return;
         }
-        if (!pendingTokens.empty() || !connected.empty()) {
+        if (!pendingTokens.empty() || !connections.empty()) {
             return;
         }
         const uint64_t now = Now();
@@ -551,15 +955,12 @@ namespace sky::net {
             return;
         }
         reconnectAttempts++;
-        ConnectionId id = backend->Connect(ConnectDesc{lastConnectAddress, 0});
+        const ConnectionId id = DeliverConnect(backend, ConnectDesc{lastConnectAddress, 0});
         if (IsValid(id)) {
             pendingTokens[id] = lastResumeToken;
-            nextReconnectAtMs  = now + reconnectBackoffMs;
-            reconnectBackoffMs = std::min(reconnectBackoffMs * 2, config.reconnectMaxBackoffMs);
-        } else {
-            nextReconnectAtMs = now + reconnectBackoffMs;
-            reconnectBackoffMs = std::min(reconnectBackoffMs * 2, config.reconnectMaxBackoffMs);
         }
+        nextReconnectAtMs  = now + reconnectBackoffMs;
+        reconnectBackoffMs = std::min(reconnectBackoffMs * 2, config.reconnectMaxBackoffMs);
     }
 
     void NetworkHost::SendControl(ConnectionId id, NetControlType type, std::span<const uint8_t> body)
@@ -573,12 +974,15 @@ namespace sky::net {
 
     void NetworkHost::HandleControl(ConnectionId id, std::span<const uint8_t> payload)
     {
-        if (payload.empty()) {
+        ByteReader headerReader(payload);
+        NetControlType type = NetControlType::Hello;
+        if (!ReadEnumChecked(headerReader, type, NetControlType::Hello)) {
+            ++protocolErrors;
             return;
         }
-        const auto type = static_cast<NetControlType>(payload[0]);
-        const uint8_t *data = payload.data() + 1;
-        const uint32_t size = static_cast<uint32_t>(payload.size() - 1);
+        const std::span<const uint8_t> restBody = headerReader.Rest();
+        const uint8_t *data = restBody.data();
+        const uint32_t size = static_cast<uint32_t>(restBody.size());
 
         switch (type) {
         case NetControlType::Heartbeat:
@@ -588,75 +992,148 @@ namespace sky::net {
                 break;
             }
             ResumeToken token;
-            ResumeToken::Deserialize(data, size, token);
-            const bool valid = !token.IsZero() && tokenCodec.Verify(token, Now());
-            SessionId session = valid ? SessionId{token.session} : INVALID_SESSION_ID;
+            bool valid = false;
+            const uint64_t now = Now();
+            if (size > 0) {
+                if (!ResumeToken::Deserialize(data, size, token)) {
+                    ++protocolErrors;
+                } else if (!token.IsZero() && tokenCodec.Verify(token, now)) {
+                    if (IsSessionRevoked(SessionId{token.session}, now)) {
+                        ++protocolErrors;
+                        Disconnect(id, DisconnectReason::ProtocolError);
+                        break;
+                    }
+                    if (usedNonces.find(token.nonce) != usedNonces.end()) {
+                        // Replay detected: reject resumption and issue a fresh session.
+                        ++protocolErrors;
+                    } else {
+                        usedNonces[token.nonce] = token.expiresAtMs;
+                        valid = true;
+                    }
+                }
+            }
+            const SessionId session = valid ? SessionId{token.session} : INVALID_SESSION_ID;
             BindSession(id, session);
-            SessionId bound = GetSession(id);
+            const SessionId bound = GetSession(id);
+            NotifySession(id, bound);
 
-            ResumeToken assigned = tokenCodec.Issue(bound, Now(), config.resumeTokenTtlMs, ++nonceCounter);
+            const ResumeToken assigned = tokenCodec.Issue(bound, now, config.resumeTokenTtlMs, ++nonceCounter);
             std::vector<uint8_t> body;
             ByteWriter writer(body);
             writer.U64(bound.value);
-            uint8_t tokenBytes[ResumeToken::SERIALIZED_SIZE] = {};
-            assigned.Serialize(tokenBytes, sizeof(tokenBytes));
-            writer.Bytes(std::span<const uint8_t>(tokenBytes, sizeof(tokenBytes)));
+            AppendResumeToken(writer, assigned);
             SendControl(id, NetControlType::HelloAck, body);
             break;
         }
         case NetControlType::HelloAck: {
-            ByteReader reader(std::span<const uint8_t>(data, size));
+            if (server) {
+                ++protocolErrors;
+                break;
+            }
+            ByteReader reader(restBody);
             uint64_t sessionValue = 0;
             if (!reader.U64(sessionValue)) {
+                ++protocolErrors;
                 break;
             }
             ResumeToken token;
             const std::span<const uint8_t> rest = reader.Rest();
             if (!ResumeToken::Deserialize(rest.data(), static_cast<uint32_t>(rest.size()), token)) {
+                ++protocolErrors;
                 break;
             }
-            SessionId session{sessionValue};
+            const SessionId session{sessionValue};
             BindSession(id, session);
-            lastResumeToken = token;
-            if (sessionHandler) {
-                sessionHandler(id, session);
-            }
+            lastResumeToken    = token;
+            reconnectBackoffMs = config.reconnectInitialBackoffMs;
+            NotifySession(id, session);
             break;
         }
         case NetControlType::Redirect: {
-            ByteReader reader(std::span<const uint8_t>(data, size));
+            if (server) {
+                ++protocolErrors;
+                break;
+            }
+            ByteReader reader(restBody);
             uint16_t length = 0;
             if (!reader.U16(length)) {
+                ++protocolErrors;
                 break;
             }
             std::span<const uint8_t> addressBytes;
             if (!reader.Bytes(length, addressBytes)) {
+                ++protocolErrors;
                 break;
             }
-            std::string addressText(reinterpret_cast<const char *>(addressBytes.data()), addressBytes.size());
+            const std::string addressText(reinterpret_cast<const char *>(addressBytes.data()), addressBytes.size());
             ResumeToken token;
             const std::span<const uint8_t> rest = reader.Rest();
-            ResumeToken::Deserialize(rest.data(), static_cast<uint32_t>(rest.size()), token);
-            NetworkAddress address = NetworkAddress::Parse(addressText);
-            if (redirectHandler) {
-                redirectHandler(address, SessionId{token.session}, token);
+            if (!ResumeToken::Deserialize(rest.data(), static_cast<uint32_t>(rest.size()), token)) {
+                ++protocolErrors;
+                break;
             }
+            const NetworkAddress address = NetworkAddress::Parse(addressText);
+            NotifyRedirect(address, SessionId{token.session}, token);
             Disconnect(id, DisconnectReason::Redirect);
             break;
         }
+        case NetControlType::Count:
+            ++protocolErrors;
+            break;
         }
     }
 
-    void NetworkHost::OnConnected(ConnectionId id)
+    void NetworkHost::NotifyConnected(ConnectionId id)
+    {
+        if (connectHandler) {
+            connectHandler(id);
+        }
+        connectObservers.Notify(id);
+    }
+
+    void NetworkHost::NotifyDisconnected(ConnectionId id, DisconnectReason reason)
+    {
+        if (disconnectHandler) {
+            disconnectHandler(id, reason);
+        }
+        disconnectObservers.Notify(id, reason);
+    }
+
+    void NetworkHost::NotifySession(ConnectionId id, SessionId session)
+    {
+        if (sessionHandler) {
+            sessionHandler(id, session);
+        }
+        sessionObservers.Notify(id, session);
+    }
+
+    void NetworkHost::NotifyRedirect(const NetworkAddress &address, SessionId session, const ResumeToken &token)
+    {
+        if (redirectHandler) {
+            redirectHandler(address, session, token);
+        }
+        redirectObservers.Notify(address, session, token);
+    }
+
+    void NetworkHost::TransitionLifecycle(NetworkLifecycle next)
+    {
+        if (lifecycle == next) {
+            return;
+        }
+        lifecycle = next;
+        lifecycleObservers.Notify(lifecycle);
+    }
+
+    void NetworkHost::EnqueueConnected(INetBackend *backend, ConnectionId id)
     {
         QueuedEvent event;
         event.type       = NetEventType::Connected;
         event.connection = id;
-        event.backend    = pumpingBackend;
+        event.backend    = backend;
         PushEvent(std::move(event));
     }
 
-    void NetworkHost::OnDisconnected(ConnectionId id, DisconnectReason reason)
+    void NetworkHost::EnqueueDisconnected(ConnectionId id, DisconnectReason reason)
     {
         QueuedEvent event;
         event.type       = NetEventType::Disconnected;
@@ -665,19 +1142,19 @@ namespace sky::net {
         PushEvent(std::move(event));
     }
 
-    void NetworkHost::OnMessage(ConnectionId id, ChannelId channel, MessageSequence sequence,
-                                std::span<const uint8_t> payload)
+    void NetworkHost::EnqueueMessage(ConnectionId id, ChannelId channel, MessageSequence sequence,
+                                     std::span<const uint8_t> payload)
     {
         QueuedEvent event;
         event.type       = NetEventType::Message;
         event.connection = id;
         event.channel    = channel;
         event.sequence   = sequence;
-        event.payload.assign(payload.begin(), payload.end());
+        event.payload    = bufferPool.CopyFrom(payload);
         PushEvent(std::move(event));
     }
 
-    void NetworkHost::OnError(ConnectionId id, NetResult error)
+    void NetworkHost::EnqueueError(ConnectionId id, NetResult error)
     {
         QueuedEvent event;
         event.type       = NetEventType::Error;

@@ -231,3 +231,92 @@ TEST(ReplicationHostTest, SpawnEventDeliveredDespiteSnapshotLoss)
     }
     EXPECT_TRUE(removed);
 }
+
+TEST(ReplicationHostTest, DormantTicksDoNotTriggerFalseGapAndCoexistWithCustomChannel)
+{
+    LoopbackBackend serverBackend;
+    LoopbackBackend clientBackend;
+    ASSERT_TRUE(serverBackend.Init());
+    ASSERT_TRUE(clientBackend.Init());
+
+    NetworkHostConfig serverConfig;
+    serverConfig.role = NetworkRole::Server;
+    NetworkHost serverHost(serverConfig);
+    serverHost.SetServer(true);
+    serverHost.AttachBackend(NetworkRole::Server, &serverBackend);
+    serverHost.Listen(NetworkAddress::Parse("loopback:9250"));
+
+    NetworkHostConfig clientConfig;
+    clientConfig.role = NetworkRole::Client;
+    NetworkHost clientHost(clientConfig);
+    clientHost.AttachBackend(NetworkRole::Client, &clientBackend);
+
+    // Register a custom channel on the same NetworkHost to verify coexistence with ReplicationHost.
+    std::vector<uint8_t> customReceived;
+    ASSERT_EQ(serverHost.RegisterChannelHandler(
+                  CHANNEL_USER_BASE, [&](ConnectionId, ChannelId, MessageSequence, std::span<const uint8_t> payload) {
+                      customReceived.assign(payload.begin(), payload.end());
+                  }),
+              NetResult::Ok);
+
+    MockSource serverSource;
+    MockSource clientSource;
+    auto *serverRecord = serverSource.Add(7, 100, {1});
+
+    ReplicationConfig config;
+    config.tickRateHz          = 30;
+    config.baselineRepairTicks = 60;
+
+    auto serverReplication = std::make_unique<ReplicationHost>(serverHost, serverSource, config);
+    serverReplication->SetServer(true);
+    auto clientReplication = std::make_unique<ReplicationHost>(clientHost, clientSource, config);
+
+    const ConnectionId clientConn = clientHost.Connect(NetworkAddress::Parse("loopback:9250"));
+
+    auto pumpTick = [&]() {
+        clientHost.Update();
+        serverHost.Update();
+        serverReplication->Update(1.0 / 30.0);
+        clientReplication->Update(1.0 / 30.0);
+        clientHost.Update();
+        serverHost.Update();
+    };
+
+    // Establish connection, apply initial snapshot (seq 1), and deliver ack back to server.
+    for (int i = 0; i < 6; ++i) {
+        pumpTick();
+    }
+    ASSERT_NE(clientSource.FindReplica(7, 100), nullptr);
+    EXPECT_EQ(clientSource.FindReplica(7, 100)->state[0], 1u);
+    const SnapshotSequence seqBeforeIdle = clientReplication->LastAppliedSequence();
+    EXPECT_EQ(seqBeforeIdle, 1u);
+
+    // Run 10 idle ticks with no entity changes; lastSent must not advance.
+    for (int i = 0; i < 10; ++i) {
+        pumpTick();
+    }
+    EXPECT_EQ(clientReplication->LastAppliedSequence(), seqBeforeIdle);
+
+    // Mutate entity once; the very next tick must deliver contiguous seq N + 1 immediately.
+    serverRecord->state = {42};
+    pumpTick();
+    EXPECT_EQ(clientReplication->LastAppliedSequence(), seqBeforeIdle + 1u);
+    EXPECT_EQ(clientSource.FindReplica(7, 100)->state[0], 42u);
+
+    // Custom channel message continues to route cleanly alongside ReplicationHost.
+    const uint8_t customByte = 0xAB;
+    ASSERT_EQ(clientHost.Send(clientConn, CHANNEL_USER_BASE, std::span<const uint8_t>(&customByte, 1),
+                              DeliveryMode::ReliableOrdered),
+              NetResult::Ok);
+    clientHost.Update();
+    serverHost.Update();
+    ASSERT_EQ(customReceived.size(), 1u);
+    EXPECT_EQ(customReceived[0], 0xAB);
+
+    // Destroying ReplicationHost unregisters its handlers cleanly; subsequent host updates stay safe.
+    serverReplication.reset();
+    clientReplication.reset();
+    clientHost.Disconnect(clientConn, DisconnectReason::LocalClose);
+    clientHost.Update();
+    serverHost.Update();
+}

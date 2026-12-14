@@ -1,0 +1,32 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 1111111..2222222 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -135,6 +135,27 @@ if (USE_CRYPTO STREQUAL "OpenSSL")
+ 	find_package(OpenSSL REQUIRED)
+ 	message( STATUS "OPENSSL_INCLUDE_DIR = ${OPENSSL_INCLUDE_DIR}" )
+ 
++	if (OPENSSL_USE_STATIC_LIBS AND OPENSSL_CRYPTO_LIBRARY AND TARGET OpenSSL::Crypto)
++		get_filename_component(_sky_ossl_dir "${OPENSSL_CRYPTO_LIBRARY}" DIRECTORY)
++		get_filename_component(_sky_ossl_ext "${OPENSSL_CRYPTO_LIBRARY}" LAST_EXT)
++		set(_sky_ossl_extras "")
++		foreach(_sky_prov default common legacy)
++			set(_sky_prov_lib "${_sky_ossl_dir}/lib${_sky_prov}${_sky_ossl_ext}")
++			if (EXISTS "${_sky_prov_lib}")
++				list(APPEND _sky_ossl_extras "${_sky_prov_lib}")
++			endif()
++		endforeach()
++		if (_sky_ossl_extras)
++			if (UNIX AND NOT APPLE)
++				set_property(TARGET OpenSSL::Crypto APPEND PROPERTY INTERFACE_LINK_LIBRARIES
++					-Wl,--start-group "${OPENSSL_CRYPTO_LIBRARY}" ${_sky_ossl_extras} -Wl,--end-group)
++			else()
++				set_property(TARGET OpenSSL::Crypto APPEND PROPERTY INTERFACE_LINK_LIBRARIES
++					${_sky_ossl_extras})
++			endif()
++		endif()
++	endif()
++
+ 	# Ensure the OpenSSL version is recent enough. We need a bunch of EVP
+ 	# functionality.
+ 	cmake_push_check_state()

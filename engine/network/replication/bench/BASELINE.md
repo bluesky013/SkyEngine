@@ -79,3 +79,16 @@ Revision tracking skips encoding unchanged records: ~0.34 ms/tick (no revision, 
   payload build**, not `Encode`. The next optimization is a per-tick shared *gather* (encode and gather
   once, then per-connection only delta/split/filter), which the cache is a prerequisite for.
 
+## Replication v2 Update (recorded 2026-12-13, Linux / GCC / -O3)
+
+After landing `TickSnapshotFrame` shared gather, 128-bit `RecordKey`, empty-dormancy skip, and selective-ack
+`baseSequence` header (12 bytes):
+
+- **Dormancy (2000 unchanged)**: `0.0204 ms/tick`, **`0 bytes/tick`** (down from 8 bytes/tick header-only).
+- **Multi-connection (1000 entities, all change, per tick, no AoI culling)**:
+  - 4 connections: `0.610 ms` (no-cache) -> `0.499 ms` (cache) -> **`0.430 ms` (shared gather, 1.42x)**
+  - 16 connections: `2.497 ms` (no-cache) -> `1.965 ms` (cache) -> **`1.549 ms` (shared gather, 1.61x)**
+  - 64 connections: `9.858 ms` (no-cache) -> `7.935 ms` (cache) -> **`6.183 ms` (shared gather, 1.59x)**
+- **Resume token v2 (256-bit `ResumeKeyRing`, 69B)**: `~1.00 M/s` issue, `~1.01 M/s` verify.
+
+

@@ -39,12 +39,13 @@ namespace sky::net {
     };
 
     struct NetworkThreadingCaps {
-        bool     supportsCallerPump = true;
-        bool     supportsHostThread = false;
-        bool     backendOwnsThreads = false;
-        bool     threadSafeSend     = false;
-        bool     wakeupSupport      = false;
-        uint32_t ioThreadCount      = 1;
+        bool     supportsCallerPump  = true;
+        bool     supportsHostThread  = false;
+        bool     backendOwnsThreads  = false;
+        bool     threadSafeSend      = false;
+        bool     wakeupSupport       = false;
+        bool     supportsPerLanePump = false;
+        uint32_t ioThreadCount       = 1;
     };
 
     // Backend capability descriptor. Consumers select behavior from capabilities, never from a concrete
@@ -77,6 +78,8 @@ namespace sky::net {
             case DeliveryMode::UnreliableSequenced:
             case DeliveryMode::Unreliable:
                 return unreliable;
+            case DeliveryMode::Count:
+                break;
             }
             return false;
         }

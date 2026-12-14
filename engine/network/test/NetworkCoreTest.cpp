@@ -5,6 +5,7 @@
 #include <network/NetworkAddress.h>
 #include <network/NetworkBackendRegistry.h>
 #include <network/NetworkHost.h>
+#include <network/detail/ByteCodec.h>
 
 #include "Harness.h"
 
@@ -181,4 +182,186 @@ TEST(NetworkTransportTest, UnsupportedDeliveryModeRejected)
               NetResult::UnsupportedDeliveryMode);
     EXPECT_EQ(client.Send(clientConn, 1, std::span<const uint8_t>(&byte, 1), DeliveryMode::ReliableOrdered),
               NetResult::Ok);
+}
+
+TEST(NetworkTransportTest, EffectiveUserPayloadLimitAccountsForHostFrameHeader)
+{
+    NetPair pair;
+    pair.ConnectAndSettle();
+
+    const uint32_t expectedLimit = pair.clientBackend.GetCaps().maxPayload - HOST_FRAME_HEADER_SIZE;
+    EXPECT_EQ(pair.client->GetMaxUserPayload(NetworkRole::Client), expectedLimit);
+    EXPECT_EQ(pair.client->GetMaxUserPayload(pair.clientConn), expectedLimit);
+
+    std::vector<uint8_t> exact(expectedLimit, 0x5A);
+    EXPECT_EQ(pair.client->Send(pair.clientConn, 1, exact, DeliveryMode::ReliableOrdered), NetResult::Ok);
+
+    std::vector<uint8_t> over(expectedLimit + 1, 0x5A);
+    EXPECT_EQ(pair.client->Send(pair.clientConn, 1, over, DeliveryMode::ReliableOrdered),
+              NetResult::PayloadTooLarge);
+
+    uint8_t byte = 1;
+    EXPECT_EQ(pair.client->Send(pair.clientConn, CONTROL_CHANNEL, std::span<const uint8_t>(&byte, 1),
+                                DeliveryMode::ReliableOrdered),
+              NetResult::InvalidArgument);
+    EXPECT_EQ(pair.client->Send(pair.clientConn, 1, std::span<const uint8_t>(&byte, 1), DeliveryMode::Count),
+              NetResult::UnsupportedDeliveryMode);
+}
+
+TEST(NetworkTransportTest, ChannelMultiplexingAndObserversCoexist)
+{
+    NetPair pair;
+    pair.ConnectAndSettle();
+
+    std::vector<uint8_t> ch1;
+    std::vector<uint8_t> ch5;
+    std::vector<uint8_t> fallback;
+
+    EXPECT_EQ(pair.server->RegisterChannelHandler(CONTROL_CHANNEL,
+                                                  [](ConnectionId, ChannelId, MessageSequence, std::span<const uint8_t>) {}),
+              NetResult::InvalidArgument);
+    EXPECT_EQ(pair.server->RegisterChannelHandler(1, {}), NetResult::InvalidArgument);
+
+    ASSERT_EQ(pair.server->RegisterChannelHandler(
+                  1, [&](ConnectionId, ChannelId channel, MessageSequence, std::span<const uint8_t> payload) {
+                      EXPECT_EQ(channel, 1u);
+                      ch1.insert(ch1.end(), payload.begin(), payload.end());
+                  }),
+              NetResult::Ok);
+    EXPECT_EQ(pair.server->RegisterChannelHandler(
+                  1, [](ConnectionId, ChannelId, MessageSequence, std::span<const uint8_t>) {}),
+              NetResult::AlreadyExists);
+    ASSERT_EQ(pair.server->RegisterChannelHandler(
+                  5, [&](ConnectionId, ChannelId channel, MessageSequence, std::span<const uint8_t> payload) {
+                      EXPECT_EQ(channel, 5u);
+                      ch5.insert(ch5.end(), payload.begin(), payload.end());
+                  }),
+              NetResult::Ok);
+    pair.server->SetMessageHandler([&](ConnectionId, ChannelId channel, MessageSequence, std::span<const uint8_t> payload) {
+        EXPECT_EQ(channel, 9u);
+        fallback.insert(fallback.end(), payload.begin(), payload.end());
+    });
+
+    int observerA = 0;
+    int observerB = 0;
+    const auto tokenA = pair.server->AddDisconnectObserver([&](ConnectionId, DisconnectReason) { ++observerA; });
+    const auto tokenB = pair.server->AddDisconnectObserver([&](ConnectionId, DisconnectReason) { ++observerB; });
+
+    const uint8_t b1 = 0x11;
+    const uint8_t b5 = 0x55;
+    const uint8_t b9 = 0x99;
+    EXPECT_EQ(pair.client->Send(pair.clientConn, 1, std::span<const uint8_t>(&b1, 1), DeliveryMode::ReliableOrdered),
+              NetResult::Ok);
+    EXPECT_EQ(pair.client->Send(pair.clientConn, 5, std::span<const uint8_t>(&b5, 1), DeliveryMode::ReliableOrdered),
+              NetResult::Ok);
+    EXPECT_EQ(pair.client->Send(pair.clientConn, 9, std::span<const uint8_t>(&b9, 1), DeliveryMode::ReliableOrdered),
+              NetResult::Ok);
+    pair.Pump(4);
+
+    ASSERT_EQ(ch1.size(), 1u);
+    EXPECT_EQ(ch1[0], 0x11);
+    ASSERT_EQ(ch5.size(), 1u);
+    EXPECT_EQ(ch5[0], 0x55);
+    ASSERT_EQ(fallback.size(), 1u);
+    EXPECT_EQ(fallback[0], 0x99);
+
+    pair.server->UnregisterChannelHandler(5);
+    pair.server->RemoveDisconnectObserver(tokenA);
+    pair.client->Disconnect(pair.clientConn, DisconnectReason::LocalClose);
+    pair.Pump(4);
+
+    EXPECT_EQ(observerA, 0);
+    EXPECT_EQ(observerB, 1);
+    pair.server->RemoveDisconnectObserver(tokenB);
+}
+
+TEST(NetworkTransportTest, MalformedHostFramesAndControlEnumsCountProtocolErrors)
+{
+    NetPair pair;
+    pair.ConnectAndSettle();
+
+    INetConnection *rawClient = pair.clientBackend.GetConnection(pair.clientConn);
+    ASSERT_NE(rawClient, nullptr);
+
+    // 1) Truncated frame (< 2 bytes)
+    const uint8_t shortFrame[1] = {1};
+    ASSERT_EQ(rawClient->Send(0, shortFrame, DeliveryMode::ReliableOrdered), NetResult::Ok);
+    // 2) Unknown non-zero frame flags
+    const uint8_t badFlags[3] = {1, 0x01, 0xAA};
+    ASSERT_EQ(rawClient->Send(0, badFlags, DeliveryMode::ReliableOrdered), NetResult::Ok);
+    // 3) Control message with type == 0 (below first valid)
+    const uint8_t ctrlZero[3] = {CONTROL_CHANNEL, 0, 0};
+    ASSERT_EQ(rawClient->Send(0, ctrlZero, DeliveryMode::ReliableOrdered), NetResult::Ok);
+    // 4) Control message with type == Count
+    const uint8_t ctrlCount[3] = {CONTROL_CHANNEL, 0, static_cast<uint8_t>(NetControlType::Count)};
+    ASSERT_EQ(rawClient->Send(0, ctrlCount, DeliveryMode::ReliableOrdered), NetResult::Ok);
+    // 5) Control message with type == 255
+    const uint8_t ctrlMax[3] = {CONTROL_CHANNEL, 0, 0xFF};
+    ASSERT_EQ(rawClient->Send(0, ctrlMax, DeliveryMode::ReliableOrdered), NetResult::Ok);
+
+    pair.Pump(6);
+    EXPECT_EQ(pair.server->GetStats().protocolErrors, 5u);
+}
+
+TEST(NetworkCodecTest, ReadEnumCheckedRejectsInvalidAndPreservesOutput)
+{
+    // Contiguous enum starting at 1 (NetControlType)
+    const uint8_t rawValues[] = {
+        static_cast<uint8_t>(NetControlType::Heartbeat), // last valid
+        0u,                                              // below min
+        static_cast<uint8_t>(NetControlType::Count),     // exclusive sentinel
+        255u                                             // max uint8_t
+    };
+
+    {
+        ByteReader reader(std::span<const uint8_t>(&rawValues[0], 1));
+        NetControlType out = NetControlType::Hello;
+        EXPECT_TRUE(ReadEnumChecked(reader, out, NetControlType::Hello));
+        EXPECT_EQ(out, NetControlType::Heartbeat);
+    }
+    for (size_t i = 1; i < sizeof(rawValues); ++i) {
+        ByteReader reader(std::span<const uint8_t>(&rawValues[i], 1));
+        NetControlType out = NetControlType::HelloAck;
+        EXPECT_FALSE(ReadEnumChecked(reader, out, NetControlType::Hello));
+        EXPECT_EQ(out, NetControlType::HelloAck);
+    }
+
+    // Contiguous enum starting at 0 (DeliveryMode)
+    const uint8_t modeValues[] = {
+        static_cast<uint8_t>(DeliveryMode::Unreliable),
+        static_cast<uint8_t>(DeliveryMode::Count),
+        255u
+    };
+    {
+        ByteReader reader(std::span<const uint8_t>(&modeValues[0], 1));
+        DeliveryMode out = DeliveryMode::ReliableOrdered;
+        EXPECT_TRUE(ReadEnumChecked(reader, out));
+        EXPECT_EQ(out, DeliveryMode::Unreliable);
+    }
+    for (size_t i = 1; i < sizeof(modeValues); ++i) {
+        ByteReader reader(std::span<const uint8_t>(&modeValues[i], 1));
+        DeliveryMode out = DeliveryMode::ReliableUnordered;
+        EXPECT_FALSE(ReadEnumChecked(reader, out));
+        EXPECT_EQ(out, DeliveryMode::ReliableUnordered);
+    }
+}
+
+TEST(NetworkChannelsTest, ReservedEngineChannelsAreDistinctAndBelowUserBase)
+{
+    const ChannelId reserved[] = {
+        CONTROL_CHANNEL,
+        REPLICATION_STATE_CHANNEL,
+        REPLICATION_EVENT_CHANNEL,
+        PREDICTION_INPUT_CHANNEL,
+        LOCKSTEP_CHANNEL,
+        CHANNEL_WORLD_LIFECYCLE,
+        CHANNEL_CLUSTER_RPC,
+    };
+    for (size_t i = 0; i < sizeof(reserved); ++i) {
+        EXPECT_LT(reserved[i], CHANNEL_USER_BASE);
+        for (size_t j = i + 1u; j < sizeof(reserved); ++j) {
+            EXPECT_NE(reserved[i], reserved[j]);
+        }
+    }
+    EXPECT_GE(CHANNEL_USER_BASE, 16u);
 }

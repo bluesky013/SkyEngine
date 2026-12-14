@@ -363,8 +363,11 @@ namespace sky::net::test {
     {
         auto &bus = LoopbackBus::Get();
         std::lock_guard<std::mutex> lock(bus.mutex);
-        auto it = bus.conns.find(id.index);
-        return it == bus.conns.end() ? nullptr : it->second;
+        const auto it = bus.conns.find(id.index);
+        if (it == bus.conns.end() || it->second->id != id) {
+            return nullptr;
+        }
+        return it->second;
     }
 
     void LoopbackBackend::ForceDisconnect(ConnectionId id, DisconnectReason reason)
