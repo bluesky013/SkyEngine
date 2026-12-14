@@ -1,12 +1,13 @@
 ## ADDED Requirements
 
-### Requirement: Process-wide hierarchical budget registry lives in Core
+### Requirement: Process-wide hierarchical budget registry lives in Core and stays domain-agnostic
 
-The engine SHALL provide a cross-DLL `BudgetRegistry` (`Singleton<BudgetRegistry>` stored in `Environment`) under `engine/core/budget` with zero dependency on Framework, Aurora, or plugins. It SHALL support hierarchical pools across four orthogonal `BudgetKind` dimensions: `CAPACITY`, `PER_FRAME_RATE`, `CONCURRENCY`, and `TIME_SLICE` (with exclusive `END` enumerator).
+The engine SHALL provide a cross-DLL `BudgetRegistry` (`Singleton<BudgetRegistry>` stored in `Environment`) under `engine/core/budget` with zero dependency on Framework, Aurora, or plugins. `Core` SHALL define only the 7 physical/platform root pool names in `BudgetRootNames` (`GPU_VRAM`, `CPU_RAM`, `CPU_FRAME_US`, `IO_READ_BYTES_PER_FRAME`, `IO_CONCURRENT_READS`, `GPU_UPLOAD_BYTES`, `GPU_UPLOAD_CREATES`); concrete domain child pool names SHALL be defined and registered by each owning subsystem. `BudgetRegistry` SHALL support hierarchical pools across four orthogonal `BudgetKind` dimensions: `CAPACITY`, `PER_FRAME_RATE`, `CONCURRENCY`, and `TIME_SLICE` (with exclusive `END` enumerator), symmetric `RegisterPool`/`UnregisterPool`, and automatic weight-based child cap derivation (`BudgetLimits::deriveCapFromParent` + `RebalanceChildren`).
 
-#### Scenario: Cross-subsystem pool registration and snapshot query
-- **WHEN** a pool is registered under a parent pool with `BudgetLimits`
-- **THEN** any module or plugin querying `BudgetRegistry::Get()->GetSnapshot(id)` observes the same pool state, parent linkage, limits, and telemetry counters
+#### Scenario: Dynamic domain pool registration, auto-rebalance, and symmetric unregistration
+- **WHEN** two domain child pools register under `gpu.vram` with `deriveCapFromParent = true` and weights `0.50` and `0.25`, and the parent root `hardCap` updates
+- **THEN** `BudgetRegistry` automatically derives their `hardCap` and `softCap` proportionally to their weights while honoring `guaranteedMin` floors
+- **AND** when one child calls `UnregisterPool`, its residual `used`/`reserved` accounting is released from ancestors, `FindPool` no longer resolves it, existing sibling `BudgetPoolId` handles remain valid, and remaining `deriveCapFromParent` siblings rebalance automatically
 
 #### Scenario: Mismatched pool kind is rejected explicitly
 - **WHEN** a caller attempts to re-register an existing pool name with a different `BudgetKind`
@@ -24,67 +25,75 @@ The engine SHALL provide a cross-DLL `BudgetRegistry` (`Singleton<BudgetRegistry
 - **WHEN** a `ScopedBudgetReservation` goes out of scope without calling `Commit()`
 - **THEN** its reserved amount is automatically returned to the pool
 
-### Requirement: Hierarchical pools support Soft Borrow and priority-ordered Pressure Reclaim
+### Requirement: Hierarchical pools support Soft Borrow and two-stage priority-ordered Pressure Reclaim
 
-When a child `CAPACITY` pool has `canBorrowSlack = true` and its parent pool has a finite `hardCap`, `TryReserve` MAY exceed the child's `hardCap` up to the parent's available headroom and record `borrowedSlack`. When sibling pools consume parent headroom or overall parent pressure rises, `ComputeReclaimTarget` SHALL greedily allocate the required reclaim bytes across borrowing buckets in ascending `reclaimPriority` order (e.g., `gpu.vram.textures` before `gpu.vram.geometry`) and report a staged `BudgetReclaimAction` (`NONE`, `TRIM_SLACK`, `STEP_DOWN_QUALITY`, `EVICT_UNNEEDED`, `EMERGENCY_SHED`).
+When a child `CAPACITY` pool has `canBorrowSlack = true` and its parent pool has a finite `hardCap`, `TryReserve` MAY exceed the child's `hardCap` up to the parent's available headroom and record `borrowedSlack`. When sibling pools consume parent headroom or overall parent pressure rises, `ComputeReclaimTarget` SHALL operate in two priority-ordered stages (ascending `reclaimPriority`, lower reclaims first) and report exact `reclaimBytes` plus a staged `BudgetReclaimAction` (`NONE`, `TRIM_SLACK`, `STEP_DOWN_QUALITY`, `EVICT_UNNEEDED`, `EMERGENCY_SHED`):
+- **Stage 1**: greedily reclaim `borrowedSlack` across borrowing siblings in ascending `reclaimPriority` order.
+- **Stage 2**: if remaining parent excess persists while parent is in `HIGH` or `CRITICAL` pressure (e.g., sudden hardware VRAM shrink when slack is exhausted), distribute the remaining excess across siblings above their `guaranteedMin` in ascending `reclaimPriority` order.
 
-#### Scenario: Texture bucket reclaims borrowed VRAM before geometry bucket
-- **WHEN** `gpu.vram` has `hardCap = 1000` (`softCap = 850`), `gpu.vram.textures` (`reclaimPriority = 10`) borrows `200` slack and `gpu.vram.geometry` (`reclaimPriority = 20`) borrows `100` slack, and parent committed usage exceeds `softCap` by `150`
-- **THEN** `ComputeReclaimTarget(textures)` reports `150` bytes to reclaim and `ComputeReclaimTarget(geometry)` reports `0`
+#### Scenario: Lower reclaimPriority bucket yields borrowed slack before higher reclaimPriority bucket
+- **WHEN** `gpu.vram` has `hardCap = 1000` (`softCap = 800`), a texture bucket (`reclaimPriority = 10`) borrows `200` slack and a geometry bucket (`reclaimPriority = 20`) borrows `100` slack, and parent committed usage exceeds `softCap` by `100`
+- **THEN** `ComputeReclaimTarget(textures)` reports `100` bytes to reclaim and `ComputeReclaimTarget(geometry)` reports `0`
 - **AND** when parent excess reaches `250`, `textures` reclaims all `200` slack and `geometry` reclaims the remaining `50`
 
-### Requirement: Process-level preview exemption and multi-threaded safety
+#### Scenario: Sudden parent shrink triggers Stage 2 reclaim above guaranteedMin in priority order
+- **WHEN** parent `gpu.vram` shrinks suddenly into `CRITICAL` pressure while sibling pools hold zero `borrowedSlack`
+- **THEN** `ComputeReclaimTarget` distributes the parent excess above each sibling's `guaranteedMin` in ascending `reclaimPriority` order and reports `EMERGENCY_SHED`
 
-`BudgetRegistry` SHALL remain process-wide, support `BudgetReservePolicy::EXEMPT` (admitting preview viewport allocations regardless of cap while still accounting real memory usage), and support `DetailInstanceInput::exemptFromThrottling` (keeping preview instances at `FULL` / `boneLodLevel = 0` without consuming main-scene budgets). `GetDirective()` SHALL be lock-free for worker threads, `BudgetReservation` SHALL guard against stale epoch commits/cancels, `TIME_SLICE` pools SHALL support parallel `AccumulateTimeUs`, and `BudgetCoordinator` SHALL be safe under concurrent calls from main, render, console, and worker threads.
+### Requirement: Process-level preview exemption, wait-free pressure state, and multi-threaded safety
 
-#### Scenario: Concurrent worker reservations, time accumulation, and lock-free directive reads remain consistent
-- **WHEN** multiple worker threads concurrently execute `TryReserve`/`Commit`/`Cancel`/`Release`, `AccumulateTimeUs`, and `GetDirective()` while `BudgetCoordinator::UpdateFrame` and `UpdateHardwareMemory` run concurrently
-- **THEN** final pool accounting has zero leaks or negative/torn values and all directive snapshots remain consistent
+`BudgetRegistry` SHALL remain process-wide, support `BudgetReservePolicy::EXEMPT` (admitting preview viewport allocations regardless of cap while still accounting real memory usage), and support `DetailInstanceInput::exemptFromThrottling` (keeping preview instances at `FULL` / `detailLod = 0` without consuming main-scene budgets). `SetPressureState()` / `GetPressureState()` SHALL pack `BudgetPressureState` into a single 64-bit atomic for wait-free, lock-free worker reads. `BudgetReservation` SHALL guard against stale epoch commits/cancels, `TIME_SLICE` pools SHALL support concurrent `AccumulateTimeUs` under shared lock via atomic counters, and `BudgetCoordinator` SHALL be safe under concurrent calls from main, render, console, and worker threads.
+
+#### Scenario: Concurrent worker reservations, shared-lock time accumulation, and wait-free pressure reads remain consistent
+- **WHEN** multiple worker threads concurrently execute `TryReserve`/`Commit`/`Cancel`/`Release`, `AccumulateTimeUs`, and `GetPressureState()` while `BudgetCoordinator::UpdateFrame` and `UpdateHardwareMemory` run concurrently
+- **THEN** final pool accounting has zero leaks or negative/torn values and every `BudgetPressureState` read observes a coherent atomic snapshot
 
 ### Requirement: Per-frame rate, concurrency, and time-slice pools operate deterministically
 
-`PER_FRAME_RATE` pools SHALL admit work via `TryConsume` up to `hardCap` and reset per-frame usage on `BeginFrame()`. `CONCURRENCY` pools SHALL bound active slots via `TryAcquire`/`Release`. `TIME_SLICE` pools SHALL accept frame timings via `ReportTimeUs`, update EWMA smoothed pressure, and classify `BudgetPressureLevel` (`NOMINAL`, `ELEVATED`, `HIGH`, `CRITICAL`).
+`PER_FRAME_RATE` pools SHALL admit work via `TryConsume` up to `hardCap` and reset per-frame usage on `BeginFrame()`. `CONCURRENCY` pools SHALL bound active slots via `TryAcquire`/`Release`. `TIME_SLICE` pools SHALL accept frame timings via `ReportTimeUs` or parallel `AccumulateTimeUs`, update EWMA smoothed pressure, and classify `BudgetPressureLevel` (`NOMINAL`, `ELEVATED`, `HIGH`, `CRITICAL`).
 
 #### Scenario: Per-frame rate limit resets cleanly across frames
 - **WHEN** a `PER_FRAME_RATE` pool reaches its frame cap and rejects additional requests (recording `deferrals`)
 - **THEN** calling `BeginFrame()` resets `used` to zero while preserving `peak` and cumulative `deferrals`
 
-### Requirement: Reusable significance, hysteresis, eviction, and detail-throttling primitives
+### Requirement: Reusable significance, hysteresis, eviction, and domain-agnostic detail-throttling primitives
 
-`engine/core/budget` SHALL provide reusable, framework-free policy helpers:
+`engine/core/budget` SHALL provide reusable, framework-free, domain-agnostic policy helpers:
 - `ComputeSignificance` mapping `SignificanceClass` (`CRITICAL`, `HERO`, `GAMEPLAY`, `AMBIENT`, `BACKGROUND`) and visibility/coverage/distance into deterministic `[0, 1]` scores with preserved class hierarchy.
 - `HysteresisController<LevelT>` upgrading immediately, delaying downgrades by `downgradeFrames`, delaying unloads by `unloadFrames`, and enforcing `minResidentFrames`.
 - `PlanEvictions` selecting deterministic eviction victims respecting `pinned`, `alwaysResident`, and `minResidentFrames` in order of `unneeded > overQuality`, lowest priority, oldest `lastUsedFrame`, and largest `reclaimBytes`.
-- `PlanDetailAssignments` assigning per-instance staggered `tickInterval` (`1`/`2`/`4`/`0`), `tickPhase`, `DetailTier` (`FULL`/`REDUCED`/`MINIMAL`/`FROZEN`), `boneLodLevel` (`0`/`1`/`2`/`3`), pose-interpolation hint, and `enabledFeatureMask` (including `MOTION_MATCHING`, `CONSTRAINTS_IK`, `SECONDARY_PHYSICS`, `FINE_DETAIL` node/module shedding) under a CPU time budget, full-rate count cap, and global `throttleScale`.
+- `PlanDetailAssignments` assigning per-instance staggered `tickInterval` (`1`/`2`/`4`/`0`), `tickPhase`, `DetailTier` (`FULL`/`REDUCED`/`MINIMAL`/`FROZEN`), generic `detailLod` (`0`/`1`/`2`/`3`), pose-interpolation hint, and `enabledFeatureMask` resolved via a caller-supplied `DetailFeatureProfile` (`defaultMasks` and `highPriorityMasks`) under a CPU time budget, full-rate count cap, `forcedMinTier`, and `throttleScale`.
 
 #### Scenario: Significance preserves class hierarchy over ambient proximity
 - **WHEN** a `HERO` instance and a closer `AMBIENT` instance are scored
 - **THEN** the `HERO` instance receives a strictly higher significance score than the `AMBIENT` instance
 
-#### Scenario: Detail planner staggers throttled updates and sheds optional nodes under CPU pressure
-- **WHEN** 10 `GAMEPLAY`/`AMBIENT` instances exceed the animation CPU time budget and full-rate count cap
-- **THEN** highest-significance instances receive `DetailTier::FULL` at `tickInterval = 1` with all feature bits enabled, lower-significance visible instances step down to `REDUCED` (`tickInterval = 2`, shedding secondary physics/facial bits) and `MINIMAL` (`tickInterval = 4`, primary locomotion only) with staggered phases, and invisible distant instances receive `FROZEN` (`tickInterval = 0`)
+#### Scenario: Detail planner staggers updates and applies caller-defined feature profiles under CPU pressure
+- **WHEN** visible `GAMEPLAY`/`AMBIENT` instances exceed the CPU time budget and full-rate count cap with a caller-supplied `DetailFeatureProfile`
+- **THEN** highest-significance instances receive `DetailTier::FULL` (`tickInterval = 1`, `detailLod = 0`), lower-significance visible instances step down to `REDUCED` (`tickInterval = 2`, `detailLod = 1`) and `MINIMAL` (`tickInterval = 4`, `detailLod = 2`) with staggered phases and the profile's tier/priority feature masks, offscreen instances receive `FROZEN` (`tickInterval = 0`, `detailLod = 3`), and `exemptFromThrottling` preview instances remain `FULL` without consuming scene budget
 
 #### Scenario: Eviction planner protects pinned, always-resident, and young items
 - **WHEN** `PlanEvictions` is invoked with pinned, always-resident, below-`minResidentFrames`, and eligible LRU candidates
 - **THEN** only eligible candidates are selected, preferring `unneeded` over `overQuality`, and stopping once `neededBytes` is met
 
-### Requirement: Framework BudgetCoordinator orchestrates profiles, CVars, and pressure directives
+### Requirement: Framework BudgetCoordinator orchestrates physical roots, CVars, overrides, and pressure state
 
 `engine/framework/budget` SHALL provide:
-- A reflected `BudgetProfile` registered once in `CoreReflection` with `CommonPropertyKey` UI metadata and deterministic platform presets (`DESKTOP_HIGH`, `DESKTOP_MEDIUM`, `MOBILE_HIGH`, `MOBILE_LOW`).
-- `BudgetCoordinator` (`Singleton<BudgetCoordinator>`) with symmetric `Init`/`Shutdown` that registers the standard engine pool hierarchy and single-owner `budget.*` CVars without static-library global CVar duplication.
-- Dynamic VRAM pool partitioning from `HardwareMemorySnapshot` (supporting discrete, UMA, and invalid-query fallback) and an asymmetric-hysteresis pressure loop consuming VRAM, CPU/GPU frame time, and thermal status to publish `BudgetQualityDirective` (`textureMipBias`, `meshLodBias`, `particleRateScale`, `animFullRateRatio`, `animMaxDetailLevel`, `shadowQualityScale`, `giUpdateScale`, `vramReclaimAction`).
+- A reflected platform root `BudgetProfile` (physical VRAM/RAM/frame-time/IO/upload roots and hysteresis parameters only) registered once in `CoreReflection` with `CommonPropertyKey` UI metadata and deterministic platform presets (`DESKTOP_HIGH`, `DESKTOP_MEDIUM`, `MOBILE_HIGH`, `MOBILE_LOW`).
+- `BudgetCoordinator` (`Singleton<BudgetCoordinator>`) with symmetric `Init`/`Shutdown` that registers only the 7 physical root pools and 5 single-owner root `budget.*` CVars without static-library global CVar duplication.
+- Extensible name-keyed `SetPoolOverride(poolName, limits)` / `ClearPoolOverride(poolName)` that applies limit overrides to dynamically registered domain pools whether registered before or after the override call.
+- Dynamic `gpu.vram` root scaling from `HardwareMemorySnapshot` (supporting discrete, UMA, and invalid-query fallback) that automatically rebalances registered `deriveCapFromParent` domain child pools.
+- An asymmetric-hysteresis pressure loop consuming VRAM, RAM, CPU/GPU frame time (`FramePerfSnapshot`), and `AdaptivePerfManager::IThermal` to publish domain-agnostic `BudgetPressureState` (`vramPressure`, `ramPressure`, `cpuPressure`, `gpuPressure`, `thermalPressure`, `overallPressure`, `vramReclaimAction`, `forcedMinDetailTier`, `vramScale`, `ramScale`, `computeScale`).
 
-#### Scenario: Hardware VRAM snapshot partitions pools and reacts to UMA vs discrete
-- **WHEN** `BudgetCoordinator::UpdateHardwareMemory` receives a valid discrete memory snapshot vs a valid UMA snapshot
-- **THEN** root `gpu.vram` and child pools (`textures`, `transient`, `geometry`, `particles`, `lighting`) scale proportionally with the configured discrete/UMA fraction and honor `guaranteedMin` floors
+#### Scenario: Hardware VRAM snapshot scales root pool and automatically rebalances registered domain children
+- **WHEN** domain child pools register under `BudgetCoordinator::GetVramRootPool()` with `deriveCapFromParent = true` and `UpdateHardwareMemory` receives invalid fallback, discrete, and UMA snapshots
+- **THEN** root `gpu.vram` scales with fallback / discrete / UMA fractions and registered domain child pools automatically rebalance proportionally without `BudgetCoordinator` knowing their concrete types
 
-#### Scenario: Sustained VRAM, CPU, or thermal pressure steps down quality directives with hysteresis
+#### Scenario: Sustained VRAM, CPU, or thermal pressure escalates BudgetPressureState and recovers with hysteresis
 - **WHEN** sustained `HIGH`/`CRITICAL` VRAM or thermal pressure persists beyond `pressureEscalateFrames`
-- **THEN** `BudgetCoordinator` publishes increased `textureMipBias` and `meshLodBias`, reduced `particleRateScale` and `animFullRateRatio`, stricter `animMaxDetailLevel`, and an explicit `vramReclaimAction`
-- **AND** when pressure returns to `NOMINAL`, directives recover gradually only after `pressureRecoverFrames`
+- **THEN** `BudgetCoordinator` publishes escalated `vramPressure` / `thermalPressure`, reduced `vramScale` / `computeScale`, raised `forcedMinDetailTier`, and an explicit `vramReclaimAction`
+- **AND** when pressure returns to `NOMINAL`, `BudgetPressureState` recovers step-by-step only after `pressureRecoverFrames`
 
-#### Scenario: CVar overrides update live budgets and clean up symmetrically on Shutdown
-- **WHEN** a `budget.*` CVar is modified at runtime after `BudgetCoordinator::Init`
-- **THEN** the corresponding pool limit or directive override updates on the next frame, and `Shutdown()` cleanly unregisters coordinator-owned CVars without leaving stale pointers
+#### Scenario: Root CVars and dynamic pool overrides apply cleanly and clean up symmetrically on Shutdown
+- **WHEN** a root `budget.*` CVar is modified or `SetPoolOverride` targets a dynamically registered domain pool
+- **THEN** the corresponding root or domain pool limit updates cleanly on the next frame or immediately if already registered, and `Shutdown()` cleanly unregisters coordinator-owned CVars without leaving stale pointers

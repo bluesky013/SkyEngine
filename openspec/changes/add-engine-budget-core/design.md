@@ -9,6 +9,7 @@ SkyEngine's subsystems enforce limits in isolation:
 
 Architectural constraints (`AGENTS.md`):
 - Core logic modules (`Animation`, `Particle`, `Audio`, `Aurora.Core.Static`) may only depend on `Core` — never on `Framework` or plugins.
+- `Core` and `Framework` must remain domain-agnostic: concrete domain pool names (`gpu.vram.textures`, `cpu.frame_us.animation`, etc.), domain feature bits, and domain configs belong in their respective subsystems/plugins, not hardcoded in `Core` or `Framework`.
 - `Core` and `Framework` are static libraries linked into multiple DLLs, so process-wide shared state must inherit `sky::Singleton<T>` (stored in `Environment`), reflection must have a single metadata owner, and CVars must not be registered via static-library file-scope globals.
 - No C++ exceptions (`throw` / `try-catch`), no `dynamic_cast`, and contiguous enums must carry an exclusive `END` bound.
 
@@ -16,21 +17,23 @@ Architectural constraints (`AGENTS.md`):
 
 | Engine | Mechanisms | Lessons Adopted for SkyEngine |
 |---|---|---|
-| **Unreal Engine** | `USignificanceManager` (universal `[0..N]` importance ranking); `AnimBudgetAllocator` (CPU ms time-slice dynamically steering `Update Rate Optimization (URO)` frame-skipping + staggered phase + per-`AnimNode` `LODThreshold` node shedding + pose interpolation); `r.Streaming.PoolSize` + `r.MipMapLODBias` + `r.SkeletalMeshLODBias` / `r.StaticMeshLODDistanceScale` under memory/perf pressure; `FXSystem` significance culling. | Separate **budget ledger + significance ranking + detail/rate planner** from domain execution. For Animation, combine staggered tick-interval throttling (`1/2/4/0`) with **node-level LOD shedding** (`AnimFrameState::opEnabled`) so secondary layers, additive blends, IK, and facial/finger nodes drop cleanly before locomotion degrades. |
-| **Unity** | `QualitySettings.streamingMipmapsMemoryBudget` + `globalTextureMipmapLimit` + `lodBias`; `AnimatorCullingMode` (`AlwaysAnimate` / `CullUpdateTransforms` / `CullCompletely`); `ParticleSystem` culling & `maxParticles`. | Provide explicit global directives (`textureMipBias`, `meshLodBias`, `particleRateScale`) alongside per-pool byte/count caps so subsystems react coherently without hard-crashing. |
-| **Frostbite / Naughty Dog** | Hierarchical memory arenas with soft/hard caps and temporary slack borrowing; phase-staggered character tick buckets to avoid frame-time spikes; budget-driven dynamic resolution / LOD / particle rate scaling; thermal & frame-time EWMA closed-loop controllers. | Use **two-phase reservation** (`Reserve -> Commit/Cancel -> Release`) to prevent async streaming overshoot; stagger throttled ticks by `entityId % interval`; smooth pressure with EWMA + asymmetric hysteresis (step down fast, recover slowly). |
-| **O3DE / CryEngine** | Separate IO bandwidth, GPU upload, and resident VRAM pools; explicit pool pressure and deferral metrics; per-category CVar overrides. | Keep the 4 budget dimensions (`Capacity`, `PerFrameRate`, `Concurrency`, `TimeSlice`) distinct so IO stalls, CPU spikes, and VRAM pressure are diagnosed and mitigated independently. |
+| **Unreal Engine** | `USignificanceManager` (universal `[0..N]` importance ranking); `AnimBudgetAllocator` (CPU ms time-slice dynamically steering `Update Rate Optimization (URO)` frame-skipping + staggered phase + per-`AnimNode` `LODThreshold` node shedding + pose interpolation); `r.Streaming.PoolSize` + `r.MipMapLODBias` + `r.SkeletalMeshLODBias` / `r.StaticMeshLODDistanceScale` under memory/perf pressure; `FXSystem` significance culling. | Separate **budget ledger + significance ranking + generic detail/rate planner** from domain execution. `Core` provides `PlanDetailAssignments` emitting `DetailTier`, staggered `tickInterval`, `detailLod`, and a caller-defined `DetailFeatureProfile` mask; Animation maps that onto `AnimFrameState::opEnabled` and `AnimationBoneMask`, while Particle maps it onto emitter modules. |
+| **Unity** | `QualitySettings.streamingMipmapsMemoryBudget` + `globalTextureMipmapLimit` + `lodBias`; `AnimatorCullingMode` (`AlwaysAnimate` / `CullUpdateTransforms` / `CullCompletely`); `ParticleSystem` culling & `maxParticles`. | Publish coherent global pressure signals (`BudgetPressureState`: `vramPressure`, `ramPressure`, `cpuPressure`, `gpuPressure`, `thermalPressure`, `vramReclaimAction`, `vramScale`, `computeScale`, `forcedMinDetailTier`) so each domain translates them locally into mip bias, mesh LOD bias, rate scale, or detail tier without central coupling. |
+| **Frostbite / Naughty Dog** | Hierarchical memory arenas with soft/hard caps and temporary slack borrowing; phase-staggered character tick buckets to avoid frame-time spikes; budget-driven dynamic resolution / LOD / particle rate scaling; thermal & frame-time EWMA closed-loop controllers. | Use **two-phase reservation** (`Reserve -> Commit/Cancel -> Release`) to prevent async streaming overshoot; stagger throttled ticks by `stableKey % interval`; smooth pressure with EWMA + asymmetric hysteresis (step down fast, recover slowly). |
+| **O3DE / CryEngine** | Separate IO bandwidth, GPU upload, and resident VRAM pools; explicit pool pressure and deferral metrics; per-category CVar overrides. | Keep the 4 budget dimensions (`CAPACITY`, `PER_FRAME_RATE`, `CONCURRENCY`, `TIME_SLICE`) distinct so IO stalls, CPU spikes, and VRAM pressure are diagnosed and mitigated independently. |
 
 ## Goals / Non-Goals
 
 **Goals:**
-- Provide a zero-framework-dependency `engine/core/budget` substrate usable by `Animation`, `Particle`, `Audio`, `Aurora`, `Framework`, and all plugins.
-- Support hierarchical budgets across 4 orthogonal dimensions (`Capacity`, `PerFrameRate`, `Concurrency`, `TimeSlice`) with two-phase async reservation.
-- Support **VRAM Soft Borrow & Pressure Reclaim** so flexible pools (`gpu.vram.textures`, `gpu.vram.geometry`) can utilize idle VRAM headroom and return it via staged degradation (texture mip downgrade → mesh LOD bias → eviction → emergency shed) when sibling pools or hardware VRAM enter pressure.
-- Provide reusable **Significance**, **Hysteresis**, **Eviction**, and **Staggered Rate + Node-Shedding Detail** planners so Animation, Particle, Texture, and Audio share battle-tested policy primitives without duplicating boilerplate.
-- Provide a Framework `BudgetCoordinator` with reflected `BudgetProfile` presets, single-owner `budget.*` CVars, and closed-loop VRAM/CPU/Thermal pressure directives.
+- Provide a zero-framework-dependency, domain-agnostic `engine/core/budget` substrate usable by `Animation`, `Particle`, `Audio`, `Aurora`, `Framework`, and all plugins.
+- Keep `Core` and `Framework` free of concrete subsystem pool names, domain configs, and domain-specific directives: `Core`/`Framework` own only the 7 physical/platform roots, and subsystems dynamically register/unregister their own child pools with weights and reclaim priorities.
+- Support automatic parent-to-child cap derivation (`deriveCapFromParent` + `RebalanceChildren`) so hardware VRAM updates automatically partition caps across whichever domain pools are currently loaded.
+- Support **Two-Stage Priority-Ordered Pressure Reclaim**: Stage 1 returns borrowed slack in ascending `reclaimPriority` order (e.g., textures before geometry); Stage 2 handles severe parent `HIGH`/`CRITICAL` excess (e.g., sudden hardware VRAM shrink) by reclaiming above-`guaranteedMin` allocations in priority order.
+- Provide wait-free 64-bit atomic `BudgetPressureState` reads and parallel `shared_lock` + atomic `AccumulateTimeUs` for multi-threaded worker jobs.
+- Provide reusable **Significance**, **Hysteresis**, **Eviction**, and **Staggered Rate + Generic LOD / Caller-Defined Feature-Mask** planners.
 
 **Non-Goals:**
+- Hardcoding `gpu.vram.textures`, `cpu.frame_us.animation`, `maxActiveParticles`, or `textureMipBias` inside `Core` or `Framework`.
 - Replacing domain-specific formulas (UV texel density, bone math, particle physics, audio attenuation).
 - Rewriting Texture Streaming, Animation, or Particle runtimes inside this foundational change (each migrates in its own follow-up change).
 - Building the Sandbox Budget HUD panel in this change.
@@ -38,97 +41,104 @@ Architectural constraints (`AGENTS.md`):
 ## Architecture
 
 ```
-engine/core/budget (Core.lib — zero upward dependencies)
+engine/core/budget (Core.lib — zero upward dependencies, domain-agnostic)
   ├── BudgetTypes.h          BudgetKind, BudgetPressureLevel, BudgetReclaimAction,
-  │                          BudgetLimits, BudgetSnapshot, BudgetReservation,
-  │                          BudgetQualityDirective, BudgetNames
+  │                          BudgetReservePolicy, BudgetLimits (deriveCapFromParent),
+  │                          BudgetSnapshot, BudgetReservation, BudgetPressureState,
+  │                          BudgetRootNames (7 physical/platform roots only)
   ├── BudgetRegistry.h/.cpp  Singleton<BudgetRegistry> (Environment-backed, cross-DLL)
-  │                          Hierarchical pools, two-phase Reserve/Commit/Cancel/Release,
-  │                          Soft Borrow & ComputeReclaimTarget, PerFrameRate/Concurrency/TimeSlice
+  │                          std::deque<PoolState>, RegisterPool/UnregisterPool,
+  │                          RebalanceChildren, two-phase Reserve/Commit/Cancel/Release,
+  │                          Two-stage priority-ordered ComputeReclaimTarget,
+  │                          shared_lock + atomic AccumulateTimeUs,
+  │                          wait-free 64-bit atomic Set/GetPressureState
   └── BudgetPolicy.h/.cpp    ComputeSignificance, HysteresisController<T>,
-                             PlanEvictions, PlanDetailAssignments (staggered URO + node-shedding)
+                             PlanEvictions, PlanDetailAssignments (staggered URO +
+                             generic detailLod + caller-supplied DetailFeatureProfile)
 
-engine/framework/budget (Framework.lib)
-  ├── BudgetProfile.h/.cpp   Reflected project/platform budget config + Presets (CoreReflection owner)
+engine/framework/budget (Framework.lib — physical roots & orchestration only)
+  ├── BudgetProfile.h/.cpp   Reflected platform root budget config + Presets (CoreReflection owner)
   └── BudgetCoordinator.h/.cpp Singleton<BudgetCoordinator>
-                             Init/Shutdown symmetric pool & CVar registration,
-                             Hardware VRAM/RAM partitioning,
-                             VRAM + FrameTime + AdaptivePerfManager::IThermal pressure loop
-                             -> publishes BudgetQualityDirective & pool cap adjustments
+                             Init/Shutdown symmetric 7 root pools & 5 root budget.* CVars,
+                             Name-keyed SetPoolOverride/ClearPoolOverride for domain pools,
+                             Hardware VRAM/RAM root scaling (auto-rebalances child pools),
+                             VRAM + RAM + FrameTime + AdaptivePerfManager::IThermal pressure loop
+                             -> publishes wait-free BudgetPressureState
+
+Domain Subsystems (follow-up changes — each owns its pool names, weights, CVars & feature masks):
+  ├── Aurora / TextureStreaming  registers "gpu.vram.textures" (w=0.50, prio=10, borrow=true),
+  │                              "gpu.vram.geometry" (w=0.20, prio=20, borrow=true),
+  │                              "gpu.vram.lighting", "gpu.vram.transient" under gpu.vram
+  ├── Animation                  registers "cpu.frame_us.animation" under cpu.frame_us,
+  │                              defines AnimFeatureBit & DetailFeatureProfile (IK/MotionMatching/etc.)
+  ├── Particle                   registers "gpu.vram.particles", "cpu.frame_us.particle",
+  │                              "count.particles.active", defines ParticleFeatureProfile
+  └── Audio / Physics / Nav / ... registers own child pools under cpu.ram / cpu.frame_us / count.*
 ```
 
 ## Decisions
 
-### D1: Split pure budget substrate (`Core`) from orchestration/policy (`Framework`)
-`Animation`, `Particle`, `Audio`, and `Aurora.Core.Static` link `Core` only. Putting `BudgetRegistry`, two-phase reservations, and policy primitives in `engine/core/budget` lets every core subsystem participate directly without violating `AGENTS.md` layering. Reflection (`BudgetProfile`), CVars, platform presets, and `AdaptivePerfManager` wiring live in `engine/framework/budget`.
+### D1: Strict domain decoupling — physical roots in Core/Framework, domain pools in domain modules
+`Core` and `Framework` must not become a monolith of every subsystem's budget names, weights, or quality knobs:
+- `BudgetRootNames` in `Core` defines **only** the 7 physical/platform roots (`GPU_VRAM`, `CPU_RAM`, `CPU_FRAME_US`, `IO_READ_BYTES_PER_FRAME`, `IO_CONCURRENT_READS`, `GPU_UPLOAD_BYTES`, `GPU_UPLOAD_CREATES`).
+- `BudgetCoordinator` creates and manages **only** those 7 root pools and 5 root `budget.*` CVars (`budget.vram.overrideMiB`, `budget.ram.capMiB`, `budget.frame.targetMs`, `budget.io.readMiBPerFrame`, `budget.gpu.uploadMiBPerFrame`).
+- Each domain subsystem defines its own pool name constants, registers its child pool(s) under the corresponding root handle (`BudgetCoordinator::GetVramRootPool()`, etc.) during its own module `Init`, and calls `BudgetRegistry::UnregisterPool` during `Shutdown`.
+- When a child sets `BudgetLimits::deriveCapFromParent = true` with a relative `weight`, `BudgetRegistry::RebalanceChildren` automatically computes its `hardCap`/`softCap` whenever siblings register/unregister or whenever `BudgetCoordinator::UpdateHardwareMemory` updates the parent root cap.
+- `BudgetCoordinator::SetPoolOverride(poolName, limits)` / `ClearPoolOverride(poolName)` allows project configs or tests to override any domain pool by name before or after the domain registers it, without coupling `Framework` to domain types.
 
-### D2: Four orthogonal dimensions with two-phase `Capacity` reservations
+### D2: Four orthogonal dimensions with two-phase `CAPACITY` reservations
 A single byte counter cannot separate IO latency from VRAM residency or CPU frame spikes. `BudgetKind` distinguishes:
 - `CAPACITY`: tracks both `used` (resident) and `reserved` (in-flight async reads/uploads). Admission checks `used + reserved + amount`, eliminating the cross-frame overshoot bug in Texture Streaming and matching upgrade peak memory (`fallback + full`). `ScopedBudgetReservation` guarantees RAII cancel on early return.
 - `PER_FRAME_RATE`: resets on `BeginFrame()` (IO read bytes/frame, GPU upload bytes/frame, creates/frame, tile applies/frame).
 - `CONCURRENCY`: bounded in-flight slots (async streaming reads, path queries, shape preps).
-- `TIME_SLICE`: microsecond CPU/GPU frame budget with EWMA smoothing (`ReportTimeUs`).
+- `TIME_SLICE`: microsecond CPU/GPU frame budget with EWMA smoothing (`ReportTimeUs` or parallel `AccumulateTimeUs`).
 
-### D3: Hierarchical VRAM Soft Borrow & Staged Pressure Reclaim
-Root pool `gpu.vram` is derived by `BudgetCoordinator` from hardware `DeviceMemoryInfo` (with UMA vs discrete fraction and platform fallback) and partitioned by `BudgetProfile` weights across:
-- `gpu.vram.textures` (`canBorrowSlack = true`, `reclaimPriority = 10` — yields borrowed slack first)
-- `gpu.vram.geometry` (`canBorrowSlack = true`, `reclaimPriority = 20` — yields only after texture slack is exhausted)
-- `gpu.vram.lighting` (`reclaimPriority = 30`, GI probes / env LUTs / shadows)
-- `gpu.vram.particles` (`reclaimPriority = 40`, future GPU particle pools)
-- `gpu.vram.transient` (`reclaimPriority = 50`, render targets / framegraph transient heaps)
+### D3: Hierarchical Soft Borrow & Two-Stage Priority-Ordered Pressure Reclaim
+When a child `CAPACITY` pool has `canBorrowSlack = true` and its parent pool has a finite `hardCap`, `TryReserve` may exceed the child's `hardCap` up to the parent's available headroom, recording `borrowedSlack`. When sibling pools claim their guaranteed share or hardware `availableBytes` shrinks:
+1. `BudgetRegistry::ComputeReclaimTarget(poolId)` computes `parentNeed = max(parentCommitted - parentSoft, parentCommitted + siblingShortfall - parentHard)` and sorts active sibling pools in ascending `reclaimPriority` order (lower reclaims first, e.g. `textures` `10` before `geometry` `20`):
+   - **Stage 1 (Borrowed Slack)**: greedily reclaims `borrowedSlack` in priority order so higher-priority pools (e.g., `geometry` Mesh LOD) are not forced to degrade while lower-priority pools (e.g., `textures`) still hold returnable slack.
+   - **Stage 2 (Severe Hardware Shrink / Emergency Excess)**: if `remainingNeed > 0` and the parent is in `HIGH` or `CRITICAL` pressure (e.g., sudden VRAM shrink from background GPU workload when slack is already exhausted), distributes the remaining excess across children above their `guaranteedMin` in ascending `reclaimPriority` order.
+2. `ComputeReclaimTarget` returns `{reclaimBytes, BudgetReclaimAction}` (`NONE`, `TRIM_SLACK`, `STEP_DOWN_QUALITY`, `EVICT_UNNEEDED`, `EMERGENCY_SHED`).
+3. `BudgetCoordinator` publishes domain-agnostic `BudgetPressureState` (`vramPressure`, `ramPressure`, `cpuPressure`, `gpuPressure`, `thermalPressure`, `overallPressure`, `vramReclaimAction`, `forcedMinDetailTier`, `vramScale`, `ramScale`, `computeScale`). Each subsystem interprets these signals locally (e.g., Aurora translates `vramPressure` + `ComputeReclaimTarget` into `textureMipBias` / `meshLodBias` / GI scale; Particle translates `computeScale` into spawn rate; Animation passes `computeScale` and `forcedMinDetailTier` into `PlanDetailAssignments`).
 
-When `gpu.vram` has idle headroom, a pool with `canBorrowSlack = true` may exceed its own `hardCap` up to parent headroom, recording `borrowedSlack`. When another sibling claims its guaranteed share or hardware `availableBytes` shrinks:
-1. `BudgetRegistry::ComputeReclaimTarget(poolId)` greedily allocates `parentNeed` across borrowing buckets in ascending `reclaimPriority` order (`textures` before `geometry`), so `geometry` (Mesh LOD) is not forced to degrade while `textures` still holds returnable slack, and reports exact `reclaimBytes` plus a staged `BudgetReclaimAction`:
-   - `TRIM_SLACK`: return borrowed headroom without visible quality loss (evict unneeded/offscreen caches).
-   - `STEP_DOWN_QUALITY`: raise `textureMipBias` (step textures from `FULL` → `FALLBACK`/coarser mip) and `meshLodBias` (force coarser mesh LODs, reducing active geometry/skinning pressure).
-   - `EVICT_UNNEEDED`: aggressively reclaim LRU unpinned resources regardless of soft hysteresis margins.
-   - `EMERGENCY_SHED`: drop optional lighting/GI/particle caches and clamp `textureMipBias` / `meshLodBias` harder to prevent OOM/device loss.
-2. `BudgetCoordinator` maps VRAM + GPU + CPU + Thermal pressure into `BudgetQualityDirective`, giving Aurora (`LodGroup` / `PreparedScene` / `TextureStreamingPolicy` / `SceneGi` / `SceneEnvironment`) and Particle/Animation one coherent set of degradation knobs.
-
-### D4: Reusable Significance, Hysteresis, Eviction, and Staggered Detail/Node-Shedding Planners
+### D4: Reusable Significance, Hysteresis, Eviction, and Generic Detail-Throttling Planners
 - **`ComputeSignificance`**: combines `SignificanceClass` (`CRITICAL`, `HERO`, `GAMEPLAY`, `AMBIENT`, `BACKGROUND`) with `screenCoverage`, `distance`, `visible`, and `userWeight` into a deterministic `[0, 1]` score with non-overlapping priority bands so `CRITICAL`/`HERO` assets and VFX are never starved by ambient clutter.
 - **`HysteresisController<LevelT>`**: templated value state machine enforcing immediate upgrades, `downgradeFrames` delay, `unloadFrames` delay, and `minResidentFrames` age protection.
 - **`PlanEvictions`**: pure deterministic victim selector respecting `pinned`, `alwaysResident`, and `minResidentFrames`, prioritizing `unneeded` over `overQuality`, then lowest priority, oldest `lastUsedFrame`, and largest `reclaimBytes`.
-- **`PlanDetailAssignments`** (industry-aligned Animation & VFX CPU budgeting):
+- **`PlanDetailAssignments`** (domain-agnostic CPU detail & URO planner):
   - Ranks instances by `significance` (never actor insertion order).
-  - Assigns each instance a `DetailTier` (`FULL`, `REDUCED`, `MINIMAL`, `FROZEN`) and staggered `tickInterval` (`1`, `2`, `4`, `0`) with phase `stableKey % tickInterval` so throttled evaluations spread evenly across frames instead of spiking together.
-  - Emits an `enabledFeatureMask` (`DetailFeatureBit` bitmask) and `boneLodLevel` (`0` full skeleton → `1` drop fingers/facial → `2` core silhouette → `3` frozen) directly supporting **selective node/module & bone-LOD shedding**:
-    - For **Animation** (mapping directly onto `AnimationPlan` / `AnimFrameState::opEnabled` and `AnimationBoneMask`):
-      - `FULL`: `tickInterval = 1`, `boneLodLevel = 0`, all nodes active (`PRIMARY | SECONDARY_LAYERS | ADDITIVE_BLENDS | CONSTRAINTS_IK | MOTION_MATCHING | SECONDARY_PHYSICS | FINE_DETAIL`).
-      - `REDUCED`: `tickInterval = 2` (with `interpolateSkipped = true` for `HERO`/`GAMEPLAY`), `boneLodLevel = 1`, sheds `FINE_DETAIL` and `SECONDARY_PHYSICS`, and sheds `MOTION_MATCHING` for `GAMEPLAY`/`AMBIENT` (keeping `MOTION_MATCHING` on `CRITICAL`/`HERO`).
-      - `MINIMAL`: `tickInterval = 4` (`interpolateSkipped = false`), `boneLodLevel = 2`, evaluates `PRIMARY` locomotion only — `AnimFrameState::DisableOps` skips all `AdditiveBlend` / secondary `Layer` / `CONSTRAINTS_IK` / `MOTION_MATCHING` ops without rebuilding the compiled `AnimationPlan`.
-      - `FROZEN`: `tickInterval = 0`, `boneLodLevel = 3` (offscreen or beyond cull distance), skips pose evaluation entirely while keeping clock/root-motion advancement when flagged.
-    - **Editor Preview Exemption**: instances with `exemptFromThrottling = true` (e.g., Sandbox character/material/particle preview viewports) always stay `FULL` / `60Hz` / `boneLodLevel = 0` without consuming main-scene CPU/count budgets; VRAM/RAM allocations using `BudgetReservePolicy::EXEMPT` are never blocked while still truthfully accounting real hardware memory.
-    - For **Particle / VFX**:
-      - `FULL`: full spawn rate, collisions, lights, trails, sub-emitters.
-      - `REDUCED`: drops optional lights & secondary collision/sub-emitter modules and scales `rateScale`.
-      - `MINIMAL`: core billboard/mesh simulation only at reduced rate.
-      - `FROZEN`: paused/culled.
+  - Assigns each instance a `DetailTier` (`FULL`, `REDUCED`, `MINIMAL`, `FROZEN`), staggered `tickInterval` (`1`, `2`, `4`, `0`) with phase `stableKey % tickInterval`, generic `detailLod` (`0`..`3`), and an `enabledFeatureMask` resolved from a **caller-supplied `DetailFeatureProfile`** (`defaultMasks` and `highPriorityMasks` indexed by `DetailTier`).
+  - **Domain usage examples** (owned by their respective subsystems, not `Core`):
+    - *Animation* defines its own bitmask (`PRIMARY | SECONDARY_LAYERS | ADDITIVE_BLENDS | CONSTRAINTS_IK | MOTION_MATCHING | SECONDARY_PHYSICS | FINE_DETAIL`), configures `highPriorityMasks` so `CRITICAL`/`HERO` retain `MOTION_MATCHING` in `REDUCED` while `GAMEPLAY`/`AMBIENT` shed it, and maps `detailLod` onto `AnimationBoneMask` and `enabledFeatureMask` onto `AnimationPlan` / `AnimFrameState::opEnabled`.
+    - *Particle* defines its own module mask (`CORE_SIM | TRAILS | COLLISIONS | LIGHTS | SUB_EMITTERS`) and maps `detailLod` onto emitter LOD levels.
+  - **Editor Preview Exemption**: instances with `exemptFromThrottling = true` (e.g., Sandbox preview viewports) always stay `FULL` / `tickInterval = 1` / `detailLod = 0` without consuming scene CPU/count budgets; VRAM/RAM allocations using `BudgetReservePolicy::EXEMPT` are never blocked while still truthfully accounting real hardware memory.
 
 ### D5: Single-Owner Reflection and Symmetric CVar Ownership
 - `BudgetProfile::Reflect(SerializationContext *)` is called once from `CoreReflection(SerializationContext *)` (no static-bool or `once_flag` guards).
-- `BudgetCoordinator` owns its `CVar<T>` instances as members created in `Init()` and destroyed in `Shutdown()` (never file-scope globals in a static library), preventing duplicate registration across DLLs.
+- `BudgetCoordinator` owns its 5 root `CVar<T>` instances as members created in `Init()` and destroyed outside `mutex_` in `Shutdown()` (never file-scope globals in a static library), preventing duplicate registration across DLLs and lock-order inversion with `CommandRegistry`.
 
 ### D6: Asymmetric Hysteresis in Pressure Feedback Loop
 To prevent oscillation (e.g., dropping mip bias for 1 frame, pressure drops, restoring immediately, spiking again):
-- `BudgetCoordinator` steps pressure **up** quickly (configurable `pressureEscalateFrames`, default `3` frames, immediate on `CRITICAL`),
-- and steps pressure **down** slowly (configurable `pressureRecoverFrames`, default `45` frames).
+- `BudgetCoordinator` steps pressure **up** quickly (`pressureEscalateFrames`, default `3` frames; immediate on `CRITICAL`),
+- and steps pressure **down** slowly (`pressureRecoverFrames`, default `45` frames, one level at a time).
 
 ### D7: Process-level Multi-Threaded Safety & Concurrency
-- `BudgetRegistry` uses `std::shared_mutex` for read-mostly snapshot/query concurrency and a lock-free seqlock (`directiveSeq_`) for `GetDirective()` so high-frequency worker threads (Animation/Particle parallel jobs, Streaming IO workers, Render coordinator) never block on mutexes.
+- `BudgetRegistry` stores pools in `std::deque<PoolState>` so element addresses remain stable across dynamic registrations.
+- `accumulatedUs`, `evictions`, and `deferrals` are `std::atomic<uint64_t>`, allowing `AccumulateTimeUs`, `RecordEviction`, and `RecordDeferral` to execute concurrently under `std::shared_lock` + `fetch_add` without write-lock serialization across worker jobs.
+- `BudgetPressureState` is bit-packed into a **single 64-bit `std::atomic<uint64_t>`** (47 bits: 6×2-bit pressure levels, 3-bit reclaim action, 2-bit `forcedMinDetailTier`, 3×10-bit quantized `[0.0, 1.0]` scales), giving truly wait-free, lock-free, zero-spin, TSan-clean `GetPressureState()` / `SetPressureState()` reads and writes.
 - `BudgetReservation` carries a monotonic `epoch` so stale worker tokens spanning a reset/shutdown become safe no-ops on `Commit`/`Cancel`.
-- `TIME_SLICE` pools support `AccumulateTimeUs(id, deltaUs)` for parallel worker fan-outs (flushed and EWMA-smoothed on `BeginFrame()`).
-- `BudgetCoordinator` guards its mutable state with `std::mutex`, tracks CVar updates via `std::atomic<bool>`, and destroys owned CVars outside the lock in `Shutdown()` to prevent lock-order inversion with `CommandRegistry`.
+- `UnregisterPool` marks slots inactive (tombstone) rather than shifting indices, preserving all existing `BudgetPoolId` handles while detaching children, releasing residual `used`/`reserved` from ancestors, and rebalancing remaining siblings.
 
 ## Risks / Trade-offs
 
-- [Mutex contention on `BudgetRegistry` hot paths] -> Per-frame subsystems should read cached `BudgetSnapshot` / `BudgetQualityDirective` once per frame and batch-report totals (`TryConsume`/`ReportTimeUs`) rather than locking per particle or per bone.
-- [Soft Borrow oscillation between Texture Streaming and TransientPool] -> Protect sibling `guaranteedMin`, smooth pressure with EWMA, and use asymmetric hysteresis (`3` frames escalate / `45` frames recover).
-- [Over-aggressive Animation node shedding causing visual pops on gameplay characters] -> `CRITICAL` and `HERO` classes are clamped to `minDetailTier = FULL` / `REDUCED` via `DetailInstanceInput::maxAllowedDegradation`, ensuring player and boss rigs keep IK and full rate.
+- [Dynamic registration order of domain pools] -> `RebalanceChildren` runs automatically on every child `RegisterPool`, `UnregisterPool`, and parent `SetLimits`, and `BudgetCoordinator::SetPoolOverride` caches overrides by pool name so startup order between `BudgetCoordinator::Init` and domain modules does not matter.
+- [Mutex contention on `BudgetRegistry` hot paths] -> Per-frame subsystems read wait-free `GetPressureState()` and `BudgetSnapshot` once per frame, accumulate parallel worker timings via `shared_lock` + atomic `AccumulateTimeUs`, and batch-report capacity changes rather than locking per particle or per bone.
+- [Soft Borrow oscillation between sibling VRAM pools] -> Protect sibling `guaranteedMin`, smooth pressure with EWMA, and use asymmetric hysteresis (`3` frames escalate / `45` frames recover).
+- [Over-aggressive detail shedding on gameplay characters] -> `CRITICAL` and `HERO` classes are bounded by `DetailInstanceInput::maxAllowedDegradation` and `DetailFeatureProfile::highPriorityMasks`.
 
 ## Migration Plan
 
 1. Land `add-engine-budget-core` (`Core` + `Framework` + tests) on `feat/engine-budget-core` with zero regressions to existing modules.
-2. Rebase/apply `feat/texture-streaming` onto the budget core, fix the 8 reviewed bugs, and migrate Texture Streaming / `FrameTransientPool` / `ResourceUploader` / `SceneAssetSource` to `BudgetRegistry` + `BudgetCoordinator`.
-3. Migrate `ParticleSystem` (significance + count/time budgets + module shedding) and `AnimationWorldHost` + `AnimationPlan` (staggered URO + `opEnabled` node shedding + `cpu.frame_us.animation`).
+2. Restore the cleanly merged Texture Streaming change onto the budget core, fix the 8 reviewed bugs, and register Aurora's domain pools (`gpu.vram.textures`, `gpu.vram.geometry`, `gpu.vram.lighting`, `gpu.vram.transient`) under `BudgetCoordinator::GetVramRootPool()`.
+3. Migrate `ParticleSystem` (register `gpu.vram.particles`, `cpu.frame_us.particle`, `count.particles.active`, plus significance + module shedding) and `AnimationWorldHost` + `AnimationPlan` (register `cpu.frame_us.animation` + staggered URO + `opEnabled` node shedding + `AnimationBoneMask`).
 4. Adopt in Audio, Navigation, Terrain, Vegetation, Physics, and add a unified Sandbox Budget & Pressure panel.

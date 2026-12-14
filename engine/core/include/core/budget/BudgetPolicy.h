@@ -1,12 +1,13 @@
 //
 // Reusable, domain-agnostic budgeting primitives:
 // significance ranking, hysteresis state machine, LRU eviction planner,
-// and staggered update-rate / node-shedding / bone-LOD detail planner.
+// and staggered update-rate / LOD / feature-mask detail planner.
 //
 
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -125,7 +126,7 @@ namespace sky {
                                       uint32_t                           minResidentFrames,
                                       std::span<const EvictionCandidate> candidates);
 
-    // Ordered finest to coarsest detail tier (shared across Animation, Particle, AI, etc.).
+    // Ordered finest to coarsest generic detail tier (shared across Animation, Particle, AI, etc.).
     enum class DetailTier : uint8_t {
         FULL = 0,
         REDUCED,
@@ -134,17 +135,13 @@ namespace sky {
         END
     };
 
-    // Generic optional feature/node bitmask driven by DetailTier (maps to AnimFrameState::opEnabled or Particle modules).
-    namespace DetailFeatureBit {
-        inline constexpr uint32_t PRIMARY           = 1u << 0; // Base locomotion / core particle simulation
-        inline constexpr uint32_t SECONDARY_LAYERS  = 1u << 1; // Upper-body layers / trails & sub-emitters
-        inline constexpr uint32_t ADDITIVE_BLENDS   = 1u << 2; // Additive pose overlays / secondary noise
-        inline constexpr uint32_t CONSTRAINTS_IK    = 1u << 3; // Foot/hand IK / world collisions
-        inline constexpr uint32_t MOTION_MATCHING   = 1u << 4; // Motion matching pose search (falls back to clip/state machine when shed)
-        inline constexpr uint32_t SECONDARY_PHYSICS = 1u << 5; // Cloth/hair/jiggle bones / particle lights
-        inline constexpr uint32_t FINE_DETAIL       = 1u << 6; // Facial/finger bones / high-detail decals
-        inline constexpr uint32_t ALL               = 0x7Fu;
-    } // namespace DetailFeatureBit
+    inline constexpr size_t DETAIL_TIER_COUNT = static_cast<size_t>(DetailTier::END);
+
+    // Caller-defined domain feature bitmasks per DetailTier (e.g. Animation op/IK/MotionMatching bits or Particle module bits).
+    struct DetailFeatureProfile {
+        std::array<uint32_t, DETAIL_TIER_COUNT> defaultMasks      = {0xFFFFFFFFu, 0x0Fu, 0x01u, 0x00u};
+        std::array<uint32_t, DETAIL_TIER_COUNT> highPriorityMasks = {0xFFFFFFFFu, 0x1Fu, 0x03u, 0x00u};
+    };
 
     struct DetailInstanceInput {
         uint64_t          stableKey             = 0; // Used for deterministic phase staggering across frames
@@ -160,28 +157,31 @@ namespace sky {
     struct DetailAssignment {
         uint64_t   stableKey          = 0;
         DetailTier tier               = DetailTier::FULL;
-        uint8_t    tickInterval       = 1;    // 1 = every frame, 2 = half-rate, 4 = quarter-rate, 0 = frozen
-        uint8_t    tickPhase          = 0;    // [0, tickInterval - 1]
-        uint8_t    boneLodLevel       = 0;    // 0 = full skeleton, 1 = drop fingers/facial, 2 = core silhouette, 3 = frozen
-        bool       shouldTickNow      = true; // True on frames matching staggered phase
+        uint8_t    tickInterval       = 1;           // 1 = every frame, 2 = half-rate, 4 = quarter-rate, 0 = frozen
+        uint8_t    tickPhase          = 0;           // [0, tickInterval - 1]
+        uint8_t    detailLod          = 0;           // Generic 0..3 LOD index (domains map to boneLodLevel, particle LOD, etc.)
+        bool       shouldTickNow      = true;        // True on frames matching staggered phase
         bool       interpolateSkipped = false;
         bool       advanceClockOnly   = false;
-        uint32_t   enabledFeatureMask = DetailFeatureBit::ALL;
+        uint32_t   enabledFeatureMask = 0xFFFFFFFFu; // Domain-defined feature bitmask from DetailFeatureProfile
     };
 
     struct DetailBudgetPlanParams {
-        uint64_t frameIndex       = 0;
-        uint64_t cpuBudgetUs      = 2000;
-        uint32_t maxFullRateCount = 64;
-        float    throttleScale    = 1.0F; // [0.1, 1.0] from BudgetCoordinator pressure directive
-        uint8_t  forcedMinTier    = 0;    // 0 = FULL allowed; raises floor under critical pressure
+        uint64_t             frameIndex       = 0;
+        uint64_t             cpuBudgetUs      = 2000;
+        uint32_t             maxFullRateCount = 64;
+        float                throttleScale    = 1.0F; // [0.1, 1.0] from BudgetPressureState::computeScale
+        uint8_t              forcedMinTier    = 0;    // 0 = FULL allowed; raises floor under critical pressure
+        DetailFeatureProfile featureProfile;
     };
 
-    // Assigns staggered update rates, bone LOD level, and node/module shedding masks in significance order.
+    // Assigns staggered update rates, generic detailLod, and caller-defined feature masks in significance order.
     std::vector<DetailAssignment> PlanDetailAssignments(const DetailBudgetPlanParams         &params,
                                                         std::span<const DetailInstanceInput>  instances);
 
-    uint32_t DefaultFeatureMaskForTier(DetailTier tier, SignificanceClass priorityClass = SignificanceClass::GAMEPLAY) noexcept;
-    uint8_t  DefaultBoneLodForTier(DetailTier tier) noexcept;
+    uint32_t ResolveFeatureMask(const DetailFeatureProfile &profile,
+                                DetailTier                  tier,
+                                SignificanceClass           priorityClass = SignificanceClass::GAMEPLAY) noexcept;
+    uint8_t  DefaultDetailLodForTier(DetailTier tier) noexcept;
 
 } // namespace sky

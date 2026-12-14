@@ -1,5 +1,6 @@
 //
-// Cross-DLL process-wide hierarchical budget registry (thread-safe; lock-free directive reads).
+// Cross-DLL process-wide hierarchical budget registry.
+// Domain modules register/unregister their own child pools under physical roots.
 //
 
 #pragma once
@@ -9,6 +10,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <optional>
 #include <shared_mutex>
 #include <string>
@@ -24,8 +26,13 @@ namespace sky {
                                   BudgetKind          kind,
                                   const BudgetLimits &limits,
                                   BudgetPoolId        parentId = INVALID_BUDGET_POOL);
+        // Symmetric teardown for module/plugin unload; releases residual accounting and rebalances siblings.
+        bool         UnregisterPool(BudgetPoolId id);
         BudgetPoolId FindPool(std::string_view name) const;
         bool         SetLimits(BudgetPoolId id, const BudgetLimits &limits);
+
+        // Recomputes hardCap/softCap of children marked deriveCapFromParent using parent's current hardCap and weights.
+        void RebalanceChildren(BudgetPoolId parentId);
 
         // Two-phase CAPACITY accounting: safe across IO/render/main threads.
         BudgetReservation TryReserve(BudgetPoolId        id,
@@ -40,7 +47,7 @@ namespace sky {
         bool TryAcquire(BudgetPoolId id, uint64_t count = 1);
         void Release(BudgetPoolId id, uint64_t amount);
 
-        // TIME_SLICE reporting: ReportTimeUs sets whole-frame total; AccumulateTimeUs sums parallel worker jobs.
+        // TIME_SLICE reporting: ReportTimeUs sets whole-frame total; AccumulateTimeUs sums parallel worker jobs under shared lock.
         void ReportTimeUs(BudgetPoolId id, uint64_t elapsedUs);
         void AccumulateTimeUs(BudgetPoolId id, uint64_t deltaUs);
 
@@ -55,36 +62,38 @@ namespace sky {
         std::optional<BudgetSnapshot> GetSnapshot(std::string_view name) const;
         std::vector<BudgetSnapshot>   GetAllSnapshots() const;
 
-        // Lock-free seqlock read for high-frequency worker threads.
-        void                   SetDirective(const BudgetQualityDirective &directive);
-        BudgetQualityDirective GetDirective() const noexcept;
+        // Wait-free, lock-free single-atomic read/write for worker threads.
+        void                SetPressureState(const BudgetPressureState &state) noexcept;
+        BudgetPressureState GetPressureState() const noexcept;
 
         void ResetForTesting();
 
     private:
         friend class Singleton<BudgetRegistry>;
-        BudgetRegistry() = default;
+        BudgetRegistry();
 
         struct PoolState {
-            BudgetPoolId              id            = INVALID_BUDGET_POOL;
-            BudgetPoolId              parentId      = INVALID_BUDGET_POOL;
+            BudgetPoolId              id                  = INVALID_BUDGET_POOL;
+            BudgetPoolId              parentId            = INVALID_BUDGET_POOL;
+            bool                      active              = false;
             std::string               name;
-            BudgetKind                kind          = BudgetKind::CAPACITY;
+            BudgetKind                kind                = BudgetKind::CAPACITY;
             BudgetLimits              limits;
-            uint64_t                  used          = 0;
-            uint64_t                  reserved      = 0;
-            uint64_t                  accumulatedUs = 0; // Parallel worker time accumulated during current frame.
-            uint64_t                  borrowedSlack = 0;
-            uint64_t                  peak          = 0;
-            uint64_t                  evictions     = 0;
-            uint64_t                  deferrals     = 0;
-            float                     ewmaPressure  = 0.0F;
-            BudgetPressureLevel       level         = BudgetPressureLevel::NOMINAL;
+            uint64_t                  used                = 0;
+            uint64_t                  reserved            = 0;
+            std::atomic<uint64_t>     accumulatedUs{0}; // Parallel worker time accumulated under shared_lock.
+            uint64_t                  borrowedSlack       = 0;
+            uint64_t                  peak                = 0;
+            std::atomic<uint64_t>     evictions{0};
+            std::atomic<uint64_t>     deferrals{0};
+            float                     ewmaPressure        = 0.0F;
+            BudgetPressureLevel       level               = BudgetPressureLevel::NOMINAL;
             std::vector<BudgetPoolId> children;
         };
 
         bool                ValidIdLocked(BudgetPoolId id) const noexcept;
         void                UpdatePoolMetricsLocked(PoolState &pool, bool smoothEwma);
+        void                RebalanceChildrenLocked(BudgetPoolId parentId);
         void                PropagateReserveLocked(BudgetPoolId id, uint64_t amount);
         void                PropagateCancelLocked(BudgetPoolId id, uint64_t amount);
         void                PropagateReleaseLocked(BudgetPoolId id, uint64_t amount);
@@ -92,12 +101,11 @@ namespace sky {
         BudgetReclaimTarget ComputeReclaimTargetLocked(const PoolState &pool) const;
 
         mutable std::shared_mutex                     mutex_;
-        std::vector<PoolState>                        pools_;
+        // deque keeps element addresses stable across registrations so atomics can be touched under shared_lock.
+        std::deque<PoolState>                         pools_;
         std::unordered_map<std::string, BudgetPoolId> nameIndex_;
         uint64_t                                      epoch_ = 1;
-
-        mutable std::atomic<uint64_t> directiveSeq_{0};
-        BudgetQualityDirective        directive_;
+        std::atomic<uint64_t>                         packedPressure_{0};
     };
 
     // RAII guard for two-phase reservations; cancels automatically unless committed.

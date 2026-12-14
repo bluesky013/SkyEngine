@@ -122,30 +122,14 @@ namespace sky {
         return result;
     }
 
-    uint32_t DefaultFeatureMaskForTier(DetailTier tier, SignificanceClass priorityClass) noexcept
+    uint32_t ResolveFeatureMask(const DetailFeatureProfile &profile, DetailTier tier, SignificanceClass priorityClass) noexcept
     {
-        switch (tier) {
-        case DetailTier::FULL:
-            return DetailFeatureBit::ALL;
-        case DetailTier::REDUCED: {
-            uint32_t mask = DetailFeatureBit::PRIMARY | DetailFeatureBit::SECONDARY_LAYERS | DetailFeatureBit::ADDITIVE_BLENDS |
-                            DetailFeatureBit::CONSTRAINTS_IK;
-            if (priorityClass == SignificanceClass::CRITICAL || priorityClass == SignificanceClass::HERO) {
-                mask |= DetailFeatureBit::MOTION_MATCHING;
-            }
-            return mask;
-        }
-        case DetailTier::MINIMAL:
-            return DetailFeatureBit::PRIMARY;
-        case DetailTier::FROZEN:
-            return 0u;
-        case DetailTier::END:
-            break;
-        }
-        return 0u;
+        const size_t idx = tier < DetailTier::END ? static_cast<size_t>(tier) : (DETAIL_TIER_COUNT - 1u);
+        const bool   highPrio = priorityClass == SignificanceClass::CRITICAL || priorityClass == SignificanceClass::HERO;
+        return highPrio ? profile.highPriorityMasks[idx] : profile.defaultMasks[idx];
     }
 
-    uint8_t DefaultBoneLodForTier(DetailTier tier) noexcept
+    uint8_t DefaultDetailLodForTier(DetailTier tier) noexcept
     {
         switch (tier) {
         case DetailTier::FULL:    return 0u;
@@ -194,11 +178,11 @@ namespace sky {
                 assign.tier               = DetailTier::FULL;
                 assign.tickInterval       = 1u;
                 assign.tickPhase          = 0u;
-                assign.boneLodLevel       = 0u;
+                assign.detailLod          = 0u;
                 assign.shouldTickNow      = true;
                 assign.interpolateSkipped = false;
                 assign.advanceClockOnly   = false;
-                assign.enabledFeatureMask = DetailFeatureBit::ALL;
+                assign.enabledFeatureMask = ResolveFeatureMask(params.featureProfile, DetailTier::FULL, in.priorityClass);
                 out[idx]                  = assign;
                 continue;
             }
@@ -239,8 +223,8 @@ namespace sky {
             assign.stableKey          = in.stableKey;
             assign.tier               = tier;
             assign.tickInterval       = IntervalForTier(tier);
-            assign.boneLodLevel       = DefaultBoneLodForTier(tier);
-            assign.enabledFeatureMask = DefaultFeatureMaskForTier(tier, in.priorityClass);
+            assign.detailLod          = DefaultDetailLodForTier(tier);
+            assign.enabledFeatureMask = ResolveFeatureMask(params.featureProfile, tier, in.priorityClass);
             if (assign.tickInterval == 0u) {
                 assign.tickPhase          = 0u;
                 assign.shouldTickNow      = false;
