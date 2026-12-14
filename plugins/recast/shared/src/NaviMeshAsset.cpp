@@ -41,7 +41,7 @@ namespace sky::ai {
 
         bool ValidMode(NaviMeshExportMode mode)
         {
-            return mode == NaviMeshExportMode::Tiled || mode == NaviMeshExportMode::Full;
+            return static_cast<uint32_t>(mode) < static_cast<uint32_t>(NaviMeshExportMode::END);
         }
 
         bool CanSave(const NaviMeshData &data)
@@ -137,16 +137,15 @@ namespace sky::ai {
     void NaviMeshData::Load(BinaryInputArchive &archive)
     {
         NaviMeshData loaded;
-        const auto   fail = [&] {
-            archive.Invalidate();
-            *this = {};
-        };
-        archive.LoadValue(loaded.mode);
+        const auto fail = [&] { archive.Invalidate(); };
+        uint32_t modeValue = 0;
+        archive.LoadValue(modeValue);
         archive.LoadValue(loaded.params.version);
-        if (!archive.IsValid() || !ValidMode(loaded.mode) || loaded.params.version != 1) {
+        if (!archive.IsValid() || modeValue >= static_cast<uint32_t>(NaviMeshExportMode::END) || loaded.params.version != 1) {
             fail();
             return;
         }
+        loaded.mode = static_cast<NaviMeshExportMode>(modeValue);
 
         archive.LoadValue(loaded.params.agent.height);
         archive.LoadValue(loaded.params.agent.radius);

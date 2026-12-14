@@ -54,6 +54,7 @@ namespace sky {
     private:
         void ReaderLoop();
         void LogLoop();
+        void FinishLoop();
         void Fail(const char *reason);
         void DispatchFrame(const uint8_t *data, size_t size);
         void DispatchLog(const std::string &line);
@@ -71,6 +72,7 @@ namespace sky {
         std::thread       logThread;
         std::atomic<bool> running{false};
         std::atomic<bool> failed{false};
+        std::atomic<int>  activeLoops{0};
 
         std::mutex writeMutex;
         std::mutex handlerMutex;

@@ -96,19 +96,22 @@ namespace sky {
         void SetEngineFs(const NativeFileSystemPtr &fs);
         void SetWorkSpaceFs(const FileSystemPtr &fs);
 
-        const NativeFileSystemPtr &GetEngineFs() const
+        NativeFileSystemPtr GetEngineFs() const
         {
+            std::lock_guard lock(assetMutex);
             return engineFs;
         }
-        const FileSystemPtr &GetWorkSpaceFs() const
+        FileSystemPtr GetWorkSpaceFs() const
         {
+            std::lock_guard lock(assetMutex);
             return workSpaceFs;
         }
 
         // Ordered source mounts (id/display/writable); earlier mounts shadow later ones. Consumers
         // use this instead of probing filesystems or hardcoding mount names.
-        const std::vector<AssetMount> &GetMounts() const
+        std::vector<AssetMount> GetMounts() const
         {
+            std::lock_guard lock(assetMutex);
             return mountInfos;
         }
 
@@ -155,7 +158,6 @@ namespace sky {
 
         void SetBuildDependencies(const Uuid &id, const std::vector<Uuid> &dependencies);
         bool SetBuildDependencies(const AssetBuildRequest &request);
-        void SetMarkedName(const Uuid &id, const std::string &name);
         // The asset's raw cook block from its manifest entry (empty when absent).
         std::string GetCookJson(const Uuid &id) const;
         // Replace cook metadata only for an unchanged identity on its writable owning mount.
@@ -204,7 +206,7 @@ namespace sky {
         using MountedPath      = std::pair<std::string, FilePath>;
         using SourceScanResult = std::variant<std::vector<MountedPath>, FileScanError>;
         SourceScanResult    ScanSources() const;
-        FileScanReport      RegisterScannedSources(const std::vector<MountedPath> &sources, std::span<const AssetSourcePtr> cachedSources = {});
+        FileScanReport      RegisterScannedSources(const std::vector<MountedPath> &sources);
         AssetMutationResult RemoveSource(const Uuid &id, bool deleteFile);
         static Uuid         CalculateUuidByPath(const FilePath &path);
         // Legacy `(bundle, path)` UUID, reproduced via the mount -> legacy `SourceAssetBundle` role
@@ -221,10 +223,9 @@ namespace sky {
         ProductStatus PublishGeneratedCatalog(const Uuid &owner, const GeneratedAssetManifest &manifest);
         ProductStatus CheckGeneratedCatalogConflicts(const Uuid &owner, const GeneratedAssetManifest &manifest) const;
 
-        NativeFileSystemPtr                               engineFs;
-        FileSystemPtr                                     workSpaceFs;
-        FileSystemPtr                                     mountFs; // composed: workspace (writable) first, engine (read-only) second
-        std::unordered_map<uint32_t, NativeFileSystemPtr> pluginFs;
+        NativeFileSystemPtr engineFs;
+        FileSystemPtr       workSpaceFs;
+        FileSystemPtr       mountFs; // composed: workspace (writable) first, engine (read-only) second
 
         std::vector<AssetMount>    mountInfos;  // public, ordered (parallel to mountFsList)
         std::vector<FileSystemPtr> mountFsList; // resolution order

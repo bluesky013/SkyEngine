@@ -4,12 +4,16 @@
 
 #include <terrain/TerrainAsset.h>
 
+#include <core/archive/MemoryStreamArchive.h>
 #include <core/file/FileSystem.h>
 #include <framework/serialization/BinaryArchive.h>
 
 #include <gtest/gtest.h>
 
+#include <cstring>
 #include <filesystem>
+#include <limits>
+#include <vector>
 
 using namespace sky;
 using namespace sky::terrain;
@@ -135,4 +139,56 @@ TEST(TerrainAssetTest, SplatTileCountRoundsUp)
 
     meta.layerCount = 9;
     EXPECT_EQ(meta.GetSplatTileCount(), 3u);
+}
+
+TEST(TerrainAssetTest, RejectsInvalidVersionEnumAndOversizedCountsWithoutClobbering)
+{
+    const auto encode = [](const TerrainAssetData &data) {
+        OMemoryArchive      stream;
+        BinaryOutputArchive archive(stream);
+        data.Save(archive);
+        return std::vector<char>(stream.Data(), stream.Data() + stream.Size());
+    };
+
+    const auto expectRejectedPreservesValid = [](const std::vector<char> &bytes) {
+        auto               existing = BuildSampleData();
+        IMemoryArchive     stream(bytes.data(), bytes.size());
+        BinaryInputArchive archive(stream);
+        existing.Load(archive);
+        EXPECT_FALSE(archive.IsValid());
+        EXPECT_EQ(existing.tiles.size(), 1u);
+        EXPECT_EQ(existing.manifest.size(), 1u);
+    };
+
+    const auto validBytes = encode(BuildSampleData());
+
+    // Invalid version.
+    {
+        auto bad = validBytes;
+        const uint32_t badVersion = 99;
+        std::memcpy(bad.data(), &badVersion, sizeof(badVersion));
+        expectRejectedPreservesValid(bad);
+    }
+
+    // Out-of-range TerrainHeightFormat::END (at offset 4 + 4 + 4 = 12).
+    {
+        auto bad = validBytes;
+        const uint8_t badFormat = static_cast<uint8_t>(TerrainHeightFormat::END);
+        std::memcpy(bad.data() + 12, &badFormat, sizeof(badFormat));
+        expectRejectedPreservesValid(bad);
+    }
+
+    // Oversized manifest count (at offset 4 + 4 + 4 + 1 + 4 + 4 + 4 + 4 + 4 + 4 + 12 = 49).
+    {
+        auto bad = validBytes;
+        const uint32_t huge = std::numeric_limits<uint32_t>::max();
+        std::memcpy(bad.data() + 49, &huge, sizeof(huge));
+        expectRejectedPreservesValid(bad);
+    }
+
+    // Truncated stream.
+    {
+        std::vector<char> truncated(validBytes.begin(), validBytes.begin() + 20);
+        expectRejectedPreservesValid(truncated);
+    }
 }

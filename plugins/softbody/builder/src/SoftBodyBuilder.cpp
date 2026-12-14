@@ -14,6 +14,30 @@ namespace sky::softbody {
         return extension == ".softbodyrig" ? SOFT_BODY_ASSET_TYPE : std::string_view{};
     }
 
+    bool SoftBodyBuilder::CollectAdditionalInputFiles(const FileSystemPtr      &fs,
+                                                      const FilePath           &path,
+                                                      std::vector<std::string> &outAbsolutePaths) const
+    {
+        if (!fs) {
+            return true;
+        }
+        const auto file = fs->OpenFile(path);
+        std::string text;
+        if (!file || !file->ReadString(text)) {
+            return true;
+        }
+        SoftBodyRecipe recipe;
+        if (!ParseSoftBodyRecipe(text, recipe) || !recipe.source) {
+            return true;
+        }
+        auto      *database = AssetDataBase::Get();
+        const auto snapshot = database ? database->CaptureSource(recipe.source) : AssetSourceSnapshot{};
+        if (snapshot.source && snapshot.filesystem) {
+            outAbsolutePaths.push_back((snapshot.filesystem->GetPath() / snapshot.source->path).GetStr());
+        }
+        return true;
+    }
+
     void SoftBodyBuilder::Request(const AssetBuildRequest &request, AssetBuildResult &result)
     {
         result.retCode = AssetBuildRetCode::FAILED;
@@ -91,7 +115,8 @@ namespace sky::softbody {
             }
             slotCount = std::max(slotCount, primitive.materialIndex + 1);
         }
-        if (const auto status = compiler->ResolveMaterials(request.target, slotCount, recipe.settings.materialSlots, rig.binding.materialSlots);
+        const auto &bundle = request.bundle.empty() ? request.target : request.bundle;
+        if (const auto status = compiler->ResolveMaterials(bundle, slotCount, recipe.settings.materialSlots, rig.binding.materialSlots);
             !status) {
             result.error = status.message;
             return;
@@ -155,7 +180,6 @@ namespace sky::softbody {
         asset->AddDependencies(ids.skin);
         asset->AddDependencies(ids.skeleton);
         compiled.products.push_back(product);
-        const auto &bundle = request.bundle.empty() ? request.target : request.bundle;
         if (const auto status = manager->SaveProducts(compiled.products, bundle, request.publication); !status) {
             result.error = status.Describe() + "; complete recipe recook required";
             return;

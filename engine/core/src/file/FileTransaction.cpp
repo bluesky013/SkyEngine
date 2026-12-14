@@ -166,8 +166,14 @@ namespace sky {
             }
             offset += static_cast<size_t>(written);
         }
-        if (status && fsync(file) != 0) {
-            status = PosixError("flush file");
+        if (status) {
+            int flushed = 0;
+            do {
+                flushed = fsync(file);
+            } while (flushed != 0 && errno == EINTR);
+            if (flushed != 0) {
+                status = PosixError("flush file");
+            }
         }
         if (close(file) != 0 && status) {
             status = PosixError("close file");
@@ -184,6 +190,15 @@ namespace sky {
         if (const auto status = ResolvePath(fsRoot, from, source); !status) {
             return status;
         }
+        if (const auto status = CheckOwnedParents(fsRoot, source); !status) {
+            return status;
+        }
+        if (const auto status = ResolvePath(fsRoot, to, destination); !status) {
+            return status;
+        }
+        if (const auto status = CheckOwnedParents(fsRoot, destination); !status) {
+            return status;
+        }
         if (const auto status = PreparePath(fsRoot, to, destination); !status) {
             return status;
         }
@@ -194,8 +209,12 @@ namespace sky {
         return MoveFileExW(source.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) ? FileOperationStatus{}
                                                                                                                     : WinError("atomic replace");
 #elif defined(__unix__) || defined(__APPLE__)
-        // Rename is the commit point; a cross-device move fails without copying.
-        return rename(source.c_str(), destination.c_str()) == 0 ? FileOperationStatus{} : PosixError("atomic replace");
+        // Rename is the commit point; flush destination directory so the entry survives power loss.
+        if (rename(source.c_str(), destination.c_str()) != 0) {
+            return PosixError("atomic replace");
+        }
+        const auto parent = to.Parent();
+        return FlushDirectory(parent.GetStr().empty() ? FilePath(".") : parent);
 #else
         return {FileOperationError::Unsupported, "atomic replacement is unavailable"};
 #endif

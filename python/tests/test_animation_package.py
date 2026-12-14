@@ -11,9 +11,9 @@ import unittest
 import uuid
 
 if __package__:
-    from .asset_product_test_helpers import checksum, product_body, product_bytes
+    from .asset_product_test_helpers import checksum, product_body, product_bytes, product_index_bytes
 else:
-    from asset_product_test_helpers import checksum, product_body, product_bytes
+    from asset_product_test_helpers import checksum, product_body, product_bytes, product_index_bytes
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import package_project as package
@@ -35,7 +35,7 @@ def string(value):
 def envelope(kind, dependencies=()):
     return (string(kind) + struct.pack('<I', len(dependencies))
             + b''.join(binary_uuid(value) for value in dependencies)
-            + string('') + struct.pack('<IIQ', 4, 1, 0))
+            + struct.pack('<II', 4, 1))
 
 
 def write_product(bundle, value, kind, dependencies=()):
@@ -51,12 +51,12 @@ class AnimationPackageTest(unittest.TestCase):
         value = identity()
         body = envelope('AuroraImage')
         encoded = product_bytes(value, body)
-        self.assertEqual(len(encoded) - len(body), 40)
-        self.assertEqual(encoded[:8], b'SPRD\x01\x00\x00\x00')
-        self.assertEqual(encoded[8:24], binary_uuid(value))
-        self.assertEqual(struct.unpack_from('<QQ', encoded, 24), (len(body), checksum(body)))
+        self.assertEqual(len(encoded) - len(body), 64)
+        self.assertEqual(encoded[:8], b'SPRD\x02\x00\x00\x00')
+        self.assertEqual(encoded[16:32], binary_uuid(value))
+        self.assertEqual(struct.unpack_from('<QQQQ', encoded, 32), (len(body), checksum(body), 0, 0))
         self.assertEqual(product_body(encoded, value), body)
-        for offset in (4, 8, 24, 32, len(encoded) - 1):
+        for offset in (4, 16, 32, 40, len(encoded) - 1):
             corrupt = bytearray(encoded)
             corrupt[offset] ^= 1
             with self.subTest(offset=offset), self.assertRaises(ValueError):
@@ -108,7 +108,7 @@ class AnimationPackageTest(unittest.TestCase):
             bundle = project / 'products/common'
             product = write_product(bundle, mesh, 'AuroraMesh')
             write_product(bundle, world, 'World', [mesh])
-            (bundle / 'product.index').write_text(json.dumps({'path': 'collider.world', 'id': world}) + '\n', encoding='utf-8')
+            (bundle / 'product.idx').write_bytes(product_index_bytes([('collider.world', world)]))
             self.assertEqual(package.stage_bundles(project, {}, project / 'package/products'), ['common'])
             product.unlink()
             self.assertIsNone(package.stage_bundles(project, {}, project / 'package/products'))
@@ -144,19 +144,24 @@ class AnimationPackageTest(unittest.TestCase):
             self.assertNotIn('groups', report)
             for item in report['products']:
                 path = bundle / item['uuid'][:2] / (item['uuid'] + '.bin')
-                self.assertEqual(item['formatVersion'], 1)
+                self.assertEqual(item['formatVersion'], 2)
                 self.assertEqual(item['checksum'], checksum(product_body(path.read_bytes(), item['uuid'])))
                 self.assertEqual(item['bulkSize'], 0)
-            # One literal-only LZ4 block exercises the actual deployed codec module.
-            compressed = struct.pack('<II', 4, 5) + b'\x40\x01\x00\x00\x00'
-            texture_path.write_bytes(product_bytes(texture, string('AuroraImage') + struct.pack('<I', 0) + string('lz4')
-                                                  + struct.pack('<I', len(compressed)) + compressed + struct.pack('<Q', 0)))
+            # One literal-only LZ4 block exercises the actual deployed codec module (SPRD v2 header compression).
+            plain_tex_header = envelope('AuroraImage')
+            # Literal-only LZ4 block for len(plain_tex_header) bytes (< 15 -> token = len << 4; >= 15 -> 0xF0 + ext).
+            lit_len = len(plain_tex_header)
+            lz4_block = bytes([(min(lit_len, 15) << 4)]) + (bytes([lit_len - 15]) if lit_len >= 15 else b'') + plain_tex_header
+            compressed_hdr = struct.pack('<I', lit_len) + lz4_block
+            hdr_prefix = struct.pack('<IIII16sQQQQ', 0x44525053, 2, 1, 0, binary_uuid(texture),
+                                     len(compressed_hdr), checksum(compressed_hdr), 0, 0)
+            texture_path.write_bytes(hdr_prefix + compressed_hdr)
             result = run()
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             valid_texture = texture_path.read_bytes()
             for name, data in (
-                    ('unsupported-version', valid_texture[:4] + struct.pack('<I', 2) + valid_texture[8:]),
-                    ('bad-checksum', valid_texture[:32] + bytes([valid_texture[32] ^ 1]) + valid_texture[33:]),
+                    ('unsupported-version', valid_texture[:4] + struct.pack('<I', 1) + valid_texture[8:]),
+                    ('bad-checksum', valid_texture[:40] + bytes([valid_texture[40] ^ 1]) + valid_texture[41:]),
                     ('bad-body', valid_texture[:-1] + bytes([valid_texture[-1] ^ 1])),
                     ('truncated', valid_texture[:-1])):
                 with self.subTest(name=name):

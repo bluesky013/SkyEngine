@@ -30,7 +30,7 @@ namespace sky::editor {
         }
         static bool Pending(const SandboxModule &module)
         {
-            return module.projectCreation.valid();
+            return module.projectCreationThread.joinable();
         }
     };
 } // namespace sky::editor

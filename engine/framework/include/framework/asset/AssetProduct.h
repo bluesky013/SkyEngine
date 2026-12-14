@@ -10,13 +10,41 @@
 #include <vector>
 
 namespace sky {
-    inline constexpr uint32_t ASSET_PRODUCT_MAGIC        = 0x44525053;
-    inline constexpr uint32_t ASSET_PRODUCT_VERSION      = 1;
-    inline constexpr uint64_t ASSET_PRODUCT_HEADER_BYTES = 40;
+    inline constexpr uint32_t ASSET_PRODUCT_MAGIC                  = 0x44525053;
+    inline constexpr uint32_t ASSET_PRODUCT_VERSION                = 2;
+    inline constexpr uint64_t ASSET_PRODUCT_HEADER_BYTES           = 64;
+    inline constexpr uint32_t ASSET_PRODUCT_FLAG_HEADER_COMPRESSED = 1u << 0;
 
-    enum class ProductError { None, NotFound, InvalidData, Unsupported, IOError, Busy, OwnerConflict, Stale };
+    enum class ProductError : uint32_t {
+        None = 0,
+        NotFound,
+        InvalidData,
+        Unsupported,
+        IOError,
+        Busy,
+        OwnerConflict,
+        Stale,
+        END,
+    };
 
-    enum class AssetCommitState { NotCommitted, Committed, CommittedNeedsRepair, RollbackFailed };
+    enum class AssetCommitState : uint32_t {
+        NotCommitted = 0,
+        Committed,
+        CommittedNeedsRepair,
+        RollbackFailed,
+        END,
+    };
+
+    struct AssetProductInspection {
+        std::string       type;
+        std::vector<Uuid> dependencies;
+        IStreamArchivePtr payload;
+        uint32_t          formatVersion = 0;
+        uint64_t          checksum      = 0;
+        uint64_t          bulkChecksum  = 0;
+        uint64_t          bulkSize      = 0;
+        uint64_t          bulkOffset    = 0;
+    };
 
     struct AssetRecoveryIssue {
         std::string         stage;

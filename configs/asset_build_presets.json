@@ -7,7 +7,9 @@
   "presets": {
     "windows": ["common", "tex_pc"],
     "macos": ["common", "tex_pc"],
+    "linux": ["common", "tex_pc"],
     "ios": ["common", "tex_mobile"],
-    "linux": ["common", "tex_mobile"]
+    "android": ["common", "tex_mobile"],
+    "harmonyos": ["common", "tex_mobile"]
   }
 }

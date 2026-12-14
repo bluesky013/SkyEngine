@@ -229,6 +229,7 @@ namespace sky::phy {
                     pending.push_back({&(*children)[static_cast<rapidjson::SizeType>(i - 1)], &shape.children[i - 1], current.depth + 1});
                 break;
             }
+            case ShapeType::END: return Invalid("Unknown collision shape type");
             }
         }
         std::string error;
@@ -272,7 +273,7 @@ namespace sky::phy {
             pending.pop_back();
             const auto &shape = *current.shape;
             auto       &value = *current.value;
-            if (element >= source.elements.size() || element >= MAX_ELEMENTS || current.depth > 32 || shape.type > ShapeType::Compound)
+            if (element >= source.elements.size() || element >= MAX_ELEMENTS || current.depth > 32 || shape.type >= ShapeType::END)
                 return Invalid("Invalid collision element identities or depth");
             const auto id = source.elements[element++].ToString();
             value.AddMember("id", Value(id.c_str(), allocator), allocator);
@@ -309,7 +310,7 @@ namespace sky::phy {
             }
             case ShapeType::TriangleMesh: {
                 const auto &mesh = shape.meshData;
-                if (!mesh || mesh->vtxStride < sizeof(Vector3) || mesh->position.size() % mesh->vtxStride || mesh->indexType > IndexType::U32 ||
+                if (!mesh || mesh->vtxStride < sizeof(Vector3) || mesh->position.size() % mesh->vtxStride || mesh->indexType >= IndexType::END ||
                     mesh->position.size() > MAX_PHYSICS_PRODUCT_BYTES || mesh->indexRaw.size() > MAX_PHYSICS_PRODUCT_BYTES)
                     return Invalid("Collision mesh CPU geometry is invalid");
                 Value vertices(rapidjson::kArrayType), indices(rapidjson::kArrayType);
@@ -341,6 +342,7 @@ namespace sky::phy {
                     pending.push_back({&shape.children[i - 1], &value["children"][static_cast<rapidjson::SizeType>(i - 1)], current.depth + 1});
                 break;
             }
+            default: return Invalid("Unsupported collision shape type");
             }
         }
         if (element != source.elements.size())
@@ -364,8 +366,9 @@ namespace sky::phy {
             Member(document, "linearDamping") || Member(document, "angularDamping") || !Field(document, "friction", result.dynamicFriction) ||
             result.dynamicFriction < 0 || !Field(document, "restitution", result.restitution) || result.restitution < 0 || result.restitution > 1 ||
             (Member(document, "frictionCombine") && !UInt(document, "frictionCombine", frictionCombine)) ||
-            (Member(document, "restitutionCombine") && !UInt(document, "restitutionCombine", restitutionCombine)) || frictionCombine > 3 ||
-            restitutionCombine > 3)
+            (Member(document, "restitutionCombine") && !UInt(document, "restitutionCombine", restitutionCombine)) ||
+            frictionCombine >= static_cast<uint32_t>(PhysicsCombineMode::END) ||
+            restitutionCombine >= static_cast<uint32_t>(PhysicsCombineMode::END))
             return Invalid("Invalid version 1 physics material");
         result.staticFriction     = result.dynamicFriction;
         result.frictionCombine    = static_cast<PhysicsCombineMode>(frictionCombine);
@@ -377,7 +380,8 @@ namespace sky::phy {
     PhysicsStatus WritePhysicsMaterial(const PhysicsMaterialData &source, std::string &out)
     {
         if (!std::isfinite(source.dynamicFriction) || !std::isfinite(source.restitution) || source.staticFriction != source.dynamicFriction ||
-            source.linearDamping != 0 || source.angularDamping != 0)
+            source.linearDamping != 0 || source.angularDamping != 0 || source.frictionCombine >= PhysicsCombineMode::END ||
+            source.restitutionCombine >= PhysicsCombineMode::END)
             return Invalid("Material assets require one friction coefficient and body-owned damping");
         rapidjson::Document document(rapidjson::kObjectType);
         auto               &allocator = document.GetAllocator();

@@ -293,8 +293,12 @@ TEST_F(GeneratedAssetCatalogTest, FailedMoveRollsBackFileAndRetainsIdentity)
     EXPECT_EQ(source->path, FilePath("character.model"));
     EXPECT_EQ(database.FindAsset(source->uuid).Get(), source.Get());
     filesystem->fail = false;
-    EXPECT_TRUE(database.MoveAsset(source->path, "renamed.model"));
-    EXPECT_EQ(source->path, FilePath("renamed.model"));
+    const auto moved = database.MoveAsset(source->path, "renamed.model");
+    EXPECT_TRUE(moved);
+    ASSERT_NE(moved.source, nullptr);
+    EXPECT_EQ(source->path, FilePath("character.model")); // COW: pre-move handle stays immutable
+    EXPECT_EQ(moved.source->path, FilePath("renamed.model"));
+    EXPECT_EQ(database.FindAsset(source->uuid)->path, FilePath("renamed.model"));
 }
 
 TEST_F(GeneratedAssetCatalogTest, RemovalRetainsWorkerManifestUpdatesFromIndependentCache)
@@ -531,20 +535,17 @@ TEST_F(GeneratedAssetCatalogTest, FailedDestinationManifestCompensationLeavesMov
 
 TEST_F(GeneratedAssetCatalogTest, CapturedSourceFieldsAndFilesystemSurviveMutationAndRemoval)
 {
-    database.SetMarkedName(source->uuid, "original");
     const auto dependency = Uuid::Create();
     database.SetBuildDependencies(source->uuid, {dependency});
     const auto snapshot = database.CaptureSource(source->uuid);
     ASSERT_TRUE(snapshot.source);
     ASSERT_NE(snapshot.source.Get(), source.Get());
     EXPECT_TRUE(database.MoveAsset(source->path, "moved/character.model"));
-    database.SetMarkedName(source->uuid, "changed");
     database.SetBuildDependencies(source->uuid, {});
     EXPECT_TRUE(database.RemoveAsset(source->uuid));
     database.SetWorkSpaceFs({});
     EXPECT_FALSE(database.CaptureSource(source->uuid).source);
     EXPECT_EQ(snapshot.source->path, FilePath("character.model"));
-    EXPECT_EQ(snapshot.source->name, "original");
     EXPECT_EQ(snapshot.source->dependencies, std::vector<Uuid>{dependency});
     EXPECT_EQ(snapshot.filesystem.Get(), filesystem.Get());
     EXPECT_TRUE(snapshot.filesystem->FileExist("moved/character.model"));
@@ -663,7 +664,9 @@ TEST_F(GeneratedAssetCatalogTest, GeneratedIdentityCommitRejectsAnOutdatedCookIn
 
 TEST_F(GeneratedAssetCatalogTest, BusyWarmScanPreservesPublishedIdentitiesUntilWriterReleasesLock)
 {
-    ASSERT_TRUE(database.MoveAsset(source->path, "character.world"));
+    const auto moved = database.MoveAsset(source->path, "character.world");
+    ASSERT_TRUE(moved);
+    source = moved.source;
     const auto generated = Generate();
     ASSERT_EQ(generated.records.size(), descriptors.size());
     ASSERT_TRUE(database.RebuildCacheFromScan().Complete());
@@ -698,7 +701,9 @@ TEST_F(GeneratedAssetCatalogTest, BusyWarmScanPreservesPublishedIdentitiesUntilW
 
 TEST_F(GeneratedAssetCatalogTest, ConcurrentWorkerPublicationAndWarmScanPreserveGeneratedIdentities)
 {
-    ASSERT_TRUE(database.MoveAsset(source->path, "character.world"));
+    const auto moved = database.MoveAsset(source->path, "character.world");
+    ASSERT_TRUE(moved);
+    source = moved.source;
     const auto generated = Generate();
     ASSERT_EQ(generated.records.size(), descriptors.size());
     AssetDataBase worker;

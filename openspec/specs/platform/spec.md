@@ -17,24 +17,13 @@ builder modules build on Linux.
 Child-process spawn with piped stdio and lifecycle control (wait/timeout/kill) on desktop
 platforms, used by the out-of-process asset cook worker. Unsupported on mobile.
 ## Requirements
+
 ### Requirement: Linux build configuration
+Linux builds SHALL configure and build `AssetTool` as a stateless batch cook CLI (with `linux` texture preset mapped to `tex_pc` and ASTC fallback where `ispc_texcomp` is unavailable), without requiring any persistent worker protocol handshake.
 
-The build SHALL configure a Linux target: a Linux branch in the platform configuration and in the `Core` and `Framework` CMake projects, with `Core` reusing the existing Unix async backend and `Framework` compiling the shared POSIX process backend plus a Linux platform backend.
-
-#### Scenario: Configure and build the worker subset
-
-- **WHEN** the project is configured and built on Linux
-- **THEN** `Core`, `Framework`, and the `AssetTool` worker SHALL compile and link, and the worker SHALL start and complete the protocol handshake
-
-#### Scenario: Non-worker modules skipped
-
-- **WHEN** the project is configured on Linux
-- **THEN** modules outside the worker subset (render, aurora, editor, sandbox, and the rest) SHALL NOT be required to build
-
-#### Scenario: Real cook deferred until builders land
-
-- **WHEN** a cook is requested on Linux, where the asset builder modules are not built
-- **THEN** the request SHALL fail observably (never a false success or a stranded load); enabling real Linux cook SHALL require the builder modules and their dependencies to build on Linux in a follow-up
+#### Scenario: Linux AssetTool builds as stateless batch CLI
+- **WHEN** Linux CI builds and runs `AssetTool --help` or `AssetTool --cook-all`
+- **THEN** it executes batch cooking directly without spawning a persistent worker IPC handshake
 
 ### Requirement: Linux platform identity and paths
 
@@ -51,18 +40,11 @@ The Linux platform backend SHALL report `PlatformType::Linux` and SHALL provide 
 - **THEN** it SHALL succeed without creating a window, so the batch/standalone worker can run
 
 ### Requirement: Linux priority and scope
+Linux headless support SHALL cover `Core`, `Framework`, and stateless batch `AssetTool` execution for offline cooking and product auditing without relying on retired out-of-process cook worker daemons.
 
-Windows and macOS SHALL land before the Linux backend, which SHALL be tracked as lower priority; the Linux deliverable SHALL be the worker building and completing the protocol handshake (real cook deferred until builders build on Linux), and a windowed Linux engine or editor SHALL be out of scope.
-
-#### Scenario: Linux tasks are separable
-
-- **WHEN** the Linux backend tasks are deferred or dropped
-- **THEN** the Windows and macOS process/cook functionality SHALL remain complete and unaffected
-
-#### Scenario: Shared POSIX source
-
-- **WHEN** the POSIX process backend is built for Linux
-- **THEN** it SHALL be the same source used for macOS, with no Linux-specific fork of the spawn/pipe logic
+#### Scenario: Headless Linux batch cook and product audit succeed
+- **WHEN** `AssetTool --cook-all` and `AssetTool --audit-products` run on Linux
+- **THEN** both complete deterministically as standalone CLI invocations
 
 ### Requirement: Native window backend behind unchanged interfaces
 
@@ -576,4 +558,3 @@ Renderer teardown SHALL continue event polling through a real empty result after
 #### Scenario: Fallback when platform override is absent
 - **WHEN** a platform backend does not override `GetCachePath()`
 - **THEN** `PlatformBase::GetCachePath()` derives `<GetInternalPath()>/cache` when `GetInternalPath()` is non-empty, or returns empty string when unavailable
-

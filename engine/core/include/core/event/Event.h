@@ -56,11 +56,12 @@ namespace sky {
             void Erase(Interface *listener)
             {
                 std::lock_guard<MutexType> lock(mutex);
-                for (auto &pair : this->listeners) {
-                    auto iter = std::find(pair.second.begin(), pair.second.end(), listener);
-                    if (iter != pair.second.end()) {
-                        pair.second.erase(iter);
-                        break;
+                for (auto iter = this->listeners.begin(); iter != this->listeners.end();) {
+                    std::erase(iter->second, listener);
+                    if (iter->second.empty()) {
+                        iter = this->listeners.erase(iter);
+                    } else {
+                        ++iter;
                     }
                 }
             }
@@ -197,23 +198,32 @@ namespace sky {
         {
             Reset();
         }
+        EventBinder(const EventBinder &)            = delete;
+        EventBinder &operator=(const EventBinder &) = delete;
+        EventBinder(EventBinder &&)                 = delete;
+        EventBinder &operator=(EventBinder &&)      = delete;
 
         void Bind(T *inter, KeyType key)
         {
-            Event<T>::Connect(key, inter);
-            val = inter;
+            Reset();
+            if (inter != nullptr) {
+                boundKey = std::move(key);
+                Event<T>::Connect(boundKey, inter);
+                val = inter;
+            }
         }
 
         void Reset()
         {
             if (val != nullptr) {
-                Event<T>::DisConnect(val);
+                Event<T>::DisConnect(boundKey, val);
                 val = nullptr;
             }
         }
 
     private:
-        T *val = nullptr;
+        T      *val = nullptr;
+        KeyType boundKey{};
     };
 
     template <typename T>

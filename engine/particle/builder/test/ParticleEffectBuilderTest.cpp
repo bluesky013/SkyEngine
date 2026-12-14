@@ -41,7 +41,8 @@ TEST(ParticleEffectBuilder, PublishesProductAndRejectsInvalidSources)
         request.bundle    = "particle-tests";
         request.target    = request.bundle;
         AssetBuildResult result;
-        AssetBuilderManager::Get()->BuildRequestSync(info->uuid, "particle-tests");
+        AssetBuilderManager::Get()->RequestCook(info->uuid, "particle-tests");
+        AssetExecutor::Get()->WaitForAll();
         const auto productFile = products->OpenFile(ProductFilePath(info->uuid));
         ASSERT_NE(productFile, nullptr);
         std::vector<uint8_t> first;
@@ -50,7 +51,8 @@ TEST(ParticleEffectBuilder, PublishesProductAndRejectsInvalidSources)
 
         write(
             R"({"version":1,"emitters":[{"name":"sparks","simTarget":"CPU","capacity":32,"spawn":{"rate":8},"modules":[{"type":"INITIALIZE","params":{"lifetime":2}}],"renderers":[{"type":"SPRITE","blend":"ALPHA"}]}]})");
-        AssetBuilderManager::Get()->BuildRequestSync(info->uuid, "particle-tests");
+        AssetBuilderManager::Get()->RequestCook(info->uuid, "particle-tests");
+        AssetExecutor::Get()->WaitForAll();
         const auto changed = products->OpenFile(ProductFilePath(info->uuid));
         ASSERT_NE(changed, nullptr);
         std::vector<uint8_t> recooked;
@@ -58,7 +60,8 @@ TEST(ParticleEffectBuilder, PublishesProductAndRejectsInvalidSources)
         EXPECT_NE(recooked, first);
 
         write(R"({"version":1,"emitters":[]})");
-        AssetBuilderManager::Get()->BuildRequestSync(info->uuid, "particle-tests");
+        AssetBuilderManager::Get()->RequestCook(info->uuid, "particle-tests");
+        AssetExecutor::Get()->WaitForAll();
         const auto failed = products->OpenFile(ProductFilePath(info->uuid));
         ASSERT_NE(failed, nullptr);
         std::vector<uint8_t> second;

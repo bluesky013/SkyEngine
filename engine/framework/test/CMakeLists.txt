@@ -25,7 +25,6 @@ configure_file(EngineRoot.h.in ${CMAKE_BINARY_DIR}/Gen/test/EngineRoot.h)
 # AssetManager tests write manifests, indices and products into this project.
 file(GLOB_RECURSE FRAMEWORK_TEST_FIXTURES RELATIVE ${CMAKE_CURRENT_SOURCE_DIR}
     assets/*.t1 assets/*.t2 assets/*.t3 configs/*.json)
-list(APPEND FRAMEWORK_TEST_FIXTURES assets/assets.db)
 foreach (FIXTURE IN LISTS FRAMEWORK_TEST_FIXTURES)
     configure_file(${FIXTURE} ${CMAKE_CURRENT_BINARY_DIR}/fixture/${FIXTURE} COPYONLY)
 endforeach ()
@@ -72,11 +71,8 @@ if (CMAKE_SYSTEM_NAME STREQUAL "Darwin")
 endif ()
 
 add_subdirectory(process_helper)
-add_subdirectory(cook_worker_stub)
 
-# FrameworkTest spawns these helpers as child processes (ProcessTest /
-# OutOfProcessCookRunnerTest); build them alongside it so they are deployed next
-# to the test binary.
+# FrameworkTest spawns ProcessHelper as a child process (ProcessTest);
+# build it alongside it so it is deployed next to the test binary.
 sky_add_dependency(TARGET ProcessHelper DEPENDENCIES FrameworkTest)
-sky_add_dependency(TARGET CookWorkerStub DEPENDENCIES FrameworkTest)
 sky_set_dependency(TARGET FrameworkTest)

@@ -264,10 +264,15 @@ namespace sky::aurora {
             return finalImage;
         }
 
-        void CompressAndEmit(const cook::ImageObjectPtr &image, const cook::ImageBuildConfig &config, ImageAssetType assetType, ImageAssetData &out)
+        bool CompressAndEmit(const cook::ImageObjectPtr   &image,
+                             const cook::ImageBuildConfig &config,
+                             ImageAssetType                assetType,
+                             ImageAssetData               &out,
+                             std::string                  &error)
         {
             const PixelFormat pixelFormat = cook::ResolveImageFormat(config);
-            if (config.IsCompressed() && assetType == ImageAssetType::TEXTURE_2D) {
+            const bool        isLdr8      = image->format == PixelFormat::RGBA8_UNORM || image->format == PixelFormat::RGBA8_SRGB;
+            if (config.IsCompressed() && assetType == ImageAssetType::TEXTURE_2D && isLdr8) {
                 const bool hasAlpha   = DetectAlpha(*image);
                 auto       compressed = cook::CompressedImage::CreateFromImageObject(image, pixelFormat);
                 for (uint32_t mip = 0; mip < image->mips.size(); ++mip) {
@@ -277,18 +282,27 @@ namespace sky::aurora {
                     compress.config     = config;
                     compress.mip        = mip;
                     compress.hasAlpha   = hasAlpha;
-                    cook::ImageCompressor(compress).DoWork();
+                    cook::ImageCompressor worker(compress);
+                    worker.DoWork();
+                    if (!worker.HasSucceeded()) {
+                        error = worker.GetError().empty() ? "image block compression failed" : worker.GetError();
+                        return false;
+                    }
                 }
                 LOG_I(TAG, "  compress: format=%u mips=%u alpha=%d", static_cast<uint32_t>(pixelFormat), static_cast<uint32_t>(image->mips.size()),
                       hasAlpha ? 1 : 0);
                 cook::WriteImageAsset(*compressed, assetType, out);
             } else {
-                LOG_I(TAG, "  emit uncompressed: format=%u mips=%u", static_cast<uint32_t>(pixelFormat), static_cast<uint32_t>(image->mips.size()));
+                if (config.IsCompressed() && !isLdr8) {
+                    LOG_I(TAG, "  HDR/non-RGBA8 source preserves uncompressed format=%u", static_cast<uint32_t>(image->format));
+                } else {
+                    LOG_I(TAG, "  emit uncompressed: format=%u mips=%u", static_cast<uint32_t>(pixelFormat), static_cast<uint32_t>(image->mips.size()));
+                }
                 cook::WriteImageAsset(*image, assetType, out);
-                if ((image->format == PixelFormat::RGBA8_UNORM || image->format == PixelFormat::RGBA8_SRGB) &&
-                    (pixelFormat == PixelFormat::RGBA8_UNORM || pixelFormat == PixelFormat::RGBA8_SRGB))
+                if (isLdr8 && (pixelFormat == PixelFormat::RGBA8_UNORM || pixelFormat == PixelFormat::RGBA8_SRGB))
                     out.format = pixelFormat;
             }
+            return true;
         }
 
     } // namespace
@@ -376,7 +390,8 @@ namespace sky::aurora {
         const ImageAssetType assetType = source.assetType;
 
 #if !defined(SKY_COOK_HAS_ISPC_TEXCOMP)
-        if (config.IsCompressed() && config.encode == cook::ImageEncode::BC7 && assetType == ImageAssetType::TEXTURE_2D) {
+        const bool isLdr8 = image->format == PixelFormat::RGBA8_UNORM || image->format == PixelFormat::RGBA8_SRGB;
+        if (isLdr8 && config.IsCompressed() && config.encode == cook::ImageEncode::BC7 && assetType == ImageAssetType::TEXTURE_2D) {
             LOG_E(TAG, "BC7 compression is unavailable on this platform; use ASTC");
             result.error = "BC7 compression is unavailable on this platform; use ASTC";
             return;
@@ -388,7 +403,9 @@ namespace sky::aurora {
         if (config.generateMip) {
             image = GenerateMipChain(image, config.srgb);
         }
-        CompressAndEmit(image, config, assetType, imageData);
+        if (!CompressAndEmit(image, config, assetType, imageData, result.error)) {
+            return;
+        }
 
         CommitImageBulk(*asset);
         if (const auto saved = manager->SaveAsset(asset, bundleKey, request.publication); !saved) {

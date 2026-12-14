@@ -18,7 +18,7 @@ namespace sky {
 
 namespace sky::ai {
 
-    enum class NaviMeshExportMode : uint32_t { Tiled = 0, Full };
+    enum class NaviMeshExportMode : uint32_t { Tiled = 0, Full, END };
 
     struct NaviMeshBuildParams {
         NaviAgentConfig    agent;

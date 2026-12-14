@@ -95,13 +95,7 @@ namespace sky {
                     LOG_E(TAG, "product bundle unavailable: %s", key.c_str());
                     continue;
                 }
-                // Read-only roots (pkg volumes) use PackageAssetBundle; writable native
-                // directories keep the hashed bundle that can also publish products.
-                if (bundleFs->IsReadOnly()) {
-                    AssetManager::Get()->AddAssetProductBundle(new PackageAssetBundle(bundleFs, key));
-                } else {
-                    AssetManager::Get()->AddAssetProductBundle(new HashedAssetBundle(bundleFs, key));
-                }
+                AssetManager::Get()->AddAssetProductBundle(new AssetProductBundle(bundleFs, key));
                 LOG_I(TAG, "mounted product bundle '%s'", key.c_str());
             }
             return true;

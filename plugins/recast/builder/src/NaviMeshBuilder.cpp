@@ -30,6 +30,32 @@ namespace sky::builder {
         return AssetTraits<ai::NaviMesh>::ASSET_TYPE;
     }
 
+    bool NaviMeshBuilder::CollectAdditionalInputFiles(const FileSystemPtr      &fs,
+                                                      const FilePath           &path,
+                                                      std::vector<std::string> &outAbsolutePaths) const
+    {
+        if (!fs) {
+            return true;
+        }
+        const auto file    = fs->OpenFile(path);
+        const auto archive = file ? file->ReadAsArchive() : IStreamArchivePtr{};
+        if (!archive || !archive->IsOpen()) {
+            return true;
+        }
+        ai::NaviMeshSourceData source;
+        JsonInputArchive       json(*archive);
+        json.LoadValueObject(source);
+        std::string normalizedScene;
+        if (!NormalizeLogicalPath(source.scene, normalizedScene)) {
+            return true;
+        }
+        const auto workFs = AssetDataBase::Get()->GetWorkSpaceFs();
+        if (workFs) {
+            outAbsolutePaths.push_back((workFs->GetPath() / FilePath(normalizedScene)).GetStr());
+        }
+        return true;
+    }
+
     void NaviMeshBuilder::Request(const AssetBuildRequest &request, AssetBuildResult &result)
     {
         result.retCode = AssetBuildRetCode::FAILED;
@@ -49,22 +75,32 @@ namespace sky::builder {
             json.LoadValueObject(source);
         }
 
-        if (source.scene.empty() || source.exportMode > 1) {
+        std::string normalizedScene;
+        if (source.scene.empty() || source.exportMode >= static_cast<uint32_t>(ai::NaviMeshExportMode::END) ||
+            !NormalizeLogicalPath(source.scene, normalizedScene)) {
+            result.error = "Invalid navigation source scene path or export mode";
+            result.retCode = AssetBuildRetCode::FAILED;
+            return;
+        }
+
+        const auto workFs = AssetDataBase::Get()->GetWorkSpaceFs();
+        if (!workFs) {
+            result.error = "Workspace filesystem is unavailable for navigation cook";
             result.retCode = AssetBuildRetCode::FAILED;
             return;
         }
 
         WorldPtr world;
         {
-            const auto scenePath = AssetDataBase::Get()->GetWorkSpaceFs()->GetPath() / FilePath(source.scene);
-            NativeFile sceneFile(scenePath);
-            auto       sceneArchive = sceneFile.ReadAsArchive();
+            const auto sceneFile    = workFs->OpenFile(FilePath(normalizedScene));
+            auto       sceneArchive = sceneFile ? sceneFile->ReadAsArchive() : IStreamArchivePtr{};
             if (!sceneArchive || !sceneArchive->IsOpen()) {
+                result.error = "Navigation source scene cannot be opened: " + normalizedScene;
                 result.retCode = AssetBuildRetCode::FAILED;
                 return;
             }
             JsonInputArchive json(*sceneArchive);
-            if (!LoadWorldJson(json, world, result.error)) {
+            if (!LoadWorldJson(json, world, result.error, true)) {
                 result.retCode = AssetBuildRetCode::FAILED;
                 return;
             }
@@ -166,7 +202,7 @@ namespace sky::builder {
             return;
         }
 
-        generator->SetExportMode(source.exportMode == 0 ? ai::NaviMeshExportMode::Tiled : ai::NaviMeshExportMode::Full);
+        generator->SetExportMode(static_cast<ai::NaviMeshExportMode>(source.exportMode));
         generator->Setup(world);
         generator->StartAsync();
         TaskExecutor::Get()->WaitForAll();
@@ -186,6 +222,14 @@ namespace sky::builder {
             return;
         }
         asset->Data() = std::move(data);
+        // Track the source world only as a build-time dependency (not a runtime product dep) to avoid scene <-> navmesh runtime cycles.
+        if (const auto sceneAsset = AssetDataBase::Get()->FindAsset("workspace", FilePath(normalizedScene));
+            sceneAsset && sceneAsset->uuid != request.assetInfo->uuid) {
+            auto &deps = request.assetInfo->dependencies;
+            if (std::find(deps.begin(), deps.end(), sceneAsset->uuid) == deps.end()) {
+                deps.push_back(sceneAsset->uuid);
+            }
+        }
         if (const auto saved = manager->SaveAsset(asset, request.bundle.empty() ? request.target : request.bundle, request.publication); !saved) {
             result.error = saved.Describe();
             return;

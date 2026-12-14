@@ -654,7 +654,10 @@ namespace sky::usd {
             return false;
         const std::string name = adapter->ComponentName();
         const Uuid        id   = adapter->ComponentTypeId();
-        if (name.empty() || !id || byName.contains(name) || byType.contains(id))
+        if (name.empty() || !id)
+            return false;
+        std::unique_lock<std::shared_mutex> lock(mutex);
+        if (byName.contains(name) || byType.contains(id))
             return false;
         byName.emplace(name, adapter);
         byType.emplace(id, std::move(adapter));
@@ -663,7 +666,8 @@ namespace sky::usd {
 
     bool UsdComponentAdapterRegistry::Unregister(const std::string &componentName)
     {
-        const auto it = byName.find(componentName);
+        std::unique_lock<std::shared_mutex> lock(mutex);
+        const auto                          it = byName.find(componentName);
         if (it == byName.end())
             return false;
         byType.erase(it->second->ComponentTypeId());
@@ -673,18 +677,21 @@ namespace sky::usd {
 
     const IUsdComponentAdapter *UsdComponentAdapterRegistry::FindByName(std::string_view componentName) const
     {
-        const auto it = byName.find(std::string(componentName));
+        std::shared_lock<std::shared_mutex> lock(mutex);
+        const auto                          it = byName.find(std::string(componentName));
         return it == byName.end() ? nullptr : it->second.get();
     }
 
     const IUsdComponentAdapter *UsdComponentAdapterRegistry::FindByType(const Uuid &componentTypeId) const
     {
-        const auto it = byType.find(componentTypeId);
+        std::shared_lock<std::shared_mutex> lock(mutex);
+        const auto                          it = byType.find(componentTypeId);
         return it == byType.end() ? nullptr : it->second.get();
     }
 
     std::vector<const IUsdComponentAdapter *> UsdComponentAdapterRegistry::ListAll() const
     {
+        std::shared_lock<std::shared_mutex>       lock(mutex);
         std::vector<const IUsdComponentAdapter *> out;
         out.reserve(byName.size());
         for (const auto &[name, adapter] : byName) {
@@ -697,12 +704,18 @@ namespace sky::usd {
 
     void UsdComponentAdapterRegistry::EnsureBuiltinAdapters()
     {
-        if (!byName.contains("TransformComponent"))
-            Register(std::make_shared<TransformAdapter>());
-        if (!byName.contains("CameraComponent"))
-            Register(std::make_shared<CameraAdapter>());
-        if (!byName.contains("DirectLightComponent"))
-            Register(std::make_shared<DirectLightAdapter>());
+        std::unique_lock<std::shared_mutex> lock(mutex);
+        auto                                addIfMissing = [&](std::shared_ptr<IUsdComponentAdapter> adapter) {
+            const std::string name = adapter->ComponentName();
+            const Uuid        id   = adapter->ComponentTypeId();
+            if (!name.empty() && id && !byName.contains(name) && !byType.contains(id)) {
+                byName.emplace(name, adapter);
+                byType.emplace(id, std::move(adapter));
+            }
+        };
+        addIfMissing(std::make_shared<TransformAdapter>());
+        addIfMissing(std::make_shared<CameraAdapter>());
+        addIfMissing(std::make_shared<DirectLightAdapter>());
     }
 
     bool ReadGenericComponentFromUsd(const UsdSceneStage &stage,

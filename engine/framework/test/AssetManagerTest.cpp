@@ -12,9 +12,7 @@
 #include <framework/asset/AssetIndexFile.h>
 #include <framework/asset/AssetProductBundle.h>
 #include <framework/asset/CookConfig.h>
-#include <framework/asset/CookWorker.h>
 #include <framework/asset/ISourceCatalog.h>
-#include <framework/asset/InProcessCookRunner.h>
 #include <framework/compression/Compressor.h>
 #include <framework/platform/PlatformBase.h>
 #include <framework/serialization/CoreReflection.h>
@@ -101,12 +99,13 @@ TEST(AssetProductPaths, ProductIndexesRejectConflictingLogicalIdentities)
                                                 std::string("worlds/main.world") + '\0' + "hidden"};
     const auto                     bundle = [&](const char *name, const Uuid &id) {
         const FileSystemPtr filesystem = new NativeFileSystem(FilePath(cleanup.root / name));
-        AssetIndexFile      index("path");
-        index.Set({"worlds/main.world", id, {}});
-        for (const auto &path : invalidPaths)
-            index.Set({path, id, {}});
-        EXPECT_TRUE(AssetIndexFile::Save(filesystem, FilePath("product.index"), index));
-        return new PackageAssetBundle(filesystem, name);
+        ProductIndex        index;
+        index.Upsert("worlds/main.world", id);
+        for (const auto &path : invalidPaths) {
+            index.Upsert(path, id);
+        }
+        EXPECT_TRUE(ProductIndex::SaveAtomic(filesystem, index));
+        return new AssetProductBundle(filesystem, name);
     };
     AssetManager manager;
     manager.SetSourceCatalog(&catalog);
@@ -222,15 +221,11 @@ namespace {
         EXPECT_FALSE(error);
     }
 
-    TEST_F(AssetScanTest, BusyLoadDoesNotPublishCachedSourcesAndRetryRestoresMetadata)
+    TEST_F(AssetScanTest, BusyLoadDoesNotPublishCachedSourcesAndRetryRestoresIdentity)
     {
         const auto original = database.RegisterAsset("scene.world", false);
         ASSERT_NE(original, nullptr);
-        const auto              id = original->uuid;
-        const std::vector<Uuid> dependencies{Uuid::Create()};
-        database.SetMarkedName(id, "cached scene");
-        database.SetBuildDependencies(id, dependencies);
-        database.Save();
+        const auto id = original->uuid;
         database.Reset();
         std::ofstream(workspace / "live.world") << "{}";
         const auto live = database.RegisterAsset("live.world", false);
@@ -248,8 +243,7 @@ namespace {
         ASSERT_TRUE(database.Load().Complete());
         const auto restored = database.FindAsset(id);
         ASSERT_NE(restored, nullptr);
-        EXPECT_EQ(restored->name, "cached scene");
-        EXPECT_EQ(restored->dependencies, dependencies);
+        EXPECT_EQ(restored->path, FilePath("scene.world"));
         EXPECT_EQ(database.FindAsset(live->uuid).Get(), live.Get());
     }
 
@@ -287,32 +281,6 @@ namespace {
         ASSERT_TRUE(database.Load().Complete());
         ASSERT_EQ(children.records.size(), 1U);
         EXPECT_TRUE(database.Exists(children.records.front().uuid));
-    }
-
-    TEST_F(AssetScanTest, LoadSeedsCachedIdentityAndMetadataForUnrecognizedSource)
-    {
-        std::ofstream(workspace / "legacy.unregistered") << "legacy";
-        const auto source = database.RegisterAsset("legacy.unregistered", false);
-        ASSERT_NE(source, nullptr);
-        const auto              id = source->uuid;
-        const std::vector<Uuid> dependencies{Uuid::Create()};
-        database.SetMarkedName(id, "legacy metadata");
-        database.SetBuildDependencies(id, dependencies);
-        database.Save();
-        database.Reset();
-        std::error_code error;
-        ASSERT_TRUE(std::filesystem::remove(workspace / "assets.jsonl", error));
-        ASSERT_FALSE(error);
-
-        ASSERT_TRUE(database.Load().Complete());
-        const auto restored = database.FindAsset(id);
-        ASSERT_NE(restored, nullptr);
-        EXPECT_EQ(restored->path, FilePath("legacy.unregistered"));
-        EXPECT_EQ(restored->name, "legacy metadata");
-        EXPECT_EQ(restored->dependencies, dependencies);
-        const auto manifest = AssetIndexFile::Load(database.GetWorkSpaceFs(), "assets.jsonl", "file", "cook");
-        ASSERT_NE(manifest.Find("legacy.unregistered"), nullptr);
-        EXPECT_EQ(manifest.Find("legacy.unregistered")->id, id);
     }
 } // namespace
 
@@ -963,7 +931,7 @@ TEST_F(AssetManagerTest, LoadFromProductsOnlyTest)
     const Uuid id = src->uuid;
 
     // Produce the product on disk (cook) without ever loading it through the asset loader.
-    AssetBuilderManager::Get()->BuildRequestSync(id, "common");
+    AssetBuilderManager::Get()->RequestCook(id, "common");
     AssetExecutor::Get()->WaitForAll();
 
     // Drop the source file and the source catalog: the product alone must load (no source fallback).
@@ -984,7 +952,7 @@ TEST_F(AssetManagerTest, LoadFromProductsOnlyTest)
     std::filesystem::remove(FilePath(root + "/framework/data/assets.jsonl").GetStr());
 }
 
-TEST_F(AssetManagerTest, InProcessCookRunnerTest)
+TEST_F(AssetManagerTest, OnDemandInProcessCookTest)
 {
     auto             *db   = AssetDataBase::Get();
     const std::string path = "framework/data/ondemand_runner.t1";
@@ -1003,17 +971,13 @@ TEST_F(AssetManagerTest, InProcessCookRunnerTest)
     ASSERT_NE(src, nullptr);
     const Uuid id = src->uuid;
 
-    // Route the on-demand cook through the ICookRunner seam (in-process).
-    InProcessCookRunner runner;
-    AssetManager::Get()->SetCookRunner(&runner);
+    AssetManager::Get()->SetCookRunner(nullptr);
 
     auto asset = AssetManager::Get()->LoadAsset<T1Data>(id);
     ASSERT_NE(asset, nullptr);
     asset->BlockUntilLoaded();
     ASSERT_TRUE(asset->IsLoaded());
     EXPECT_EQ(asset->Data().v, 7);
-
-    AssetManager::Get()->SetCookRunner(nullptr);
 
     auto root = db->GetWorkSpaceFs()->GetPath().GetStr();
     std::filesystem::remove(FilePath(root + "/" + path).GetStr());
@@ -1131,10 +1095,12 @@ TEST_F(AssetManagerTest, MultiTargetTest)
     db->BuildAllTargets(src->uuid);
     AssetExecutor::Get()->WaitForAll();
 
-    const auto taIndex = AssetIndexFile::Load(taFs, FilePath("product.index"), "path");
-    const auto tbIndex = AssetIndexFile::Load(tbFs, FilePath("product.index"), "path");
-    EXPECT_NE(taIndex.Find("framework/data/multi.mt"), nullptr);
-    EXPECT_NE(tbIndex.Find("framework/data/multi.mt"), nullptr);
+    ProductIndex taIndex;
+    ProductIndex tbIndex;
+    ASSERT_TRUE(ProductIndex::Load(taFs, taIndex));
+    ASSERT_TRUE(ProductIndex::Load(tbFs, tbIndex));
+    EXPECT_TRUE(taIndex.Find("framework/data/multi.mt"));
+    EXPECT_TRUE(tbIndex.Find("framework/data/multi.mt"));
 
     auto asset = AssetManager::Get()->LoadAsset<MAggData>(src->uuid);
     ASSERT_NE(asset, nullptr);
@@ -1308,7 +1274,7 @@ TEST_F(AssetManagerTest, ConcurrentLoadStress)
     std::filesystem::remove(FilePath(root + "/framework/data/assets.jsonl").GetStr());
 }
 
-TEST_F(AssetManagerTest, CookWorkerTest)
+TEST_F(AssetManagerTest, BatchRequestCookTest)
 {
     auto             *db   = AssetDataBase::Get();
     auto              root = db->GetWorkSpaceFs()->GetPath().GetStr();
@@ -1327,9 +1293,9 @@ TEST_F(AssetManagerTest, CookWorkerTest)
     auto src = db->RegisterAsset(path, false);
     ASSERT_NE(src, nullptr);
 
-    // Batch cook the work list, then load the freshly produced product.
-    CookWorker worker;
-    worker.CookBatch({CookWorker::Job{src->uuid, "common"}});
+    // Cook the asset on the cook pool, then load the freshly produced product.
+    AssetBuilderManager::Get()->RequestCook(src->uuid, "common");
+    AssetExecutor::Get()->WaitForAll();
 
     auto asset = AssetManager::Get()->LoadAsset<T1Data>(src->uuid);
     ASSERT_NE(asset, nullptr);
@@ -1501,20 +1467,17 @@ TEST_F(AssetScanTest, DeletedSourceDoesNotReturnFromStaleDevelopmentCache)
     EXPECT_FALSE(database.FindAsset(FilePath("scene.world")));
 }
 
-TEST_F(AssetScanTest, LegacyCacheWithoutMountUsesCommittedOwnerBeforeOverlayOrder)
+TEST_F(AssetScanTest, EngineManifestAndWorkspaceOverlayKeepDistinctIdentities)
 {
     const auto engineId = Uuid::Create();
     std::ofstream(engine / "scene.world") << "engine";
     std::ofstream(engine / "assets.jsonl") << "{\"file\":\"scene.world\",\"id\":\"" << engineId.ToString() << "\"}\n";
-    std::ofstream(workspace / "assets.db") << "{\"assets\":[{\"uuid\":\"" << engineId.ToString()
-                                           << "\",\"markedName\":\"legacy\",\"ext\":\".world\",\"path\":\"scene.world\",\"dependencies\":[]}]}";
     ASSERT_TRUE(database.Load().Succeeded());
     const auto engineSource  = database.FindAsset("engine", FilePath("scene.world"));
     const auto projectSource = database.FindAsset("workspace", FilePath("scene.world"));
     ASSERT_NE(engineSource, nullptr);
     ASSERT_NE(projectSource, nullptr);
     EXPECT_EQ(engineSource->uuid, engineId);
-    EXPECT_EQ(engineSource->name, "legacy");
     EXPECT_NE(projectSource->uuid, engineId);
     EXPECT_EQ(database.FindAsset(FilePath("scene.world")).Get(), projectSource.Get());
 }
@@ -1726,8 +1689,6 @@ TEST_F(AssetScanTest, StaleCacheCannotHideManifestIdentityInAnotherDirectory)
     const auto old = database.RegisterAsset("z/old.world", false);
     ASSERT_NE(old, nullptr);
     const auto id = old->uuid;
-    database.Save();
-    database.Reset();
     std::filesystem::remove(workspace / "z" / "assets.jsonl");
     std::ofstream(workspace / "a" / "current.world") << "{}";
     AssetIndexFile manifest("file");

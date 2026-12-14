@@ -249,7 +249,7 @@ namespace sky::editor {
         mutable std::mutex                                  stateMutex;
         std::unordered_map<Uuid, CookStateMap>              cookStates;
         mutable std::unordered_map<Uuid, std::vector<Uuid>> dependents;
-        mutable bool                                        graphBuilt = false;
+        mutable std::atomic<bool>                           graphBuilt{false};
         std::atomic<uint64_t>                               stateRevision{0};
         std::atomic<bool>                                   refreshPending{false};
 

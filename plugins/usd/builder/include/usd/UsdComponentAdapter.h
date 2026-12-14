@@ -4,6 +4,7 @@
 #include <core/util/Uuid.h>
 
 #include <memory>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -72,6 +73,7 @@ namespace sky::usd {
         friend class Singleton<UsdComponentAdapterRegistry>;
         UsdComponentAdapterRegistry() = default;
 
+        mutable std::shared_mutex                                              mutex;
         std::unordered_map<std::string, std::shared_ptr<IUsdComponentAdapter>> byName;
         std::unordered_map<Uuid, std::shared_ptr<IUsdComponentAdapter>>        byType;
     };

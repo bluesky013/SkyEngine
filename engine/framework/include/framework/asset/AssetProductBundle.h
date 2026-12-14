@@ -11,16 +11,20 @@
 
 namespace sky {
 
+    // Single concrete product bundle backed by either a writable directory or read-only .pkg filesystem.
     class AssetProductBundle {
     public:
         explicit AssetProductBundle(const FileSystemPtr &fs_, const ProductBundleKey &key_) // NOLINT
             : fs(fs_), key(key_)
         {
         }
-        virtual ~AssetProductBundle() = default;
+        ~AssetProductBundle() = default;
 
-        virtual FilePtr OpenFile(const Uuid &uuid) const         = 0;
-        virtual FilePtr CreateOrOpenFile(const Uuid &uuid) const = 0;
+        FilePtr OpenFile(const Uuid &uuid) const;
+        bool    IsReadOnly() const
+        {
+            return !fs || fs->IsReadOnly();
+        }
 
         const ProductBundleKey &GetKey() const
         {
@@ -30,45 +34,14 @@ namespace sky {
         {
             return fs;
         }
-        virtual bool IsPacked() const
-        {
-            return false;
-        }
 
-    protected:
+    private:
         FileSystemPtr    fs;
         ProductBundleKey key;
     };
 
-    class HashedAssetBundle : public AssetProductBundle {
-    public:
-        explicit HashedAssetBundle(const FileSystemPtr &fs, const ProductBundleKey &key) : AssetProductBundle(fs, key)
-        {
-        }
-        ~HashedAssetBundle() override = default;
+    // Compatibility aliases during Stage 1 transition; new call sites construct AssetProductBundle directly.
+    using HashedAssetBundle  = AssetProductBundle;
+    using PackageAssetBundle = AssetProductBundle;
 
-    protected:
-        FilePtr OpenFile(const Uuid &uuid) const override;
-        FilePtr CreateOrOpenFile(const Uuid &uuid) const override;
-    };
-
-    class PackageAssetBundle : public AssetProductBundle {
-    public:
-        explicit PackageAssetBundle(const FileSystemPtr &fs, const ProductBundleKey &key) : AssetProductBundle(fs, key)
-        {
-        }
-        ~PackageAssetBundle() override = default;
-
-        bool IsPacked() const override
-        {
-            return true;
-        }
-
-    protected:
-        FilePtr OpenFile(const Uuid &uuid) const override;
-        FilePtr CreateOrOpenFile(const Uuid &uuid) const override
-        {
-            return {};
-        }
-    };
 } // namespace sky

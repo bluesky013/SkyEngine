@@ -10,12 +10,14 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace sky;
@@ -264,4 +266,60 @@ TEST(PackageFileSystemTest, ReadsPythonFixture)
     } else {
         EXPECT_FALSE(text.empty());
     }
+}
+
+TEST(PackageFileSystemTest, ConcurrentReadRangeAndLogicalPathNormalization)
+{
+    ScopedTempDir tmp;
+    std::string   payload(32768, '\0');
+    for (size_t i = 0; i < payload.size(); ++i) {
+        payload[i] = static_cast<char>((i * 17u + 3u) & 0x7Fu);
+    }
+    sky_test::WritePackageVolume(tmp.root / "resource001.pkg", {
+        {.path = "products/common/blob.bin", .payload = payload},
+    });
+    const auto pkgFs = OpenPkg(tmp.root, "resource001.pkg");
+    ASSERT_TRUE(pkgFs->IsValid());
+    const auto file = pkgFs->OpenFile(FilePath("products/common/blob.bin"));
+    ASSERT_NE(file, nullptr);
+    uint64_t fileSize = 0;
+    ASSERT_TRUE(file->GetSize(fileSize));
+    EXPECT_EQ(fileSize, payload.size());
+
+    // Out-of-range ReadRange must fail explicitly.
+    uint8_t oob[4] = {};
+    EXPECT_EQ(file->ReadRange(payload.size(), 1, oob).error, FileReadError::OutOfRange);
+
+    // Concurrent positional ReadRange across threads must return exact slices.
+    std::vector<std::thread> threads;
+    std::atomic<uint32_t>    failures{0};
+    for (size_t t = 0; t < 8; ++t) {
+        threads.emplace_back([&, t]() {
+            std::vector<uint8_t> buf(2048);
+            for (size_t iter = 0; iter < 16; ++iter) {
+                const uint64_t offset = ((t * 1024u) + (iter * 257u)) % (payload.size() - buf.size());
+                const auto     res    = file->ReadRange(offset, buf.size(), buf.data());
+                if (!res || res.bytesRead != buf.size() || std::memcmp(buf.data(), payload.data() + offset, buf.size()) != 0) {
+                    failures.fetch_add(1);
+                }
+            }
+        });
+    }
+    for (auto &th : threads) {
+        th.join();
+    }
+    EXPECT_EQ(failures.load(), 0u);
+
+    // Unified NormalizeLogicalPath & FilePath hash consistency.
+    std::string norm;
+    EXPECT_TRUE(NormalizeLogicalPath("./a\\b//c.bin", norm));
+    EXPECT_EQ(norm, "a/b/c.bin");
+    EXPECT_FALSE(NormalizeLogicalPath("../escape.bin", norm));
+    EXPECT_FALSE(NormalizeLogicalPath("/abs/path.bin", norm));
+    EXPECT_FALSE(NormalizeLogicalPath("C:/win/path.bin", norm));
+
+    const FilePath p1("a/b/c.bin");
+    const FilePath p2(std::filesystem::path("a/b/c.bin"));
+    EXPECT_EQ(p1, p2);
+    EXPECT_EQ(std::hash<FilePath>{}(p1), std::hash<FilePath>{}(p2));
 }

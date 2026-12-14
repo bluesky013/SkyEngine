@@ -9,6 +9,7 @@
 
 #include <framework/asset/AssetBuilderManager.h>
 #include <framework/asset/AssetDataBase.h>
+#include <framework/asset/AssetExecutor.h>
 #include <framework/asset/CookConfig.h>
 
 namespace sky::editor {
@@ -51,26 +52,41 @@ namespace sky::editor {
             return;
         }
         Uuid owner;
-        if (!db->GetOwner(uuid, owner))
+        if (!db->GetOwner(uuid, owner)) {
             return;
+        }
         auto source = db->FindAsset(owner);
         if (!source) {
             return;
         }
 
-        const auto &cookCfg = sky::AssetBuilderManager::Get()->GetCookConfig();
-        const auto  targets = cookCfg.GetTargets(db->GetCookJson(owner), cookCfg.GetActivePlatform());
+        auto      *builders = sky::AssetBuilderManager::Get();
+        const auto cookCfg  = builders->GetCookConfig();
+        const auto targets  = cookCfg.GetTargets(db->GetCookJson(owner), cookCfg.GetActivePlatform());
 
-        if (SceneDocumentBackendRegistry::Get()->Has(source->ext)) {
-            if (targets.empty())
+        if (SceneDocumentBackendRegistry::Get()->Has(source->ext) && !builders->HasBuilder(source->ext)) {
+            if (targets.empty()) {
                 EditorAssetCatalog::Get()->OnBuildFinished(uuid, {}, false, "Scene sources require Export Current World from the editor");
-            for (const auto &target : targets)
+            }
+            for (const auto &target : targets) {
                 EditorAssetCatalog::Get()->OnBuildFinished(uuid, target, false, "Scene sources require Export Current World from the editor");
+            }
             return;
         }
 
         EditorAssetCatalog::Get()->BeginCook(uuid, targets);
-        db->BuildAllTargets(uuid);
+        if (targets.empty()) {
+            return;
+        }
+
+        // Offload source I/O, manifest lock acquisition, and cook submission onto cookPool so the UI thread never blocks.
+        const std::string submitKey = "editor-cook-submit#" + uuid.ToString() + "#" + Uuid::Create().ToString();
+        sky::AssetExecutor::Get()->PushCookTask(submitKey, [uuid, targets]() {
+            auto *mgr = sky::AssetBuilderManager::Get();
+            for (const auto &target : targets) {
+                mgr->RequestCook(uuid, target);
+            }
+        });
     }
 
     void AssetCookService::CookAll()

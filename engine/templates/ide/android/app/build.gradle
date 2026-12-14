@@ -15,9 +15,9 @@ android {
         release {
             if ('{{ANDROID_KEYSTORE_PATH}}' != '') {
                 storeFile file('{{ANDROID_KEYSTORE_PATH}}')
-                storePassword '{{ANDROID_STORE_PASSWORD}}'
+                storePassword (System.getenv('SKY_ANDROID_STORE_PASSWORD') ?: '')
                 keyAlias '{{ANDROID_KEYSTORE_ALIAS}}'
-                keyPassword '{{ANDROID_KEY_PASSWORD}}'
+                keyPassword (System.getenv('SKY_ANDROID_KEY_PASSWORD') ?: '')
             }
         }
     }
@@ -34,7 +34,7 @@ android {
         versionName '{{VERSION_NAME}}'
         externalNativeBuild {
             cmake {
-                abiFilters '{{ANDROID_ABI}}'
+                abiFilters {{ANDROID_ABIS_GROOVY}}
                 arguments {{ANDROID_CMAKE_ARGUMENTS}}
             }
         }

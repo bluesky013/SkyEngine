@@ -8,6 +8,7 @@
 #include <framework/world/World.h>
 
 #include <algorithm>
+#include <unordered_set>
 
 namespace sky {
     namespace {
@@ -167,7 +168,7 @@ namespace sky {
         archive.EndObject();
     }
 
-    bool Actor::LoadJson(JsonInputArchive &archive, std::string *error)
+    bool Actor::LoadJson(JsonInputArchive &archive, std::string *error, bool skipMetadataOnlyComponents)
     {
         if (world || !storage.empty()) {
             if (error)
@@ -182,7 +183,8 @@ namespace sky {
         name = archive.LoadString();
         archive.End();
 
-        auto componentCount = archive.StartArray("components");
+        auto                     componentCount = archive.StartArray("components");
+        std::unordered_set<Uuid> seenTypes;
 
         for (uint32_t i = 0; i < componentCount; ++i) {
 
@@ -190,9 +192,18 @@ namespace sky {
             auto typeId = Uuid::CreateFromString(archive.LoadString());
             archive.End();
 
-            archive.Start("data");
-            auto component = ComponentFactory::Get()->Create(typeId);
-            if (component && !HasComponent(typeId)) {
+            const bool hasData = archive.Start("data");
+            if (!hasData) {
+                if (error) {
+                    *error = "Missing component data for type: " + typeId.ToString();
+                }
+                archive.End();
+                return false;
+            }
+            auto       *factory   = ComponentFactory::Get();
+            auto        component = factory->Create(typeId);
+            const bool  unique    = seenTypes.insert(typeId).second;
+            if (component && unique && !HasComponent(typeId)) {
                 component->LoadJson(archive);
                 if (!archive.GetError().empty()) {
                     if (error)
@@ -207,6 +218,8 @@ namespace sky {
                 if (!EmplaceComponent(typeId, tmp)) {
                     delete tmp;
                 }
+            } else if (skipMetadataOnlyComponents && !component && unique && factory->GetPersistentDataType(typeId) != nullptr) {
+                // Headless cook tools load metadata owners without runtime component factories.
             } else {
                 if (error) {
                     *error = "Unknown or duplicate component type: " + typeId.ToString();

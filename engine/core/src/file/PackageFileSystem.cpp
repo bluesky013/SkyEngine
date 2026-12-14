@@ -197,6 +197,26 @@ namespace sky {
             {
             }
 
+            bool GetSize(uint64_t &outSize) const override
+            {
+                outSize = size;
+                return true;
+            }
+
+            FileReadResult ReadRange(uint64_t readOffset, uint64_t readSize, uint8_t *out) const override
+            {
+                if (readOffset > size || readSize > size - readOffset || offset > std::numeric_limits<uint64_t>::max() - readOffset) {
+                    return {FileReadError::OutOfRange, 0};
+                }
+                if (readSize == 0) {
+                    return {FileReadError::None, 0};
+                }
+                if (out == nullptr || readSize > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+                    return {FileReadError::IOError, 0};
+                }
+                return volume->ReadRange(offset + readOffset, readSize, out);
+            }
+
             void ReadData(uint64_t readOffset, uint64_t readSize, uint8_t *out) override
             {
                 if (out == nullptr || readSize == 0 || readSize > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
@@ -207,7 +227,10 @@ namespace sky {
                     return;
                 }
                 const uint64_t count = std::min(readSize, size - readOffset);
-                volume->ReadData(offset + readOffset, count, out);
+                if (!volume->ReadRange(offset + readOffset, count, out)) {
+                    std::memset(out, 0, static_cast<size_t>(readSize));
+                    return;
+                }
                 if (count < readSize) {
                     std::memset(out + count, 0, static_cast<size_t>(readSize - count));
                 }
@@ -277,8 +300,10 @@ namespace sky {
             bool ReadAllVerified(uint8_t *dst, size_t len) const
             {
                 if (len != 0) {
-                    std::memset(dst, 0xA5, len);
-                    volume->ReadData(offset, len, dst);
+                    const auto res = volume->ReadRange(offset, len, dst);
+                    if (!res || res.bytesRead != len) {
+                        return false;
+                    }
                 }
                 return CalcCrc32(dst, len) == crc;
             }
@@ -382,12 +407,21 @@ namespace sky {
                 }
 
                 uint8_t rawHeader[PKG_HEADER_SIZE] = {};
-                volumeFile->ReadData(0, PKG_HEADER_SIZE, rawHeader);
+                if (!volumeFile->ReadRange(0, PKG_HEADER_SIZE, rawHeader)) {
+                    LOG_E(TAG, "cannot read pkg header: %s", spec.path.c_str());
+                    return data;
+                }
                 VolumeHeader header;
                 if (!ParseHeader(rawHeader, spec.path, header)) {
                     return data;
                 }
-                const uint64_t volumeSize = header.tocOffset + header.tocSize;
+                const uint64_t volumeSize   = header.tocOffset + header.tocSize;
+                uint64_t       physicalSize = 0;
+                if (volumeFile->GetSize(physicalSize) && physicalSize != volumeSize) {
+                    LOG_E(TAG, "pkg physical size mismatch (%llu != %llu): %s", static_cast<unsigned long long>(physicalSize),
+                          static_cast<unsigned long long>(volumeSize), spec.path.c_str());
+                    return data;
+                }
                 if (idx == 0) {
                     groupPackageId = header.packageId;
                 }
@@ -402,10 +436,12 @@ namespace sky {
                     }
                 }
 
-                // Single-read TOC load; non-zero sentinel + CRC32 catches truncated or corrupt tails.
-                std::vector<uint8_t> toc(header.tocSize, 0xA5);
+                std::vector<uint8_t> toc(header.tocSize, 0);
                 if (header.tocSize != 0) {
-                    volumeFile->ReadData(header.tocOffset, header.tocSize, toc.data());
+                    if (!volumeFile->ReadRange(header.tocOffset, header.tocSize, toc.data())) {
+                        LOG_E(TAG, "corrupt or truncated pkg TOC: %s", spec.path.c_str());
+                        return data;
+                    }
                 }
                 if (CalcCrc32(toc.data(), toc.size()) != header.tocCrc) {
                     LOG_E(TAG, "corrupt or truncated pkg TOC: %s", spec.path.c_str());

@@ -10,13 +10,17 @@
 
 #include <framework/asset/Asset.h>
 #include <framework/asset/AssetExecutor.h>
-#include <framework/asset/AssetIndexFile.h>
 #include <framework/asset/AssetProduct.h>
 #include <framework/asset/AssetProductBundle.h>
+#include <framework/asset/ProductCodec.h>
+#include <framework/asset/ProductIndex.h>
 #include <framework/compression/Compressor.h>
 
 #include <atomic>
+#include <deque>
 #include <future>
+#include <mutex>
+#include <shared_mutex>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -28,15 +32,6 @@ namespace sky {
     class ICookRunner;
     class ISourceCatalog;
     enum class AssetLoadPolicy { AllowCook, ProductsOnly };
-
-    struct AssetProductInspection {
-        std::string       type;
-        std::vector<Uuid> dependencies;
-        IStreamArchivePtr payload;
-        uint32_t          formatVersion = 0;
-        uint64_t          checksum      = 0;
-        uint64_t          bulkSize      = 0;
-    };
 
     struct AssetProductData {
         Uuid                 uuid;
@@ -74,15 +69,18 @@ namespace sky {
         {
             return productChangeSerial.load(std::memory_order_acquire);
         }
+        // Returns true if incremental changes since lastSerial fit in the ring buffer (populating outChanged
+        // and advancing lastSerial); returns false if caller fell behind and must perform a full refresh.
+        bool ConsumeProductChanges(uint64_t &lastSerial, std::vector<Uuid> &outChanged) const;
         void SetSourceCatalog(ISourceCatalog *catalog)
         {
             sourceCatalog = catalog;
         }
         // Select the cook backend. Null keeps the built-in inline in-process path.
         void SetCookRunner(ICookRunner *runner);
-        // Re-read every bundle's product.index into the path map (out-of-process cook, D11).
+        // Re-read every bundle's product.idx without evicting unrelated cached assets.
         void RefreshProductIndex();
-        // Compress product payloads with the given codec (see CompressionManager). Off by default.
+        // Compress product headers with the given codec (see CompressionManager). Off by default.
         void SetProductCompression(CompressionMethod method)
         {
             compressionMethod = method;
@@ -95,16 +93,22 @@ namespace sky {
         void AddAssetProductBundle(AssetProductBundle *bundle);
         // Reuses one tool bundle; an existing key must have the same writable native directory.
         ProductStatus EnsureAssetProductBundle(const NativeFileSystemPtr &directory, const ProductBundleKey &key);
+        // Look up the filesystem for a named product bundle (empty key returns first bundle).
+        FileSystemPtr GetBundleFileSystem(const ProductBundleKey &key) const;
+        // Remove cooked product files and product.idx entries across all writable bundles and notify consumers.
+        void RemoveProductsFromWritableBundles(std::span<const Uuid> uuids);
+        // Remove a stale logical path mapping from product.idx across all writable bundles.
+        void RemoveProductPathFromWritableBundles(std::string_view logicalPath);
         // Whether a product for the uuid exists in a specific bundle.
         bool HasProduct(const Uuid &uuid, const ProductBundleKey &bundle) const;
-        // Offline inspection validates the complete file without loading dependencies or scheduling cook.
+        // Offline inspection validates prefix, header, and full bulk checksum without mutating cache.
         ProductStatus InspectProduct(const Uuid &uuid, const ProductBundleKey &bundle, AssetProductInspection &out) const;
 
         AssetPtr FindAsset(const Uuid &uuid) const;
         AssetPtr FindOrCreateAsset(const Uuid &uuid, const Name &type);
 
         AssetPtr LoadAsset(const Uuid &uuid, AssetLoadPolicy policy = AssetLoadPolicy::AllowCook);
-        // Includes lookup/validation IO; the host drains AssetExecutor before destroying this manager.
+        // Non-blocking async load: runs header I/O on ioPool with zero calling-thread disk I/O.
         std::shared_ptr<AssetLoadRequest> LoadAssetAsync(const Uuid &uuid, AssetLoadPolicy policy = AssetLoadPolicy::ProductsOnly);
         ProductStatus
         SaveAsset(const AssetPtr &asset, const ProductBundleKey &bundleKey, const std::shared_ptr<const AssetPublicationGuard> &publication = {});
@@ -141,27 +145,30 @@ namespace sky {
         std::shared_ptr<Asset<T>> LoadAssetFromPath(const std::string &path, AssetLoadPolicy policy = AssetLoadPolicy::AllowCook)
         {
             const auto asset = LoadAssetFromPath(path, policy);
-            return asset && asset->GetType() == Name(AssetTraits<T>::ASSET_TYPE.data()) ? std::static_pointer_cast<Asset<T>>(asset) : nullptr;
+            return asset && asset->GetType() == Name(std::string(AssetTraits<T>::ASSET_TYPE).c_str()) ? std::static_pointer_cast<Asset<T>>(asset)
+                                                                                                      : nullptr;
         }
 
         template <typename T>
         std::shared_ptr<Asset<T>> LoadAsset(const Uuid &uuid, AssetLoadPolicy policy = AssetLoadPolicy::AllowCook)
         {
             const auto asset = LoadAsset(uuid, policy);
-            return asset && asset->GetType() == Name(AssetTraits<T>::ASSET_TYPE.data()) ? std::static_pointer_cast<Asset<T>>(asset) : nullptr;
+            return asset && asset->GetType() == Name(std::string(AssetTraits<T>::ASSET_TYPE).c_str()) ? std::static_pointer_cast<Asset<T>>(asset)
+                                                                                                      : nullptr;
         }
 
         template <typename T>
         std::shared_ptr<Asset<T>> FindAsset(const Uuid &uuid)
         {
             const auto asset = FindAsset(uuid);
-            return asset && asset->GetType() == Name(AssetTraits<T>::ASSET_TYPE.data()) ? std::static_pointer_cast<Asset<T>>(asset) : nullptr;
+            return asset && asset->GetType() == Name(std::string(AssetTraits<T>::ASSET_TYPE).c_str()) ? std::static_pointer_cast<Asset<T>>(asset)
+                                                                                                      : nullptr;
         }
 
         template <typename T>
         std::shared_ptr<Asset<T>> FindOrCreateAsset(const Uuid &uuid)
         {
-            return std::static_pointer_cast<Asset<T>>(FindOrCreateAsset(uuid, Name(AssetTraits<T>::ASSET_TYPE.data())));
+            return std::static_pointer_cast<Asset<T>>(FindOrCreateAsset(uuid, Name(std::string(AssetTraits<T>::ASSET_TYPE).c_str())));
         }
 
         FilePtr OpenFile(const Uuid &uuid) const;
@@ -178,43 +185,39 @@ namespace sky {
 
     private:
         struct TransientAdmissionBatch;
+        struct InFlightLoad {
+            std::mutex mutex;
+        };
+        struct ProductChangeEntry {
+            uint64_t          serial = 0;
+            std::vector<Uuid> uuids;
+        };
+
         ProductStatus        ValidateTransientBatch(std::span<const AssetPtr> products, TransientAdmissionBatch &batch) const;
         static ProductStatus TopologicalTransientAdmission(TransientAdmissionBatch &batch);
         static void          PublishTransientAdmission(TransientAdmissionBatch &batch, std::vector<AssetPtr> &out, AssetAdmissionStats *stats);
 
-        Uuid                  FindProductPath(std::string_view canonical, bool &ambiguous);
-        std::atomic<uint64_t> productChangeSerial{0};
-        FileSystemPtr         workSpace;
-        ISourceCatalog       *sourceCatalog     = nullptr;
-        bool                  compressProducts  = false;
-        CompressionMethod     compressionMethod = CompressionMethod::LZ4;
-        AssetPtr CreateAssetByHeader(const Uuid &uuid, const IStreamArchivePtr &archive, std::string &codec, const AssetPtr &destination = {});
-        // Resolve the payload archive, decompressing when the product header records a codec.
-        IStreamArchivePtr ReadProductPayload(const IStreamArchivePtr &stream,
-                                             const std::string       &codec,
-                                             const AssetPtr          &asset,
-                                             uint64_t                *declaredBulkSize = nullptr,
-                                             uint64_t                 maxBytes         = 256ULL * 1024 * 1024) const;
-        IStreamArchivePtr PreparePayload(const IStreamArchivePtr &archive, const std::string &codec, uint64_t maxBytes = 256ULL * 1024 * 1024) const;
-        // Resolve an in-flight on-demand cook: refresh the index, deserialize or fail.
-        void OnCookFinished(const AssetBuildResult &result);
-        void CompleteCookMember(const AssetBuildResult &result);
-        // Product missing + source exists: schedule a cook and return a LOADING asset.
+        Uuid FindProductPath(std::string_view canonical, bool &ambiguous);
+        bool HasCycleLocked(const Uuid &from, std::span<const Uuid> deps) const;
+        void RegisterLoadedDepsLocked(const Uuid &id, std::span<const Uuid> deps);
+        void ClearInFlightDeps(const Uuid &id);
+        void SweepExpiredAssetsLocked();
+        void PinActiveBulkBeforeReplace(std::span<const Uuid> uuids);
+        void NotifyProductsChanged(std::span<const Uuid> products, const FileSystemPtr &changedBundleFs = {});
+
+        std::shared_ptr<InFlightLoad> AcquireLoadSlot(const Uuid &uuid);
+        void                          ReleaseLoadSlot(const Uuid &uuid, const std::shared_ptr<InFlightLoad> &slot);
+
+        void     OnCookFinished(const AssetBuildResult &result);
+        void     CompleteCookMember(const AssetBuildResult &result);
         AssetPtr LoadAssetOnDemand(const Uuid &uuid);
-        // Synchronous deserialize from an existing product (used by the in-process cook task).
-        bool DeserializeProduct(const Uuid &uuid, const AssetPtr &destination, const TaskNodePtr &completion);
-        // Run the handler load + status transition + loaded event for an asset whose deps are resolved.
-        bool                LoadInto(const AssetPtr &asset, const IStreamArchivePtr &payload);
-        void                CompleteLoad(const AssetPtr &asset, bool success);
-        AssetProductBundle *GetBundle(const ProductBundleKey &key) const;
-        ProductStatus       EncodeProduct(const AssetPtr &asset, std::vector<uint8_t> &out) const;
-        ProductStatus       ReadProductHeader(const Uuid &, const IStreamArchivePtr &, AssetProductInspection &, std::string &) const;
-        ProductStatus       EncodePayload(const Uuid              &uuid,
-                                          std::string_view         type,
-                                          std::span<const Uuid>    dependencies,
-                                          std::span<const uint8_t> payload,
-                                          std::span<const uint8_t> bulk,
-                                          std::vector<uint8_t>    &out) const;
+        bool     DeserializeProduct(const Uuid &uuid, const AssetPtr &destination, const TaskNodePtr &completion);
+        bool     LoadInto(const AssetPtr &asset, const IStreamArchivePtr &payload);
+        void     CompleteLoad(const AssetPtr &asset, bool success);
+
+        FileSystemPtr GetBundleFs(const ProductBundleKey &key) const;
+        ProductStatus EncodeProduct(const AssetPtr &asset, std::vector<uint8_t> &out) const;
+
         struct EncodedProduct {
             Uuid                 uuid;
             std::vector<uint8_t> bytes;
@@ -224,31 +227,42 @@ namespace sky {
                                       const std::shared_ptr<const AssetPublicationGuard> &publication);
         void          InvalidateProducts(std::span<const Uuid> products);
 
-        std::unordered_map<Name, std::unique_ptr<AssetHandlerBase>> assetHandlers;
-        std::vector<std::unique_ptr<AssetProductBundle>>            bundles;
-        std::unordered_map<ProductBundleKey, AssetProductBundle *>  toolBundles;
+        std::atomic<uint64_t> productChangeSerial{0};
+        FileSystemPtr         workSpace;
+        ISourceCatalog       *sourceCatalog     = nullptr;
+        bool                  compressProducts  = false;
+        CompressionMethod     compressionMethod = CompressionMethod::LZ4;
+        ICookRunner          *cookRunner        = nullptr;
 
-        // Per-bundle parsed product indexes (canonical logical path -> uuid).
-        AssetIndexFileCache productIndices{"product.index", "path"};
-        // Selected cook backend (null = built-in inline in-process path).
-        ICookRunner *cookRunner = nullptr;
+        mutable std::shared_mutex                                   handlerMutex;
+        std::unordered_map<Name, std::unique_ptr<AssetHandlerBase>> assetHandlers;
+
+        mutable std::shared_mutex                                  bundleMutex;
+        std::vector<std::unique_ptr<AssetProductBundle>>           bundles;
+        std::unordered_map<ProductBundleKey, AssetProductBundle *> toolBundles;
+
+        // Per-bundle binary SPDI v1 product.idx cache (internally thread-safe).
+        ProductIndexCache productIndices;
 
         struct PendingCook {
-            std::unordered_set<std::string> targets; // in-flight targets for this uuid
+            std::unordered_set<std::string> targets;
             std::string                     path;
             TaskNodePtr                     completion;
             Uuid                            owner;
             AssetPtr                        placeholder;
             Uuid                            requestId;
         };
-        std::unordered_map<Uuid, PendingCook> pendingJobs;
-        std::unordered_map<std::string, Uuid> pendingOwners;
 
-        mutable std::recursive_mutex mutex;
-        // Serializes load orchestration; protects CreateAssetByHeader's header
-        // read and the LOADING transition against concurrent loads.
-        std::recursive_mutex                               loadMutex;
-        std::unordered_map<Uuid, std::weak_ptr<AssetBase>> assets;
+        // L5 short-lived mutex: NEVER held across disk I/O, thread joins, or callbacks.
+        mutable std::mutex                                              slotMutex;
+        std::unordered_map<Uuid, std::weak_ptr<AssetBase>>              assets;
+        std::unordered_map<Uuid, std::weak_ptr<InFlightLoad>>           inflightSlots;
+        std::unordered_map<Uuid, std::vector<Uuid>>                     inFlightDepEdges;
+        std::unordered_map<Uuid, std::unordered_set<Uuid>>              reverseDeps;
+        std::unordered_map<Uuid, PendingCook>                           pendingJobs;
+        std::unordered_map<std::string, Uuid>                           pendingOwners;
+        std::deque<ProductChangeEntry>                                  changeFeed;
+        static constexpr size_t                                         MAX_CHANGE_FEED = 256;
     };
 
 } // namespace sky

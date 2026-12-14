@@ -396,3 +396,56 @@ TEST(MaterialAssetData, ShaderOptionsUseDeclaredTypesAndPreserveOutputOnFailure)
     EXPECT_FALSE(AppendMaterialShaderOptions(schema, properties, values, error));
     EXPECT_EQ(values.entries, original);
 }
+
+TEST(MaterialAssetTest, RejectsInvalidEnumsAndOversizedCountsWithoutClobbering)
+{
+    // Invalid MaterialPropertyType::END in MaterialAssetData preserves prior output.
+    {
+        auto in = MakeMaterialData();
+        in.properties[0].type = aurora::MaterialPropertyType::END;
+        OMemoryArchive      outArchive;
+        BinaryOutputArchive writer(outArchive);
+        in.Save(writer);
+
+        auto               existing = MakeMaterialData();
+        IMemoryArchive     inArchive(outArchive.Data(), outArchive.Size());
+        BinaryInputArchive reader(inArchive);
+        existing.Load(reader);
+        EXPECT_FALSE(reader.IsValid());
+        EXPECT_EQ(existing.techniques.size(), 1u);
+        EXPECT_EQ(existing.properties.size(), 3u);
+    }
+
+    // Invalid CompareOp::END in render state preserves prior output.
+    {
+        auto in = MakeMaterialData();
+        in.techniques[0].renderState.depthStencil.compareOp = aurora::CompareOp::END;
+        OMemoryArchive      outArchive;
+        BinaryOutputArchive writer(outArchive);
+        in.Save(writer);
+
+        auto               existing = MakeMaterialData();
+        IMemoryArchive     inArchive(outArchive.Data(), outArchive.Size());
+        BinaryInputArchive reader(inArchive);
+        existing.Load(reader);
+        EXPECT_FALSE(reader.IsValid());
+        EXPECT_EQ(existing.techniques.size(), 1u);
+    }
+
+    // Oversized valueOverrides count in MaterialInstanceAssetData fails before allocation and preserves output.
+    {
+        OMemoryArchive      outArchive;
+        BinaryOutputArchive writer(outArchive);
+        writer.SaveValue(aurora::MaterialInstanceAssetData::CURRENT_VERSION);
+        writer.SaveValue(Uuid::CreateWithSeed(10));
+        writer.SaveValue(uint32_t{999999});
+
+        aurora::MaterialInstanceAssetData existing;
+        existing.material = Uuid::CreateWithSeed(77);
+        IMemoryArchive     inArchive(outArchive.Data(), outArchive.Size());
+        BinaryInputArchive reader(inArchive);
+        existing.Load(reader);
+        EXPECT_FALSE(reader.IsValid());
+        EXPECT_EQ(existing.material, Uuid::CreateWithSeed(77));
+    }
+}

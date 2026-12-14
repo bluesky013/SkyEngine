@@ -6,8 +6,7 @@
 
 namespace sky::editor {
 
-    // Registers the UI icon builder (SVG -> rasterized RGBA) with the engine's
-    // DerivedDataCache so icons are produced once and cached across runs.
+    // Registers the SVG -> RGBA8 UI icon rasterizer with Sandbox's private UiIconCache.
     void InstallUiIconBuilder();
 
 } // namespace sky::editor

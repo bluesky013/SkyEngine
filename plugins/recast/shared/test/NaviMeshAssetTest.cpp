@@ -50,8 +50,10 @@ namespace {
         data.fullData = {6, 7};
         data.Load(archive);
         EXPECT_FALSE(archive.IsValid());
-        EXPECT_TRUE(data.tiles.empty());
-        EXPECT_TRUE(data.fullData.empty());
+        // Failed deserialization must not clobber pre-existing valid output.
+        ASSERT_EQ(data.tiles.size(), 1u);
+        EXPECT_EQ(data.tiles[0].data, (std::vector<uint8_t>{4, 5}));
+        EXPECT_EQ(data.fullData, (std::vector<uint8_t>{6, 7}));
     }
 
 } // namespace

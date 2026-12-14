@@ -3,6 +3,7 @@
 //
 
 #include <framework/asset/Asset.h>
+#include <framework/asset/AssetExecutor.h>
 
 #include <cstring>
 #include <limits>
@@ -12,7 +13,8 @@ namespace sky {
     void AssetBase::AddBulk(const void *data, size_t size)
     {
         if (size != 0 && data != nullptr) {
-            const auto original = immutableBulk;
+            std::lock_guard<std::mutex> lock(bulkMutex);
+            const auto                  original = immutableBulk;
             if (original) {
                 const auto previous = original->Bytes();
                 bulk.assign(previous.begin(), previous.end());
@@ -25,38 +27,166 @@ namespace sky {
 
     ProductStatus AssetBase::SetImmutableBulk(std::shared_ptr<const ImmutableAssetBulk> payload)
     {
-        if (!payload || GetStatus() != Status::INITIAL || !bulk.empty() || productStream || GetAsyncNode() || GetWaitHandle().valid())
+        std::lock_guard<std::mutex> lock(bulkMutex);
+        if (!payload || GetStatus() != Status::INITIAL || !bulk.empty() || bulkFile != nullptr || ownedBulk != nullptr || GetAsyncNode() ||
+            GetWaitHandle().valid()) {
             return {ProductError::InvalidData, "Immutable bulk requires a fresh build asset with no mutable or streamed payload"};
+        }
         immutableBulk = std::move(payload);
         return {};
     }
 
-    std::vector<uint8_t> AssetBase::ReadBulk(uint64_t offset, uint64_t size) const
+    void AssetBase::BindProductBulk(FilePtr file, uint64_t offset, uint64_t size)
     {
-        if (immutableBulk || !bulk.empty()) {
-            const auto bytes = GetBuildBulk();
-            if (!size || offset > bytes.size() || size > bytes.size() - offset)
-                return {};
-            return {bytes.begin() + static_cast<size_t>(offset), bytes.begin() + static_cast<size_t>(offset + size)};
+        std::lock_guard<std::mutex> lock(bulkMutex);
+        ownedBulk.reset();
+        if (file && size != 0) {
+            bulkFile   = std::move(file);
+            bulkOffset = offset;
+            bulkSize   = size;
+        } else {
+            bulkFile.Reset(nullptr);
+            bulkOffset = 0;
+            bulkSize   = 0;
         }
-        if (productStream == nullptr || size == 0 || size > SIZE_MAX || offset > UINT64_MAX - bulkStart ||
-            bulkStart + offset > uint64_t(std::numeric_limits<std::streamoff>::max()) ||
-            size > uint64_t(std::numeric_limits<std::streamsize>::max())) {
-            return {};
+    }
+
+    void AssetBase::PinBulkForReload()
+    {
+        FilePtr  file;
+        uint64_t offset = 0;
+        uint64_t size   = 0;
+        {
+            std::lock_guard<std::mutex> lock(bulkMutex);
+            if (ownedBulk || !bulkFile || bulkSize == 0 || bulkSize > std::numeric_limits<size_t>::max()) {
+                return;
+            }
+            file   = bulkFile;
+            offset = bulkOffset;
+            size   = bulkSize;
+        }
+        auto pinned = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(size));
+        if (!file->ReadRange(offset, size, pinned->data())) {
+            return;
         }
         std::lock_guard<std::mutex> lock(bulkMutex);
-        auto                       &stream = productStream->GetStream();
-        stream.clear();
-        stream.seekg(0, std::ios::end);
-        const auto end = stream.tellg();
-        if (!stream || end < 0 || bulkStart + offset > static_cast<uint64_t>(end) || size > static_cast<uint64_t>(end) - bulkStart - offset) {
+        if (!ownedBulk && bulkFile.Get() == file.Get()) {
+            ownedBulk = std::move(pinned);
+            bulkFile.Reset(nullptr);
+            bulkOffset = 0;
+        }
+    }
+
+    void AssetBase::ReleaseBulk()
+    {
+        std::lock_guard<std::mutex> lock(bulkMutex);
+        ownedBulk.reset();
+        bulkFile.Reset(nullptr);
+        bulkOffset = 0;
+        bulkSize   = 0;
+    }
+
+    std::vector<uint8_t> AssetBase::ReadBulk(uint64_t offset, uint64_t size) const
+    {
+        if (size == 0 || size > std::numeric_limits<size_t>::max()) {
+            return {};
+        }
+
+        FilePtr                               file;
+        uint64_t                              baseOffset = 0;
+        uint64_t                              totalSize  = 0;
+        std::shared_ptr<std::vector<uint8_t>> pinned;
+        {
+            std::lock_guard<std::mutex> lock(bulkMutex);
+            if (immutableBulk || !bulk.empty()) {
+                const auto bytes = GetBuildBulk();
+                if (offset > bytes.size() || size > bytes.size() - offset) {
+                    return {};
+                }
+                return {bytes.begin() + static_cast<size_t>(offset), bytes.begin() + static_cast<size_t>(offset + size)};
+            }
+            if (ownedBulk) {
+                pinned = ownedBulk;
+            } else if (bulkFile && bulkSize != 0) {
+                file       = bulkFile;
+                baseOffset = bulkOffset;
+                totalSize  = bulkSize;
+            }
+        }
+
+        if (pinned) {
+            if (offset > pinned->size() || size > pinned->size() - offset) {
+                return {};
+            }
+            return {pinned->begin() + static_cast<size_t>(offset), pinned->begin() + static_cast<size_t>(offset + size)};
+        }
+
+        if (!file || offset > totalSize || size > totalSize - offset || baseOffset > std::numeric_limits<uint64_t>::max() - offset) {
             return {};
         }
         std::vector<uint8_t> out(static_cast<size_t>(size));
-        stream.seekg(static_cast<std::streamoff>(bulkStart + offset), std::ios::beg);
-        if (!stream || !stream.read(reinterpret_cast<char *>(out.data()), static_cast<std::streamsize>(size)))
+        const auto           res = file->ReadRange(baseOffset + offset, size, out.data());
+        if (!res || res.bytesRead != size) {
             return {};
+        }
         return out;
+    }
+
+    void AssetBase::ReadBulkAsync(uint64_t offset, uint64_t size, std::function<void(std::vector<uint8_t>)> onReady) const
+    {
+        if (!onReady) {
+            return;
+        }
+        FilePtr                               file;
+        uint64_t                              baseOffset = 0;
+        uint64_t                              totalSize  = 0;
+        std::shared_ptr<std::vector<uint8_t>> pinned;
+        std::shared_ptr<const ImmutableAssetBulk> imm;
+        bool                                  hasMutableBulk = false;
+        {
+            std::lock_guard<std::mutex> lock(bulkMutex);
+            imm            = immutableBulk;
+            hasMutableBulk = !bulk.empty();
+            pinned         = ownedBulk;
+            file           = bulkFile;
+            baseOffset     = bulkOffset;
+            totalSize      = bulkSize;
+        }
+        if (hasMutableBulk) {
+            auto bytes = ReadBulk(offset, size);
+            AssetExecutor::Get()->SubmitIoTask([cb = std::move(onReady), data = std::move(bytes)]() mutable { cb(std::move(data)); });
+            return;
+        }
+        AssetExecutor::Get()->SubmitIoTask([imm = std::move(imm),
+                                            pinned = std::move(pinned),
+                                            file = std::move(file),
+                                            baseOffset,
+                                            totalSize,
+                                            offset,
+                                            size,
+                                            cb = std::move(onReady)]() mutable {
+            std::vector<uint8_t> out;
+            if (size != 0 && size <= std::numeric_limits<size_t>::max()) {
+                if (imm) {
+                    const auto bytes = imm->Bytes();
+                    if (offset <= bytes.size() && size <= bytes.size() - offset) {
+                        out.assign(bytes.begin() + static_cast<size_t>(offset), bytes.begin() + static_cast<size_t>(offset + size));
+                    }
+                } else if (pinned) {
+                    if (offset <= pinned->size() && size <= pinned->size() - offset) {
+                        out.assign(pinned->begin() + static_cast<size_t>(offset), pinned->begin() + static_cast<size_t>(offset + size));
+                    }
+                } else if (file && offset <= totalSize && size <= totalSize - offset &&
+                           baseOffset <= std::numeric_limits<uint64_t>::max() - offset) {
+                    out.resize(static_cast<size_t>(size));
+                    const auto res = file->ReadRange(baseOffset + offset, size, out.data());
+                    if (!res || res.bytesRead != size) {
+                        out.clear();
+                    }
+                }
+            }
+            cb(std::move(out));
+        });
     }
 
     void AssetBase::AddDependencies(const Uuid &id)

@@ -24,9 +24,11 @@ import plistlib
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
+import uuid
 import zipfile
 from pathlib import Path
 
@@ -70,6 +72,7 @@ TOKEN_KEYS = [
     '{{TARGET_SDK}}',
     '{{NDK_VERSION}}',
     '{{ANDROID_ABI}}',
+    '{{ANDROID_ABIS_GROOVY}}',
     '{{MODULE_PACKAGING}}',
     '{{ANDROID_CMAKE_ARGUMENTS}}',
     '{{ANDROID_ORIENTATION}}',
@@ -230,6 +233,7 @@ def base_tokens(descriptor):
         '{{TARGET_SDK}}': '33',
         '{{NDK_VERSION}}': '28.1.13356709',
         '{{ANDROID_ABI}}': 'arm64-v8a',
+        '{{ANDROID_ABIS_GROOVY}}': "'arm64-v8a'",
         '{{MODULE_PACKAGING}}': 'dynamic',
         '{{ANDROID_CMAKE_ARGUMENTS}}': "'-DSKY_MODULE_PACKAGING=dynamic'",
         '{{ANDROID_ORIENTATION}}': 'landscape',
@@ -254,7 +258,9 @@ def build_tokens(descriptor, preset, credentials):
     tokens['{{MIN_SDK}}'] = str(preset.get('minSdk', 29))
     tokens['{{TARGET_SDK}}'] = str(preset.get('targetSdk', 33))
     tokens['{{NDK_VERSION}}'] = str(preset.get('ndkVersion', '28.1.13356709'))
-    tokens['{{ANDROID_ABI}}'] = (preset.get('abis') or ['arm64-v8a'])[0]
+    abis = list(preset.get('abis') or ['arm64-v8a'])
+    tokens['{{ANDROID_ABI}}'] = abis[0]
+    tokens['{{ANDROID_ABIS_GROOVY}}'] = ', '.join("'{}'".format(abi) for abi in abis)
     tokens['{{MODULE_PACKAGING}}'] = str(preset.get('packing', 'dynamic'))
     tokens['{{DEVELOP_MODE}}'] = str(development_preset(preset)).lower()
 
@@ -277,8 +283,13 @@ def package_android(out_dir, project_dir, tokens, variant):
         raise SystemExit('缺少 gradle wrapper: {}'.format(wrapper))
     task = ':app:assemble' + ('Release' if variant == 'release' else 'Debug')
     cmd = [str(wrapper), '-p', str(out_dir), task]
+    env = os.environ.copy()
+    if tokens.get('{{ANDROID_STORE_PASSWORD}}'):
+        env['SKY_ANDROID_STORE_PASSWORD'] = tokens['{{ANDROID_STORE_PASSWORD}}']
+    if tokens.get('{{ANDROID_KEY_PASSWORD}}'):
+        env['SKY_ANDROID_KEY_PASSWORD'] = tokens['{{ANDROID_KEY_PASSWORD}}']
     print('构建: {}'.format(' '.join(cmd)))
-    result = subprocess.run(cmd)
+    result = subprocess.run(cmd, env=env)
     if result.returncode != 0:
         raise SystemExit('gradle 构建失败 (exit {})'.format(result.returncode))
 
@@ -1034,17 +1045,27 @@ def run_cook(engine, project_dir, platform, preset=None):
     replaced = False
     complete = False
     try:
+        explicit_bundles = [str(b) for b in preset['bundles']] if (preset and preset.get('bundles')) else []
         if products.exists() or products.is_symlink():
             products.rename(backup)
         replaced = True
-        cmd = [str(tool), '--project', str(project_dir), '--engine', str(Path(engine).resolve()),
-               '--cook-all', '--platform', platform]
+        cmd = [str(tool), '--project', str(project_dir), '--engine', str(Path(engine).resolve()), '--cook-all']
+        if explicit_bundles:
+            cmd.extend(['--bundles', ','.join(explicit_bundles)])
+        cmd.extend(['--platform', platform])
         print('cook: {}'.format(' '.join(cmd)))
         result = subprocess.run(cmd, cwd=str(tool.parent))
         if result.returncode != 0:
             raise ValueError('AssetTool cook failed (exit {})'.format(result.returncode))
         if preset is not None and not prepare_shader_products(engine, project_dir, preset):
             raise ValueError('Shader cook failed; restoring previous products')
+        # Preserve unrelated bundles from the previous products directory when only a subset was cooked.
+        if explicit_bundles and backup.is_dir():
+            products.mkdir(parents=True, exist_ok=True)
+            cooked_set = set(explicit_bundles)
+            for item in backup.iterdir():
+                if item.name not in cooked_set and not (products / item.name).exists():
+                    item.rename(products / item.name)
         complete = True
         return True
     except (OSError, ValueError, KeyError, TypeError) as error:
@@ -1279,8 +1300,114 @@ def stage_bundles(project_dir, preset, dest_products_dir, engine=None):
         if result.returncode != 0:
             print('World product dependency verification failed', file=sys.stderr)
             return None
+        closure_path = dest_products_dir / 'asset-closure.json'
+        if closure_path.is_file():
+            if not prune_staged_bundles_to_closure(dest_products_dir, bundles, closure_path):
+                print('Failed to prune staged bundles to audited closure', file=sys.stderr)
+                return None
+            closure_path.unlink()
     print('bundles.json: {}'.format(dest_products_dir / 'bundles.json'))
     return bundles
+
+
+SPDI_MAGIC = 0x49445053
+SPDI_VERSION = 1
+SPDI_HEADER = struct.Struct('<IIIIQQ')
+SPDI_ENTRY = struct.Struct('<QII16s')
+
+
+def _fnv1a64(data):
+    value = 14695981039346656037
+    for byte in data:
+        value = ((value ^ byte) * 1099511628211) & ((1 << 64) - 1)
+    return value
+
+
+def prune_product_idx(idx_path, allowed_uuids):
+    """Prune a binary SPDI v1 product.idx in place, keeping only entries in allowed_uuids."""
+    raw = idx_path.read_bytes()
+    if len(raw) < SPDI_HEADER.size:
+        return False
+    magic, version, flags, count, str_size, body_sum = SPDI_HEADER.unpack_from(raw)
+    if magic != SPDI_MAGIC or version != SPDI_VERSION or flags != 0:
+        return False
+    entries_size = count * SPDI_ENTRY.size
+    if SPDI_HEADER.size + entries_size + str_size != len(raw):
+        return False
+    body = raw[SPDI_HEADER.size:]
+    expected_sum = _fnv1a64(body) if body else 0
+    if body_sum != expected_sum:
+        return False
+    str_base = SPDI_HEADER.size + entries_size
+    kept = []
+    for i in range(count):
+        path_hash, offset, length, id_bytes = SPDI_ENTRY.unpack_from(raw, SPDI_HEADER.size + i * SPDI_ENTRY.size)
+        if offset > str_size or length > str_size - offset:
+            return False
+        id_str = str(uuid.UUID(bytes=id_bytes)).upper()
+        if id_str in allowed_uuids:
+            encoded_path = raw[str_base + offset:str_base + offset + length]
+            kept.append((path_hash, encoded_path, id_bytes))
+    if len(kept) == count:
+        return True
+    kept.sort(key=lambda item: (item[0], item[1]))
+    string_table = bytearray()
+    entry_table = bytearray()
+    for path_hash, encoded_path, id_bytes in kept:
+        offset = len(string_table)
+        string_table.extend(encoded_path)
+        entry_table.extend(SPDI_ENTRY.pack(path_hash, offset, len(encoded_path), id_bytes))
+    new_body = bytes(entry_table) + bytes(string_table)
+    new_sum = _fnv1a64(new_body) if new_body else 0
+    header = SPDI_HEADER.pack(SPDI_MAGIC, SPDI_VERSION, 0, len(kept), len(string_table), new_sum)
+    tmp_path = idx_path.with_suffix('.idx.prune.tmp')
+    tmp_path.write_bytes(header + new_body)
+    tmp_path.replace(idx_path)
+    return True
+
+
+def prune_staged_bundles_to_closure(dest_products_dir, bundles, closure_path):
+    """Prune staged .bin files and binary product.idx entries to audited asset-closure.json."""
+    try:
+        closure = json.loads(closure_path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return False
+    products = closure.get('products')
+    if not isinstance(products, list):
+        return False
+    allowed_all = set()
+    allowed_by_bundle = {name: set() for name in bundles}
+    for entry in products:
+        if not isinstance(entry, dict) or not isinstance(entry.get('uuid'), str):
+            return False
+        uid = entry['uuid'].upper()
+        allowed_all.add(uid)
+        bundle = entry.get('bundle')
+        if isinstance(bundle, str) and bundle in allowed_by_bundle:
+            allowed_by_bundle[bundle].add(uid)
+        elif bundle is None:
+            for bundle_set in allowed_by_bundle.values():
+                bundle_set.add(uid)
+    for name in bundles:
+        bundle_dir = dest_products_dir / name
+        if not bundle_dir.is_dir():
+            continue
+        allowed_bundle = allowed_by_bundle.get(name, set())
+        for product_file in list(bundle_dir.rglob('*.bin')):
+            try:
+                stem_uuid = str(uuid.UUID(product_file.stem)).upper()
+            except ValueError:
+                continue
+            if stem_uuid not in allowed_bundle:
+                product_file.unlink()
+        for child_dir in sorted([p for p in bundle_dir.iterdir() if p.is_dir()]):
+            if not any(child_dir.iterdir()):
+                child_dir.rmdir()
+        idx_path = bundle_dir / 'product.idx'
+        if idx_path.is_file():
+            if not prune_product_idx(idx_path, allowed_bundle):
+                return False
+    return True
 
 
 def optional_descriptor(project_dir):

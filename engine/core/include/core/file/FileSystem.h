@@ -13,13 +13,39 @@
 #include <fstream>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <variant>
 #include <vector>
 
 namespace sky {
+
+    enum class FileReadError : uint32_t {
+        None = 0,
+        NotFound,
+        OutOfRange,
+        ShortRead,
+        Corrupt,
+        IOError,
+        END,
+    };
+
+    struct FileReadResult {
+        FileReadError error     = FileReadError::None;
+        uint64_t      bytesRead = 0;
+
+        explicit operator bool() const
+        {
+            return error == FileReadError::None;
+        }
+    };
+
+    // Canonicalizes logical asset/package paths using '/' separators; rejects '..' traversal,
+    // leading separators, drive colons, and embedded NUL bytes.
+    bool NormalizeLogicalPath(std::string_view raw, std::string &out, bool allowEmpty = false);
 
     class IFile;
     class IFileSystem;
@@ -61,6 +87,10 @@ namespace sky {
         {
             return filePath == rhs.filePath;
         }
+        size_t HashValue() const noexcept
+        {
+            return std::filesystem::hash_value(filePath);
+        }
 
     private:
         friend class NativeFileSystem;
@@ -81,7 +111,25 @@ namespace sky {
         explicit IFile()  = default;
         ~IFile() override = default;
 
-        virtual void ReadData(uint64_t offset, uint64_t size, uint8_t *out) = 0;
+        virtual bool GetSize(uint64_t &outSize) const
+        {
+            (void)outSize;
+            return false;
+        }
+
+        // Thread-safe positional range read for read-only consumers.
+        virtual FileReadResult ReadRange(uint64_t offset, uint64_t size, uint8_t *out) const
+        {
+            (void)offset;
+            (void)size;
+            (void)out;
+            return {FileReadError::IOError, 0};
+        }
+
+        virtual void ReadData(uint64_t offset, uint64_t size, uint8_t *out)
+        {
+            (void)ReadRange(offset, size, out);
+        }
 
         virtual IStreamArchivePtr ReadAsArchive()  = 0;
         virtual OStreamArchivePtr WriteAsArchive() = 0;
@@ -96,15 +144,15 @@ namespace sky {
 
     class NativeFile : public IFile {
     public:
-        explicit NativeFile(const FilePath &path) : filePath(path)
-        {
-        }
-        ~NativeFile() override = default;
+        explicit NativeFile(const FilePath &path);
+        ~NativeFile() override;
 
-        void          ReadData(uint64_t offset, uint64_t size, uint8_t *out) override;
-        bool          ReadBin(std::vector<uint8_t> &out) override;
-        BinaryDataPtr ReadBin() override;
-        bool          ReadString(std::string &out) override;
+        bool           GetSize(uint64_t &outSize) const override;
+        FileReadResult ReadRange(uint64_t offset, uint64_t size, uint8_t *out) const override;
+        void           ReadData(uint64_t offset, uint64_t size, uint8_t *out) override;
+        bool           ReadBin(std::vector<uint8_t> &out) override;
+        BinaryDataPtr  ReadBin() override;
+        bool           ReadString(std::string &out) override;
 
         uint64_t AppendData(const char *data, uint64_t size) override;
 
@@ -113,36 +161,16 @@ namespace sky {
 
         std::string GetPath() const override;
 
-        //        std::istream ReadAsStream(const FilePath &name) override;
-        //        std::ostream WriteAsStream(const FilePath &name) override;
-
     private:
-        FilePath filePath;
-    };
+        bool EnsureReadHandle() const;
 
-    class MemoryFile : public IFile {
-    public:
-    };
-
-    class RawBufferView : public IFile {
-    public:
-        explicit RawBufferView()  = default;
-        ~RawBufferView() override = default;
-
-        void          ReadData(uint64_t offset, uint64_t size, uint8_t *out) override;
-        bool          ReadBin(std::vector<uint8_t> &out) override;
-        BinaryDataPtr ReadBin() override;
-        bool          ReadString(std::string &out) override;
-
-        uint64_t AppendData(const char *data, uint64_t size) override;
-
-        std::string GetPath() const override
-        {
-            return "";
-        }
-
-        IStreamArchivePtr ReadAsArchive() override;
-        OStreamArchivePtr WriteAsArchive() override;
+        FilePath           filePath;
+        mutable std::mutex handleMutex;
+#if defined(_WIN32)
+        mutable void *readHandle = nullptr;
+#else
+        mutable int readFd = -1;
+#endif
     };
 
     class IFileSystem : public RefObject {
@@ -314,7 +342,7 @@ namespace std {
     struct hash<sky::FilePath> {
         size_t operator()(const sky::FilePath &path) const noexcept
         {
-            return hash<std::string>()(path.GetStr());
+            return path.HashValue();
         }
     };
 

@@ -72,7 +72,7 @@ namespace {
         }
         FileOperationStatus ReplaceFileAtomic(const FilePath &from, const FilePath &to) const override
         {
-            if (++replacements == failReplace || (failIndex && to.FileName() == "product.index"))
+            if (++replacements == failReplace || (failIndex && to.FileName() == PRODUCT_INDEX_FILENAME))
                 return {FileOperationError::IOError, "injected replacement failure"};
             return NativeFileSystem::ReplaceFileAtomic(from, to);
         }
@@ -277,9 +277,11 @@ TEST_F(AssetProductTest, OfflineCodecPublishesFlatProductsWithoutRuntimeHandlerA
     ASSERT_GE(published.size(), ASSET_PRODUCT_HEADER_BYTES);
     EXPECT_EQ(HeaderValue<uint32_t>(published, 0), ASSET_PRODUCT_MAGIC);
     EXPECT_EQ(HeaderValue<uint32_t>(published, 4), ASSET_PRODUCT_VERSION);
-    EXPECT_EQ(HeaderValue<Uuid>(published, 8), mesh);
-    EXPECT_EQ(HeaderValue<uint64_t>(published, 24), published.size() - ASSET_PRODUCT_HEADER_BYTES);
-    EXPECT_EQ(HeaderValue<uint64_t>(published, 32), ProductChecksum(std::span(published).subspan(ASSET_PRODUCT_HEADER_BYTES)));
+    EXPECT_EQ(HeaderValue<Uuid>(published, 16), mesh);
+    EXPECT_EQ(HeaderValue<uint64_t>(published, 32), published.size() - ASSET_PRODUCT_HEADER_BYTES);
+    EXPECT_EQ(HeaderValue<uint64_t>(published, 40), ProductChecksum(std::span(published).subspan(ASSET_PRODUCT_HEADER_BYTES)));
+    EXPECT_EQ(HeaderValue<uint64_t>(published, 48), 0u);
+    EXPECT_EQ(HeaderValue<uint64_t>(published, 56), 0u);
     AssetProductInspection inspected;
     ASSERT_TRUE(manager.InspectProduct(mesh, "test", inspected));
     EXPECT_EQ(inspected.type, "ProductTest");
@@ -382,21 +384,31 @@ TEST_F(AssetProductTest, FlatProductHasVersionIdentityLengthAndChecksum)
 {
     AssetManager manager;
     manager.RegisterAssetHandler("ProductTest", new ProductTestHandler);
-    manager.AddAssetProductBundle(new HashedAssetBundle(fs, "test"));
+    manager.AddAssetProductBundle(new AssetProductBundle(fs, "test"));
     ASSERT_TRUE(manager.SaveAsset(Build(manager, mesh, 42, true), "test"));
     const auto bytes = ReadProduct(mesh);
-    ASSERT_GT(bytes.size(), 40u);
+    ASSERT_GT(bytes.size(), 64u);
     EXPECT_EQ(HeaderValue<uint32_t>(bytes, 0), 0x44525053u);
-    EXPECT_EQ(HeaderValue<uint32_t>(bytes, 4), 1u);
-    EXPECT_EQ(HeaderValue<Uuid>(bytes, 8), mesh);
-    EXPECT_EQ(HeaderValue<uint64_t>(bytes, 24), bytes.size() - 40);
-    const auto checksum = ProductChecksum(std::span(bytes).subspan(40));
-    EXPECT_EQ(HeaderValue<uint64_t>(bytes, 32), checksum);
+    EXPECT_EQ(HeaderValue<uint32_t>(bytes, 4), 2u);
+    EXPECT_EQ(HeaderValue<uint32_t>(bytes, 8), 0u);
+    EXPECT_EQ(HeaderValue<uint32_t>(bytes, 12), 0u);
+    EXPECT_EQ(HeaderValue<Uuid>(bytes, 16), mesh);
+    const uint64_t headerSize     = HeaderValue<uint64_t>(bytes, 32);
+    const uint64_t headerChecksum = HeaderValue<uint64_t>(bytes, 40);
+    const uint64_t bulkSize       = HeaderValue<uint64_t>(bytes, 48);
+    const uint64_t bulkChecksum   = HeaderValue<uint64_t>(bytes, 56);
+    EXPECT_EQ(64u + headerSize + bulkSize, bytes.size());
+    EXPECT_EQ(bulkSize, sizeof(uint32_t));
+    const auto expectedHeaderChecksum = ProductChecksum(std::span(bytes).subspan(64, headerSize));
+    const auto expectedBulkChecksum   = ProductChecksum(std::span(bytes).subspan(64 + headerSize, bulkSize));
+    EXPECT_EQ(headerChecksum, expectedHeaderChecksum);
+    EXPECT_EQ(bulkChecksum, expectedBulkChecksum);
     AssetProductInspection inspection;
     ASSERT_TRUE(manager.InspectProduct(mesh, "test", inspection));
     EXPECT_EQ(inspection.type, "ProductTest");
-    EXPECT_EQ(inspection.formatVersion, 1u);
-    EXPECT_EQ(inspection.checksum, checksum);
+    EXPECT_EQ(inspection.formatVersion, 2u);
+    EXPECT_EQ(inspection.checksum, headerChecksum);
+    EXPECT_EQ(inspection.bulkChecksum, bulkChecksum);
     EXPECT_EQ(inspection.bulkSize, sizeof(uint32_t));
     uint32_t value = 0;
     ASSERT_TRUE(inspection.payload->Load(value));
@@ -407,38 +419,42 @@ TEST_F(AssetProductTest, InvalidEnvelopeIsRejectedBeforeDeserialization)
 {
     AssetManager manager;
     manager.RegisterAssetHandler("ProductTest", new ProductTestHandler);
-    manager.AddAssetProductBundle(new HashedAssetBundle(fs, "test"));
-    for (uint32_t mutation = 0; mutation < 10; ++mutation) {
+    manager.AddAssetProductBundle(new AssetProductBundle(fs, "test"));
+    for (uint32_t mutation = 0; mutation < 11; ++mutation) {
         SCOPED_TRACE(mutation);
         const auto id = Uuid::Create();
-        ASSERT_TRUE(manager.SaveAsset(Build(manager, id, 7), "test"));
+        ASSERT_TRUE(manager.SaveAsset(Build(manager, id, 7, mutation == 10), "test"));
         auto bytes = ReadProduct(id);
-        ASSERT_GT(bytes.size(), 40u);
+        ASSERT_GT(bytes.size(), 64u);
         if (mutation == 0)
-            bytes[0] ^= 1;
+            bytes[0] ^= 1; // bad magic
         if (mutation == 1)
-            bytes[4] = 2;
+            bytes[4] = 1; // unsupported v1 version
         if (mutation == 2)
-            bytes[8] ^= 1;
+            bytes[16] ^= 1; // wrong uuid
         if (mutation == 3)
-            std::fill(bytes.begin() + 24, bytes.begin() + 32, 0);
+            std::fill(bytes.begin() + 32, bytes.begin() + 40, 0); // zero headerSize
         if (mutation == 4)
-            std::fill(bytes.begin() + 24, bytes.begin() + 32, 0xff);
+            std::fill(bytes.begin() + 32, bytes.begin() + 40, 0xff); // huge headerSize
         if (mutation == 5)
-            bytes[32] ^= 1;
+            bytes[40] ^= 1; // bad header checksum
         if (mutation == 6)
-            bytes.back() ^= 1;
+            bytes[64] ^= 1; // corrupted header byte
         if (mutation == 7)
-            bytes.resize(39);
+            bytes.resize(63); // truncated prefix
         if (mutation == 8)
-            bytes.pop_back();
+            bytes.pop_back(); // truncated body
         if (mutation == 9)
-            bytes.push_back(0);
+            bytes.push_back(0); // trailing byte
+        if (mutation == 10)
+            bytes.back() ^= 1; // corrupted bulk byte (caught by full VerifyFullProduct inspection)
         ReplaceProduct(id, bytes);
         AssetProductInspection inspection;
         EXPECT_FALSE(manager.InspectProduct(id, "test", inspection));
         EXPECT_FALSE(inspection.payload);
-        EXPECT_EQ(manager.LoadAsset(id, AssetLoadPolicy::ProductsOnly), nullptr);
+        if (mutation != 10) {
+            EXPECT_EQ(manager.LoadAsset(id, AssetLoadPolicy::ProductsOnly), nullptr);
+        }
     }
 }
 
@@ -554,11 +570,10 @@ TEST_F(AssetProductTest, GeneratedBatchKeepsSourcePathBoundToItsPrimaryProduct)
     manager.AddAssetProductBundle(new HashedAssetBundle(fs, "test"));
     manager.SetSourceCatalog(&catalog);
     ASSERT_TRUE(manager.SaveProducts(std::array<AssetPtr, 2>{Build(manager, owner, 11), Build(manager, skin, 22)}, "test"));
-    const auto  index = AssetIndexFile::Load(fs, FilePath("product.index"), "path");
-    const auto *entry = index.Find("models/character.model");
-    ASSERT_NE(entry, nullptr);
-    EXPECT_EQ(entry->id, owner);
-    ASSERT_EQ(index.Entries().size(), 1u);
+    ProductIndex index;
+    ASSERT_TRUE(ProductIndex::Load(fs, index));
+    EXPECT_EQ(index.Find("models/character.model"), owner);
+    ASSERT_EQ(index.Size(), 1u);
     EXPECT_EQ(manager.ResolveProductPath("models/character.model"), owner);
     const auto loaded = manager.LoadAssetFromPath("models/character.model", AssetLoadPolicy::ProductsOnly);
     ASSERT_TRUE(loaded);
@@ -591,7 +606,7 @@ TEST_F(AssetProductTest, IndexFailureRetainsValidatedProductsAndRecookRepairsInd
     const auto repaired = manager.SaveAsset(Build(manager, mesh, 12), "test");
     EXPECT_TRUE(repaired);
     EXPECT_EQ(repaired.state, AssetCommitState::Committed);
-    EXPECT_TRUE(fs->FileExist("product.index"));
+    EXPECT_TRUE(fs->FileExist(PRODUCT_INDEX_FILENAME));
 }
 
 TEST_F(AssetProductTest, UnsupportedAtomicStorageReturnsFailure)
@@ -876,9 +891,9 @@ TEST_F(AssetProductTest, PublishingShadowedSourceCannotReplaceOverlayPathInEithe
         EXPECT_EQ(manager.ResolveProductPath("shapes/cube.glb"), projectFirst ? owner : Uuid{});
         ASSERT_TRUE(manager.SaveAsset(projectFirst ? engineProduct : projectProduct, "test"));
         EXPECT_EQ(manager.ResolveProductPath("shapes/cube.glb"), owner);
-        const auto index = AssetIndexFile::Load(files, FilePath("product.index"), "path");
-        ASSERT_NE(index.Find("shapes/cube.glb"), nullptr);
-        EXPECT_EQ(index.Find("shapes/cube.glb")->id, owner);
+        ProductIndex index;
+        ASSERT_TRUE(ProductIndex::Load(files, index));
+        EXPECT_EQ(index.Find("shapes/cube.glb"), owner);
         catalog.lookups = 0;
         for (const auto &[id, value] : {std::pair{mesh, 11u}, std::pair{owner, 22u}}) {
             const auto loaded = manager.LoadAsset(id, AssetLoadPolicy::ProductsOnly);
@@ -919,8 +934,9 @@ TEST_F(AssetProductTest, AllowCookResolvesUncookedOverlayBeforeStalePublishedPat
     engineProduct->BlockUntilLoaded();
     EXPECT_TRUE(engineProduct->IsLoaded());
     EXPECT_EQ(catalog.lookups, 0u);
-    const auto index = AssetIndexFile::Load(fs, FilePath("product.index"), "path");
-    EXPECT_EQ(index.Find("shapes/cube.glb"), nullptr);
+    ProductIndex index;
+    ASSERT_TRUE(ProductIndex::Load(fs, index));
+    EXPECT_FALSE(index.Find("shapes/cube.glb"));
 }
 
 TEST_F(AssetProductTest, PartialReplacementAndFailedCompensationReportResidualProducts)
@@ -978,4 +994,160 @@ TEST_F(AssetProductTest, OlderWorkerCatalogCannotStealANewerProjectProductMappin
     EXPECT_EQ(manager.ResolveProductPath("shapes/cube.glb"), owner);
     EXPECT_TRUE(manager.HasProduct(mesh, "test"));
     EXPECT_TRUE(manager.HasProduct(owner, "test"));
+}
+
+TEST_F(AssetProductTest, BinaryProductIndexRoundTripsLookupPrunesStalePathsAndRejectsCorruption)
+{
+    const auto idA = Uuid::Create();
+    const auto idB = Uuid::Create();
+    ProductIndex index;
+    index.Upsert("textures/albedo.png", idA);
+    index.Upsert("models/hero.gltf", idB);
+    // Moving idA to a new path must remove its stale previous path.
+    index.Upsert("textures/renamed_albedo.png", idA);
+    EXPECT_FALSE(index.Find("textures/albedo.png"));
+    EXPECT_EQ(index.Find("textures/renamed_albedo.png"), idA);
+    EXPECT_EQ(index.Find("models/hero.gltf"), idB);
+    EXPECT_EQ(index.Size(), 2u);
+
+    ASSERT_TRUE(ProductIndex::SaveAtomic(fs, index));
+    ProductIndex loaded;
+    bool         existed = false;
+    ASSERT_TRUE(ProductIndex::Load(fs, loaded, &existed));
+    EXPECT_TRUE(existed);
+    EXPECT_EQ(loaded.Size(), 2u);
+    EXPECT_EQ(loaded.Find("textures/renamed_albedo.png"), idA);
+    EXPECT_EQ(loaded.Find("models/hero.gltf"), idB);
+    EXPECT_FALSE(loaded.Find("textures/albedo.png"));
+
+    // Corrupting checksum or magic must fail parsing cleanly.
+    std::vector<uint8_t> raw;
+    ASSERT_TRUE(loaded.Serialize(raw));
+    ASSERT_GT(raw.size(), PRODUCT_INDEX_HEADER_BYTES);
+    auto badMagic = raw;
+    badMagic[0] ^= 1;
+    ProductIndex parsed;
+    EXPECT_FALSE(parsed.Parse(badMagic));
+    auto badChecksum = raw;
+    badChecksum.back() ^= 1;
+    EXPECT_FALSE(parsed.Parse(badChecksum));
+}
+
+TEST_F(AssetProductTest, LazyAndAsyncBulkReadsWorkWithoutEagerFullBulkLoad)
+{
+    AssetManager manager;
+    manager.RegisterAssetHandler("ProductTest", new ProductTestHandler);
+    manager.AddAssetProductBundle(new AssetProductBundle(fs, "test"));
+
+    auto build = Build(manager, mesh, 77, false);
+    std::vector<uint8_t> payload(64 * 1024);
+    for (size_t i = 0; i < payload.size(); ++i) {
+        payload[i] = static_cast<uint8_t>((i * 31u + 7u) & 0xFFu);
+    }
+    build->AddBulk(payload.data(), payload.size());
+    ASSERT_TRUE(manager.SaveAsset(build, "test"));
+
+    const auto loaded = manager.LoadAsset(mesh, AssetLoadPolicy::ProductsOnly);
+    ASSERT_NE(loaded, nullptr);
+    loaded->BlockUntilLoaded();
+    ASSERT_TRUE(loaded->IsLoaded());
+    EXPECT_TRUE(loaded->HasBulk());
+    EXPECT_EQ(loaded->GetBulkSize(), payload.size());
+
+    // Positional sync range read.
+    const auto slice = loaded->ReadBulk(1234, 512);
+    ASSERT_EQ(slice.size(), 512u);
+    EXPECT_EQ(std::memcmp(slice.data(), payload.data() + 1234, 512u), 0);
+
+    // Concurrent async range reads via ioPool.
+    constexpr size_t kReads = 8;
+    std::promise<std::vector<uint8_t>> promises[kReads];
+    std::future<std::vector<uint8_t>>  futures[kReads];
+    for (size_t i = 0; i < kReads; ++i) {
+        futures[i] = promises[i].get_future();
+        loaded->ReadBulkAsync(i * 4096, 1024, [p = &promises[i]](std::vector<uint8_t> bytes) { p->set_value(std::move(bytes)); });
+    }
+    for (size_t i = 0; i < kReads; ++i) {
+        ASSERT_EQ(futures[i].wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        const auto bytes = futures[i].get();
+        ASSERT_EQ(bytes.size(), 1024u);
+        EXPECT_EQ(std::memcmp(bytes.data(), payload.data() + i * 4096, 1024u), 0);
+    }
+
+    // Releasing bulk drops CPU handle cleanly.
+    loaded->ReleaseBulk();
+    EXPECT_FALSE(loaded->HasBulk());
+    EXPECT_TRUE(loaded->ReadBulk(0, 16).empty());
+}
+
+TEST_F(AssetProductTest, OnDemandCookCycleFailsWithoutDeadlock)
+{
+    const auto idA = Uuid::Create();
+    const auto idB = Uuid::Create();
+
+    DeferredProductCook runner;
+    runner.id = idA;
+
+    AssetManager manager;
+    manager.RegisterAssetHandler("ProductTest", new ProductTestHandler);
+    manager.AddAssetProductBundle(new AssetProductBundle(fs, "test"));
+
+    // Pre-save B depending on A.
+    auto prodB = Build(manager, idB, 2);
+    prodB->AddDependencies(idA);
+    ASSERT_TRUE(manager.SaveAsset(prodB, "test"));
+
+    // A is missing and will be cooked on-demand to depend on B (forming cycle A -> B -> A).
+    manager.SetCookRunner(&runner);
+    manager.SetSourceCatalog(&runner);
+    const auto assetA = manager.LoadAsset(idA, AssetLoadPolicy::AllowCook);
+    ASSERT_NE(assetA, nullptr);
+    ASSERT_EQ(runner.requests, 1u);
+
+    auto prodA = Build(manager, idA, 1);
+    prodA->AddDependencies(idB);
+    ASSERT_TRUE(manager.SaveAsset(prodA, "test"));
+    runner.complete({idA, "test", AssetBuildRetCode::SUCCESS, {}, runner.requestId});
+
+    const auto wait = assetA->GetWaitHandle();
+    ASSERT_TRUE(wait.valid());
+    ASSERT_EQ(wait.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    EXPECT_EQ(assetA->GetStatus(), AssetBase::Status::FAILED);
+    manager.SetCookRunner(nullptr);
+    AssetExecutor::Get()->WaitForAll();
+}
+
+TEST_F(AssetProductTest, TargetedHotReloadPreservesUnrelatedAssetsAndRecordsChangeFeed)
+{
+    const auto idA = Uuid::Create();
+    const auto idB = Uuid::Create();
+
+    AssetManager manager;
+    manager.RegisterAssetHandler("ProductTest", new ProductTestHandler);
+    manager.AddAssetProductBundle(new AssetProductBundle(fs, "test"));
+    ASSERT_TRUE(manager.SaveAsset(Build(manager, idA, 10), "test"));
+    ASSERT_TRUE(manager.SaveAsset(Build(manager, idB, 20), "test"));
+
+    const auto loadedA = manager.LoadAsset(idA, AssetLoadPolicy::ProductsOnly);
+    const auto loadedB = manager.LoadAsset(idB, AssetLoadPolicy::ProductsOnly);
+    ASSERT_TRUE(loadedA && loadedB);
+    loadedA->BlockUntilLoaded();
+    loadedB->BlockUntilLoaded();
+
+    uint64_t serial = manager.GetProductChangeSerial();
+    ASSERT_TRUE(manager.SaveAsset(Build(manager, idA, 11), "test"));
+
+    // Unrelated asset B stays cached (same pointer); A is invalidated.
+    EXPECT_EQ(manager.FindAsset(idB).get(), loadedB.get());
+    EXPECT_EQ(manager.FindAsset(idA), nullptr);
+
+    // RefreshProductIndex also preserves unrelated cached asset B.
+    manager.RefreshProductIndex();
+    EXPECT_EQ(manager.FindAsset(idB).get(), loadedB.get());
+
+    std::vector<Uuid> changed;
+    ASSERT_TRUE(manager.ConsumeProductChanges(serial, changed));
+    ASSERT_EQ(changed.size(), 1u);
+    EXPECT_EQ(changed[0], idA);
+    EXPECT_EQ(serial, manager.GetProductChangeSerial());
 }

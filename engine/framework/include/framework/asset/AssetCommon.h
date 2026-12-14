@@ -43,8 +43,10 @@ namespace sky {
     using AssetSourcePtr = CounterPtr<AssetSourceInfo>;
 
     enum class AssetBuildRetCode : uint32_t {
-        SUCCESS,
+        SUCCESS = 0,
         FAILED,
+        SKIPPED,
+        END,
     };
 
     struct AssetImportRequest {
@@ -72,7 +74,7 @@ namespace sky {
     struct AssetBuildResult {
         Uuid              uuid;
         ProductBundleKey  target;
-        AssetBuildRetCode retCode;
+        AssetBuildRetCode retCode = AssetBuildRetCode::FAILED;
         std::string       error;
         Uuid              requestId;
     };

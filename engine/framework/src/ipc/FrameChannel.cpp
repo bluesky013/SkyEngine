@@ -90,7 +90,19 @@ namespace sky {
         if (running.exchange(true)) {
             return;
         }
+        if (readerThread.joinable()) {
+            readerThread.join();
+        }
+        if (logThread.joinable()) {
+            logThread.join();
+        }
         failed.store(false);
+        const int loops = (reader ? 1 : 0) + (logReader ? 1 : 0);
+        activeLoops.store(loops, std::memory_order_release);
+        if (loops == 0) {
+            running.store(false);
+            return;
+        }
         if (reader) {
             readerThread = std::thread([this]() { ReaderLoop(); });
         }
@@ -131,6 +143,7 @@ namespace sky {
                 const uint32_t length = DecodeLength(buffer.data());
                 if (length > maxFrame) {
                     Fail("frame exceeds maximum size");
+                    FinishLoop();
                     return;
                 }
                 if (buffer.size() < HEADER_SIZE + length) {
@@ -144,9 +157,11 @@ namespace sky {
                 if (!buffer.empty() && running.load()) {
                     Fail("truncated frame at end of stream");
                 }
+                FinishLoop();
                 return;
             }
         }
+        FinishLoop();
     }
 
     void FrameChannel::LogLoop()
@@ -170,8 +185,17 @@ namespace sky {
                 if (!pending.empty()) {
                     DispatchLog(pending);
                 }
+                FinishLoop();
                 return;
             }
+        }
+        FinishLoop();
+    }
+
+    void FrameChannel::FinishLoop()
+    {
+        if (activeLoops.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            running.store(false);
         }
     }
 

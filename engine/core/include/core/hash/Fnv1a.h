@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
 #include <string_view>
 
 namespace sky {
@@ -17,7 +18,7 @@ namespace sky {
 
     inline constexpr uint32_t Fnv1a32(std::string_view str)
     {
-        uint32_t res = FNVOffsetBias32;
+        uint32_t res  = FNVOffsetBias32;
         auto     size = static_cast<uint32_t>(str.size());
         for (uint32_t i = 0; i < size; ++i) {
             // cast to uint8_t: plain char is signed on x86 and unsigned on ARM,
@@ -28,11 +29,21 @@ namespace sky {
         return res;
     }
 
-    inline constexpr uint64_t Fnv1a64(std::string_view str)
+    inline constexpr uint64_t Fnv1a64(std::span<const uint8_t> bytes, uint64_t seed = FNVOffsetBias64)
     {
-        uint64_t res  = FNVOffsetBias64;
+        uint64_t res = seed;
+        for (const uint8_t byte : bytes) {
+            res ^= byte;
+            res *= FNVPrime64;
+        }
+        return res;
+    }
+
+    inline constexpr uint64_t Fnv1a64(std::string_view str, uint64_t seed = FNVOffsetBias64)
+    {
+        uint64_t res  = seed;
         uint64_t size = str.size();
-        for (uint32_t i = 0; i < size; ++i) {
+        for (uint64_t i = 0; i < size; ++i) {
             res ^= static_cast<uint8_t>(str[i]);
             res *= FNVPrime64;
         }

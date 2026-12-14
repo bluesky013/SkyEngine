@@ -10,6 +10,7 @@ Define renderer lifecycle, scene adaptation, launcher integration, built-in geom
 
 Specify the Aurora renderer interface, owned scene and viewport commands, parallel CPU preparation, exact resource versions, bounded GPU scheduling, frame composition and safe lifecycle behavior of supported hosts.
 ## Requirements
+
 ### Requirement: adaptor 静态库 + runtime/editor 动态模块
 
 Aurora Framework 适配 SHALL 位于 engine/aurora/adaptor，目标为 Aurora.Adaptor.Static；Renderer foundation 实现 SHALL 位于 Aurora.Core.Static，核心不得依赖 Framework 或业务 plugin。运行时入口 SHALL 位于 engine/aurora/runtime 的 Aurora.Render；编辑扩展 SHALL 位于 engine/aurora/editor 的 Aurora.Render.Editor，注册编辑器功能而不建立第二个 Renderer。模块 SHALL 复用既有静态实现，支持配置指定的动态或 tagged static 入口。
@@ -479,18 +480,11 @@ project directory.
 - **THEN** 结果与先用相同参数计算 screen size 再调 `SelectLod(float)` 一致
 
 ### Requirement: LodGroup 资产数据与版本
+`LodGroupAssetData::Load` SHALL decode into a local candidate, validate `version == CURRENT_VERSION`, bounded level count (`<= 64`), remaining stream bytes, and finite `screenSize`, and SHALL invalidate the archive without clobbering pre-existing valid output on failure.
 
-`LodGroupAssetData`（`aurora/adaptor/assets/LodGroupAsset.h`）SHALL 携带 `version`（`CURRENT_VERSION`）与有序 `std::vector<LodGroupLevelData>`，其中 `LodGroupLevelData { float screenSize; Uuid mesh; }`。SHALL 提供 `Save`/`Load`（Bin）；`Load` SHALL 在 `version != CURRENT_VERSION` 时拒绝加载（清空数据并记录），SHALL NOT 静默按新布局解析旧数据。`AssetTraits<sky::aurora::LodGroup>` SHALL 为 `DataType = LodGroupAssetData`、`ASSET_TYPE = "AuroraLodGroup"`、`SERIALIZE_TYPE = BIN`。
-
-#### Scenario: 层级与版本往返
-
-- **WHEN** 以非空 `levels` 与 `version = CURRENT_VERSION` 序列化再反序列化 `LodGroupAssetData`
-- **THEN** `version` 与 `levels`（含顺序、`screenSize`、`mesh`）一致
-
-#### Scenario: 版本不匹配
-
-- **WHEN** 加载 `version != CURRENT_VERSION` 的 `LodGroupAssetData`
-- **THEN** 拒绝加载（保持空 levels），并记录错误
+#### Scenario: Malformed or mismatched LodGroup version leaves prior valid data intact
+- **WHEN** `LodGroupAssetData::Load` reads an unsupported version, oversized level count, or NaN `screenSize`
+- **THEN** the archive is marked invalid and any pre-existing `LodGroupAssetData` levels remain unmodified
 
 ### Requirement: Renderer 对象与模块边界
 
@@ -1552,3 +1546,9 @@ Aurora SHALL provide `ResolveDefaultRendererWorkers(uint32_t hardwareThreads)` r
 - **WHEN** a frame completes on `IRenderer` after toggling `SetGpuProfilingEnabled(true)`
 - **THEN** the `FrameCompleted` event provides non-negative CPU phase timings, active `prepareWorkers`/`encodeWorkers`, live/culled pass counts, transient logical vs physical heap bytes, cache hit/miss counts, and GPU pass intervals
 
+### Requirement: Targeted scene asset cache invalidation
+`SceneAssetSource::Refresh` SHALL consume `AssetManager::ConsumeProductChanges(lastProductSerial, changed)` and incrementally evict only affected image, material, skeletal-tuple (`meshId`/`skinId`/`rigId`/`matId`), and mesh payload caches while advancing `loadedRevision = manual + lastProductSerial`, falling back to full cache clear only when the change feed overflows or manual revision advances.
+
+#### Scenario: Single product hot-reload evicts only affected scene caches
+- **WHEN** one asset product is republished while unrelated meshes/textures remain cached in `SceneAssetSource`
+- **THEN** `Refresh()` evicts only the changed asset and dependent skeletal/material tuples without missing concurrent changes or wiping unrelated caches

@@ -7,6 +7,7 @@
 #include <rapidjson/stringbuffer.h>
 #include <rapidjson/writer.h>
 #include <string_view>
+#include <unordered_set>
 
 using namespace sky;
 
@@ -39,9 +40,10 @@ namespace {
 
 ProductStatus AuditPackagedProducts(const std::string &manifestPath)
 {
-    const auto                path  = std::filesystem::path(manifestPath);
-    const NativeFileSystemPtr fs    = new NativeFileSystem(path.parent_path().string());
-    const auto                input = fs->OpenFile(path.filename().string());
+    const auto                path      = std::filesystem::path(manifestPath);
+    const auto                parentDir = path.parent_path().empty() ? std::filesystem::path(".") : path.parent_path();
+    const NativeFileSystemPtr fs        = new NativeFileSystem(parentDir.string());
+    const auto                input     = fs->OpenFile(path.filename().string());
     std::string               text;
     if (!input || !input->ReadString(text))
         return {ProductError::IOError, "Cannot read package asset roots"};
@@ -57,8 +59,8 @@ ProductStatus AuditPackagedProducts(const std::string &manifestPath)
         const std::string name = entry.GetString();
         if (std::find(bundles.begin(), bundles.end(), name) != bundles.end())
             return Invalid("Duplicate package bundle name");
-        FileSystemPtr source = new NativeFileSystem((path.parent_path() / name).string());
-        AssetManager::Get()->AddAssetProductBundle(new PackageAssetBundle(source, name));
+        FileSystemPtr source = new NativeFileSystem((parentDir / name).string());
+        AssetManager::Get()->AddAssetProductBundle(new AssetProductBundle(source, name));
         bundles.push_back(name);
     }
     struct Request {
@@ -90,9 +92,13 @@ ProductStatus AuditPackagedProducts(const std::string &manifestPath)
         std::string            bundle;
         AssetProductInspection asset;
     };
-    std::map<Uuid, Product> products;
+    std::map<Uuid, Product>  products;
+    std::unordered_set<Uuid> queued;
+    for (const auto &req : pending) {
+        queued.insert(req.uuid);
+    }
     for (size_t index = 0; index < pending.size(); ++index) {
-        if (pending.size() > 100000)
+        if (products.size() > 100000)
             return Invalid("Package dependency limit exceeded");
         const auto request = pending[index];
         if (const auto found = products.find(request.uuid); found != products.end()) {
@@ -113,8 +119,11 @@ ProductStatus AuditPackagedProducts(const std::string &manifestPath)
             return {status.error, request.uuid.ToString() + ": " + status.message};
         if (!request.type.empty() && request.type != product.asset.type)
             return Invalid("World asset type mismatch for " + request.uuid.ToString());
-        for (const auto &dependency : product.asset.dependencies)
-            pending.push_back({dependency, {}});
+        for (const auto &dependency : product.asset.dependencies) {
+            if (queued.insert(dependency).second) {
+                pending.push_back({dependency, {}});
+            }
+        }
         product.asset.payload.Reset(nullptr);
         products.emplace(request.uuid, std::move(product));
     }
@@ -141,12 +150,14 @@ ProductStatus AuditPackagedProducts(const std::string &manifestPath)
     }
     writer.EndArray();
     writer.EndObject();
-    const auto report = fs->CreateOrOpenFile("asset-closure.json");
-    const auto stream = report ? report->WriteAsArchive() : OStreamArchivePtr{};
-    if (!stream || !stream->SaveRaw(output.GetString(), output.GetSize()))
-        return {ProductError::IOError, "Cannot write verified package closure"};
-    stream->GetStream().flush();
-    if (!stream->GetStream())
-        return {ProductError::IOError, "Cannot flush verified package closure"};
+    const FilePath           staging("asset-closure.json." + Uuid::Create().ToString() + ".tmp");
+    std::span<const uint8_t> reportBytes(reinterpret_cast<const uint8_t *>(output.GetString()), output.GetSize());
+    if (const auto written = fs->WriteFileExclusive(staging, reportBytes); !written) {
+        return {ProductError::IOError, "Cannot write verified package closure: " + written.message};
+    }
+    if (const auto replaced = fs->ReplaceFileAtomic(staging, FilePath("asset-closure.json")); !replaced) {
+        (void)fs->RemoveFile(staging);
+        return {ProductError::IOError, "Cannot commit verified package closure: " + replaced.message};
+    }
     return {};
 }
