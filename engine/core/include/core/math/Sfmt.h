@@ -3,6 +3,11 @@
 //
 
 #pragma once
+// SFMT.h references __m256i/__m512i whenever __AVX2__ is defined (e.g. x86-64-v3),
+// but only includes <immintrin.h> when HAVE_SSE2 is also defined.
+#if defined(__AVX2__) && !defined(HAVE_SSE2)
+#include <immintrin.h>
+#endif
 #include <SFMT.h>
 #include <mutex>
 
