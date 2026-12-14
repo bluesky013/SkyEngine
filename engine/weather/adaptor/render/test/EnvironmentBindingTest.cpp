@@ -484,7 +484,7 @@ TEST(CelestialLightEditing, JsonRejectsMalformedAndConflictingRolesWithoutMutati
     const auto baseline = saved.str();
     for (const auto &[value, expected] : {std::pair{"false", "World permits one explicitly bound sun and one moon"},
                                           {"1", "Expected a boolean JSON value"},
-                                          {"[]", "JSON input has no current value"},
+                                          {"[]", "Expected a scalar JSON value"},
                                           {"[true]", "Expected a scalar JSON value"}}) {
         rapidjson::Document json, replacement;
         json.Parse(baseline.c_str());

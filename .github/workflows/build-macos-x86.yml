@@ -74,8 +74,8 @@ jobs:
         if: always()
         run: |
           if command -v sccache >/dev/null 2>&1; then
-            sccache --show-stats
-            sccache --stop-server
+            sccache --show-stats || true
+            sccache --stop-server || true
           fi
 
       - name: Run headless tests

@@ -83,7 +83,8 @@ jobs:
         run: |
           if (Get-Command sccache -ErrorAction SilentlyContinue) {
             sccache --show-stats
-            sccache --stop-server
+            sccache --stop-server 2>$null
+            $global:LASTEXITCODE = 0
           }
 
       - name: Run headless tests
