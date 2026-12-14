@@ -4,6 +4,7 @@
 //
 
 #include <core/type/TypeInfo.h>
+#include <cstring>
 #include <editor/core/property/ReflectedForm.h>
 #include <framework/serialization/SerializationContext.h>
 

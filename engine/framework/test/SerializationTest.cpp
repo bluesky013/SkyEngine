@@ -4,6 +4,7 @@
 
 #include <array>
 #include <core/logger/Logger.h>
+#include <cstring>
 #include <core/math/Color.h>
 #include <core/math/Matrix4.h>
 #include <core/name/Name.h>

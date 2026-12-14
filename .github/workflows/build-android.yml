@@ -33,13 +33,16 @@ jobs:
         uses: mozilla-actions/sccache-action@v0.0.9
 
       - name: Configure sccache directory
-        run: echo "SCCACHE_DIR=${{ runner.temp }}/sccache" >> "$GITHUB_ENV"
+        run: |
+          mkdir -p "${{ runner.temp }}/sccache"
+          echo "SCCACHE_DIR=${{ runner.temp }}/sccache" >> "$GITHUB_ENV"
 
-      - name: Cache sccache
-        uses: actions/cache@v4
+      - name: Restore sccache
+        id: sccache-cache
+        uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/sccache
-          key: sccache-Android-Debug-${{ github.sha }}
+          key: sccache-Android-Debug-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             sccache-Android-Debug-
 
@@ -172,3 +175,10 @@ jobs:
             sccache --show-stats || true
             sccache --stop-server || true
           fi
+
+      - name: Save sccache
+        if: always() && !cancelled() && steps.sccache-cache.outputs.cache-primary-key != '' && steps.sccache-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: ${{ steps.sccache-cache.outputs.cache-primary-key }}

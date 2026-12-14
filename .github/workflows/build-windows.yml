@@ -34,13 +34,15 @@ jobs:
       - name: Configure sccache directory
         shell: pwsh
         run: |
+          New-Item -ItemType Directory -Force -Path "${{ runner.temp }}/sccache" | Out-Null
           "SCCACHE_DIR=${{ runner.temp }}/sccache" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-      - name: Cache sccache
-        uses: actions/cache@v4
+      - name: Restore sccache
+        id: sccache-cache
+        uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/sccache
-          key: sccache-Win32-Debug-${{ github.sha }}
+          key: sccache-Win32-Debug-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             sccache-Win32-Debug-
 
@@ -86,6 +88,13 @@ jobs:
             sccache --stop-server 2>$null
             $global:LASTEXITCODE = 0
           }
+
+      - name: Save sccache
+        if: always() && !cancelled() && steps.sccache-cache.outputs.cache-primary-key != '' && steps.sccache-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: ${{ steps.sccache-cache.outputs.cache-primary-key }}
 
       - name: Run headless tests
         shell: pwsh
