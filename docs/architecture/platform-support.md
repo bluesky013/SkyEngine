@@ -23,7 +23,7 @@ caveats** that repeatedly bite when adding platform-specific code. It is grounde
 | Timing | performance counter | Mach clock | monotonic nanosecond clock | Mach clock |
 | RHI backend | DX12 (`aurora/rhi/dx12`), Vulkan | Metal (`aurora/rhi/metal`), Vulkan | Vulkan | Metal |
 | Editor (`SandboxEditor` / `SandboxModule`) | main baseline | builds; native platform tests pass | not a mobile editor target | not a mobile editor target |
-| GitHub Actions CI (`cmake.yml`) | `windows-debug` (build + headless CTest) | `macos-x86-debug` (build + headless CTest); `MacOS-arm` not in CI | `android-debug` (arm64-v8a compile) | `ios-debug` (OS64 arm64 unsigned compile) |
+| GitHub Actions CI (`build-*.yml`) | `build-windows.yml` (build + headless CTest) | `build-macos-x86.yml` (build + headless CTest); `MacOS-arm` not in CI | `build-android.yml` (arm64-v8a APK compile) | `build-ios.yml` (OS64 arm64 unsigned compile) |
 
 Platform selection is done in `engine/framework/CMakeLists.txt`: Windows, Darwin (Cocoa + POSIX),
 Android (GameActivity), iOS (UIKit + POSIX), Linux (X11 + POSIX) and OHOS (XComponent).

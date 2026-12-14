@@ -1,0 +1,174 @@
+name: Build Android
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android-debug:
+    name: Android (arm64-v8a Debug)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      SCCACHE_CACHE_SIZE: 2G
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v5
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: Configure sccache directory
+        run: echo "SCCACHE_DIR=${{ runner.temp }}/sccache" >> "$GITHUB_ENV"
+
+      - name: Cache sccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: sccache-Android-Debug-${{ github.sha }}
+          restore-keys: |
+            sccache-Android-Debug-
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-android-${{ hashFiles('engine/templates/ide/android/**') }}
+          restore-keys: |
+            gradle-android-
+
+      - name: Cache prebuilt Android Debug third-party SDK
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/sky_3rd/Android
+          key: sky-3rd-Android-Debug-${{ hashFiles('cmake/thirdparty_prebuilt.json', 'cmake/thirdparty.json') }}
+
+      - name: Fetch and verify prebuilt Android Debug third-party SDK
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 python/third_party_fetch.py -p Android -o "${{ runner.temp }}/sky_3rd" --config Debug
+
+      - name: Generate Android Gradle project (Prefab + sccache)
+        env:
+          SKY_3RD_PATH: ${{ runner.temp }}/sky_3rd/Android
+        run: |
+          # Pin NDK r28 to match the prebuilt Android 3rd-party SDK (built with NDK 28.1.13356709)
+          # and avoid bleeding-edge NDK r30+ Clang incompatibilities with third-party headers.
+          echo "Preinstalled NDKs:"
+          ls -1 "${ANDROID_HOME}/ndk" || true
+          NDK_DIR="$(ls -d "${ANDROID_HOME}"/ndk/28.* 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "${NDK_DIR}" ]; then
+            NDK_VER="$(basename "${NDK_DIR}")"
+          else
+            NDK_VER="28.1.13356709"
+          fi
+          echo "Using Android NDK: ${NDK_VER}"
+          python3 python/package_project.py create --dir "${{ runner.temp }}/android_ci" --name AndroidCiSmoke
+          python3 - "${NDK_VER}" "${{ runner.temp }}/android_ci/AndroidCiSmoke" <<'PY'
+          from pathlib import Path
+          import shutil
+          import sys
+
+          sys.path.insert(0, str(Path('python').resolve()))
+          import package_project as pkg
+
+          ndk_ver = sys.argv[1]
+          project_dir = Path(sys.argv[2]).resolve()
+          engine = Path('.').resolve()
+          sccache_bin = shutil.which('sccache') or 'sccache'
+          _, descriptor = pkg.load_descriptor(project_dir)
+          preset = {
+              'name': 'android-ci-debug',
+              'platform': 'android',
+              'bundleId': 'com.skyengine.androidcismoke',
+              'orientation': 'landscape',
+              'variant': 'debug',
+              'packing': 'dynamic',
+              'abis': ['arm64-v8a'],
+              'compileSdk': 34,
+              'minSdk': 31,
+              'targetSdk': 34,
+              'ndkVersion': ndk_ver,
+              'cacheVariables': {
+                  'ANDROID_STL': 'c++_static',
+                  'CMAKE_C_COMPILER_LAUNCHER': sccache_bin,
+                  'CMAKE_CXX_COMPILER_LAUNCHER': sccache_bin,
+                  'SKY_DEVELOP': False,
+                  'SKY_BUILD_SANDBOX': False,
+                  'SKY_BUILD_TOOL': False,
+                  'SKY_BUILD_TEST': False,
+                  'SKY_BUILD_NETWORK_ENET': False,
+                  'SKY_BUILD_AUDIO': False,
+                  'SKY_BUILD_USD': False,
+                  'SKY_BUILD_PYTHON': False,
+                  'SKY_USE_TRACY': False,
+              },
+          }
+          tokens = pkg.build_tokens(descriptor, preset, {})
+          tokens['{{ANDROID_CMAKE_ARGUMENTS}}'] = pkg.android_cmake_args(engine, preset)
+          out_dir = project_dir / 'build/android'
+          pkg.instantiate_template(engine / 'engine/templates/ide/android', out_dir, tokens)
+          PY
+
+      - name: Build Android Debug APK (Gradle Prefab + sccache)
+        run: |
+          GRADLE_DIR="${{ runner.temp }}/android_ci/AndroidCiSmoke/build/android"
+          "${GRADLE_DIR}/gradlew" -p "${GRADLE_DIR}" :app:assembleDebug --no-daemon
+
+      - name: Verify packaged arm64-v8a native libraries
+        run: |
+          APK="${{ runner.temp }}/android_ci/AndroidCiSmoke/build/android/app/build/outputs/apk/debug/app-debug.apk"
+          python3 - "${APK}" <<'PY'
+          from pathlib import Path
+          import sys
+          import zipfile
+
+          apk = Path(sys.argv[1])
+          if not apk.is_file():
+              raise SystemExit(f"Missing APK: {apk}")
+
+          with zipfile.ZipFile(apk) as zf:
+              libs = {
+                  info.filename: info.file_size
+                  for info in zf.infolist()
+                  if info.filename.startswith("lib/arm64-v8a/") and info.filename.endswith(".so")
+              }
+
+          print(f"APK: {apk} ({apk.stat().st_size / (1024 * 1024):.1f} MiB), {len(libs)} arm64-v8a .so files:")
+          for name in sorted(libs):
+              print(f"  {name:50s} {libs[name] / (1024 * 1024):6.2f} MiB")
+
+          required = [
+              "lib/arm64-v8a/libAndroidCiSmoke.so",
+              "lib/arm64-v8a/libAurora.Vulkan.so",
+              "lib/arm64-v8a/libAurora.Render.so",
+              "lib/arm64-v8a/libAurora.Metadata.so",
+          ]
+          missing = [r for r in required if libs.get(r, 0) <= 0]
+          if missing:
+              raise SystemExit(f"Missing or empty required native libraries: {missing}")
+          PY
+
+      - name: Show sccache stats and stop server
+        if: always()
+        run: |
+          if command -v sccache >/dev/null 2>&1; then
+            sccache --show-stats
+            sccache --stop-server
+          fi

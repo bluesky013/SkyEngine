@@ -1,0 +1,54 @@
+name: Build iOS
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ios-debug:
+    name: iOS (OS64 arm64 Debug)
+    runs-on: macos-15
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache prebuilt IOS Debug third-party SDK
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/sky_3rd/IOS
+            ${{ runner.temp }}/sky_3rd/intermediate/ios-cmake
+          key: sky-3rd-IOS-Debug-${{ hashFiles('cmake/thirdparty_prebuilt.json', 'cmake/thirdparty.json') }}
+
+      - name: Fetch and verify prebuilt IOS Debug third-party SDK
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 python/third_party_fetch.py -p IOS -o "${{ runner.temp }}/sky_3rd" --config Debug
+
+      - name: Configure CMake (iOS OS64 arm64 Debug)
+        run: |
+          cmake -S . -B build -G Xcode \
+            -DCMAKE_TOOLCHAIN_FILE="${{ runner.temp }}/sky_3rd/intermediate/ios-cmake/ios.toolchain.cmake" \
+            -DPLATFORM=OS64 \
+            -DDEPLOYMENT_TARGET=13.0 \
+            -D3RD_PATH="${{ runner.temp }}/sky_3rd/IOS" \
+            -DSKY_BUILD_SANDBOX=OFF \
+            -DSKY_BUILD_TOOL=OFF \
+            -DSKY_BUILD_TEST=OFF \
+            -DSKY_BUILD_NETWORK_ENET=OFF \
+            -DSKY_BUILD_AUDIO=OFF \
+            -DSKY_BUILD_USD=OFF \
+            -DSKY_BUILD_PYTHON=OFF \
+            -DSKY_USE_TRACY=OFF
+
+      - name: Build (iOS OS64 arm64 Debug)
+        run: cmake --build build --config Debug --parallel -- CODE_SIGNING_ALLOWED=NO
