@@ -26,6 +26,7 @@ if (SKY_BUILD_TEST)
             Aurora.FrameBackend.Static
             Aurora.Pipeline.Static
             3rdParty::googletest
+        LABELS gpu
     )
 
     target_include_directories(Aurora.RHITest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/vulkan/include)

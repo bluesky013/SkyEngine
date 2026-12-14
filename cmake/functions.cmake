@@ -78,13 +78,30 @@ function(sky_add_library)
                 endif()
 
                 get_target_property(tmpDlls ${dep} INTERFACE_DYN_LIBS)
-                if (tmpDlls)
+                if (tmpDlls AND CMAKE_RUNTIME_OUTPUT_DIRECTORY)
+                    get_property(_sky_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+                    set(_sky_dyn_dir "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
+                    if (_sky_multi_config)
+                        string(APPEND _sky_dyn_dir "/$<CONFIG>")
+                        foreach(_cfg IN LISTS CMAKE_CONFIGURATION_TYPES)
+                            string(TOUPPER "${_cfg}" _cfg_upper)
+                            if (CMAKE_RUNTIME_OUTPUT_DIRECTORY_${_cfg_upper})
+                                set(_sky_dyn_dir "$<IF:$<CONFIG:${_cfg}>,${CMAKE_RUNTIME_OUTPUT_DIRECTORY_${_cfg_upper}},${_sky_dyn_dir}>")
+                            endif()
+                        endforeach()
+                    elseif (CMAKE_BUILD_TYPE)
+                        string(TOUPPER "${CMAKE_BUILD_TYPE}" _cfg_upper)
+                        if (CMAKE_RUNTIME_OUTPUT_DIRECTORY_${_cfg_upper})
+                            set(_sky_dyn_dir "${CMAKE_RUNTIME_OUTPUT_DIRECTORY_${_cfg_upper}}")
+                        endif()
+                    endif()
                     foreach(dll ${tmpDlls})
                         get_filename_component(dllName ${dll} NAME)
                         add_custom_command(TARGET ${TMP_TARGET} POST_BUILD
-                                COMMAND ${CMAKE_COMMAND} -E copy
-                                ${dll}
-                                ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/$<CONFIG>/${dllName}
+                                COMMAND ${CMAKE_COMMAND} -E make_directory "${_sky_dyn_dir}"
+                                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                                "${dll}"
+                                "${_sky_dyn_dir}/${dllName}"
                                 )
                     endforeach()
                 endif()
@@ -133,7 +150,7 @@ function(sky_add_test)
     cmake_parse_arguments(TMP
         ""
         "TARGET;WORKING_DIR"
-        "SOURCES;INCS;LIBS"
+        "SOURCES;INCS;LIBS;LABELS"
         ${ARGN}
         )
 
@@ -161,6 +178,9 @@ function(sky_add_test)
         COMMAND ${TMP_TARGET}
         WORKING_DIRECTORY ${TMP_WORKING_DIR}
     )
+    if(TMP_LABELS)
+        set_tests_properties(${TMP_TARGET} PROPERTIES LABELS "${TMP_LABELS}")
+    endif()
     if(CURRENT_FOLDER)
         set_target_properties(${TMP_TARGET} PROPERTIES FOLDER ${CURRENT_FOLDER})
     endif ()

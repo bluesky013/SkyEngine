@@ -58,5 +58,5 @@ if (SKY_BUILD_TEST)
             3rdParty::googletest
     )
     target_compile_definitions(Aurora.AdaptorTest PRIVATE
-        SHADER_TEST_SOURCE_ROOT="${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/$<CONFIG>/assets/shaders")
+        SHADER_TEST_SOURCE_ROOT="$<TARGET_FILE_DIR:Aurora.AdaptorTest>/assets/shaders")
 endif ()

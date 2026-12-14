@@ -1,8 +1,14 @@
 file(GLOB TEST_SOURCES *.cpp)
+set(JOLT_TEST_LIBS JoltPhysics.Adaptor.Static JoltPhysics.Render.Static JoltPhysics.Builder.Static Content.Assets.Static 3rdParty::jolt 3rdParty::googletest)
+if (TARGET AuroraCook.Static)
+    list(APPEND JOLT_TEST_LIBS AuroraCook.Static)
+else ()
+    list(REMOVE_ITEM TEST_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/JoltMeshConversionTest.cpp")
+endif ()
 sky_add_test(TARGET JoltPhysicsTest
     SOURCES ${TEST_SOURCES}
     INCS ../shared ../adaptor/src/assets ../adaptor/src/backend ../render
-    LIBS JoltPhysics.Adaptor.Static JoltPhysics.Render.Static JoltPhysics.Builder.Static AuroraCook.Static Content.Assets.Static 3rdParty::jolt 3rdParty::googletest
+    LIBS ${JOLT_TEST_LIBS}
     WORKING_DIR $<TARGET_FILE_DIR:JoltPhysicsTest>
 )
 add_dependencies(JoltPhysicsTest JoltPhysicsModule JoltPhysicsRenderModule JoltPhysics.Builder)

@@ -30,9 +30,24 @@ parser.add_argument('-k', '--check', action='store_true', default=False, help='�
 parser.add_argument('--strict', action='store_true', default=False, help='配合 --check：输出目录缺失也视为失败')
 parser.add_argument('-f', '--force', action='store_true', default=False, help='强制重新构建（忽略增量缓存）')
 parser.add_argument('-a', '--archive', type=str, help='可选：将平台输出打包到指定的 zip 路径（不修改受跟踪文件）')
+parser.add_argument('--configs', type=str, default='Debug,Release',
+                    help='编译配置列表，逗号分隔（如 Debug、Release、Debug,Release；默认 Debug,Release）')
+parser.add_argument('--exclude', action='append', default=[],
+                    help='跳过的三方库包名（可重复传入）')
 args = parser.parse_args()
 if args.ios_platform is not None and args.platform != 'IOS':
     parser.error('--ios-platform is only valid with --platform IOS')
+
+
+def parse_build_configs(raw):
+    items = [item.strip() for item in (raw or 'Debug,Release').split(',') if item.strip()]
+    valid = {'Debug', 'Release'}
+    if not items or any(item not in valid for item in items):
+        parser.error(f'--configs must be a comma-separated subset of Debug,Release; got {raw!r}')
+    return list(dict.fromkeys(items))
+
+
+BUILD_CONFIGS = parse_build_configs(args.configs)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -143,10 +158,23 @@ def run_git_with_retry(label, operation):
 def is_commit_hash(ref):
     return bool(ref) and COMMIT_HASH_RE.fullmatch(ref) is not None
 
+def _is_relevant_package_key_field(field, target):
+    if field in ('name', 'platforms'):
+        return False
+    if field.startswith('options_'):
+        if field == f'options_{target}':
+            return True
+        # HarmonyOS inherits options_Android in package_options().
+        if target == 'HarmonyOS' and field == 'options_Android':
+            return True
+        return False
+    return True
+
+
 def compute_package_key(package, platform=None):
-    """Compute a hash from package config to detect changes."""
-    relevant = {k: v for k, v in package.items() if k not in ('name',)}
+    """Compute a hash from package config fields that affect the target platform."""
     target = platform or args.platform
+    relevant = {k: v for k, v in package.items() if _is_relevant_package_key_field(k, target)}
     if package.get('dependencies'):
         manifest = Path(args.engine) / 'cmake/thirdparty.json'
         definitions = {item['name']: item for item in json.loads(manifest.read_text(encoding='utf-8'))['packages']}
@@ -463,10 +491,11 @@ def run_cmake(build_dir: str, source_dir: str, build_type, options: dict[str, st
     Path(build_dir).mkdir(parents=True, exist_ok=True)
 
     # 准备CMake命令
+    generator = resolve_cmake_generator(args.platform)
     if cache:
-        cmake_cmd = ["cmake", "-S", source_dir, "-C", cache, "-B", build_dir, "-G", tool_chain[args.platform]]
+        cmake_cmd = ["cmake", "-S", source_dir, "-C", cache, "-B", build_dir, "-G", generator]
     else:
-        cmake_cmd = ["cmake", "-S", source_dir, "-B", build_dir, "-G", tool_chain[args.platform]]
+        cmake_cmd = ["cmake", "-S", source_dir, "-B", build_dir, "-G", generator]
 
     # 添加选项
     if options:
@@ -631,6 +660,13 @@ def fill_android_config(options):
     options['ANDROID_STL'] = 'c++_static'
     options['ANDROID_PLATFORM'] = 'android-31'
     options['CMAKE_TOOLCHAIN_FILE'] = toolchain
+    if not shutil.which('ninja'):
+        cmake_root = Path(get_android_sdk_path()) / 'cmake'
+        ninja_name = 'ninja.exe' if os.name == 'nt' else 'ninja'
+        if cmake_root.is_dir():
+            candidates = sorted(cmake_root.glob(f'*/bin/{ninja_name}'))
+            if candidates:
+                options['CMAKE_MAKE_PROGRAM'] = candidates[-1].as_posix()
 
 def resolve_harmonyos_sdk():
     value = args.ohos_sdk or os.environ.get('OHOS_SDK_NATIVE')
@@ -670,6 +706,33 @@ def package_options(package, platform):
     return options
 
 
+def resolve_linux_ninja():
+    found = shutil.which('ninja')
+    if found:
+        return found
+    for candidate in (
+        Path(sys.executable).parent / 'ninja',
+        Path(sys.executable).resolve().parent / 'ninja',
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate.as_posix()
+    return None
+
+
+def resolve_cmake_generator(platform):
+    generator = tool_chain[platform]
+    if platform == 'Linux' and generator == 'Ninja' and not resolve_linux_ninja():
+        return 'Unix Makefiles'
+    return generator
+
+
+def fill_linux_config(options):
+    options.setdefault('CMAKE_POSITION_INDEPENDENT_CODE', 'ON')
+    ninja = resolve_linux_ninja()
+    if ninja and not shutil.which('ninja'):
+        options.setdefault('CMAKE_MAKE_PROGRAM', ninja)
+
+
 def fill_common_options(options, build_type, install_dir):
     cmake_modules_path = os.path.join(args.engine, 'cmake', 'thirdparty').replace('\\', '/')
     options['3RD_PATH'] = get_platform_output_root()
@@ -688,6 +751,8 @@ def fill_common_options(options, build_type, install_dir):
         fill_ios_config(options)
     elif args.platform in MACOS_ARCHITECTURES:
         options.update(apple_target_options(args.platform))
+    elif args.platform == 'Linux':
+        fill_linux_config(options)
 
 def slang_build_identity(source_dir, options):
     try:
@@ -769,9 +834,10 @@ def build_package_type(name, source_dir, build_type, options, cache, components,
         # header-only: configure + install only, skip build
         Path(build_dir).mkdir(parents=True, exist_ok=True)
 
-        cmake_cmd = ["cmake", "-S", source_dir, "-B", build_dir, "-G", tool_chain[args.platform]]
+        generator = resolve_cmake_generator(args.platform)
+        cmake_cmd = ["cmake", "-S", source_dir, "-B", build_dir, "-G", generator]
         if cache:
-            cmake_cmd = ["cmake", "-S", source_dir, "-C", cache, "-B", build_dir, "-G", tool_chain[args.platform]]
+            cmake_cmd = ["cmake", "-S", source_dir, "-C", cache, "-B", build_dir, "-G", generator]
         if options:
             for key, value in options.items():
                 cmake_cmd.extend([f"-D{key}={value}"])
@@ -930,10 +996,10 @@ def build_package(name, source_dir, options, cache, components, header_only=Fals
         if not build_package_type(name, source_dir, 'Release', dict(options), cache, components, header_only=True, install_layout=install_layout):
             return False
     else:
-        if not build_package_type(name, source_dir, 'Debug', dict(options), cache, components, install_layout=install_layout):
-            return False
-        if not build_package_type(name, source_dir, 'Release', dict(options), cache, components, install_layout=install_layout):
-            return False
+        configs = ('Debug', 'Release') if install_layout == 'config-prefix' else parse_build_configs(getattr(args, 'configs', 'Debug,Release'))
+        for build_type in configs:
+            if not build_package_type(name, source_dir, build_type, dict(options), cache, components, install_layout=install_layout):
+                return False
     print("build package done")
     return True
 
@@ -1041,12 +1107,13 @@ def process_package(package):
             update_cmd = ["git", "submodule", "update", "--init", "--recursive", subName]
             subprocess.run(update_cmd, cwd=clone_dir, check=True)
 
-    # try to apply patch
+    # Normalize CRLF so Windows core.autocrlf checkouts do not corrupt unified diffs.
     patch_path = os.path.join(args.engine, 'cmake', 'patches', name + '.patch')
     if os.path.exists(patch_path):
         repo.git.reset('--hard')
         repo.git.clean('-f')
-        repo.git.apply(patch_path)
+        patch_bytes = Path(patch_path).read_bytes().replace(b'\r\n', b'\n')
+        subprocess.run(['git', 'apply', '-'], cwd=str(clone_dir), input=patch_bytes, check=True)
         print('Apply Patch 成功')
 
     if custom_only:
@@ -1144,9 +1211,10 @@ def check_platform(packages, platform):
 
     hard_fail = 0
     warn = 0
+    excluded = set(getattr(args, 'exclude', None) or ())
     for pkg in packages:
         name = pkg.get('name', '')
-        if not name:
+        if not name or name in excluded:
             continue
 
         platforms = pkg.get('platforms')
@@ -1238,9 +1306,10 @@ def app_main():
     filtered = packages
 
     built_any = False
+    excluded = set(getattr(args, 'exclude', None) or ())
     for package in filtered:
         name = package.get('name', '')
-        if not name:
+        if not name or name in excluded:
             continue
         platforms = package.get('platforms')
         if platforms and args.platform not in platforms:

@@ -15,6 +15,7 @@
 #include <framework/world/World.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <vector>

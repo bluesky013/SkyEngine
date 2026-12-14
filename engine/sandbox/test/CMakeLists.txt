@@ -158,4 +158,19 @@ if (SKY_BUILD_SANDBOX AND SKY_BUILD_TEST)
         SKY_TEST_ENGINE_ROOT="${CMAKE_SOURCE_DIR}"
         SKY_TEST_PYTHON="${Python3_EXECUTABLE}"
     )
+
+    sky_add_test(TARGET SandboxProject.LocaleTest
+        SOURCES
+            SandboxProjectLocaleTest.cpp
+            main.cpp
+        WORKING_DIR ${CMAKE_SOURCE_DIR}
+        LIBS SandboxModule.Static Aurora.Render.Editor 3rdParty::googletest
+        LABELS locale
+    )
+    target_compile_definitions(SandboxProject.LocaleTest PRIVATE SKY_TEST_CONTENT_EDITOR=1)
+    target_include_directories(SandboxProject.LocaleTest PRIVATE ../module/src)
+    target_compile_definitions(SandboxProject.LocaleTest PRIVATE
+        SKY_TEST_ENGINE_ROOT="${CMAKE_SOURCE_DIR}"
+        SKY_TEST_PYTHON="${Python3_EXECUTABLE}"
+    )
 endif ()

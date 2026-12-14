@@ -13,6 +13,7 @@
 #include <core/logger/Logger.h>
 #include <core/profile/Profiler.h>
 
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <unordered_set>

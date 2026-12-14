@@ -54,7 +54,8 @@ if (SKY_BUILD_TEST AND WIN32)
         SOURCES GpuTestMain.cpp EditorHostNativeTest.cpp RendererHostNativeTest.cpp RendererRuntimeTest.cpp TsaaAcceptanceTest.cpp TsaaResolveNativeTest.cpp FrameSchedulerTest.cpp FrameResourceStateTest.cpp GpuSubmissionTest.cpp FrameContextTest.cpp FrameGraphTest.cpp VulkanFrameCompilerTest.cpp VulkanDeviceConfigTest.cpp D3D12FrameCompilerTest.cpp FrameAllocationTest.cpp ResourceUploadTest.cpp IndexedRasterTest.cpp ImageSubresourceTest.cpp FrameTransientTest.cpp
         INCS ../../src/renderer
         LIBS EditorRender EditorShell Content.Editor.Static Aurora.Core.Static Aurora.Adaptor.Static Aurora.RHI.Static Aurora.FrameBackend.Static Aurora.Vulkan Aurora.DX12 Aurora.ShaderCompiler.Static 3rdParty::googletest 3rdParty::vulkan_headers 3rdParty::vma 3rdParty::d3d12ma
-        WORKING_DIR $<TARGET_FILE_DIR:Aurora.Renderer.GpuSubmissionTest>)
+        WORKING_DIR $<TARGET_FILE_DIR:Aurora.Renderer.GpuSubmissionTest>
+        LABELS gpu)
     target_include_directories(Aurora.Renderer.GpuSubmissionTest PRIVATE
         ${PROJECT_SOURCE_DIR}/engine/aurora/core/test
         ${PROJECT_SOURCE_DIR}/engine/aurora/pipeline/shaders

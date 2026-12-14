@@ -33,13 +33,14 @@ if (SKY_BUILD_TEST)
         INCS ${CMAKE_CURRENT_SOURCE_DIR}/../core/test
         SOURCES ../core/test/renderer/RendererModuleTest.cpp
         LIBS Aurora.Adaptor.Static Framework 3rdParty::googletest
-        WORKING_DIR $<TARGET_FILE_DIR:Aurora.Renderer.ModuleTest>)
+        WORKING_DIR $<TARGET_FILE_DIR:Aurora.Renderer.ModuleTest>
+        LABELS gpu)
     if (SKY_MODULE_PACKAGING STREQUAL "static")
         target_compile_definitions(Aurora.Renderer.ModuleTest PRIVATE AURORA_RENDERER_PACKAGED_STATIC)
         target_link_libraries(Aurora.Renderer.ModuleTest Aurora.Render Aurora.Metadata Animation.GraphAssets)
     else()
         add_dependencies(Aurora.Renderer.ModuleTest Aurora.Render Aurora.Metadata)
-        if (SKY_DEVELOP AND (CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR CMAKE_SYSTEM_NAME STREQUAL "Windows"))
+        if (SKY_DEVELOP AND (CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR CMAKE_SYSTEM_NAME STREQUAL "Windows" OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
             target_compile_definitions(Aurora.Renderer.ModuleTest PRIVATE AURORA_COOK_MODULE_FIXTURE)
             target_link_libraries(Aurora.Renderer.ModuleTest Physics.SoftBody.Interface)
             add_dependencies(Aurora.Renderer.ModuleTest Aurora.Cook)
@@ -51,7 +52,8 @@ if (SKY_BUILD_TEST)
         INCS ${CMAKE_CURRENT_SOURCE_DIR}/../core/test
         SOURCES ../core/test/renderer/RendererModuleTest.cpp src/AuroraRegistry.cpp
         LIBS Aurora.Adaptor.Static Framework 3rdParty::googletest
-        WORKING_DIR $<TARGET_FILE_DIR:Aurora.Renderer.StaticModuleTest>)
+        WORKING_DIR $<TARGET_FILE_DIR:Aurora.Renderer.StaticModuleTest>
+        LABELS gpu)
     target_compile_definitions(Aurora.Renderer.StaticModuleTest PRIVATE
         AURORA_RENDERER_STATIC_FIXTURE SKY_MODULE_STATIC SKY_MODULE_TAG=Aurora_Render_Contract)
     sky_source_compile_variant(TARGET Aurora.Renderer.StaticModuleTest OWNER Aurora.Render
