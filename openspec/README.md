@@ -72,6 +72,8 @@
 `specs/curve/spec.md` 在该 change 归档时生成。
 `weather` 领域由 `add-weather-system` 引入，已登记到 `capability-map.json`；主规范
 `specs/weather/spec.md` 在该 change 经用户确认归档时生成。
+`script` 领域由 `add-unified-script-abstraction` 引入，已登记到 `capability-map.json`；主规范
+`specs/script/spec.md` 在该 change 经用户确认归档时生成。
 
 ## 维护方式
 

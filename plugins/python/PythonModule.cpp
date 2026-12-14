@@ -3,49 +3,18 @@
 //
 
 #include <framework/interface/IModule.h>
-#include <python/PythonApi.h>
 #include <python/PythonEngine.h>
-#include <core/environment/Environment.h>
+#include <script/ScriptBackendRegistry.h>
 
 #include <string>
 
 namespace sky::py {
 
-    void PythonAttachEnvironment(void *environment)
-    {
-        Environment::Attach(static_cast<Environment *>(environment));
-    }
-
-    void PythonDetachEnvironment()
-    {
-        Environment::Detach();
-    }
-
-    bool PythonInit()
-    {
-        return PythonEngine::Get()->Init();
-    }
-
-    void PythonShutdown()
-    {
-        PythonEngine::Get()->Shutdown();
-    }
-
-    bool PythonRunString(const char *source)
-    {
-        return source != nullptr && PythonEngine::Get()->RunString(source);
-    }
-
-    bool PythonRunFile(const char *path)
-    {
-        return path != nullptr && PythonEngine::Get()->RunFile(path);
-    }
-
     static const char *SCRIPT_ARG_PREFIX = "--python-script=";
 
     class PythonModule : public IModule {
     public:
-        PythonModule() = default;
+        PythonModule()           = default;
         ~PythonModule() override = default;
 
         bool Init(const StartArguments &args) override;
@@ -54,6 +23,9 @@ namespace sky::py {
 
     private:
         bool ProcessArgs(const StartArguments &args);
+
+        PythonBackend backend;
+        bool          registered = false;
     };
 
     bool PythonModule::ProcessArgs(const StartArguments &args)
@@ -66,7 +38,7 @@ namespace sky::py {
         for (const auto &value : args.values) {
             if (value.rfind(prefix, 0) == 0) {
                 const std::string path = value.substr(prefix.size());
-                if (!path.empty() && !PythonEngine::Get()->RunFile(path)) {
+                if (!path.empty() && !PythonEngine::Get()->RunFile(std::string_view(path)).Ok()) {
                     return false;
                 }
             }
@@ -81,15 +53,21 @@ namespace sky::py {
             return false;
         }
 
+        registered = script::ScriptBackendRegistry::Get().Register("python", &backend);
         return true;
     }
 
     void PythonModule::Tick(float delta)
     {
+        PythonEngine::Get()->Tick(delta);
     }
 
     void PythonModule::Shutdown()
     {
+        if (registered) {
+            script::ScriptBackendRegistry::Get().Unregister("python");
+            registered = false;
+        }
         PythonEngine::Get()->Shutdown();
         PythonEngine::Destroy();
     }

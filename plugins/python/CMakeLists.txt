@@ -5,7 +5,7 @@ include(${ENGINE_ROOT}/cmake/plugin_config.cmake)
 
 # The cpython package records whether it was built with _ssl/_hashlib (ssl.txt).
 # Build-time is the source of truth: whenever the core embeds ssl, pull OpenSSL so
-# Findcpython links it — regardless of the SKY_PYTHON_SSL configure hint.
+# Findcpython links it -- regardless of the SKY_PYTHON_SSL configure hint.
 set(_python_ssl OFF)
 if (SKY_PYTHON_SSL OR EXISTS "${3RD_PATH}/cpython/ssl.txt")
     set(_python_ssl ON)
@@ -19,11 +19,10 @@ endif ()
 
 sky_find_3rd(TARGET cpython DIR cpython)
 
-sky_add_module(TARGET PythonModule
+sky_add_library(TARGET PythonScript.Static STATIC
     SOURCES
         ${SRC_FILES}
         ${INC_FILES}
-        PythonModule.cpp
     PRIVATE_INC
         src
     PUBLIC_INC
@@ -31,8 +30,19 @@ sky_add_module(TARGET PythonModule
     PRIVATE_DEFS
         ${_python_ssl_defines}
     LINK_LIBS
+        Script
         Framework
         3rdParty::cpython
+)
+set_target_properties(PythonScript.Static PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+sky_add_module(TARGET PythonModule
+    SOURCES
+        PythonModule.cpp
+    PRIVATE_INC
+        src
+    LINK_LIBS
+        PythonScript.Static
 )
 
 sky_plugin_apply_target_dependencies(CONFIG "${CMAKE_CURRENT_LIST_DIR}/plugin.json")
@@ -44,7 +54,8 @@ if (SKY_BUILD_TEST)
         WORKING_DIR
             ${CMAKE_SOURCE_DIR}
         LIBS
-            PythonModule
+            PythonScript.Static
+            Script
             Framework
             3rdParty::googletest
     )
