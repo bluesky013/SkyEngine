@@ -5,6 +5,7 @@
 #include <framework/application/ModuleManager.h>
 
 #include "BuildOptions.h"
+#include <algorithm>
 #include <core/environment/Singleton.h>
 #include <core/logger/Logger.h>
 #include <framework/serialization/SerializationContext.h>
