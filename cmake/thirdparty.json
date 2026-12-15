@@ -217,6 +217,11 @@
 			"options": {
 				"FT_DISABLE_BZIP2": "ON"
 			},
+			"options_MacOS-arm": {
+				"FT_DISABLE_PNG": "ON",
+				"FT_DISABLE_BROTLI": "ON",
+				"FT_DISABLE_HARFBUZZ": "ON"
+			},
 			"options_Linux": {
 				"CMAKE_POSITION_INDEPENDENT_CODE": "ON",
 				"FT_DISABLE_ZLIB": "ON",
@@ -403,8 +408,7 @@
 			"header_only": false,
 			"platforms": [
 				"Win32",
-				"MacOS-x86",
-				"MacOS-arm"
+				"MacOS-x86"
 			],
 			"custom": "build.py",
 			"custom_need_platform": true
