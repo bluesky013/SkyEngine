@@ -23,7 +23,7 @@ caveats** that repeatedly bite when adding platform-specific code. It is grounde
 | Timing | performance counter | Mach clock | `steady_clock` (ns) | monotonic nanosecond clock | Mach clock |
 | RHI backend | DX12 (`aurora/rhi/dx12`), Vulkan | Metal (`aurora/rhi/metal`), Vulkan | Vulkan (X11/XCB) | Vulkan | Metal |
 | Editor (`SandboxEditor` / `SandboxModule`) | main baseline | builds; native platform tests pass | builds; headless tests pass (`libx11-dev` / `libxcb1-dev`) | not a mobile editor target | not a mobile editor target |
-| GitHub Actions CI (`build-*.yml`) | `build-windows.yml` (build + headless CTest) | `build-macos-x86.yml` (build + headless CTest); `MacOS-arm` not in CI | `build-linux.yml` (build + headless CTest) | `build-android.yml` (arm64-v8a APK compile) | `build-ios.yml` (OS64 arm64 unsigned compile) |
+| GitHub Actions CI (`build-*.yml`) | `build-windows.yml` (build + headless CTest) | `build-macos-x86.yml`, `build-macos-arm.yml` (build + headless CTest) | `build-linux.yml` (build + headless CTest) | `build-android.yml` (arm64-v8a APK compile) | `build-ios.yml` (OS64 arm64 unsigned compile) |
 
 Platform selection is done in `engine/framework/CMakeLists.txt`: Windows, Darwin (Cocoa + POSIX),
 Android (GameActivity), iOS (UIKit + POSIX), Linux (X11 + POSIX) and OHOS (XComponent).

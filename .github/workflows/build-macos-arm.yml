@@ -1,0 +1,102 @@
+name: Build macOS (arm64)
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos-arm-debug:
+    name: macOS (MacOS-arm Debug)
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      SCCACHE_CACHE_SIZE: 2G
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure Ninja is installed
+        run: |
+          if ! command -v ninja >/dev/null 2>&1; then
+            brew install ninja
+          fi
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: Configure sccache directory
+        run: |
+          mkdir -p "${{ runner.temp }}/sccache"
+          echo "SCCACHE_DIR=${{ runner.temp }}/sccache" >> "$GITHUB_ENV"
+
+      - name: Restore sccache
+        id: sccache-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: sccache-MacOS-arm-Debug-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            sccache-MacOS-arm-Debug-
+
+      - name: Cache prebuilt MacOS-arm Debug third-party SDK
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/sky_3rd/MacOS-arm
+          key: sky-3rd-MacOS-arm-Debug-${{ hashFiles('cmake/thirdparty_prebuilt.json', 'cmake/thirdparty.json') }}
+
+      - name: Fetch and verify prebuilt MacOS-arm Debug third-party SDK
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 python/third_party_fetch.py -p MacOS-arm -o "${{ runner.temp }}/sky_3rd" --config Debug
+
+      - name: Configure CMake
+        run: |
+          cmake -S . -B build -G "Ninja Multi-Config" \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+            -D3RD_PATH="${{ runner.temp }}/sky_3rd/MacOS-arm" \
+            -DSKY_BUILD_SANDBOX=ON \
+            -DSKY_BUILD_TEST=ON \
+            -DSKY_BUILD_USD=OFF \
+            -DSKY_BUILD_PYTHON=OFF \
+            -DSKY_USE_TRACY=OFF
+
+      - name: Build (Debug)
+        run: cmake --build build --config Debug --parallel
+
+      - name: Show sccache stats and stop server
+        if: always()
+        run: |
+          if command -v sccache >/dev/null 2>&1; then
+            sccache --show-stats || true
+            sccache --stop-server || true
+          fi
+
+      - name: Save sccache
+        if: always() && !cancelled() && steps.sccache-cache.outputs.cache-primary-key != '' && steps.sccache-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: ${{ steps.sccache-cache.outputs.cache-primary-key }}
+
+      - name: Run headless tests
+        run: |
+          ctest --test-dir build -C Debug --output-on-failure --timeout 180 \
+            -LE '^(gpu|locale)$'
+
+      - name: Upload CTest log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm-debug-ctest-log
+          path: build/Testing/Temporary/LastTest.log
+          if-no-files-found: ignore
