@@ -225,7 +225,8 @@
     "world-entity-ownership": "world",
     "world-subsystem-registry": "world",
     "weather": "weather",
-    "script": "script"
+    "script": "script",
+    "mcp": "mcp"
   },
   "renamedRequirements": [
     {
@@ -432,6 +433,13 @@
       "requirements": 6,
       "status": "pending-archive",
       "change": "add-unified-script-abstraction"
+    },
+    "mcp": {
+      "spec": "specs/mcp/spec.md",
+      "sourceCapabilities": 1,
+      "requirements": 6,
+      "status": "pending-archive",
+      "change": "add-engine-mcp-interface"
     }
   },
   "migrationProof": {

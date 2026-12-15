@@ -78,6 +78,12 @@
             "cmake_var": "SKY_BUILD_USD",
             "requires_editor": true,
             "enabled": false
+        },
+        {
+            "name": "mcp",
+            "dir": "mcp",
+            "cmake_var": "SKY_BUILD_MCP",
+            "enabled": false
         }
     ]
 }

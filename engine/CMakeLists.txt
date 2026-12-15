@@ -24,6 +24,7 @@ add_subdirectory(navigation)
 add_subdirectory(terrain)
 add_subdirectory(vegetation)
 add_subdirectory(script)
+add_subdirectory(mcp)
 
 # The launcher is no longer an engine target: it is project-owned (see the
 # `add-project-native-layout` change). Engine/plugin targets still register
