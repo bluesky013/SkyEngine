@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <framework/budget/BudgetProfile.h>
 #include <framework/serialization/BinaryArchive.h>
 #include <framework/serialization/JsonArchive.h>
 #include <framework/serialization/SerializationContext.h>
@@ -192,5 +193,6 @@ namespace sky {
 
         TransformComponent::Reflect(context);
         SimpleRotateComponent::Reflect(context);
+        BudgetProfile::Reflect(context);
     }
 } // namespace sky
