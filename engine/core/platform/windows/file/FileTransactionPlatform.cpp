@@ -40,7 +40,7 @@ namespace sky::impl {
         FileOperationStatus status;
         size_t              offset = 0;
         while (offset < bytes.size()) {
-            const auto size    = static_cast<DWORD>((std::min)<size_t>(bytes.size() - offset, MAXDWORD));
+            const auto size    = static_cast<DWORD>((std::min)(bytes.size() - offset, static_cast<size_t>(MAXDWORD)));
             DWORD      written = 0;
             if (!WriteFile(file, bytes.data() + offset, size, &written, nullptr) || written != size) {
                 status = WinError("write file");

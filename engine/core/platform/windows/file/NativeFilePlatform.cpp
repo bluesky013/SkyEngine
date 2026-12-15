@@ -77,7 +77,7 @@ namespace sky {
         uint64_t totalRead = 0;
         while (totalRead < size) {
             const uint64_t curOffset = offset + totalRead;
-            const DWORD    chunk     = static_cast<DWORD>((std::min)<uint64_t>(size - totalRead, 64ULL * 1024ULL * 1024ULL));
+            const DWORD    chunk     = static_cast<DWORD>((std::min)(size - totalRead, uint64_t{64ULL * 1024ULL * 1024ULL}));
             ResetEvent(eventHandle);
             OVERLAPPED ov{};
             ov.Offset     = static_cast<DWORD>(curOffset & 0xFFFFFFFFULL);
