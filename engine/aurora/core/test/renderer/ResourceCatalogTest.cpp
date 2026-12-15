@@ -647,3 +647,28 @@ TEST_F(ResourceCatalogTest, ExternalFreezeAndPruneSelectFallbackWhenFullMissing)
     EXPECT_EQ(catalog->Prune(store, external), 0u);
     EXPECT_EQ(Status(desired.ticket).state, RenderResourceState::REQUESTED);
 }
+
+TEST_F(ResourceCatalogTest, ExternalFreezeHonorsFallbackResidencyOverResidentFull)
+{
+    Ready();
+    auto fallback        = Key();
+    fallback.residency   = ResidencyLevel::FALLBACK;
+    const auto requested = catalog->Request(fallback);
+    ASSERT_TRUE(std::holds_alternative<ResourceRequest>(requested));
+    const auto ticket  = std::get<ResourceRequest>(requested).ticket;
+    auto       payload = Payload(fallback);
+    ASSERT_FALSE(catalog->Supply(ticket, payload));
+    ASSERT_FALSE(catalog->AdoptResident(ticket, fallback, std::make_shared<ResourceBacking>()));
+
+    // Requesting FALLBACK specifically skips FULL (e.g. while FULL is retiring on GPU).
+    const std::array wantFallback{fallback};
+    const auto       frozenFallback = catalog->Freeze(store, false, wantFallback);
+    ASSERT_EQ(frozenFallback.externals.size(), 1u);
+    EXPECT_EQ(frozenFallback.externals.front(), fallback);
+
+    // Requesting FULL still selects FULL when resident.
+    const std::array wantFull{Key()};
+    const auto       frozenFull = catalog->Freeze(store, false, wantFull);
+    ASSERT_EQ(frozenFull.externals.size(), 1u);
+    EXPECT_EQ(frozenFull.externals.front(), Key());
+}

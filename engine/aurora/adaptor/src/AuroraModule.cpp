@@ -306,21 +306,10 @@ namespace sky::aurora {
             ownsLocalShaderCache = ConfigureHostDevelopmentShaderCache(shaderCacheConfig);
         }
 #endif
-        RendererInitInfo info    = rendererConfig;
-        info.backend             = mApi;
-        info.vulkan              = vulkanConfig;
-        info.streamingScheduler  = AssetExecutorStreamingScheduler::Get();
-        info.onMemoryInfoUpdated = [](const DeviceMemoryInfo &memory) {
-            if (auto *coord = BudgetCoordinator::Get(); coord != nullptr && coord->IsInitialized()) {
-                coord->UpdateHardwareMemory({
-                    .valid           = memory.valid,
-                    .budgetBytes     = memory.budgetBytes,
-                    .usageBytes      = memory.usageBytes,
-                    .availableBytes  = memory.availableBytes,
-                    .isUnifiedMemory = memory.isUnifiedMemory,
-                });
-            }
-        };
+        RendererInitInfo info = rendererConfig;
+        info.backend          = mApi;
+        info.vulkan           = vulkanConfig;
+        ConfigureAuroraStreamingHost(info);
 #if SKY_ENABLE_GPU_VALIDATION
         info.enableValidation = true;
 #endif

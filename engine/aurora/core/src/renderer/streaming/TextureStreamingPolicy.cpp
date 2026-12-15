@@ -156,7 +156,8 @@ namespace sky::aurora {
                         if (parentComm < parentTarget) {
                             const uint64_t headroom = parentTarget - parentComm;
                             const uint64_t ownComm  = snap->Committed();
-                            effectiveCap            = std::max(effectiveCap, headroom > UINT64_MAX - ownComm ? UINT64_MAX : ownComm + headroom);
+                            effectiveCap =
+                                std::max<uint64_t>(effectiveCap, headroom > UINT64_MAX - ownComm ? UINT64_MAX : ownComm + headroom);
                         }
                     }
                 }
@@ -197,10 +198,11 @@ namespace sky::aurora {
         std::set<Id>               needIds;
         std::set<Id>               seenIds;
         std::set<Id>               evicted;
-        uint64_t                   residentBytes    = 0;
-        uint64_t                   inFlightBytes    = 0;
-        uint64_t                   totalResident    = 0;
-        uint32_t                   residentTextures = 0;
+        uint64_t                   residentBytes       = 0;
+        uint64_t                   inFlightBytes       = 0;
+        uint64_t                   totalResident       = 0;
+        uint64_t                   plannedEvictedBytes = 0;
+        uint32_t                   residentTextures    = 0;
         uint32_t                   pendingReads     = 0;
         const uint64_t             cap              = plan.stats.residentCapBytes;
 
@@ -286,6 +288,7 @@ namespace sky::aurora {
                 if (texture.fallbackResident && state.downgradeArmed) {
                     plan.evictions.push_back({MakeKey(texture.key, ResidencyLevel::FULL)});
                     evicted.insert(id);
+                    plannedEvictedBytes += texture.fullBytes;
                     residentBytes -= std::min(residentBytes, texture.fullBytes);
                     totalResident -= std::min(totalResident, texture.fullBytes);
                     state.downgradeArmed = false;
@@ -330,6 +333,7 @@ namespace sky::aurora {
                 if (texture.residentLevel != ResidencyLevel::UNLOADED && (!budgeted || ageFrames >= config_.minResidentFrames)) {
                     plan.evictions.push_back({MakeKey(texture.key, texture.residentLevel)});
                     evicted.insert(id);
+                    plannedEvictedBytes += texture.residentBytes;
                     residentBytes -= std::min(residentBytes, texture.residentBytes);
                     if (residentTextures > 0) {
                         --residentTextures;
@@ -382,7 +386,17 @@ namespace sky::aurora {
             return a.id < b.id;
         });
 
-        uint64_t projected    = residentBytes + inFlightBytes;
+        uint64_t projected = residentBytes + inFlightBytes;
+        if (budgetPool_ != INVALID_BUDGET_POOL) {
+            if (const auto poolSnap = reg->GetSnapshot(budgetPool_)) {
+                // Anchor to BudgetRegistry's live pool occupancy (excluding retiring GPU bytes and evictions already planned this frame).
+                const uint64_t pendingReclaim =
+                    plannedEvictedBytes > UINT64_MAX - frame.retiringBytes ? UINT64_MAX : frame.retiringBytes + plannedEvictedBytes;
+                const uint64_t activeCommitted =
+                    poolSnap->Committed() > pendingReclaim ? (poolSnap->Committed() - pendingReclaim) : 0ull;
+                projected = std::max<uint64_t>(projected, activeCommitted);
+            }
+        }
         uint64_t frameReads   = 0;
         uint32_t frameCreates = 0;
         uint32_t admitted     = 0;
@@ -498,6 +512,7 @@ namespace sky::aurora {
         plan.stats.readBytesThisFrame = frameReads;
         plan.stats.residentBytes      = projected;
         plan.stats.inFlightBytes      = inFlightBytes;
+        plan.stats.retiringBytes      = frame.retiringBytes;
         plan.stats.residentTextures   = residentTextures;
         plan.stats.pendingReads       = pendingReads;
         plan.stats.evictions          = plan.evictions.size();
@@ -540,6 +555,13 @@ namespace sky::aurora {
         }
     }
 
+    void TextureStreamingManager::ConfirmRetired(const RenderResourceKey &key)
+    {
+        if (backend_) {
+            backend_->ConfirmRetired(key);
+        }
+    }
+
     void TextureStreamingManager::NotifyUploadFailed(const RenderResourceKey &key)
     {
         if (backend_) {
@@ -555,12 +577,21 @@ namespace sky::aurora {
         }
     }
 
+    bool TextureStreamingManager::HasSource(const RenderResourceKey &key) const
+    {
+        return backend_ != nullptr && backend_->HasSource(key);
+    }
+
     TextureStreamingStats TextureStreamingManager::Update(const TextureStreamingFrame               &frame,
                                                           std::span<const TextureStreamingCandidate> textures,
                                                           const DeviceMemoryInfo                    &memoryInfo)
     {
         if (backend_) {
             backend_->Tick(frame.frameIndex);
+        }
+        TextureStreamingFrame effectiveFrame = frame;
+        if (backend_) {
+            effectiveFrame.retiringBytes = backend_->TotalRetiringBytes();
         }
         std::vector<TextureStreamingCandidate> enriched(textures.begin(), textures.end());
         if (backend_) {
@@ -586,21 +617,23 @@ namespace sky::aurora {
                 }
             }
         }
-        auto plan = policy_.Update(frame, enriched, memoryInfo);
+        auto plan = policy_.Update(effectiveFrame, enriched, memoryInfo);
         if (backend_) {
+            // Release evictions before issuing new requests so reclaimed budget is immediately visible to TryReserve.
+            for (const auto &eviction : plan.evictions) {
+                backend_->Release(eviction.key);
+            }
             for (const auto &request : plan.requests) {
                 if (!backend_->Request(request)) {
                     ++plan.stats.deferrals;
                 }
             }
-            for (const auto &eviction : plan.evictions) {
-                backend_->Release(eviction.key);
-            }
-            const auto backendStats  = backend_->GetStats();
-            plan.stats.granularity   = backend_->GetGranularity();
-            plan.stats.pendingReads  = backendStats.pendingReads;
+            const auto backendStats   = backend_->GetStats();
+            plan.stats.granularity    = backend_->GetGranularity();
+            plan.stats.pendingReads   = backendStats.pendingReads;
             plan.stats.pendingUploads = backendStats.pendingUploads;
-            plan.stats.inFlightBytes = backend_->TotalPendingBytes();
+            plan.stats.retiringBytes  = backendStats.retiringBytes;
+            plan.stats.inFlightBytes  = backend_->TotalPendingBytes();
         }
         return plan.stats;
     }

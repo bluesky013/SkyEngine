@@ -1,5 +1,6 @@
 #include <aurora/renderer/AuroraBudgetNames.h>
 #include <aurora/renderer/streaming/TextureStreamingPolicy.h>
+#include <aurora/renderer/streaming/WholeTextureResidencyBackend.h>
 #include <core/budget/BudgetRegistry.h>
 
 #include <array>
@@ -521,5 +522,144 @@ TEST(TextureStreamingPolicy, BudgetRegistryPressureRaisesMipBiasAndReclaimsTextu
     reg->Release(pools.vramTextures, 700);
     reg->Release(pools.vramGeometry, 200);
     UnregisterAuroraBudgetPools(pools);
+    reg->ResetForTesting();
+}
+
+TEST(TextureStreamingPolicy, ManagerEvictsBeforeRequestingWhenBudgetPoolIsFull)
+{
+    auto *reg = BudgetRegistry::Get();
+    reg->ResetForTesting();
+    const auto pool = reg->RegisterPool(AuroraBudgetNames::GPU_VRAM_TEXTURES, BudgetKind::CAPACITY, {.softCap = 64, .hardCap = 64});
+    ASSERT_NE(pool, INVALID_BUDGET_POOL);
+
+    TextureStreamingConfig config;
+    config.residentCapOverrideBytes = 64;
+    config.minResidentFrames        = 0;
+    config.downgradeFrames          = 0;
+    config.unloadFrames             = 0;
+
+    auto backend = std::make_unique<WholeTextureResidencyBackend>(config, nullptr);
+    auto *rawBackend = backend.get();
+    TextureStreamingManager manager(config, std::move(backend));
+    manager.SetBudgetPool(pool);
+
+    const auto makeSrc = [](uint32_t seed) {
+        StreamingTextureSource src;
+        src.texture   = Uuid::CreateWithSeed(seed);
+        src.key       = RenderResourceKey{src.texture, 1, 3, 1, ResidencyLevel::FULL};
+        src.width     = 4;
+        src.height    = 4;
+        src.mipLevels = 1;
+        src.fullBytes = 64;
+        src.read      = [key = src.key](ResidencyLevel level, uint64_t revision) -> std::variant<RendererError, RenderResourcePayload> {
+            RenderResourcePayload payload;
+            payload.resource          = key;
+            payload.resource.revision = revision;
+            payload.resource.residency = level;
+            payload.format            = Name("test-image");
+            payload.bytes.resize(64);
+            return payload;
+        };
+        return src;
+    };
+
+    const auto       srcA = makeSrc(80);
+    const auto       srcB = makeSrc(81);
+    const std::array sources{srcA, srcB};
+    manager.SetSources(sources);
+
+    // Frame 1: admit A and drain so A occupies all 64/64 bytes of the budget pool.
+    auto candA          = MakeTexture(80, 4, 4, 1, 0, 64, 0);
+    candA.key           = srcA.key;
+    candA.instances.push_back(MakeInstance(1.0F / 64.0F));
+    auto candB          = MakeTexture(81, 4, 4, 1, 0, 64, 0);
+    candB.key           = srcB.key;
+
+    std::array<TextureStreamingCandidate, 2> frame1{candA, candB};
+    manager.Update({1}, frame1, {});
+    std::vector<RenderResourcePayload> payloads;
+    std::vector<RenderResourceKey>     releases;
+    std::vector<std::string>           errors;
+    manager.Drain(payloads, releases, errors);
+    ASSERT_EQ(reg->GetSnapshot(pool)->used, 64u);
+
+    // Frame 2: A becomes unneeded while B becomes needed. Eviction MUST execute before Request so TryReserve(B) succeeds!
+    candA.instances.clear();
+    candB.instances.push_back(MakeInstance(1.0F / 64.0F));
+    std::array<TextureStreamingCandidate, 2> frame2{candA, candB};
+    const auto stats = manager.Update({2}, frame2, {});
+    EXPECT_EQ(stats.evictions, 1u);
+    EXPECT_EQ(stats.deferrals, 0u);
+
+    payloads.clear();
+    releases.clear();
+    manager.Drain(payloads, releases, errors);
+    ResidencyLevel level = ResidencyLevel::UNLOADED;
+    uint64_t       bytes = 0;
+    uint32_t       mip   = 0;
+    EXPECT_FALSE(rawBackend->QueryResidency(srcA.key, level, bytes, mip));
+    EXPECT_TRUE(rawBackend->QueryResidency(srcB.key, level, bytes, mip));
+    EXPECT_EQ(level, ResidencyLevel::FULL);
+    EXPECT_EQ(reg->GetSnapshot(pool)->used, 64u);
+
+    reg->ResetForTesting();
+}
+
+TEST(TextureStreamingPolicy, PolicyProjectedRespectsBudgetRegistryExternalOccupancyMinusRetiring)
+{
+    auto *reg = BudgetRegistry::Get();
+    reg->ResetForTesting();
+    const auto pool = reg->RegisterPool(AuroraBudgetNames::GPU_VRAM_TEXTURES, BudgetKind::CAPACITY, {.softCap = 1000, .hardCap = 1000});
+    ASSERT_NE(pool, INVALID_BUDGET_POOL);
+
+    // Commit 700 bytes externally (e.g. exempt preview textures outside scene candidates).
+    auto extRes = reg->TryReserve(pool, 700, BudgetReservePolicy::EXEMPT);
+    ASSERT_TRUE(extRes.IsValid());
+    ASSERT_TRUE(reg->Commit(extRes, 700));
+
+    TextureStreamingConfig config;
+    config.residentCapOverrideBytes = 1000;
+    TextureStreamingPolicy policy(config);
+    policy.SetBudgetPool(pool);
+
+    auto wanted = MakeTexture(82, 1024, 1024, 11, 0, 400, 0);
+    wanted.instances.push_back(MakeInstance(1.0F / 1024.0F));
+
+    // 700 external + 400 wanted = 1100 > 1000 -> must defer instead of over-admitting.
+    auto plan = policy.Update({1, 0}, std::span(&wanted, 1), {});
+    EXPECT_TRUE(plan.requests.empty());
+    EXPECT_EQ(plan.stats.deferrals, 1u);
+
+    // If 300 of the 700 bytes are already retiring on GPU, active committed = 400 -> 400 + 400 = 800 <= 1000 -> admits cleanly.
+    plan = policy.Update({2, 300}, std::span(&wanted, 1), {});
+    ASSERT_EQ(plan.requests.size(), 1u);
+    EXPECT_EQ(plan.stats.retiringBytes, 300u);
+
+    reg->Release(pool, 700);
+    reg->ResetForTesting();
+}
+
+TEST(TextureStreamingPolicy, AuroraBudgetPoolStateRefCountsCoexistingRenderers)
+{
+    auto *reg = BudgetRegistry::Get();
+    reg->ResetForTesting();
+
+    auto pools1 = RegisterAuroraBudgetPools(1000, 100, 100);
+    auto pools2 = RegisterAuroraBudgetPools(1000, 100, 50);
+    ASSERT_NE(pools1.vramTextures, INVALID_BUDGET_POOL);
+    EXPECT_EQ(pools1.vramTextures, pools2.vramTextures);
+    EXPECT_EQ(AuroraBudgetPoolState::Get()->OwnerCount(), 2u);
+    EXPECT_EQ(reg->GetSnapshot(pools1.vramTransient)->used, 150u);
+
+    // Shutting down renderer 1 releases only its transient bytes and preserves pools for renderer 2.
+    UnregisterAuroraBudgetPools(pools1);
+    EXPECT_EQ(AuroraBudgetPoolState::Get()->OwnerCount(), 1u);
+    EXPECT_EQ(reg->FindPool(AuroraBudgetNames::GPU_VRAM_TEXTURES), pools2.vramTextures);
+    EXPECT_EQ(reg->GetSnapshot(pools2.vramTransient)->used, 50u);
+
+    // Shutting down renderer 2 releases the remaining transient bytes and unregisters the shared pools.
+    UnregisterAuroraBudgetPools(pools2);
+    EXPECT_EQ(AuroraBudgetPoolState::Get()->OwnerCount(), 0u);
+    EXPECT_EQ(reg->FindPool(AuroraBudgetNames::GPU_VRAM_TEXTURES), INVALID_BUDGET_POOL);
     reg->ResetForTesting();
 }

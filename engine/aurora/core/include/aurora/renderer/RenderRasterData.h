@@ -22,7 +22,7 @@
 #include <tuple>
 
 namespace sky::aurora {
-    enum class ResidencyLevel : uint8_t { UNLOADED = 0, FALLBACK = 1, FULL = 2 };
+    enum class ResidencyLevel : uint8_t { UNLOADED = 0, FALLBACK = 1, FULL = 2, END };
 
     struct RenderResourceKey {
         Uuid           product;

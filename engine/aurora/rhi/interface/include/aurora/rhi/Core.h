@@ -685,6 +685,7 @@ namespace sky::aurora {
         ADAPTER_MEMORY,
         SYSTEM_AVAILABLE,
         CONFIG_FALLBACK,
+        END
     };
 
     struct DeviceMemoryInfo {

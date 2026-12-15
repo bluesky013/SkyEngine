@@ -310,10 +310,11 @@ TEST(WholeTextureResidencyBackend, AdoptConfirmationKeepsFallbackUntilFullGpuAdo
     EXPECT_TRUE(backend.QueryResidency(source.key, level, bytes, mip));
     EXPECT_EQ(level, ResidencyLevel::FALLBACK);
 
-    // 3. GPU adopt completes -> FULL commits, FALLBACK bytes release, and next Drain emits FALLBACK key.
+    // 3. GPU adopt completes -> FULL commits, FALLBACK moves to retiring_ until GPU retirement confirms!
     backend.ConfirmAdopted(source.key);
-    EXPECT_EQ(reg->GetSnapshot(pool)->used, 64u);
+    EXPECT_EQ(reg->GetSnapshot(pool)->used, 84u);
     EXPECT_EQ(reg->GetSnapshot(pool)->reserved, 0u);
+    EXPECT_EQ(backend.TotalRetiringBytes(), 20u);
     EXPECT_TRUE(backend.QueryResidency(source.key, level, bytes, mip));
     EXPECT_EQ(level, ResidencyLevel::FULL);
 
@@ -322,6 +323,23 @@ TEST(WholeTextureResidencyBackend, AdoptConfirmationKeepsFallbackUntilFullGpuAdo
     backend.Drain(payloads, releases, errors);
     ASSERT_EQ(releases.size(), 1u);
     EXPECT_EQ(releases.front().residency, ResidencyLevel::FALLBACK);
+
+    // 4. ConfirmRetired releases FALLBACK bytes in BudgetRegistry only after ResourceCatalog prunes its GPU backing.
+    backend.ConfirmRetired(fallbackKey);
+    EXPECT_EQ(reg->GetSnapshot(pool)->used, 64u);
+    EXPECT_EQ(backend.TotalRetiringBytes(), 0u);
+
+    // 5. Evicting FULL holds its VRAM bytes in retiring_ until ConfirmRetired, and defers re-requests while retiring.
+    backend.Release(source.key);
+    EXPECT_FALSE(backend.QueryResidency(source.key, level, bytes, mip));
+    EXPECT_EQ(reg->GetSnapshot(pool)->used, 64u);
+    EXPECT_EQ(backend.TotalRetiringBytes(), 64u);
+    EXPECT_FALSE(backend.Request({.key = source.key, .requiredMip = 0, .priority = 1}));
+
+    backend.ConfirmRetired(source.key);
+    EXPECT_EQ(reg->GetSnapshot(pool)->used, 0u);
+    EXPECT_EQ(backend.TotalRetiringBytes(), 0u);
+    EXPECT_TRUE(backend.Request({.key = source.key, .requiredMip = 0, .priority = 1}));
     reg->ResetForTesting();
 }
 
@@ -398,4 +416,28 @@ TEST(WholeTextureResidencyBackend, ClearSourcesPrunesStaleRevisionsCleanly)
     backend.SetSources(second);
     EXPECT_EQ(backend.SourceCount(), 1u);
     EXPECT_TRUE(backend.Request({.key = s2.key, .requiredMip = 0, .priority = 1}));
+}
+
+TEST(WholeTextureResidencyBackend, SetSourcesReplacesOlderRevisionWithoutWipingSiblingTextures)
+{
+    WholeTextureResidencyBackend backend;
+    std::atomic<uint32_t>        reads{0};
+    const auto                   idA = Uuid::CreateWithSeed(60);
+    const auto                   idB = Uuid::CreateWithSeed(61);
+    auto                         sA1 = MakeSource(idA, reads);
+    auto                         sB1 = MakeSource(idB, reads);
+    const std::array             initial{sA1, sB1};
+    backend.SetSources(initial);
+    EXPECT_EQ(backend.SourceCount(), 2u);
+    EXPECT_TRUE(backend.HasSource(sA1.key));
+    EXPECT_TRUE(backend.HasSource(sB1.key));
+
+    auto sA2         = MakeSource(idA, reads);
+    sA2.key.revision = 2;
+    const std::array updated{sA2};
+    backend.SetSources(updated);
+    EXPECT_EQ(backend.SourceCount(), 2u);
+    EXPECT_FALSE(backend.HasSource(sA1.key));
+    EXPECT_TRUE(backend.HasSource(sA2.key));
+    EXPECT_TRUE(backend.HasSource(sB1.key));
 }

@@ -22,29 +22,10 @@ namespace sky::aurora {
         END
     };
 
-    struct TextureStreamingConfig {
-        uint64_t residentCapOverrideBytes  = 0;
-        uint64_t fallbackResidentCapBytes  = 512ull * 1024 * 1024;
-        uint64_t minResidentCapBytes       = 128ull * 1024 * 1024;
-        uint64_t maxResidentCapBytes       = 0;
-        uint64_t readBytesPerFrame         = 8ull * 1024 * 1024;
-        float    residentFractionDiscrete  = 0.5F;
-        float    residentFractionUma       = 0.25F;
-        uint32_t maxConcurrentReads        = 16;
-        uint32_t createsPerFrame           = 8;
-        uint32_t minResidentFrames         = 30;
-        uint32_t downgradeFrames           = 30;
-        uint32_t unloadFrames              = 60;
-        uint32_t memoryQueryIntervalFrames = 600;
-        float    targetTexelsPerPixel      = 1.0F;
-        float    mipBias                   = 0.0F;
-
-        bool operator==(const TextureStreamingConfig &) const = default;
-    };
-
     struct TextureStreamingStats {
         uint64_t             residentBytes            = 0;
         uint64_t             inFlightBytes            = 0;
+        uint64_t             retiringBytes            = 0;
         uint64_t             residentCapBytes         = 0;
         uint64_t             reclaimTargetBytes       = 0;
         uint64_t             readBytesThisFrame       = 0;
@@ -121,15 +102,8 @@ namespace sky::aurora {
     };
 
     struct TextureStreamingFrame {
-        uint64_t frameIndex = 0;
-    };
-
-    struct StreamingFrameInput {
-        TextureStreamingFrame                  frame;
-        DeviceMemoryInfo                       memory;
-        std::vector<StreamingTextureSource>    sources;
-        std::vector<TextureStreamingCandidate> candidates;
-        bool                                   resetSources = false;
+        uint64_t frameIndex    = 0;
+        uint64_t retiringBytes = 0;
     };
 
     struct ResidencyRequest {
@@ -161,14 +135,18 @@ namespace sky::aurora {
         virtual void                  ClearSources() {}
         virtual void                  Drain(std::vector<RenderResourcePayload> &, std::vector<RenderResourceKey> &, std::vector<std::string> &) {}
         virtual void                  ConfirmAdopted(const RenderResourceKey &) {}
+        virtual void                  ConfirmRetired(const RenderResourceKey &) {}
         virtual void                  NotifyUploadFailed(const RenderResourceKey &) {}
         virtual void                  SetBudgetPool(BudgetPoolId) {}
         virtual void                  SetRequireAdoptConfirmation(bool) {}
+        virtual bool                  HasSource(const RenderResourceKey &) const { return false; }
+        virtual void                  GetRegisteredSources(std::vector<StreamingTextureSource> &) const {}
         virtual bool                  QueryResidency(const RenderResourceKey &, ResidencyLevel &, uint64_t &, uint32_t &) const { return false; }
         virtual void                  QueryLevels(const RenderResourceKey &, bool &, bool &, uint64_t &, uint64_t &) const {}
         virtual ResidencyLevel        PendingLevel(const RenderResourceKey &) const { return ResidencyLevel::UNLOADED; }
         virtual uint64_t              PendingBytes(const RenderResourceKey &) const { return 0; }
         virtual uint64_t              TotalPendingBytes() const { return 0; }
+        virtual uint64_t              TotalRetiringBytes() const { return 0; }
     };
 
     uint64_t DeriveTextureStreamingCap(const TextureStreamingConfig &config, const DeviceMemoryInfo &memoryInfo);

@@ -226,11 +226,16 @@ namespace sky::aurora {
         // Buffer uploads require four-byte size alignment, including odd U16 index counts.
         result.bytes.resize((result.bytes.size() + 3ull) & ~3ull);
         RenderMeshLod lod{.offset = indexOffset, .size = data.indexSize, .type = indexType, .command = {.indexCount = data.indexCount}};
+        result.metadata.subMeshDensities.reserve(data.subMeshes.size());
         for (const auto &section : data.subMeshes) {
             if ((section.indexCount == 0u) || section.indexOffset > data.indexCount || section.indexCount > data.indexCount - section.indexOffset) {
                 return Invalid("Scene mesh section exceeds its index range");
             }
             lod.sections.push_back({.indexCount = section.indexCount, .instanceCount = 1, .firstIndex = section.indexOffset});
+            const bool validDensity = section.densityValid && std::isfinite(section.uvArea) && section.uvArea > 0.0F &&
+                                      std::isfinite(section.localSurfaceArea) && section.localSurfaceArea > 0.0F;
+            result.metadata.subMeshDensities.push_back(
+                {.uvArea = validDensity ? section.uvArea : 0.0F, .localSurfaceArea = validDensity ? section.localSurfaceArea : 0.0F, .valid = validDensity});
         }
         mesh.lods.push_back(std::move(lod));
         return result;

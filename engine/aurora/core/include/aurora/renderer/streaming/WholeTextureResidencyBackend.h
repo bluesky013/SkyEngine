@@ -36,9 +36,12 @@ namespace sky::aurora {
         size_t SourceCount() const;
         void   Drain(std::vector<RenderResourcePayload> &payloads, std::vector<RenderResourceKey> &releases, std::vector<std::string> &errors) override;
         void ConfirmAdopted(const RenderResourceKey &key) override;
+        void ConfirmRetired(const RenderResourceKey &key) override;
         void NotifyUploadFailed(const RenderResourceKey &key) override;
         void SetBudgetPool(BudgetPoolId poolId) override;
         void SetRequireAdoptConfirmation(bool requireConfirm) override;
+        bool HasSource(const RenderResourceKey &key) const override;
+        void GetRegisteredSources(std::vector<StreamingTextureSource> &out) const override;
 
         bool QueryResidency(const RenderResourceKey &key, ResidencyLevel &level, uint64_t &bytes, uint32_t &mip) const override;
         void QueryLevels(
@@ -47,6 +50,7 @@ namespace sky::aurora {
         ResidencyLevel PendingLevel(const RenderResourceKey &key) const override;
         uint64_t       PendingBytes(const RenderResourceKey &key) const override;
         uint64_t       TotalPendingBytes() const override;
+        uint64_t       TotalRetiringBytes() const override;
 
     private:
         using Id = std::tuple<Uuid, uint64_t, uint64_t, uint64_t>;
@@ -79,8 +83,9 @@ namespace sky::aurora {
 
         mutable std::mutex                               mutex_;
         std::condition_variable                          inflight_;
-        std::map<Id, StreamingTextureSource>             sources_;
-        std::map<Id, std::map<ResidencyLevel, Resident>> resident_;
+        std::map<Id, StreamingTextureSource>                 sources_;
+        std::map<Id, std::map<ResidencyLevel, Resident>>     resident_;
+        std::map<std::pair<Id, ResidencyLevel>, Resident>    retiring_;
         std::map<std::pair<Id, ResidencyLevel>, PendingRead> pending_;
         std::map<std::pair<Id, ResidencyLevel>, Uploading>   uploading_;
         std::vector<Completed>                           completed_;

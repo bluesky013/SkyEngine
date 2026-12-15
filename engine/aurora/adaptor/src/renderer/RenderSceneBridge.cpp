@@ -374,144 +374,37 @@ namespace sky::aurora {
             state.skinning = instance.skinning;
             return instance.resources->geometry;
         }
-        struct StreamingDraw {
-            std::shared_ptr<const SceneMeshResources> resources;
-            Matrix4                                   world;
-            std::optional<AABB>                       bounds;
-        };
-        void StreamingUpdate(FramePacket &packet, std::span<const StreamingDraw> draws)
+        void CollectStreamingSources(FramePacket &packet, const SceneMeshResources &resource)
         {
-            if (!TextureStreamingEnabled() || !lastView || lastExtent.width == 0 || lastExtent.height == 0) {
+            if (!TextureStreamingEnabled()) {
                 return;
             }
-
             const uint64_t revision = resources->LoadedRevision();
             if (revision != streamingRevision) {
-                streamingInfoCache.clear();
                 sentStreamingSources.clear();
-                streamingSourcesResetPending = true;
-                streamingRevision            = revision;
+                streamingRevision = revision;
             }
-
-            const float                               projY      = lastView->projection.v[5] > 1e-6F ? lastView->projection.v[5] : 1.0F;
-            const float                               halfHeight = std::max(static_cast<float>(lastExtent.height) * 0.5F, 1.0F);
-            std::map<Uuid, TextureStreamingCandidate> candidates;
-            std::map<Uuid, float>                     densities;
-            std::vector<StreamingTextureSource>       newSources;
-
-            for (const auto &draw : draws) {
-                if (!draw.resources || draw.resources->parts.empty()) {
+            for (const auto &part : resource.parts) {
+                const auto material = std::find_if(resource.payloads.begin(), resource.payloads.end(),
+                                                   [&](const auto &payload) { return payload && payload->resource == part.material.resource; });
+                if (material == resource.payloads.end() || !(*material)->material) {
                     continue;
                 }
-                const auto &resource = *draw.resources;
-                AABB        localBounds = draw.bounds.value_or(AABB{});
-                if (!draw.bounds.has_value()) {
-                    const auto mesh = std::find_if(resource.payloads.begin(), resource.payloads.end(),
-                                                   [&](const auto &payload) { return payload && payload->resource == resource.parts.front().mesh.resource; });
-                    if (mesh != resource.payloads.end() && (*mesh)->metadata.bounds) {
-                        localBounds = *(*mesh)->metadata.bounds;
-                    }
-                }
-                const AABB    worldBounds   = AABB::Transform(localBounds, draw.world);
-                const Vector3 center        = (worldBounds.min + worldBounds.max) * 0.5F;
-                const float   radius        = std::max((worldBounds.max - worldBounds.min).Length() * 0.5F, 0.01F);
-                const float   distance      = std::max((center - lastView->cameraPosition).Length(), 0.01F);
-                const float   worldPerPixel = 2.0F * distance / (projY * static_cast<float>(lastExtent.height));
-                const float   scaleX        = Vector3{draw.world.v[0], draw.world.v[1], draw.world.v[2]}.Length();
-                const float   scaleY        = Vector3{draw.world.v[4], draw.world.v[5], draw.world.v[6]}.Length();
-                const float   scaleZ        = Vector3{draw.world.v[8], draw.world.v[9], draw.world.v[10]}.Length();
-                // Surface-area-weighted RMS scale: exact on uniform scale, avoids over-penalizing non-uniform axes.
-                const float   areaScale     = std::sqrt(std::max((scaleX * scaleY + scaleY * scaleZ + scaleZ * scaleX) / 3.0F, 0.0F));
-                const float   scale         = std::max(areaScale > 1e-4F ? areaScale : std::max({scaleX, scaleY, scaleZ}), 0.001F);
-                const float   coverage      = std::clamp(radius * projY / distance / halfHeight, 0.0F, 1.0F);
-
-                for (const auto &part : resource.parts) {
-                    const auto material = std::find_if(resource.payloads.begin(), resource.payloads.end(),
-                                                       [&](const auto &payload) { return payload && payload->resource == part.material.resource; });
-                    if (material == resource.payloads.end() || !(*material)->material) {
-                        continue;
-                    }
-                    const float uvArea = part.densityValid ? part.uvArea : 1.0F;
-                    const float localArea =
-                        part.densityValid ? part.localSurfaceArea : std::max(4.0F * std::numbers::pi_v<float> * radius * radius, 1e-4F);
-                    const float density = std::sqrt(uvArea / localArea);
-                    for (const auto &technique : (*material)->material->techniques) {
-                        for (const auto &image : technique.parameters.images) {
-                            const Uuid id     = image.resource.product;
-                            auto       cached = streamingInfoCache.find(id);
-                            if (cached == streamingInfoCache.end()) {
-                                const auto described = resources->DescribeTexture(id, info);
-                                if (!described) {
-                                    continue;
-                                }
-                                cached = streamingInfoCache.emplace(id, *described).first;
-                            }
-                            const auto &texture = cached->second;
-                            if (sentStreamingSources.insert(id).second) {
-                                newSources.push_back(texture);
-                            }
-                            auto &candidate = candidates[id];
-                            if (!candidate.key.product) {
-                                candidate.key            = texture.key;
-                                candidate.mipLevels      = texture.mipLevels;
-                                candidate.width          = texture.width;
-                                candidate.height         = texture.height;
-                                candidate.fallbackMip    = texture.fallbackMip;
-                                candidate.fullBytes      = texture.fullBytes;
-                                candidate.fallbackBytes  = texture.fallbackBytes;
-                                candidate.priorityWeight = texture.priorityWeight;
-                                candidate.mipBias        = texture.mipBias;
-                                candidate.alwaysResident = texture.alwaysResident;
-                                candidate.streamable     = true;
-                            }
-                            const auto densityFound = densities.find(id);
-                            if (densityFound == densities.end() || density > densityFound->second) {
-                                candidate.uvArea           = uvArea;
-                                candidate.localSurfaceArea = localArea;
-                                densities[id]              = density;
-                            }
-                            candidate.instances.push_back(
-                                {.worldUnitsPerPixel = worldPerPixel, .scaleFactor = scale, .screenCoverage = coverage, .visible = true});
-                            candidate.lastUsedFrame = packet.sequence;
+                for (const auto &technique : (*material)->material->techniques) {
+                    for (const auto &image : technique.parameters.images) {
+                        const Uuid id = image.resource.product;
+                        if (!id || sentStreamingSources.contains(id)) {
+                            continue;
                         }
+                        const auto described = resources->DescribeTexture(id, info);
+                        if (!described) {
+                            continue;
+                        }
+                        sentStreamingSources.insert(id);
+                        packet.streamingSources.push_back(*described);
                     }
                 }
             }
-
-            for (const auto &[id, texture] : streamingInfoCache) {
-                if (candidates.find(id) != candidates.end()) {
-                    continue;
-                }
-                auto &candidate          = candidates[id];
-                candidate.key            = texture.key;
-                candidate.mipLevels      = texture.mipLevels;
-                candidate.width          = texture.width;
-                candidate.height         = texture.height;
-                candidate.fallbackMip    = texture.fallbackMip;
-                candidate.fullBytes      = texture.fullBytes;
-                candidate.fallbackBytes  = texture.fallbackBytes;
-                candidate.priorityWeight = texture.priorityWeight;
-                candidate.mipBias        = texture.mipBias;
-                candidate.alwaysResident = texture.alwaysResident;
-                candidate.streamable     = true;
-                candidate.lastUsedFrame  = 0;
-            }
-
-            std::vector<TextureStreamingCandidate> candidateList;
-            candidateList.reserve(candidates.size());
-            for (auto &[id, candidate] : candidates) {
-                candidate.readBytes = candidate.fullBytes;
-                candidateList.push_back(std::move(candidate));
-            }
-            const bool resetSources      = streamingSourcesResetPending;
-            streamingSourcesResetPending = false;
-            packet.streaming             = StreamingFrameInput{
-                            .frame        = {packet.sequence},
-                            .memory       = info.memory,
-                            .sources      = std::move(newSources),
-                            .candidates   = std::move(candidateList),
-                            .resetSources = resetSources,
-            };
         }
         std::optional<RendererError> Append(FramePacket &packet, SceneId scene, ViewportId output, std::span<Actor *const> extraActors)
         {
@@ -527,7 +420,6 @@ namespace sky::aurora {
             boundScene    = scene;
             std::set<Key>                                          seen;
             std::map<decltype(ResourceKey({})), RenderResourceKey> used;
-            std::vector<StreamingDraw>                             streamingDraws;
             const auto                                             add = [&](const Key &key, CreateRenderEntity next) {
                 seen.insert(key);
                 if (const auto error = Upsert(packet, scene, key, std::move(next))) {
@@ -645,11 +537,7 @@ namespace sky::aurora {
                                 }
                             }
                             if (!(*ready)->parts.empty()) {
-                                const auto &drawWorld  = skinned ? skeletalState.world : matrix;
-                                const auto  drawBounds = skinned && skeletalState.skinning
-                                                             ? std::optional<AABB>{skeletalState.skinning->bounds}
-                                                             : (instance ? instance->bounds : resources->MeshBounds(data.mesh));
-                                streamingDraws.push_back({.resources = *ready, .world = drawWorld, .bounds = drawBounds});
+                                CollectStreamingSources(packet, **ready);
                             }
                             for (const auto &payload : (*ready)->payloads) {
                                 if (!payload)
@@ -723,7 +611,6 @@ namespace sky::aurora {
                     }
                 }
             }
-            StreamingUpdate(packet, streamingDraws);
             if (geometry) {
                 const auto               sourceRevision  = resources->Revision();
                 bool                     semanticChanged = !snapshot || sourceRevision != resourceRevision;
@@ -913,12 +800,8 @@ namespace sky::aurora {
         std::vector<Slot>                                      slots;
         std::map<decltype(ResourceKey({})), RenderResourceKey> published;
         std::vector<RendererError>                             issues;
-        std::map<Uuid, StreamingTextureSource>              streamingInfoCache;
         std::set<Uuid>                                         sentStreamingSources;
-        uint64_t                                               streamingRevision            = 0;
-        bool                                                   streamingSourcesResetPending = false;
-        std::optional<ViewDesc>                                lastView;
-        Extent2D                                               lastExtent{};
+        uint64_t                                               streamingRevision = 0;
     };
 
     RenderSceneBridge::RenderSceneBridge(RendererInfo info, std::shared_ptr<ISceneResourceSource> resources)
@@ -986,11 +869,9 @@ namespace sky::aurora {
             impl->Bind(nullptr);
             impl->slots.clear();
             impl->published.clear();
-            impl->streamingInfoCache.clear();
             impl->sentStreamingSources.clear();
-            impl->streamingRevision            = 0;
-            impl->streamingSourcesResetPending = true;
-            impl->boundScene = {};
+            impl->streamingRevision = 0;
+            impl->boundScene        = {};
             return;
         }
         if (const auto *destroyed = std::get_if<EntityDestroyed>(&event)) {
@@ -1004,11 +885,9 @@ namespace sky::aurora {
             impl->Bind(nullptr);
             impl->slots.clear();
             impl->published.clear();
-            impl->streamingInfoCache.clear();
             impl->sentStreamingSources.clear();
-            impl->streamingRevision            = 0;
-            impl->streamingSourcesResetPending = true;
-            impl->boundScene = {};
+            impl->streamingRevision = 0;
+            impl->boundScene        = {};
         }
         if (const auto *failure = std::get_if<ResourceStateChanged>(&event); (failure != nullptr) && failure->state == RenderResourceState::FAILED) {
             impl->issues.push_back(failure->error);
@@ -1046,8 +925,6 @@ namespace sky::aurora {
             view.projection.v[10] = data.farZ / (data.nearZ - data.farZ);
             view.projection.v[11] = -1;
             view.projection.v[14] = data.nearZ * data.farZ / (data.nearZ - data.farZ);
-            impl->lastView        = view;
-            impl->lastExtent      = extent;
             return view;
         }
         return {};

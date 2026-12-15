@@ -66,13 +66,13 @@ Two further observations shape the remaining decisions:
 
 ## Decisions
 
-### D1: Streaming orchestration lives in the core renderer, with an adaptor-built snapshot
+### D1: Streaming orchestration and projection live in the core renderer, with additive adaptor source registration
 
-`TextureStreamingManager`, policy, backend and CVars live under `engine/aurora/core/src/renderer/streaming/` and are owned by `RendererRuntime` (the render/CPU coordinator thread). `RenderSceneBridge` in the adaptor only builds an immutable `StreamingFrameInput` (texture sources, mesh/material texture keys, instance transforms/bounds, view) and places it in `FramePacket`. Core reads no assets directly: the snapshot carries pinned `read` callbacks and revision metadata supplied by `SceneAssetSource`.
+`TextureStreamingManager`, policy, backend and CVars live under `engine/aurora/core/src/renderer/streaming/` and are owned by `RendererRuntime` (the render/CPU coordinator thread). `RenderSceneBridge` in the adaptor performs no view/camera projection; it only appends newly discovered `StreamingTextureSource` entries (pinned `read` callbacks and revision metadata from `SceneAssetSource`) into `FramePacket::streamingSources`, while `ConvertSceneMesh` carries per-submesh density metadata in `RenderResourceMetadata::subMeshDensities`. Inside `RendererRuntime::QueuePreparedFrame`, candidate texel-density projection runs directly over the frustum-culled `PreparedFrame::views` (unifying main `editorCamera`, `CameraComponent`, and `budgetExempt` preview views). `WholeTextureResidencyBackend` replaces older revisions per base texture identity without wiping sibling bridges, releases evicted textures before admitting new requests, and defers `BudgetRegistry::Release` until `ResourceCatalog::Prune` confirms GPU retirement (`ConfirmRetired`).
 
-**Why:** the render thread owns the catalog, uploader, device and frame resources; streaming decisions/reads must run beside them, not on the main bridge. The adaptor still owns UUID→product resolution, but only to produce an immutable snapshot.
+**Why:** the render thread already owns all active views, viewport extents, frustum-culled visible draws, materials, mesh densities, and the `ResourceCatalog`/`BudgetRegistry` lifecycle; computing candidates from `PreparedFrame` avoids main-thread re-traversal, works uniformly across editor and preview multi-bridge hosts, and keeps VRAM accounting synchronized with true GPU retirement.
 
-**Alternatives:** adaptor/main-side manager (rejected: wrong ownership and per-bridge worker pools); a scene plugin subsystem (rejected: duplicates asset/GPU ownership and crosses plugin boundaries).
+**Alternatives:** main-thread per-bridge `StreamingFrameInput` snapshots (rejected: breaks when views bypass `RenderSceneBridge::Camera()` such as Sandbox's `editorCamera`, and clobbers candidates/sources when multiple bridges share a `FramePacket`); adaptor/main-side manager (rejected: wrong ownership and per-bridge worker pools); a scene plugin subsystem (rejected: duplicates asset/GPU ownership and crosses plugin boundaries).
 
 ### D2: Desired quality is derived from projected texel density
 

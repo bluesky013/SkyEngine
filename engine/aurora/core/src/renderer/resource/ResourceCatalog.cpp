@@ -116,9 +116,7 @@ namespace sky::aurora {
         std::shared_ptr<const ResourceVersionLease> Select(const RenderResourceKey &desired) const
         {
             const auto exact = entries.find(desired);
-            auto       bound = desired;
-            bound.residency  = ResidencyLevel::FULL;
-            auto it          = entries.upper_bound(bound);
+            auto       it    = entries.upper_bound(desired);
             while (it != entries.begin()) {
                 const auto &[key, entry] = *--it;
                 if (!Compatible(key, desired))

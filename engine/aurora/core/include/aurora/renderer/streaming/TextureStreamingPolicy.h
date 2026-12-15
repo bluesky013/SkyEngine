@@ -67,8 +67,10 @@ namespace sky::aurora {
         void ClearSources();
         void Drain(std::vector<RenderResourcePayload> &payloads, std::vector<RenderResourceKey> &releases, std::vector<std::string> &errors);
         void ConfirmAdopted(const RenderResourceKey &key);
+        void ConfirmRetired(const RenderResourceKey &key);
         void NotifyUploadFailed(const RenderResourceKey &key);
         void SetBudgetPool(BudgetPoolId poolId);
+        bool HasSource(const RenderResourceKey &key) const;
 
         TextureStreamingPolicy &GetPolicy()
         {

@@ -267,6 +267,7 @@ namespace sky::editor {
                 view.cameraPosition = session.input.camera.position;
                 view.view           = session.input.camera.View();
                 view.projection     = session.input.camera.Projection(float(extent.width) / extent.height);
+                view.budgetExempt   = true;
                 if (!session.created) {
                     if (const auto error = session.scene.Create(packet, scene, {Name("asset-preview")}))
                         return error;

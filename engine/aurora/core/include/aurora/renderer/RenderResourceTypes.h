@@ -49,10 +49,16 @@ namespace sky::aurora {
         }
         return bytes * image.arrayLayers;
     }
+    struct RenderSubMeshDensity {
+        float uvArea           = 0.0F;
+        float localSurfaceArea = 0.0F;
+        bool  valid            = false;
+    };
     struct RenderResourceMetadata {
-        std::optional<AABB>              bounds;
-        std::vector<float>               lodDistances;
-        std::optional<RenderImageLayout> image;
+        std::optional<AABB>               bounds;
+        std::vector<float>                lodDistances;
+        std::vector<RenderSubMeshDensity> subMeshDensities;
+        std::optional<RenderImageLayout>  image;
     };
 
     inline bool IsValidRenderResourceMetadata(const RenderResourceMetadata &metadata)
@@ -64,6 +70,13 @@ namespace sky::aurora {
             if (!std::isfinite(distance) || distance <= previous)
                 return false;
             previous = distance;
+        }
+        for (const auto &density : metadata.subMeshDensities) {
+            if (!std::isfinite(density.uvArea) || !std::isfinite(density.localSurfaceArea) || density.uvArea < 0.0F ||
+                density.localSurfaceArea < 0.0F)
+                return false;
+            if (density.valid && (density.uvArea <= 0.0F || density.localSurfaceArea <= 0.0F))
+                return false;
         }
         if (!metadata.bounds)
             return true;
@@ -109,6 +122,7 @@ namespace sky::aurora {
         uint64_t   size = payload.bytes.size();
         const auto add  = [&](uint64_t count) { size = count > UINT64_MAX - size ? UINT64_MAX : size + count; };
         add(payload.metadata.lodDistances.size() * sizeof(float));
+        add(payload.metadata.subMeshDensities.size() * sizeof(RenderSubMeshDensity));
         if (payload.mesh) {
             add(payload.mesh->streams.size() * sizeof(RenderMeshStream));
             add(payload.mesh->lods.size() * sizeof(RenderMeshLod));

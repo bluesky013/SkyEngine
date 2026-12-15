@@ -61,10 +61,15 @@ namespace sky::aurora {
                     toRelease += res.bytes;
                 }
             }
+            for (const auto &[k, res] : retiring_) {
+                (void)k;
+                toRelease += res.bytes;
+            }
             pending_.clear();
             completed_.clear();
             uploading_.clear();
             resident_.clear();
+            retiring_.clear();
             releases_.clear();
         }
         auto *reg = BudgetRegistry::Get();
@@ -97,6 +102,12 @@ namespace sky::aurora {
     {
         std::lock_guard lock(mutex_);
         for (const auto &source : sources) {
+            // Replace older revisions of the same base texture without wiping sibling scenes' sources.
+            std::erase_if(sources_, [&](const auto &entry) {
+                const auto &[product, rev, usage, epoch] = entry.first;
+                return product == source.key.product && usage == source.key.usageVariant && epoch == source.key.deviceEpoch &&
+                       rev != source.key.revision;
+            });
             sources_[MakeId(source.key)] = source;
         }
     }
@@ -111,6 +122,35 @@ namespace sky::aurora {
     {
         std::lock_guard lock(mutex_);
         return sources_.size();
+    }
+
+    bool WholeTextureResidencyBackend::HasSource(const RenderResourceKey &key) const
+    {
+        std::lock_guard lock(mutex_);
+        return sources_.find(MakeId(key)) != sources_.end();
+    }
+
+    void WholeTextureResidencyBackend::GetRegisteredSources(std::vector<StreamingTextureSource> &out) const
+    {
+        std::lock_guard lock(mutex_);
+        out.clear();
+        out.reserve(sources_.size());
+        for (const auto &[id, src] : sources_) {
+            (void)id;
+            StreamingTextureSource copy;
+            copy.texture        = src.texture;
+            copy.key            = src.key;
+            copy.width          = src.width;
+            copy.height         = src.height;
+            copy.mipLevels      = src.mipLevels;
+            copy.fallbackMip    = src.fallbackMip;
+            copy.fullBytes      = src.fullBytes;
+            copy.fallbackBytes  = src.fallbackBytes;
+            copy.priorityWeight = src.priorityWeight;
+            copy.mipBias        = src.mipBias;
+            copy.alwaysResident = src.alwaysResident;
+            out.push_back(std::move(copy));
+        }
     }
 
     bool WholeTextureResidencyBackend::Request(const ResidencyRequest &request)
@@ -129,6 +169,10 @@ namespace sky::aurora {
                 return false;
             }
             const auto pendingKey = std::pair{job->id, job->key.residency};
+            if (retiring_.find(pendingKey) != retiring_.end()) {
+                // Defer re-request until ResourceCatalog prunes the retiring GPU backing and confirms retirement.
+                return false;
+            }
             if (pending_.find(pendingKey) != pending_.end() || uploading_.find(pendingKey) != uploading_.end()) {
                 return true;
             }
@@ -231,18 +275,26 @@ namespace sky::aurora {
         BudgetPoolId      poolId = INVALID_BUDGET_POOL;
         {
             std::lock_guard lock(mutex_);
-            poolId        = budgetPool_;
-            const auto id = MakeId(key);
+            poolId           = budgetPool_;
+            const auto id    = MakeId(key);
+            const auto upKey = std::pair{id, key.residency};
             if (const auto found = resident_.find(id); found != resident_.end()) {
                 if (const auto lv = found->second.find(key.residency); lv != found->second.end()) {
-                    releaseBytes = lv->second.bytes;
+                    if (requireAdoptConfirm_) {
+                        // Hold VRAM accounting until ResourceCatalog prunes the GPU backing and calls ConfirmRetired.
+                        auto &ret = retiring_[upKey];
+                        ret.level = lv->second.level;
+                        ret.bytes += lv->second.bytes;
+                        ret.mip   = lv->second.mip;
+                    } else {
+                        releaseBytes = lv->second.bytes;
+                    }
                     found->second.erase(lv);
                 }
                 if (found->second.empty()) {
                     resident_.erase(found);
                 }
             }
-            const auto upKey = std::pair{id, key.residency};
             if (const auto up = uploading_.find(upKey); up != uploading_.end()) {
                 cancelRes = up->second.reservation;
                 uploading_.erase(up);
@@ -255,6 +307,24 @@ namespace sky::aurora {
         }
         if (poolId != INVALID_BUDGET_POOL && releaseBytes > 0) {
             reg->Release(poolId, releaseBytes);
+        }
+    }
+
+    void WholeTextureResidencyBackend::ConfirmRetired(const RenderResourceKey &key)
+    {
+        uint64_t     releaseBytes = 0;
+        BudgetPoolId poolId       = INVALID_BUDGET_POOL;
+        {
+            std::lock_guard lock(mutex_);
+            poolId            = budgetPool_;
+            const auto retKey = std::pair{MakeId(key), key.residency};
+            if (const auto it = retiring_.find(retKey); it != retiring_.end()) {
+                releaseBytes = it->second.bytes;
+                retiring_.erase(it);
+            }
+        }
+        if (poolId != INVALID_BUDGET_POOL && releaseBytes > 0) {
+            BudgetRegistry::Get()->Release(poolId, releaseBytes);
         }
     }
 
@@ -282,6 +352,10 @@ namespace sky::aurora {
         for (const auto &[k, u] : uploading_) {
             (void)k;
             stats.inFlightBytes += u.bytes;
+        }
+        for (const auto &[k, r] : retiring_) {
+            (void)k;
+            stats.retiringBytes += r.bytes;
         }
         return stats;
     }
@@ -351,15 +425,12 @@ namespace sky::aurora {
     void WholeTextureResidencyBackend::ConfirmAdopted(const RenderResourceKey &key)
     {
         BudgetReservation reservation;
-        uint64_t          actualBytes          = 0;
-        uint64_t          fallbackReleaseBytes = 0;
-        BudgetPoolId      poolId               = INVALID_BUDGET_POOL;
+        uint64_t          actualBytes = 0;
         {
             std::lock_guard lock(mutex_);
-            poolId           = budgetPool_;
-            const auto id    = MakeId(key);
-            const auto upKey = std::pair{id, key.residency};
-            const auto found = uploading_.find(upKey);
+            const auto      id    = MakeId(key);
+            const auto      upKey = std::pair{id, key.residency};
+            const auto      found = uploading_.find(upKey);
             if (found == uploading_.end()) {
                 return;
             }
@@ -369,22 +440,21 @@ namespace sky::aurora {
             actualBytes = entry.bytes;
 
             resident_[id][entry.level] = {entry.level, entry.bytes, entry.mip};
-            // Release FALLBACK only AFTER FULL is GPU-resident so sampling never sees a missing/uninitialized image.
+            // Move FALLBACK to retiring_ only AFTER FULL is GPU-resident; BudgetRegistry release waits for ConfirmRetired.
             if (entry.level == ResidencyLevel::FULL) {
                 auto &levels = resident_[id];
                 if (const auto fb = levels.find(ResidencyLevel::FALLBACK); fb != levels.end()) {
-                    fallbackReleaseBytes = fb->second.bytes;
+                    auto &ret = retiring_[std::pair{id, ResidencyLevel::FALLBACK}];
+                    ret.level = fb->second.level;
+                    ret.bytes += fb->second.bytes;
+                    ret.mip   = fb->second.mip;
                     levels.erase(fb);
                     releases_.push_back(MakeKey(key, ResidencyLevel::FALLBACK));
                 }
             }
         }
-        auto *reg = BudgetRegistry::Get();
         if (reservation.IsValid()) {
-            reg->Commit(reservation, actualBytes);
-        }
-        if (poolId != INVALID_BUDGET_POOL && fallbackReleaseBytes > 0) {
-            reg->Release(poolId, fallbackReleaseBytes);
+            BudgetRegistry::Get()->Commit(reservation, actualBytes);
         }
     }
 
@@ -517,6 +587,17 @@ namespace sky::aurora {
         }
         for (const auto &c : completed_) {
             bytes += c.expectedBytes;
+        }
+        return bytes;
+    }
+
+    uint64_t WholeTextureResidencyBackend::TotalRetiringBytes() const
+    {
+        std::lock_guard lock(mutex_);
+        uint64_t        bytes = 0;
+        for (const auto &[k, entry] : retiring_) {
+            (void)k;
+            bytes += entry.bytes;
         }
         return bytes;
     }

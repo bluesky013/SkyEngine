@@ -48,10 +48,11 @@ namespace {
         bool             staticOpaque     = false;
         uint64_t         imageRevision    = 1;
         bool             streaming        = false;
+        uint64_t         loadedRevision   = 1;
         Uuid             streamingTexture = Uuid::CreateWithSeed(903);
         uint64_t         LoadedRevision() const override
         {
-            return 1;
+            return loadedRevision;
         }
         std::optional<StreamingTextureSource> DescribeTexture(const Uuid &id, RendererInfo info) override
         {
@@ -1573,42 +1574,31 @@ TEST_F(SceneBridgeTest, LodGroupComponentResolvesLevelZeroMeshAndEmitsIncrementa
     std::filesystem::remove_all(root, error);
 }
 
-TEST_F(SceneBridgeTest, EmitsStreamingSnapshot)
+TEST_F(SceneBridgeTest, EmitsAdditiveStreamingSourcesWithoutRequiringCamera)
 {
     source->streaming = true;
-    CameraActor();
     MeshActor();
     bridge.SetWorld(world.Get());
-    const auto view = bridge.Camera(SCENE, {0, 1}, {640, 360});
-    ASSERT_TRUE(view.has_value());
 
-    const auto packet = Sync();
-    ASSERT_TRUE(packet.streaming.has_value());
-    const auto &input = *packet.streaming;
-    const auto  sourceInfo = std::ranges::find_if(input.sources, [&](const auto &value) {
+    // Must emit streaming sources even when bridge.Camera() is never called (e.g. SandboxEditor's editorCamera).
+    const auto packet     = Sync();
+    const auto sourceInfo = std::ranges::find_if(packet.streamingSources, [&](const auto &value) {
         return value.texture == source->streamingTexture;
     });
-    ASSERT_NE(sourceInfo, input.sources.end());
+    ASSERT_NE(sourceInfo, packet.streamingSources.end());
     EXPECT_EQ(sourceInfo->fallbackMip, 1u);
     EXPECT_EQ(sourceInfo->fullBytes, 80u);
     EXPECT_EQ(sourceInfo->fallbackBytes, 16u);
 
-    const auto candidate = std::ranges::find_if(input.candidates, [&](const auto &value) {
-        return value.key.product == source->streamingTexture;
-    });
-    ASSERT_NE(candidate, input.candidates.end());
-    EXPECT_EQ(candidate->fallbackMip, 1u);
-    EXPECT_EQ(candidate->fullBytes, 80u);
-    EXPECT_EQ(candidate->fallbackBytes, 16u);
-    EXPECT_FALSE(candidate->instances.empty());
-
-    // Frame 1 on a fresh revision signals resetSources = true; frame 2 sends incremental delta with resetSources = false.
-    EXPECT_TRUE(packet.streaming->resetSources);
+    // Frame 2 on the same revision emits no duplicate source registrations.
     const auto packet2 = Sync();
-    ASSERT_TRUE(packet2.streaming.has_value());
-    EXPECT_FALSE(packet2.streaming->resetSources);
-    EXPECT_TRUE(packet2.streaming->sources.empty());
-    EXPECT_FALSE(packet2.streaming->candidates.empty());
+    EXPECT_TRUE(packet2.streamingSources.empty());
+
+    // After asset reload revision bumps, the updated streaming source is emitted again.
+    ++source->loadedRevision;
+    const auto packet3 = Sync();
+    ASSERT_EQ(packet3.streamingSources.size(), 1u);
+    EXPECT_EQ(packet3.streamingSources.front().texture, source->streamingTexture);
 
     bridge.SetWorld(nullptr);
     world.Reset(nullptr);
@@ -1618,7 +1608,6 @@ TEST_F(SceneBridgeTest, EmitsStreamingSnapshot)
 TEST_F(SceneBridgeTest, SkeletalMeshComponentParticipatesInTextureStreaming)
 {
     source->streaming = true;
-    CameraActor();
     auto                           *actor     = world->CreateActor();
     auto                           *component = actor->AddComponent<SkeletalMeshComponent>();
     const SkeletalMeshComponentData config{Uuid::Create(), Uuid::Create(), Uuid::Create()};
@@ -1637,50 +1626,49 @@ TEST_F(SceneBridgeTest, SkeletalMeshComponentParticipatesInTextureStreaming)
     source->skeletal             = ready;
 
     bridge.SetWorld(world.Get());
-    ASSERT_TRUE(bridge.Camera(SCENE, {0, 1}, {640, 360}).has_value());
 
-    const auto packet = Sync();
-    ASSERT_TRUE(packet.streaming.has_value());
-    const auto candidate = std::ranges::find_if(packet.streaming->candidates, [&](const auto &value) {
-        return value.key.product == source->streamingTexture;
+    const auto packet     = Sync();
+    const auto sourceInfo = std::ranges::find_if(packet.streamingSources, [&](const auto &value) {
+        return value.texture == source->streamingTexture;
     });
-    ASSERT_NE(candidate, packet.streaming->candidates.end());
-    EXPECT_FALSE(candidate->instances.empty());
+    ASSERT_NE(sourceInfo, packet.streamingSources.end());
 
     bridge.SetWorld(nullptr);
     world.Reset(nullptr);
     source.reset();
 }
 
-TEST_F(SceneBridgeTest, StreamingTransformsLocalBoundsToWorldSpace)
+TEST_F(SceneBridgeTest, MultipleBridgesAppendAdditiveStreamingSourcesIntoSharedPacket)
 {
     source->streaming = true;
-    CameraActor();
-    auto *actor = MeshActor();
+    MeshActor();
     bridge.SetWorld(world.Get());
-    const auto view = bridge.Camera(SCENE, {0, 1}, {640, 360});
-    ASSERT_TRUE(view.has_value());
 
-    const auto nearPacket = Sync();
-    ASSERT_TRUE(nearPacket.streaming.has_value());
-    const auto nearCand = std::ranges::find_if(nearPacket.streaming->candidates, [&](const auto &value) {
-        return value.key.product == source->streamingTexture;
+    auto previewSource              = std::make_shared<Source>();
+    previewSource->streaming        = true;
+    previewSource->streamingTexture = Uuid::CreateWithSeed(9001);
+    WorldPtr previewWorld           = World::CreateWorld();
+    auto *previewActor              = previewWorld->CreateActor();
+    previewActor->AddComponent<StaticMeshComponent>()->SetMeshUuid(Uuid::CreateWithSeed(9002));
+    RenderSceneBridge previewBridge({API::VULKAN, 7}, previewSource);
+    previewBridge.SetWorld(previewWorld.Get());
+
+    FramePacket shared;
+    shared.sequence = ++sequence;
+    ASSERT_FALSE(bridge.Append(shared, SCENE, {0, 1}));
+    ASSERT_FALSE(previewBridge.Append(shared, SceneId{1, 1}, {1, 1}));
+
+    const auto hasMain = std::ranges::any_of(shared.streamingSources, [&](const auto &value) {
+        return value.texture == source->streamingTexture;
     });
-    ASSERT_NE(nearCand, nearPacket.streaming->candidates.end());
-    ASSERT_FALSE(nearCand->instances.empty());
-    const float nearWpp = nearCand->instances.front().worldUnitsPerPixel;
-
-    // Translate actor far from camera; world-transformed bounds must produce strictly larger worldUnitsPerPixel.
-    actor->GetComponent<TransformComponent>()->SetWorldTranslation({0.0f, 0.0f, -100.0f});
-    const auto farPacket = Sync();
-    ASSERT_TRUE(farPacket.streaming.has_value());
-    const auto farCand = std::ranges::find_if(farPacket.streaming->candidates, [&](const auto &value) {
-        return value.key.product == source->streamingTexture;
+    const auto hasPreview = std::ranges::any_of(shared.streamingSources, [&](const auto &value) {
+        return value.texture == previewSource->streamingTexture;
     });
-    ASSERT_NE(farCand, farPacket.streaming->candidates.end());
-    ASSERT_FALSE(farCand->instances.empty());
-    EXPECT_GT(farCand->instances.front().worldUnitsPerPixel, nearWpp * 5.0f);
+    EXPECT_TRUE(hasMain);
+    EXPECT_TRUE(hasPreview);
 
+    previewBridge.SetWorld(nullptr);
+    previewWorld.Reset(nullptr);
     bridge.SetWorld(nullptr);
     world.Reset(nullptr);
     source.reset();

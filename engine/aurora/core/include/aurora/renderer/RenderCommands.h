@@ -254,8 +254,9 @@ namespace sky::aurora {
         std::vector<RenderFeatureCommand>  featureCommands;
         // Drop standalone ownership; queued frames and uploads retain their exact versions.
         std::vector<RenderResourceKey> releasedResources;
-        std::vector<ViewportId>        readbacks; // Owned offscreen pixels are delivered after this frame's GPU completion.
-        std::optional<StreamingFrameInput> streaming; // Immutable main-thread snapshot consumed by the render thread.
+        std::vector<ViewportId>             readbacks; // Owned offscreen pixels are delivered after this frame's GPU completion.
+        // Additive registration of newly discovered streamable texture sources across all scene bridges.
+        std::vector<StreamingTextureSource> streamingSources;
 
         FramePacket()                               = default;
         FramePacket(FramePacket &&)                 = default;

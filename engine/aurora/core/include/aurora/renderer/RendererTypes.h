@@ -26,6 +26,26 @@ namespace sky::aurora {
 
     class IStreamingReadScheduler;
 
+    struct TextureStreamingConfig {
+        uint64_t residentCapOverrideBytes  = 0;
+        uint64_t fallbackResidentCapBytes  = 512ull * 1024 * 1024;
+        uint64_t minResidentCapBytes       = 128ull * 1024 * 1024;
+        uint64_t maxResidentCapBytes       = 0;
+        uint64_t readBytesPerFrame         = 8ull * 1024 * 1024;
+        float    residentFractionDiscrete  = 0.5F;
+        float    residentFractionUma       = 0.25F;
+        uint32_t maxConcurrentReads        = 16;
+        uint32_t createsPerFrame           = 8;
+        uint32_t minResidentFrames         = 30;
+        uint32_t downgradeFrames           = 30;
+        uint32_t unloadFrames              = 60;
+        uint32_t memoryQueryIntervalFrames = 600;
+        float    targetTexelsPerPixel      = 1.0F;
+        float    mipBias                   = 0.0F;
+
+        bool operator==(const TextureStreamingConfig &) const = default;
+    };
+
     // Host-assigned IDs: reuse only after destroy acknowledgement with a new generation; retire on generation exhaustion.
     template <typename Tag>
     struct RenderHandle {
@@ -102,6 +122,8 @@ namespace sky::aurora {
         TransientAliasingMode     transientAliasingMode = TransientAliasingMode::HEAP;
         // Optional host-owned scheduler for texture streaming reads; null runs them inline (tests).
         IStreamingReadScheduler                    *streamingScheduler  = nullptr;
+        // Base streaming policy configuration (CVar overrides still apply on top).
+        TextureStreamingConfig                      streamingConfig;
         // Optional host callback invoked when RHI device memory info is queried or refreshed.
         std::function<void(const DeviceMemoryInfo &)> onMemoryInfoUpdated;
     };
@@ -148,7 +170,9 @@ namespace sky::aurora {
         uint64_t   drawTags       = ~uint64_t{0};
         uint64_t   temporalReset  = 0;
         // Projection must map near/far to 0/1 (forward) or 1/0 (reverse).
-        RenderDepthMode depthMode = RenderDepthMode::FORWARD;
+        RenderDepthMode depthMode    = RenderDepthMode::FORWARD;
+        // Exempts textures seen only by this view (e.g. editor asset previews) from scene streaming throttling.
+        bool            budgetExempt = false;
     };
 
     enum class ViewportKind : uint8_t { OFFSCREEN, NATIVE_WINDOW };
