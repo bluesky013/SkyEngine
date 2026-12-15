@@ -577,6 +577,29 @@ namespace sky::editor {
     {
         LOG_I(TAG, "scene readback received: %ux%u (%zu bytes, path '%s')", pixels.extent.width, pixels.extent.height, pixels.bytes.size(),
               screenshotPath.c_str());
+        if (!pendingHostCaptures.empty()) {
+            auto pending = std::move(pendingHostCaptures);
+            pendingHostCaptures.clear();
+            const bool validRgba = pixels.format == sky::aurora::PixelFormat::RGBA8_UNORM &&
+                                   pixels.extent.width > 0u && pixels.extent.height > 0u;
+            for (auto &req : pending) {
+                if (!req.done) {
+                    continue;
+                }
+                if (!validRgba) {
+                    req.done(false, "scene readback produced unsupported or empty pixels", 0, 0);
+                    continue;
+                }
+                std::string encoded;
+                uint32_t    outW = 0;
+                uint32_t    outH = 0;
+                if (EncodeScreenshotPngBase64(pixels.extent.width, pixels.extent.height, pixels.bytes, req.maxWidth, encoded, outW, outH)) {
+                    req.done(true, std::move(encoded), outW, outH);
+                } else {
+                    req.done(false, "failed to encode RGBA8 readback as PNG", 0, 0);
+                }
+            }
+        }
         if (screenshotPath.empty() || pixels.extent.width == 0u || pixels.extent.height == 0u) {
             return;
         }
@@ -1217,6 +1240,17 @@ namespace sky::editor {
         EditorCore::GetCommandService().SetHistoryDispatcher({});
         EditorCore::GetCommandService().SetExecutionDispatcher({});
         CancelSceneActions();
+        if (!pendingHostCaptures.empty()) {
+            auto pending = std::move(pendingHostCaptures);
+            pendingHostCaptures.clear();
+            for (auto &req : pending) {
+                if (req.done) {
+                    req.done(false, "editor shutting down", 0, 0);
+                }
+            }
+        }
+        EditorHostServiceRegistry::Get()->ClearServices();
+        EditorHostServiceRegistry::Get()->SetProjectRoot({});
         if (worldEditor)
             worldEditor->SetStructureDispatcher({});
         EditorWorldContext::Get()->Clear();

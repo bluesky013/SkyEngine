@@ -27,6 +27,7 @@ namespace sky::script {
         IO_ERROR,
         COMPILE_ERROR,
         RUNTIME_ERROR,
+        STALE_HANDLE,
         UNSUPPORTED,
         INTERNAL_ERROR,
         END

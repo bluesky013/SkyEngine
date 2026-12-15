@@ -8,6 +8,7 @@
 #include <mcp/IMcpProvider.h>
 #include <mcp/McpStatus.h>
 
+#include <memory>
 #include <string>
 
 namespace sky::mcp {
@@ -23,9 +24,13 @@ namespace sky::mcp {
         void             Unregister(McpRegistry &reg) override;
 
     private:
-        std::string       hostAppName;
-        McpPermissionTier maxTier = McpPermissionTier::EDITOR_SAFE;
-        CommandShell      commandShell;
+        struct State {
+            std::string       hostAppName;
+            McpPermissionTier maxTier = McpPermissionTier::EDITOR_SAFE;
+            CommandShell      commandShell;
+        };
+
+        std::shared_ptr<State> state;
     };
 
 } // namespace sky::mcp

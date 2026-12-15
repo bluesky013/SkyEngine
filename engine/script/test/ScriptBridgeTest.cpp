@@ -6,6 +6,7 @@
 
 #include <framework/serialization/SerializationContext.h>
 #include <framework/world/Actor.h>
+#include <framework/world/TransformComponent.h>
 #include <framework/world/World.h>
 #include <framework/world/WorldSubSystemRegistry.h>
 #include <script/IScriptBackend.h>
@@ -13,6 +14,7 @@
 #include <script/ScriptComponent.h>
 #include <script/ScriptHostApi.h>
 #include <script/ScriptReflectionBridge.h>
+#include <script/ScriptWorldContext.h>
 #include <script/ScriptWorldSubSystem.h>
 
 #include <array>
@@ -79,6 +81,9 @@ namespace {
         int                                   started          = 0;
         int                                   ticks            = 0;
         int                                   destroyed        = 0;
+        int                                   reloads          = 0;
+        std::string                           lastReloadModule;
+        std::map<std::string, std::string>    appliedProps;
         float                                 totalDt          = 0.0f;
         bool                                  failOnTick       = false;
         std::function<void(World *, Actor *)> onTickSideEffect;
@@ -144,8 +149,19 @@ namespace {
             }
         }
 
-        ScriptDiagnostic SetProperty(std::string_view, const Any &) override
+        ScriptDiagnostic SetProperty(std::string_view name, const Any &value) override
         {
+            if (counters != nullptr) {
+                if (const auto *s = value.GetAsConst<std::string>(); s != nullptr) {
+                    counters->appliedProps[std::string(name)] = *s;
+                } else if (const auto *i = value.GetAsConst<int64_t>(); i != nullptr) {
+                    counters->appliedProps[std::string(name)] = std::to_string(*i);
+                } else if (const auto *d = value.GetAsConst<double>(); d != nullptr) {
+                    counters->appliedProps[std::string(name)] = std::to_string(static_cast<int>(*d));
+                } else if (const auto *b = value.GetAsConst<bool>(); b != nullptr) {
+                    counters->appliedProps[std::string(name)] = *b ? "true" : "false";
+                }
+            }
             return ScriptDiagnostic::Success();
         }
 
@@ -188,6 +204,15 @@ namespace {
         void Shutdown() override
         {
             initialized = false;
+        }
+
+        ScriptDiagnostic ReloadModule(std::string_view moduleId) override
+        {
+            if (counters != nullptr) {
+                ++counters->reloads;
+                counters->lastReloadModule = std::string(moduleId);
+            }
+            return ScriptDiagnostic::Success();
         }
 
         ScriptDiagnostic CreateInstance(const ScriptInstanceDesc &, std::unique_ptr<IScriptInstance> &outInstance) override
@@ -677,6 +702,122 @@ TEST(ScriptWorldTest, ReentrantActorRemovalDuringTickIsSafe)
     EXPECT_EQ(counters.created, 1);
     EXPECT_EQ(counters.ticks, 1);
     EXPECT_EQ(counters.destroyed, 1);
+
+    world->StopSimulation();
+    world->Reset();
+    registry.Clear();
+}
+
+TEST(ScriptWorldTest, SafeWeakHandlesPropertyOverridesReloadModuleAndExtendedCAbi)
+{
+    auto &registry = ScriptBackendRegistry::Get();
+    registry.Clear();
+
+    DummyLifecycleCounters counters;
+    DummyBackend           backend(
+        ScriptBackendDesc{"hot", "HotLang", ScriptExecutionModel::INTERPRETED, ScriptCapabilities::HOT_RELOAD, {".hl"}},
+        &counters);
+    ASSERT_TRUE(registry.Register("hot", &backend));
+
+    WorldPtr world(World::CreateWorld());
+    world->Init();
+    auto sub = WorldSubSystemRegistry::Get().Create(Name(ScriptWorldSubSystem::SUBSYSTEM_NAME), *world, Any());
+    ASSERT_NE(sub, nullptr);
+    world->AddSubSystem(Name(ScriptWorldSubSystem::SUBSYSTEM_NAME), sub.release());
+
+    auto *actor = world->CreateActor("TargetHero");
+    ASSERT_NE(actor, nullptr);
+    auto *comp = actor->AddComponent<ScriptComponent>();
+    ASSERT_NE(comp, nullptr);
+    ASSERT_TRUE(comp->EditData([](ScriptComponentData &d) {
+        d.languageId = "hot";
+        d.moduleName = "game.hero";
+        d.className  = "HeroBehavior";
+        d.enabled    = true;
+        d.propertyOverrides.push_back({"speed", "42"});
+        d.propertyOverrides.push_back({"tag", "\"alpha\""});
+        d.propertyOverrides.push_back({"active", "true"});
+    }));
+
+    world->StartSimulation();
+    EXPECT_EQ(counters.appliedProps["speed"], "42");
+    EXPECT_EQ(counters.appliedProps["tag"], "alpha");
+    EXPECT_EQ(counters.appliedProps["active"], "true");
+
+    // Safe weak handle operations resolve live actor and mutate TransformComponent via dotted path.
+    ScriptEntityHandle entityHandle;
+    ASSERT_TRUE(ScriptWorldOps::FindActorByName(world->GetRuntimeId(), "TargetHero", entityHandle).Ok());
+    EXPECT_TRUE(ScriptWorldOps::IsValid(entityHandle));
+
+    bool hasTransform = false;
+    ASSERT_TRUE(ScriptWorldOps::HasComponent(entityHandle, "TransformComponent", hasTransform).Ok());
+    EXPECT_TRUE(hasTransform);
+
+    ScriptComponentHandle transHandle{world->GetRuntimeId(), actor->GetUuid(), "TransformComponent"};
+    ASSERT_TRUE(ScriptWorldOps::SetComponentProperty(transHandle, "translation.x", Any(9.5f)).Ok());
+    Any readX;
+    ASSERT_TRUE(ScriptWorldOps::GetComponentProperty(transHandle, "translation.x", readX).Ok());
+    ASSERT_NE(readX.GetAsConst<float>(), nullptr);
+    EXPECT_FLOAT_EQ(*readX.GetAsConst<float>(), 9.5f);
+
+    // Extended C ABI sequence and world/component operations.
+    const auto *api = GetScriptHostApiV1();
+    ASSERT_NE(api, nullptr);
+    ASSERT_NE(api->SequenceAppend, nullptr);
+    ASSERT_NE(api->ComponentSetProperty, nullptr);
+
+    SkyScriptObjectHandle outerHandle = 0;
+    ASSERT_EQ(api->CreateObject("ScriptTestOuter", &outerHandle), static_cast<uint32_t>(ScriptErrorCode::OK));
+    SkyScriptValueC seqVal{};
+    ASSERT_EQ(api->GetMember(outerHandle, "numbers", &seqVal), static_cast<uint32_t>(ScriptErrorCode::OK));
+    ASSERT_EQ(seqVal.kind, SKY_SCRIPT_VALUE_OBJECT);
+    const SkyScriptObjectHandle seqHandle = seqVal.payload.objectHandle;
+
+    SkyScriptValueC elem{};
+    elem.kind        = SKY_SCRIPT_VALUE_INT64;
+    elem.payload.i64 = 123;
+    ASSERT_EQ(api->SequenceAppend(seqHandle, &elem), static_cast<uint32_t>(ScriptErrorCode::OK));
+    uint64_t seqLen = 0;
+    ASSERT_EQ(api->SequenceLength(seqHandle, &seqLen), static_cast<uint32_t>(ScriptErrorCode::OK));
+    EXPECT_EQ(seqLen, 1u);
+    SkyScriptValueC gotElem{};
+    ASSERT_EQ(api->SequenceGet(seqHandle, 0, &gotElem), static_cast<uint32_t>(ScriptErrorCode::OK));
+    EXPECT_EQ(gotElem.payload.i64, 123);
+    ASSERT_EQ(api->SequenceClear(seqHandle), static_cast<uint32_t>(ScriptErrorCode::OK));
+    ASSERT_EQ(api->SequenceLength(seqHandle, &seqLen), static_cast<uint32_t>(ScriptErrorCode::OK));
+    EXPECT_EQ(seqLen, 0u);
+    api->DestroyObject(seqHandle);
+    api->DestroyObject(outerHandle);
+
+    const std::string worldIdStr = world->GetRuntimeId().ToString();
+    const char       *foundUuid  = nullptr;
+    ASSERT_EQ(api->WorldFindActorByName(worldIdStr.c_str(), "TargetHero", &foundUuid),
+              static_cast<uint32_t>(ScriptErrorCode::OK));
+    ASSERT_NE(foundUuid, nullptr);
+    EXPECT_STREQ(foundUuid, actor->GetUuid().ToString().c_str());
+
+    SkyScriptValueC yVal{};
+    yVal.kind        = SKY_SCRIPT_VALUE_DOUBLE;
+    yVal.payload.f64 = 14.0;
+    ASSERT_EQ(api->ComponentSetProperty(worldIdStr.c_str(), foundUuid, "TransformComponent", "translation.y", &yVal),
+              static_cast<uint32_t>(ScriptErrorCode::OK));
+    SkyScriptValueC gotY{};
+    ASSERT_EQ(api->ComponentGetProperty(worldIdStr.c_str(), foundUuid, "TransformComponent", "translation.y", &gotY),
+              static_cast<uint32_t>(ScriptErrorCode::OK));
+    EXPECT_DOUBLE_EQ(gotY.payload.f64, 14.0);
+    api->FreeString(foundUuid);
+
+    // RequestReload invokes ReloadModule on the runtime before re-instantiating.
+    comp->RequestReload();
+    world->Tick(0.1f);
+    EXPECT_EQ(counters.reloads, 1);
+    EXPECT_EQ(counters.lastReloadModule, "game.hero");
+
+    // Detaching actor invalidates weak handles cleanly with STALE_HANDLE (never UAF).
+    world->DetachFromWorld(actor);
+    EXPECT_FALSE(ScriptWorldOps::IsValid(entityHandle));
+    EXPECT_EQ(ScriptWorldOps::GetComponentProperty(transHandle, "translation.x", readX).code,
+              ScriptErrorCode::STALE_HANDLE);
 
     world->StopSimulation();
     world->Reset();

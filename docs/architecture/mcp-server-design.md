@@ -1,7 +1,7 @@
 # SkyEngine2 MCP (Model Context Protocol) System Architecture Design
 
-> Status: **System Design** (2026-12-15)  
-> Scope: Engine core contracts (`engine/mcp`), local IPC host (`plugins/mcp`), editor provider integration (`plugins/mcp/editor`), and out-of-process MCP bridge (`tools/sky_mcp`).
+> Status: **System Design (Updated 2026-12-15)**  
+> Scope: Engine core contracts (`engine/mcp`), shared local IPC (`McpIpc.Static`), in-process host (`plugins/mcp`), editor provider integration (`plugins/mcp/editor` + `EditorCore::EditorHostServiceRegistry`), and native C++ out-of-process MCP bridge (`tools/sky_mcp` → `SkyMcpBridge`, zero Python dependency).
 
 ---
 
@@ -28,10 +28,10 @@
 flowchart TB
     Client["MCP Client (Antigravity / Claude / Cursor / CI)"]
 
-    subgraph Bridge["Out-of-Process Thin MCP Bridge (tools/sky_mcp)"]
-        McpProto["MCP Protocol Layer (stdio / Streamable HTTP, JSON-RPC 2.0)"]
+    subgraph Bridge["Out-of-Process Native C++ MCP Bridge (tools/sky_mcp -> SkyMcpBridge)"]
+        McpProto["MCP Protocol Layer (stdio JSON-RPC 2.0, zero Python dependency)"]
         Discovery["Endpoint Discovery & Reconnect (.sky/mcp-endpoint.json)"]
-        IpcClient["Local IPC Client (Named Pipe / Unix Domain Socket)"]
+        IpcClient["Shared McpIpc.Static Client (Named Pipe / Unix Domain Socket)"]
         McpProto --> Discovery --> IpcClient
     end
 
@@ -69,7 +69,7 @@ flowchart TB
 |---|---|---|
 | **stdout cleanliness** | Fragile: Vulkan validation layers, GPU drivers, CRT, or `printf` corrupt JSON-RPC frames | Immune: Bridge owns `stdio` exclusively; engine logs go to `LogService` / `--console` |
 | **Rebuild / Restart survival** | Killing `SandboxEditor.exe` (required on Windows before rebuild) breaks MCP connection | Bridge stays alive, reports `engine_offline`, auto-reconnects when editor restarts, or launches headless editor on demand |
-| **C++ dependencies** | Would need C++ HTTP/SSE server for Streamable HTTP | Zero new C++ third-party deps: C++ only needs OS Named Pipe / UDS + existing RapidJSON + `JsonLines`; Python bridge speaks latest MCP spec |
+| **C++ dependencies** | Would need C++ HTTP/SSE server for Streamable HTTP | Zero external runtime deps (no Python/Node): `SkyMcpBridge` and `McpServer` share `McpIpc.Static` (OS Named Pipe / UDS + RapidJSON) and speak JSON-RPC 2.0 directly |
 | **Multi-host support** | Tied to one binary | Same C++ IPC host works inside `SandboxEditor`, headless `SandboxEditor --frames`, or test harnesses |
 
 ---
@@ -96,28 +96,31 @@ engine/mcp/                              # Target: Mcp (STATIC) + McpTest
 plugins/mcp/                             # Gated by SKY_BUILD_MCP (default OFF) && SKY_DEVELOP
   CMakeLists.txt
   plugin.json
-  core/                                  # Target: McpServer.Static (STATIC, PIC ON)
-    include/mcp_server/                  # LINK_LIBS: Mcp, Script, Framework
-      McpServer.h                        # Start/Stop/Pump, endpoint metadata, bounded queue
-      IMcpTransport.h                    # Win32 Named Pipe / POSIX UDS abstraction
-    src/
-      McpServer.cpp
-      McpTransportWin32.cpp / Posix.cpp
-      McpBuiltinProviders.cpp            # Reflection, CommandShell/CVar, ScriptBackendRegistry(Python)
-  runtime/                               # Target: McpModule (sky_add_module)
-    McpModule.cpp                        # Registers/unregisters McpServer lifecycle, ticks Pump()
-  editor/                                # Target: McpEditor.Static + McpEditorModule (requires SKY_BUILD_SANDBOX)
-    src/                                 # LINK_LIBS: Mcp, Script, EditorCore, Framework
-      McpEditorProviders.cpp             # EditorWorldContext, CommandService, AssetCookService,
-                                         # AssetMutationService, EditorAssetCatalog, PlaySession,
-                                         # ViewportManager, LogService, FrameProfilerModel
+  include/
+    mcp_ipc/McpIpc.h                     # Shared client/server IPC, PID check, atomic private endpoint file
+    mcp_server/McpServer.h               # Start/Stop/Pump, UpdateProjectRoot, bounded queue, timeouts
+    mcp_server/McpServerConfig.h
+  ipc/                                   # Target: McpIpc.Static (STATIC, PIC ON; links Mcp + OS libs)
+    McpIpcEndpoint.cpp
+  platform/
+    windows/Win32PipeTransport.cpp       # Owner-DACL Named Pipe server + client + owner-DACL file write
+    posix/PosixUdsTransport.cpp          # 0600 AF_UNIX UDS server + client + 0600 atomic file write
+  src/                                   # Target: McpServer.Static (links McpIpc.Static, Mcp, Script, Framework)
+    McpServer.cpp                        # JSON-RPC 2.0 + sky/auth, main-thread secondary lookup, timeout sweep
+    CoreMcpProvider.cpp                  # Reflection, CommandShell/CVar, backend-neutral ScriptBackendRegistry
+  McpModule.cpp                          # Target: McpModule (sky_add_module)
+  editor/                                # Target: McpEditor.Static + McpEditorModule (links EditorCore, Mcp, Script)
+    src/McpEditorProvider.cpp            # Consumes EditorCore::EditorHostServiceRegistry (zero engine->plugin dep)
     McpEditorModule.cpp
+    test/McpEditorTest.cpp
   test/
-    McpServerTest.cpp                    # Links McpServer.Static (single compile owner)
+    McpServerTest.cpp                    # Links McpServer.Static + McpIpc.Static
 
-tools/sky_mcp/                           # Thin Python MCP Bridge (stdio + optional Streamable HTTP)
-  sky_mcp_bridge.py                      # Connects to active endpoint via .sky/mcp-endpoint.json
-  test_sky_mcp_bridge.py                 # Contract tests against mock pipe/socket
+tools/sky_mcp/                           # Native C++ MCP stdio Bridge (zero Python dependency)
+  CMakeLists.txt                         # Targets: SkyMcpBridge.Static, SkyMcpBridge, SkyMcpBridgeTest
+  SkyMcpBridge.h / SkyMcpBridge.cpp      # Connects via McpIpc.Static, auto-reconnect, verbatim JSON-RPC 2.0 relay
+  main.cpp
+  test/SkyMcpBridgeTest.cpp              # Live IPC reconnect, notifications, and image content block tests
 ```
 
 Key architectural invariants:
@@ -179,53 +182,59 @@ Written atomically (via `SaveAtomic`) when `McpServer::Start()` binds its local 
 ```json
 {
   "protocolVersion": 1,
-  "pid": 18420,
-  "hostKind": "SandboxEditor",
-  "projectPath": "D:/Projects/Demo/Demo.skyproj",
   "transport": "named_pipe",
-  "address": "\\\\.\\pipe\\skyengine-mcp-18420-a1b2c3",
+  "endpoint": "\\\\.\\pipe\\skyengine-mcp-18420-1",
   "token": "<64-hex-char CSPRNG token>",
-  "permissionTier": "EDITOR_SAFE",
-  "startedAtUtc": "2026-12-15T01:15:00Z"
+  "pid": 18420,
+  "hostApp": "SandboxEditor",
+  "maxTier": "EDITOR_SAFE"
 }
 ```
 
-- On startup or reconnect, `tools/sky_mcp` validates the file, verifies the PID is alive, and connects with the bearer token. Stale files from crashed processes are safely ignored and overwritten on next launch.
-- For multi-project setups, `tools/sky_mcp` accepts `--project <path>` or `--endpoint <file>` (or auto-discovers the active project).
+- On startup or reconnect, `SkyMcpBridge` loads the file via `McpIpc.Static`, verifies `protocolVersion == 1` and PID liveness, and authenticates with a single `sky/auth` JSON-RPC frame before relaying standard MCP JSON-RPC 2.0 traffic.
+- When `SandboxModule` opens or switches projects from the Hub, `EditorHostServiceRegistry::SetProjectRoot` notifies `McpEditorModule` -> `McpRegistry` -> `McpServer::UpdateProjectRoot` to atomically republish `<project>/.sky/mcp-endpoint.json`.
 
-### Local IPC Framing (JSON-Lines)
-Every message is a single newline-delimited UTF-8 JSON object (reusing `JsonLines` + RapidJSON):
+### Local IPC Framing (Unified JSON-RPC 2.0 JSON-Lines)
+Every message is a single newline-delimited UTF-8 JSON-RPC 2.0 object:
 
-**Request**:
+**Handshake (first frame per connection)**:
 ```json
 {
-  "v": 1,
-  "id": "req-42",
-  "token": "<session-token>",
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "sky/auth",
+  "params": { "protocolVersion": 1, "token": "<session-token>", "clientName": "sky-engine-mcp" }
+}
+```
+
+**Request (standard MCP JSON-RPC 2.0)**:
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 42,
   "method": "tools/call",
-  "timeoutMs": 10000,
   "params": {
     "name": "component_set_property",
     "arguments": {
       "actorUuid": "8c3f...",
       "componentType": "TransformComponent",
-      "fieldPath": "local.translation",
-      "value": { "x": 1.0, "y": 2.5, "z": -3.0 }
+      "property": "translation.x",
+      "value": 1.0
     }
   }
 }
 ```
 
-**Response**:
+**Response (supports `text`, `image`, and `resource_link` content blocks)**:
 ```json
 {
-  "v": 1,
-  "id": "req-42",
-  "ok": true,
+  "jsonrpc": "2.0",
+  "id": 42,
   "result": {
     "content": [
-      { "type": "text", "text": "{\"revision\": 18, \"undoLabel\": \"MCP: component_set_property\"}" }
+      { "type": "text", "text": "{\"revision\": 18}" }
     ],
+    "structuredContent": { "revision": 18 },
     "isError": false
   }
 }
@@ -234,9 +243,9 @@ Every message is a single newline-delimited UTF-8 JSON object (reusing `JsonLine
 **Push Notification (Engine -> Bridge -> MCP Client)**:
 ```json
 {
-  "v": 1,
-  "event": "resources/updated",
-  "params": { "uri": "sky://world/hierarchy", "revision": 18 }
+  "jsonrpc": "2.0",
+  "method": "notifications/resources/updated",
+  "params": { "uri": "sky://world/hierarchy" }
 }
 ```
 

@@ -6,21 +6,24 @@
 
 #include <core/environment/Singleton.h>
 #include <core/logger/Logger.h>
+#include <core/util/Uuid.h>
 #include <framework/serialization/SerializationContext.h>
 #include <script/ScriptReflectionBridge.h>
 #include <script/ScriptStatus.h>
 #include <script/ScriptValue.h>
+#include <script/ScriptWorldContext.h>
 
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
 namespace sky::script {
 namespace {
 
-    // Shared across module DLLs via Environment so C ABI handles remain valid across host and plugin boundaries.
+    // Shared across module DLLs via Environment so C ABI handles and last-error strings remain process-unique.
     class ScriptHostHandleTable : public Singleton<ScriptHostHandleTable> {
     public:
         ~ScriptHostHandleTable() override = default;
@@ -50,20 +53,47 @@ namespace {
             return objects.erase(handle) > 0;
         }
 
+        void SetThreadError(std::string message)
+        {
+            std::lock_guard<std::mutex> lock(errorMutex);
+            threadErrors[std::this_thread::get_id()] = std::move(message);
+        }
+
+        const char *GetThreadError()
+        {
+            std::lock_guard<std::mutex> lock(errorMutex);
+            return threadErrors[std::this_thread::get_id()].c_str();
+        }
+
+        const SkyScriptHostApiV1 *GetApiTable() const
+        {
+            return &apiTable;
+        }
+
+        void InitApiTable(const SkyScriptHostApiV1 &table)
+        {
+            std::lock_guard<std::mutex> lock(tableMutex);
+            if (apiTable.abiVersion == 0) {
+                apiTable = table;
+            }
+        }
+
     private:
         friend class Singleton<ScriptHostHandleTable>;
         ScriptHostHandleTable() = default;
 
-        mutable std::mutex                                     tableMutex;
-        SkyScriptObjectHandle                                  nextHandle = 1;
+        mutable std::mutex                                      tableMutex;
+        SkyScriptObjectHandle                                   nextHandle = 1;
         std::unordered_map<SkyScriptObjectHandle, ScriptObject> objects;
-    };
 
-    thread_local std::string g_lastError;
+        mutable std::mutex                                 errorMutex;
+        std::unordered_map<std::thread::id, std::string>   threadErrors;
+        SkyScriptHostApiV1                                 apiTable{};
+    };
 
     SkyScriptResultCode SetResult(const ScriptDiagnostic &diag)
     {
-        g_lastError = diag.Ok() ? std::string() : diag.message;
+        ScriptHostHandleTable::Get()->SetThreadError(diag.Ok() ? std::string() : diag.message);
         return static_cast<SkyScriptResultCode>(diag.code);
     }
 
@@ -174,12 +204,45 @@ namespace {
 
     ScriptDiagnostic FromCValue(const SkyScriptValueC &inValue, const TypeInfoRT *targetInfo, Any &out)
     {
-        if (targetInfo == nullptr || targetInfo->staticInfo == nullptr) {
-            return ScriptDiagnostic::Error(ScriptErrorCode::INVALID_ARGUMENT, "unknown target type");
-        }
         if (inValue.kind >= SKY_SCRIPT_VALUE_END) {
             return ScriptDiagnostic::Error(ScriptErrorCode::INVALID_ARGUMENT, "invalid C value kind");
         }
+        if (targetInfo == nullptr || targetInfo->staticInfo == nullptr) {
+            // Inferred scalar conversion when target type is resolved dynamically downstream.
+            switch (inValue.kind) {
+            case SKY_SCRIPT_VALUE_BOOL:
+                out = Any(inValue.payload.i64 != 0);
+                return ScriptDiagnostic::Success();
+            case SKY_SCRIPT_VALUE_INT64:
+                out = Any(inValue.payload.i64);
+                return ScriptDiagnostic::Success();
+            case SKY_SCRIPT_VALUE_UINT64:
+                out = Any(inValue.payload.u64);
+                return ScriptDiagnostic::Success();
+            case SKY_SCRIPT_VALUE_DOUBLE:
+                out = Any(inValue.payload.f64);
+                return ScriptDiagnostic::Success();
+            case SKY_SCRIPT_VALUE_STRING: {
+                const char *ptr = inValue.payload.utf8 != nullptr ? inValue.payload.utf8 : "";
+                const size_t len = inValue.stringLength > 0 ? inValue.stringLength : std::strlen(ptr);
+                out = Any(std::string(ptr, len));
+                return ScriptDiagnostic::Success();
+            }
+            case SKY_SCRIPT_VALUE_OBJECT: {
+                ScriptObject obj;
+                if (!ScriptHostHandleTable::Get()->Find(inValue.payload.objectHandle, obj)) {
+                    return ScriptDiagnostic::Error(ScriptErrorCode::INVALID_ARGUMENT, "unknown script object handle");
+                }
+                out = obj.ToAny();
+                return out ? ScriptDiagnostic::Success()
+                           : ScriptDiagnostic::Error(ScriptErrorCode::INTERNAL_ERROR, "failed to copy object value");
+            }
+            case SKY_SCRIPT_VALUE_NONE:
+            default:
+                return ScriptDiagnostic::Error(ScriptErrorCode::INVALID_ARGUMENT, "unknown target type");
+            }
+        }
+
         switch (inValue.kind) {
         case SKY_SCRIPT_VALUE_BOOL:
             return ScriptReflectionBridge::MakeBool(targetInfo, inValue.payload.i64 != 0, out);
@@ -370,6 +433,175 @@ namespace {
         return SetResult(ScriptDiagnostic::Success());
     }
 
+    SkyScriptResultCode ApiSequenceLength(SkyScriptObjectHandle handle, uint64_t *outLength)
+    {
+        if (outLength == nullptr) {
+            return SetResult(ScriptDiagnostic::Error(ScriptErrorCode::INVALID_ARGUMENT, "null outLength"));
+        }
+        ScriptObject seq;
+        if (!ScriptHostHandleTable::Get()->Find(handle, seq)) {
+            return SetResult(ScriptDiagnostic::Error(ScriptErrorCode::INVALID_ARGUMENT, "invalid sequence handle"));
+        }
+        size_t     count = 0;
+        const auto diag  = ScriptReflectionBridge::SequenceLength(seq, count);
+        if (!diag) {
+            return SetResult(diag);
+        }
+        *outLength = static_cast<uint64_t>(count);
+        return SetResult(ScriptDiagnostic::Success());
+    }
+
+    SkyScriptResultCode ApiSequenceGet(SkyScriptObjectHandle handle, uint64_t index, SkyScriptValueC *outValue)
+    {
+        if (outValue == nullptr) {
+            return SetResult(ScriptDiagnostic::Error(ScriptErrorCode::INVALID_ARGUMENT, "null outValue"));
+        }
+        ScriptObject seq;
+        if (!ScriptHostHandleTable::Get()->Find(handle, seq)) {
+            return SetResult(ScriptDiagnostic::Error(ScriptErrorCode::INVALID_ARGUMENT, "invalid sequence handle"));
+        }
+        Any        elem;
+        const auto diag = ScriptReflectionBridge::SequenceGet(seq, static_cast<size_t>(index), elem);
+        if (!diag) {
+            return SetResult(diag);
+        }
+        return SetResult(ToCValue(ScriptObject::FromOwned(std::move(elem)), *outValue));
+    }
+
+    SkyScriptResultCode ApiSequenceSet(SkyScriptObjectHandle handle, uint64_t index, const SkyScriptValueC *value)
+    {
+        if (value == nullptr) {
+            return SetResult(ScriptDiagnostic::Error(ScriptErrorCode::INVALID_ARGUMENT, "null value"));
+        }
+        ScriptObject seq;
+        if (!ScriptHostHandleTable::Get()->Find(handle, seq)) {
+            return SetResult(ScriptDiagnostic::Error(ScriptErrorCode::INVALID_ARGUMENT, "invalid sequence handle"));
+        }
+        const TypeInfoRT *elemInfo =
+            (seq.Info() != nullptr && seq.Info()->containerInfo != nullptr)
+                ? ScriptReflectionBridge::FindTypeInfo(seq.Info()->containerInfo->valueType)
+                : nullptr;
+        Any        converted;
+        const auto convDiag = FromCValue(*value, elemInfo, converted);
+        if (!convDiag) {
+            return SetResult(convDiag);
+        }
+        return SetResult(ScriptReflectionBridge::SequenceSet(seq, static_cast<size_t>(index), converted));
+    }
+
+    SkyScriptResultCode ApiSequenceAppend(SkyScriptObjectHandle handle, const SkyScriptValueC *value)
+    {
+        if (value == nullptr) {
+            return SetResult(ScriptDiagnostic::Error(ScriptErrorCode::INVALID_ARGUMENT, "null value"));
+        }
+        ScriptObject seq;
+        if (!ScriptHostHandleTable::Get()->Find(handle, seq)) {
+            return SetResult(ScriptDiagnostic::Error(ScriptErrorCode::INVALID_ARGUMENT, "invalid sequence handle"));
+        }
+        const TypeInfoRT *elemInfo =
+            (seq.Info() != nullptr && seq.Info()->containerInfo != nullptr)
+                ? ScriptReflectionBridge::FindTypeInfo(seq.Info()->containerInfo->valueType)
+                : nullptr;
+        Any        converted;
+        const auto convDiag = FromCValue(*value, elemInfo, converted);
+        if (!convDiag) {
+            return SetResult(convDiag);
+        }
+        return SetResult(ScriptReflectionBridge::SequenceAppend(seq, converted));
+    }
+
+    SkyScriptResultCode ApiSequenceClear(SkyScriptObjectHandle handle)
+    {
+        ScriptObject seq;
+        if (!ScriptHostHandleTable::Get()->Find(handle, seq)) {
+            return SetResult(ScriptDiagnostic::Error(ScriptErrorCode::INVALID_ARGUMENT, "invalid sequence handle"));
+        }
+        return SetResult(ScriptReflectionBridge::SequenceClear(seq));
+    }
+
+    SkyScriptResultCode ApiWorldFindActorByName(const char  *worldRuntimeIdUtf8,
+                                                const char  *actorNameUtf8,
+                                                const char **outActorUuidUtf8)
+    {
+        if (worldRuntimeIdUtf8 == nullptr || actorNameUtf8 == nullptr || outActorUuidUtf8 == nullptr) {
+            return SetResult(ScriptDiagnostic::Error(ScriptErrorCode::INVALID_ARGUMENT, "null argument"));
+        }
+        const Uuid         worldId = Uuid::CreateFromString(worldRuntimeIdUtf8);
+        ScriptEntityHandle found;
+        const auto         diag = ScriptWorldOps::FindActorByName(worldId, actorNameUtf8, found);
+        if (!diag) {
+            return SetResult(diag);
+        }
+        *outActorUuidUtf8 = DupUtf8(found.actorUuid.ToString());
+        return SetResult(ScriptDiagnostic::Success());
+    }
+
+    SkyScriptResultCode ApiActorHasComponent(const char *worldRuntimeIdUtf8,
+                                             const char *actorUuidUtf8,
+                                             const char *componentTypeUtf8,
+                                             uint32_t   *outHasComponent)
+    {
+        if (worldRuntimeIdUtf8 == nullptr || actorUuidUtf8 == nullptr || componentTypeUtf8 == nullptr ||
+            outHasComponent == nullptr) {
+            return SetResult(ScriptDiagnostic::Error(ScriptErrorCode::INVALID_ARGUMENT, "null argument"));
+        }
+        const ScriptEntityHandle handle{Uuid::CreateFromString(worldRuntimeIdUtf8), Uuid::CreateFromString(actorUuidUtf8)};
+        bool                     has  = false;
+        const auto               diag = ScriptWorldOps::HasComponent(handle, componentTypeUtf8, has);
+        if (!diag) {
+            return SetResult(diag);
+        }
+        *outHasComponent = has ? 1u : 0u;
+        return SetResult(ScriptDiagnostic::Success());
+    }
+
+    SkyScriptResultCode ApiComponentGetProperty(const char      *worldRuntimeIdUtf8,
+                                                const char      *actorUuidUtf8,
+                                                const char      *componentTypeUtf8,
+                                                const char      *fieldPathUtf8,
+                                                SkyScriptValueC *outValue)
+    {
+        if (worldRuntimeIdUtf8 == nullptr || actorUuidUtf8 == nullptr || componentTypeUtf8 == nullptr ||
+            fieldPathUtf8 == nullptr || outValue == nullptr) {
+            return SetResult(ScriptDiagnostic::Error(ScriptErrorCode::INVALID_ARGUMENT, "null argument"));
+        }
+        const ScriptComponentHandle handle{Uuid::CreateFromString(worldRuntimeIdUtf8),
+                                           Uuid::CreateFromString(actorUuidUtf8),
+                                           componentTypeUtf8};
+        Any                         propValue;
+        const auto                  diag = ScriptWorldOps::GetComponentProperty(handle, fieldPathUtf8, propValue);
+        if (!diag) {
+            return SetResult(diag);
+        }
+        return SetResult(ToCValue(ScriptObject::FromOwned(std::move(propValue)), *outValue));
+    }
+
+    SkyScriptResultCode ApiComponentSetProperty(const char            *worldRuntimeIdUtf8,
+                                                const char            *actorUuidUtf8,
+                                                const char            *componentTypeUtf8,
+                                                const char            *fieldPathUtf8,
+                                                const SkyScriptValueC *value)
+    {
+        if (worldRuntimeIdUtf8 == nullptr || actorUuidUtf8 == nullptr || componentTypeUtf8 == nullptr ||
+            fieldPathUtf8 == nullptr || value == nullptr) {
+            return SetResult(ScriptDiagnostic::Error(ScriptErrorCode::INVALID_ARGUMENT, "null argument"));
+        }
+        const ScriptComponentHandle handle{Uuid::CreateFromString(worldRuntimeIdUtf8),
+                                           Uuid::CreateFromString(actorUuidUtf8),
+                                           componentTypeUtf8};
+        Any                         current;
+        const auto                  getDiag = ScriptWorldOps::GetComponentProperty(handle, fieldPathUtf8, current);
+        if (!getDiag) {
+            return SetResult(getDiag);
+        }
+        Any        converted;
+        const auto convDiag = FromCValue(*value, current.Info(), converted);
+        if (!convDiag) {
+            return SetResult(convDiag);
+        }
+        return SetResult(ScriptWorldOps::SetComponentProperty(handle, fieldPathUtf8, converted));
+    }
+
     void ApiFreeString(const char *utf8)
     {
         delete[] utf8;
@@ -377,28 +609,38 @@ namespace {
 
     const char *ApiGetLastError()
     {
-        return g_lastError.c_str();
+        return ScriptHostHandleTable::Get()->GetThreadError();
     }
-
-    const SkyScriptHostApiV1 g_hostApiV1 = {
-        SCRIPT_HOST_ABI_VERSION_1,
-        static_cast<uint32_t>(sizeof(SkyScriptHostApiV1)),
-        &ApiLog,
-        &ApiHasType,
-        &ApiCreateObject,
-        &ApiDestroyObject,
-        &ApiGetMember,
-        &ApiSetMember,
-        &ApiInvokeMethod,
-        &ApiFreeString,
-        &ApiGetLastError,
-    };
 
 } // namespace
 
     const SkyScriptHostApiV1 *GetScriptHostApiV1()
     {
-        return &g_hostApiV1;
+        auto *state = ScriptHostHandleTable::Get();
+        const SkyScriptHostApiV1 table = {
+            SCRIPT_HOST_ABI_VERSION_1,
+            static_cast<uint32_t>(sizeof(SkyScriptHostApiV1)),
+            &ApiLog,
+            &ApiHasType,
+            &ApiCreateObject,
+            &ApiDestroyObject,
+            &ApiGetMember,
+            &ApiSetMember,
+            &ApiInvokeMethod,
+            &ApiFreeString,
+            &ApiGetLastError,
+            &ApiSequenceLength,
+            &ApiSequenceGet,
+            &ApiSequenceSet,
+            &ApiSequenceAppend,
+            &ApiSequenceClear,
+            &ApiWorldFindActorByName,
+            &ApiActorHasComponent,
+            &ApiComponentGetProperty,
+            &ApiComponentSetProperty,
+        };
+        state->InitApiTable(table);
+        return state->GetApiTable();
     }
 
 } // namespace sky::script

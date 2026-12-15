@@ -4,13 +4,12 @@
 
 #include "CoreMcpProvider.h"
 
-#include "IMcpTransport.h"
-
 #include <core/console/CVar.h>
 #include <core/console/CommandRegistry.h>
 #include <framework/serialization/SerializationContext.h>
 #include <mcp/McpRegistry.h>
 #include <mcp/McpSchemaBuilder.h>
+#include <mcp_ipc/McpIpc.h>
 #include <rapidjson/document.h>
 #include <rapidjson/stringbuffer.h>
 #include <rapidjson/writer.h>
@@ -55,8 +54,10 @@ namespace {
 } // namespace
 
     CoreMcpProvider::CoreMcpProvider(std::string inHostAppName, McpPermissionTier inMaxTier)
-        : hostAppName(std::move(inHostAppName)), maxTier(inMaxTier)
+        : state(std::make_shared<State>())
     {
+        state->hostAppName = std::move(inHostAppName);
+        state->maxTier     = inMaxTier;
     }
 
     std::string_view CoreMcpProvider::GetProviderId() const
@@ -66,25 +67,31 @@ namespace {
 
     bool CoreMcpProvider::Register(McpRegistry &reg)
     {
-        const auto owner = GetProviderId();
-        bool       ok    = true;
+        const auto owner     = GetProviderId();
+        bool       ok        = true;
+        auto       weakState = std::weak_ptr<State>(state);
 
         // Resource: sky://engine/info
         {
             McpResourceDesc desc;
-            desc.uri         = "sky://engine/info";
-            desc.name        = "Engine Info";
-            desc.description = "Runtime process metadata, active MCP permission tier, and registered script backends.";
-            desc.mimeType    = "application/json";
+            desc.uri          = "sky://engine/info";
+            desc.name         = "Engine Info";
+            desc.description  = "Runtime process metadata, active MCP permission tier, and registered script backends.";
+            desc.mimeType     = "application/json";
             desc.requiredTier = McpPermissionTier::READ_ONLY;
 
-            ok = reg.RegisterResource(owner, std::move(desc), [this](const McpResourceReadRequest &req) {
+            ok = reg.RegisterResource(owner, std::move(desc), [weakState](const McpResourceReadRequest &req) {
+                const auto s = weakState.lock();
+                if (s == nullptr) {
+                    return McpResourceResult::FromError(
+                        req.uri, McpStatus::Error(McpErrorCode::CANCELLED, "core MCP provider stopped"));
+                }
                 rapidjson::Document doc(rapidjson::kObjectType);
                 auto               &alloc = doc.GetAllocator();
                 AddStr(doc, "engine", "SkyEngine2", alloc);
-                AddStr(doc, "hostApp", hostAppName, alloc);
+                AddStr(doc, "hostApp", s->hostAppName, alloc);
                 doc.AddMember("pid", GetCurrentProcessIdPortable(), alloc);
-                AddStr(doc, "maxTier", McpPermissionTierToString(maxTier), alloc);
+                AddStr(doc, "maxTier", McpPermissionTierToString(s->maxTier), alloc);
 
                 JsonValue backends(rapidjson::kArrayType);
                 for (const auto &lang : script::ScriptBackendRegistry::Get().GetLanguageIds()) {
@@ -100,10 +107,10 @@ namespace {
         // Resource: sky://reflection/types
         {
             McpResourceDesc desc;
-            desc.uri         = "sky://reflection/types";
-            desc.name        = "Reflected Types";
-            desc.description = "Sorted list of all C++ types registered in SerializationContext.";
-            desc.mimeType    = "application/json";
+            desc.uri          = "sky://reflection/types";
+            desc.name         = "Reflected Types";
+            desc.description  = "Sorted list of all C++ types registered in SerializationContext.";
+            desc.mimeType     = "application/json";
             desc.requiredTier = McpPermissionTier::READ_ONLY;
 
             ok = reg.RegisterResource(owner, std::move(desc), [](const McpResourceReadRequest &req) {
@@ -137,11 +144,11 @@ namespace {
         // Resource template: sky://reflection/type/{name}
         {
             McpResourceDesc desc;
-            desc.uri         = "sky://reflection/type/{name}";
-            desc.isTemplate  = true;
-            desc.name        = "Reflected Type Schema";
-            desc.description = "JSON Schema and reflected member/function metadata for a registered C++ type.";
-            desc.mimeType    = "application/json";
+            desc.uri          = "sky://reflection/type/{name}";
+            desc.isTemplate   = true;
+            desc.name         = "Reflected Type Schema";
+            desc.description  = "JSON Schema and reflected member/function metadata for a registered C++ type.";
+            desc.mimeType     = "application/json";
             desc.requiredTier = McpPermissionTier::READ_ONLY;
 
             ok = reg.RegisterResource(owner, std::move(desc), [](const McpResourceReadRequest &req) {
@@ -162,10 +169,10 @@ namespace {
         // Resource: sky://console/cvars
         {
             McpResourceDesc desc;
-            desc.uri         = "sky://console/cvars";
-            desc.name        = "Console CVars";
-            desc.description = "Registered engine CVars with current values, types, and descriptions.";
-            desc.mimeType    = "application/json";
+            desc.uri          = "sky://console/cvars";
+            desc.name         = "Console CVars";
+            desc.description  = "Registered engine CVars with current values, types, and descriptions.";
+            desc.mimeType     = "application/json";
             desc.requiredTier = McpPermissionTier::READ_ONLY;
 
             ok = reg.RegisterResource(owner, std::move(desc), [](const McpResourceReadRequest &req) {
@@ -204,10 +211,10 @@ namespace {
         // Resource: sky://script/backends
         {
             McpResourceDesc desc;
-            desc.uri         = "sky://script/backends";
-            desc.name        = "Script Backends";
-            desc.description = "Registered language backends in ScriptBackendRegistry.";
-            desc.mimeType    = "application/json";
+            desc.uri          = "sky://script/backends";
+            desc.name         = "Script Backends";
+            desc.description  = "Registered language backends in ScriptBackendRegistry.";
+            desc.mimeType     = "application/json";
             desc.requiredTier = McpPermissionTier::READ_ONLY;
 
             ok = reg.RegisterResource(owner, std::move(desc), [](const McpResourceReadRequest &req) {
@@ -373,7 +380,13 @@ namespace {
             desc.destructiveHint = false;
             desc.idempotentHint  = false;
 
-            ok = reg.RegisterTool(owner, std::move(desc), [this](const McpToolInvocation &inv, McpContinuation done) {
+            ok = reg.RegisterTool(owner, std::move(desc), [weakState](const McpToolInvocation &inv, McpContinuation done) {
+                const auto s = weakState.lock();
+                if (s == nullptr) {
+                    done(McpToolResult::FromError(
+                        McpStatus::Error(McpErrorCode::CANCELLED, "core MCP provider stopped")));
+                    return;
+                }
                 rapidjson::Document args;
                 if (!ParseObjectArgs(inv.argumentsJson, args) || !args.HasMember("command") ||
                     !args["command"].IsString()) {
@@ -381,7 +394,7 @@ namespace {
                         McpStatus::Error(McpErrorCode::INVALID_REQUEST, "expected string argument 'command'")));
                     return;
                 }
-                const auto          cmdRes = commandShell.Execute(args["command"].GetString());
+                const auto          cmdRes = s->commandShell.Execute(args["command"].GetString());
                 rapidjson::Document doc(rapidjson::kObjectType);
                 auto               &alloc = doc.GetAllocator();
                 doc.AddMember("ok", cmdRes.status == CommandResult::Status::OK, alloc);
@@ -390,13 +403,13 @@ namespace {
             }) && ok;
         }
 
-        // Tool: script_eval (Tier 3 SCRIPT_EXEC)
+        // Tool: script_eval (Tier 3 SCRIPT_EXEC, backend-neutral)
         {
             McpToolDesc desc;
             desc.name        = "script_eval";
             desc.description = "Evaluate script source via a registered engine/script backend (disabled unless Tier 3).";
             desc.inputSchemaJson =
-                R"({"type":"object","properties":{"language":{"type":"string","default":"python"},"source":{"type":"string"},"sourceName":{"type":"string","default":"<mcp>"}},"required":["source"]})";
+                R"({"type":"object","properties":{"language":{"type":"string"},"source":{"type":"string"},"sourceName":{"type":"string","default":"<mcp>"}},"required":["source"]})";
             desc.requiredTier    = McpPermissionTier::SCRIPT_EXEC;
             desc.readOnlyHint    = false;
             desc.destructiveHint = true;
@@ -410,7 +423,7 @@ namespace {
                         McpStatus::Error(McpErrorCode::INVALID_REQUEST, "expected string argument 'source'")));
                     return;
                 }
-                std::string language   = "python";
+                std::string language;
                 std::string sourceName = "<mcp>";
                 if (args.HasMember("language") && args["language"].IsString()) {
                     language = args["language"].GetString();
@@ -419,7 +432,38 @@ namespace {
                     sourceName = args["sourceName"].GetString();
                 }
 
-                auto *backend = script::ScriptBackendRegistry::Get().Find(language);
+                auto &scriptReg = script::ScriptBackendRegistry::Get();
+                if (language.empty()) {
+                    std::vector<std::string> evalCapable;
+                    for (const auto &lang : scriptReg.GetLanguageIds()) {
+                        auto *candidate = scriptReg.Find(lang);
+                        if (candidate != nullptr &&
+                            script::HasCapability(candidate->GetDesc().capabilities, script::ScriptCapabilities::EVAL_STRING)) {
+                            evalCapable.push_back(lang);
+                        }
+                    }
+                    if (evalCapable.size() == 1) {
+                        language = evalCapable.front();
+                    } else if (evalCapable.empty()) {
+                        done(McpToolResult::FromError(McpStatus::Error(
+                            McpErrorCode::NOT_FOUND, "no EVAL_STRING-capable script backend is registered")));
+                        return;
+                    } else {
+                        std::string joined;
+                        for (size_t i = 0; i < evalCapable.size(); ++i) {
+                            if (i > 0) {
+                                joined += ", ";
+                            }
+                            joined += evalCapable[i];
+                        }
+                        done(McpToolResult::FromError(McpStatus::Error(
+                            McpErrorCode::INVALID_REQUEST,
+                            "specify 'language'; available eval backends: " + joined)));
+                        return;
+                    }
+                }
+
+                auto *backend = scriptReg.Find(language);
                 if (backend == nullptr) {
                     done(McpToolResult::FromError(
                         McpStatus::Error(McpErrorCode::NOT_FOUND, "script backend not registered: " + language)));

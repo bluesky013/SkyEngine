@@ -34,6 +34,7 @@ namespace sky::py {
         script::ScriptDiagnostic EvalString(std::string_view source, std::string_view sourceName = "<string>") override;
         script::ScriptDiagnostic RunFile(std::string_view path) override;
         script::ScriptDiagnostic LoadModule(std::string_view moduleName) override;
+        script::ScriptDiagnostic ReloadModule(std::string_view moduleId) override;
         script::ScriptDiagnostic InvokeGlobal(std::string_view     entryPoint,
                                               std::span<const Any> args,
                                               Any                 *outResult = nullptr) override;

@@ -562,8 +562,8 @@ TEST(PythonRuntimeTest, WorldActorScriptComponentLifecycleAndTransformMutation)
                 "        pos.x = pos.x + self.speed * dt\n"
                 "        self.transform.translation = pos\n"
                 "    def on_destroy(self):\n"
-                "        global destroyed_count\n"
-                "        destroyed_count += 1\n";
+                "        import __main__\n"
+                "        __main__.destroyed_count += 1\n";
     }
 
     WorldPtr world(World::CreateWorld());

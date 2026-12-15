@@ -8,6 +8,7 @@
 #include <editor/core/document/DocumentService.h>
 #include <editor/core/document/SceneDocument.h>
 #include <editor/core/extension/EditorExtensionHost.h>
+#include <editor/core/extension/EditorHostServices.h>
 #include <editor/core/play/PlaySession.h>
 #include <editor/core/preferences/BuiltinPreferencePages.h>
 #include <editor/core/preferences/EditorSettings.h>
@@ -251,7 +252,13 @@ namespace sky::editor {
         bool                                    startupPending  = false;
         bool                                    autoPlayPending = false;
         std::string                             startupAsset;
+        struct PendingHostCapture {
+            uint32_t                  maxWidth = 1280;
+            EditorViewportCaptureDone done;
+        };
+
         std::string                             screenshotPath;
+        std::vector<PendingHostCapture>         pendingHostCaptures;
         uint32_t                                screenshotFrame       = 60;
         uint32_t                                tickCount             = 0;
         uint64_t                                completedRenderFrames = 0;

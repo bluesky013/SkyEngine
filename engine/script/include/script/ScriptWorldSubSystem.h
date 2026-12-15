@@ -7,12 +7,16 @@
 #include <framework/world/World.h>
 #include <script/ScriptStatus.h>
 
+#include <cstdint>
+#include <memory>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace sky::script {
 
     class IScriptBackend;
+    class IScriptRuntime;
     class ScriptComponent;
 
     // World-level orchestrator that instantiates, ticks, reloads, and tears down ScriptComponents.
@@ -41,14 +45,25 @@ namespace sky::script {
         size_t GetComponentCount() const;
 
     private:
+        struct ComponentSlot {
+            ScriptComponent *component        = nullptr;
+            bool             alive            = true;
+            uint64_t         cachedGeneration = 0;
+            IScriptBackend  *cachedBackend    = nullptr;
+            IScriptRuntime  *cachedRuntime    = nullptr;
+        };
+
         static IScriptBackend *ResolveBackend(std::string_view languageId, std::string_view scriptPath);
-        void                   EnsureComponentStarted(ScriptComponent &component);
+        IScriptRuntime        *ResolveCachedRuntime(ComponentSlot &slot);
+        void                   ReloadComponentModule(ComponentSlot &slot);
+        void                   EnsureComponentStarted(const std::shared_ptr<ComponentSlot> &slot);
         void                   TeardownComponent(ScriptComponent &component);
         void                   TeardownAll(bool preserveEditorTickers);
 
-        World                          *ownerWorld = nullptr;
-        std::vector<ScriptComponent *>  components;
-        bool                            simulating = false;
+        World                                                          *ownerWorld = nullptr;
+        std::vector<std::shared_ptr<ComponentSlot>>                     slots;
+        std::unordered_map<ScriptComponent *, std::shared_ptr<ComponentSlot>> slotIndex;
+        bool                                                            simulating = false;
     };
 
 } // namespace sky::script

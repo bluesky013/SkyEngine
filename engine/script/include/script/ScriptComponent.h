@@ -10,18 +10,25 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace sky::script {
 
     class ScriptWorldSubSystem;
 
+    struct ScriptPropertyOverride {
+        std::string name;
+        std::string valueJson;
+    };
+
     struct ScriptComponentData {
-        std::string languageId;
-        std::string scriptPath;
-        std::string moduleName;
-        std::string className;
-        bool        enabled      = true;
-        bool        tickInEditor = false;
+        std::string                         languageId;
+        std::string                         scriptPath;
+        std::string                         moduleName;
+        std::string                         className;
+        bool                                enabled      = true;
+        bool                                tickInEditor = false;
+        std::vector<ScriptPropertyOverride> propertyOverrides;
     };
 
     // Backend-neutral actor script component driven by ScriptWorldSubSystem on main-thread safe points.

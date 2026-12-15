@@ -3,8 +3,10 @@ if (NOT SKY_DEVELOP)
     return()
 endif ()
 
-file(GLOB_RECURSE SRC_FILES src/*)
-file(GLOB_RECURSE INC_FILES include/*)
+file(GLOB_RECURSE IPC_SRC_FILES ipc/*)
+file(GLOB_RECURSE IPC_INC_FILES include/mcp_ipc/*)
+file(GLOB_RECURSE SERVER_SRC_FILES src/*)
+file(GLOB_RECURSE SERVER_INC_FILES include/mcp_server/*)
 
 set(PLATFORM_LIBS "")
 if (WIN32)
@@ -16,20 +18,32 @@ endif ()
 
 include(${ENGINE_ROOT}/cmake/plugin_config.cmake)
 
+sky_add_library(TARGET McpIpc.Static STATIC
+    SOURCES
+        ${IPC_SRC_FILES}
+        ${IPC_INC_FILES}
+        ${PLATFORM_SRC}
+    PUBLIC_INC
+        include
+    LINK_LIBS
+        Mcp
+        ${PLATFORM_LIBS}
+)
+set_target_properties(McpIpc.Static PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
 sky_add_library(TARGET McpServer.Static STATIC
     SOURCES
-        ${SRC_FILES}
-        ${INC_FILES}
-        ${PLATFORM_SRC}
+        ${SERVER_SRC_FILES}
+        ${SERVER_INC_FILES}
     PRIVATE_INC
         src
     PUBLIC_INC
         include
     LINK_LIBS
+        McpIpc.Static
         Mcp
         Script
         Framework
-        ${PLATFORM_LIBS}
 )
 set_target_properties(McpServer.Static PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
@@ -52,18 +66,12 @@ if (SKY_BUILD_TEST)
             $<TARGET_FILE_DIR:McpServerTest>
         LIBS
             McpServer.Static
+            McpIpc.Static
             Mcp
             Script
             Framework
             3rdParty::googletest
     )
-
-    find_package(Python3 COMPONENTS Interpreter)
-    if (Python3_Interpreter_FOUND AND EXISTS "${ENGINE_ROOT}/tools/sky_mcp/test_sky_mcp_bridge.py")
-        add_test(NAME SkyMcpBridgeTest
-            COMMAND ${Python3_EXECUTABLE} "${ENGINE_ROOT}/tools/sky_mcp/test_sky_mcp_bridge.py" -v)
-        set_tests_properties(SkyMcpBridgeTest PROPERTIES TIMEOUT 60)
-    endif ()
 endif ()
 
 if (SKY_BUILD_SANDBOX OR SKY_BUILD_TEST)

@@ -7,6 +7,8 @@
 #include <core/environment/Singleton.h>
 #include <script/IScriptBackend.h>
 
+#include <atomic>
+#include <cstdint>
 #include <shared_mutex>
 #include <string>
 #include <string_view>
@@ -31,6 +33,7 @@ namespace sky::script {
         bool            Has(std::string_view languageId) const;
 
         std::vector<std::string> GetLanguageIds() const;
+        uint64_t                 GetGeneration() const;
 
         // Test-only helper.
         void Clear();
@@ -40,8 +43,9 @@ namespace sky::script {
 
         ScriptBackendRegistry() = default;
 
-        mutable std::shared_mutex                        registryMutex;
+        mutable std::shared_mutex                         registryMutex;
         std::unordered_map<std::string, IScriptBackend *> backends;
+        std::atomic<uint64_t>                             generation{1};
     };
 
 } // namespace sky::script

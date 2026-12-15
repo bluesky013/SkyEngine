@@ -202,6 +202,40 @@ namespace sky::mcp {
         return result;
     }
 
+    void McpRegistry::SetResourceNotifier(ResourceNotifyFn fn)
+    {
+        std::lock_guard<std::mutex> lock(registryMutex);
+        resourceNotifier = std::move(fn);
+    }
+
+    void McpRegistry::NotifyResourceUpdated(std::string_view uri) const
+    {
+        ResourceNotifyFn fn;
+        {
+            std::lock_guard<std::mutex> lock(registryMutex);
+            fn = resourceNotifier;
+        }
+        if (fn) {
+            fn(uri);
+        }
+    }
+
+    void McpRegistry::SetProjectRootHandler(ProjectRootNotifyFn fn)
+    {
+        std::lock_guard<std::mutex> lock(registryMutex);
+        projectRootHandler = std::move(fn);
+    }
+
+    bool McpRegistry::NotifyProjectRootChanged(std::string_view projectRoot) const
+    {
+        ProjectRootNotifyFn fn;
+        {
+            std::lock_guard<std::mutex> lock(registryMutex);
+            fn = projectRootHandler;
+        }
+        return fn ? fn(projectRoot) : false;
+    }
+
     bool McpRegistry::MatchUriTemplate(std::string_view                              pattern,
                                        std::string_view                              uri,
                                        std::unordered_map<std::string, std::string> &outParams)

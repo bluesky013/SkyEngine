@@ -121,7 +121,7 @@ namespace {
         }
     }
 
-    bool IsPieActive(const McpEditorHostServices &services)
+    bool IsPieActive(const editor::EditorHostServices &services)
     {
         return services.playSession != nullptr && services.playSession->GetState() != editor::PlayState::Editing;
     }
@@ -138,7 +138,7 @@ namespace {
         return McpStatus::Success();
     }
 
-    McpStatus RequireEditableWorld(const McpEditorHostServices &services, World *&outWorld)
+    McpStatus RequireEditableWorld(const editor::EditorHostServices &services, World *&outWorld)
     {
         outWorld = nullptr;
         if (IsPieActive(services)) {
@@ -322,11 +322,13 @@ namespace {
         outObj.AddMember("componentData", compDetails, alloc);
     }
 
-    void NotifyAfterEdit(const McpEditorHostServices &services, std::string_view resourceUri)
+    void NotifyAfterEdit(const editor::EditorHostServices &, std::string_view resourceUri)
     {
         editor::EditorCore::GetPropertyChanges().Notify();
-        if (services.notifyResourceUpdated && !resourceUri.empty()) {
-            services.notifyResourceUpdated(resourceUri);
+        if (!resourceUri.empty()) {
+            if (auto *reg = McpRegistry::Get(); reg != nullptr) {
+                reg->NotifyResourceUpdated(resourceUri);
+            }
         }
     }
 
@@ -564,24 +566,6 @@ namespace {
 
 } // namespace
 
-    void McpEditorHostBridge::BindServices(McpEditorHostServices services)
-    {
-        std::lock_guard<std::mutex> lock(servicesMutex);
-        bound = std::move(services);
-    }
-
-    void McpEditorHostBridge::ClearServices()
-    {
-        std::lock_guard<std::mutex> lock(servicesMutex);
-        bound = {};
-    }
-
-    McpEditorHostServices McpEditorHostBridge::GetServices() const
-    {
-        std::lock_guard<std::mutex> lock(servicesMutex);
-        return bound;
-    }
-
     McpEditorProvider::McpEditorProvider() : captureState(std::make_shared<CaptureRegistry>())
     {
     }
@@ -707,7 +691,7 @@ namespace {
             desc.requiredTier = McpPermissionTier::READ_ONLY;
 
             ok = reg.RegisterResource(owner, std::move(desc), [](const McpResourceReadRequest &req) {
-                const auto          services = McpEditorHostBridge::Get()->GetServices();
+                const auto          services = editor::EditorHostServiceRegistry::Get()->GetServices();
                 const auto         *worldCtx = editor::EditorWorldContext::Get();
                 const auto         &cmdSvc   = editor::EditorCore::GetCommandService();
                 rapidjson::Document doc(rapidjson::kObjectType);
@@ -819,7 +803,7 @@ namespace {
             desc.idempotentHint  = false;
 
             ok = reg.RegisterTool(owner, std::move(desc), [](const McpToolInvocation &inv, McpContinuation done) {
-                const auto services = McpEditorHostBridge::Get()->GetServices();
+                const auto services = editor::EditorHostServiceRegistry::Get()->GetServices();
                 World     *world    = nullptr;
                 const auto wStatus  = RequireEditableWorld(services, world);
                 if (!wStatus) {
@@ -941,7 +925,7 @@ namespace {
             desc.idempotentHint  = false;
 
             ok = reg.RegisterTool(owner, std::move(desc), [](const McpToolInvocation &inv, McpContinuation done) {
-                const auto services = McpEditorHostBridge::Get()->GetServices();
+                const auto services = editor::EditorHostServiceRegistry::Get()->GetServices();
                 World     *world    = nullptr;
                 const auto wStatus  = RequireEditableWorld(services, world);
                 if (!wStatus) {
@@ -1051,7 +1035,7 @@ namespace {
             desc.idempotentHint  = true;
 
             ok = reg.RegisterTool(owner, std::move(desc), [](const McpToolInvocation &inv, McpContinuation done) {
-                const auto services = McpEditorHostBridge::Get()->GetServices();
+                const auto services = editor::EditorHostServiceRegistry::Get()->GetServices();
                 World     *world    = nullptr;
                 const auto wStatus  = RequireEditableWorld(services, world);
                 if (!wStatus) {
@@ -1179,7 +1163,7 @@ namespace {
             desc.idempotentHint  = false;
 
             ok = reg.RegisterTool(owner, std::move(desc), [](const McpToolInvocation &, McpContinuation done) {
-                const auto services = McpEditorHostBridge::Get()->GetServices();
+                const auto services = editor::EditorHostServiceRegistry::Get()->GetServices();
                 World     *world    = nullptr;
                 const auto wStatus  = RequireEditableWorld(services, world);
                 if (!wStatus) {
@@ -1215,7 +1199,7 @@ namespace {
             desc.idempotentHint  = false;
 
             ok = reg.RegisterTool(owner, std::move(desc), [](const McpToolInvocation &, McpContinuation done) {
-                const auto services = McpEditorHostBridge::Get()->GetServices();
+                const auto services = editor::EditorHostServiceRegistry::Get()->GetServices();
                 World     *world    = nullptr;
                 const auto wStatus  = RequireEditableWorld(services, world);
                 if (!wStatus) {
@@ -1251,7 +1235,7 @@ namespace {
             desc.idempotentHint  = true;
 
             ok = reg.RegisterTool(owner, std::move(desc), [](const McpToolInvocation &, McpContinuation done) {
-                const auto services = McpEditorHostBridge::Get()->GetServices();
+                const auto services = editor::EditorHostServiceRegistry::Get()->GetServices();
                 World     *world    = nullptr;
                 const auto wStatus  = RequireEditableWorld(services, world);
                 if (!wStatus) {
@@ -1548,7 +1532,7 @@ namespace {
             desc.idempotentHint  = true;
 
             ok = reg.RegisterTool(owner, std::move(desc), [](const McpToolInvocation &inv, McpContinuation done) {
-                const auto services = McpEditorHostBridge::Get()->GetServices();
+                const auto services = editor::EditorHostServiceRegistry::Get()->GetServices();
                 if (services.logService == nullptr) {
                     done(McpToolResult::FromError(
                         McpStatus::Error(McpErrorCode::UNSUPPORTED, "LogService is not bound by host")));
@@ -1628,7 +1612,7 @@ namespace {
             desc.idempotentHint  = true;
 
             ok = reg.RegisterTool(owner, std::move(desc), [](const McpToolInvocation &, McpContinuation done) {
-                const auto services = McpEditorHostBridge::Get()->GetServices();
+                const auto services = editor::EditorHostServiceRegistry::Get()->GetServices();
                 if (services.profilerModel == nullptr) {
                     done(McpToolResult::FromError(
                         McpStatus::Error(McpErrorCode::UNSUPPORTED, "FrameProfilerModel is not bound by host")));
@@ -1683,7 +1667,7 @@ namespace {
             desc.idempotentHint  = false;
 
             ok = reg.RegisterTool(owner, std::move(desc), [](const McpToolInvocation &inv, McpContinuation done) {
-                const auto services = McpEditorHostBridge::Get()->GetServices();
+                const auto services = editor::EditorHostServiceRegistry::Get()->GetServices();
                 if (services.playSession == nullptr) {
                     done(McpToolResult::FromError(
                         McpStatus::Error(McpErrorCode::UNSUPPORTED, "PlaySession is not bound by host")));
@@ -1721,8 +1705,8 @@ namespace {
                           static_cast<int>(action.size()), action.data(),
                           static_cast<int>(PlayStateToString(services.playSession->GetState()).size()),
                           PlayStateToString(services.playSession->GetState()).data());
-                    if (services.notifyResourceUpdated) {
-                        services.notifyResourceUpdated("sky://editor/state");
+                    if (auto *r = McpRegistry::Get(); r != nullptr) {
+                        r->NotifyResourceUpdated("sky://editor/state");
                     }
                 }
 
@@ -1747,7 +1731,7 @@ namespace {
             desc.idempotentHint  = true;
 
             ok = reg.RegisterTool(owner, std::move(desc), [](const McpToolInvocation &inv, McpContinuation done) {
-                const auto services = McpEditorHostBridge::Get()->GetServices();
+                const auto services = editor::EditorHostServiceRegistry::Get()->GetServices();
                 if (!services.cameraResolver) {
                     done(McpToolResult::FromError(
                         McpStatus::Error(McpErrorCode::UNSUPPORTED, "cameraResolver is not bound by host")));
@@ -1836,7 +1820,7 @@ namespace {
                         McpStatus::Error(McpErrorCode::CANCELLED, "editor MCP provider is shutting down")));
                     return;
                 }
-                const auto services = McpEditorHostBridge::Get()->GetServices();
+                const auto services = editor::EditorHostServiceRegistry::Get()->GetServices();
                 if (!services.captureViewport) {
                     done(McpToolResult::FromError(
                         McpStatus::Error(McpErrorCode::UNSUPPORTED, "viewport capture callback is not bound by host")));
@@ -1888,8 +1872,7 @@ namespace {
                     AddStr(doc, "mimeType", "image/png", alloc);
                     doc.AddMember("width", width, alloc);
                     doc.AddMember("height", height, alloc);
-                    AddStr(doc, "pngBase64", payloadOrErr, alloc);
-                    entry->done(McpToolResult::OkJson(ToJson(doc)));
+                    entry->done(McpToolResult::OkImage(std::move(payloadOrErr), "image/png", ToJson(doc)));
                 };
 
                 if (!services.captureViewport(viewportId, maxWidth, std::move(onCaptureComplete))) {

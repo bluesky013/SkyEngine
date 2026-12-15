@@ -9,12 +9,15 @@
 #include <framework/platform/PlatformBase.h>
 #include <framework/world/Actor.h>
 #include <framework/world/TransformComponent.h>
+#include <framework/world/World.h>
 #include <python/PythonApi.h>
 #include <python/PythonBinding.h>
+#include <script/ScriptWorldContext.h>
 
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <sstream>
 #include <system_error>
 #include <vector>
@@ -370,7 +373,8 @@ namespace {
         desc.displayName    = "CPython";
         desc.executionModel = script::ScriptExecutionModel::INTERPRETED;
         desc.capabilities   = script::ScriptCapabilities::EVAL_STRING | script::ScriptCapabilities::RUN_FILE |
-                              script::ScriptCapabilities::LOAD_MODULE | script::ScriptCapabilities::REFLECTION_BRIDGE;
+                              script::ScriptCapabilities::LOAD_MODULE | script::ScriptCapabilities::HOT_RELOAD |
+                              script::ScriptCapabilities::REFLECTION_BRIDGE;
         desc.fileExtensions = {".py"};
     }
 
@@ -606,6 +610,240 @@ namespace {
         return script::ScriptDiagnostic::Success();
     }
 
+    namespace {
+
+        std::string MakeIsolatedModuleName(std::string_view scriptPath)
+        {
+            std::error_code   ec;
+            const auto        canonical = std::filesystem::weakly_canonical(std::filesystem::path(scriptPath), ec);
+            const std::string key       = ec ? std::string(scriptPath) : canonical.string();
+            const size_t      hashVal   = std::hash<std::string>{}(key);
+            return "__sky_script_file_" + std::to_string(hashVal);
+        }
+
+        bool LooksLikeFilePath(std::string_view id)
+        {
+            return id.find('/') != std::string_view::npos || id.find('\\') != std::string_view::npos ||
+                   (id.size() >= 3 && id.substr(id.size() - 3) == ".py");
+        }
+
+        // Executes a script file into an isolated per-path module namespace (never polluting __main__).
+        script::ScriptDiagnostic ExecuteFileIntoIsolatedModule(std::string_view path,
+                                                               bool             forceReload,
+                                                               PyObject       **outModule)
+        {
+            if (outModule != nullptr) {
+                *outModule = nullptr;
+            }
+            const std::string modName = MakeIsolatedModuleName(path);
+            PyObject         *modules = PyImport_GetModuleDict();
+            if (!forceReload && modules != nullptr) {
+                PyObject *existing = PyDict_GetItemString(modules, modName.c_str());
+                if (existing != nullptr) {
+                    if (outModule != nullptr) {
+                        Py_INCREF(existing);
+                        *outModule = existing;
+                    }
+                    return script::ScriptDiagnostic::Success();
+                }
+            }
+
+            std::string content;
+            if (!ReadUtf8File(path, content)) {
+                return script::ScriptDiagnostic::Error(script::ScriptErrorCode::IO_ERROR,
+                                                       "cannot open script: " + std::string(path), path);
+            }
+
+            const std::string pathOwned(path);
+            PyObject         *mod = PyImport_AddModule(modName.c_str());
+            if (mod == nullptr) {
+                return CapturePythonError("isolated module create", pathOwned, script::ScriptErrorCode::RUNTIME_ERROR);
+            }
+            Py_INCREF(mod);
+            PyObject *dict = PyModule_GetDict(mod);
+            if (dict == nullptr) {
+                Py_DECREF(mod);
+                return CapturePythonError("isolated module dict", pathOwned, script::ScriptErrorCode::RUNTIME_ERROR);
+            }
+            if (forceReload) {
+                PyDict_Clear(dict);
+            }
+            if (PyDict_GetItemString(dict, "__builtins__") == nullptr) {
+                PyDict_SetItemString(dict, "__builtins__", PyEval_GetBuiltins());
+            }
+            PyObject *pyFile = PyUnicode_FromStringAndSize(pathOwned.data(), static_cast<Py_ssize_t>(pathOwned.size()));
+            if (pyFile != nullptr) {
+                PyDict_SetItemString(dict, "__file__", pyFile);
+                Py_DECREF(pyFile);
+            }
+
+            PyObject *code = Py_CompileStringExFlags(content.c_str(), pathOwned.c_str(), Py_file_input, nullptr, -1);
+            if (code == nullptr) {
+                Py_DECREF(mod);
+                return CapturePythonError("compile isolated script", pathOwned, script::ScriptErrorCode::COMPILE_ERROR);
+            }
+            PyObject *evalRes = PyEval_EvalCode(code, dict, dict);
+            Py_DECREF(code);
+            if (evalRes == nullptr) {
+                Py_DECREF(mod);
+                return CapturePythonError("exec isolated script", pathOwned, script::ScriptErrorCode::RUNTIME_ERROR);
+            }
+            Py_DECREF(evalRes);
+
+            if (outModule != nullptr) {
+                *outModule = mod;
+            } else {
+                Py_DECREF(mod);
+            }
+            return script::ScriptDiagnostic::Success();
+        }
+
+        // Safe weak-handle Python proxy for an Actor Component (replaces raw dangling pointer borrows).
+        struct PyComponentProxy {
+            PyObject_HEAD
+            script::ScriptComponentHandle *handle;
+        };
+
+        void ComponentProxyDealloc(PyObject *self)
+        {
+            auto *proxy = reinterpret_cast<PyComponentProxy *>(self);
+            delete proxy->handle;
+            proxy->handle = nullptr;
+            PyTypeObject *type = Py_TYPE(self);
+            type->tp_free(self);
+            Py_DECREF(type);
+        }
+
+        PyObject *ComponentProxyGetAttr(PyObject *self, PyObject *attrName)
+        {
+            auto *proxy = reinterpret_cast<PyComponentProxy *>(self);
+            if (proxy->handle == nullptr) {
+                PyErr_SetString(PyExc_ReferenceError, "component handle is invalid");
+                return nullptr;
+            }
+            const char *name = PyUnicode_AsUTF8(attrName);
+            if (name == nullptr) {
+                return nullptr;
+            }
+            if (std::string_view(name) == "is_valid") {
+                return PyBool_FromLong(script::ScriptWorldOps::IsValid(*proxy->handle) ? 1 : 0);
+            }
+            Any        value;
+            const auto diag = script::ScriptWorldOps::GetComponentProperty(*proxy->handle, name, value);
+            if (!diag) {
+                PyObject *exc = (diag.code == script::ScriptErrorCode::STALE_HANDLE) ? PyExc_ReferenceError : PyExc_AttributeError;
+                PyErr_SetString(exc, diag.message.c_str());
+                return nullptr;
+            }
+            return AnyToPython(value);
+        }
+
+        int ComponentProxySetAttr(PyObject *self, PyObject *attrName, PyObject *pyValue)
+        {
+            auto *proxy = reinterpret_cast<PyComponentProxy *>(self);
+            if (proxy->handle == nullptr) {
+                PyErr_SetString(PyExc_ReferenceError, "component handle is invalid");
+                return -1;
+            }
+            if (pyValue == nullptr) {
+                PyErr_SetString(PyExc_AttributeError, "cannot delete reflected component property");
+                return -1;
+            }
+            const char *name = PyUnicode_AsUTF8(attrName);
+            if (name == nullptr) {
+                return -1;
+            }
+            Any        current;
+            const auto getDiag = script::ScriptWorldOps::GetComponentProperty(*proxy->handle, name, current);
+            if (!getDiag) {
+                PyObject *exc = (getDiag.code == script::ScriptErrorCode::STALE_HANDLE) ? PyExc_ReferenceError : PyExc_AttributeError;
+                PyErr_SetString(exc, getDiag.message.c_str());
+                return -1;
+            }
+            Any converted;
+            if (!PythonToAny(pyValue, current.Info(), converted)) {
+                return -1;
+            }
+            const auto setDiag = script::ScriptWorldOps::SetComponentProperty(*proxy->handle, name, converted);
+            if (!setDiag) {
+                PyObject *exc = (setDiag.code == script::ScriptErrorCode::STALE_HANDLE) ? PyExc_ReferenceError : PyExc_RuntimeError;
+                PyErr_SetString(exc, setDiag.message.c_str());
+                return -1;
+            }
+            return 0;
+        }
+
+        PyObject *CreateComponentProxyObject(script::ScriptComponentHandle handle)
+        {
+            static PyType_Slot kSlots[] = {
+                {Py_tp_dealloc, reinterpret_cast<void *>(&ComponentProxyDealloc)},
+                {Py_tp_getattro, reinterpret_cast<void *>(&ComponentProxyGetAttr)},
+                {Py_tp_setattro, reinterpret_cast<void *>(&ComponentProxySetAttr)},
+                {0, nullptr},
+            };
+            static PyType_Spec kSpec = {
+                "sky.component_handle",
+                static_cast<int>(sizeof(PyComponentProxy)),
+                0,
+                Py_TPFLAGS_DEFAULT,
+                kSlots,
+            };
+            PyObject *typeObj = PyType_FromSpec(&kSpec);
+            if (typeObj == nullptr) {
+                return nullptr;
+            }
+            auto *type = reinterpret_cast<PyTypeObject *>(typeObj);
+            auto *obj  = reinterpret_cast<PyComponentProxy *>(type->tp_alloc(type, 0));
+            Py_DECREF(typeObj);
+            if (obj == nullptr) {
+                return nullptr;
+            }
+            obj->handle = new script::ScriptComponentHandle(std::move(handle));
+            return reinterpret_cast<PyObject *>(obj);
+        }
+
+    } // namespace
+
+    script::ScriptDiagnostic PythonEngine::ReloadModule(std::string_view moduleId)
+    {
+        if (!isInited.load(std::memory_order_acquire)) {
+            return script::ScriptDiagnostic::Error(script::ScriptErrorCode::NOT_INITIALIZED,
+                                                   "interpreter is not initialized");
+        }
+        if (moduleId.empty()) {
+            return script::ScriptDiagnostic::Error(script::ScriptErrorCode::INVALID_ARGUMENT, "moduleId is empty");
+        }
+
+        ScopedGil gil;
+        if (LooksLikeFilePath(moduleId)) {
+            return ExecuteFileIntoIsolatedModule(moduleId, /*forceReload=*/true, nullptr);
+        }
+
+        const std::string nameOwned(moduleId);
+        PyObject         *modules  = PyImport_GetModuleDict();
+        PyObject         *existing = modules != nullptr ? PyDict_GetItemString(modules, nameOwned.c_str()) : nullptr;
+        if (existing == nullptr) {
+            PyObject *loaded = PyImport_ImportModule(nameOwned.c_str());
+            if (loaded == nullptr) {
+                return CapturePythonError("reload import", nameOwned, script::ScriptErrorCode::RUNTIME_ERROR);
+            }
+            Py_DECREF(loaded);
+            return script::ScriptDiagnostic::Success();
+        }
+
+        PyObject *importlib = PyImport_ImportModule("importlib");
+        if (importlib == nullptr) {
+            return CapturePythonError("reload importlib", nameOwned, script::ScriptErrorCode::RUNTIME_ERROR);
+        }
+        PyObject *reloaded = PyObject_CallMethod(importlib, "reload", "O", existing);
+        Py_DECREF(importlib);
+        if (reloaded == nullptr) {
+            return CapturePythonError("reload module", nameOwned, script::ScriptErrorCode::RUNTIME_ERROR);
+        }
+        Py_DECREF(reloaded);
+        return script::ScriptDiagnostic::Success();
+    }
+
     script::ScriptDiagnostic PythonEngine::InvokeGlobal(std::string_view     entryPoint,
                                                         std::span<const Any> args,
                                                         Any                 *outResult)
@@ -785,7 +1023,7 @@ namespace {
             return IsSessionAlive() && instance != nullptr && !destroyed;
         }
 
-        script::ScriptDiagnostic OnCreate(World *, Actor *actor) override
+        script::ScriptDiagnostic OnCreate(World *world, Actor *actor) override
         {
             if (!IsValid()) {
                 return script::ScriptDiagnostic::Error(script::ScriptErrorCode::NOT_INITIALIZED,
@@ -793,6 +1031,15 @@ namespace {
             }
             ScopedGil gil;
             if (actor != nullptr) {
+                const Uuid worldId = world != nullptr ? world->GetRuntimeId() : Uuid();
+                if (static_cast<bool>(worldId)) {
+                    const std::string worldStr = worldId.ToString();
+                    PyObject         *pyWorld  = PyUnicode_FromStringAndSize(worldStr.data(), static_cast<Py_ssize_t>(worldStr.size()));
+                    if (pyWorld != nullptr) {
+                        PyObject_SetAttrString(instance, "world_id", pyWorld);
+                        Py_DECREF(pyWorld);
+                    }
+                }
                 const std::string uuidStr = actor->GetUuid().ToString();
                 PyObject         *pyUuid  = PyUnicode_FromStringAndSize(uuidStr.data(), static_cast<Py_ssize_t>(uuidStr.size()));
                 if (pyUuid != nullptr) {
@@ -805,8 +1052,9 @@ namespace {
                     PyObject_SetAttrString(instance, "actor_name", pyName);
                     Py_DECREF(pyName);
                 }
-                if (auto *trans = actor->GetComponent<TransformComponent>(); trans != nullptr) {
-                    PyObject *pyTrans = ScriptObjectToPython(script::ScriptObject::Borrow(*trans));
+                if (world != nullptr && actor->GetComponent<TransformComponent>() != nullptr) {
+                    script::ScriptComponentHandle handle{worldId, actor->GetUuid(), "TransformComponent"};
+                    PyObject                     *pyTrans = CreateComponentProxyObject(std::move(handle));
                     if (pyTrans != nullptr) {
                         PyObject_SetAttrString(instance, "transform", pyTrans);
                         Py_DECREF(pyTrans);
@@ -943,6 +1191,44 @@ namespace {
             return script::ScriptDiagnostic::Success();
         }
 
+        script::ScriptDiagnostic DescribeProperties(std::vector<script::ScriptPropertyDesc> &outProps) const override
+        {
+            outProps.clear();
+            if (!IsValid()) {
+                return script::ScriptDiagnostic::Error(script::ScriptErrorCode::NOT_INITIALIZED,
+                                                       "python script instance is not valid");
+            }
+            ScopedGil gil;
+            PyObject *dict = PyObject_GetAttrString(instance, "__dict__");
+            if (dict == nullptr || !PyDict_Check(dict)) {
+                Py_XDECREF(dict);
+                PyErr_Clear();
+                return script::ScriptDiagnostic::Success();
+            }
+            PyObject  *key = nullptr;
+            PyObject  *val = nullptr;
+            Py_ssize_t pos = 0;
+            while (PyDict_Next(dict, &pos, &key, &val) != 0) {
+                if (!PyUnicode_Check(key) || PyCallable_Check(val) != 0) {
+                    continue;
+                }
+                const char *kStr = PyUnicode_AsUTF8(key);
+                if (kStr == nullptr || kStr[0] == '_') {
+                    continue;
+                }
+                const std::string_view kView(kStr);
+                if (kView == "world_id" || kView == "actor_uuid" || kView == "actor_name" || kView == "transform") {
+                    continue;
+                }
+                script::ScriptPropertyDesc prop;
+                prop.name     = std::string(kView);
+                prop.typeName = Py_TYPE(val)->tp_name != nullptr ? Py_TYPE(val)->tp_name : "object";
+                outProps.push_back(std::move(prop));
+            }
+            Py_DECREF(dict);
+            return script::ScriptDiagnostic::Success();
+        }
+
     private:
         bool IsSessionAlive() const
         {
@@ -986,19 +1272,17 @@ namespace {
             return script::ScriptDiagnostic::Error(script::ScriptErrorCode::INVALID_ARGUMENT, "className is empty");
         }
 
-        if (!desc.scriptPath.empty()) {
-            const auto runDiag = RunFile(desc.scriptPath);
-            if (!runDiag) {
-                return runDiag;
-            }
-        }
-
         ScopedGil gil;
         PyObject *targetMod = nullptr;
         if (!desc.moduleName.empty()) {
             targetMod = PyImport_ImportModule(desc.moduleName.c_str());
             if (targetMod == nullptr) {
                 return CapturePythonError("create instance import", desc.moduleName, script::ScriptErrorCode::RUNTIME_ERROR);
+            }
+        } else if (!desc.scriptPath.empty()) {
+            const auto loadDiag = ExecuteFileIntoIsolatedModule(desc.scriptPath, /*forceReload=*/false, &targetMod);
+            if (!loadDiag) {
+                return loadDiag;
             }
         } else {
             targetMod = PyImport_AddModule("__main__");

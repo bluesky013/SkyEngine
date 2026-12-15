@@ -55,6 +55,7 @@ if (SKY_BUILD_TEST)
             ${CMAKE_SOURCE_DIR}
         LIBS
             PythonScript.Static
+            Script.World.Static
             Script
             Framework
             3rdParty::googletest

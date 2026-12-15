@@ -49,6 +49,16 @@ namespace sky::mcp {
         std::vector<McpToolDesc>     ListTools() const;
         std::vector<McpResourceDesc> ListResources() const;
 
+        using ResourceNotifyFn    = std::function<void(std::string_view uri)>;
+        using ProjectRootNotifyFn = std::function<bool(std::string_view projectRoot)>;
+
+        // Bound by the active McpServer instance so editor/domain providers can push updates without linking McpServer.
+        void SetResourceNotifier(ResourceNotifyFn fn);
+        void NotifyResourceUpdated(std::string_view uri) const;
+
+        void SetProjectRootHandler(ProjectRootNotifyFn fn);
+        bool NotifyProjectRootChanged(std::string_view projectRoot) const;
+
         // Matches URI templates of the form "sky://reflection/type/{name}".
         static bool MatchUriTemplate(std::string_view                              pattern,
                                      std::string_view                              uri,
@@ -63,6 +73,8 @@ namespace sky::mcp {
         mutable std::mutex                                     registryMutex;
         std::unordered_map<std::string, McpRegisteredTool>     tools;
         std::unordered_map<std::string, McpRegisteredResource> resources;
+        ResourceNotifyFn                                       resourceNotifier;
+        ProjectRootNotifyFn                                    projectRootHandler;
     };
 
 } // namespace sky::mcp

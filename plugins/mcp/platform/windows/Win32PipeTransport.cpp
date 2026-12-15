@@ -2,7 +2,7 @@
 // Created on 2026/12/15.
 //
 
-#include "IMcpTransport.h"
+#include <mcp_ipc/McpIpc.h>
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -15,6 +15,7 @@
 #include <sddl.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -487,11 +488,281 @@ namespace {
         std::unordered_map<uint64_t, std::shared_ptr<Win32ClientConn>> clients;
     };
 
+    class Win32PipeClient final : public IMcpClientConnection {
+    public:
+        Win32PipeClient() = default;
+        ~Win32PipeClient() override
+        {
+            Close();
+        }
+
+        bool Connect(const std::string &endpointAddress, uint32_t timeoutMs) override
+        {
+            Close();
+            if (endpointAddress.empty()) {
+                return false;
+            }
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+            while (true) {
+                HANDLE h = CreateFileA(endpointAddress.c_str(),
+                                       GENERIC_READ | GENERIC_WRITE,
+                                       0,
+                                       nullptr,
+                                       OPEN_EXISTING,
+                                       FILE_FLAG_OVERLAPPED,
+                                       nullptr);
+                if (h != INVALID_HANDLE_VALUE) {
+                    pipe     = h;
+                    readEvt  = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+                    writeEvt = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+                    stopEvt  = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+                    if (readEvt == nullptr || writeEvt == nullptr || stopEvt == nullptr) {
+                        Close();
+                        return false;
+                    }
+                    closed.store(false, std::memory_order_release);
+                    return true;
+                }
+                const DWORD err = GetLastError();
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    return false;
+                }
+                if (err == ERROR_PIPE_BUSY) {
+                    WaitNamedPipeA(endpointAddress.c_str(), 100);
+                } else {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                }
+            }
+        }
+
+        bool SendLine(std::string_view line) override
+        {
+            std::lock_guard<std::mutex> lock(writeMutex);
+            if (closed.load(std::memory_order_acquire) || pipe == INVALID_HANDLE_VALUE || writeEvt == nullptr) {
+                return false;
+            }
+            std::string framed;
+            framed.reserve(line.size() + 1);
+            framed.append(line.data(), line.size());
+            framed.push_back('\n');
+
+            size_t offset = 0;
+            while (offset < framed.size()) {
+                ResetEvent(writeEvt);
+                OVERLAPPED ov{};
+                ov.hEvent       = writeEvt;
+                DWORD      done = 0;
+                const auto rem  = static_cast<DWORD>(framed.size() - offset);
+                const BOOL ok   = WriteFile(pipe, framed.data() + offset, rem, &done, &ov);
+                if (ok == 0) {
+                    if (GetLastError() != ERROR_IO_PENDING) {
+                        return false;
+                    }
+                    HANDLE      handles[2] = {writeEvt, stopEvt};
+                    const DWORD waitRes    = WaitForMultipleObjects(2, handles, FALSE, 5000);
+                    if (waitRes != WAIT_OBJECT_0) {
+                        CancelIoEx(pipe, &ov);
+                        return false;
+                    }
+                    if (GetOverlappedResult(pipe, &ov, &done, FALSE) == 0) {
+                        return false;
+                    }
+                }
+                if (done == 0) {
+                    return false;
+                }
+                offset += done;
+            }
+            return true;
+        }
+
+        bool ReadLine(std::string &outLine, uint32_t timeoutMs) override
+        {
+            outLine.clear();
+            const bool hasDeadline = timeoutMs > 0;
+            const auto deadline    = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+
+            while (true) {
+                const size_t nl = readBuf.find('\n');
+                if (nl != std::string::npos) {
+                    outLine.assign(readBuf.data(), nl);
+                    readBuf.erase(0, nl + 1);
+                    if (!outLine.empty() && outLine.back() == '\r') {
+                        outLine.pop_back();
+                    }
+                    if (outLine.empty()) {
+                        continue;
+                    }
+                    return true;
+                }
+
+                if (closed.load(std::memory_order_acquire) || pipe == INVALID_HANDLE_VALUE || readEvt == nullptr) {
+                    return false;
+                }
+
+                DWORD waitTimeout = INFINITE;
+                if (hasDeadline) {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now >= deadline) {
+                        return false;
+                    }
+                    const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+                    waitTimeout    = rem > 0 ? static_cast<DWORD>(rem) : 1u;
+                }
+
+                ResetEvent(readEvt);
+                OVERLAPPED ov{};
+                ov.hEvent       = readEvt;
+                char  chunk[8192];
+                DWORD got = 0;
+                if (ReadFile(pipe, chunk, sizeof(chunk), &got, &ov) == 0) {
+                    if (GetLastError() != ERROR_IO_PENDING) {
+                        return false;
+                    }
+                    HANDLE      handles[2] = {readEvt, stopEvt};
+                    const DWORD waitRes    = WaitForMultipleObjects(2, handles, FALSE, waitTimeout);
+                    if (waitRes != WAIT_OBJECT_0) {
+                        CancelIoEx(pipe, &ov);
+                        return false;
+                    }
+                    if (GetOverlappedResult(pipe, &ov, &got, FALSE) == 0) {
+                        return false;
+                    }
+                }
+                if (got == 0) {
+                    return false;
+                }
+                readBuf.append(chunk, static_cast<size_t>(got));
+            }
+        }
+
+        void Cancel() override
+        {
+            closed.store(true, std::memory_order_release);
+            if (stopEvt != nullptr) {
+                SetEvent(stopEvt);
+            }
+            if (pipe != INVALID_HANDLE_VALUE) {
+                CancelIoEx(pipe, nullptr);
+            }
+        }
+
+        void Close() override
+        {
+            Cancel();
+            if (pipe != INVALID_HANDLE_VALUE) {
+                CloseHandle(pipe);
+                pipe = INVALID_HANDLE_VALUE;
+            }
+            if (readEvt != nullptr) {
+                CloseHandle(readEvt);
+                readEvt = nullptr;
+            }
+            if (writeEvt != nullptr) {
+                CloseHandle(writeEvt);
+                writeEvt = nullptr;
+            }
+            if (stopEvt != nullptr) {
+                CloseHandle(stopEvt);
+                stopEvt = nullptr;
+            }
+            readBuf.clear();
+        }
+
+        bool IsOpen() const override
+        {
+            return !closed.load(std::memory_order_acquire) && pipe != INVALID_HANDLE_VALUE;
+        }
+
+    private:
+        HANDLE            pipe     = INVALID_HANDLE_VALUE;
+        HANDLE            readEvt  = nullptr;
+        HANDLE            writeEvt = nullptr;
+        HANDLE            stopEvt  = nullptr;
+        std::atomic<bool> closed{true};
+        std::mutex        writeMutex;
+        std::string       readBuf;
+    };
+
 } // namespace
 
     std::unique_ptr<IMcpTransport> CreatePlatformMcpTransport()
     {
         return std::make_unique<Win32PipeTransport>();
+    }
+
+    std::unique_ptr<IMcpClientConnection> CreatePlatformMcpClient()
+    {
+        return std::make_unique<Win32PipeClient>();
+    }
+
+    bool IsProcessAlivePortable(uint64_t pid)
+    {
+        if (pid == 0) {
+            return false;
+        }
+        HANDLE handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+        if (handle == nullptr) {
+            return false;
+        }
+        DWORD      exitCode = 0;
+        const BOOL ok       = GetExitCodeProcess(handle, &exitCode);
+        CloseHandle(handle);
+        return ok != 0 && exitCode == STILL_ACTIVE;
+    }
+
+    bool WritePrivateFileAtomic(const std::filesystem::path &targetPath, std::string_view content)
+    {
+        std::error_code ec;
+        if (targetPath.has_parent_path()) {
+            std::filesystem::create_directories(targetPath.parent_path(), ec);
+            if (ec) {
+                return false;
+            }
+        }
+
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        if (!BuildCurrentUserSecurityDescriptor(sd)) {
+            return false;
+        }
+
+        SECURITY_ATTRIBUTES sa{};
+        sa.nLength              = sizeof(SECURITY_ATTRIBUTES);
+        sa.lpSecurityDescriptor = sd;
+        sa.bInheritHandle       = FALSE;
+
+        const auto   tempPath = std::filesystem::path(targetPath.wstring() + L".tmp");
+        const HANDLE file     = CreateFileW(tempPath.c_str(),
+                                            GENERIC_WRITE,
+                                            0,
+                                            &sa,
+                                            CREATE_ALWAYS,
+                                            FILE_ATTRIBUTE_NORMAL,
+                                            nullptr);
+        LocalFree(sd);
+        if (file == INVALID_HANDLE_VALUE) {
+            return false;
+        }
+
+        size_t written = 0;
+        while (written < content.size()) {
+            DWORD      chunk = 0;
+            const auto rem   = static_cast<DWORD>(content.size() - written);
+            if (WriteFile(file, content.data() + written, rem, &chunk, nullptr) == 0 || chunk == 0) {
+                CloseHandle(file);
+                DeleteFileW(tempPath.c_str());
+                return false;
+            }
+            written += chunk;
+        }
+        FlushFileBuffers(file);
+        CloseHandle(file);
+
+        if (MoveFileExW(tempPath.c_str(), targetPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
+            DeleteFileW(tempPath.c_str());
+            return false;
+        }
+        return true;
     }
 
     bool GenerateCryptoRandomTokenHex(std::string &outHex)

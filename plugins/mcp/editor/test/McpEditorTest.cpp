@@ -148,11 +148,11 @@ TEST(McpEditorTest, WorldActorPropertyUndoRedoAndAuditLog)
     LogService logService;
     logService.Install();
 
-    std::string lastNotifiedUri;
-    McpEditorHostServices services;
-    services.logService            = &logService;
-    services.notifyResourceUpdated = [&](std::string_view uri) { lastNotifiedUri = std::string(uri); };
-    McpEditorHostBridge::Get()->BindServices(services);
+    std::string        lastNotifiedUri;
+    EditorHostServices services;
+    services.logService = &logService;
+    reg->SetResourceNotifier([&](std::string_view uri) { lastNotifiedUri = std::string(uri); });
+    EditorHostServiceRegistry::Get()->BindServices(services);
 
     McpEditorProvider provider;
     ASSERT_TRUE(provider.Register(*reg));
@@ -248,7 +248,8 @@ TEST(McpEditorTest, WorldActorPropertyUndoRedoAndAuditLog)
     EXPECT_GE(logDoc["count"].GetUint64(), 4u);
 
     provider.Unregister(*reg);
-    McpEditorHostBridge::Get()->ClearServices();
+    reg->SetResourceNotifier({});
+    EditorHostServiceRegistry::Get()->ClearServices();
     logService.Uninstall();
     EditorCore::GetCommandService().Clear();
     EditorWorldContext::Get()->Clear();
@@ -275,13 +276,13 @@ TEST(McpEditorTest, PieGuardsRejectEditMutationsAndWorldSaveWorksWhenEditing)
     });
 
     int                   saveCount = 0;
-    McpEditorHostServices services;
+    EditorHostServices services;
     services.playSession = &playSession;
     services.saveWorld   = [&](std::string &) {
         ++saveCount;
         return true;
     };
-    McpEditorHostBridge::Get()->BindServices(services);
+    EditorHostServiceRegistry::Get()->BindServices(services);
 
     McpEditorProvider provider;
     ASSERT_TRUE(provider.Register(*reg));
@@ -309,7 +310,8 @@ TEST(McpEditorTest, PieGuardsRejectEditMutationsAndWorldSaveWorksWhenEditing)
     EXPECT_EQ(saveCount, 1);
 
     provider.Unregister(*reg);
-    McpEditorHostBridge::Get()->ClearServices();
+    reg->SetResourceNotifier({});
+    EditorHostServiceRegistry::Get()->ClearServices();
     EditorWorldContext::Get()->Clear();
 }
 
@@ -402,16 +404,16 @@ TEST(McpEditorTest, AssetsProfilerCameraAndAsyncViewportCaptureCancellation)
     vpManager.Create(ViewportPresets::EditorViewport("viewport"));
     EditorCamera camera;
 
-    McpViewportCaptureDone heldCaptureDone;
-    bool                   holdNextCapture = false;
+    EditorViewportCaptureDone heldCaptureDone;
+    bool                      holdNextCapture = false;
 
-    McpEditorHostServices services;
+    EditorHostServices services;
     services.profilerModel   = &profiler;
     services.viewportManager = &vpManager;
     services.cameraResolver  = [&](std::string_view id) -> EditorCamera * {
         return id == "viewport" ? &camera : nullptr;
     };
-    services.captureViewport = [&](std::string_view, uint32_t maxWidth, McpViewportCaptureDone done) {
+    services.captureViewport = [&](std::string_view, uint32_t maxWidth, EditorViewportCaptureDone done) {
         if (holdNextCapture) {
             heldCaptureDone = std::move(done);
             return true;
@@ -419,7 +421,7 @@ TEST(McpEditorTest, AssetsProfilerCameraAndAsyncViewportCaptureCancellation)
         done(true, "iVBORw0KGgo=", maxWidth, 720);
         return true;
     };
-    McpEditorHostBridge::Get()->BindServices(services);
+    EditorHostServiceRegistry::Get()->BindServices(services);
 
     McpEditorProvider provider;
     ASSERT_TRUE(provider.Register(*reg));
@@ -455,12 +457,16 @@ TEST(McpEditorTest, AssetsProfilerCameraAndAsyncViewportCaptureCancellation)
     EXPECT_FLOAT_EQ(camera.yaw, 1.25f);
     EXPECT_FLOAT_EQ(camera.pitch, -0.5f);
 
-    // 4. Async viewport_capture succeeds when completed normally.
+    // 4. Async viewport_capture succeeds with a standard MCP image content block + metadata block.
     const auto capRes = CallToolSync("viewport_capture", R"({"viewportId":"viewport","maxWidth":640})");
     ASSERT_TRUE(capRes.status.Ok()) << capRes.status.message;
+    ASSERT_EQ(capRes.content.size(), 2u);
+    EXPECT_EQ(capRes.content[0].kind, McpContentKind::IMAGE);
+    EXPECT_EQ(capRes.content[0].mimeType, "image/png");
+    EXPECT_EQ(capRes.content[0].textOrBase64, "iVBORw0KGgo=");
+    EXPECT_EQ(capRes.content[1].kind, McpContentKind::TEXT);
     rapidjson::Document capDoc;
     ASSERT_TRUE(ParseJson(capRes.contentJson, capDoc));
-    EXPECT_STREQ(capDoc["pngBase64"].GetString(), "iVBORw0KGgo=");
     EXPECT_EQ(capDoc["width"].GetUint(), 640u);
 
     // 5. In-flight async viewport_capture is cancelled cleanly with CANCELLED on provider teardown.
@@ -491,7 +497,8 @@ TEST(McpEditorTest, AssetsProfilerCameraAndAsyncViewportCaptureCancellation)
     }
     EXPECT_EQ(completionCount.load(std::memory_order_acquire), 1);
 
-    McpEditorHostBridge::Get()->ClearServices();
+    reg->SetResourceNotifier({});
+    EditorHostServiceRegistry::Get()->ClearServices();
 }
 
 int main(int argc, char *argv[])

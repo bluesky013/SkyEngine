@@ -5,28 +5,22 @@
 #include <mcp_server/McpServer.h>
 
 #include "CoreMcpProvider.h"
-#include "IMcpTransport.h"
 
 #include <core/logger/Logger.h>
 #include <mcp/McpRegistry.h>
+#include <mcp_ipc/McpIpc.h>
 #include <rapidjson/document.h>
 #include <rapidjson/stringbuffer.h>
 #include <rapidjson/writer.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
-#include <fstream>
 #include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
-
-#ifndef _WIN32
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
-#endif
 
 static const char *TAG = "McpServer";
 
@@ -35,6 +29,19 @@ namespace {
 
     using JsonValue = rapidjson::Value;
     using JsonAlloc = rapidjson::Document::AllocatorType;
+
+    constexpr int32_t JSONRPC_PARSE_ERROR      = -32700;
+    constexpr int32_t JSONRPC_INVALID_REQUEST  = -32600;
+    constexpr int32_t JSONRPC_METHOD_NOT_FOUND = -32601;
+    constexpr int32_t JSONRPC_INVALID_PARAMS   = -32602;
+    constexpr int32_t JSONRPC_INTERNAL_ERROR   = -32603;
+    constexpr int32_t JSONRPC_UNAUTHORIZED     = -32002;
+    constexpr int32_t JSONRPC_FORBIDDEN_TIER   = -32003;
+    constexpr int32_t JSONRPC_OVERLOADED       = -32004;
+    constexpr int32_t JSONRPC_TIMEOUT          = -32005;
+    constexpr int32_t JSONRPC_CANCELLED        = -32006;
+    constexpr int32_t JSONRPC_NOT_FOUND        = -32007;
+    constexpr int32_t JSONRPC_CONFLICT_STATE   = -32008;
 
     std::atomic<uint64_t> g_endpointSequence{1};
 
@@ -48,6 +55,35 @@ namespace {
             diff |= static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i]);
         }
         return diff == 0;
+    }
+
+    int32_t MapErrorCodeToJsonRpc(McpErrorCode code)
+    {
+        switch (code) {
+        case McpErrorCode::INVALID_REQUEST:
+            return JSONRPC_INVALID_PARAMS;
+        case McpErrorCode::UNAUTHORIZED:
+            return JSONRPC_UNAUTHORIZED;
+        case McpErrorCode::FORBIDDEN_TIER:
+            return JSONRPC_FORBIDDEN_TIER;
+        case McpErrorCode::NOT_FOUND:
+            return JSONRPC_NOT_FOUND;
+        case McpErrorCode::CONFLICT_STATE:
+            return JSONRPC_CONFLICT_STATE;
+        case McpErrorCode::OVERLOADED:
+            return JSONRPC_OVERLOADED;
+        case McpErrorCode::TIMEOUT:
+            return JSONRPC_TIMEOUT;
+        case McpErrorCode::CANCELLED:
+            return JSONRPC_CANCELLED;
+        case McpErrorCode::UNSUPPORTED:
+            return JSONRPC_METHOD_NOT_FOUND;
+        case McpErrorCode::INTERNAL_ERROR:
+        case McpErrorCode::OK:
+        case McpErrorCode::END:
+        default:
+            return JSONRPC_INTERNAL_ERROR;
+        }
     }
 
     void AddStr(JsonValue &obj, const char *key, std::string_view val, JsonAlloc &alloc)
@@ -73,64 +109,15 @@ namespace {
         return std::string(buf.GetString(), buf.GetSize());
     }
 
-    bool WriteTextFileAtomic(const std::filesystem::path &targetPath, std::string_view content)
+    void AddRequestId(rapidjson::Document &doc, uint64_t requestId, bool hasId)
     {
-        std::error_code ec;
-        if (targetPath.has_parent_path()) {
-            std::filesystem::create_directories(targetPath.parent_path(), ec);
-            if (ec) {
-                return false;
-            }
+        auto &alloc = doc.GetAllocator();
+        if (hasId) {
+            doc.AddMember("id", requestId, alloc);
+        } else {
+            JsonValue nullId(rapidjson::kNullType);
+            doc.AddMember("id", nullId, alloc);
         }
-
-        const auto tempPath = std::filesystem::path(targetPath.string() + ".tmp");
-#ifndef _WIN32
-        {
-            const int fd = open(tempPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-            if (fd < 0) {
-                return false;
-            }
-            fchmod(fd, 0600);
-            size_t written = 0;
-            while (written < content.size()) {
-                const ssize_t n = write(fd, content.data() + written, content.size() - written);
-                if (n <= 0) {
-                    close(fd);
-                    std::filesystem::remove(tempPath, ec);
-                    return false;
-                }
-                written += static_cast<size_t>(n);
-            }
-            close(fd);
-        }
-#else
-        {
-            std::ofstream out(tempPath, std::ios::binary | std::ios::trunc);
-            if (!out.is_open()) {
-                return false;
-            }
-            out.write(content.data(), static_cast<std::streamsize>(content.size()));
-            out.flush();
-            if (!out.good()) {
-                out.close();
-                std::filesystem::remove(tempPath, ec);
-                return false;
-            }
-        }
-#endif
-
-        // std::filesystem::rename replaces existing files atomically on POSIX and Windows (MoveFileExW).
-        std::filesystem::rename(tempPath, targetPath, ec);
-        if (ec) {
-            std::filesystem::remove(targetPath, ec);
-            ec.clear();
-            std::filesystem::rename(tempPath, targetPath, ec);
-            if (ec) {
-                std::filesystem::remove(tempPath, ec);
-                return false;
-            }
-        }
-        return true;
     }
 
 } // namespace
@@ -142,21 +129,20 @@ namespace {
             END
         };
 
-        Kind                                         kind      = Kind::TOOL_CALL;
-        uint64_t                                     clientId  = 0;
-        uint64_t                                     requestId = 0;
-        std::string                                  nameOrUri;
-        std::string                                  argumentsJson;
-        std::unordered_map<std::string, std::string> pathParams;
-        McpToolHandler                               toolHandler;
-        McpResourceHandler                           resourceHandler;
+        Kind        kind      = Kind::TOOL_CALL;
+        uint64_t    clientId  = 0;
+        uint64_t    requestId = 0;
+        std::string nameOrUri;
+        std::string argumentsJson;
+        uint32_t    timeoutMs = 0;
     };
 
     struct McpServer::AsyncPendingEntry {
-        uint64_t          token     = 0;
-        uint64_t          clientId  = 0;
-        uint64_t          requestId = 0;
-        std::atomic<bool> completed{false};
+        uint64_t                              token     = 0;
+        uint64_t                              clientId  = 0;
+        uint64_t                              requestId = 0;
+        std::chrono::steady_clock::time_point deadline;
+        std::atomic<bool>                     completed{false};
     };
 
     McpServer::McpServer() = default;
@@ -179,29 +165,41 @@ namespace {
         }
 
         config = inConfig;
-        if (!GenerateCryptoRandomTokenHex(bearerToken)) {
+        if (config.defaultRequestTimeoutMs == 0) {
+            config.defaultRequestTimeoutMs = 10000u;
+        }
+        if (config.maxRequestTimeoutMs < config.defaultRequestTimeoutMs) {
+            config.maxRequestTimeoutMs = config.defaultRequestTimeoutMs;
+        }
+
+        std::string newToken;
+        if (!GenerateCryptoRandomTokenHex(newToken)) {
             return McpStatus::Error(McpErrorCode::INTERNAL_ERROR, "failed to generate CSPRNG bearer token");
         }
 
-        resolvedEndpointAddress = config.endpointAddress.empty()
-                                      ? MakeDefaultEndpointAddress(g_endpointSequence.fetch_add(1, std::memory_order_acq_rel))
-                                      : config.endpointAddress;
+        std::string newAddress = config.endpointAddress.empty()
+                                     ? MakeDefaultEndpointAddress(g_endpointSequence.fetch_add(1, std::memory_order_acq_rel))
+                                     : config.endpointAddress;
 
+        std::string newEndpointFile;
         if (!config.endpointFilePath.empty()) {
-            resolvedEndpointFile = config.endpointFilePath;
+            newEndpointFile = config.endpointFilePath;
         } else if (!config.projectRoot.empty()) {
             const std::filesystem::path ep = std::filesystem::path(config.projectRoot) / ".sky" / "mcp-endpoint.json";
-            resolvedEndpointFile           = ep.string();
-        } else {
-            resolvedEndpointFile.clear();
+            newEndpointFile                = ep.string();
         }
 
-        if (config.enableCoreProviders) {
-            auto *reg = McpRegistry::Get();
-            if (reg != nullptr) {
-                coreProvider = std::make_unique<CoreMcpProvider>(config.hostAppName, config.maxPermissionTier);
-                coreProvider->Register(*reg);
-            }
+        {
+            std::lock_guard<std::mutex> lock(endpointMutex);
+            bearerToken             = std::move(newToken);
+            resolvedEndpointAddress = std::move(newAddress);
+            resolvedEndpointFile    = std::move(newEndpointFile);
+        }
+
+        auto *reg = McpRegistry::Get();
+        if (config.enableCoreProviders && reg != nullptr) {
+            coreProvider = std::make_unique<CoreMcpProvider>(config.hostAppName, config.maxPermissionTier);
+            coreProvider->Register(*reg);
         }
 
         transport = CreatePlatformMcpTransport();
@@ -218,12 +216,13 @@ namespace {
         // Mark running before starting the accept thread so fast clients never hit a startup race.
         running.store(true, std::memory_order_release);
 
-        const auto status = transport->Start(resolvedEndpointAddress, config.maxPayloadBytes, std::move(cbs));
+        const std::string listenAddress = GetEndpointAddress();
+        const auto        status        = transport->Start(listenAddress, config.maxPayloadBytes, std::move(cbs));
         if (!status) {
             running.store(false, std::memory_order_release);
             transport.reset();
             if (coreProvider != nullptr) {
-                if (auto *reg = McpRegistry::Get(); reg != nullptr) {
+                if (reg != nullptr) {
                     coreProvider->Unregister(*reg);
                 }
                 coreProvider.reset();
@@ -231,14 +230,28 @@ namespace {
             return status;
         }
 
-        if (!resolvedEndpointFile.empty() && !PublishEndpointFile()) {
-            LOG_E(TAG, "failed to publish MCP endpoint discovery file: %s", resolvedEndpointFile.c_str());
+        bool published = true;
+        std::string failedEndpointPath;
+        {
+            std::lock_guard<std::mutex> lock(endpointMutex);
+            if (!resolvedEndpointFile.empty() && !PublishEndpointFileLocked()) {
+                published          = false;
+                failedEndpointPath = resolvedEndpointFile;
+            }
+        }
+        if (!published) {
+            LOG_E(TAG, "failed to publish MCP endpoint discovery file: %s", failedEndpointPath.c_str());
             Shutdown();
             return McpStatus::Error(McpErrorCode::INTERNAL_ERROR, "failed to publish MCP endpoint discovery file");
         }
 
+        if (reg != nullptr) {
+            reg->SetResourceNotifier([this](std::string_view uri) { NotifyResourceUpdated(uri); });
+            reg->SetProjectRootHandler([this](std::string_view root) { return UpdateProjectRoot(root); });
+        }
+
         LOG_I(TAG, "MCP server listening on %s (maxTier=%s)",
-              resolvedEndpointAddress.c_str(),
+              listenAddress.c_str(),
               std::string(McpPermissionTierToString(config.maxPermissionTier)).c_str());
         return McpStatus::Success();
     }
@@ -246,7 +259,16 @@ namespace {
     void McpServer::Shutdown()
     {
         const bool wasRunning = running.exchange(false, std::memory_order_acq_rel);
-        RemoveEndpointFile();
+
+        if (auto *reg = McpRegistry::Get(); reg != nullptr) {
+            reg->SetResourceNotifier({});
+            reg->SetProjectRootHandler({});
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(endpointMutex);
+            RemoveEndpointFileLocked();
+        }
 
         if (wasRunning) {
             CancelAllPendingRequests();
@@ -283,9 +305,12 @@ namespace {
             coreProvider.reset();
         }
 
-        bearerToken.clear();
-        resolvedEndpointAddress.clear();
-        resolvedEndpointFile.clear();
+        {
+            std::lock_guard<std::mutex> lock(endpointMutex);
+            bearerToken.clear();
+            resolvedEndpointAddress.clear();
+            resolvedEndpointFile.clear();
+        }
     }
 
     bool McpServer::IsRunning() const
@@ -298,10 +323,14 @@ namespace {
         if (!running.load(std::memory_order_acquire)) {
             return 0;
         }
+
+        SweepTimedOutPendingRequests();
+
         const double effectiveBudget = budgetMs >= 0.0 ? budgetMs : config.defaultFrameBudgetMs;
         const auto   startTime       = std::chrono::steady_clock::now();
         size_t       processed       = 0;
 
+        auto *reg = McpRegistry::Get();
         while (running.load(std::memory_order_acquire)) {
             std::unique_ptr<QueuedRequest> req;
             {
@@ -316,44 +345,82 @@ namespace {
                 continue;
             }
 
+            if (reg == nullptr) {
+                SendJsonRpcError(req->clientId, req->requestId, true,
+                                 McpStatus::Error(McpErrorCode::INTERNAL_ERROR, "McpRegistry unavailable"));
+                continue;
+            }
+
             if (req->kind == QueuedRequest::Kind::TOOL_CALL) {
-                auto entry       = std::make_shared<AsyncPendingEntry>();
-                entry->token     = nextPendingToken.fetch_add(1, std::memory_order_acq_rel);
-                entry->clientId  = req->clientId;
-                entry->requestId = req->requestId;
+                // Re-resolve handler on the main thread so unregistered providers are never invoked after teardown.
+                McpToolDesc    desc;
+                McpToolHandler handler;
+                if (!reg->FindTool(req->nameOrUri, desc, handler)) {
+                    SendJsonRpcError(req->clientId, req->requestId, true,
+                                     McpStatus::Error(McpErrorCode::NOT_FOUND, "unknown tool: " + req->nameOrUri));
+                } else if (!IsTierAllowed(config.maxPermissionTier, desc.requiredTier)) {
+                    SendJsonRpcError(req->clientId, req->requestId, true,
+                                     McpStatus::Error(McpErrorCode::FORBIDDEN_TIER,
+                                                      "tool '" + desc.name + "' requires tier " +
+                                                          std::string(McpPermissionTierToString(desc.requiredTier))));
+                } else {
+                    const uint32_t requestedMs = req->timeoutMs > 0
+                                                     ? req->timeoutMs
+                                                     : (desc.timeoutMs > 0 ? desc.timeoutMs : config.defaultRequestTimeoutMs);
+                    const uint32_t clampedMs   = std::min<uint32_t>(requestedMs, config.maxRequestTimeoutMs);
 
-                {
-                    std::lock_guard<std::mutex> lock(pendingMutex);
-                    pendingAsync.emplace(entry->token, entry);
-                }
+                    auto entry       = std::make_shared<AsyncPendingEntry>();
+                    entry->token     = nextPendingToken.fetch_add(1, std::memory_order_acq_rel);
+                    entry->clientId  = req->clientId;
+                    entry->requestId = req->requestId;
+                    entry->deadline  = std::chrono::steady_clock::now() + std::chrono::milliseconds(clampedMs);
 
-                McpToolInvocation inv;
-                inv.requestId     = req->requestId;
-                inv.toolName      = req->nameOrUri;
-                inv.argumentsJson = req->argumentsJson;
-                inv.activeTier    = config.maxPermissionTier;
-
-                auto continuation = [this, entry](McpToolResult result) {
-                    if (entry->completed.exchange(true, std::memory_order_acq_rel)) {
-                        return;
-                    }
                     {
                         std::lock_guard<std::mutex> lock(pendingMutex);
-                        pendingAsync.erase(entry->token);
+                        pendingAsync.emplace(entry->token, entry);
                     }
-                    SendToolResult(entry->clientId, entry->requestId, result);
-                };
 
-                req->toolHandler(inv, std::move(continuation));
+                    McpToolInvocation inv;
+                    inv.requestId     = req->requestId;
+                    inv.toolName      = req->nameOrUri;
+                    inv.argumentsJson = req->argumentsJson;
+                    inv.activeTier    = config.maxPermissionTier;
+
+                    auto continuation = [this, entry](McpToolResult result) {
+                        if (entry->completed.exchange(true, std::memory_order_acq_rel)) {
+                            return;
+                        }
+                        {
+                            std::lock_guard<std::mutex> lock(pendingMutex);
+                            pendingAsync.erase(entry->token);
+                        }
+                        SendToolResult(entry->clientId, entry->requestId, result);
+                    };
+
+                    handler(inv, std::move(continuation));
+                }
             } else if (req->kind == QueuedRequest::Kind::RESOURCE_READ) {
-                McpResourceReadRequest readReq;
-                readReq.requestId  = req->requestId;
-                readReq.uri        = req->nameOrUri;
-                readReq.pathParams = std::move(req->pathParams);
-                readReq.activeTier = config.maxPermissionTier;
+                McpResourceDesc                              desc;
+                McpResourceHandler                           handler;
+                std::unordered_map<std::string, std::string> params;
+                if (!reg->ResolveResource(req->nameOrUri, desc, handler, params)) {
+                    SendJsonRpcError(req->clientId, req->requestId, true,
+                                     McpStatus::Error(McpErrorCode::NOT_FOUND, "unknown resource: " + req->nameOrUri));
+                } else if (!IsTierAllowed(config.maxPermissionTier, desc.requiredTier)) {
+                    SendJsonRpcError(req->clientId, req->requestId, true,
+                                     McpStatus::Error(McpErrorCode::FORBIDDEN_TIER,
+                                                      "resource requires tier " +
+                                                          std::string(McpPermissionTierToString(desc.requiredTier))));
+                } else {
+                    McpResourceReadRequest readReq;
+                    readReq.requestId  = req->requestId;
+                    readReq.uri        = req->nameOrUri;
+                    readReq.pathParams = std::move(params);
+                    readReq.activeTier = config.maxPermissionTier;
 
-                const auto res = req->resourceHandler(readReq);
-                SendResourceResult(req->clientId, req->requestId, res);
+                    const auto res = handler(readReq);
+                    SendResourceResult(req->clientId, req->requestId, res);
+                }
             }
 
             ++processed;
@@ -376,13 +443,13 @@ namespace {
         }
         rapidjson::Document doc(rapidjson::kObjectType);
         auto               &alloc = doc.GetAllocator();
-        AddStr(doc, "type", "notification", alloc);
-        AddStr(doc, "method", "resources/updated", alloc);
+        AddStr(doc, "jsonrpc", "2.0", alloc);
+        AddStr(doc, "method", "notifications/resources/updated", alloc);
         JsonValue params(rapidjson::kObjectType);
         AddStr(params, "uri", uri, alloc);
         doc.AddMember("params", params, alloc);
 
-        const std::string payload = SerializeJson(doc);
+        const std::string     payload = SerializeJson(doc);
         std::vector<uint64_t> authed;
         {
             std::lock_guard<std::mutex> lock(authMutex);
@@ -393,18 +460,37 @@ namespace {
         }
     }
 
+    bool McpServer::UpdateProjectRoot(std::string_view projectRoot)
+    {
+        if (!running.load(std::memory_order_acquire)) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(endpointMutex);
+        RemoveEndpointFileLocked();
+        if (projectRoot.empty()) {
+            resolvedEndpointFile.clear();
+            return true;
+        }
+        const std::filesystem::path ep = std::filesystem::path(projectRoot) / ".sky" / "mcp-endpoint.json";
+        resolvedEndpointFile           = ep.string();
+        return PublishEndpointFileLocked();
+    }
+
     std::string McpServer::GetEndpointAddress() const
     {
+        std::lock_guard<std::mutex> lock(endpointMutex);
         return resolvedEndpointAddress;
     }
 
     std::string McpServer::GetEndpointFilePath() const
     {
+        std::lock_guard<std::mutex> lock(endpointMutex);
         return resolvedEndpointFile;
     }
 
     std::string McpServer::GetBearerToken() const
     {
+        std::lock_guard<std::mutex> lock(endpointMutex);
         return bearerToken;
     }
 
@@ -415,7 +501,9 @@ namespace {
 
     void McpServer::HandleOversizedLine(uint64_t clientId)
     {
-        SendErrorResponse(clientId, 0, McpStatus::Error(McpErrorCode::INVALID_REQUEST, "payload exceeds maxPayloadBytes"));
+        SendJsonRpcError(clientId, 0, false,
+                         McpStatus::Error(McpErrorCode::INVALID_REQUEST, "payload exceeds maxPayloadBytes"),
+                         JSONRPC_INVALID_REQUEST);
     }
 
     void McpServer::HandleClientDisconnected(uint64_t clientId)
@@ -433,37 +521,64 @@ namespace {
         rapidjson::Document doc;
         doc.Parse(line.data(), line.size());
         if (doc.HasParseError() || !doc.IsObject()) {
-            SendErrorResponse(clientId, 0, McpStatus::Error(McpErrorCode::INVALID_REQUEST, "malformed JSON request"));
+            SendJsonRpcError(clientId, 0, false,
+                             McpStatus::Error(McpErrorCode::INVALID_REQUEST, "malformed JSON request"),
+                             JSONRPC_PARSE_ERROR);
             return;
         }
 
-        uint64_t requestId = 0;
-        if (doc.HasMember("id") && doc["id"].IsUint64()) {
-            requestId = doc["id"].GetUint64();
-        }
+        const bool hasId     = doc.HasMember("id") && doc["id"].IsUint64();
+        const uint64_t reqId = hasId ? doc["id"].GetUint64() : 0u;
 
-        if (!doc.HasMember("type") || !doc["type"].IsString()) {
-            SendErrorResponse(clientId, requestId, McpStatus::Error(McpErrorCode::INVALID_REQUEST, "missing string 'type'"));
+        if (!doc.HasMember("jsonrpc") || !doc["jsonrpc"].IsString() ||
+            std::string_view(doc["jsonrpc"].GetString(), doc["jsonrpc"].GetStringLength()) != "2.0") {
+            SendJsonRpcError(clientId, reqId, hasId,
+                             McpStatus::Error(McpErrorCode::INVALID_REQUEST, "expected jsonrpc '2.0'"),
+                             JSONRPC_INVALID_REQUEST);
             return;
         }
-        const std::string_view msgType(doc["type"].GetString(), doc["type"].GetStringLength());
+        if (!doc.HasMember("method") || !doc["method"].IsString()) {
+            SendJsonRpcError(clientId, reqId, hasId,
+                             McpStatus::Error(McpErrorCode::INVALID_REQUEST, "missing string 'method'"),
+                             JSONRPC_INVALID_REQUEST);
+            return;
+        }
+        const std::string_view method(doc["method"].GetString(), doc["method"].GetStringLength());
 
-        if (msgType == "hello") {
-            const uint32_t protoVer = (doc.HasMember("protocolVersion") && doc["protocolVersion"].IsUint())
-                                          ? doc["protocolVersion"].GetUint()
+        // JSON-RPC notifications have no id and require no reply.
+        if (!hasId) {
+            return;
+        }
+
+        const JsonValue *paramsObj = nullptr;
+        if (doc.HasMember("params")) {
+            if (!doc["params"].IsObject()) {
+                SendJsonRpcError(clientId, reqId, true,
+                                 McpStatus::Error(McpErrorCode::INVALID_REQUEST, "'params' must be a JSON object"),
+                                 JSONRPC_INVALID_PARAMS);
+                return;
+            }
+            paramsObj = &doc["params"];
+        }
+
+        if (method == "sky/auth") {
+            const uint32_t protoVer = (paramsObj != nullptr && paramsObj->HasMember("protocolVersion") &&
+                                       (*paramsObj)["protocolVersion"].IsUint())
+                                          ? (*paramsObj)["protocolVersion"].GetUint()
                                           : 0u;
-            if (protoVer != 1u) {
-                SendErrorResponse(clientId, requestId,
-                                  McpStatus::Error(McpErrorCode::UNSUPPORTED, "unsupported IPC protocolVersion"));
+            if (protoVer != MCP_IPC_PROTOCOL_VERSION) {
+                SendJsonRpcError(clientId, reqId, true,
+                                 McpStatus::Error(McpErrorCode::UNSUPPORTED, "unsupported IPC protocolVersion"));
                 return;
             }
             const std::string_view suppliedToken =
-                (doc.HasMember("token") && doc["token"].IsString())
-                    ? std::string_view(doc["token"].GetString(), doc["token"].GetStringLength())
+                (paramsObj != nullptr && paramsObj->HasMember("token") && (*paramsObj)["token"].IsString())
+                    ? std::string_view((*paramsObj)["token"].GetString(), (*paramsObj)["token"].GetStringLength())
                     : std::string_view{};
-            if (!ConstantTimeEquals(suppliedToken, bearerToken)) {
-                SendErrorResponse(clientId, requestId,
-                                  McpStatus::Error(McpErrorCode::UNAUTHORIZED, "invalid bearer token"));
+            const std::string expectedToken = GetBearerToken();
+            if (!ConstantTimeEquals(suppliedToken, expectedToken)) {
+                SendJsonRpcError(clientId, reqId, true,
+                                 McpStatus::Error(McpErrorCode::UNAUTHORIZED, "invalid bearer token"));
                 return;
             }
             {
@@ -473,14 +588,15 @@ namespace {
 
             rapidjson::Document ack(rapidjson::kObjectType);
             auto               &alloc = ack.GetAllocator();
-            ack.AddMember("id", requestId, alloc);
-            AddStr(ack, "type", "hello_ack", alloc);
-            ack.AddMember("ok", true, alloc);
-            ack.AddMember("protocolVersion", 1u, alloc);
-            AddStr(ack, "engine", "SkyEngine2", alloc);
-            AddStr(ack, "hostApp", config.hostAppName, alloc);
-            ack.AddMember("pid", GetCurrentProcessIdPortable(), alloc);
-            AddStr(ack, "maxTier", McpPermissionTierToString(config.maxPermissionTier), alloc);
+            AddStr(ack, "jsonrpc", "2.0", alloc);
+            ack.AddMember("id", reqId, alloc);
+            JsonValue result(rapidjson::kObjectType);
+            result.AddMember("protocolVersion", MCP_IPC_PROTOCOL_VERSION, alloc);
+            AddStr(result, "engine", "SkyEngine2", alloc);
+            AddStr(result, "hostApp", config.hostAppName, alloc);
+            result.AddMember("pid", GetCurrentProcessIdPortable(), alloc);
+            AddStr(result, "maxTier", McpPermissionTierToString(config.maxPermissionTier), alloc);
+            ack.AddMember("result", result, alloc);
             transport->SendLine(clientId, SerializeJson(ack));
             return;
         }
@@ -491,18 +607,17 @@ namespace {
             isAuthed = authenticatedClients.find(clientId) != authenticatedClients.end();
         }
         if (!isAuthed) {
-            SendErrorResponse(clientId, requestId,
-                              McpStatus::Error(McpErrorCode::UNAUTHORIZED, "authenticate with 'hello' before issuing requests"));
+            SendJsonRpcError(clientId, reqId, true,
+                             McpStatus::Error(McpErrorCode::UNAUTHORIZED, "authenticate with 'sky/auth' before issuing requests"));
             return;
         }
 
-        if (msgType == "ping") {
+        if (method == "ping") {
             rapidjson::Document resp(rapidjson::kObjectType);
             auto               &alloc = resp.GetAllocator();
-            resp.AddMember("id", requestId, alloc);
-            resp.AddMember("ok", true, alloc);
+            AddStr(resp, "jsonrpc", "2.0", alloc);
+            resp.AddMember("id", reqId, alloc);
             JsonValue result(rapidjson::kObjectType);
-            result.AddMember("pong", true, alloc);
             resp.AddMember("result", result, alloc);
             transport->SendLine(clientId, SerializeJson(resp));
             return;
@@ -510,28 +625,23 @@ namespace {
 
         auto *reg = McpRegistry::Get();
         if (reg == nullptr) {
-            SendErrorResponse(clientId, requestId,
-                              McpStatus::Error(McpErrorCode::INTERNAL_ERROR, "McpRegistry unavailable"));
+            SendJsonRpcError(clientId, reqId, true,
+                             McpStatus::Error(McpErrorCode::INTERNAL_ERROR, "McpRegistry unavailable"));
             return;
         }
 
-        if (msgType == "tools/list") {
+        if (method == "tools/list") {
             const auto          list = reg->ListTools();
             rapidjson::Document resp(rapidjson::kObjectType);
             auto               &alloc = resp.GetAllocator();
-            resp.AddMember("id", requestId, alloc);
-            resp.AddMember("ok", true, alloc);
+            AddStr(resp, "jsonrpc", "2.0", alloc);
+            resp.AddMember("id", reqId, alloc);
             JsonValue result(rapidjson::kObjectType);
             JsonValue arr(rapidjson::kArrayType);
             for (const auto &tool : list) {
                 JsonValue item(rapidjson::kObjectType);
                 AddStr(item, "name", tool.name, alloc);
                 AddStr(item, "description", tool.description, alloc);
-                AddStr(item, "requiredTier", McpPermissionTierToString(tool.requiredTier), alloc);
-                item.AddMember("allowed", IsTierAllowed(config.maxPermissionTier, tool.requiredTier), alloc);
-                item.AddMember("readOnlyHint", tool.readOnlyHint, alloc);
-                item.AddMember("destructiveHint", tool.destructiveHint, alloc);
-                item.AddMember("idempotentHint", tool.idempotentHint, alloc);
 
                 rapidjson::Document schemaDoc;
                 schemaDoc.Parse(tool.inputSchemaJson.c_str(), tool.inputSchemaJson.size());
@@ -544,6 +654,14 @@ namespace {
                     AddStr(fallback, "type", "object", alloc);
                     item.AddMember("inputSchema", fallback, alloc);
                 }
+
+                JsonValue annotations(rapidjson::kObjectType);
+                annotations.AddMember("readOnlyHint", tool.readOnlyHint, alloc);
+                annotations.AddMember("destructiveHint", tool.destructiveHint, alloc);
+                annotations.AddMember("idempotentHint", tool.idempotentHint, alloc);
+                item.AddMember("annotations", annotations, alloc);
+                AddStr(item, "x-sky-requiredTier", McpPermissionTierToString(tool.requiredTier), alloc);
+                item.AddMember("x-sky-allowed", IsTierAllowed(config.maxPermissionTier, tool.requiredTier), alloc);
                 arr.PushBack(item, alloc);
             }
             result.AddMember("tools", arr, alloc);
@@ -552,16 +670,19 @@ namespace {
             return;
         }
 
-        if (msgType == "resources/list") {
-            const auto          list = reg->ListResources();
+        if (method == "resources/list" || method == "resources/templates/list") {
+            const bool          wantTemplates = (method == "resources/templates/list");
+            const auto          list          = reg->ListResources();
             rapidjson::Document resp(rapidjson::kObjectType);
             auto               &alloc = resp.GetAllocator();
-            resp.AddMember("id", requestId, alloc);
-            resp.AddMember("ok", true, alloc);
+            AddStr(resp, "jsonrpc", "2.0", alloc);
+            resp.AddMember("id", reqId, alloc);
             JsonValue result(rapidjson::kObjectType);
-            JsonValue resourcesArr(rapidjson::kArrayType);
-            JsonValue templatesArr(rapidjson::kArrayType);
+            JsonValue arr(rapidjson::kArrayType);
             for (const auto &res : list) {
+                if (res.isTemplate != wantTemplates) {
+                    continue;
+                }
                 JsonValue item(rapidjson::kObjectType);
                 if (res.isTemplate) {
                     AddStr(item, "uriTemplate", res.uri, alloc);
@@ -571,68 +692,69 @@ namespace {
                 AddStr(item, "name", res.name, alloc);
                 AddStr(item, "description", res.description, alloc);
                 AddStr(item, "mimeType", res.mimeType, alloc);
-                AddStr(item, "requiredTier", McpPermissionTierToString(res.requiredTier), alloc);
-                if (res.isTemplate) {
-                    templatesArr.PushBack(item, alloc);
-                } else {
-                    resourcesArr.PushBack(item, alloc);
-                }
+                arr.PushBack(item, alloc);
             }
-            result.AddMember("resources", resourcesArr, alloc);
-            result.AddMember("resourceTemplates", templatesArr, alloc);
+            result.AddMember(rapidjson::StringRef(wantTemplates ? "resourceTemplates" : "resources"), arr, alloc);
             resp.AddMember("result", result, alloc);
             transport->SendLine(clientId, SerializeJson(resp));
             return;
         }
 
-        if (msgType == "tools/call") {
-            if (!doc.HasMember("name") || !doc["name"].IsString()) {
-                SendErrorResponse(clientId, requestId,
-                                  McpStatus::Error(McpErrorCode::INVALID_REQUEST, "missing string 'name'"));
+        if (method == "tools/call") {
+            if (paramsObj == nullptr || !paramsObj->HasMember("name") || !(*paramsObj)["name"].IsString()) {
+                SendJsonRpcError(clientId, reqId, true,
+                                 McpStatus::Error(McpErrorCode::INVALID_REQUEST, "missing string 'params.name'"),
+                                 JSONRPC_INVALID_PARAMS);
                 return;
             }
-            const std::string_view toolName(doc["name"].GetString(), doc["name"].GetStringLength());
+            const std::string_view toolName((*paramsObj)["name"].GetString(), (*paramsObj)["name"].GetStringLength());
 
             McpToolDesc    desc;
-            McpToolHandler handler;
-            if (!reg->FindTool(toolName, desc, handler)) {
-                SendErrorResponse(clientId, requestId,
-                                  McpStatus::Error(McpErrorCode::NOT_FOUND, "unknown tool: " + std::string(toolName)));
+            McpToolHandler unusedHandler;
+            if (!reg->FindTool(toolName, desc, unusedHandler)) {
+                SendJsonRpcError(clientId, reqId, true,
+                                 McpStatus::Error(McpErrorCode::NOT_FOUND, "unknown tool: " + std::string(toolName)));
                 return;
             }
             if (!IsTierAllowed(config.maxPermissionTier, desc.requiredTier)) {
-                SendErrorResponse(clientId, requestId,
-                                  McpStatus::Error(McpErrorCode::FORBIDDEN_TIER,
-                                                   "tool '" + desc.name + "' requires tier " +
-                                                       std::string(McpPermissionTierToString(desc.requiredTier)) +
-                                                       " (active: " +
-                                                       std::string(McpPermissionTierToString(config.maxPermissionTier)) + ")"));
+                SendJsonRpcError(clientId, reqId, true,
+                                 McpStatus::Error(McpErrorCode::FORBIDDEN_TIER,
+                                                  "tool '" + desc.name + "' requires tier " +
+                                                      std::string(McpPermissionTierToString(desc.requiredTier)) +
+                                                      " (active: " +
+                                                      std::string(McpPermissionTierToString(config.maxPermissionTier)) + ")"));
                 return;
             }
 
             std::string argsJson = "{}";
-            if (doc.HasMember("arguments")) {
-                if (!doc["arguments"].IsObject()) {
-                    SendErrorResponse(clientId, requestId,
-                                      McpStatus::Error(McpErrorCode::INVALID_REQUEST, "'arguments' must be a JSON object"));
+            if (paramsObj->HasMember("arguments")) {
+                if (!(*paramsObj)["arguments"].IsObject()) {
+                    SendJsonRpcError(clientId, reqId, true,
+                                     McpStatus::Error(McpErrorCode::INVALID_REQUEST, "'params.arguments' must be a JSON object"),
+                                     JSONRPC_INVALID_PARAMS);
                     return;
                 }
-                argsJson = SerializeValue(doc["arguments"]);
+                argsJson = SerializeValue((*paramsObj)["arguments"]);
+            }
+
+            uint32_t timeoutMs = 0;
+            if (paramsObj->HasMember("timeoutMs") && (*paramsObj)["timeoutMs"].IsUint()) {
+                timeoutMs = (*paramsObj)["timeoutMs"].GetUint();
             }
 
             auto q           = std::make_unique<QueuedRequest>();
             q->kind          = QueuedRequest::Kind::TOOL_CALL;
             q->clientId      = clientId;
-            q->requestId     = requestId;
+            q->requestId     = reqId;
             q->nameOrUri     = std::string(toolName);
             q->argumentsJson = std::move(argsJson);
-            q->toolHandler   = std::move(handler);
+            q->timeoutMs     = timeoutMs;
 
             {
                 std::lock_guard<std::mutex> lock(queueMutex);
                 if (requestQueue.size() >= config.maxQueueDepth) {
-                    SendErrorResponse(clientId, requestId,
-                                      McpStatus::Error(McpErrorCode::OVERLOADED, "MCP main-thread request queue is full"));
+                    SendJsonRpcError(clientId, reqId, true,
+                                     McpStatus::Error(McpErrorCode::OVERLOADED, "MCP main-thread request queue is full"));
                     return;
                 }
                 requestQueue.push_back(std::move(q));
@@ -640,43 +762,42 @@ namespace {
             return;
         }
 
-        if (msgType == "resources/read") {
-            if (!doc.HasMember("uri") || !doc["uri"].IsString()) {
-                SendErrorResponse(clientId, requestId,
-                                  McpStatus::Error(McpErrorCode::INVALID_REQUEST, "missing string 'uri'"));
+        if (method == "resources/read") {
+            if (paramsObj == nullptr || !paramsObj->HasMember("uri") || !(*paramsObj)["uri"].IsString()) {
+                SendJsonRpcError(clientId, reqId, true,
+                                 McpStatus::Error(McpErrorCode::INVALID_REQUEST, "missing string 'params.uri'"),
+                                 JSONRPC_INVALID_PARAMS);
                 return;
             }
-            const std::string_view uri(doc["uri"].GetString(), doc["uri"].GetStringLength());
+            const std::string_view uri((*paramsObj)["uri"].GetString(), (*paramsObj)["uri"].GetStringLength());
 
             McpResourceDesc                              desc;
-            McpResourceHandler                           handler;
-            std::unordered_map<std::string, std::string> params;
-            if (!reg->ResolveResource(uri, desc, handler, params)) {
-                SendErrorResponse(clientId, requestId,
-                                  McpStatus::Error(McpErrorCode::NOT_FOUND, "unknown resource: " + std::string(uri)));
+            McpResourceHandler                           unusedHandler;
+            std::unordered_map<std::string, std::string> unusedParams;
+            if (!reg->ResolveResource(uri, desc, unusedHandler, unusedParams)) {
+                SendJsonRpcError(clientId, reqId, true,
+                                 McpStatus::Error(McpErrorCode::NOT_FOUND, "unknown resource: " + std::string(uri)));
                 return;
             }
             if (!IsTierAllowed(config.maxPermissionTier, desc.requiredTier)) {
-                SendErrorResponse(clientId, requestId,
-                                  McpStatus::Error(McpErrorCode::FORBIDDEN_TIER,
-                                                   "resource requires tier " +
-                                                       std::string(McpPermissionTierToString(desc.requiredTier))));
+                SendJsonRpcError(clientId, reqId, true,
+                                 McpStatus::Error(McpErrorCode::FORBIDDEN_TIER,
+                                                  "resource requires tier " +
+                                                      std::string(McpPermissionTierToString(desc.requiredTier))));
                 return;
             }
 
-            auto q             = std::make_unique<QueuedRequest>();
-            q->kind            = QueuedRequest::Kind::RESOURCE_READ;
-            q->clientId        = clientId;
-            q->requestId       = requestId;
-            q->nameOrUri       = std::string(uri);
-            q->pathParams      = std::move(params);
-            q->resourceHandler = std::move(handler);
+            auto q       = std::make_unique<QueuedRequest>();
+            q->kind      = QueuedRequest::Kind::RESOURCE_READ;
+            q->clientId  = clientId;
+            q->requestId = reqId;
+            q->nameOrUri = std::string(uri);
 
             {
                 std::lock_guard<std::mutex> lock(queueMutex);
                 if (requestQueue.size() >= config.maxQueueDepth) {
-                    SendErrorResponse(clientId, requestId,
-                                      McpStatus::Error(McpErrorCode::OVERLOADED, "MCP main-thread request queue is full"));
+                    SendJsonRpcError(clientId, reqId, true,
+                                     McpStatus::Error(McpErrorCode::OVERLOADED, "MCP main-thread request queue is full"));
                     return;
                 }
                 requestQueue.push_back(std::move(q));
@@ -684,31 +805,41 @@ namespace {
             return;
         }
 
-        SendErrorResponse(clientId, requestId,
-                          McpStatus::Error(McpErrorCode::UNSUPPORTED, "unsupported message type: " + std::string(msgType)));
+        SendJsonRpcError(clientId, reqId, true,
+                         McpStatus::Error(McpErrorCode::UNSUPPORTED, "unsupported MCP method: " + std::string(method)),
+                         JSONRPC_METHOD_NOT_FOUND);
     }
 
-    void McpServer::SendErrorResponse(uint64_t clientId, uint64_t requestId, const McpStatus &status)
+    void McpServer::SendJsonRpcError(uint64_t         clientId,
+                                     uint64_t         requestId,
+                                     bool             hasId,
+                                     const McpStatus &status,
+                                     int32_t          jsonRpcCodeOverride)
     {
         if (transport == nullptr) {
             return;
         }
         rapidjson::Document doc(rapidjson::kObjectType);
         auto               &alloc = doc.GetAllocator();
-        doc.AddMember("id", requestId, alloc);
-        doc.AddMember("ok", false, alloc);
+        AddStr(doc, "jsonrpc", "2.0", alloc);
+        AddRequestId(doc, requestId, hasId);
+
         JsonValue err(rapidjson::kObjectType);
-        AddStr(err, "code", McpErrorCodeToString(status.code), alloc);
+        err.AddMember("code", jsonRpcCodeOverride != 0 ? jsonRpcCodeOverride : MapErrorCodeToJsonRpc(status.code), alloc);
         AddStr(err, "message", status.message, alloc);
+
+        JsonValue data(rapidjson::kObjectType);
+        AddStr(data, "code", McpErrorCodeToString(status.code), alloc);
         if (!status.detailJson.empty()) {
             rapidjson::Document detailDoc;
             detailDoc.Parse(status.detailJson.c_str(), status.detailJson.size());
             if (!detailDoc.HasParseError()) {
                 JsonValue copied;
                 copied.CopyFrom(detailDoc, alloc);
-                err.AddMember("detail", copied, alloc);
+                data.AddMember("detail", copied, alloc);
             }
         }
+        err.AddMember("data", data, alloc);
         doc.AddMember("error", err, alloc);
         transport->SendLine(clientId, SerializeJson(doc));
     }
@@ -718,31 +849,73 @@ namespace {
         if (transport == nullptr) {
             return;
         }
-        if (!result.status.Ok()) {
-            SendErrorResponse(clientId, requestId, result.status);
-            return;
-        }
 
         rapidjson::Document doc(rapidjson::kObjectType);
         auto               &alloc = doc.GetAllocator();
+        AddStr(doc, "jsonrpc", "2.0", alloc);
         doc.AddMember("id", requestId, alloc);
-        doc.AddMember("ok", true, alloc);
 
         JsonValue resObj(rapidjson::kObjectType);
-        AddStr(resObj, "mimeType", result.mimeType, alloc);
+        JsonValue contentArr(rapidjson::kArrayType);
+
+        if (!result.status.Ok()) {
+            rapidjson::Document errDoc(rapidjson::kObjectType);
+            auto               &errAlloc = errDoc.GetAllocator();
+            JsonValue           errBody(rapidjson::kObjectType);
+            AddStr(errBody, "code", McpErrorCodeToString(result.status.code), errAlloc);
+            AddStr(errBody, "message", result.status.message, errAlloc);
+            errDoc.AddMember("error", errBody, errAlloc);
+
+            JsonValue block(rapidjson::kObjectType);
+            AddStr(block, "type", "text", alloc);
+            AddStr(block, "text", SerializeJson(errDoc), alloc);
+            contentArr.PushBack(block, alloc);
+
+            resObj.AddMember("content", contentArr, alloc);
+            resObj.AddMember("isError", true, alloc);
+            doc.AddMember("result", resObj, alloc);
+            transport->SendLine(clientId, SerializeJson(doc));
+            return;
+        }
+
+        if (!result.content.empty()) {
+            for (const auto &blk : result.content) {
+                JsonValue item(rapidjson::kObjectType);
+                if (blk.kind == McpContentKind::IMAGE) {
+                    AddStr(item, "type", "image", alloc);
+                    AddStr(item, "data", blk.textOrBase64, alloc);
+                    AddStr(item, "mimeType", blk.mimeType.empty() ? "image/png" : blk.mimeType, alloc);
+                } else if (blk.kind == McpContentKind::RESOURCE_LINK) {
+                    AddStr(item, "type", "resource_link", alloc);
+                    AddStr(item, "uri", blk.uri, alloc);
+                    AddStr(item, "name", blk.textOrBase64.empty() ? blk.uri : blk.textOrBase64, alloc);
+                    if (!blk.mimeType.empty()) {
+                        AddStr(item, "mimeType", blk.mimeType, alloc);
+                    }
+                } else {
+                    AddStr(item, "type", "text", alloc);
+                    AddStr(item, "text", blk.textOrBase64, alloc);
+                }
+                contentArr.PushBack(item, alloc);
+            }
+        } else {
+            JsonValue item(rapidjson::kObjectType);
+            AddStr(item, "type", "text", alloc);
+            AddStr(item, "text", !result.contentJson.empty() ? result.contentJson : result.textContent, alloc);
+            contentArr.PushBack(item, alloc);
+        }
+
+        resObj.AddMember("content", contentArr, alloc);
         if (!result.contentJson.empty()) {
             rapidjson::Document parsed;
             parsed.Parse(result.contentJson.c_str(), result.contentJson.size());
-            if (!parsed.HasParseError()) {
+            if (!parsed.HasParseError() && parsed.IsObject()) {
                 JsonValue copied;
                 copied.CopyFrom(parsed, alloc);
-                resObj.AddMember("data", copied, alloc);
-            } else {
-                AddStr(resObj, "text", result.contentJson, alloc);
+                resObj.AddMember("structuredContent", copied, alloc);
             }
-        } else {
-            AddStr(resObj, "text", result.textContent, alloc);
         }
+        resObj.AddMember("isError", false, alloc);
         doc.AddMember("result", resObj, alloc);
         transport->SendLine(clientId, SerializeJson(doc));
     }
@@ -753,30 +926,59 @@ namespace {
             return;
         }
         if (!result.status.Ok()) {
-            SendErrorResponse(clientId, requestId, result.status);
+            SendJsonRpcError(clientId, requestId, true, result.status);
             return;
         }
 
         rapidjson::Document doc(rapidjson::kObjectType);
         auto               &alloc = doc.GetAllocator();
+        AddStr(doc, "jsonrpc", "2.0", alloc);
         doc.AddMember("id", requestId, alloc);
-        doc.AddMember("ok", true, alloc);
 
         JsonValue resObj(rapidjson::kObjectType);
-        AddStr(resObj, "uri", result.uri, alloc);
-        AddStr(resObj, "mimeType", result.mimeType, alloc);
+        JsonValue contents(rapidjson::kArrayType);
+        JsonValue entry(rapidjson::kObjectType);
+        AddStr(entry, "uri", result.uri, alloc);
+        AddStr(entry, "mimeType", result.mimeType, alloc);
         if (result.isBinaryBase64) {
-            AddStr(resObj, "blob", result.content, alloc);
+            AddStr(entry, "blob", result.content, alloc);
         } else {
-            AddStr(resObj, "text", result.content, alloc);
+            AddStr(entry, "text", result.content, alloc);
         }
+        contents.PushBack(entry, alloc);
+        resObj.AddMember("contents", contents, alloc);
         doc.AddMember("result", resObj, alloc);
         transport->SendLine(clientId, SerializeJson(doc));
+    }
+
+    void McpServer::SweepTimedOutPendingRequests()
+    {
+        const auto                                      now = std::chrono::steady_clock::now();
+        std::vector<std::shared_ptr<AsyncPendingEntry>> expired;
+        {
+            std::lock_guard<std::mutex> lock(pendingMutex);
+            for (auto it = pendingAsync.begin(); it != pendingAsync.end();) {
+                if (now >= it->second->deadline) {
+                    expired.push_back(it->second);
+                    it = pendingAsync.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        const auto timeoutResult =
+            McpToolResult::FromError(McpStatus::Error(McpErrorCode::TIMEOUT, "MCP tool invocation timed out"));
+        for (const auto &entry : expired) {
+            if (!entry->completed.exchange(true, std::memory_order_acq_rel)) {
+                SendToolResult(entry->clientId, entry->requestId, timeoutResult);
+            }
+        }
     }
 
     void McpServer::CancelAllPendingRequests()
     {
         const auto cancelledStatus = McpStatus::Error(McpErrorCode::CANCELLED, "MCP server shutting down");
+        const auto cancelledTool   = McpToolResult::FromError(cancelledStatus);
 
         std::deque<std::unique_ptr<QueuedRequest>> pendingQueued;
         {
@@ -784,8 +986,13 @@ namespace {
             pendingQueued.swap(requestQueue);
         }
         for (const auto &q : pendingQueued) {
-            if (q != nullptr) {
-                SendErrorResponse(q->clientId, q->requestId, cancelledStatus);
+            if (q == nullptr) {
+                continue;
+            }
+            if (q->kind == QueuedRequest::Kind::TOOL_CALL) {
+                SendToolResult(q->clientId, q->requestId, cancelledTool);
+            } else {
+                SendJsonRpcError(q->clientId, q->requestId, true, cancelledStatus);
             }
         }
 
@@ -800,31 +1007,29 @@ namespace {
         }
         for (const auto &entry : activeEntries) {
             if (!entry->completed.exchange(true, std::memory_order_acq_rel)) {
-                SendErrorResponse(entry->clientId, entry->requestId, cancelledStatus);
+                SendToolResult(entry->clientId, entry->requestId, cancelledTool);
             }
         }
     }
 
-    bool McpServer::PublishEndpointFile()
+    bool McpServer::PublishEndpointFileLocked()
     {
-        rapidjson::Document doc(rapidjson::kObjectType);
-        auto               &alloc = doc.GetAllocator();
-        doc.AddMember("protocolVersion", 1u, alloc);
+        McpEndpointInfo info;
+        info.protocolVersion = MCP_IPC_PROTOCOL_VERSION;
 #ifdef _WIN32
-        AddStr(doc, "transport", "named_pipe", alloc);
+        info.transport = "named_pipe";
 #else
-        AddStr(doc, "transport", "unix_socket", alloc);
+        info.transport = "unix_socket";
 #endif
-        AddStr(doc, "endpoint", resolvedEndpointAddress, alloc);
-        AddStr(doc, "token", bearerToken, alloc);
-        doc.AddMember("pid", GetCurrentProcessIdPortable(), alloc);
-        AddStr(doc, "hostApp", config.hostAppName, alloc);
-        AddStr(doc, "maxTier", McpPermissionTierToString(config.maxPermissionTier), alloc);
-
-        return WriteTextFileAtomic(std::filesystem::path(resolvedEndpointFile), SerializeJson(doc));
+        info.endpoint = resolvedEndpointAddress;
+        info.token    = bearerToken;
+        info.pid      = GetCurrentProcessIdPortable();
+        info.hostApp  = config.hostAppName;
+        info.maxTier  = std::string(McpPermissionTierToString(config.maxPermissionTier));
+        return SaveMcpEndpointFile(std::filesystem::path(resolvedEndpointFile), info);
     }
 
-    void McpServer::RemoveEndpointFile()
+    void McpServer::RemoveEndpointFileLocked()
     {
         if (resolvedEndpointFile.empty()) {
             return;
