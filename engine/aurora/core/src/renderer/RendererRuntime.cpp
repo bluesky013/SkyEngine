@@ -17,10 +17,15 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <aurora/renderer/AuroraBudgetNames.h>
+#include <aurora/renderer/streaming/TextureStreamingCvars.h>
+#include <aurora/renderer/streaming/TextureStreamingPolicy.h>
+#include <aurora/renderer/streaming/WholeTextureResidencyBackend.h>
 #include <aurora/rhi/Instance.h>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <core/logger/Logger.h>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -33,10 +38,10 @@
 
 namespace sky::aurora {
     namespace {
-        using ResourceKey = std::tuple<Uuid, uint64_t, uint64_t, uint64_t>;
+        using ResourceKey = std::tuple<Uuid, uint64_t, uint64_t, uint64_t, ResidencyLevel>;
         ResourceKey Key(const RenderResourceKey &key)
         {
-            return {key.product, key.usageVariant, key.deviceEpoch, key.revision};
+            return {key.product, key.usageVariant, key.deviceEpoch, key.revision, key.residency};
         }
         RendererError Error(const FrameError &error)
         {
@@ -80,13 +85,15 @@ namespace sky::aurora {
             }
             RendererInfo SnapshotInfo() const noexcept
             {
-                RendererInfo result        = info;
+                std::lock_guard lock(mutex);
+                RendererInfo    result       = info;
                 result.transientAliasingMode = static_cast<TransientAliasingMode>(aliasingModeActive.load(std::memory_order_acquire));
                 return result;
             }
-            std::mutex                mutex;
+            mutable std::mutex        mutex;
             std::deque<RendererEvent> events;
             RendererInfo              info;
+            TextureStreamingStats     streamingStats;
             std::atomic_bool          failed               = false;
             bool                      supportsGpuProfiling = false;
             std::atomic_bool          desiredGpuProfiling  = false;
@@ -172,6 +179,7 @@ namespace sky::aurora {
             {
                 const auto applyStart = Clock::now();
                 ApplyPacketEffects(store, packet, applied);
+                StreamingTick(packet);
                 SynchronizeSceneResources(store, packet.sequence, applied.changedScenes);
                 SupplyCpuResources(packet);
                 FreezePrepareResources(store);
@@ -214,7 +222,8 @@ namespace sky::aurora {
                     const size_t adaptive     = (maxSceneEntities + targetChunks - 1) / targetChunks;
                     rowsPerChunk              = std::clamp<size_t>(adaptive, 64, 512);
                 }
-                auto built = BuildPreparedSceneProgram(frame, prepareResources.cpu, rowsPerChunk, pausedScenes, geometryOutputs, conservativeOutputs);
+                auto built = BuildPreparedSceneProgram(frame, prepareResources.cpu, rowsPerChunk, pausedScenes, geometryOutputs, conservativeOutputs,
+                                                       meshLodBias);
                 if (const auto *error = std::get_if<RendererError>(&built))
                     return *error;
                 scenePreparation                     = std::move(std::get<PreparedSceneProgram>(built));
@@ -295,6 +304,7 @@ namespace sky::aurora {
             void                         ApplyPacketEffects(CpuSceneStore &store, FramePacket &packet, const PacketApplyResult &applied);
             void                         SynchronizeSceneResources(CpuSceneStore &store, uint64_t sequence, std::span<const SceneId> changedScenes);
             void                         SupplyCpuResources(FramePacket &packet);
+            void                         StreamingTick(FramePacket &packet);
             void                         FreezePrepareResources(CpuSceneStore &store);
             void                         SnapshotOutputs(CpuSceneStore &store);
             void                         QueuePreparedFrame(std::shared_ptr<const PreparedFrame> prepared);
@@ -324,6 +334,13 @@ namespace sky::aurora {
             std::unique_ptr<DeviceFrameContext>                context;
             std::unique_ptr<ResourceCatalog>                   catalog;
             std::unique_ptr<ResourceUploader>                  uploader;
+            std::unique_ptr<TextureStreamingManager>           streaming;
+            TextureStreamingConfig                             baseStreamingConfig;
+            AuroraBudgetPools                                  budgetPools;
+            bool                                               streamingCvarsInitialized = false;
+            uint64_t                                           lastMemoryQueryFrame      = 0;
+            DeviceMemoryInfo                                   latestMemory;
+            uint32_t                                           meshLodBias               = 0;
             std::unique_ptr<FrameScheduler>                    scheduler;
             FrameSamplerCache                                  samplerCache;
             std::map<uint32_t, std::shared_ptr<RuntimeOutput>> outputs;
@@ -372,6 +389,25 @@ namespace sky::aurora {
                                      "Renderer requires an available, exclusive backend device"};
             session = std::move(std::get<std::unique_ptr<Instance::DeviceSession>>(acquired));
             device  = session->GetDevice();
+            InitTextureStreamingCvars();
+            streamingCvarsInitialized = true;
+            latestMemory              = device->QueryMemoryInfo();
+            {
+                TextureStreamingConfig config = baseStreamingConfig;
+                ApplyTextureStreamingCvarOverrides(config);
+                const uint64_t fallbackRoot = latestMemory.valid && latestMemory.availableBytes > 0
+                                                  ? static_cast<uint64_t>(static_cast<double>(latestMemory.availableBytes) *
+                                                                          (latestMemory.isUnifiedMemory ? 0.45 : 0.70))
+                                                  : std::max(config.fallbackResidentCapBytes * 2u, 1024ull * 1024 * 1024);
+                budgetPools                 = RegisterAuroraBudgetPools(fallbackRoot, config.minResidentCapBytes, init.transientPoolBytes);
+                if (init.onMemoryInfoUpdated) {
+                    init.onMemoryInfoUpdated(latestMemory);
+                }
+                auto backend = std::make_unique<WholeTextureResidencyBackend>(config, init.streamingScheduler);
+                backend->SetRequireAdoptConfirmation(true);
+                streaming = std::make_unique<TextureStreamingManager>(config, std::move(backend));
+                streaming->SetBudgetPool(budgetPools.vramTextures);
+            }
             DeviceFrameContextInitInfo info;
             info.inflightNum                     = init.inflightFrames;
             info.parallelNum                     = init.encodeWorkers;
@@ -416,8 +452,12 @@ namespace sky::aurora {
                     context->SetGpuProfilingEnabled(false);
                 }
             }
-            events->info                 = {device->GetAPI(),    info.deviceEpoch, init.inflightFrames,
-                                            init.prepareWorkers, init.encodeWorkers, activeAliasing};
+            {
+                std::lock_guard lock(events->mutex);
+                events->info = {device->GetAPI(),    info.deviceEpoch, init.inflightFrames,
+                                init.prepareWorkers, init.encodeWorkers, activeAliasing,
+                                latestMemory};
+            }
             events->supportsGpuProfiling = canProfile;
             events->desiredGpuProfiling.store(activeProfile, std::memory_order_release);
             events->gpuProfilingActive.store(activeProfile, std::memory_order_release);
@@ -557,6 +597,73 @@ namespace sky::aurora {
                     },
                     packet.commands[index]);
             }
+        }
+
+        void RendererRuntime::StreamingTick(FramePacket &packet)
+        {
+            if (!streaming) {
+                return;
+            }
+            TextureStreamingConfig config = baseStreamingConfig;
+            ApplyTextureStreamingCvarOverrides(config);
+            if (device != nullptr && config.memoryQueryIntervalFrames > 0 &&
+                packet.sequence >= lastMemoryQueryFrame + config.memoryQueryIntervalFrames) {
+                latestMemory         = device->QueryMemoryInfo();
+                lastMemoryQueryFrame = packet.sequence;
+                {
+                    std::lock_guard lock(events->mutex);
+                    events->info.memory = latestMemory;
+                }
+                if (init.onMemoryInfoUpdated) {
+                    init.onMemoryInfoUpdated(latestMemory);
+                } else if (budgetPools.ownsVramRoot && budgetPools.vramRoot != INVALID_BUDGET_POOL && latestMemory.valid &&
+                           latestMemory.availableBytes > 0) {
+                    const uint64_t rootCap = static_cast<uint64_t>(static_cast<double>(latestMemory.availableBytes) *
+                                                                   (latestMemory.isUnifiedMemory ? 0.45 : 0.70));
+                    BudgetRegistry::Get()->SetLimits(budgetPools.vramRoot, {.hardCap = rootCap});
+                }
+            }
+
+            // Compute Mesh LOD bias: textures yield first; geometry degrades when geometry bucket requires reclaim or pressure is CRITICAL.
+            {
+                auto      *reg       = BudgetRegistry::Get();
+                const auto pressure  = reg->GetPressureState();
+                const auto geomRec   = budgetPools.vramGeometry != INVALID_BUDGET_POOL ? reg->ComputeReclaimTarget(budgetPools.vramGeometry)
+                                                                                       : BudgetReclaimTarget{};
+                uint32_t   nextBias  = 0;
+                if (pressure.vramPressure == BudgetPressureLevel::CRITICAL || pressure.gpuPressure == BudgetPressureLevel::CRITICAL ||
+                    pressure.thermalPressure == BudgetPressureLevel::CRITICAL || geomRec.action >= BudgetReclaimAction::EMERGENCY_SHED) {
+                    nextBias = 2;
+                } else if (geomRec.reclaimBytes > 0 || geomRec.action >= BudgetReclaimAction::STEP_DOWN_QUALITY) {
+                    nextBias = 1;
+                }
+                meshLodBias = nextBias;
+            }
+
+            std::vector<RenderResourcePayload> payloads;
+            std::vector<RenderResourceKey>     releases;
+            std::vector<std::string>           errors;
+            streaming->Drain(payloads, releases, errors);
+            for (auto &payload : payloads)
+                packet.commands.emplace_back(ResourceCpuReady{std::move(payload)});
+            for (const auto &key : releases)
+                packet.releasedResources.push_back(key);
+            for (const auto &error : errors)
+                LOG_W("TextureStreaming", "%s", error.c_str());
+            if (!packet.streaming)
+                return;
+            if (packet.streaming->resetSources) {
+                streaming->ClearSources();
+            }
+            if (!packet.streaming->sources.empty()) {
+                streaming->SetSources(packet.streaming->sources);
+            }
+            streaming->GetPolicy().SetConfig(config);
+            const auto &effectiveMemory = latestMemory.valid ? latestMemory : packet.streaming->memory;
+            auto        stats           = streaming->Update(packet.streaming->frame, packet.streaming->candidates, effectiveMemory);
+            stats.meshLodBias           = meshLodBias;
+            std::lock_guard lock(events->mutex);
+            events->streamingStats = stats;
         }
 
         void RendererRuntime::SynchronizeSceneResources(CpuSceneStore &store, uint64_t sequence, std::span<const SceneId> changedScenes)
@@ -1372,6 +1479,12 @@ namespace sky::aurora {
             materials.clear();
             meshes.clear();
             sceneGeometry.Clear();
+            streaming.reset();
+            UnregisterAuroraBudgetPools(budgetPools);
+            if (streamingCvarsInitialized) {
+                ShutdownTextureStreamingCvars();
+                streamingCvarsInitialized = false;
+            }
             uploader.reset();
             if (catalog) {
                 for (const auto &[key, ticket] : tickets) {
@@ -1528,6 +1641,13 @@ namespace sky::aurora {
                 if (found == resourceStates.end() || found->second != current->state) {
                     events->Push(ResourceStateChanged{it->second.resource, current->state, current->submission.serial, current->error});
                     resourceStates[it->first] = current->state;
+                    if (streaming) {
+                        if (current->state == RenderResourceState::RESIDENT) {
+                            streaming->ConfirmAdopted(it->second.resource);
+                        } else if (current->state == RenderResourceState::FAILED || current->state == RenderResourceState::CANCELLED) {
+                            streaming->NotifyUploadFailed(it->second.resource);
+                        }
+                    }
                 }
                 if (current->state == RenderResourceState::FAILED || current->state == RenderResourceState::CANCELLED) {
                     materials.erase(it->first);
@@ -1672,6 +1792,11 @@ namespace sky::aurora {
             RendererInfo GetInfo() const override
             {
                 return events->SnapshotInfo();
+            }
+            TextureStreamingStats GetTextureStreamingStats() const override
+            {
+                std::lock_guard lock(events->mutex);
+                return events->streamingStats;
             }
             void RequestShutdown() override
             {

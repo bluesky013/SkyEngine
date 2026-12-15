@@ -90,8 +90,9 @@ namespace sky::aurora {
         RendererInitInfo rendererConfig;
 
         API                   mApi         = API::DEFAULT;
-        bool                  providerOnly = false;
+        bool                  providerOnly         = false;
         bool                  ownsLocalShaderCache = false;
+        bool                  streamingCvarsActive = false;
         std::string           shaderUsagePath;
         ShaderCacheHostConfig shaderCacheConfig;
 

@@ -18,11 +18,16 @@
 #include <core/logger/Logger.h>
 
 #include "MetalBlitHelper.h"
+#include <algorithm>
 #include <common/FrameTransientPool.h>
 #include <rdg/MetalDeviceFrameContext.h>
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+
+#if TARGET_OS_IPHONE
+    #include <os/proc.h>
+#endif
 
 // Autorelease pool push/pop (the same entry points @autoreleasepool lowers to);
 // not declared by the SDK headers but exported by libobjc.
@@ -194,6 +199,38 @@ namespace sky::aurora {
 
         NSString *name = [device name];
         return name != nil ? std::string([name UTF8String]) : std::string("Metal");
+    }
+
+    DeviceMemoryInfo MetalDevice::QueryMemoryInfo() const
+    {
+        DeviceMemoryInfo info{};
+        auto            *device = (__bridge id<MTLDevice>)metalDevice;
+        if (device == nil) {
+            return info;
+        }
+
+        info.isUnifiedMemory = [device hasUnifiedMemory];
+        const auto budget    = static_cast<uint64_t>([device recommendedMaxWorkingSetSize]);
+        const auto usage     = static_cast<uint64_t>([device currentAllocatedSize]);
+        if (budget == 0) {
+#if TARGET_OS_IPHONE
+            const auto available = static_cast<uint64_t>(os_proc_available_memory());
+            if (available > 0) {
+                info.valid          = true;
+                info.budgetBytes    = available;
+                info.availableBytes = available;
+                info.source         = MemoryBudgetSource::SYSTEM_AVAILABLE;
+            }
+#endif
+            return info;
+        }
+
+        info.valid          = true;
+        info.budgetBytes    = budget;
+        info.usageBytes     = std::min(usage, budget);
+        info.availableBytes = budget - info.usageBytes;
+        info.source         = MemoryBudgetSource::NATIVE_BUDGET;
+        return info;
     }
 
     void MetalDevice::WaitIdle() const

@@ -848,7 +848,15 @@ TEST_P(IndexedRaster, PreparedSceneViewsResolveExactFallbackAndDrawOwnedPackets)
     ASSERT_TRUE(store.Apply(packet).Succeeded());
     catalog  = std::move(std::get<std::unique_ptr<ResourceCatalog>>(ResourceCatalog::Create({epoch})));
     uploader = std::move(std::get<std::unique_ptr<ResourceUploader>>(ResourceUploader::Create(*device, *context, *catalog)));
+    const RenderResourceKey imageFull{Uuid::CreateWithSeed(754), 1, 1, epoch, ResidencyLevel::FULL};
+    auto                    imageFallback = imageFull;
+    imageFallback.residency               = ResidencyLevel::FALLBACK;
+    const auto imageRequest               = std::get<ResourceRequest>(catalog->Request(imageFallback));
+    RenderResourcePayload imagePayload{imageFallback, Name("material-image"), std::vector<uint8_t>(16), {}};
+    imagePayload.metadata.image = RenderImageLayout{2, 2, 1, 1, PixelFormat::RGBA8_UNORM};
+    ASSERT_FALSE(catalog->Supply(imageRequest.ticket, imagePayload));
     std::vector<ResourceTicket> tickets;
+    tickets.push_back(imageRequest.ticket);
     for (uint32_t i = 0; i != 2; ++i) {
         for (const auto slot : {ResourceBindingSlot::MESH, ResourceBindingSlot::MATERIAL}) {
             auto result = std::get<ResourceRequest>(catalog->Request(store, {{scene, {i, 1}}, slot, 1, 1}));
@@ -889,7 +897,8 @@ TEST_P(IndexedRaster, PreparedSceneViewsResolveExactFallbackAndDrawOwnedPackets)
     ASSERT_TRUE(store.Apply(update).Succeeded());
     for (uint32_t i = 0; i != 2; ++i)
         ASSERT_TRUE(std::holds_alternative<ResourceRequest>(catalog->Request(store, {{scene, {i, 1}}, ResourceBindingSlot::MESH, 2, 2})));
-    auto resources = catalog->Freeze(store);
+    const std::array imageExternal{imageFull};
+    auto resources = catalog->Freeze(store, false, imageExternal);
     auto frame     = store.Freeze();
     auto program   = std::get<PreparedSceneProgram>(BuildPreparedSceneProgram(*frame, resources.cpu, 1));
     auto scheduler = ScenePrepareScheduler::Create({3});
@@ -912,6 +921,8 @@ TEST_P(IndexedRaster, PreparedSceneViewsResolveExactFallbackAndDrawOwnedPackets)
         material.parameters.set    = shared::MaterialBlockBindings::gMaterial.set;
         material.parameters.values = {{Name("gMaterial.tint"), MakeShaderData(batch.tint)},
                                       {Name("gMaterial.surface"), MakeShaderData(batch.surface)}};
+        if (i == 0)
+            material.parameters.images.push_back({Name("albedo"), imageFull});
     }
     const auto        lease = Begin();
     FrameGraphBuilder builder;
@@ -945,6 +956,10 @@ TEST_P(IndexedRaster, PreparedSceneViewsResolveExactFallbackAndDrawOwnedPackets)
             FAIL() << error->message;
         retained->push_back(std::move(std::get<PreparedRasterView>(raster)));
         auto &item = retained->back().draws[0];
+        if (i == 0) {
+            ASSERT_EQ(item.material.images.size(), 1u);
+            EXPECT_EQ(item.material.images.front().resource, imageFallback);
+        }
         EXPECT_EQ(item.draw.indexed->range.offset, i ? 60u : 48u);
         EXPECT_TRUE(ResolveRasterBindings(item.draw).uniforms.empty());
         const auto                    &view = prepared->views[i].view;

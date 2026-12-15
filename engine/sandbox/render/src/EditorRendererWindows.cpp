@@ -693,4 +693,9 @@ namespace sky::editor {
                 }
             }
     }
+    aurora::TextureStreamingStats EditorRenderer::GetTextureStreamingStats() const
+    {
+        return host.Get() ? host.Get()->GetTextureStreamingStats() : aurora::TextureStreamingStats{};
+    }
+
 } // namespace sky::editor

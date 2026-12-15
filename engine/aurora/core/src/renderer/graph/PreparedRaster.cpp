@@ -16,6 +16,10 @@
 
 namespace sky::aurora {
     namespace {
+        auto ExactKey(const RenderResourceKey &key)
+        {
+            return std::tuple{key.product, key.usageVariant, key.deviceEpoch, key.revision, key.residency};
+        }
         FrameError Invalid(const char *message)
         {
             return {FrameErrorCode::INVALID_ARGUMENT, message};
@@ -105,10 +109,16 @@ namespace sky::aurora {
                                                                            std::span<const PreparedMaterialTechniques> materials,
                                                                            std::span<const PreparedGraphBuffer>        inGraph)
     {
-        PreparedRasterIndex index;
-        for (const auto &pin : catalog.pins)
-            if (!pin || !pin->cpu || !index.pins.emplace(PreparedRasterIndex::Key(pin->cpu->resource), pin).second)
+        PreparedRasterIndex              index;
+        std::set<decltype(ExactKey({}))> exactPins;
+        for (const auto &pin : catalog.pins) {
+            if (!pin || !pin->cpu || !exactPins.insert(ExactKey(pin->cpu->resource)).second)
                 return Invalid("Invalid or duplicate pinned resource version");
+            const auto key = PreparedRasterIndex::Key(pin->cpu->resource);
+            if (const auto found = index.pins.find(key);
+                found == index.pins.end() || pin->cpu->resource.residency > found->second->cpu->resource.residency)
+                index.pins[key] = pin;
+        }
         for (const auto &mesh : meshes)
             if (!index.meshes.emplace(PreparedRasterIndex::Key(mesh.resource), &mesh).second)
                 return Invalid("Duplicate mesh layout version");
@@ -268,7 +278,11 @@ namespace sky::aurora {
             const auto &lod = mesh->lods[packet->lod];
             draw.indexed =
                 RasterIndexedDraw{{handle, lod.offset, lod.size}, lod.type, lod.sections.empty() ? lod.command : lod.sections[packet->subMesh]};
-            result.draws.push_back({std::move(draw), packet->world, material->parameters, packet->receiveShadow, packet->entity, {}, packet->subMesh});
+            auto parameters = material->parameters;
+            for (auto &image : parameters.images)
+                if (const auto found = index.pins.find(PreparedRasterIndex::Key(image.resource)); found != index.pins.end())
+                    image.resource = found->second->cpu->resource;
+            result.draws.push_back({std::move(draw), packet->world, std::move(parameters), packet->receiveShadow, packet->entity, {}, packet->subMesh});
             if (packet->skinning != UINT32_MAX)
                 result.draws.back().skinning = skinning[packet->skinning];
         }

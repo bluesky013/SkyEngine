@@ -140,7 +140,8 @@ namespace sky::aurora {
                                const ViewDesc                                       &view,
                                bool                                                  sceneGeometry,
                                const Matrix4                                        &rasterClip,
-                               const std::map<const RenderSkinningData *, uint32_t> &skinning)
+                               const std::map<const RenderSkinningData *, uint32_t> &skinning,
+                               uint32_t                                              meshLodBias)
         {
             context.Read<PreparedMesh>(view.scene).ForEach([&](RenderEntityId id, const PreparedMesh &data) {
                 if (!data.valid) {
@@ -164,7 +165,9 @@ namespace sky::aurora {
                                         object.world,
                                         {object.selectedMesh->resource, object.mesh.bindingRevision},
                                         {object.selectedMaterial->resource, object.material.bindingRevision}};
-                draw.lod           = static_cast<uint32_t>(std::upper_bound(lods.begin(), lods.end(), distance) - lods.begin());
+                const uint32_t baseLod = static_cast<uint32_t>(std::upper_bound(lods.begin(), lods.end(), distance) - lods.begin());
+                const uint32_t maxLod  = static_cast<uint32_t>(lods.size());
+                draw.lod               = std::min(baseLod + meshLodBias, maxLod);
                 draw.tags          = object.tags;
                 draw.subMesh       = object.subMesh;
                 draw.worldBounds   = object.worldBounds;
@@ -210,7 +213,7 @@ namespace sky::aurora {
 
         auto ResourceOrder(const RenderResourceKey &key)
         {
-            return std::tuple{key.product, key.usageVariant, key.deviceEpoch, key.revision};
+            return std::tuple{key.product, key.usageVariant, key.deviceEpoch, key.revision, key.residency};
         }
         auto EntityOrder(RenderEntityRef id)
         {
@@ -230,7 +233,8 @@ namespace sky::aurora {
                                                                                 size_t                      rowsPerChunk,
                                                                                 std::span<const SceneId>    paused,
                                                                                 std::span<const ViewportId> geometryOutputs,
-                                                                                std::span<const ViewportId> conservativeOutputs)
+                                                                                std::span<const ViewportId> conservativeOutputs,
+                                                                                uint32_t                    meshLodBias)
     {
         if (!resources || !rowsPerChunk || rowsPerChunk > 65536)
             return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Invalid scene preparation inputs or chunk size"};
@@ -347,12 +351,12 @@ namespace sky::aurora {
             work.push_back({WorkKind::EXTRACT_VIEW_LIGHTS, view.desc.scene, view.desc, clip, geometry, rasterClip});
         }
         program.work.kernel = [work = std::move(work), bindings = std::move(bindings),
-                               skinning = std::move(skinning)](const FrozenPrepareContext &context) {
+                               skinning = std::move(skinning), meshLodBias](const FrozenPrepareContext &context) {
             const auto &item = work[context.Id() - 1];
             switch (item.kind) {
             case WorkKind::PREPARE_MESHES: PrepareMeshes(context, item.scene, *bindings); break;
             case WorkKind::PREPARE_LIGHTS: PrepareLights(context, item.scene); break;
-            case WorkKind::EXTRACT_VIEW_MESHES: ExtractViewMeshes(context, *item.view, item.sceneGeometry, item.rasterClip, skinning); break;
+            case WorkKind::EXTRACT_VIEW_MESHES: ExtractViewMeshes(context, *item.view, item.sceneGeometry, item.rasterClip, skinning, meshLodBias); break;
             case WorkKind::EXTRACT_VIEW_LIGHTS: ExtractViewLights(context, *item.view, item.clip, item.sceneGeometry); break;
             }
         };

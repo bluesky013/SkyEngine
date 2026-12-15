@@ -119,6 +119,34 @@ namespace sky::aurora {
         return name;
     }
 
+    DeviceMemoryInfo D3D12Device::QueryMemoryInfo() const
+    {
+        DeviceMemoryInfo info{};
+        info.isUnifiedMemory = capability.isUMA;
+
+        ComPtr<IDXGIAdapter3> adapter3;
+        if (adapter && SUCCEEDED(adapter.As(&adapter3)) && adapter3) {
+            DXGI_QUERY_VIDEO_MEMORY_INFO memoryInfo = {};
+            if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &memoryInfo)) && memoryInfo.Budget > 0) {
+                info.valid          = true;
+                info.budgetBytes    = static_cast<uint64_t>(memoryInfo.Budget);
+                info.usageBytes     = std::min(static_cast<uint64_t>(memoryInfo.CurrentUsage), info.budgetBytes);
+                info.availableBytes = info.budgetBytes - info.usageBytes;
+                info.source         = MemoryBudgetSource::NATIVE_BUDGET;
+                return info;
+            }
+        }
+
+        const auto dedicated = static_cast<uint64_t>(adapterDesc.DedicatedVideoMemory);
+        if (dedicated > 0) {
+            info.valid          = true;
+            info.budgetBytes    = dedicated;
+            info.availableBytes = dedicated;
+            info.source         = MemoryBudgetSource::ADAPTER_MEMORY;
+        }
+        return info;
+    }
+
     void D3D12Device::WaitIdle() const
     {
         for (const auto &q : queues) {

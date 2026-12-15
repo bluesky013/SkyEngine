@@ -5396,7 +5396,7 @@ float4 FSMain(SceneVarying input) : SV_Target {
         RenderResourcePayload payload;
         payload.resource       = key;
         payload.format         = Name("linear-environment");
-        payload.metadata.image = RenderImageLayout{1, 1, 1, 1, RenderImageFormat::RGBA16_FLOAT};
+        payload.metadata.image = RenderImageLayout{1, 1, 1, 1, PixelFormat::RGBA16_SFLOAT};
         payload.bytes.resize(sizeof(color));
         std::memcpy(payload.bytes.data(), color.data(), sizeof(color));
         return payload;
@@ -5502,7 +5502,7 @@ TEST_P(RendererRuntimeFeatureTest, EnvironmentInputsUseNeutralDefaultsExactVersi
     const auto             pending = queue(inputs);
     Complete(pending);
     expect(pending, {44, 44, 44});
-    const RenderImageLayout imageLayout{2, 1, 2, 1, RenderImageFormat::RGBA16_FLOAT};
+    const RenderImageLayout imageLayout{2, 1, 2, 1, PixelFormat::RGBA16_SFLOAT};
     // Half-float constants: 4, 1 and 0.5 preserve radiance above the UNORM range.
     const auto red   = queue(inputs, {ResourceCpuReady{image(Key(1301), imageLayout, {0x4400, 0, 0, 0x3c00})}});
     inputs[0]        = Key(1301, 2);
@@ -5510,7 +5510,7 @@ TEST_P(RendererRuntimeFeatureTest, EnvironmentInputsUseNeutralDefaultsExactVersi
     Complete(green);
     expect(red, {228, 0, 0});
     expect(green, {0, 182, 0});
-    auto                          specular = image(Key(1303), {4, 2, 3, 1, RenderImageFormat::RGBA16_FLOAT}, {0, 0, 0, 0x3c00});
+    auto                          specular = image(Key(1303), {4, 2, 3, 1, PixelFormat::RGBA16_SFLOAT}, {0, 0, 0, 0x3c00});
     const std::array<uint16_t, 4> blue{0, 0, 0x4e40, 0x3c00}; // 25 in mip 1; base and final mip remain black.
     for (size_t texel = 8; texel < 10; ++texel)
         std::memcpy(specular.bytes.data() + texel * 8, blue.data(), 8);
@@ -5648,7 +5648,7 @@ TEST_P(RendererRuntimeFeatureTest, DynamicSkyProbesKeepViewsAndQueuedRevisionsIn
     RenderResourcePayload green;
     green.resource       = Key(1350);
     green.format         = Name("linear-environment");
-    green.metadata.image = RenderImageLayout{1, 1, 1, 1, RenderImageFormat::RGBA16_FLOAT};
+    green.metadata.image = RenderImageLayout{1, 1, 1, 1, PixelFormat::RGBA16_SFLOAT};
     const std::array<uint16_t, 4> texel{0, 0x3c00, 0, 0x3c00};
     green.bytes.resize(sizeof(texel));
     std::memcpy(green.bytes.data(), texel.data(), sizeof(texel));

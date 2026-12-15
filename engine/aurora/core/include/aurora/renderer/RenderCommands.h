@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <aurora/renderer/RenderResourceTypes.h>
 #include <aurora/renderer/RendererTypes.h>
+#include <aurora/renderer/streaming/TextureStreamingTypes.h>
 #include <aurora/resource/Skin.h>
 #include <cmath>
 #include <memory>
@@ -254,6 +255,7 @@ namespace sky::aurora {
         // Drop standalone ownership; queued frames and uploads retain their exact versions.
         std::vector<RenderResourceKey> releasedResources;
         std::vector<ViewportId>        readbacks; // Owned offscreen pixels are delivered after this frame's GPU completion.
+        std::optional<StreamingFrameInput> streaming; // Immutable main-thread snapshot consumed by the render thread.
 
         FramePacket()                               = default;
         FramePacket(FramePacket &&)                 = default;

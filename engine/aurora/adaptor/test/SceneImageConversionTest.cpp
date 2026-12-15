@@ -8,7 +8,14 @@
 #include <aurora/adaptor/components/StaticMeshComponent.h>
 #include <aurora/adaptor/renderer/RenderSceneBridge.h>
 #include <aurora/adaptor/renderer/SceneAssetSource.h>
+#include <aurora/renderer/streaming/TextureStreamingCvars.h>
+#include <aurora/cook/image/ImageAssetWriter.h>
+#include <aurora/cook/image/ImageBuildConfig.h>
+#include <aurora/cook/image/ImageCompressor.h>
 #include <aurora/pipeline/SceneMaterialContract.h>
+#include <aurora/renderer/streaming/TextureStreamingCvars.h>
+#include <core/console/CVar.h>
+#include <core/console/CommandRegistry.h>
 #include <aurora/shader/IShaderCompiler.h>
 #include <aurora/shader/ShaderCacheService.h>
 #include <aurora/shader/ShaderCompilerSlang.h>
@@ -74,7 +81,7 @@ TEST(SceneImageConversion, CompleteEnvironmentMipChainKeepsAllCookedBytes)
     const auto &payload = std::get<RenderResourcePayload>(converted);
     ASSERT_TRUE(payload.metadata.image);
     EXPECT_EQ(payload.metadata.image->mipLevels, 9u);
-    EXPECT_EQ(payload.metadata.image->format, RenderImageFormat::RGBA8_UNORM);
+    EXPECT_EQ(payload.metadata.image->format, PixelFormat::RGBA8_UNORM);
     EXPECT_EQ(payload.bytes, data.rawData);
     EXPECT_EQ(payload.bytes.size(), 174764u);
 }
@@ -98,7 +105,7 @@ TEST(SceneImageConversion, OwnsReorderedMipBytesAndRejectsInvalidRadianceOrSlice
     ASSERT_TRUE(std::holds_alternative<RenderResourcePayload>(result));
     const auto &payload = std::get<RenderResourcePayload>(result);
     EXPECT_EQ(payload.bytes, data.rawData);
-    EXPECT_EQ(payload.metadata.image->format, RenderImageFormat::RGBA16_FLOAT);
+    EXPECT_EQ(payload.metadata.image->format, PixelFormat::RGBA16_SFLOAT);
     const auto original = data;
     for (uint16_t invalid : {uint16_t{0x7c00}, uint16_t{0x7e00}, uint16_t{0xbc00}}) {
         std::memcpy(data.rawData.data(), &invalid, 2);
@@ -140,7 +147,7 @@ TEST(SceneImageConversion, MaterialColorAndLinearDataKeepDifferentNativeFormats)
     ASSERT_TRUE(std::holds_alternative<RenderResourcePayload>(color));
     const auto &payload = std::get<RenderResourcePayload>(color);
     ASSERT_TRUE(payload.metadata.image);
-    EXPECT_EQ(payload.metadata.image->format, RenderImageFormat::RGBA8_SRGB);
+    EXPECT_EQ(payload.metadata.image->format, PixelFormat::RGBA8_SRGB);
     EXPECT_EQ(payload.bytes, data.rawData);
     EXPECT_EQ(payload.resource.usageVariant, 3u);
     EXPECT_TRUE(std::holds_alternative<RendererError>(ConvertSceneImage(asset, {API::METAL, 9})));
@@ -148,7 +155,7 @@ TEST(SceneImageConversion, MaterialColorAndLinearDataKeepDifferentNativeFormats)
     data.format       = PixelFormat::RGBA8_UNORM;
     const auto linear = ConvertSceneImage(asset, {API::METAL, 9}, SceneImageUsage::MATERIAL);
     ASSERT_TRUE(std::holds_alternative<RenderResourcePayload>(linear));
-    EXPECT_EQ(std::get<RenderResourcePayload>(linear).metadata.image->format, RenderImageFormat::RGBA8_UNORM);
+    EXPECT_EQ(std::get<RenderResourcePayload>(linear).metadata.image->format, PixelFormat::RGBA8_UNORM);
     data.rawData[0] = 255;
     EXPECT_EQ(payload.bytes.front(), 128u);
 }
@@ -230,6 +237,23 @@ namespace {
             SetUuid(Uuid::Create());
             SetType(Name(AssetTraits<Material>::ASSET_TYPE.data()));
             status.store(Status::LOADED);
+        }
+    };
+    class LargeTextureAsset : public Asset<Texture> {
+    public:
+        LargeTextureAsset()
+        {
+            SetUuid(Uuid::Create());
+            SetType(Name(AssetTraits<Texture>::ASSET_TYPE.data()));
+            status.store(Status::LOADED);
+            auto &data     = Data();
+            data.width     = 1024;
+            data.height    = 1024;
+            data.mipLevels = 1;
+            data.format    = PixelFormat::RGBA8_UNORM;
+            data.dataSize  = 1024u * 1024u * 4u;
+            data.slices    = {{0, static_cast<uint32_t>(data.dataSize), 0}};
+            data.rawData.resize(data.dataSize, 64);
         }
     };
     class LoadedTextureAsset : public Asset<Texture> {
@@ -940,4 +964,157 @@ TEST_F(AsyncSceneMaterialSource, CacheEvictionPreservesReloadWatchForRetainedMat
     EXPECT_NE(current, first);
     EXPECT_NE(current->material.material->techniques.front().parameters.values.front().value.bytes, bytes);
     EXPECT_EQ(first->material.material->techniques.front().parameters.values.front().value.bytes, bytes);
+}
+
+TEST(SceneImageConversion, CompressedMaterialImagesUseBlockPitch)
+{
+    const auto check = [](PixelFormat format, uint32_t width, uint32_t height, uint32_t firstMipBytes) {
+        Asset<Texture> asset;
+        asset.SetUuid(Uuid::CreateWithSeed(715));
+        auto &data     = asset.Data();
+        data.format    = format;
+        data.width     = width;
+        data.height    = height;
+        data.mipLevels = 2;
+        data.slices    = {{0, firstMipBytes, 0}, {firstMipBytes, 16, 1}};
+        data.dataSize  = firstMipBytes + 16;
+        data.rawData.resize(data.dataSize, 0x5a);
+
+        const auto result = ConvertSceneImage(asset, {API::VULKAN, 9}, SceneImageUsage::MATERIAL);
+        ASSERT_TRUE(std::holds_alternative<RenderResourcePayload>(result));
+        const auto &payload = std::get<RenderResourcePayload>(result);
+        ASSERT_TRUE(payload.metadata.image);
+        EXPECT_EQ(payload.metadata.image->format, format);
+        EXPECT_EQ(payload.bytes, data.rawData);
+        const auto fallback = ConvertSceneImage(asset, {API::VULKAN, 9}, SceneImageUsage::MATERIAL,
+                                                SceneImageResidency{.level = ResidencyLevel::FALLBACK, .fallbackMip = 1});
+        ASSERT_TRUE(std::holds_alternative<RenderResourcePayload>(fallback));
+        const auto &fallbackPayload = std::get<RenderResourcePayload>(fallback);
+        ASSERT_TRUE(fallbackPayload.metadata.image);
+        EXPECT_EQ(fallbackPayload.resource.residency, ResidencyLevel::FALLBACK);
+        EXPECT_EQ(fallbackPayload.metadata.image->width, width / 2);
+        EXPECT_EQ(fallbackPayload.metadata.image->height, height / 2);
+        EXPECT_EQ(fallbackPayload.metadata.image->mipLevels, 1u);
+        EXPECT_EQ(fallbackPayload.bytes.size(), 16u);
+        EXPECT_TRUE(std::holds_alternative<RendererError>(ConvertSceneImage(asset, {API::VULKAN, 9})));
+    };
+
+    check(PixelFormat::BC7_UNORM_BLOCK, 8, 8, 64);
+    check(PixelFormat::ASTC_8x8_UNORM_BLOCK, 16, 16, 64);
+}
+
+
+TEST(SceneImageConversion, CookedCompressedProductFlowsThroughConversion)
+{
+    cook::ImageBuildConfig config;
+    config.encode = cook::ImageEncode::BC7;
+    config.srgb   = false;
+
+    auto image = cook::ImageObject::CreateImage2D(64, 64, PixelFormat::RGBA8_UNORM);
+    image->FillMip0();
+    auto compressed = cook::CompressedImage::CreateFromImageObject(image, cook::ResolveImageFormat(config));
+    cook::ImageCompressor::Payload payload;
+    payload.image      = image;
+    payload.compressed = compressed;
+    payload.config     = config;
+    payload.mip        = 0;
+    cook::ImageCompressor(payload).DoWork();
+
+    ImageAssetData cooked;
+    cook::WriteImageAsset(*compressed, ImageAssetType::TEXTURE_2D, cooked);
+    cooked.dataSize = cooked.rawData.size();
+    const auto fallback = ComputeImageFallback(cooked);
+    cooked.fallbackMip   = fallback.mipLevel;
+    cooked.fallbackBytes = fallback.bytes;
+
+    Asset<Texture> asset;
+    asset.SetUuid(Uuid::CreateWithSeed(716));
+    asset.Data() = cooked;
+    const auto result = ConvertSceneImage(asset, {API::VULKAN, 9}, SceneImageUsage::MATERIAL);
+    ASSERT_TRUE(std::holds_alternative<RenderResourcePayload>(result));
+    const auto &converted = std::get<RenderResourcePayload>(result);
+    ASSERT_TRUE(converted.metadata.image);
+    EXPECT_EQ(converted.metadata.image->format, PixelFormat::BC7_UNORM_BLOCK);
+    EXPECT_EQ(converted.bytes.size(), cooked.dataSize);
+    EXPECT_EQ(converted.resource.residency, ResidencyLevel::FULL);
+}
+
+
+TEST(SceneMaterialSource, DisablingStreamingRestoresEagerMaterialImages)
+{
+    InactiveMaterialCompiler compiler(true);
+    struct Registration {
+        IShaderCompiler *previous;
+        ~Registration()
+        {
+            ShaderCompilerFactory::Get().Register(previous);
+        }
+    } registration{ShaderCompilerFactory::Get().GetCompiler()};
+    ShaderCompilerFactory::Get().Register(&compiler);
+
+    auto material = std::make_shared<LoadedMaterialAsset>();
+    auto texture  = std::make_shared<LargeTextureAsset>();
+    MaterialTechniqueData technique;
+    technique.tag               = "opaque";
+    technique.program           = {{"fixture/Reload.slang", "VSMain"}, {"fixture/Reload.slang", "FSMain"}};
+    technique.aliases           = {{"color", "inactiveImage"}};
+    material->Data().techniques = {technique};
+    material->Data().properties = {{"color", MaterialPropertyType::TEXTURE2D, texture->GetUuid()}};
+
+    auto files = std::make_shared<ShaderFileSystem>();
+    files->AddVirtualFile("fixture/Reload.slang", "fixture");
+    files->AddVirtualFile("aurora/config/pipeline_variants.slang", R"(// @variant
+// @reserved 16
+// @source pipeline
+// @end
+)");
+    files->AddVirtualFile("fixture/Reload.slang.json", R"({"entries":["VSMain","FSMain"],"variants":[]})");
+    const auto loader = [material, texture](const Uuid &id) -> AssetPtr {
+        if (id == material->GetUuid())
+            return material;
+        if (id == texture->GetUuid())
+            return texture;
+        return {};
+    };
+    InitTextureStreamingCvars();
+    struct CvarGuard {
+        ~CvarGuard() { ShutdownTextureStreamingCvars(); }
+    } cvarGuard;
+    auto *enabled = CommandRegistry::Get()->FindCVar("r.TextureStreaming");
+    ASSERT_NE(enabled, nullptr);
+    struct Restore {
+        ICVar *cvar;
+        ~Restore() { cvar->ResetToDefault(); }
+    } restore{enabled};
+
+    ASSERT_TRUE(enabled->SetFromString("false"));
+    auto disabled = CreateTestSceneAssetSource(files, loader);
+    auto eager    = disabled->ResolveMesh(ScenePrimitiveId(ScenePrimitive::CUBE), material->GetUuid(), {API::VULKAN, 9});
+    ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMeshResources>>(eager));
+    const auto &eagerResources = *std::get<std::shared_ptr<const SceneMeshResources>>(eager);
+    const auto  eagerImage     = std::ranges::find_if(eagerResources.payloads, [](const auto &payload) { return payload && payload->metadata.image.has_value(); });
+    ASSERT_NE(eagerImage, eagerResources.payloads.end());
+    EXPECT_EQ((*eagerImage)->resource.residency, ResidencyLevel::FULL);
+    EXPECT_EQ((*eagerImage)->bytes.size(), texture->Data().dataSize);
+
+    ASSERT_TRUE(enabled->SetFromString("true"));
+    auto streamed = CreateTestSceneAssetSource(files, loader);
+    auto sync     = streamed->ResolveMesh(ScenePrimitiveId(ScenePrimitive::CUBE), material->GetUuid(), {API::VULKAN, 9});
+    ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMeshResources>>(sync));
+    const auto &streamedResources = *std::get<std::shared_ptr<const SceneMeshResources>>(sync);
+    const auto  streamedImage     = std::ranges::find_if(streamedResources.payloads, [](const auto &payload) { return payload && payload->metadata.image.has_value(); });
+    EXPECT_EQ(streamedImage, streamedResources.payloads.end());
+    bool linked = false;
+    for (const auto &payload : streamedResources.payloads)
+        if (payload && payload->material)
+            for (const auto &entry : payload->material->techniques)
+                for (const auto &image : entry.parameters.images)
+                    linked = linked || image.resource.product == texture->GetUuid();
+    EXPECT_TRUE(linked);
+
+    // Described streaming source reads while active, and uses weak ownership so unloading cleanly yields STALE_HANDLE.
+    const auto described = streamed->DescribeTexture(texture->GetUuid(), {API::VULKAN, 9});
+    ASSERT_TRUE(described.has_value());
+    const auto liveRead = described->read(ResidencyLevel::FULL, described->key.revision);
+    EXPECT_TRUE(std::holds_alternative<RenderResourcePayload>(liveRead));
 }

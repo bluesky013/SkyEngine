@@ -36,6 +36,7 @@ namespace sky::editor {
                                 const std::string &mode,
                                 const std::string &rhi,
                                 std::size_t        selectionCount,
-                                float              fps);
+                                float              fps,
+                                const std::string &streaming = {});
 
 } // namespace sky::editor

@@ -44,7 +44,12 @@ namespace {
         slice.offset = 0;
         slice.size   = 16;
         data.slices.push_back(slice);
-        data.dataSize = 16;
+        data.dataSize          = 16;
+        data.fallbackMip       = 1;
+        data.fallbackBytes     = 4;
+        data.streamingPriority = 192;
+        data.alwaysResident    = true;
+        data.mipBias           = -0.5F;
         return data;
     }
 
@@ -66,6 +71,11 @@ TEST(ImageAssetTest, RoundTrip2D)
     ASSERT_EQ(out.slices.size(), 1u);
     EXPECT_EQ(out.slices[0].size, 16u);
     EXPECT_EQ(out.dataSize, in.dataSize);
+    EXPECT_EQ(out.fallbackMip, in.fallbackMip);
+    EXPECT_EQ(out.fallbackBytes, in.fallbackBytes);
+    EXPECT_EQ(out.streamingPriority, in.streamingPriority);
+    EXPECT_EQ(out.alwaysResident, in.alwaysResident);
+    EXPECT_FLOAT_EQ(out.mipBias, in.mipBias);
     ASSERT_EQ(out.slices.size(), 1u);
     EXPECT_EQ(out.slices[0].offset, in.slices[0].offset);
 }
@@ -80,6 +90,11 @@ TEST(ImageAssetTest, RoundTrip2DArray)
     EXPECT_EQ(out.type, aurora::ImageAssetType::TEXTURE_2D_ARRAY);
     EXPECT_EQ(out.arrayLayers, 4u);
     EXPECT_EQ(out.dataSize, in.dataSize);
+    EXPECT_EQ(out.fallbackMip, in.fallbackMip);
+    EXPECT_EQ(out.fallbackBytes, in.fallbackBytes);
+    EXPECT_EQ(out.streamingPriority, in.streamingPriority);
+    EXPECT_EQ(out.alwaysResident, in.alwaysResident);
+    EXPECT_FLOAT_EQ(out.mipBias, in.mipBias);
     ASSERT_EQ(out.slices.size(), 1u);
     EXPECT_EQ(out.slices[0].offset, in.slices[0].offset);
 }
@@ -94,6 +109,11 @@ TEST(ImageAssetTest, RoundTrip3D)
     EXPECT_EQ(out.type, aurora::ImageAssetType::TEXTURE_3D);
     EXPECT_EQ(out.depth, 8u);
     EXPECT_EQ(out.dataSize, in.dataSize);
+    EXPECT_EQ(out.fallbackMip, in.fallbackMip);
+    EXPECT_EQ(out.fallbackBytes, in.fallbackBytes);
+    EXPECT_EQ(out.streamingPriority, in.streamingPriority);
+    EXPECT_EQ(out.alwaysResident, in.alwaysResident);
+    EXPECT_FLOAT_EQ(out.mipBias, in.mipBias);
     ASSERT_EQ(out.slices.size(), 1u);
     EXPECT_EQ(out.slices[0].offset, in.slices[0].offset);
 }
@@ -108,6 +128,11 @@ TEST(ImageAssetTest, RoundTripCube)
     EXPECT_EQ(out.type, aurora::ImageAssetType::TEXTURE_CUBE);
     EXPECT_EQ(out.arrayLayers, 6u);
     EXPECT_EQ(out.dataSize, in.dataSize);
+    EXPECT_EQ(out.fallbackMip, in.fallbackMip);
+    EXPECT_EQ(out.fallbackBytes, in.fallbackBytes);
+    EXPECT_EQ(out.streamingPriority, in.streamingPriority);
+    EXPECT_EQ(out.alwaysResident, in.alwaysResident);
+    EXPECT_FLOAT_EQ(out.mipBias, in.mipBias);
     ASSERT_EQ(out.slices.size(), 1u);
     EXPECT_EQ(out.slices[0].offset, in.slices[0].offset);
 }

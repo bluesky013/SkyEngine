@@ -777,7 +777,7 @@ namespace {
         const auto *oldMaterial = findPayload(*overridden, instance->GetUuid());
         ASSERT_TRUE(oldImage && oldMaterial && oldMaterial->material);
         ASSERT_TRUE(oldImage->metadata.image);
-        EXPECT_EQ(oldImage->metadata.image->format, RenderImageFormat::RGBA8_SRGB);
+        EXPECT_EQ(oldImage->metadata.image->format, PixelFormat::RGBA8_SRGB);
         const auto &parameters = oldMaterial->material->techniques.front().parameters;
         ASSERT_EQ(parameters.values.size(), 2u);
         ASSERT_EQ(parameters.images.size(), 1u);

@@ -48,6 +48,7 @@ namespace sky::aurora {
         // Prepare receives only cpu; native pins stay with the coordinator/submission.
         std::shared_ptr<const std::vector<ResolvedResourceBinding>> cpu;
         std::vector<std::shared_ptr<const ResourceVersionLease>>    pins;
+        std::vector<RenderResourceKey>                              externals; // selected external versions
     };
     struct ResourceCatalogInit {
         uint64_t deviceEpoch    = 0;

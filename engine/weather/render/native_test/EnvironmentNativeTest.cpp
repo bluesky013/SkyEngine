@@ -833,10 +833,10 @@ FragmentOut FSMain(VertexOut input) {
             RenderResourcePayload white;
             white.resource       = {Uuid::Create(), 1, 3, renderer->GetInfo().deviceEpoch};
             white.format         = Name("material-image");
-            white.metadata.image = {1, 1, 1, 1, RenderImageFormat::RGBA8_UNORM};
+            white.metadata.image = {1, 1, 1, 1, PixelFormat::RGBA8_UNORM};
             white.bytes          = {255, 255, 255, 255};
             if (precipitationAtlas) {
-                white.metadata.image = {16, 8, 1, 1, RenderImageFormat::RGBA8_UNORM};
+                white.metadata.image = {16, 8, 1, 1, PixelFormat::RGBA8_UNORM};
                 white.bytes.resize(16 * 8 * 4);
                 for (uint32_t y = 0; y < 8; ++y)
                     for (uint32_t x = 0; x < 16; ++x) {

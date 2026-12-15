@@ -13,8 +13,14 @@ namespace sky::aurora {
     };
     std::variant<RendererError, RenderResourcePayload> ConvertSceneMesh(const Asset<Mesh> &asset, RendererInfo info);
     enum class SceneMaterialCompilation { Synchronous, Asynchronous };
-    std::variant<RendererError, RenderResourcePayload>
-    ConvertSceneImage(const Asset<Texture> &asset, RendererInfo info, SceneImageUsage usage = SceneImageUsage::ENVIRONMENT);
+    struct SceneImageResidency {
+        ResidencyLevel level       = ResidencyLevel::FULL;
+        uint32_t       fallbackMip = 0;
+    };
+    std::variant<RendererError, RenderResourcePayload> ConvertSceneImage(const Asset<Texture> &asset,
+                                                                         RendererInfo          info,
+                                                                         SceneImageUsage       usage     = SceneImageUsage::ENVIRONMENT,
+                                                                         SceneImageResidency   residency = {});
 
     // The loader returns owned assets; resolution polls status without waiting on asset workers.
     // Sources are supplied by the host; an empty provider supports cooked-only or non-shader asset requests.

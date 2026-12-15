@@ -672,3 +672,39 @@ TEST_F(PreparedSceneTest, TemporalNativeOutputKeepsScreenCoverageUntilAcquire)
     EXPECT_EQ(temporal->views.back().draws.front().entity, (RenderEntityRef{a, {0, 1}}));
     EXPECT_TRUE(temporal->views.front().draws.empty());
 }
+
+TEST_F(PreparedSceneTest, MeshLodBiasShiftsSelectedLodAndClampsToCoarsest)
+{
+    Apply({Entity({a, {0, 1}}, 0.0f, 0.5f)});
+    // Three LOD thresholds -> 4 LOD levels (0, 1, 2, 3); at distance 0.5, base LOD is 0.
+    Ready(Request({a, {0, 1}}, ResourceBindingSlot::MESH), AABB{Vector3(-0.1f), Vector3(0.1f)}, {5.0f, 15.0f, 40.0f});
+    Ready(Request({a, {0, 1}}, ResourceBindingSlot::MATERIAL), {}, {});
+    auto scheduler = ScenePrepareScheduler::Create({1});
+
+    const auto runWithBias = [&](uint32_t bias) -> uint32_t {
+        auto resources = catalog->Freeze(store);
+        auto frame     = store.Freeze();
+        EXPECT_TRUE(frame);
+        auto built = BuildPreparedSceneProgram(*frame, resources.cpu, 16, {}, {}, {}, bias);
+        EXPECT_TRUE(std::holds_alternative<PreparedSceneProgram>(built));
+        auto program   = std::move(std::get<PreparedSceneProgram>(built));
+        auto submitted = scheduler.scheduler->Submit(*frame, program.work.systems, std::move(program.work.kernel), program.work.partitions,
+                                                     program.work.outputs);
+        EXPECT_TRUE(submitted.Accepted());
+        if (!submitted.Accepted()) {
+            return UINT32_MAX;
+        }
+        const auto &result = submitted.group->Wait();
+        EXPECT_TRUE(result.Succeeded());
+        auto collected = CollectPreparedScene(program, result);
+        EXPECT_TRUE(std::holds_alternative<std::shared_ptr<const PreparedFrame>>(collected));
+        const auto &draws = std::get<std::shared_ptr<const PreparedFrame>>(collected)->views[0].draws;
+        EXPECT_EQ(draws.size(), 1u);
+        return draws.empty() ? UINT32_MAX : draws.front().lod;
+    };
+
+    EXPECT_EQ(runWithBias(0u), 0u);
+    EXPECT_EQ(runWithBias(1u), 1u);
+    EXPECT_EQ(runWithBias(2u), 2u);
+    EXPECT_EQ(runWithBias(10u), 3u); // Clamped to coarsest available LOD.
+}

@@ -14,10 +14,12 @@
 
 #include <editor/sandbox/UiIconBuilder.h>
 
+#include <aurora/renderer/streaming/TextureStreamingTypes.h>
 #include <charconv>
 #include <core/cmdline/CmdParser.h>
 #include <core/file/FileUtil.h>
 #include <core/logger/Logger.h>
+#include <cstdio>
 #include <cstdlib>
 #include <editor/core/EditorCore.h>
 #include <editor/core/actor/EditorActorCreation.h>
@@ -53,6 +55,20 @@ static const char *TAG = "SandboxModule";
 namespace sky::editor {
 
     namespace {
+        std::string FormatTextureStreamingStatus(const aurora::TextureStreamingStats &stats)
+        {
+            if (!stats.residentCapBytes) {
+                return {};
+            }
+            char buffer[180] = {};
+            std::snprintf(buffer, sizeof(buffer), "tex %.1f/%.1f MiB  fb:%u full:%u  evict:%llu defer:%llu",
+                          static_cast<double>(stats.residentBytes) / (1024.0 * 1024.0),
+                          static_cast<double>(stats.residentCapBytes) / (1024.0 * 1024.0), stats.residentFallbackTextures,
+                          stats.residentFullTextures, static_cast<unsigned long long>(stats.evictions),
+                          static_cast<unsigned long long>(stats.deferrals));
+            return buffer;
+        }
+
         std::string DefaultProjectsDirectory()
         {
             std::string base = sky::Platform::Get() != nullptr ? sky::Platform::Get()->GetUserConfigPath() : std::string{};
@@ -1196,6 +1212,9 @@ namespace sky::editor {
                                                               worldDocument->AllowsDirectWorldEditing());
         renderer.SetWorld(displayWorld);
         renderer.Tick(delta);
+        if (!hubMode && shell.IsBuilt()) {
+            shell.SetStreamingStatus(FormatTextureStreamingStatus(renderer.GetTextureStreamingStats()));
+        }
         if (viewportController) {
             viewportController->ProcessPicking();
             const auto preparation = renderer.GetScenePreparationStatus();

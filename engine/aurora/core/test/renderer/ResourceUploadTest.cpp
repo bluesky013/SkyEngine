@@ -335,7 +335,7 @@ namespace {
                             copy.region.subRange     = {mip, layer, 1, AspectFlagBit::COLOR_BIT};
                             copy.region.imageExtent  = {std::max(1u, layout.width >> mip), std::max(1u, layout.height >> mip), 1};
                             EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy(copy)));
-                            offset += uint64_t(copy.region.imageExtent.width) * copy.region.imageExtent.height * RenderImageTexelBytes(layout.format);
+                            offset += GetImageSlicePitch(layout.format, copy.region.imageExtent.width, copy.region.imageExtent.height);
                         }
                     }
                 }
@@ -1176,7 +1176,7 @@ TEST_P(ImageUploads, ChunksCrossRowsMipsAndLayersAndPublishOnlyCompleteBytes)
 
 TEST_P(ImageUploads, HalfFloatChunksPreserveMipLayerBytesAndTexelPrefixes)
 {
-    const RenderImageLayout layout{7, 3, 3, 2, RenderImageFormat::RGBA16_FLOAT};
+    const RenderImageLayout layout{7, 3, 3, 2, PixelFormat::RGBA16_SFLOAT};
     const auto              request = std::get<ResourceRequest>(catalog->Request(store, Subscriber()));
     RenderResourcePayload   payload{Key(), Name("image-half"), std::vector<uint8_t>(*RenderImageByteSize(layout)), {}};
     payload.metadata.image = layout;
@@ -2723,4 +2723,35 @@ TEST_P(ImageUploads, ResolveWriteReceiptCannotPublishAnUploadedVersion)
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(uploader->Discard(batch.id)));
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
     EXPECT_EQ(Status(ticket).state, RenderResourceState::CPU_READY);
+}
+
+TEST_P(ImageUploads, CompressedImageUploadsPreserveBlockBytes)
+{
+    const RenderImageLayout layout{8, 8, 2, 1, PixelFormat::BC7_UNORM_BLOCK};
+    const auto              request = std::get<ResourceRequest>(catalog->Request(store, Subscriber()));
+    RenderResourcePayload   payload{Key(), Name("image-bc7"), std::vector<uint8_t>(*RenderImageByteSize(layout)), {}};
+    payload.metadata.image = layout;
+    for (size_t i = 0; i < payload.bytes.size(); ++i)
+        payload.bytes[i] = static_cast<uint8_t>(i * 17 + 3);
+    const auto expected = payload.bytes;
+    ASSERT_FALSE(catalog->Supply(request.ticket, payload));
+    ResetUploader({128, 128, 1, 4});
+
+    const auto        lease = Begin();
+    FrameGraphBuilder builder;
+    const auto        batch = Prepare(lease, builder, {request.ticket});
+    ASSERT_EQ(batch.admitted.size(), 1u);
+    const auto resolved = uploader->ResolveInGraph(batch.id, request.ticket, builder);
+    ASSERT_TRUE(std::holds_alternative<GraphImageHandle>(resolved));
+    auto readback = Readback(builder, resolved, true, layout);
+    auto graph    = Freeze(builder);
+    ASSERT_TRUE(graph);
+    auto recording = Record(lease, graph);
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(uploader->Submit(batch.id, recording)));
+    Complete();
+    const auto *mapped = readback->Map();
+    ASSERT_TRUE(mapped);
+    EXPECT_TRUE(std::equal(expected.begin(), expected.end(), mapped));
+    readback->UnMap();
+    EXPECT_EQ(Status(request.ticket).state, RenderResourceState::RESIDENT);
 }

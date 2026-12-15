@@ -32,6 +32,18 @@ TEST_F(DeviceTestVulkan, DeviceInfo)
     EXPECT_FALSE(info.empty());
 }
 
+TEST_F(DeviceTestVulkan, QueryMemoryInfo)
+{
+    auto *device = GetDevice();
+    ASSERT_NE(device, nullptr);
+    const auto info = device->QueryMemoryInfo();
+    if (info.valid) {
+        EXPECT_GT(info.budgetBytes, 0u);
+        EXPECT_LE(info.usageBytes, info.budgetBytes);
+        EXPECT_LE(info.availableBytes, info.budgetBytes);
+    }
+}
+
 TEST_F(DeviceTestVulkan, CreateFrameContext)
 {
     auto *device = GetDevice();
@@ -57,6 +69,18 @@ TEST_F(DeviceTestD3D12, DeviceInfo)
     ASSERT_NE(device, nullptr);
     const auto &info = device->GetDeviceInfo();
     EXPECT_FALSE(info.empty());
+}
+
+TEST_F(DeviceTestD3D12, QueryMemoryInfo)
+{
+    auto *device = GetDevice();
+    ASSERT_NE(device, nullptr);
+    const auto info = device->QueryMemoryInfo();
+    if (info.valid) {
+        EXPECT_GT(info.budgetBytes, 0u);
+        EXPECT_LE(info.usageBytes, info.budgetBytes);
+        EXPECT_LE(info.availableBytes, info.budgetBytes);
+    }
 }
 
 TEST_F(DeviceTestD3D12, CreateDirectFrameContext)
@@ -96,6 +120,18 @@ TEST_F(DeviceTestMetal, DeviceInfo)
     ASSERT_NE(device, nullptr);
     const auto &info = device->GetDeviceInfo();
     EXPECT_FALSE(info.empty());
+}
+
+TEST_F(DeviceTestMetal, QueryMemoryInfo)
+{
+    auto *device = GetDevice();
+    ASSERT_NE(device, nullptr);
+    const auto info = device->QueryMemoryInfo();
+    if (info.valid) {
+        EXPECT_GT(info.budgetBytes, 0u);
+        EXPECT_LE(info.usageBytes, info.budgetBytes);
+        EXPECT_LE(info.availableBytes, info.budgetBytes);
+    }
 }
 
 TEST_F(DeviceTestMetal, CreateFrameContext)

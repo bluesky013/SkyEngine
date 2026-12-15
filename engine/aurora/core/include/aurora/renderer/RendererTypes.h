@@ -8,6 +8,7 @@
 #include <core/math/Matrix4.h>
 #include <core/name/Name.h>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <string>
 #include <thread>
@@ -22,6 +23,8 @@ namespace sky::aurora {
     enum class RenderToneMapMode : uint32_t { REINHARD, ACES_FITTED, FILMIC_CALIBRATED, END };
     // Physical scene-linear RGB stores luminance divided by this value (cd/m^2).
     inline constexpr float PHYSICAL_LUMINANCE_SCALE = 10000.f;
+
+    class IStreamingReadScheduler;
 
     // Host-assigned IDs: reuse only after destroy acknowledgement with a new generation; retire on generation exhaustion.
     template <typename Tag>
@@ -97,6 +100,10 @@ namespace sky::aurora {
         bool                      gpuProfiling          = false;
         uint64_t                  transientPoolBytes    = 256ull * 1024 * 1024;
         TransientAliasingMode     transientAliasingMode = TransientAliasingMode::HEAP;
+        // Optional host-owned scheduler for texture streaming reads; null runs them inline (tests).
+        IStreamingReadScheduler                    *streamingScheduler  = nullptr;
+        // Optional host callback invoked when RHI device memory info is queried or refreshed.
+        std::function<void(const DeviceMemoryInfo &)> onMemoryInfoUpdated;
     };
 
     inline std::pair<uint32_t, uint32_t> ResolveDefaultRendererWorkers(uint32_t hardwareThreads = 0) noexcept
@@ -117,6 +124,7 @@ namespace sky::aurora {
         uint32_t              prepareWorkers        = 1;
         uint32_t              encodeWorkers         = 1;
         TransientAliasingMode transientAliasingMode = TransientAliasingMode::OBJECT;
+        DeviceMemoryInfo      memory;                               // queried at renderer creation; may be invalid
     };
 
     struct SceneDesc {

@@ -7,10 +7,13 @@
 
 #pragma once
 
+#include <aurora/renderer/RenderResourceTypes.h>
 #include <aurora/resource/Texture.h>
 #include <framework/asset/Asset.h>
 #include <framework/serialization/BinaryArchive.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <string_view>
 #include <utility>
@@ -35,7 +38,7 @@ namespace sky::aurora {
     };
 
     struct ImageAssetData {
-        static constexpr uint32_t CURRENT_VERSION = 2;
+        static constexpr uint32_t CURRENT_VERSION = 3;
 
         uint32_t                      version     = CURRENT_VERSION;
         PixelFormat                   format      = PixelFormat::UNDEFINED;
@@ -46,7 +49,12 @@ namespace sky::aurora {
         uint32_t                      mipLevels   = 1;
         uint32_t                      arrayLayers = 1;
         std::vector<ImageSliceHeader> slices;
-        uint64_t                      dataSize = 0; // total pixel bytes in the product bulk
+        uint64_t                      dataSize          = 0; // total pixel bytes in the product bulk
+        uint32_t                      fallbackMip       = 0; // first source mip of the rebased fallback tail; 0 = none
+        uint64_t                      fallbackBytes     = 0;
+        uint8_t                       streamingPriority = 128; // [0..255], 128 = default (weight 1.0)
+        bool                          alwaysResident    = false;
+        float                         mipBias           = 0.0F;
 
         // Build-side scratch (not serialized): pixels produced by the cook pipeline,
         // moved into the product bulk via AssetBase::AddBulk before Save.
@@ -73,6 +81,11 @@ namespace sky::aurora {
             }
 
             ar.SaveValue(dataSize);
+            ar.SaveValue(fallbackMip);
+            ar.SaveValue(fallbackBytes);
+            ar.SaveValue(streamingPriority);
+            ar.SaveValue(static_cast<uint8_t>(alwaysResident ? 1u : 0u));
+            ar.SaveValue(mipBias);
         }
 
         void Load(BinaryInputArchive &ar)
@@ -104,7 +117,8 @@ namespace sky::aurora {
             stream.seekg(0, std::ios::end);
             const auto end = stream.tellg();
             stream.seekg(begin);
-            if (!stream || begin < 0 || end < begin || uint64_t(end - begin) < uint64_t(sliceCount) * 5 * sizeof(uint32_t) + sizeof(uint64_t)) {
+            constexpr uint64_t kTrailingBytes = sizeof(uint64_t) + sizeof(uint32_t) + sizeof(uint64_t) + sizeof(uint8_t) + sizeof(uint8_t) + sizeof(float);
+            if (!stream || begin < 0 || end < begin || uint64_t(end - begin) < uint64_t(sliceCount) * 5 * sizeof(uint32_t) + kTrailingBytes) {
                 ar.Invalidate();
                 return;
             }
@@ -117,8 +131,18 @@ namespace sky::aurora {
                 ar.LoadValue(slice.depth);
             }
             ar.LoadValue(candidate.dataSize);
-            if (ar.IsValid())
-                *this = std::move(candidate);
+            ar.LoadValue(candidate.fallbackMip);
+            ar.LoadValue(candidate.fallbackBytes);
+            ar.LoadValue(candidate.streamingPriority);
+            uint8_t alwaysResidentByte = 0;
+            ar.LoadValue(alwaysResidentByte);
+            ar.LoadValue(candidate.mipBias);
+            if (!ar.IsValid() || alwaysResidentByte > 1u || !std::isfinite(candidate.mipBias)) {
+                ar.Invalidate();
+                return;
+            }
+            candidate.alwaysResident = alwaysResidentByte != 0u;
+            *this                    = std::move(candidate);
         }
 
         void clear()
@@ -131,11 +155,37 @@ namespace sky::aurora {
             mipLevels   = 1;
             arrayLayers = 1;
             slices.clear();
-            dataSize = 0;
+            dataSize          = 0;
+            fallbackMip       = 0;
+            fallbackBytes     = 0;
+            streamingPriority = 128;
+            alwaysResident    = false;
+            mipBias           = 0.0F;
             rawData.clear();
         }
     };
 
+    struct ImageAssetFallback {
+        uint32_t mipLevel = 0;
+        uint64_t bytes    = 0;
+    };
+
+    inline ImageAssetFallback ComputeImageFallback(const ImageAssetData &data)
+    {
+        if (data.type != ImageAssetType::TEXTURE_2D || data.arrayLayers != 1 || data.mipLevels <= 1 || data.dataSize < 16)
+            return {};
+        for (uint32_t k = 1; k < data.mipLevels; ++k) {
+            const uint32_t width  = std::max(1u, data.width >> k);
+            const uint32_t height = std::max(1u, data.height >> k);
+            if (width < 64 || height < 64)
+                break;
+            const RenderImageLayout layout{.width = width, .height = height, .mipLevels = data.mipLevels - k, .arrayLayers = 1, .format = data.format};
+            const auto              bytes = RenderImageByteSize(layout);
+            if (bytes && *bytes <= data.dataSize / 16)
+                return {k, *bytes};
+        }
+        return {};
+    }
 } // namespace sky::aurora
 
 namespace sky {

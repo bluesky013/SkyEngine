@@ -15,8 +15,8 @@ namespace sky::aurora {
         struct KeyLess {
             bool operator()(const RenderResourceKey &a, const RenderResourceKey &b) const noexcept
             {
-                return std::tie(a.product, a.usageVariant, a.deviceEpoch, a.revision) <
-                       std::tie(b.product, b.usageVariant, b.deviceEpoch, b.revision);
+                return std::tie(a.product, a.usageVariant, a.deviceEpoch, a.revision, a.residency) <
+                       std::tie(b.product, b.usageVariant, b.deviceEpoch, b.revision, b.residency);
             }
         };
         using SubscriberSlot = std::tuple<uint32_t, uint32_t, ResourceBindingSlot>;
@@ -116,7 +116,9 @@ namespace sky::aurora {
         std::shared_ptr<const ResourceVersionLease> Select(const RenderResourceKey &desired) const
         {
             const auto exact = entries.find(desired);
-            auto       it    = entries.upper_bound(desired);
+            auto       bound = desired;
+            bound.residency  = ResidencyLevel::FULL;
+            auto it          = entries.upper_bound(bound);
             while (it != entries.begin()) {
                 const auto &[key, entry] = *--it;
                 if (!Compatible(key, desired))
@@ -299,9 +301,7 @@ namespace sky::aurora {
         if (image) {
             const auto &layout = *entry->candidate->metadata.image;
             const auto &desc   = image->descriptor;
-            const auto  format = layout.format == RenderImageFormat::RGBA16_FLOAT ? PixelFormat::RGBA16_SFLOAT
-                                 : layout.format == RenderImageFormat::RGBA8_SRGB ? PixelFormat::RGBA8_SRGB
-                                                                                  : PixelFormat::RGBA8_UNORM;
+            const auto  format = layout.format;
             if (!image->image || !image->tracking || image->state != ImageLayout::GENERAL || desc.imageType != ImageType::IMAGE_2D ||
                 desc.extent.width != layout.width || desc.extent.height != layout.height || desc.extent.depth != 1 ||
                 desc.mipLevels != layout.mipLevels || desc.arrayLayers != layout.arrayLayers || desc.format != format ||
@@ -341,14 +341,17 @@ namespace sky::aurora {
                 result.pins.push_back(std::move(version));
         }
         for (const auto &key : external) {
-            const auto found = state->entries.find(key);
-            if (found == state->entries.end())
-                continue;
-            auto version = found->second.resident;
-            if (!version && includeCandidates && found->second.candidate && found->second.payload)
-                version = std::make_shared<const ResourceVersionLease>(ResourceVersionLease{found->second.candidate, {}});
-            if (version && pinned.insert(key).second)
-                result.pins.push_back(std::move(version));
+            auto version = state->Select(key);
+            if (!version && includeCandidates) {
+                const auto found = state->entries.find(key);
+                if (found != state->entries.end() && found->second.candidate && found->second.payload)
+                    version = std::make_shared<const ResourceVersionLease>(ResourceVersionLease{found->second.candidate, {}});
+            }
+            if (version) {
+                result.externals.push_back(version->cpu->resource);
+                if (pinned.insert(version->cpu->resource).second)
+                    result.pins.push_back(std::move(version));
+            }
         }
         result.cpu = std::move(cpu);
         return result;
@@ -370,6 +373,9 @@ namespace sky::aurora {
     {
         state->Refresh(store);
         std::set<RenderResourceKey, KeyLess> keep(external.begin(), external.end());
+        for (const auto &key : external)
+            if (auto version = state->Select(key))
+                keep.insert(version->cpu->resource);
         for (const auto &[slot, subscription] : state->subscriptions) {
             if (!subscription.active)
                 continue;

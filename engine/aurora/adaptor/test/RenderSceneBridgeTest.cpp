@@ -14,6 +14,7 @@
 #include <aurora/renderer/IRenderer.h>
 #include <aurora/renderer/ISkeletalPoseSource.h>
 #include <aurora/rhi/VertexSemantic.h>
+#include <chrono>
 #include <content/assets/WorldAsset.h>
 #include <content/assets/WorldSource.h>
 #include <core/math/Vector2.h>
@@ -30,6 +31,7 @@
 #include <rapidjson/stringbuffer.h>
 #include <rapidjson/writer.h>
 #include <sstream>
+#include <thread>
 #include <utility>
 
 using namespace sky;
@@ -42,9 +44,42 @@ namespace {
         {
             return pending ? SceneSkeletalResult{} : SceneSkeletalResult{skeletal};
         }
-        bool             pending       = false;
-        bool             staticOpaque  = false;
-        uint64_t         imageRevision = 1;
+        bool             pending          = false;
+        bool             staticOpaque     = false;
+        uint64_t         imageRevision    = 1;
+        bool             streaming        = false;
+        Uuid             streamingTexture = Uuid::CreateWithSeed(903);
+        uint64_t         LoadedRevision() const override
+        {
+            return 1;
+        }
+        std::optional<StreamingTextureSource> DescribeTexture(const Uuid &id, RendererInfo info) override
+        {
+            if (!streaming || id != streamingTexture) {
+                return {};
+            }
+            StreamingTextureSource result;
+            result.texture       = id;
+            result.key           = RenderResourceKey{id, 1, 3, info.deviceEpoch, ResidencyLevel::FULL};
+            result.width         = 4;
+            result.height        = 4;
+            result.mipLevels     = 2;
+            result.fallbackMip   = 1;
+            result.fullBytes     = 80;
+            result.fallbackBytes = 16;
+            result.read = [id, info](ResidencyLevel level, uint64_t revision) -> std::variant<RendererError, RenderResourcePayload> {
+                RenderResourcePayload payload;
+                payload.resource = RenderResourceKey{id, revision, 3, info.deviceEpoch, level};
+                payload.format   = Name("material-image");
+                payload.metadata.image =
+                    level == ResidencyLevel::FALLBACK
+                        ? RenderImageLayout{.width = 2, .height = 2, .mipLevels = 1, .arrayLayers = 1, .format = PixelFormat::RGBA8_UNORM}
+                        : RenderImageLayout{.width = 4, .height = 4, .mipLevels = 2, .arrayLayers = 1, .format = PixelFormat::RGBA8_UNORM};
+                payload.bytes.resize(level == ResidencyLevel::FALLBACK ? 16 : 80);
+                return payload;
+            };
+            return result;
+        }
         SceneImageResult ResolveImage(const Uuid &id, RendererInfo info, SceneImageUsage) override
         {
             if (pending)
@@ -60,7 +95,26 @@ namespace {
         {
             if (pending)
                 return {};
-            auto              data = std::make_shared<SceneMeshResources>();
+            auto data = std::make_shared<SceneMeshResources>();
+            if (streaming) {
+                const RenderResourceKey mesh{id, 1, 1, info.deviceEpoch};
+                const RenderResourceKey material{Uuid::CreateWithSeed(902), 1, 1, info.deviceEpoch};
+                data->parts.push_back({0, {mesh, 1}, {material, 1}});
+                data->payloads.push_back(std::make_shared<const RenderResourcePayload>(RenderResourcePayload{mesh, Name("mesh"), {1, 2, 3, 4}}));
+                auto materialPayload      = std::make_shared<RenderResourcePayload>();
+                materialPayload->resource = material;
+                materialPayload->format   = Name("material");
+                materialPayload->bytes    = {5, 6, 7, 8};
+                RenderMaterialData      materialData;
+                RenderMaterialTechnique technique;
+                technique.tag = Name("opaque");
+                technique.parameters.images.push_back(
+                    {Name("albedo"), RenderResourceKey{streamingTexture, 1, 3, info.deviceEpoch, ResidencyLevel::FULL}});
+                materialData.techniques.push_back(std::move(technique));
+                materialPayload->material = std::move(materialData);
+                data->payloads.push_back(std::move(materialPayload));
+                return std::shared_ptr<const SceneMeshResources>(data);
+            }
             RenderResourceKey mesh{id, 1, 1, info.deviceEpoch}, material{Uuid::CreateWithSeed(901), 1, 1, info.deviceEpoch};
             data->parts.push_back({0, {mesh, 1}, {material, 1}});
             if (staticOpaque)
@@ -99,6 +153,12 @@ namespace {
         {
             auto *actor = world->CreateActor();
             actor->AddComponent<StaticMeshComponent>()->SetMeshUuid(Uuid::CreateWithSeed(900));
+            return actor;
+        }
+        Actor *CameraActor()
+        {
+            auto *actor = world->CreateActor();
+            actor->AddComponent<CameraComponent>();
             return actor;
         }
     };
@@ -1511,4 +1571,117 @@ TEST_F(SceneBridgeTest, LodGroupComponentResolvesLevelZeroMeshAndEmitsIncrementa
     EXPECT_FLOAT_EQ(moved.front().world.v[14], 4.0f);
 
     std::filesystem::remove_all(root, error);
+}
+
+TEST_F(SceneBridgeTest, EmitsStreamingSnapshot)
+{
+    source->streaming = true;
+    CameraActor();
+    MeshActor();
+    bridge.SetWorld(world.Get());
+    const auto view = bridge.Camera(SCENE, {0, 1}, {640, 360});
+    ASSERT_TRUE(view.has_value());
+
+    const auto packet = Sync();
+    ASSERT_TRUE(packet.streaming.has_value());
+    const auto &input = *packet.streaming;
+    const auto  sourceInfo = std::ranges::find_if(input.sources, [&](const auto &value) {
+        return value.texture == source->streamingTexture;
+    });
+    ASSERT_NE(sourceInfo, input.sources.end());
+    EXPECT_EQ(sourceInfo->fallbackMip, 1u);
+    EXPECT_EQ(sourceInfo->fullBytes, 80u);
+    EXPECT_EQ(sourceInfo->fallbackBytes, 16u);
+
+    const auto candidate = std::ranges::find_if(input.candidates, [&](const auto &value) {
+        return value.key.product == source->streamingTexture;
+    });
+    ASSERT_NE(candidate, input.candidates.end());
+    EXPECT_EQ(candidate->fallbackMip, 1u);
+    EXPECT_EQ(candidate->fullBytes, 80u);
+    EXPECT_EQ(candidate->fallbackBytes, 16u);
+    EXPECT_FALSE(candidate->instances.empty());
+
+    // Frame 1 on a fresh revision signals resetSources = true; frame 2 sends incremental delta with resetSources = false.
+    EXPECT_TRUE(packet.streaming->resetSources);
+    const auto packet2 = Sync();
+    ASSERT_TRUE(packet2.streaming.has_value());
+    EXPECT_FALSE(packet2.streaming->resetSources);
+    EXPECT_TRUE(packet2.streaming->sources.empty());
+    EXPECT_FALSE(packet2.streaming->candidates.empty());
+
+    bridge.SetWorld(nullptr);
+    world.Reset(nullptr);
+    source.reset();
+}
+
+TEST_F(SceneBridgeTest, SkeletalMeshComponentParticipatesInTextureStreaming)
+{
+    source->streaming = true;
+    CameraActor();
+    auto                           *actor     = world->CreateActor();
+    auto                           *component = actor->AddComponent<SkeletalMeshComponent>();
+    const SkeletalMeshComponentData config{Uuid::Create(), Uuid::Create(), Uuid::Create()};
+    component->SetConfig(config);
+    auto ready                   = std::make_shared<SceneSkeletalResources>();
+    ready->geometry              = std::get<std::shared_ptr<const SceneMeshResources>>(source->ResolveMesh(config.mesh, {}, {API::VULKAN, 7}));
+    auto binding                 = std::make_shared<ResolvedSkinBinding>();
+    binding->key                 = {config.mesh, config.skin, config.skeleton, 1, 1, 1, 123, Uuid::Create(), Uuid::Create(), Uuid::Create()};
+    binding->targetBoneCount     = 1;
+    binding->slotToBone          = {0};
+    binding->inverseBindMatrices = {Matrix4::Identity()};
+    ready->binding               = binding;
+    ready->skeleton              = {config.skeleton, binding->key.skeletonGeneration, 1, 123};
+    ready->referenceModels       = {Matrix4::Identity()};
+    ready->slotBounds            = {{true, {{-1, -1, -1}, {1, 1, 1}}}};
+    source->skeletal             = ready;
+
+    bridge.SetWorld(world.Get());
+    ASSERT_TRUE(bridge.Camera(SCENE, {0, 1}, {640, 360}).has_value());
+
+    const auto packet = Sync();
+    ASSERT_TRUE(packet.streaming.has_value());
+    const auto candidate = std::ranges::find_if(packet.streaming->candidates, [&](const auto &value) {
+        return value.key.product == source->streamingTexture;
+    });
+    ASSERT_NE(candidate, packet.streaming->candidates.end());
+    EXPECT_FALSE(candidate->instances.empty());
+
+    bridge.SetWorld(nullptr);
+    world.Reset(nullptr);
+    source.reset();
+}
+
+TEST_F(SceneBridgeTest, StreamingTransformsLocalBoundsToWorldSpace)
+{
+    source->streaming = true;
+    CameraActor();
+    auto *actor = MeshActor();
+    bridge.SetWorld(world.Get());
+    const auto view = bridge.Camera(SCENE, {0, 1}, {640, 360});
+    ASSERT_TRUE(view.has_value());
+
+    const auto nearPacket = Sync();
+    ASSERT_TRUE(nearPacket.streaming.has_value());
+    const auto nearCand = std::ranges::find_if(nearPacket.streaming->candidates, [&](const auto &value) {
+        return value.key.product == source->streamingTexture;
+    });
+    ASSERT_NE(nearCand, nearPacket.streaming->candidates.end());
+    ASSERT_FALSE(nearCand->instances.empty());
+    const float nearWpp = nearCand->instances.front().worldUnitsPerPixel;
+
+    // Translate actor far from camera; world-transformed bounds must produce strictly larger worldUnitsPerPixel.
+    actor->GetComponent<TransformComponent>()->SetWorldTranslation({0.0f, 0.0f, -100.0f});
+    const auto farPacket = Sync();
+    ASSERT_TRUE(farPacket.streaming.has_value());
+    const auto farCand = std::ranges::find_if(farPacket.streaming->candidates, [&](const auto &value) {
+        return value.key.product == source->streamingTexture;
+    });
+    ASSERT_NE(farCand, farPacket.streaming->candidates.end());
+    ASSERT_FALSE(farCand->instances.empty());
+    EXPECT_GT(farCand->instances.front().worldUnitsPerPixel, nearWpp * 5.0f);
+
+    bridge.SetWorld(nullptr);
+    world.Reset(nullptr);
+    source.reset();
 }
