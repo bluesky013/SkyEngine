@@ -1375,13 +1375,11 @@ def prune_staged_bundles_to_closure(dest_products_dir, bundles, closure_path):
     products = closure.get('products')
     if not isinstance(products, list):
         return False
-    allowed_all = set()
     allowed_by_bundle = {name: set() for name in bundles}
     for entry in products:
         if not isinstance(entry, dict) or not isinstance(entry.get('uuid'), str):
             return False
         uid = entry['uuid'].upper()
-        allowed_all.add(uid)
         bundle = entry.get('bundle')
         if isinstance(bundle, str) and bundle in allowed_by_bundle:
             allowed_by_bundle[bundle].add(uid)

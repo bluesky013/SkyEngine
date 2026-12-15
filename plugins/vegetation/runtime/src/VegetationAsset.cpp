@@ -22,26 +22,6 @@ namespace sky::vegetation {
         constexpr uint64_t MIN_DENSITY_MAP_BYTES        = sizeof(float) * 4 + sizeof(uint32_t) * 3;
         constexpr uint64_t MIN_INSTANCE_BYTES           = sizeof(float) * 5 + sizeof(uint32_t) * 2;
 
-        bool RemainingBytes(BinaryInputArchive &archive, uint64_t &remaining)
-        {
-            auto &stream = archive.GetStream().GetStream();
-            if (!archive.IsValid() || !stream) {
-                return false;
-            }
-            const auto position = stream.tellg();
-            if (position < 0) {
-                return false;
-            }
-            stream.seekg(0, std::ios::end);
-            const auto end = stream.tellg();
-            stream.seekg(position);
-            if (!stream || end < position) {
-                return false;
-            }
-            remaining = static_cast<uint64_t>(end - position);
-            return true;
-        }
-
         void SaveRaw(BinaryOutputArchive &archive, const std::vector<uint8_t> &data)
         {
             const auto size = static_cast<uint32_t>(data.size());
@@ -55,8 +35,8 @@ namespace sky::vegetation {
         {
             uint32_t size = 0;
             archive.LoadValue(size);
-            uint64_t remaining = 0;
-            if (!archive.IsValid() || size > MAX_VEGETATION_PAYLOAD_BYTES - payloadBytes || !RemainingBytes(archive, remaining) || size > remaining) {
+            const uint64_t remaining = archive.GetRemainingBytes();
+            if (!archive.IsValid() || size > MAX_VEGETATION_PAYLOAD_BYTES - payloadBytes || size > remaining) {
                 return false;
             }
             data.resize(size);
@@ -71,8 +51,8 @@ namespace sky::vegetation {
         {
             uint32_t len = 0;
             archive.LoadValue(len);
-            uint64_t remaining = 0;
-            if (!archive.IsValid() || len > maxLen || !RemainingBytes(archive, remaining) || len > remaining) {
+            const uint64_t remaining = archive.GetRemainingBytes();
+            if (!archive.IsValid() || len > maxLen || len > remaining) {
                 return false;
             }
             out.resize(len);
@@ -163,9 +143,8 @@ namespace sky::vegetation {
 
         uint32_t biomeCount = 0;
         archive.LoadValue(biomeCount);
-        uint64_t remaining = 0;
-        if (!archive.IsValid() || biomeCount > MAX_VEGETATION_BIOMES || !RemainingBytes(archive, remaining) ||
-            biomeCount > remaining / MIN_BIOME_BYTES) {
+        const uint64_t biomeRemaining = archive.GetRemainingBytes();
+        if (!archive.IsValid() || biomeCount > MAX_VEGETATION_BIOMES || biomeCount > biomeRemaining / MIN_BIOME_BYTES) {
             archive.Invalidate();
             return;
         }
@@ -182,8 +161,8 @@ namespace sky::vegetation {
 
             uint32_t speciesCount = 0;
             archive.LoadValue(speciesCount);
-            if (!archive.IsValid() || speciesCount > MAX_VEGETATION_SPECIES || !RemainingBytes(archive, remaining) ||
-                speciesCount > remaining / MIN_SPECIES_BYTES) {
+            const uint64_t speciesRemaining = archive.GetRemainingBytes();
+            if (!archive.IsValid() || speciesCount > MAX_VEGETATION_SPECIES || speciesCount > speciesRemaining / MIN_SPECIES_BYTES) {
                 archive.Invalidate();
                 return;
             }
@@ -208,8 +187,8 @@ namespace sky::vegetation {
 
         uint32_t mapCount = 0;
         archive.LoadValue(mapCount);
-        if (!archive.IsValid() || mapCount > MAX_VEGETATION_DENSITY_MAPS || !RemainingBytes(archive, remaining) ||
-            mapCount > remaining / MIN_DENSITY_MAP_BYTES) {
+        const uint64_t mapRemaining = archive.GetRemainingBytes();
+        if (!archive.IsValid() || mapCount > MAX_VEGETATION_DENSITY_MAPS || mapCount > mapRemaining / MIN_DENSITY_MAP_BYTES) {
             archive.Invalidate();
             return;
         }
@@ -228,8 +207,8 @@ namespace sky::vegetation {
 
         uint32_t instanceCount = 0;
         archive.LoadValue(instanceCount);
-        if (!archive.IsValid() || instanceCount > MAX_VEGETATION_INSTANCES || !RemainingBytes(archive, remaining) ||
-            instanceCount > remaining / MIN_INSTANCE_BYTES) {
+        const uint64_t instanceRemaining = archive.GetRemainingBytes();
+        if (!archive.IsValid() || instanceCount > MAX_VEGETATION_INSTANCES || instanceCount > instanceRemaining / MIN_INSTANCE_BYTES) {
             archive.Invalidate();
             return;
         }

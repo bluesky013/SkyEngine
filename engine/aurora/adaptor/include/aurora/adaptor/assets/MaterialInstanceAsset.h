@@ -101,9 +101,8 @@ namespace sky::aurora {
             ar.LoadValue(candidate.material);
             uint32_t valueCount = 0;
             ar.LoadValue(valueCount);
-            uint64_t remaining = 0;
-            if (!ar.IsValid() || valueCount > 4096 || !detail::RemainingArchiveBytes(ar, remaining) ||
-                valueCount > remaining / (sizeof(uint32_t) * 2)) {
+            const uint64_t valueRemaining = ar.GetRemainingBytes();
+            if (!ar.IsValid() || valueCount > 4096 || valueCount > valueRemaining / (sizeof(uint32_t) * 2)) {
                 ar.Invalidate();
                 return;
             }
@@ -116,8 +115,8 @@ namespace sky::aurora {
             }
             uint32_t textureCount = 0;
             ar.LoadValue(textureCount);
-            if (!ar.IsValid() || textureCount > 4096 || !detail::RemainingArchiveBytes(ar, remaining) ||
-                textureCount > remaining / (sizeof(uint32_t) + sizeof(Uuid::data))) {
+            const uint64_t textureRemaining = ar.GetRemainingBytes();
+            if (!ar.IsValid() || textureCount > 4096 || textureCount > textureRemaining / (sizeof(uint32_t) + sizeof(Uuid::data))) {
                 ar.Invalidate();
                 return;
             }

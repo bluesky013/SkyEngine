@@ -16,26 +16,6 @@ namespace sky::aurora {
     namespace {
         constexpr uint32_t MAX_LOD_LEVELS      = 64;
         constexpr uint64_t MIN_LOD_LEVEL_BYTES = sizeof(float) + sizeof(uint32_t);
-
-        bool RemainingBytes(BinaryInputArchive &ar, uint64_t &remaining)
-        {
-            auto &stream = ar.GetStream().GetStream();
-            if (!ar.IsValid() || !stream) {
-                return false;
-            }
-            const auto pos = stream.tellg();
-            if (pos < 0) {
-                return false;
-            }
-            stream.seekg(0, std::ios::end);
-            const auto end = stream.tellg();
-            stream.seekg(pos);
-            if (!stream || end < pos) {
-                return false;
-            }
-            remaining = static_cast<uint64_t>(end - pos);
-            return true;
-        }
     } // namespace
 
     void LodGroupAssetData::Save(BinaryOutputArchive &ar) const
@@ -62,10 +42,10 @@ namespace sky::aurora {
             return;
         }
 
-        uint32_t count     = 0;
-        uint64_t remaining = 0;
+        uint32_t count = 0;
         ar.LoadValue(count);
-        if (!ar.IsValid() || count > MAX_LOD_LEVELS || !RemainingBytes(ar, remaining) || count > remaining / MIN_LOD_LEVEL_BYTES) {
+        const uint64_t remaining = ar.GetRemainingBytes();
+        if (!ar.IsValid() || count > MAX_LOD_LEVELS || count > remaining / MIN_LOD_LEVEL_BYTES) {
             ar.Invalidate();
             return;
         }
@@ -78,7 +58,8 @@ namespace sky::aurora {
             }
             uint32_t meshLen = 0;
             ar.LoadValue(meshLen);
-            if (!ar.IsValid() || meshLen > 256 || !RemainingBytes(ar, remaining) || meshLen > remaining) {
+            const uint64_t meshRemaining = ar.GetRemainingBytes();
+            if (!ar.IsValid() || meshLen > 256 || meshLen > meshRemaining) {
                 ar.Invalidate();
                 return;
             }

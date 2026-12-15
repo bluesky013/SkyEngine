@@ -4,6 +4,7 @@ file(GLOB_RECURSE SRC_FILES src/*)
 file(GLOB_RECURSE INC_FILES include/*)
 
 file(GLOB_RECURSE UNIX_ASYNC_SRC platform/unix/async/*)
+file(GLOB_RECURSE UNIX_FILE_SRC platform/unix/file/*)
 
 if (${CMAKE_SYSTEM_NAME} STREQUAL "Windows")
     file(GLOB_RECURSE CORE_PLATFORM_SRC
@@ -11,20 +12,22 @@ if (${CMAKE_SYSTEM_NAME} STREQUAL "Windows")
 elseif(${CMAKE_SYSTEM_NAME} STREQUAL "Darwin")
     file(GLOB_RECURSE CORE_PLATFORM_SRC
         platform/macos/*)
+    list(APPEND CORE_PLATFORM_SRC ${UNIX_FILE_SRC})
 elseif(${CMAKE_SYSTEM_NAME} STREQUAL "iOS")
     # iOS reuses the macOS mach-based async primitives (Semaphore/Thread).
     file(GLOB_RECURSE CORE_PLATFORM_SRC
         platform/macos/*)
+    list(APPEND CORE_PLATFORM_SRC ${UNIX_FILE_SRC})
 elseif(${CMAKE_SYSTEM_NAME} STREQUAL "Android")
     file(GLOB_RECURSE CORE_PLATFORM_SRC
         platform/android/*)
-    list(APPEND CORE_PLATFORM_SRC ${UNIX_ASYNC_SRC})
+    list(APPEND CORE_PLATFORM_SRC ${UNIX_ASYNC_SRC} ${UNIX_FILE_SRC})
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     file(GLOB_RECURSE CORE_PLATFORM_SRC
         platform/unix/*)
 elseif(CMAKE_SYSTEM_NAME STREQUAL "OHOS")
     file(GLOB_RECURSE CORE_PLATFORM_SRC platform/ohos/*)
-    list(APPEND CORE_PLATFORM_SRC ${UNIX_ASYNC_SRC})
+    list(APPEND CORE_PLATFORM_SRC ${UNIX_ASYNC_SRC} ${UNIX_FILE_SRC})
 endif ()
 
 if (NOT CMAKE_SYSTEM_NAME STREQUAL "OHOS")

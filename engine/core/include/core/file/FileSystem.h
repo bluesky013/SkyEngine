@@ -162,15 +162,15 @@ namespace sky {
         std::string GetPath() const override;
 
     private:
-        bool EnsureReadHandle() const;
+        struct PlatformHandle;
 
-        FilePath           filePath;
-        mutable std::mutex handleMutex;
-#if defined(_WIN32)
-        mutable void *readHandle = nullptr;
-#else
-        mutable int readFd = -1;
-#endif
+        bool           EnsureReadHandle() const;
+        bool           QueryHandleSize(uint64_t &outSize) const;
+        FileReadResult ReadRangeFromHandle(uint64_t offset, uint64_t size, uint8_t *out) const;
+
+        FilePath                                filePath;
+        mutable std::mutex                      handleMutex;
+        mutable std::unique_ptr<PlatformHandle> platformHandle;
     };
 
     class IFileSystem : public RefObject {

@@ -211,9 +211,14 @@ namespace sky {
         // Fast path: hardlink into a temporary sibling only when both roots exist on the native filesystem.
         const std::filesystem::path srcFull((workspaceFs->GetPath() / srcRelPath).FullPath().GetStr());
         const std::filesystem::path destRoot(destBundleFs->GetPath().FullPath().GetStr());
+        const std::filesystem::path destFull((destBundleFs->GetPath() / destRelPath).FullPath().GetStr());
         const std::filesystem::path tmpFull((destBundleFs->GetPath() / tmpRel).FullPath().GetStr());
         std::error_code             ec;
-        if (!srcFull.empty() && !destRoot.empty() && !tmpFull.empty() && std::filesystem::is_directory(destRoot, ec) && !ec) {
+        if (!srcFull.empty() && !destRoot.empty() && !destFull.empty() && !tmpFull.empty() && std::filesystem::is_directory(destRoot, ec) && !ec) {
+            std::error_code eqEc;
+            if (std::filesystem::equivalent(srcFull, destFull, eqEc) && !eqEc) {
+                return true;
+            }
             const auto parent = tmpFull.parent_path();
             if (!parent.empty()) {
                 std::filesystem::create_directories(parent, ec);
@@ -222,6 +227,10 @@ namespace sky {
                 std::filesystem::create_hard_link(srcFull, tmpFull, ec);
                 if (!ec) {
                     if (destBundleFs->ReplaceFileAtomic(tmpRel, destRelPath)) {
+                        // POSIX rename() is a no-op if tmp and dest resolve to the same inode; remove any leftover tmp.
+                        if (destBundleFs->FileExist(tmpRel)) {
+                            destBundleFs->RemoveFile(tmpRel);
+                        }
                         return true;
                     }
                     destBundleFs->RemoveFile(tmpRel);

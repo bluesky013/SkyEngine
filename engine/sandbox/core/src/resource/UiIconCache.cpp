@@ -8,7 +8,6 @@
 #include <core/hash/Sha256.h>
 #include <core/util/Uuid.h>
 
-#include <cstdio>
 #include <filesystem>
 #include <span>
 

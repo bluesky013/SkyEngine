@@ -37,26 +37,6 @@ namespace sky::aurora {
             ar.SaveValue(s.reference);
         }
 
-        inline bool RemainingArchiveBytes(BinaryInputArchive &ar, uint64_t &remaining)
-        {
-            auto &stream = ar.GetStream().GetStream();
-            if (!ar.IsValid() || !stream) {
-                return false;
-            }
-            const auto pos = stream.tellg();
-            if (pos < 0) {
-                return false;
-            }
-            stream.seekg(0, std::ios::end);
-            const auto end = stream.tellg();
-            stream.seekg(pos);
-            if (!stream || end < pos) {
-                return false;
-            }
-            remaining = static_cast<uint64_t>(end - pos);
-            return true;
-        }
-
         inline void LoadStencilState(BinaryInputArchive &ar, StencilState &s)
         {
             uint32_t failOp      = 0;
@@ -377,8 +357,8 @@ namespace sky::aurora {
             }
             uint32_t count = 0;
             ar.LoadValue(count);
-            uint64_t remaining = 0;
-            if (!ar.IsValid() || count > 1024 || !detail::RemainingArchiveBytes(ar, remaining) || count > remaining / sizeof(uint32_t)) {
+            const uint64_t remaining = ar.GetRemainingBytes();
+            if (!ar.IsValid() || count > 1024 || count > remaining / sizeof(uint32_t)) {
                 ar.Invalidate();
                 return;
             }
@@ -403,7 +383,8 @@ namespace sky::aurora {
                 return;
             }
             ar.LoadValue(count);
-            if (!ar.IsValid() || count > 1024 || !detail::RemainingArchiveBytes(ar, remaining) || count > remaining / (sizeof(uint32_t) * 2)) {
+            const uint64_t aliasRemaining = ar.GetRemainingBytes();
+            if (!ar.IsValid() || count > 1024 || count > aliasRemaining / (sizeof(uint32_t) * 2)) {
                 ar.Invalidate();
                 return;
             }
@@ -476,9 +457,8 @@ namespace sky::aurora {
             candidate.version = CURRENT_VERSION;
             uint32_t techniqueCount = 0;
             ar.LoadValue(techniqueCount);
-            uint64_t remaining = 0;
-            if (!ar.IsValid() || techniqueCount > 32 || !detail::RemainingArchiveBytes(ar, remaining) ||
-                techniqueCount > remaining / sizeof(uint32_t)) {
+            const uint64_t techRemaining = ar.GetRemainingBytes();
+            if (!ar.IsValid() || techniqueCount > 32 || techniqueCount > techRemaining / sizeof(uint32_t)) {
                 ar.Invalidate();
                 return;
             }
@@ -491,8 +471,8 @@ namespace sky::aurora {
             }
             uint32_t propertyCount = 0;
             ar.LoadValue(propertyCount);
-            if (!ar.IsValid() || propertyCount > 4096 || !detail::RemainingArchiveBytes(ar, remaining) ||
-                propertyCount > remaining / (sizeof(uint32_t) * 2)) {
+            const uint64_t propRemaining = ar.GetRemainingBytes();
+            if (!ar.IsValid() || propertyCount > 4096 || propertyCount > propRemaining / (sizeof(uint32_t) * 2)) {
                 ar.Invalidate();
                 return;
             }

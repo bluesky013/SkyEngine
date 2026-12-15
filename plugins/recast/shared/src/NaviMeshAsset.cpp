@@ -22,23 +22,6 @@ namespace sky::ai {
 
         using TileIdentity = std::tuple<int32_t, int32_t, uint32_t>;
 
-        bool RemainingBytes(BinaryInputArchive &archive, uint64_t &remaining)
-        {
-            auto &stream = archive.GetStream().GetStream();
-            if (!archive.IsValid() || !stream)
-                return false;
-            const auto position = stream.tellg();
-            if (position < 0)
-                return false;
-            stream.seekg(0, std::ios::end);
-            const auto end = stream.tellg();
-            stream.seekg(position);
-            if (!stream || end < position)
-                return false;
-            remaining = static_cast<uint64_t>(end - position);
-            return true;
-        }
-
         bool ValidMode(NaviMeshExportMode mode)
         {
             return static_cast<uint32_t>(mode) < static_cast<uint32_t>(NaviMeshExportMode::END);
@@ -86,8 +69,8 @@ namespace sky::ai {
         {
             uint32_t size = 0;
             archive.LoadValue(size);
-            uint64_t remaining = 0;
-            if (size > MAX_ASSET_PAYLOAD_BYTES - payloadBytes || !RemainingBytes(archive, remaining) || reservedBytes > remaining ||
+            const uint64_t remaining = archive.GetRemainingBytes();
+            if (!archive.IsValid() || size > MAX_ASSET_PAYLOAD_BYTES - payloadBytes || reservedBytes > remaining ||
                 size > remaining - reservedBytes)
                 return false;
             data.resize(size);
@@ -164,8 +147,8 @@ namespace sky::ai {
 
         uint32_t tileCount = 0;
         archive.LoadValue(tileCount);
-        uint64_t remaining = 0;
-        if (tileCount > MAX_ASSET_TILES || !RemainingBytes(archive, remaining) || remaining < sizeof(uint32_t) ||
+        const uint64_t remaining = archive.GetRemainingBytes();
+        if (!archive.IsValid() || tileCount > MAX_ASSET_TILES || remaining < sizeof(uint32_t) ||
             tileCount > (remaining - sizeof(uint32_t)) / MIN_TILE_BYTES) {
             fail();
             return;
