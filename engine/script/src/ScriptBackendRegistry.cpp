@@ -37,6 +37,7 @@ namespace {
             return false;
         }
         backends.emplace(key, backend);
+        generation.fetch_add(1, std::memory_order_acq_rel);
         return true;
     }
 
@@ -47,7 +48,9 @@ namespace {
         }
         const std::string key = NormalizeLower(languageId);
         std::unique_lock<std::shared_mutex> lock(registryMutex);
-        backends.erase(key);
+        if (backends.erase(key) > 0) {
+            generation.fetch_add(1, std::memory_order_acq_rel);
+        }
     }
 
     IScriptBackend *ScriptBackendRegistry::Find(std::string_view languageId) const
@@ -99,10 +102,16 @@ namespace {
         return ids;
     }
 
+    uint64_t ScriptBackendRegistry::GetGeneration() const
+    {
+        return generation.load(std::memory_order_acquire);
+    }
+
     void ScriptBackendRegistry::Clear()
     {
         std::unique_lock<std::shared_mutex> lock(registryMutex);
         backends.clear();
+        generation.fetch_add(1, std::memory_order_acq_rel);
     }
 
 } // namespace sky::script

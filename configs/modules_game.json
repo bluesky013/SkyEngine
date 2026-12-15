@@ -133,6 +133,16 @@
       "optionalDependencies": [
         "AudioModule"
       ]
+    },
+    {
+      "name": "Script.Metadata",
+      "dependencies": []
+    },
+    {
+      "name": "Script.World",
+      "dependencies": [
+        "Script.Metadata"
+      ]
     }
   ]
 }

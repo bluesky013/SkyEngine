@@ -267,6 +267,28 @@
       "dependencies": [
         "Audio.Metadata"
       ]
+    },
+    {
+      "name": "McpModule",
+      "buildOption": "SKY_BUILD_MCP",
+      "dependencies": []
+    },
+    {
+      "name": "McpEditorModule",
+      "buildOption": "SKY_BUILD_MCP",
+      "dependencies": [
+        "McpModule"
+      ]
+    },
+    {
+      "name": "Script.Metadata",
+      "dependencies": []
+    },
+    {
+      "name": "Script.World",
+      "dependencies": [
+        "Script.Metadata"
+      ]
     }
   ]
 }

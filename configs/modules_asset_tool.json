@@ -118,6 +118,10 @@
       "dependencies": []
     },
     {
+      "name": "Script.Metadata",
+      "dependencies": []
+    },
+    {
       "name": "SkyUsd.Metadata",
       "dependencies": [],
       "buildOption": "SKY_BUILD_USD"

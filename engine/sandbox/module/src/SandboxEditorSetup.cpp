@@ -415,6 +415,37 @@ namespace sky::editor {
         }
 
         logService.Install();
+
+        EditorHostServices hostServices;
+        hostServices.playSession   = &playSession;
+        hostServices.logService    = &logService;
+        hostServices.profilerModel = &profilerModel;
+        hostServices.cameraResolver = [this](std::string_view) -> EditorCamera * {
+            return viewportController ? &viewportController->camera : nullptr;
+        };
+        hostServices.saveWorld = [this](std::string &outError) -> bool {
+            if (!worldDocument) {
+                outError = "no active scene document";
+                return false;
+            }
+            if (!worldDocument->SaveActiveLayer()) {
+                outError = worldDocument->GetLastError();
+                return false;
+            }
+            RefreshDocumentInfo();
+            return true;
+        };
+        hostServices.captureViewport = [this](std::string_view, uint32_t maxWidth, EditorViewportCaptureDone done) -> bool {
+            if (!initialized || !done) {
+                return false;
+            }
+            pendingHostCaptures.push_back(PendingHostCapture{maxWidth, std::move(done)});
+            renderer.RequestSceneReadback();
+            return true;
+        };
+        EditorHostServiceRegistry::Get()->BindServices(std::move(hostServices));
+        EditorHostServiceRegistry::Get()->SetProjectRoot(project.Dir());
+
         LOG_I(TAG, "editor mode: project '%s'", project.name.c_str());
         return true;
     }

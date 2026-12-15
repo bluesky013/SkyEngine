@@ -19,6 +19,10 @@ namespace sky::script {
         if (context == nullptr) {
             return;
         }
+        context->Register<ScriptPropertyOverride>("ScriptPropertyOverride")
+            .Member<&ScriptPropertyOverride::name>("name")
+            .Member<&ScriptPropertyOverride::valueJson>("valueJson");
+
         context->Register<ScriptComponentData>("ScriptComponentData")
             .Member<&ScriptComponentData::languageId>("languageId")
             .Property(CommonPropertyKey::CATEGORY, Any(std::string("Script")))
@@ -43,7 +47,11 @@ namespace sky::script {
             .Member<&ScriptComponentData::tickInEditor>("tickInEditor")
             .Property(CommonPropertyKey::CATEGORY, Any(std::string("Script")))
             .Property(CommonPropertyKey::LABEL, Any(std::string("Tick In Editor")))
-            .Property(CommonPropertyKey::ORDER, Any(5));
+            .Property(CommonPropertyKey::ORDER, Any(5))
+            .Member<&ScriptComponentData::propertyOverrides>("propertyOverrides")
+            .Property(CommonPropertyKey::CATEGORY, Any(std::string("Script")))
+            .Property(CommonPropertyKey::LABEL, Any(std::string("Property Overrides")))
+            .Property(CommonPropertyKey::ORDER, Any(6));
 
         context->Register<ScriptComponent>("ScriptComponent");
         ComponentFactory::Get()->RegisterComponent<ScriptComponent>(

@@ -62,6 +62,32 @@ extern "C" {
         // Releases UTF-8 strings returned inside SkyScriptValueC::payload.utf8.
         void (*FreeString)(const char *utf8);
         const char *(*GetLastError)();
+
+        // Sequence container operations (appended cleanly; callers verify structSize).
+        SkyScriptResultCode (*SequenceLength)(SkyScriptObjectHandle handle, uint64_t *outLength);
+        SkyScriptResultCode (*SequenceGet)(SkyScriptObjectHandle handle, uint64_t index, SkyScriptValueC *outValue);
+        SkyScriptResultCode (*SequenceSet)(SkyScriptObjectHandle handle, uint64_t index, const SkyScriptValueC *value);
+        SkyScriptResultCode (*SequenceAppend)(SkyScriptObjectHandle handle, const SkyScriptValueC *value);
+        SkyScriptResultCode (*SequenceClear)(SkyScriptObjectHandle handle);
+
+        // Handle-validated World/Actor/Component operations (UUID strings avoid raw pointer lifetime coupling).
+        SkyScriptResultCode (*WorldFindActorByName)(const char  *worldRuntimeIdUtf8,
+                                                    const char  *actorNameUtf8,
+                                                    const char **outActorUuidUtf8);
+        SkyScriptResultCode (*ActorHasComponent)(const char *worldRuntimeIdUtf8,
+                                                 const char *actorUuidUtf8,
+                                                 const char *componentTypeUtf8,
+                                                 uint32_t   *outHasComponent);
+        SkyScriptResultCode (*ComponentGetProperty)(const char      *worldRuntimeIdUtf8,
+                                                    const char      *actorUuidUtf8,
+                                                    const char      *componentTypeUtf8,
+                                                    const char      *fieldPathUtf8,
+                                                    SkyScriptValueC *outValue);
+        SkyScriptResultCode (*ComponentSetProperty)(const char            *worldRuntimeIdUtf8,
+                                                    const char            *actorUuidUtf8,
+                                                    const char            *componentTypeUtf8,
+                                                    const char            *fieldPathUtf8,
+                                                    const SkyScriptValueC *value);
     } SkyScriptHostApiV1;
 
 } // extern "C"
@@ -70,7 +96,7 @@ namespace sky::script {
 
     constexpr uint32_t SCRIPT_HOST_ABI_VERSION_1 = 1;
 
-    // Returns the process-stable C ABI dispatch table for managed (C# Mono) and native (Rust/WASM) backends.
+    // Returns the process-unique C ABI dispatch table shared across DLLs via Environment.
     const SkyScriptHostApiV1 *GetScriptHostApiV1();
 
 } // namespace sky::script

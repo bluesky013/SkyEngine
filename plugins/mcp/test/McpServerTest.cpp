@@ -7,31 +7,16 @@
 #include <core/console/CVar.h>
 #include <framework/serialization/SerializationContext.h>
 #include <mcp/McpRegistry.h>
+#include <mcp_ipc/McpIpc.h>
 #include <mcp_server/McpServer.h>
 #include <rapidjson/document.h>
 #include <script/IScriptBackend.h>
 #include <script/ScriptBackendRegistry.h>
 
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
-#include <sys/socket.h>
-#include <sys/un.h>
-#include <unistd.h>
-#endif
-
 #include <atomic>
 #include <chrono>
 #include <cstdint>
-#include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -95,7 +80,7 @@ namespace {
     class DummyEvalBackend final : public IScriptBackend {
     public:
         DummyEvalBackend()
-            : runtime(ScriptBackendDesc{"mockpy", "MockPy", ScriptExecutionModel::INTERPRETED, ScriptCapabilities::EVAL_STRING, {".mpy"}})
+            : runtime(ScriptBackendDesc{"mocklang", "MockLang", ScriptExecutionModel::INTERPRETED, ScriptCapabilities::EVAL_STRING, {".ml"}})
         {
         }
 
@@ -112,130 +97,16 @@ namespace {
         DummyEvalRuntime runtime;
     };
 
-    class TestIpcClient {
-    public:
-        ~TestIpcClient()
-        {
-            Close();
-        }
-
-        bool Connect(const std::string &endpoint)
-        {
-#ifdef _WIN32
-            for (int attempt = 0; attempt < 50; ++attempt) {
-                pipe = CreateFileA(endpoint.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
-                if (pipe != INVALID_HANDLE_VALUE) {
-                    return true;
-                }
-                if (GetLastError() == ERROR_PIPE_BUSY) {
-                    WaitNamedPipeA(endpoint.c_str(), 100);
-                } else {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-                }
-            }
-            return false;
-#else
-            sock = socket(AF_UNIX, SOCK_STREAM, 0);
-            if (sock < 0) {
-                return false;
-            }
-            sockaddr_un addr{};
-            addr.sun_family = AF_UNIX;
-            std::memcpy(addr.sun_path, endpoint.data(), endpoint.size() + 1);
-            for (int attempt = 0; attempt < 50; ++attempt) {
-                if (connect(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0) {
-                    return true;
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            }
-            close(sock);
-            sock = -1;
-            return false;
-#endif
-        }
-
-        void Close()
-        {
-#ifdef _WIN32
-            if (pipe != INVALID_HANDLE_VALUE) {
-                CloseHandle(pipe);
-                pipe = INVALID_HANDLE_VALUE;
-            }
-#else
-            if (sock >= 0) {
-                close(sock);
-                sock = -1;
-            }
-#endif
-        }
-
-        bool SendLine(std::string_view line)
-        {
-            std::string framed(line);
-            framed.push_back('\n');
-            size_t sent = 0;
-            while (sent < framed.size()) {
-#ifdef _WIN32
-                DWORD written = 0;
-                if (WriteFile(pipe, framed.data() + sent, static_cast<DWORD>(framed.size() - sent), &written, nullptr) == 0 ||
-                    written == 0) {
-                    return false;
-                }
-                sent += written;
-#else
-                const ssize_t n = write(sock, framed.data() + sent, framed.size() - sent);
-                if (n <= 0) {
-                    return false;
-                }
-                sent += static_cast<size_t>(n);
-#endif
-            }
-            return true;
-        }
-
-        bool ReadLine(std::string &outLine)
-        {
-            outLine.clear();
-            while (true) {
-                const size_t nl = readBuf.find('\n');
-                if (nl != std::string::npos) {
-                    outLine = readBuf.substr(0, nl);
-                    if (!outLine.empty() && outLine.back() == '\r') {
-                        outLine.pop_back();
-                    }
-                    readBuf.erase(0, nl + 1);
-                    return true;
-                }
-                char chunk[4096];
-#ifdef _WIN32
-                DWORD got = 0;
-                if (ReadFile(pipe, chunk, sizeof(chunk), &got, nullptr) == 0 || got == 0) {
-                    return false;
-                }
-                readBuf.append(chunk, got);
-#else
-                const ssize_t got = read(sock, chunk, sizeof(chunk));
-                if (got <= 0) {
-                    return false;
-                }
-                readBuf.append(chunk, static_cast<size_t>(got));
-#endif
-            }
-        }
-
-    private:
-#ifdef _WIN32
-        HANDLE pipe = INVALID_HANDLE_VALUE;
-#else
-        int sock = -1;
-#endif
-        std::string readBuf;
-    };
-
     bool ParseJson(const std::string &line, rapidjson::Document &doc)
     {
         doc.Parse(line.c_str(), line.size());
         return !doc.HasParseError() && doc.IsObject();
+    }
+
+    std::string MakeAuthRequest(uint64_t id, const std::string &token)
+    {
+        return std::string(R"({"jsonrpc":"2.0","id":)") + std::to_string(id) +
+               R"(,"method":"sky/auth","params":{"protocolVersion":1,"token":")" + token + R"(","clientName":"McpServerTest"}})";
     }
 
     class McpServerTestEnvironment final : public ::testing::Environment {
@@ -256,9 +127,11 @@ TEST(McpServerTest, EndpointAuthTierOversizeAndCoreProviderRoundTrips)
 {
     CVar<int> testCvar("mcp.test_counter", 12, "Test counter for MCP");
 
-    const auto tempRoot = std::filesystem::temp_directory_path() / "sky_mcp_test_ep";
+    const auto      tempRoot  = std::filesystem::temp_directory_path() / "sky_mcp_test_ep";
+    const auto      tempRoot2 = std::filesystem::temp_directory_path() / "sky_mcp_test_ep2";
     std::error_code ec;
     std::filesystem::remove_all(tempRoot, ec);
+    std::filesystem::remove_all(tempRoot2, ec);
 
     McpServerConfig cfg;
     cfg.projectRoot       = tempRoot.string();
@@ -270,20 +143,22 @@ TEST(McpServerTest, EndpointAuthTierOversizeAndCoreProviderRoundTrips)
     ASSERT_TRUE(server.Start(cfg));
     ASSERT_TRUE(std::filesystem::exists(server.GetEndpointFilePath()));
 
-    // Verify endpoint discovery file contents match active server state.
-    {
-        std::ifstream epFile(server.GetEndpointFilePath(), std::ios::binary);
-        ASSERT_TRUE(epFile.is_open());
-        const std::string   epText((std::istreambuf_iterator<char>(epFile)), std::istreambuf_iterator<char>());
-        rapidjson::Document epDoc;
-        ASSERT_TRUE(ParseJson(epText, epDoc));
-        EXPECT_EQ(epDoc["protocolVersion"].GetUint(), 1u);
-        EXPECT_STREQ(epDoc["endpoint"].GetString(), server.GetEndpointAddress().c_str());
-        EXPECT_STREQ(epDoc["token"].GetString(), server.GetBearerToken().c_str());
-        EXPECT_STREQ(epDoc["maxTier"].GetString(), "EDITOR_SAFE");
-    }
+    // Verify endpoint discovery file round-trips through McpIpc loader.
+    McpEndpointInfo epInfo;
+    ASSERT_TRUE(LoadMcpEndpointFile(server.GetEndpointFilePath(), epInfo, true));
+    EXPECT_EQ(epInfo.protocolVersion, MCP_IPC_PROTOCOL_VERSION);
+    EXPECT_EQ(epInfo.endpoint, server.GetEndpointAddress());
+    EXPECT_EQ(epInfo.token, server.GetBearerToken());
+    EXPECT_EQ(epInfo.maxTier, "EDITOR_SAFE");
 
-    // Background main-thread pump simulator.
+    // Switching project root via McpRegistry migrates endpoint discovery file atomically.
+    const std::string firstEpFile = server.GetEndpointFilePath();
+    ASSERT_TRUE(McpRegistry::Get()->NotifyProjectRootChanged(tempRoot2.string()));
+    EXPECT_FALSE(std::filesystem::exists(firstEpFile));
+    ASSERT_TRUE(std::filesystem::exists(server.GetEndpointFilePath()));
+    ASSERT_TRUE(LoadMcpEndpointFile(server.GetEndpointFilePath(), epInfo, true));
+    EXPECT_EQ(epInfo.endpoint, server.GetEndpointAddress());
+
     std::atomic<bool> stopPump{false};
     std::thread       pumpThread([&]() {
         while (!stopPump.load(std::memory_order_acquire)) {
@@ -292,99 +167,113 @@ TEST(McpServerTest, EndpointAuthTierOversizeAndCoreProviderRoundTrips)
         }
     });
 
-    TestIpcClient client;
-    ASSERT_TRUE(client.Connect(server.GetEndpointAddress()));
+    auto client = CreatePlatformMcpClient();
+    ASSERT_NE(client, nullptr);
+    ASSERT_TRUE(client->Connect(server.GetEndpointAddress(), 2000));
 
     std::string         respLine;
     rapidjson::Document resp;
 
     // 1. Pre-auth request rejected with UNAUTHORIZED.
-    ASSERT_TRUE(client.SendLine(R"({"id":1,"type":"ping"})"));
-    ASSERT_TRUE(client.ReadLine(respLine));
+    ASSERT_TRUE(client->SendLine(R"({"jsonrpc":"2.0","id":1,"method":"ping","params":{}})"));
+    ASSERT_TRUE(client->ReadLine(respLine, 2000));
     ASSERT_TRUE(ParseJson(respLine, resp));
-    EXPECT_FALSE(resp["ok"].GetBool());
-    EXPECT_STREQ(resp["error"]["code"].GetString(), "UNAUTHORIZED");
+    ASSERT_TRUE(resp.HasMember("error"));
+    EXPECT_STREQ(resp["error"]["data"]["code"].GetString(), "UNAUTHORIZED");
 
     // 2. Wrong bearer token rejected with UNAUTHORIZED.
-    ASSERT_TRUE(client.SendLine(R"({"id":2,"type":"hello","protocolVersion":1,"token":"deadbeef"})"));
-    ASSERT_TRUE(client.ReadLine(respLine));
+    ASSERT_TRUE(client->SendLine(MakeAuthRequest(2, "deadbeef")));
+    ASSERT_TRUE(client->ReadLine(respLine, 2000));
     ASSERT_TRUE(ParseJson(respLine, resp));
-    EXPECT_FALSE(resp["ok"].GetBool());
-    EXPECT_STREQ(resp["error"]["code"].GetString(), "UNAUTHORIZED");
+    ASSERT_TRUE(resp.HasMember("error"));
+    EXPECT_STREQ(resp["error"]["data"]["code"].GetString(), "UNAUTHORIZED");
 
     // 3. Valid bearer token authenticates cleanly.
-    const std::string helloValid =
-        std::string("{\"id\":3,\"type\":\"hello\",\"protocolVersion\":1,\"token\":\"") + server.GetBearerToken() + "\"}";
-    ASSERT_TRUE(client.SendLine(helloValid));
-    ASSERT_TRUE(client.ReadLine(respLine));
+    ASSERT_TRUE(client->SendLine(MakeAuthRequest(3, server.GetBearerToken())));
+    ASSERT_TRUE(client->ReadLine(respLine, 2000));
     ASSERT_TRUE(ParseJson(respLine, resp));
-    EXPECT_TRUE(resp["ok"].GetBool());
-    EXPECT_STREQ(resp["type"].GetString(), "hello_ack");
-    EXPECT_STREQ(resp["maxTier"].GetString(), "EDITOR_SAFE");
+    ASSERT_TRUE(resp.HasMember("result"));
+    EXPECT_STREQ(resp["result"]["maxTier"].GetString(), "EDITOR_SAFE");
 
     // 4. Oversized payload rejected on IO thread with INVALID_REQUEST.
     const std::string oversized(cfg.maxPayloadBytes + 64, 'a');
-    ASSERT_TRUE(client.SendLine(oversized));
-    ASSERT_TRUE(client.ReadLine(respLine));
+    ASSERT_TRUE(client->SendLine(oversized));
+    ASSERT_TRUE(client->ReadLine(respLine, 2000));
     ASSERT_TRUE(ParseJson(respLine, resp));
-    EXPECT_FALSE(resp["ok"].GetBool());
-    EXPECT_STREQ(resp["error"]["code"].GetString(), "INVALID_REQUEST");
+    ASSERT_TRUE(resp.HasMember("error"));
+    EXPECT_STREQ(resp["error"]["data"]["code"].GetString(), "INVALID_REQUEST");
 
     // 5. Tier 3 script_eval rejected at EDITOR_SAFE with FORBIDDEN_TIER.
-    ASSERT_TRUE(client.SendLine(
-        R"({"id":4,"type":"tools/call","name":"script_eval","arguments":{"language":"mockpy","source":"x=1"}})"));
-    ASSERT_TRUE(client.ReadLine(respLine));
+    ASSERT_TRUE(client->SendLine(
+        R"({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"script_eval","arguments":{"language":"mocklang","source":"x=1"}}})"));
+    ASSERT_TRUE(client->ReadLine(respLine, 2000));
     ASSERT_TRUE(ParseJson(respLine, resp));
-    EXPECT_FALSE(resp["ok"].GetBool());
-    EXPECT_STREQ(resp["error"]["code"].GetString(), "FORBIDDEN_TIER");
+    ASSERT_TRUE(resp.HasMember("error"));
+    EXPECT_STREQ(resp["error"]["data"]["code"].GetString(), "FORBIDDEN_TIER");
 
-    // 6. Tier 0 reflection_describe succeeds on main thread.
-    ASSERT_TRUE(client.SendLine(
-        R"({"id":5,"type":"tools/call","name":"reflection_describe","arguments":{"typeName":"McpServerSampleStruct"}})"));
-    ASSERT_TRUE(client.ReadLine(respLine));
+    // 6. Tier 0 reflection_describe succeeds with MCP content blocks + structuredContent.
+    ASSERT_TRUE(client->SendLine(
+        R"({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"reflection_describe","arguments":{"typeName":"McpServerSampleStruct"}}})"));
+    ASSERT_TRUE(client->ReadLine(respLine, 2000));
     ASSERT_TRUE(ParseJson(respLine, resp));
-    ASSERT_TRUE(resp["ok"].GetBool());
-    EXPECT_STREQ(resp["result"]["data"]["name"].GetString(), "McpServerSampleStruct");
-    EXPECT_STREQ(resp["result"]["data"]["schema"]["properties"]["level"]["type"].GetString(), "integer");
+    ASSERT_TRUE(resp.HasMember("result"));
+    EXPECT_FALSE(resp["result"]["isError"].GetBool());
+    ASSERT_TRUE(resp["result"].HasMember("structuredContent"));
+    EXPECT_STREQ(resp["result"]["structuredContent"]["name"].GetString(), "McpServerSampleStruct");
+    EXPECT_STREQ(resp["result"]["structuredContent"]["schema"]["properties"]["level"]["type"].GetString(), "integer");
 
     // 7. Tier 0 cvar_get and resources/read template succeed.
-    ASSERT_TRUE(client.SendLine(R"({"id":6,"type":"tools/call","name":"cvar_get","arguments":{"name":"mcp.test_counter"}})"));
-    ASSERT_TRUE(client.ReadLine(respLine));
+    ASSERT_TRUE(client->SendLine(
+        R"({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"cvar_get","arguments":{"name":"mcp.test_counter"}}})"));
+    ASSERT_TRUE(client->ReadLine(respLine, 2000));
     ASSERT_TRUE(ParseJson(respLine, resp));
-    ASSERT_TRUE(resp["ok"].GetBool());
-    EXPECT_STREQ(resp["result"]["data"]["value"].GetString(), "12");
+    ASSERT_TRUE(resp.HasMember("result"));
+    EXPECT_STREQ(resp["result"]["structuredContent"]["value"].GetString(), "12");
 
-    ASSERT_TRUE(client.SendLine(R"({"id":7,"type":"resources/read","uri":"sky://reflection/type/McpServerSampleStruct"})"));
-    ASSERT_TRUE(client.ReadLine(respLine));
+    ASSERT_TRUE(client->SendLine(
+        R"({"jsonrpc":"2.0","id":7,"method":"resources/read","params":{"uri":"sky://reflection/type/McpServerSampleStruct"}})"));
+    ASSERT_TRUE(client->ReadLine(respLine, 2000));
     ASSERT_TRUE(ParseJson(respLine, resp));
-    ASSERT_TRUE(resp["ok"].GetBool());
-    EXPECT_STREQ(resp["result"]["uri"].GetString(), "sky://reflection/type/McpServerSampleStruct");
+    ASSERT_TRUE(resp.HasMember("result"));
+    ASSERT_TRUE(resp["result"]["contents"].IsArray());
+    ASSERT_EQ(resp["result"]["contents"].Size(), 1u);
+    EXPECT_STREQ(resp["result"]["contents"][0]["uri"].GetString(), "sky://reflection/type/McpServerSampleStruct");
 
-    // 8. Notification push reaches authenticated client.
-    server.NotifyResourceUpdated("sky://world/hierarchy");
-    ASSERT_TRUE(client.ReadLine(respLine));
+    // 8. Notification push via McpRegistry reaches authenticated client as MCP JSON-RPC notification.
+    McpRegistry::Get()->NotifyResourceUpdated("sky://world/hierarchy");
+    ASSERT_TRUE(client->ReadLine(respLine, 2000));
     ASSERT_TRUE(ParseJson(respLine, resp));
-    EXPECT_STREQ(resp["type"].GetString(), "notification");
-    EXPECT_STREQ(resp["method"].GetString(), "resources/updated");
+    EXPECT_STREQ(resp["method"].GetString(), "notifications/resources/updated");
     EXPECT_STREQ(resp["params"]["uri"].GetString(), "sky://world/hierarchy");
 
     stopPump.store(true, std::memory_order_release);
     pumpThread.join();
-    client.Close();
+    client->Close();
 
     const std::string epPath = server.GetEndpointFilePath();
     server.Shutdown();
     EXPECT_FALSE(std::filesystem::exists(epPath));
     std::filesystem::remove_all(tempRoot, ec);
+    std::filesystem::remove_all(tempRoot2, ec);
 }
 
-TEST(McpServerTest, Tier3ScriptEvalAndConsoleExecWorkWhenOptedIn)
+TEST(McpServerTest, Tier3ScriptEvalAutoSelectsBackendAndImageContentBlocksSerialize)
 {
     CVar<int>        execCvar("mcp.exec_value", 5, "Exec target CVar");
     DummyEvalBackend mockBackend;
     auto            &scriptReg = ScriptBackendRegistry::Get();
-    scriptReg.Unregister("mockpy");
-    ASSERT_TRUE(scriptReg.Register("mockpy", &mockBackend));
+    scriptReg.Unregister("mocklang");
+    ASSERT_TRUE(scriptReg.Register("mocklang", &mockBackend));
+
+    auto *reg = McpRegistry::Get();
+    ASSERT_NE(reg, nullptr);
+    McpToolDesc imgDesc;
+    imgDesc.name         = "test_image_tool";
+    imgDesc.description  = "Returns an image content block";
+    imgDesc.requiredTier = McpPermissionTier::READ_ONLY;
+    ASSERT_TRUE(reg->RegisterTool("test.image", imgDesc, [](const McpToolInvocation &, McpContinuation done) {
+        done(McpToolResult::OkImage("iVBORw0KGgo=", "image/png", R"({"width":16,"height":16})"));
+    }));
 
     McpServerConfig cfg;
     cfg.maxPermissionTier = McpPermissionTier::SCRIPT_EXEC;
@@ -400,43 +289,55 @@ TEST(McpServerTest, Tier3ScriptEvalAndConsoleExecWorkWhenOptedIn)
         }
     });
 
-    TestIpcClient client;
-    ASSERT_TRUE(client.Connect(server.GetEndpointAddress()));
+    auto client = CreatePlatformMcpClient();
+    ASSERT_TRUE(client->Connect(server.GetEndpointAddress(), 2000));
 
     std::string         line;
     rapidjson::Document doc;
-    const std::string   helloMsg =
-        std::string("{\"id\":1,\"type\":\"hello\",\"protocolVersion\":1,\"token\":\"") + server.GetBearerToken() + "\"}";
-    ASSERT_TRUE(client.SendLine(helloMsg));
-    ASSERT_TRUE(client.ReadLine(line));
+    ASSERT_TRUE(client->SendLine(MakeAuthRequest(1, server.GetBearerToken())));
+    ASSERT_TRUE(client->ReadLine(line, 2000));
     ASSERT_TRUE(ParseJson(line, doc));
-    ASSERT_TRUE(doc["ok"].GetBool());
+    ASSERT_TRUE(doc.HasMember("result"));
 
     // Console exec updates CVar.
-    ASSERT_TRUE(client.SendLine(
-        R"({"id":2,"type":"tools/call","name":"console_exec","arguments":{"command":"mcp.exec_value 42"}})"));
-    ASSERT_TRUE(client.ReadLine(line));
+    ASSERT_TRUE(client->SendLine(
+        R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"console_exec","arguments":{"command":"mcp.exec_value 42"}}})"));
+    ASSERT_TRUE(client->ReadLine(line, 2000));
     ASSERT_TRUE(ParseJson(line, doc));
-    ASSERT_TRUE(doc["ok"].GetBool());
+    ASSERT_TRUE(doc.HasMember("result"));
     EXPECT_EQ(execCvar.Get(), 42);
 
-    // Tier 3 script_eval routes through ScriptBackendRegistry without linking any script plugin.
-    ASSERT_TRUE(client.SendLine(
-        R"json({"id":3,"type":"tools/call","name":"script_eval","arguments":{"language":"mockpy","source":"print(42)"}})json"));
-    ASSERT_TRUE(client.ReadLine(line));
+    // Tier 3 script_eval without explicit language auto-selects the sole EVAL_STRING backend (no Python hardcode).
+    ASSERT_TRUE(client->SendLine(
+        R"json({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"script_eval","arguments":{"source":"print(42)"}}})json"));
+    ASSERT_TRUE(client->ReadLine(line, 2000));
     ASSERT_TRUE(ParseJson(line, doc));
-    ASSERT_TRUE(doc["ok"].GetBool());
-    EXPECT_TRUE(doc["result"]["data"]["ok"].GetBool());
+    ASSERT_TRUE(doc.HasMember("result"));
+    EXPECT_FALSE(doc["result"]["isError"].GetBool());
+    EXPECT_STREQ(doc["result"]["structuredContent"]["language"].GetString(), "mocklang");
     EXPECT_EQ(mockBackend.runtime.lastSource, "print(42)");
+
+    // Image content block serializes as standard MCP image block + metadata text block.
+    ASSERT_TRUE(client->SendLine(
+        R"({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"test_image_tool","arguments":{}}})"));
+    ASSERT_TRUE(client->ReadLine(line, 2000));
+    ASSERT_TRUE(ParseJson(line, doc));
+    ASSERT_TRUE(doc.HasMember("result"));
+    ASSERT_EQ(doc["result"]["content"].Size(), 2u);
+    EXPECT_STREQ(doc["result"]["content"][0]["type"].GetString(), "image");
+    EXPECT_STREQ(doc["result"]["content"][0]["mimeType"].GetString(), "image/png");
+    EXPECT_STREQ(doc["result"]["content"][0]["data"].GetString(), "iVBORw0KGgo=");
+    EXPECT_STREQ(doc["result"]["content"][1]["type"].GetString(), "text");
 
     stopPump.store(true, std::memory_order_release);
     pumpThread.join();
-    client.Close();
+    client->Close();
     server.Shutdown();
-    scriptReg.Unregister("mockpy");
+    reg->UnregisterByOwner("test.image");
+    scriptReg.Unregister("mocklang");
 }
 
-TEST(McpServerTest, BackpressureAndAsyncCancellationOnShutdown)
+TEST(McpServerTest, BackpressureTimeoutAndAsyncCancellationOnShutdown)
 {
     auto *reg = McpRegistry::Get();
     ASSERT_NE(reg, nullptr);
@@ -444,11 +345,11 @@ TEST(McpServerTest, BackpressureAndAsyncCancellationOnShutdown)
     std::atomic<int> asyncInvoked{0};
     McpToolDesc      asyncDesc;
     asyncDesc.name         = "test_async_hang";
-    asyncDesc.description  = "Holds continuation until shutdown cancels it";
+    asyncDesc.description  = "Holds continuation until timeout or shutdown cancels it";
     asyncDesc.requiredTier = McpPermissionTier::READ_ONLY;
     asyncDesc.isAsync      = true;
+    asyncDesc.timeoutMs    = 5000;
     ASSERT_TRUE(reg->RegisterTool("test.async", asyncDesc, [&](const McpToolInvocation &, McpContinuation) {
-        // Intentionally do not invoke continuation to verify Shutdown() cancellation.
         asyncInvoked.fetch_add(1, std::memory_order_acq_rel);
     }));
 
@@ -460,47 +361,59 @@ TEST(McpServerTest, BackpressureAndAsyncCancellationOnShutdown)
     McpServer server;
     ASSERT_TRUE(server.Start(cfg));
 
-    TestIpcClient client;
-    ASSERT_TRUE(client.Connect(server.GetEndpointAddress()));
+    auto client = CreatePlatformMcpClient();
+    ASSERT_TRUE(client->Connect(server.GetEndpointAddress(), 2000));
 
     std::string         line;
     rapidjson::Document doc;
-    const std::string   helloMsg =
-        std::string("{\"id\":1,\"type\":\"hello\",\"protocolVersion\":1,\"token\":\"") + server.GetBearerToken() + "\"}";
-    ASSERT_TRUE(client.SendLine(helloMsg));
-    ASSERT_TRUE(client.ReadLine(line));
+    ASSERT_TRUE(client->SendLine(MakeAuthRequest(1, server.GetBearerToken())));
+    ASSERT_TRUE(client->ReadLine(line, 2000));
     ASSERT_TRUE(ParseJson(line, doc));
-    ASSERT_TRUE(doc["ok"].GetBool());
+    ASSERT_TRUE(doc.HasMember("result"));
 
-    // Queue depth is 1; without pumping, the 2nd request must be rejected with OVERLOADED.
-    ASSERT_TRUE(client.SendLine(R"({"id":10,"type":"tools/call","name":"test_async_hang","arguments":{}})"));
-    // Wait briefly so IO thread enqueues #10 before #11 arrives.
+    // 1. Timeout sweep completes hanging async request when timeoutMs expires.
+    ASSERT_TRUE(client->SendLine(
+        R"({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"test_async_hang","arguments":{},"timeoutMs":40}})"));
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    EXPECT_EQ(server.Pump(10.0), 1u);
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    server.Pump(10.0);
+    ASSERT_TRUE(client->ReadLine(line, 2000));
+    ASSERT_TRUE(ParseJson(line, doc));
+    EXPECT_EQ(doc["id"].GetUint64(), 9u);
+    ASSERT_TRUE(doc["result"]["isError"].GetBool());
+    EXPECT_NE(std::string(doc["result"]["content"][0]["text"].GetString()).find("TIMEOUT"), std::string::npos);
+
+    // 2. Queue depth is 1; without pumping, the 2nd request must be rejected with OVERLOADED.
+    ASSERT_TRUE(client->SendLine(
+        R"({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"test_async_hang","arguments":{}}})"));
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
-    ASSERT_TRUE(client.SendLine(R"({"id":11,"type":"tools/call","name":"test_async_hang","arguments":{}})"));
+    ASSERT_TRUE(client->SendLine(
+        R"({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"test_async_hang","arguments":{}}})"));
 
-    ASSERT_TRUE(client.ReadLine(line));
+    ASSERT_TRUE(client->ReadLine(line, 2000));
     ASSERT_TRUE(ParseJson(line, doc));
     EXPECT_EQ(doc["id"].GetUint64(), 11u);
-    EXPECT_FALSE(doc["ok"].GetBool());
-    EXPECT_STREQ(doc["error"]["code"].GetString(), "OVERLOADED");
+    ASSERT_TRUE(doc.HasMember("error"));
+    EXPECT_STREQ(doc["error"]["data"]["code"].GetString(), "OVERLOADED");
 
     // Pump #10 onto main thread so it becomes an in-flight async continuation.
     EXPECT_EQ(server.Pump(10.0), 1u);
-    EXPECT_EQ(asyncInvoked.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(asyncInvoked.load(std::memory_order_acquire), 2);
 
-    // Shutdown must complete in-flight async request #10 with CANCELLED before closing transport.
+    // 3. Shutdown must complete in-flight async request #10 with CANCELLED before closing transport.
     std::thread readerThread([&]() {
-        ASSERT_TRUE(client.ReadLine(line));
+        ASSERT_TRUE(client->ReadLine(line, 2000));
     });
     server.Shutdown();
     readerThread.join();
 
     ASSERT_TRUE(ParseJson(line, doc));
     EXPECT_EQ(doc["id"].GetUint64(), 10u);
-    EXPECT_FALSE(doc["ok"].GetBool());
-    EXPECT_STREQ(doc["error"]["code"].GetString(), "CANCELLED");
+    ASSERT_TRUE(doc["result"]["isError"].GetBool());
+    EXPECT_NE(std::string(doc["result"]["content"][0]["text"].GetString()).find("CANCELLED"), std::string::npos);
 
-    client.Close();
+    client->Close();
     reg->UnregisterByOwner("test.async");
 }
 

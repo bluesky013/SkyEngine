@@ -2,13 +2,15 @@
 // Created on 2026/12/15.
 //
 
-#include "IMcpTransport.h"
+#include <mcp_ipc/McpIpc.h>
 
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -391,11 +393,266 @@ namespace {
         std::unordered_map<uint64_t, std::shared_ptr<PosixClientConn>> clients;
     };
 
+    class PosixUdsClient final : public IMcpClientConnection {
+    public:
+        PosixUdsClient() = default;
+        ~PosixUdsClient() override
+        {
+            Close();
+        }
+
+        bool Connect(const std::string &endpointAddress, uint32_t timeoutMs) override
+        {
+            Close();
+            if (endpointAddress.empty()) {
+                return false;
+            }
+            sockaddr_un addr{};
+            if (endpointAddress.size() >= sizeof(addr.sun_path)) {
+                return false;
+            }
+            addr.sun_family = AF_UNIX;
+            std::memcpy(addr.sun_path, endpointAddress.data(), endpointAddress.size() + 1);
+
+            if (pipe(wakePipe) != 0) {
+                return false;
+            }
+
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+            while (true) {
+                const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+                if (fd < 0) {
+                    CloseWakePipe();
+                    return false;
+                }
+                if (connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0) {
+#ifdef SO_NOSIGPIPE
+                    const int one = 1;
+                    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+                    sockFd = fd;
+                    closed.store(false, std::memory_order_release);
+                    return true;
+                }
+                close(fd);
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    CloseWakePipe();
+                    return false;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        }
+
+        bool SendLine(std::string_view line) override
+        {
+            std::lock_guard<std::mutex> lock(writeMutex);
+            if (closed.load(std::memory_order_acquire) || sockFd < 0) {
+                return false;
+            }
+            std::string framed;
+            framed.reserve(line.size() + 1);
+            framed.append(line.data(), line.size());
+            framed.push_back('\n');
+
+            size_t written = 0;
+            while (written < framed.size()) {
+#ifdef MSG_NOSIGNAL
+                const ssize_t n = send(sockFd, framed.data() + written, framed.size() - written, MSG_NOSIGNAL);
+#else
+                const ssize_t n = write(sockFd, framed.data() + written, framed.size() - written);
+#endif
+                if (n < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    return false;
+                }
+                if (n == 0) {
+                    return false;
+                }
+                written += static_cast<size_t>(n);
+            }
+            return true;
+        }
+
+        bool ReadLine(std::string &outLine, uint32_t timeoutMs) override
+        {
+            outLine.clear();
+            const bool hasDeadline = timeoutMs > 0;
+            const auto deadline    = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+
+            while (true) {
+                const size_t nl = readBuf.find('\n');
+                if (nl != std::string::npos) {
+                    outLine.assign(readBuf.data(), nl);
+                    readBuf.erase(0, nl + 1);
+                    if (!outLine.empty() && outLine.back() == '\r') {
+                        outLine.pop_back();
+                    }
+                    if (outLine.empty()) {
+                        continue;
+                    }
+                    return true;
+                }
+
+                if (closed.load(std::memory_order_acquire) || sockFd < 0) {
+                    return false;
+                }
+
+                int pollTimeout = -1;
+                if (hasDeadline) {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now >= deadline) {
+                        return false;
+                    }
+                    pollTimeout = static_cast<int>(
+                        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+                    if (pollTimeout <= 0) {
+                        pollTimeout = 1;
+                    }
+                }
+
+                pollfd fds[2]{};
+                fds[0].fd     = sockFd;
+                fds[0].events = POLLIN;
+                fds[1].fd     = wakePipe[0];
+                fds[1].events = POLLIN;
+
+                const int rc = poll(fds, 2, pollTimeout);
+                if (rc < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    return false;
+                }
+                if (rc == 0) {
+                    return false;
+                }
+                if ((fds[1].revents & POLLIN) != 0) {
+                    return false;
+                }
+
+                char          chunk[8192];
+                const ssize_t n = recv(sockFd, chunk, sizeof(chunk), 0);
+                if (n <= 0) {
+                    if (n < 0 && errno == EINTR) {
+                        continue;
+                    }
+                    return false;
+                }
+                readBuf.append(chunk, static_cast<size_t>(n));
+            }
+        }
+
+        void Cancel() override
+        {
+            closed.store(true, std::memory_order_release);
+            if (wakePipe[1] >= 0) {
+                const char byte = 1;
+                (void)write(wakePipe[1], &byte, 1);
+            }
+            if (sockFd >= 0) {
+                shutdown(sockFd, SHUT_RDWR);
+            }
+        }
+
+        void Close() override
+        {
+            Cancel();
+            if (sockFd >= 0) {
+                close(sockFd);
+                sockFd = -1;
+            }
+            CloseWakePipe();
+            readBuf.clear();
+        }
+
+        bool IsOpen() const override
+        {
+            return !closed.load(std::memory_order_acquire) && sockFd >= 0;
+        }
+
+    private:
+        void CloseWakePipe()
+        {
+            if (wakePipe[0] >= 0) {
+                close(wakePipe[0]);
+                wakePipe[0] = -1;
+            }
+            if (wakePipe[1] >= 0) {
+                close(wakePipe[1]);
+                wakePipe[1] = -1;
+            }
+        }
+
+        int               sockFd     = -1;
+        int               wakePipe[2] = {-1, -1};
+        std::atomic<bool> closed{true};
+        std::mutex        writeMutex;
+        std::string       readBuf;
+    };
+
 } // namespace
 
     std::unique_ptr<IMcpTransport> CreatePlatformMcpTransport()
     {
         return std::make_unique<PosixUdsTransport>();
+    }
+
+    std::unique_ptr<IMcpClientConnection> CreatePlatformMcpClient()
+    {
+        return std::make_unique<PosixUdsClient>();
+    }
+
+    bool IsProcessAlivePortable(uint64_t pid)
+    {
+        if (pid == 0) {
+            return false;
+        }
+        const int rc = kill(static_cast<pid_t>(pid), 0);
+        if (rc == 0) {
+            return true;
+        }
+        return errno == EPERM;
+    }
+
+    bool WritePrivateFileAtomic(const std::filesystem::path &targetPath, std::string_view content)
+    {
+        std::error_code ec;
+        if (targetPath.has_parent_path()) {
+            std::filesystem::create_directories(targetPath.parent_path(), ec);
+            if (ec) {
+                return false;
+            }
+        }
+
+        const auto tempPath = std::filesystem::path(targetPath.string() + ".tmp");
+        const int  fd       = open(tempPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd < 0) {
+            return false;
+        }
+        fchmod(fd, 0600);
+        size_t written = 0;
+        while (written < content.size()) {
+            const ssize_t n = write(fd, content.data() + written, content.size() - written);
+            if (n <= 0) {
+                if (n < 0 && errno == EINTR) {
+                    continue;
+                }
+                close(fd);
+                std::filesystem::remove(tempPath, ec);
+                return false;
+            }
+            written += static_cast<size_t>(n);
+        }
+        close(fd);
+
+        std::filesystem::rename(tempPath, targetPath, ec);
+        if (ec) {
+            std::filesystem::remove(tempPath, ec);
+            return false;
+        }
+        return true;
     }
 
     bool GenerateCryptoRandomTokenHex(std::string &outHex)
