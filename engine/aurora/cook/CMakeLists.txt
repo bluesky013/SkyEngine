@@ -14,13 +14,26 @@ set(COOK_THIRD_PARTY_LIBS
     3rdParty::assimp
     3rdParty::meshoptimizer)
 
-# BC7 uses ispc_texcomp, which currently has no Linux build. Linux keeps ASTC.
+# BC7 uses ispc_texcomp, which currently ships only Win32 and MacOS-x86 binaries.
+set(_sky_cook_has_ispc_texcomp ON)
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(_sky_cook_has_ispc_texcomp OFF)
+elseif (CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+    if (CMAKE_OSX_ARCHITECTURES)
+        if (CMAKE_OSX_ARCHITECTURES MATCHES "arm64")
+            set(_sky_cook_has_ispc_texcomp OFF)
+        endif ()
+    elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
+        set(_sky_cook_has_ispc_texcomp OFF)
+    endif ()
+endif ()
 set(COOK_DEFINITIONS)
-if (NOT ${CMAKE_SYSTEM_NAME} STREQUAL "Linux")
+if (_sky_cook_has_ispc_texcomp)
     sky_find_3rd(TARGET ispc_texcomp DIR ispc_texcomp)
     list(APPEND COOK_THIRD_PARTY_LIBS 3rdParty::ispc_texcomp)
     list(APPEND COOK_DEFINITIONS SKY_COOK_HAS_ISPC_TEXCOMP=1)
 endif ()
+unset(_sky_cook_has_ispc_texcomp)
 
 sky_add_library(TARGET AuroraCook.Static STATIC
     SOURCES
