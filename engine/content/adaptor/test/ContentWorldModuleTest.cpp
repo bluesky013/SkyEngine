@@ -107,9 +107,9 @@ TEST(ContentWorldModuleTest, ProductLoadingAndMalformedProductsPreserveThePrevio
     ASSERT_TRUE(asset);
     ASSERT_TRUE(manager->SaveAsset(asset, "content-world-test"));
     asset.reset();
-    AssetIndexFile index("path");
-    index.Set({"worlds/main.world", id, {}});
-    ASSERT_TRUE(AssetIndexFile::Save(filesystem, FilePath("product.index"), index));
+    ProductIndex index;
+    index.Upsert("worlds/main.world", id);
+    ASSERT_TRUE(ProductIndex::SaveAtomic(filesystem, index));
     manager->RefreshProductIndex();
     WorldPtr    world;
     std::string error;

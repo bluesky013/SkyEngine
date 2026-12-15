@@ -51,11 +51,31 @@ namespace sky {
         BuildInputFile(std::string path, BinaryDataPtr bytes) : path(std::move(path)), bytes(std::move(bytes))
         {
         }
+        bool GetSize(uint64_t &outSize) const override
+        {
+            outSize = bytes ? bytes->Size() : 0;
+            return bytes != nullptr;
+        }
+        FileReadResult ReadRange(uint64_t offset, uint64_t size, uint8_t *out) const override
+        {
+            if (!bytes) {
+                return {FileReadError::NotFound, 0};
+            }
+            const uint64_t total = bytes->Size();
+            if (offset > total || size > total - offset) {
+                return {FileReadError::OutOfRange, 0};
+            }
+            if (size != 0) {
+                if (out == nullptr) {
+                    return {FileReadError::IOError, 0};
+                }
+                std::memcpy(out, bytes->Data() + offset, static_cast<size_t>(size));
+            }
+            return {FileReadError::None, size};
+        }
         void ReadData(uint64_t offset, uint64_t size, uint8_t *out) override
         {
-            SKY_ASSERT(offset <= bytes->Size() && size <= bytes->Size() - offset);
-            if (size)
-                std::memcpy(out, bytes->Data() + offset, size);
+            (void)ReadRange(offset, size, out);
         }
         bool ReadBin(std::vector<uint8_t> &out) override
         {

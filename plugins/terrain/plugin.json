@@ -2,7 +2,7 @@
     "targets": [
         {
             "name": "TerrainRender",
-            "dependencies": ["Launcher"]
+            "dependencies": ["Launcher", "SandboxEditor", "AssetTool"]
         }
     ]
 }

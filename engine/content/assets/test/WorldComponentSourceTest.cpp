@@ -138,3 +138,61 @@ TEST_F(ComponentTest, DeterministicSerializationOrder)
     }
     ASSERT_EQ(first, second);
 }
+
+TEST_F(ComponentTest, SkipMetadataOnlyComponentsHonorsRegistrationAndDuplicates)
+{
+    const Uuid metadataOnlyId = Uuid::CreateFromString("11111111-2222-3333-4444-555555555555");
+    const Uuid unknownId      = Uuid::CreateFromString("66666666-7777-8888-9999-AAAAAAAAAAAA");
+    auto      *factory        = ComponentFactory::Get();
+    if (!factory->GetPersistentDataType(metadataOnlyId)) {
+        ASSERT_TRUE(factory->RegisterPersistentDataType(metadataOnlyId, TypeInfoObj<TransformData>::Get()->RtInfo()));
+    }
+
+    const std::string actorId = Uuid::CreateWithSeed(901).ToString();
+    const std::string validJson =
+        "{\"actors\":[{\"uuid\":\"" + actorId + "\",\"name\":\"HeadlessActor\",\"components\":[{\"type\":\"" +
+        metadataOnlyId.ToString() + "\",\"data\":{}}]}],\"subSystems\":[]}";
+    {
+        std::istringstream stream(validJson);
+        IStreamArchive     streamArchive(stream);
+        JsonInputArchive   archive(streamArchive);
+        WorldPtr           world;
+        std::string        error;
+        EXPECT_FALSE(LoadWorldJson(archive, world, error, false));
+    }
+    {
+        std::istringstream stream(validJson);
+        IStreamArchive     streamArchive(stream);
+        JsonInputArchive   archive(streamArchive);
+        WorldPtr           world;
+        std::string        error;
+        ASSERT_TRUE(LoadWorldJson(archive, world, error, true)) << error;
+        ASSERT_NE(world, nullptr);
+        ASSERT_NE(world->GetActorByUuid(Uuid::CreateWithSeed(901)), nullptr);
+    }
+
+    const std::string unknownJson =
+        "{\"actors\":[{\"uuid\":\"" + actorId + "\",\"name\":\"BadActor\",\"components\":[{\"type\":\"" +
+        unknownId.ToString() + "\",\"data\":{}}]}],\"subSystems\":[]}";
+    {
+        std::istringstream stream(unknownJson);
+        IStreamArchive     streamArchive(stream);
+        JsonInputArchive   archive(streamArchive);
+        WorldPtr           world;
+        std::string        error;
+        EXPECT_FALSE(LoadWorldJson(archive, world, error, true));
+    }
+
+    const std::string duplicateJson =
+        "{\"actors\":[{\"uuid\":\"" + actorId + "\",\"name\":\"DupActor\",\"components\":[{\"type\":\"" +
+        metadataOnlyId.ToString() + "\",\"data\":{}},{\"type\":\"" + metadataOnlyId.ToString() +
+        "\",\"data\":{}}]}],\"subSystems\":[]}";
+    {
+        std::istringstream stream(duplicateJson);
+        IStreamArchive     streamArchive(stream);
+        JsonInputArchive   archive(streamArchive);
+        WorldPtr           world;
+        std::string        error;
+        EXPECT_FALSE(LoadWorldJson(archive, world, error, true));
+    }
+}

@@ -14,7 +14,8 @@ namespace sky::phy {
         Average = 0,
         Min,
         Multiply,
-        Max
+        Max,
+        END
     };
 
     // Backend-neutral material values.

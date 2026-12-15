@@ -101,7 +101,7 @@ namespace sky::editor {
         }
         static bool Pending(const SandboxModule &module)
         {
-            return module.projectCreation.valid();
+            return module.projectCreationThread.joinable();
         }
         static void Open(SandboxModule &module, const std::string &path)
         {

@@ -18,9 +18,9 @@ import uuid
 import zlib
 
 if __package__:
-    from .asset_product_test_helpers import product_body
+    from .asset_product_test_helpers import parse_product_index, product_body
 else:
-    from asset_product_test_helpers import product_body
+    from asset_product_test_helpers import parse_product_index, product_body
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 
@@ -57,7 +57,7 @@ def check_world_product(project, diagnostic):
             raise RuntimeError(f'Invalid product type length: {product}; {diagnostic}')
         if body[4:4 + length] == b'World':
             products.append((product, body))
-    if len(products) != 1 or not (project / 'products/common/product.index').is_file():
+    if len(products) != 1 or not (project / 'products/common/product.idx').is_file():
         raise RuntimeError(f'World was not published as an indexed binary product: {diagnostic}')
     if b'"actors"' in products[0][1] or b'"subSystems"' in products[0][1]:
         raise RuntimeError(f'World product retained authoring JSON instead of a binary payload: {diagnostic}')
@@ -123,10 +123,9 @@ def run_document_case(tool, root, engine, logs, missing_builder):
     if missing_builder:
         (project / 'assets/unsupported.source').write_bytes(b'unsupported asset')
         # Seed a known source that has no registered builder; source scans normally filter unknown extensions.
-        (project / 'assets/assets.db').write_text(json.dumps({'assets': [{
-            'uuid': '11111111-2222-4333-8444-555555555555', 'markedName': '',
-            'ext': '.source', 'path': 'unsupported.source', 'dependencies': [],
-        }]}), encoding='utf-8')
+        (project / 'assets/assets.jsonl').write_text(
+            json.dumps({'file': 'unsupported.source', 'id': '11111111-2222-4333-8444-555555555555'}) + '\n',
+            encoding='utf-8')
     command = [str(tool), '--project', str(project), '--engine', str(engine),
                '--cook-all', '--platform', 'ios']
     result = subprocess.run(command, cwd=tool.parent, capture_output=True, text=True, timeout=120)
@@ -198,7 +197,7 @@ def run_physics_world_case(tool, root, engine, logs, platform, rejection=None):
     diagnostic = f'exit {result.returncode}; {log}'
     if rejection:
         reason = ('Deterministic physics is not supported' if rejection == 'invalid-config'
-                  else 'World object fields disagree with its schema')
+                  else 'Missing required World field or invalid persistence default')
         if result.returncode != 1 or reason not in text or f"cook-all: 0 product(s), 1 failed for platform '{platform}'" not in text:
             raise RuntimeError(f'Invalid physics World did not fail through its registered schema: {diagnostic}')
         if list((project / 'products/common').glob('*/*.bin')):
@@ -212,10 +211,6 @@ def run_physics_world_case(tool, root, engine, logs, platform, rejection=None):
         offset = 4 + struct.unpack_from('<I', body)[0]
         dependencies = struct.unpack_from('<I', body, offset)[0]
         offset += 4 + dependencies * 16
-        codec_bytes = struct.unpack_from('<I', body, offset)[0]
-        offset += 4
-        if codec_bytes:
-            raise RuntimeError(f'Default uncompressed World fixture unexpectedly used a codec: {diagnostic}')
         payload_bytes = struct.unpack_from('<I', body, offset)[0]
         offset += 4
         payload = body[offset:offset + payload_bytes]
@@ -250,8 +245,8 @@ def run_symlink_world_case(tool, root, engine, logs):
     if result.returncode != 0 or "cook-all: 1 product(s), 0 failed for platform 'ios'" not in output:
         raise RuntimeError(f'Internal World symlink did not cook successfully: {diagnostic}')
     check_world_product(project, diagnostic)
-    index = project / 'products/common/product.index'
-    entries = [json.loads(line) for line in index.read_text(encoding='utf-8').splitlines() if line.strip()]
+    index = project / 'products/common/product.idx'
+    entries = parse_product_index(index.read_bytes())
     if [entry.get('path') for entry in entries] != [logical_path]:
         raise RuntimeError(f'World product index lost the logical symlink identity: {diagnostic}; {entries}')
     cases = [{'name': 'internal-world-symlink-cook', 'exitCode': result.returncode, 'command': command, 'log': str(log)}]
@@ -281,8 +276,8 @@ def run_world_audit_cases(tool, project, logs):
     world_product = check_world_product(project, 'before package audit')
     original = world_product.read_bytes()
     malformed = (
-        ('unsupported-product-version', original[:4] + struct.pack('<I', 2) + original[8:]),
-        ('bad-product-checksum', original[:32] + bytes([original[32] ^ 1]) + original[33:]),
+        ('unsupported-product-version', original[:4] + struct.pack('<I', 3) + original[8:]),
+        ('bad-product-checksum', original[:40] + bytes([original[40] ^ 1]) + original[41:]),
         ('bad-product-body', original[:-1] + bytes([original[-1] ^ 1])),
     )
     for name, root, valid in (*roots,
@@ -301,8 +296,8 @@ def run_world_audit_cases(tool, project, logs):
         if valid:
             report = json.loads((products / 'asset-closure.json').read_text(encoding='utf-8'))
             if ('groups' in report or len(report['products']) != 1
-                    or report['products'][0]['formatVersion'] != 1
-                    or report['products'][0]['checksum'] != struct.unpack_from('<Q', original, 32)[0]):
+                    or report['products'][0]['formatVersion'] != 2
+                    or report['products'][0]['checksum'] != struct.unpack_from('<Q', original, 40)[0]):
                 raise RuntimeError(f'World product audit omitted the verified envelope identity: {log}')
         cases.append({'name': name, 'exitCode': result.returncode, 'command': command, 'log': str(log)})
     return cases

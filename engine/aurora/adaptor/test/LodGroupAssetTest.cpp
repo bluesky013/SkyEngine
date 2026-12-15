@@ -9,6 +9,8 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
+
 using namespace sky;
 
 namespace {
@@ -60,4 +62,39 @@ TEST(LodGroupAssetTest, VersionMismatchRejected)
 
     // Load rejects a mismatched version and clears the payload.
     EXPECT_TRUE(out.levels.empty());
+}
+
+TEST(LodGroupAssetTest, RejectsOversizedCountAndNonFiniteScreenSizeWithoutClobbering)
+{
+    // Oversized level count rejected without clobbering existing data.
+    {
+        OMemoryArchive      outArchive;
+        BinaryOutputArchive writer(outArchive);
+        writer.SaveValue(aurora::LodGroupAssetData::CURRENT_VERSION);
+        writer.SaveValue(uint32_t{100000});
+
+        auto               existing = MakeData();
+        IMemoryArchive     inArchive(outArchive.Data(), outArchive.Size());
+        BinaryInputArchive reader(inArchive);
+        existing.Load(reader);
+        EXPECT_FALSE(reader.IsValid());
+        EXPECT_EQ(existing.levels.size(), 3u);
+    }
+
+    // Non-finite screenSize rejected without clobbering existing data.
+    {
+        OMemoryArchive      outArchive;
+        BinaryOutputArchive writer(outArchive);
+        writer.SaveValue(aurora::LodGroupAssetData::CURRENT_VERSION);
+        writer.SaveValue(uint32_t{1});
+        writer.SaveValue(std::numeric_limits<float>::quiet_NaN());
+        writer.SaveValue(Uuid::CreateWithSeed(9).ToString());
+
+        auto               existing = MakeData();
+        IMemoryArchive     inArchive(outArchive.Data(), outArchive.Size());
+        BinaryInputArchive reader(inArchive);
+        existing.Load(reader);
+        EXPECT_FALSE(reader.IsValid());
+        EXPECT_EQ(existing.levels.size(), 3u);
+    }
 }

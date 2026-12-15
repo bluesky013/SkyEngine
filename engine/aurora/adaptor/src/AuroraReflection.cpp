@@ -40,12 +40,6 @@ namespace sky {
         context->Register<aurora::LodGroupComponent>("LodGroupComponent");
     }
 
-    void aurora::LodGroupComponent::OnAssetLoaded(const Uuid & /*uuid*/, const std::string_view & /*type*/)
-    {
-        // Device-side lod selection/build is a follow-up; the component tracks
-        // the asset handle here.
-    }
-
     void aurora::CameraComponent::Reflect(SerializationContext *context)
     {
         context->Register<aurora::CameraComponent>("CameraComponent");

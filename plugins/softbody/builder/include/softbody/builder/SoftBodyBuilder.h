@@ -10,6 +10,9 @@ namespace sky::softbody {
             return extensions;
         }
         std::string_view QueryType(const std::string &extension) const override;
+        bool             CollectAdditionalInputFiles(const FileSystemPtr &fs,
+                                                     const FilePath      &path,
+                                                     std::vector<std::string> &outAbsolutePaths) const override;
         void             Request(const AssetBuildRequest &request, AssetBuildResult &result) override;
 
     private:

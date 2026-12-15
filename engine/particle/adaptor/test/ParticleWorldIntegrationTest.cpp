@@ -113,7 +113,8 @@ namespace {
             const auto info = AssetDataBase::Get()->RegisterAsset(path, false);
             if (!info)
                 return {};
-            AssetBuilderManager::Get()->BuildRequestSync(info->uuid, "particle-world");
+            AssetBuilderManager::Get()->RequestCook(info->uuid, "particle-world");
+            AssetExecutor::Get()->WaitForAll();
             return info->uuid;
         }
 

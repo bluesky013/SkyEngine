@@ -1,0 +1,7 @@
+# Tasks: Asset Pipeline Overhaul
+
+- [x] Stage 1: Positional `IFile::ReadRange`/`GetSize`, `PackageFileSystem` volume validation, `NormalizeLogicalPath`, `SPRD v2` `ProductCodec`, `SPDI v1` `ProductIndex` (`product.idx`), unified `AssetProductBundle`, three-pool `AssetExecutor`, non-blocking Per-UUID `AssetManager` + lazy `BindProductBulk` + `ProductChangeFeed`
+- [x] Stage 2: Retire `assets.db`, persistent OOP cook IPC (`CookWorker`/`OutOfProcessCookRunner`/`CookWorkerHost`/`CookWorkerStub`), and Framework `DerivedDataCache`; sink UI icon cache to Sandbox (`UiIconCache` + `UiIconBuilder`); COW `AssetDataBase`; orthogonal `Target × Bundle` `CookConfig`; SHA-256 `CookCache` (skip, portable reuse, orphan GC); stateless wave-parallel `AssetTool` CLI
+- [x] Stage 3: Off-UI `AssetCookService`, `EditorAssetCatalog` listener teardown & `SKIPPED` state, exception-free `SandboxModule` project creation, incremental `SceneAssetSource::Refresh`, closure-pruned `.bin`/`product.idx` packaging, multi-ABI Android + env-var signing, default `windows` preset
+- [x] Stage 4: Harden `AuroraImageBuilder`, `ImageCompressor`, `ImageSource` (KTX1/KTX2), `AuroraMeshBuilder`, `SoftBodyBuilder`, `NaviMeshBuilder`, `UsdComponentAdapterRegistry`, binary codecs & exclusive `END` enum bounds, and wire `TerrainRender` into `AssetTool`
+- [x] Review & Verification: Fix all P0/P1/P2 audit findings, consolidate OpenSpec deltas against all 11 affected main specs, and verify all C++ test suites, Python packaging/config/ownership suites, and `AssetTool` E2E runs

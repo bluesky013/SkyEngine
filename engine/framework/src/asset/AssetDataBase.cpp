@@ -62,6 +62,7 @@ namespace sky {
             source->revision->fetch_add(1, std::memory_order_acq_rel);
         engineFs = next;
         RebuildMounts();
+        manifests.Clear();
     }
 
     void AssetDataBase::SetWorkSpaceFs(const FileSystemPtr &fs)
@@ -72,6 +73,7 @@ namespace sky {
             source->revision->fetch_add(1, std::memory_order_acq_rel);
         workSpaceFs = fs;
         RebuildMounts();
+        manifests.Clear();
     }
 
     void AssetDataBase::RebuildMounts()
@@ -141,8 +143,7 @@ namespace sky {
     FileScanReport AssetDataBase::MigrateLegacyIdentity()
     {
         std::lock_guard writeLock(*mutationMutex);
-        // Seed legacy `(bundle, path)` UUIDs into every source manifest. Existing entries and any
-        // `assets.db` rows win (idempotent); only directories containing assets get a manifest.
+        // Seed legacy `(bundle, path)` UUIDs into every source manifest; existing entries win (idempotent).
         migrationMode    = true;
         const auto error = RebuildCacheFromScan();
         migrationMode    = false;
@@ -587,6 +588,15 @@ namespace sky {
         }
         // The manifest is the commit point. A failed garbage-file removal cannot resurrect the deleted identity.
         transaction.Unlock();
+        std::vector<Uuid> removedUuids{source->uuid};
+        {
+            std::lock_guard lock(assetMutex);
+            for (const auto &[childId, record] : generatedAssets) {
+                if (record.owner == source->uuid) {
+                    removedUuids.push_back(childId);
+                }
+            }
+        }
         UnpublishSource(source);
         if (deleteFile) {
             if (const auto cleanup = fs->RemoveFile(temporary); !cleanup) {
@@ -595,6 +605,7 @@ namespace sky {
                 result.stage  = "remove-staged-source";
                 result.recovery.push_back({result.stage, fs->GetPath() / temporary, cleanup});
             }
+            AssetManager::Get()->RemoveProductsFromWritableBundles(removedUuids);
         }
         return result;
     }
@@ -676,19 +687,25 @@ namespace sky {
         }
         origin.Unlock();
         destination.Unlock();
-        std::lock_guard publish(assetMutex);
-        InvalidatePath(from);
-        InvalidatePath(to);
-        pathMap[source->mount].erase(from);
-        source->revision->fetch_add(1, std::memory_order_acq_rel);
-        source->path = to;
-        pathMap[source->mount].emplace(to, source->uuid);
-        result.source = source;
-        if (const auto status = PublishGeneratedCatalog(source->uuid, children); !status) {
-            result.state  = AssetCommitState::CommittedNeedsRepair;
-            result.status = {FileOperationError::IOError, status.message};
-            result.stage  = "publish-catalog";
+        {
+            std::lock_guard publish(assetMutex);
+            InvalidatePath(from);
+            InvalidatePath(to);
+            pathMap[source->mount].erase(from);
+            auto updatedSource = CopySource(source);
+            updatedSource->revision->fetch_add(1, std::memory_order_acq_rel);
+            updatedSource->path = to;
+            updatedSource->ext  = to.Extension();
+            idMap[source->uuid] = updatedSource;
+            pathMap[source->mount].emplace(to, source->uuid);
+            result.source = updatedSource;
+            if (const auto status = PublishGeneratedCatalog(source->uuid, children); !status) {
+                result.state  = AssetCommitState::CommittedNeedsRepair;
+                result.status = {FileOperationError::IOError, status.message};
+                result.stage  = "publish-catalog";
+            }
         }
+        AssetManager::Get()->RemoveProductPathFromWritableBundles(from.GetStr());
         return result;
     }
 
@@ -809,26 +826,39 @@ namespace sky {
         result.status = ResolveWritableDestination(to, destination);
         if (!result.status)
             return result;
-        const auto           original = FindSource(from);
-        const auto           fs       = ResolveOwningFs(original);
-        const auto           input    = fs ? fs->OpenFile(from) : FilePtr{};
-        std::vector<uint8_t> bytes;
-        if (!original || !input || !input->ReadBin(bytes)) {
+        const auto original = FindSource(from);
+        const auto fs       = ResolveOwningFs(original);
+        if (!original || !fs) {
             result.status = {FileOperationError::IOError, "Duplicate source could not be read"};
             return result;
         }
-        const auto  snapshot = AssetIndexFile::Load(fs, from.Parent() / FilePath("assets.jsonl"), "file", "cook");
-        const auto *entry    = snapshot.Find(from.FileName());
-        if (!snapshot.IsComplete() || !entry || entry->id != original->uuid) {
+        const int                 srcMountIdx = FindMountIndex(original->mount);
+        const bool                srcWritable = srcMountIdx >= 0 && mountInfos[srcMountIdx].writable;
+        SourceManifestTransaction sourceTx(manifests, fs, from.Parent(), cancelled);
+        if (const auto status = sourceTx.Open(srcWritable); !status) {
+            result.status = status;
+            result.stage  = "open-source-manifest";
+            return result;
+        }
+        const auto *entry = sourceTx.manifest.Find(from.FileName());
+        if (!entry || entry->id != original->uuid) {
             result.status = {FileOperationError::InvalidPath, "Duplicate source manifest is damaged or its identity changed"};
             return result;
         }
+        const auto           input = fs->OpenFile(from);
+        std::vector<uint8_t> bytes;
+        if (!input || !input->ReadBin(bytes)) {
+            result.status = {FileOperationError::IOError, "Duplicate source could not be read"};
+            return result;
+        }
+        const std::string      cookCopy = entry->extra;
         GeneratedAssetManifest children;
         if (const auto status = ParseGeneratedAssets(original->uuid, entry->generated, children); !status) {
             result.status = {FileOperationError::InvalidPath, status.message};
             return result;
         }
-        return CreateSource(destination, bytes, entry->extra, children);
+        sourceTx.Unlock();
+        return CreateSource(destination, bytes, cookCopy, children);
     }
 
     AssetMutationResult AssetDataBase::ImportAsset(const FilePath &sourceFile, const FilePath &dest, bool cook)
@@ -887,7 +917,9 @@ namespace sky {
         std::lock_guard lock(assetMutex);
         const auto      entry = idMap.find(id);
         if (entry != idMap.end()) {
-            entry->second->dependencies = dependencies;
+            auto updated          = CopySource(entry->second);
+            updated->dependencies = dependencies;
+            entry->second         = std::move(updated);
         }
     }
 
@@ -902,135 +934,20 @@ namespace sky {
             (request.publication &&
              (current->revision != request.assetInfo->revision || current->revision->load(std::memory_order_acquire) != request.sourceRevision)))
             return false;
-        current->dependencies = request.assetInfo->dependencies;
+        auto updated                  = CopySource(current);
+        updated->dependencies         = request.assetInfo->dependencies;
+        idMap[request.assetInfo->uuid] = std::move(updated);
         return true;
-    }
-
-    void AssetDataBase::SetMarkedName(const Uuid &id, const std::string &name)
-    {
-        std::lock_guard writeLock(*mutationMutex);
-        std::lock_guard lock(assetMutex);
-        auto            iter = idMap.find(id);
-        if (iter == idMap.end()) {
-            return;
-        }
-
-        if (iter->second->name != name)
-            iter->second->revision->fetch_add(1, std::memory_order_acq_rel);
-        iter->second->name = name;
     }
 
     FileScanReport AssetDataBase::Load()
     {
-        std::lock_guard             writeLock(*mutationMutex);
-        std::vector<AssetSourcePtr> cachedSources;
-        manifests.Clear();
-        const auto scanned = ScanSources();
-        if (const auto *error = std::get_if<FileScanError>(&scanned)) {
-            return {{*error}, {}, {}};
-        }
-        auto file = workSpaceFs ? workSpaceFs->OpenFile("assets.db") : FilePtr{};
-        if (file) {
-            auto             archive = file->ReadAsArchive();
-            JsonInputArchive json(*archive);
-
-            {
-                uint32_t count = json.StartArray("assets");
-                for (uint32_t i = 0; i < count; ++i) {
-                    AssetSourcePtr pInfo = new AssetSourceInfo();
-                    auto          &info  = *pInfo;
-
-                    json.Start("uuid");
-                    info.uuid = Uuid::CreateFromString(json.LoadString());
-                    json.End();
-
-                    json.Start("markedName");
-                    info.name = json.LoadString();
-                    json.End();
-
-                    json.Start("ext");
-                    info.ext = json.LoadString();
-                    json.End();
-
-                    json.Start("path");
-                    info.path = json.LoadString();
-                    json.End();
-
-                    if (json.Start("mount")) {
-                        info.mount = json.LoadString();
-                        json.End();
-                    }
-
-                    uint32_t depCount = json.StartArray("dependencies");
-                    for (uint32_t j = 0; j < depCount; ++j) {
-                        info.dependencies.emplace_back(Uuid::CreateFromString(json.LoadString()));
-                        json.NextArrayElement();
-                    }
-                    json.End();
-
-                    json.NextArrayElement();
-
-                    cachedSources.push_back(std::move(pInfo));
-                }
-
-                json.End();
-            }
-        }
-
-        return RegisterScannedSources(std::get<std::vector<MountedPath>>(scanned), cachedSources);
+        return RebuildCacheFromScan();
     }
 
     void AssetDataBase::Save()
     {
         AssetExecutor::Get()->WaitForAll();
-        std::lock_guard writeLock(*mutationMutex);
-        const auto      sources = GetSources();
-
-        if (workSpaceFs == nullptr) {
-            return;
-        }
-
-        auto              file    = workSpaceFs->CreateOrOpenFile("assets.db");
-        auto              archive = file->WriteAsArchive();
-        JsonOutputArchive json(*archive);
-
-        {
-
-            json.StartObject();
-            json.Key("assets");
-            json.StartArray();
-            for (const auto &[id, pInfo] : sources) {
-                auto &info = *pInfo;
-                json.StartObject();
-
-                // info
-                json.Key("uuid");
-                json.SaveValue(info.uuid.ToString());
-
-                json.Key("markedName");
-                json.SaveValue(info.name);
-
-                json.Key("ext");
-                json.SaveValue(info.ext);
-
-                json.Key("path");
-                json.SaveValue(info.path.GetStr());
-
-                json.Key("mount");
-                json.SaveValue(info.mount);
-
-                json.Key("dependencies");
-                json.StartArray();
-
-                for (auto &dep : info.dependencies) {
-                    json.SaveValue(dep.ToString());
-                }
-                json.EndArray();
-                json.EndObject();
-            }
-            json.EndArray();
-            json.EndObject();
-        }
     }
 
     void AssetDataBase::Reset()
@@ -1060,22 +977,22 @@ namespace sky {
         return RegisterScannedSources(std::get<std::vector<MountedPath>>(scanned));
     }
 
-    FileScanReport AssetDataBase::RegisterScannedSources(const std::vector<MountedPath> &sources, std::span<const AssetSourcePtr> cachedSources)
+    FileScanReport AssetDataBase::RegisterScannedSources(const std::vector<MountedPath> &sources)
     {
         std::unique_lock writeLock(*mutationMutex);
         const auto       cancelled = SourceCancellation();
         FileScanReport   report;
         struct Directory {
-            std::string                                  mount;
-            FilePath                                     path;
-            FileSystemPtr                                filesystem;
-            bool                                         writable = false;
-            bool                                         blocked  = false;
-            AssetIndexFile                               manifest{"file", "cook"};
-            std::unordered_set<FilePath>                 sources;
-            std::unordered_map<FilePath, AssetSourcePtr> cached;
+            std::string                  mount;
+            FilePath                     path;
+            FileSystemPtr                filesystem;
+            bool                         writable = false;
+            bool                         blocked  = false;
+            AssetIndexFile               manifest{"file", "cook"};
+            std::unordered_set<FilePath> sources;
         };
         std::map<std::pair<std::string, std::string>, Directory> directories;
+        std::unordered_map<std::string, std::unordered_set<FilePath>> scannedByMount;
 
         const auto directoryFor = [&](size_t index, const FilePath &path) -> Directory & {
             const auto &mount     = mountInfos[index];
@@ -1093,15 +1010,7 @@ namespace sky {
                 continue;
             }
             directoryFor(static_cast<size_t>(index), path).sources.insert(path);
-        }
-        for (const auto &info : cachedSources) {
-            if (!info->uuid)
-                continue;
-            for (size_t index = 0; index < mountFsList.size(); ++index) {
-                const auto &fs = mountFsList[index];
-                if ((info->mount.empty() || info->mount == mountInfos[index].id) && fs && fs->FileExist(info->path))
-                    directoryFor(index, info->path);
-            }
+            scannedByMount[mount].insert(path);
         }
         const auto block = [&](Directory &directory, const std::string &reason, bool recoverable = false) {
             if (!directory.blocked)
@@ -1144,46 +1053,15 @@ namespace sky {
                     block(directory, status.message);
                     report.warnings.push_back({directory.mount, directory.path / FilePath(entry.key), 0, status.message});
                 }
-            }
-        }
-        std::unordered_set<Uuid> cachedIdentities;
-        for (const auto &info : cachedSources) {
-            if (info->mount.empty()) {
-                for (const auto &mount : mountInfos) {
-                    const auto found = directories.find({mount.id, info->path.Parent().GetStr()});
-                    if (found == directories.end() || !found->second.filesystem->FileExist(info->path))
-                        continue;
-                    const auto *entry = found->second.manifest.Find(info->path.FileName());
-                    if (entry && entry->id == info->uuid) {
-                        info->mount = mount.id;
-                        break;
+                // Preserve manifest-tracked files present on disk even when no builder handles their extension yet.
+                const FilePath entryPath = directory.path.GetStr().empty() ? FilePath(entry.key) : (directory.path / FilePath(entry.key));
+                if (!scannedByMount[directory.mount].contains(entryPath) && directory.filesystem->FileExist(entryPath)) {
+                    const auto *builder = AssetBuilderManager::Get()->QueryBuilder(entryPath.Extension());
+                    if (builder == nullptr || builder->IsPrimarySource(directory.filesystem, entryPath)) {
+                        directory.sources.insert(entryPath);
+                        scannedByMount[directory.mount].insert(entryPath);
                     }
                 }
-                if (info->mount.empty()) {
-                    const int index = FindMountIndex(info->path);
-                    if (index >= 0)
-                        info->mount = mountInfos[index].id;
-                }
-            }
-            const auto found = directories.find({info->mount, info->path.Parent().GetStr()});
-            if (found == directories.end() || !found->second.filesystem->FileExist(info->path))
-                continue;
-            auto       &directory = found->second;
-            const auto *entry     = directory.manifest.Find(info->path.FileName());
-            if (entry && entry->id != info->uuid)
-                report.warnings.push_back({info->mount, info->path, 0, "Manifest identity supersedes assets.db identity"});
-            if (!info->uuid || !directory.manifest.IsComplete() || (entry && entry->id != info->uuid) || idMap.contains(info->uuid) ||
-                generatedAssets.contains(info->uuid) || cachedIdentities.contains(info->uuid))
-                continue;
-            const auto owner = owners.find(info->uuid);
-            if (owner != owners.end() && (owner->second != &directory || !entry)) {
-                block(directory, "Cached identity conflicts with an authoritative source");
-                report.warnings.push_back({info->mount, info->path, 0, "Cached UUID belongs to a different manifest source"});
-                continue;
-            }
-            if (directory.cached.emplace(info->path, info).second) {
-                cachedIdentities.insert(info->uuid);
-                directory.sources.insert(info->path);
             }
         }
         for (const auto &[id, owner] : owners) {
@@ -1242,10 +1120,8 @@ namespace sky {
             for (const auto &path : directory.sources) {
                 if (directory.manifest.Find(path.FileName()) || directory.blocked || !directory.writable)
                     continue;
-                auto existing = FindSource(directory.mount, path);
-                if (const auto cached = directory.cached.find(path); !existing && cached != directory.cached.end())
-                    existing = cached->second;
-                const auto id = existing ? existing->uuid : migrationMode ? CalculateLegacyUuid(directory.mount, path) : Uuid::Create();
+                auto       existing = FindSource(directory.mount, path);
+                const auto id       = existing ? existing->uuid : migrationMode ? CalculateLegacyUuid(directory.mount, path) : Uuid::Create();
                 if (conflicts.contains(id) || generatedAssets.contains(id) || owners.contains(id)) {
                     block(directory, "Cached source UUID conflicts with a manifest identity");
                     break;
@@ -1278,10 +1154,8 @@ namespace sky {
                     }
                     continue;
                 }
-                auto       info     = FindSource(directory.mount, path);
-                const auto cached   = directory.cached.find(path);
-                const auto previous = info ? info : cached != directory.cached.end() ? cached->second : AssetSourcePtr{};
-                const auto id       = entry ? entry->id : previous ? previous->uuid : CalculateUuidByPath(path);
+                auto       info = FindSource(directory.mount, path);
+                const auto id   = entry ? entry->id : info ? info->uuid : CalculateUuidByPath(path);
                 if (info && info->uuid != id) {
                     report.warnings.push_back({directory.mount, path, 0, "Manifest identity supersedes cached source identity"});
                     generatedManifests.erase(info->uuid);
@@ -1299,15 +1173,11 @@ namespace sky {
                     continue;
                 }
                 if (!info) {
-                    if (cached != directory.cached.end() && cached->second->uuid == id) {
-                        info = cached->second;
-                    } else {
-                        info        = new AssetSourceInfo;
-                        info->uuid  = id;
-                        info->path  = path;
-                        info->mount = directory.mount;
-                        info->ext   = path.Extension();
-                    }
+                    info        = new AssetSourceInfo;
+                    info->uuid  = id;
+                    info->path  = path;
+                    info->mount = directory.mount;
+                    info->ext   = path.Extension();
                     InvalidatePath(path);
                     idMap.emplace(id, info);
                     pathMap[directory.mount].emplace(path, id);
@@ -1325,6 +1195,25 @@ namespace sky {
         }
         std::lock_guard publish(assetMutex);
         for (const auto &id : conflicts) {
+            const auto found = idMap.find(id);
+            if (found != idMap.end()) {
+                pathMap[found->second->mount].erase(found->second->path);
+                found->second->revision->fetch_add(1, std::memory_order_acq_rel);
+                InvalidatePath(found->second->path);
+                idMap.erase(found);
+            }
+            generatedManifests.erase(id);
+            std::erase_if(generatedAssets, [&](const auto &child) { return child.second.owner == id; });
+        }
+        // Prune sources that were removed externally from disk since the previous scan.
+        std::vector<Uuid> pruned;
+        for (const auto &[id, source] : idMap) {
+            const auto mountIt = scannedByMount.find(source->mount);
+            if (mountIt == scannedByMount.end() || !mountIt->second.contains(source->path)) {
+                pruned.push_back(id);
+            }
+        }
+        for (const auto &id : pruned) {
             const auto found = idMap.find(id);
             if (found != idMap.end()) {
                 pathMap[found->second->mount].erase(found->second->path);
@@ -1372,13 +1261,19 @@ namespace sky {
 
     void AssetDataBase::BuildAllTargets(const Uuid &uuid)
     {
-        const auto snapshot = CaptureSource(uuid);
-        if (!snapshot.source)
+        Uuid owner;
+        if (!GetOwner(uuid, owner)) {
             return;
+        }
+        const auto snapshot = CaptureSource(owner);
+        if (!snapshot.source) {
+            return;
+        }
         const auto cookCfg = AssetBuilderManager::Get()->GetCookConfig();
         const auto targets = cookCfg.GetTargets(CookJsonFor(snapshot), cookCfg.GetActivePlatform());
-        for (const auto &target : targets)
-            AssetBuilderManager::Get()->RequestCook(uuid, target);
+        for (const auto &target : targets) {
+            AssetBuilderManager::Get()->RequestCook(owner, target);
+        }
     }
 
     std::string AssetDataBase::CookJsonFor(const AssetSourceSnapshot &snapshot) const
@@ -1398,6 +1293,13 @@ namespace sky {
 
     AssetMutationResult AssetDataBase::SetCookJson(const Uuid &id, const std::string &cookJson)
     {
+        if (!cookJson.empty()) {
+            rapidjson::Document doc;
+            doc.Parse(cookJson.c_str(), cookJson.size());
+            if (doc.HasParseError() || !doc.IsObject()) {
+                return {FileOperationError::InvalidPath, "Cook settings must be a valid JSON object"};
+            }
+        }
         std::unique_lock writeLock(*mutationMutex);
         const auto       cancelled = SourceCancellation();
         const auto       source    = FindSource(id);

@@ -24,7 +24,8 @@ namespace sky {
 
     enum class IndexType : uint8_t {
         U16 = 0,
-        U32 = 1
+        U32 = 1,
+        END = 2
     };
 
     struct TriangleMesh : public RefObject {

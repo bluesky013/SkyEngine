@@ -4,6 +4,7 @@
 
 Define editor application/document ownership, project management, selection, commands and undo.
 ## Requirements
+
 ### Requirement: Native application shell without a UI toolkit
 
 The editor application SHALL create its main window through the existing native window framework
@@ -128,19 +129,11 @@ the shell or any concrete editor type.
 - **THEN** it SHALL appear in the toolbar and/or menus alongside the built-in actions
 
 ### Requirement: Cook targets from platform preset bundles
+Editor cook target queries SHALL resolve each target name to its output product bundle via `CookConfig::ResolveBundleForTarget(target)` rather than assuming target names equal bundle names.
 
-The editor SHALL resolve an asset's cook targets to the active platform's preset product bundles when
-the asset declares no cook-target override and the project declares no named targets, and the Cook
-action SHALL cook each of them.
-
-#### Scenario: Target-less project
-- **WHEN** an asset with no cook override is cooked and the project has no named targets
-- **THEN** the cook SHALL run for each product bundle in the active platform preset (e.g. common,
-  tex_pc) instead of doing nothing
-
-#### Scenario: Asset override wins
-- **WHEN** an asset declares cook targets
-- **THEN** the cook SHALL run for the declared targets
+#### Scenario: Target maps cleanly to its configured output bundle
+- **WHEN** `CookConfig` maps target `"windows"` to bundle `"tex_pc"`
+- **THEN** editor cook queries resolve `"tex_pc"` when checking or cooking that target
 
 ### Requirement: Asset browser actions
 
@@ -313,20 +306,11 @@ cached structure.
 - **THEN** the catalog SHALL return them (built on demand), not an empty set by default
 
 ### Requirement: Per-target cook state
+`EditorAssetCatalog::GetTargetInfos` SHALL resolve `bundle = cookCfg.ResolveBundleForTarget(target)` before querying `AssetManager::HasProduct(uuid, bundle)`.
 
-The catalog SHALL track cook/product state per asset UUID and product bundle (not per UUID alone) and
-SHALL expose an aggregate state for a UUID plus the per-bundle entries, so a multi-bundle cook reports
-each product.
-
-#### Scenario: Multi-bundle cook
-- **WHEN** a texture is cooked into `common` and `tex_pc`
-- **THEN** both targets' results SHALL be retained and the UUID's aggregate SHALL reflect failure if
-  any target failed
-
-#### Scenario: Product presence via framework
-- **WHEN** the detail view needs to know which targets have a product
-- **THEN** the catalog SHALL report it from the framework bundle lookup, without constructing storage
-  paths itself
+#### Scenario: Product readiness checks the resolved bundle
+- **WHEN** a texture product exists in bundle `"tex_pc"` for target `"windows"`
+- **THEN** `GetTargetInfos` queries `HasProduct(uuid, "tex_pc")` and reports the product as present
 
 ### Requirement: Private build listener
 

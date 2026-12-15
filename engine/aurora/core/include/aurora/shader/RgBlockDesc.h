@@ -25,6 +25,7 @@ namespace sky::aurora {
         INT,
         UINT,
         BOOL,
+        END,
     };
 
     struct RgField {

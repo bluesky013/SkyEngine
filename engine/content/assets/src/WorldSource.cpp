@@ -29,7 +29,7 @@ namespace sky {
             archive.EndArray();
         }
 
-        bool LoadWorldCells(WorldStreaming &streaming, JsonInputArchive &archive, std::string &error)
+        bool LoadWorldCells(WorldStreaming &streaming, JsonInputArchive &archive, std::string &error, bool skipMetadataOnlyComponents)
         {
             const rapidjson::Value *manifest = nullptr;
             archive.ForEachMember([&](const std::string &name, const rapidjson::Value &value) {
@@ -98,7 +98,7 @@ namespace sky {
                 }
                 for (uint32_t j = 0; j < actors; ++j) {
                     auto actor = std::make_unique<Actor>();
-                    if (!actor->LoadJson(archive, &error)) {
+                    if (!actor->LoadJson(archive, &error, skipMetadataOnlyComponents)) {
                         archive.End();
                         archive.End();
                         return false;
@@ -178,7 +178,7 @@ namespace sky {
         archive.EndObject();
     }
 
-    bool LoadWorldJson(JsonInputArchive &archive, WorldPtr &out, std::string &error)
+    bool LoadWorldJson(JsonInputArchive &archive, WorldPtr &out, std::string &error, bool skipMetadataOnlyComponents)
     {
         error.clear();
         if (!archive.GetError().empty()) {
@@ -193,7 +193,7 @@ namespace sky {
         const auto                          num = archive.StartArray("actors");
         for (uint32_t i = 0; i < num; ++i) {
             auto actor = std::make_unique<Actor>();
-            if (!actor->LoadJson(archive, &error) || !actor->GetUuid() || actorIndex.contains(actor->GetUuid())) {
+            if (!actor->LoadJson(archive, &error, skipMetadataOnlyComponents) || !actor->GetUuid() || actorIndex.contains(actor->GetUuid())) {
                 if (error.empty()) {
                     error = "Invalid or duplicate actor UUID";
                 }
@@ -261,7 +261,7 @@ namespace sky {
         }
         if (worldDesc)
             *candidate->GetMutableWorldDesc() = std::move(*worldDesc);
-        if (archive.HasMember("cells") && !LoadWorldCells(candidate->GetStreaming(), archive, error)) {
+        if (archive.HasMember("cells") && !LoadWorldCells(candidate->GetStreaming(), archive, error, skipMetadataOnlyComponents)) {
             return false;
         }
 

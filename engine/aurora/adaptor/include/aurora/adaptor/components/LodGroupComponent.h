@@ -7,12 +7,12 @@
 
 #include <aurora/adaptor/assets/LodGroupAsset.h>
 #include <aurora/adaptor/components/AuroraComponentData.h>
-#include <framework/asset/AssetHolder.h>
+#include <framework/asset/AssetManager.h>
 #include <framework/world/Component.h>
 
 namespace sky::aurora {
 
-    class LodGroupComponent : public ComponentAdaptor<LodGroupComponentData>, public IAssetReadyNotifier {
+    class LodGroupComponent : public ComponentAdaptor<LodGroupComponentData> {
     public:
         LodGroupComponent()           = default;
         ~LodGroupComponent() override = default;
@@ -24,7 +24,11 @@ namespace sky::aurora {
         void SetLodGroupUuid(const Uuid &uuid)
         {
             data.lodGroup = uuid;
-            lodGroupHolder.SetAsset(uuid, this);
+            const auto current = lodGroupAsset ? lodGroupAsset->GetUuid() : Uuid::GetEmpty();
+            if (current == uuid) {
+                return;
+            }
+            lodGroupAsset = uuid ? AssetManager::Get()->LoadAsset<sky::aurora::LodGroup>(uuid) : std::shared_ptr<Asset<sky::aurora::LodGroup>>{};
         }
         const Uuid &GetLodGroupUuid() const
         {
@@ -52,17 +56,15 @@ namespace sky::aurora {
         // Loaded asset payload (null until the async load completes).
         Asset<sky::aurora::LodGroup> *GetLodGroupAsset() const
         {
-            return lodGroupHolder.GetAsset().get();
+            return lodGroupAsset.get();
         }
         bool IsLodGroupLoaded() const
         {
-            return lodGroupHolder.IsLoaded();
+            return lodGroupAsset && lodGroupAsset->IsLoaded();
         }
 
-        void OnAssetLoaded(const Uuid &uuid, const std::string_view &type) override;
-
     private:
-        SingleAssetHolder<sky::aurora::LodGroup> lodGroupHolder;
+        std::shared_ptr<Asset<sky::aurora::LodGroup>> lodGroupAsset;
     };
 
 } // namespace sky::aurora

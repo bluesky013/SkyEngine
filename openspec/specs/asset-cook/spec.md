@@ -16,6 +16,7 @@ correlation, post-cook index visibility, and worker lifecycle.
 
 aurora mesh cook 管线:assimp 源导入、交错顶点流组装、meshopt 优化/可选 meshlet、AuroraMesh(v6)+ 独立 AuroraSkin(v2) 资产产物、builder 注册与 presets 配置。
 ## Requirements
+
 ### Requirement: Builders self-describe effective settings
 
 An asset builder SHALL be able to describe, for a given product bundle, the effective settings it
@@ -59,18 +60,11 @@ Importing a source asset SHALL copy it into the writable mount (workspace), assi
 - **THEN** the system SHALL schedule a cook for the current platform's target(s)
 
 ### Requirement: Project and asset cook configuration
+`CookConfig` SHALL keep `targets` (platform/quality targets supporting `extends` inheritance with cycle detection and `domainSettings`) orthogonal from `bundles` (product output directories), support case-insensitive target/platform lookup, clear stale `distributions` on reload, and provide default presets for `windows`, `macos`, `linux` (`tex_pc`), `ios`, `android`, and `harmonyos` in `configs/asset_build_presets.json`.
 
-A project-level cook config SHALL define platform-to-target presets and per-asset-kind settings (encoder, mips, compression). Each source asset SHALL be able to override these via the `cook` block of its line in the per-directory `assets.jsonl` manifest. The effective settings SHALL be the asset override applied over the project preset for the current platform. Both the project cook config and the asset manifest SHALL be human-editable text.
-
-#### Scenario: Asset override wins
-
-- **WHEN** an asset-level config sets a value that the project preset also sets
-- **THEN** the asset-level value SHALL be used for that asset
-
-#### Scenario: Project default applies
-
-- **WHEN** an asset has no override for a setting
-- **THEN** the project preset value for the current platform SHALL apply
+#### Scenario: Target inheritance merges settings and rejects cycles
+- **WHEN** a target specifies `"extends"` referencing a parent target
+- **THEN** child settings override parent settings while cyclic `extends` chains fail configuration loading
 
 ### Requirement: Per-asset user cook config
 
@@ -114,166 +108,6 @@ Cook MAY compress product data. The product header SHALL record the compression 
 - **WHEN** an acquired provider remains referenced while its registry replacement is removed or disabled
 - **THEN** the acquired provider object SHALL remain valid until that handle is released, with defining DLL code remaining process-resident, while subsequent acquisition observes the current selection
 
-### Requirement: Cook worker protocol integrity
-
-The out-of-process cook worker SHALL frame its protocol on stdout with a defined length-prefixed encoding and SHALL send logs to stderr so frames are never corrupted; it SHALL start with the same mount namespace and platform target as the editor.
-
-#### Scenario: Logs do not corrupt the protocol
-
-- **WHEN** the worker writes logs while serving requests
-- **THEN** logs SHALL go to stderr and stdout SHALL carry only protocol frames
-
-#### Scenario: Worker shares the mount namespace
-
-- **WHEN** the worker resolves a source path
-- **THEN** it SHALL use the same mounts and platform target as the editor
-
-### Requirement: Length-prefixed frame protocol
-
-The out-of-process cook worker SHALL exchange messages as length-prefixed frames over the child's standard output, where each frame is a little-endian unsigned 32-bit payload length followed by a UTF-8 JSON payload. The reader SHALL reassemble frames across partial reads and SHALL reject a declared length above a configured maximum as a desynchronized channel.
-
-#### Scenario: Reassemble a split frame
-
-- **WHEN** a frame's length header and payload arrive across multiple reads
-- **THEN** the reader SHALL deliver exactly one complete message with the original payload bytes
-
-#### Scenario: Oversized frame rejected
-
-- **WHEN** a frame declares a payload length above the maximum
-- **THEN** the channel SHALL fail with a desynchronization error instead of allocating unbounded memory
-
-### Requirement: Log separation
-
-Worker logs SHALL be written to standard error, and standard output SHALL carry only protocol frames so logs can never corrupt the protocol stream.
-
-#### Scenario: Logs do not corrupt the protocol
-
-- **WHEN** the worker writes log lines while serving requests
-- **THEN** those lines SHALL be read from standard error and forwarded to the engine logger, and standard output SHALL contain only valid frames
-
-#### Scenario: Malformed stdout fails the session
-
-- **WHEN** a non-frame byte sequence appears on standard output
-- **THEN** the reader SHALL treat the channel as failed and fail the in-flight requests rather than misinterpreting the stream
-
-#### Scenario: Default logger cannot corrupt frames
-
-- **WHEN** the worker runs engine logging during a cook, even though the engine logger's default stream is standard output
-- **THEN** the worker SHALL direct the logger to standard error before engine initialization, and SHALL also preserve a private descriptor for frames and redirect process standard output to standard error, so standard output carries only frames even if a non-logger component writes to standard output directly
-
-### Requirement: Protocol version handshake
-
-On startup the worker SHALL perform a version handshake before accepting cook requests, and a protocol version mismatch SHALL fail the session.
-
-#### Scenario: Handshake succeeds
-
-- **WHEN** the worker starts and the parent sends a hello with a supported protocol version
-- **THEN** the worker SHALL reply that it is ready together with its platform target
-
-#### Scenario: Version mismatch rejected
-
-- **WHEN** the parent's protocol version is not supported by the worker
-- **THEN** the session SHALL fail and no cook request SHALL be sent
-
-### Requirement: Mode-agnostic cook completion
-
-The loading layer SHALL depend only on an `ICookRunner` abstraction and the build-finished event, so that an in-process cook and an out-of-process cook raise the same completion event and are indistinguishable to the loader. The cook mode SHALL be selectable by configuration, defaulting to in-process.
-
-#### Scenario: Same event for both modes
-
-- **WHEN** a cook requested through the out-of-process runner completes
-- **THEN** it SHALL raise the same build-finished event, carrying uuid, target, return code, and error, as an in-process cook
-
-#### Scenario: In-process default
-
-- **WHEN** no cook mode is configured
-- **THEN** cooks SHALL run in-process on the cook pool
-
-#### Scenario: Out-of-process selected
-
-- **WHEN** the configuration selects the out-of-process mode
-- **THEN** cooks SHALL be dispatched to the worker process instead of running in the editor process
-
-### Requirement: Request and response correlation
-
-Each cook request SHALL carry a unique identifier and the asset uuid and target; the worker SHALL echo the identifier, uuid, target, return code, and any error in its response. A result SHALL be matched to its in-flight request by identifier, and the uuid and target SHALL be preserved for the completion event.
-
-#### Scenario: Result matched to request
-
-- **WHEN** the worker returns a result carrying the identifier of a queued request
-- **THEN** the runner SHALL complete exactly that request with the returned return code and error
-
-#### Scenario: Unknown response dropped
-
-- **WHEN** a result arrives whose identifier does not match any in-flight request
-- **THEN** the runner SHALL discard it and record a warning
-
-### Requirement: Worker shares the editor context
-
-The worker SHALL start with the same mount namespace and platform target as the editor and SHALL report its platform target in the handshake, so that path resolution and product placement match the editor.
-
-#### Scenario: Same mounts and target
-
-- **WHEN** the worker resolves a source path and writes a product
-- **THEN** it SHALL use the same mounts and platform target as the editor
-
-#### Scenario: Identity is stable
-
-- **WHEN** the worker cooks an asset
-- **THEN** the produced product SHALL keep the source uuid and the target bundle's product index SHALL map the logical path to that uuid
-
-### Requirement: Worker capability parity
-
-The worker SHALL provide the same asset-building capabilities as the editor by loading the same builder modules before serving requests; linking the framework alone SHALL NOT be assumed to provide builders. On a platform where the required builders are not built, a cook request SHALL fail observably rather than report success.
-
-#### Scenario: Worker has builders
-
-- **WHEN** the worker starts
-- **THEN** it SHALL register the same builders as the editor (loaded from the builder modules) before accepting cook requests
-
-#### Scenario: Missing builders fail the cook
-
-- **WHEN** a cook is requested on a worker that has no builder for the asset
-- **THEN** the request SHALL complete with a failure result and the pending load SHALL become failed
-
-### Requirement: Post-cook index visibility
-
-When an out-of-process cook completes successfully, the editor SHALL resolve the cooked asset by its logical path, which requires refreshing the editor's in-memory product mapping; the editor SHALL NOT rely on a mapping read only at bundle registration.
-
-#### Scenario: Path resolves after out-of-process cook
-
-- **WHEN** an out-of-process cook writes a product index entry for a path
-- **THEN** a subsequent load of that path in the editor SHALL resolve to the cooked uuid
-
-#### Scenario: Single writer
-
-- **WHEN** the editor uses out-of-process cook
-- **THEN** only the worker SHALL write the product index and manifests for that bundle, and the editor SHALL NOT run concurrent in-process cooks into the same bundle
-
-### Requirement: Worker lifecycle and failure handling
-
-The runner SHALL maintain a persistent worker per session, and on a per-request timeout, unexpected worker exit, or protocol failure it SHALL fail every in-flight request and permit a fresh worker to be started on the next request. A failed cook SHALL resolve the pending load to a failed state and SHALL NOT leave it stranded in the loading state.
-
-#### Scenario: Timeout fails the request
-
-- **WHEN** a cook request does not complete within its timeout
-- **THEN** the request SHALL fail, the worker SHALL be terminated, and the pending load SHALL become failed
-
-#### Scenario: Crash fails in-flight requests and restarts
-
-- **WHEN** the worker exits unexpectedly while requests are in flight
-- **THEN** all in-flight requests SHALL fail and a subsequent request SHALL start a fresh worker
-
-#### Scenario: Clean shutdown on drain
-
-- **WHEN** the runner is drained
-- **THEN** the worker SHALL be asked to shut down and SHALL be terminated if it does not exit, leaving no orphan process
-
-#### Scenario: Blocked reader threads unblock and join
-
-- **WHEN** the worker is killed or drained while the parent's stdout/stderr reader threads are blocked on a read
-- **THEN** those reads SHALL be unblocked, the threads SHALL join before the channel is destroyed, and shutdown SHALL complete without hanging or a use-after-free
-
 ### Requirement: Manifest per-asset cook override schema
 
 The source manifest (`assets.jsonl`) entry SHALL support an optional `cook` object with a `targets` array
@@ -298,48 +132,18 @@ absent from `settings[target]` SHALL fall back to the global per-bundle preset. 
 - **THEN** the value is ignored and does not affect resolution
 
 ### Requirement: Effective cook settings resolution
+Effective cook settings SHALL resolve bundle defaults overlaid with per-target `domainSettings` and per-asset sparse overrides consistently across in-process editor cooking and stateless `AssetTool` batch cooking.
 
-The effective settings for an asset and target SHALL be the global builder preset for the target's bundle
-overlaid key-by-key with `cook.settings[target]`. The effective target set SHALL remain: asset `targets` if
-present, else project targets, else the active platform's preset bundles. The framework SHALL resolve this
-and pass the flattened per-target override to the builder through the build request; builders SHALL NOT read
-the manifest.
-
-#### Scenario: Override wins over the global preset
-
-- **WHEN** the `tex_mobile` global preset is ASTC 4x4 with mips and the asset override sets `generateMip=false`
-- **THEN** the effective `tex_mobile` config has `generateMip=false` and the global ASTC 4x4 encode
-
-#### Scenario: Unset key uses the global preset
-
-- **WHEN** an asset has a `tex_pc` override that sets only `quality`
-- **THEN** the effective `tex_pc` `encode`/`srgb`/`block`/`maxSize`/`generateMip` equal the global `tex_pc` preset values
-
-#### Scenario: Asset targets override project targets
-
-- **WHEN** the manifest lists `targets:["tex_mobile"]` and the project declares other targets
-- **THEN** the asset is cooked only for `tex_mobile`
-
-#### Scenario: Override travels with the build request
-
-- **WHEN** the framework builds asset `X` for target `T`
-- **THEN** `AssetBuildRequest.settings` carries `X`'s resolved `T` override, for both the in-process and the worker cook path
+#### Scenario: Sparse asset override beats target and bundle defaults
+- **WHEN** an asset specifies sparse cook settings for a target
+- **THEN** overridden keys take precedence while unset keys inherit from the target/bundle preset
 
 ### Requirement: Manifest write API for cook overrides
+`AssetDataBase::SetCookJson` SHALL validate that any non-empty cook JSON payload parses as a valid JSON object before persisting it to `assets.jsonl`.
 
-`AssetDataBase` SHALL provide a setter that replaces the `cook` block of a writable asset's manifest entry
-while preserving the entry's `file` and `id` (and any unrelated fields), and SHALL reject the write for a
-read-only mount. Writing SHALL persist to the manifest and invalidate the manifest cache.
-
-#### Scenario: Persist an override and reload
-
-- **WHEN** a writable asset's `cook` block is set and the manifest cache is invalidated
-- **THEN** reloading returns the written `cook` block with `file`/`id` unchanged
-
-#### Scenario: Read-only mount rejects the write
-
-- **WHEN** a `cook` write targets an asset on a read-only mount
-- **THEN** the write is rejected and the manifest is unchanged
+#### Scenario: Malformed or non-object cook JSON is rejected
+- **WHEN** a caller passes invalid JSON or a JSON array to `SetCookJson`
+- **THEN** `SetCookJson` rejects the write without modifying the directory manifest
 
 ### Requirement: Builder-declared reflected settings type
 
@@ -403,57 +207,22 @@ PNG/JPG/JPEG/HDR SHALL 通过 `stb_image` 解码为 RGBA8（HDR 为浮点）。`
 - **THEN** 构建失败并记录错误，不产出资产
 
 ### Requirement: mip 生成与压缩管线
+`ImageCompressor` SHALL synchronize `ispc_texcomp` dynamic module initialization with a mutex for wave-parallel cooking, validate RGBA8/mip bounds, and report explicit failure status (`HasSucceeded()`/`GetError()`) on missing symbols or `astcenc_*` errors instead of emitting zeroed blocks. `AuroraImageBuilder` SHALL skip 8-bit LDR block compression for `RGBA32_SFLOAT` HDR sources and SHALL propagate `ImageCompressor` errors as `AssetBuildRetCode::FAILED`. `ImageSource` (`ParseKtx1`/`ParseKtx2`) SHALL bounds-check header lengths, dimensions, mip/layer counts, layer-stride OOM, and slice offsets without clobbering output on failure.
 
-图像管线 SHALL 依序支持：最大尺寸缩放、可选 sRGB 线性化、mip 链生成（滤波核 SHALL 支持 `Box` / `Kaiser` / `Lanczos3`）、按目标格式压缩。分离式 polyphase 权重 SHALL 按每个输出采样中心的真实距离 `(tap - center)` 计算并归一化（SHALL NOT 使用会引入半像素偏移的共享窗口）。ASTC SHALL 通过 `astc-encoder` 静态库（`3rdParty::astc`）编码，BC SHALL 通过 `ispc_texcomp`（`3rdParty::ispc_texcomp`）编码 BC7。切片字节大小 SHALL 使用 `aurora/rhi` 的 `GetImageFormatInfo` / `GetImageRowPitch` / `GetImageSlicePitch` 的块对齐算法计算，SHALL NOT 复用 legacy `rhi` 的格式表。像素读取 SHALL 支持 `U8` / `HALF` / `Float` 三种源类型。
+#### Scenario: HDR texture under compressed bundle preset preserves float format
+- **WHEN** a `.hdr` source is cooked against a bundle configured for BC7 or ASTC compression
+- **THEN** `AuroraImageBuilder` emits uncompressed `RGBA32_SFLOAT` instead of feeding float data into an 8-bit LDR encoder
 
-#### Scenario: 生成完整 mip 链
-
-- **WHEN** `generateMip = true` 且源为 2D
-- **THEN** `mipLevels == GetMipLevel(width, height)`，每级尺寸减半（下限 1）
-
-#### Scenario: 选择滤波核
-
-- **WHEN** mip 生成配置为 `Box` / `Kaiser` / `Lanczos3` 之一
-- **THEN** 使用对应滤波核；纯色输入在归一化权重下保持原色
-
-#### Scenario: 采样 tap 对齐
-
-- **WHEN** 对 `[0,1,2,3]` 做精确 2x `Box` 下采样
-- **THEN** 结果为 `[0.5, 2.5]`（相邻像素平均值），SHALL NOT 出现半像素偏移
-
-#### Scenario: 16 位源滤波
-
-- **WHEN** 源格式为 `R16`/`RGBA16`（`PixelType::HALF`）
-- **THEN** 滤波按 half->float 读取像素，SHALL NOT 退化为全 0
-
-#### Scenario: ASTC 与 BC 编码
-
-- **WHEN** 目标格式为 ASTC（mobile）或 BC7（desktop）
-- **THEN** 分别经 astc-encoder / ispc 产出块数据，`format` 为对应 `sky::aurora::PixelFormat`，切片大小按块对齐
-
-#### Scenario: 关闭压缩回退未压缩
-
-- **WHEN** 目标 bundle 未配置压缩格式
-- **THEN** 产出未压缩 RGBA8，`format` 为对应非块格式
+#### Scenario: Malformed KTX header is rejected before allocation
+- **WHEN** `LoadKtx` receives a truncated KTX1/KTX2 buffer or one with oversized `kvBytes`/`layers`/`levelCount`
+- **THEN** `LoadKtx` returns `false` without allocating oversized buffers or clobbering caller output
 
 ### Requirement: per-bundle 格式策略与产品 bundle
+`AuroraImageBuilder` SHALL return `IsPlatformDependent() == true`, resolve image build presets using `request.bundle` (falling back to `request.target` only when `request.bundle` is empty), and ship valid `Quality` enumerators in `configs/image_build_presets.json`.
 
-cook SHALL 提供 `configs/image_build_presets.json`，映射 bundle → 图像构建配置（`format` / `quality` / `block` / `maxSize` / `generateMip`），并含 `defaultBundle`。`AuroraImageBuilder::LoadConfig` SHALL 读取该配置；`Request` SHALL 以 `request.target`（当其为已知 bundle）否则 `defaultBundle` 解析输出 bundle。`AssetManager::GetBundle` SHALL 返回 key 精确匹配的 bundle；`target` 为空时 SHALL 返回第一个 bundle。SHALL NOT 返回第一个“不匹配”的 bundle。
-
-#### Scenario: 按 bundle 选择格式
-
-- **WHEN** `target = "tex_mobile"`
-- **THEN** 使用该 bundle 的 ASTC 配置编码并写入 `tex_mobile` 产品目录
-
-#### Scenario: 未指定 target 用默认 bundle
-
-- **WHEN** `request.target` 为空
-- **THEN** 使用 `defaultBundle` 的配置与产品 bundle
-
-#### Scenario: 命名 bundle 精确匹配
-
-- **WHEN** `GetBundle("tex_pc")` 且存在同名 bundle
-- **THEN** 返回该 bundle；不存在时返回 `nullptr`（不返回其它 bundle）
+#### Scenario: Image products are marked platform-dependent
+- **WHEN** `CookCache` evaluates a texture cooked for `windows` (`BC7`) while cooking `android` (`ASTC`)
+- **THEN** `AuroraImageBuilder::IsPlatformDependent() == true` prevents cross-target portable reuse
 
 ### Requirement: Per-asset image cook override
 
@@ -611,13 +380,11 @@ Cook SHALL 按 POSITION/NORMAL/TANGENT/UV1/COLOR/JOINTS/WEIGHTS 的既有顺序�
 - **THEN** SHALL 发布独立 Mesh/Skin/Skeleton 产品，默认组合存入导入元数据而非 Mesh 依赖表
 
 ### Requirement: builder 注册与 presets
+`AuroraMeshBuilder` SHALL resolve mesh build presets using `request.bundle` (falling back to `request.target` only when `request.bundle` is empty). `AssetBuilderManager` SHALL guard builder lookups with `std::shared_mutex`, detach before draining on `UnRegisterBuilder`, and deduplicate/reject self-loops in `AssetBuilder::AddAssetDependency`.
 
-`AuroraMeshBuilder` SHALL 注册扩展名 `{.gltf,.glb,.fbx,.obj}`，`QueryType` 返回 "AuroraMesh";`mesh_build_presets.json` SHALL 提供 `defaultBundle` + 每 bundle 的 `tangents`/`optimize`/`meshlets`/`skinning` 开关，未知 bundle SHALL 回退默认并告警。
-
-#### Scenario: presets 解析
-
-- **WHEN** 加载含两个 bundle 的 presets json
-- **THEN** 指定 bundle 命中，未知 key 回退 defaultBundle
+#### Scenario: Mesh builder resolves presets by bundle key
+- **WHEN** `AuroraMeshBuilder::Request` receives distinct `request.target` and `request.bundle`
+- **THEN** it resolves presets using `request.bundle`
 
 ### Requirement: Deterministic constrained tetrahedral binding
 The authoring algorithm SHALL retain mandatory control-point identities, positions and modes, construct validated positive-volume tetrahedra, and assign every binding position to a containing tetrahedron with at most four nonnegative normalized bone weights. Automatic fitting SHALL use the display position as its binding position. Explicit supplied-cage displacement binding MAY use a persisted positive binding-position scale without modifying the display geometry or physical cage. The algorithm SHALL reject invalid coverage or insufficient budgets without silently moving constraints or using nearest-four binding.
@@ -697,13 +464,11 @@ When `SKY_BUILD_USD` is enabled on a supported desktop Develop host, `AssetTool`
 - **AND** `SKY_BUILD_USD=OFF` builds and game runtime configurations SHALL exclude all `SkyUsd.*` modules
 
 ### Requirement: Multi-file sublayer filtering and incremental cook fingerprinting
+Builders with auxiliary disk inputs (including `UsdSceneBuilder`, `SoftBodyBuilder`, and `NaviMeshBuilder`) SHALL implement `CollectAdditionalInputFiles` so `CookCache` fingerprints all referenced source files and invalidates cached products when any auxiliary input changes or becomes unreadable.
 
-`AssetBuilder` SHALL expose `IsPrimarySource` and `CollectAdditionalInputFiles` hooks consumed by `AssetDataBase` and `AssetBuilderManager`. `UsdSceneBuilder` SHALL exclude USD sublayer files from standalone `World` source registration during scans and SHALL report all non-root local sublayers so `PrepareRequest` folds their file content hashes into `inputFingerprint` and stale-publication guards.
-
-#### Scenario: Editing only a sublayer invalidates the parent scene build fingerprint
-- **WHEN** a project contains `assets/level.usda` referencing `assets/layers/level/base.usda` and `assets/layers/level/agent.usda`
-- **THEN** `AssetDataBase::Load` SHALL register only `level.usda` as a `World` source asset
-- **AND** modifying only `agent.usda` SHALL change `PrepareRequest`'s `inputFingerprint` for `level.usda`
+#### Scenario: Editing a referenced mesh or world invalidates dependent cook key
+- **WHEN** a `.softbodyrig` source mesh or `.navmesh` source world is modified on disk
+- **THEN** `CollectAdditionalInputFiles` supplies its path and `CookCache` computes a new `CookKey`
 
 ### Requirement: Strict USD World compilation fails closed on missing schemas or unresolved references
 
@@ -712,3 +477,35 @@ Compiling a composed USD stage to `WorldAssetData` SHALL fail explicitly with di
 #### Scenario: Unknown component or missing asset reference aborts cook
 - **WHEN** a `.usda` scene declares an unregistered component or references a missing mesh/material path
 - **THEN** `CompileUsdStageToWorld` and `UsdSceneBuilder::Request` SHALL return a failure status without publishing a partial or silently stripped `World` product
+
+### Requirement: Versioned SHA-256 CookCache and cross-target portable reuse
+`CookCache` SHALL compute deterministic length-prefixed SHA-256 `CookKey` fingerprints (incorporating `sourceUuid`, builder id/version, `IsPlatformDependent`, target, effective settings, source bytes, additional input hashes, and direct dependency cook keys), persist atomic per-`(target, bundle)` `.cookstate` files with collision-free filenames, skip unchanged cooks after fast 64B `SPRD v2` header validation, and reuse portable (`!IsPlatformDependent()`) products across targets via native hardlink (or atomic byte copy fallback) while refreshing `ProductIndexCache`.
+
+#### Scenario: Warm cook skips unchanged assets and cross-target reuses portable outputs
+- **WHEN** `AssetTool --cook-all` runs a second time unchanged, and then runs for another target platform
+- **THEN** the warm run skips all unchanged assets and the cross-target run reuses portable products while re-cooking only platform-dependent assets
+
+### Requirement: Orphan product reclamation
+`CookCache::ReclaimOrphanProducts` SHALL remove stale `<uuid>.bin` files and stale `product.idx` entries not present in the active product set for every targeted bundle (including bundles whose sources were all deleted), reporting explicit failure if directory traversal or existing `product.idx` loading fails.
+
+#### Scenario: Deleting a source reclaims its orphan product and index entry
+- **WHEN** a source asset is deleted and `AssetTool --cook-all` completes with zero failures
+- **THEN** its orphan `.bin` file and `product.idx` entry are removed from the targeted bundle
+
+### Requirement: Stateless batch AssetTool CLI
+`AssetTool` SHALL operate as a stateless batch CLI supporting `--cook-all`, `--cook-ids <csv>`, `--target`/`--platform <name>`, `--bundles <csv>`, `--audit-products <manifest>`, `--dump-index <product.idx>`, `--migrate`, and `--help`, executing independent sources within each topological wave concurrently on `AssetExecutor::cookPool`.
+
+#### Scenario: Batch CLI inspects binary product.idx and filters bundles
+- **WHEN** `AssetTool --cook-all --target macos --bundles common` and `AssetTool --dump-index <path>` are invoked
+- **THEN** only the `common` bundle is cooked and `--dump-index` prints all `SPDI v1` entries
+
+### Requirement: Builder Path Validation and Thread-Safe Registries
+`SoftBodyBuilder` SHALL resolve materials using `request.bundle` (fallback `request.target`) and resolve source mounts via `AssetDataBase::CaptureSource`. `NaviMeshBuilder` SHALL validate `source.scene` via `NormalizeLogicalPath` (rejecting traversal/absolute/colon paths), guard null `GetWorkSpaceFs()`, check `NaviMeshExportMode::END`, load the source world headlessly with `skipMetadataOnlyComponents = true` (skipping registered metadata-only components without runtime factories while still rejecting unknown or duplicate component types), and record `source.scene` only as a build-time source dependency (not a runtime product dependency). `UsdComponentAdapterRegistry` SHALL protect adapter maps with `mutable std::shared_mutex`.
+
+#### Scenario: NaviMeshBuilder rejects path traversal without polluting runtime dependencies
+- **WHEN** a `.navmesh` source specifies `scene` as `"../outside.world"`
+- **THEN** `NaviMeshBuilder::Request` fails with `AssetBuildRetCode::FAILED` without reading files outside the workspace
+
+#### Scenario: Headless navigation cook skips registered metadata-only components
+- **WHEN** `AssetTool` cooks a `.navmesh` referencing a `.world` containing render components registered only as persistent metadata (`Aurora.Metadata` without `Aurora.Render`)
+- **THEN** `LoadWorldJson(..., skipMetadataOnlyComponents = true)` instantiates available physics/navigation components, skips registered metadata-only components, and still rejects unknown or duplicate component types

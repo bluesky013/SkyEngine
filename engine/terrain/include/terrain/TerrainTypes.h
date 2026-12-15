@@ -15,6 +15,7 @@ namespace sky::terrain {
     enum class TerrainHeightFormat : uint8_t {
         R16_UNORM  = 0,
         R32_SFLOAT = 1,
+        END        = 2,
     };
 
     struct TerrainTileCoord {

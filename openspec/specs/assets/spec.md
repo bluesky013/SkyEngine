@@ -4,6 +4,7 @@
 
 Define source identity, mutation, provenance, product loading, content data and derived-data caching.
 ## Requirements
+
 ### Requirement: Ordered mount list
 
 The asset database SHALL expose its source mounts as an ordered list, each carrying a stable id, a
@@ -32,17 +33,11 @@ consumers do not re-derive provenance by probing filesystems.
 - **THEN** it SHALL obtain it from the recorded owning mount, not by testing each filesystem
 
 ### Requirement: Single-pass all-mount scan
+`AssetDataBase::RebuildCacheFromScan` SHALL scan all registered mounts using per-directory `assets.jsonl` manifests as the sole source identity authority (without `assets.db` or `markedName` registries) and SHALL prune stale/ghost entries whose source files were deleted externally.
 
-The source rebuild scan SHALL iterate the mount list and perform one recursive discovery pass per
-mount, testing builder-known extensions during the walk (not one full walk per extension).
-
-#### Scenario: One walk per mount
-- **WHEN** the source cache is rebuilt
-- **THEN** each mount SHALL be walked once and files of builder-known extensions SHALL be registered
-
-#### Scenario: Workspace shadowing
-- **WHEN** the same logical path exists in the writable mount and a later read-only mount
-- **THEN** the writable mount's source SHALL win
+#### Scenario: Externally deleted source is pruned on rescan
+- **WHEN** a previously indexed source file is deleted on disk and `RebuildCacheFromScan` runs
+- **THEN** the ghost entry is pruned from in-memory lookup maps (`idMap`, `pathMap`, and generated-asset caches)
 
 ### Requirement: Read-only identity without writes
 
@@ -59,18 +54,11 @@ as before.
 - **THEN** its identity SHALL come from (and be persisted to) the directory `assets.jsonl`
 
 ### Requirement: Loading is always from cooked products
+Runtime asset loading SHALL always read cooked product files from mounted `AssetProductBundle` instances rather than authoring source files or `assets.jsonl` manifests.
 
-The editor and the runtime SHALL load asset data exclusively from cooked products through the same product-based loader (`AssetManager`) and the same product path-to-UUID index. Neither the editor nor the runtime SHALL load asset data from source files. The source catalog (`assets.jsonl` / `assets.db`) MUST NOT be used to obtain asset data; it MAY only be queried to resolve a path/id, check existence, or select a cook target — never for asset data.
-
-#### Scenario: Editor loads products
-
-- **WHEN** an editor consumer requests an asset
-- **THEN** it SHALL load the cooked product payload through `AssetManager`, exactly as the runtime does
-
-#### Scenario: Editor load reads no source
-
-- **WHEN** the editor loads an asset
-- **THEN** it SHALL read only cooked products and the product index, and MUST NOT read the source file or the source manifest for asset data
+#### Scenario: Runtime loads strictly from mounted product bundles
+- **WHEN** `AssetManager::LoadAsset` runs with `AssetLoadPolicy::ProductsOnly`
+- **THEN** only mounted product bundles are consulted and missing products fail without accessing source directories
 
 ### Requirement: Product payloads reference assets by UUID only
 
@@ -102,110 +90,29 @@ For AllowCook path loads with an editor source catalog, the loader SHALL resolve
 - **THEN** the load SHALL report missing rather than selecting an arbitrary product
 
 ### Requirement: On-demand cook when a product is missing
+When `AssetLoadPolicy::AllowCook` is requested and a product is missing from mounted bundles, `AssetManager` SHALL check `ISourceCatalog` (backed by `AssetDataBase` manifests) and trigger an on-demand cook through `ICookRunner` after releasing any per-UUID load slot lock.
 
-When a load request finds no product, the loader SHALL consult source existence: if a source record exists it SHALL schedule one cook (coalesced per UUID) and return the asset in a **LOADING** state, becoming **LOADED** on cook success or **FAILED** on cook failure; if no source record exists it SHALL report the asset as missing. Source existence SHALL mean an `AssetDataBase` record for the UUID, not the presence of the `assets.db` file. In the runtime the source locator is empty, so a missing product SHALL be a hard error.
-
-#### Scenario: Missing product with a source triggers a cook
-
-- **WHEN** the loader finds no product but a source record exists
-- **THEN** it SHALL schedule a cook and return the asset in a LOADING state
-
-#### Scenario: Cook target from the effective cook configuration
-
-- **WHEN** a cook is scheduled
-- **THEN** the target bundle SHALL be chosen from the effective cook configuration (asset override × project preset × current platform), defaulting to the primary bundle
-
-#### Scenario: Missing product without a source reports missing
-
-- **WHEN** the loader finds no product and no source record exists
-- **THEN** it SHALL report the asset as missing
-
-#### Scenario: Runtime missing product errors
-
-- **WHEN** the runtime loads an asset with no product
-- **THEN** the load SHALL fail, and no cook SHALL be attempted
-
-#### Scenario: Cook failure leaves the asset FAILED
-
-- **WHEN** a scheduled cook fails or no builder is available for the source
-- **THEN** the asset SHALL become FAILED (not remain LOADING), MUST NOT fall back to the source, and a later load SHALL re-attempt
-
-#### Scenario: Dependencies trigger their own cooks
-
-- **WHEN** an asset's product exists but a dependency's product is missing with an available source
-- **THEN** the dependency's load SHALL schedule its own cook and the dependent asset SHALL wait for the dependency chain
+#### Scenario: On-demand cook does not hold per-UUID load slot lock
+- **WHEN** `LoadAsset(uuid, AssetLoadPolicy::AllowCook)` misses in product bundles and invokes `LoadAssetOnDemand`
+- **THEN** the per-UUID slot mutex is unlocked and released before on-demand cook submission so synchronous cook callbacks cannot deadlock
 
 ### Requirement: Cook completion is reported as an event
+In-process cook completion SHALL raise the framework build completion event carrying `AssetBuildResult` (`SUCCESS`, `FAILED`, or `SKIPPED`).
 
-Cook completion SHALL be reported through an asset event keyed by the asset UUID, carrying success or failure, so a LOADING asset can transition and the caller can react. Both cook modes SHALL raise the same event.
-
-#### Scenario: Success completes the pending asset
-
-- **WHEN** a cook finishes successfully
-- **THEN** the build-finished event SHALL be raised for the asset UUID and the asset SHALL become LOADED
-
-#### Scenario: Failure leaves the asset FAILED
-
-- **WHEN** a cook finishes with a failure
-- **THEN** the event SHALL carry the failure and the asset SHALL become FAILED
-
-### Requirement: Cook supports in-process and out-of-process runners
-
-The system SHALL support cooking in-process (the same process as the editor) or out-of-process (a separate process), selectable by configuration. The loading layer SHALL depend only on the cook-completion event and MUST NOT depend on the cook mode.
-
-#### Scenario: In-process cook completes in-process
-
-- **WHEN** the in-process runner is configured and a cook is scheduled
-- **THEN** the build SHALL run on a cook pool (not the loader pool) and raise the completion event in the same process
-
-#### Scenario: Out-of-process cook raises the same event
-
-- **WHEN** the out-of-process runner is configured and a cook is scheduled
-- **THEN** the build SHALL run in a separate process and, on completion, the same in-process completion event SHALL be raised
+#### Scenario: Skipped and succeeded cooks notify listeners consistently
+- **WHEN** a cook completes with `SUCCESS`, `SKIPPED`, or `FAILED`
+- **THEN** registered build listeners receive the completion result with its final `retCode` and error message
 
 ### Requirement: Concurrency safety for load and cook
+`AssetManager` SHALL coalesce concurrent header loads per UUID using non-blocking per-UUID `InFlightLoad` slots (released via RAII before dependency recursion or on-demand cook, without recursive orchestration locks), allowing distinct UUIDs to perform `ioPool` reads in parallel. `AssetManager` SHALL detect dependency cycles across both direct loads and on-demand deserialization via `inFlightDepEdges` under `slotMutex`, SHALL assign `AssetBase::dependencies` under `slotMutex` to prevent races with `BuildDependencyGraph`, and SHALL publish product mutations through `ProductChangeFeed` (`ConsumeProductChanges` reading `productChangeSerial` under `slotMutex`).
 
-Loading and cooking SHALL not deadlock or lose state: an in-process cook MUST NOT occupy a loader worker while waiting, `product.index` writes SHALL be serialized per bundle, and a LOADING asset's wait handle SHALL be established before its cook is scheduled. On-demand coalescing SHALL be **atomic**: concurrent loads of the same UUID SHALL reuse the existing wait handle and MUST NOT overwrite it, exactly one cook SHALL be scheduled per in-flight UUID, and a scheduled cook SHALL NOT be dropped while a waiter depends on it. Reading the wait handle SHALL be synchronized (no unsynchronized read). File-product loads SHALL also coalesce: concurrent calls for the same UUID SHALL perform at most one header read/schedule and return the same `LOADING` or `LOADED` asset; recursive dependency loads SHALL NOT deadlock.
+#### Scenario: Concurrent loads of independent UUIDs execute I/O in parallel
+- **WHEN** multiple threads call `LoadAsset` or `LoadAssetAsync` for distinct UUIDs
+- **THEN** their header reads execute concurrently without blocking on a single global recursive lock
 
-#### Scenario: No loader-pool starvation
-
-- **WHEN** an on-demand cook is scheduled from a load running on the asset pool
-- **THEN** the cook SHALL run without occupying a loader worker, so the pool cannot deadlock
-
-#### Scenario: Concurrent index updates do not lose entries
-
-- **WHEN** multiple cooks complete for the same bundle
-- **THEN** each `product.index` update SHALL be serialized so no entry is lost
-
-#### Scenario: Wait handle ready before cook
-
-- **WHEN** a load returns a LOADING asset
-- **THEN** its wait handle SHALL already be established so a blocking wait unblocks on LOADED or FAILED
-
-#### Scenario: Concurrent loads coalesce without orphaning a waiter
-
-- **WHEN** multiple threads load the same unbuilt asset concurrently
-- **THEN** exactly one cook SHALL be scheduled, every caller SHALL share the same wait handle, and every blocking wait SHALL complete when the single cook finishes (no overwritten/orphaned wait handle)
-
-#### Scenario: Late caller after a completed load does not re-cook
-
-- **WHEN** a caller requests an asset whose load has already completed (LOADED or FAILED)
-- **THEN** it SHALL NOT start a redundant second cook; a LOADED asset is returned as-is and a FAILED asset may be re-attempted
-
-#### Scenario: File product concurrent load
-
-- **WHEN** multiple threads load the same product UUID that already has a cooked product file
-- **THEN** only one thread SHALL read the header/schedule the load, every caller SHALL receive a non-null asset, and all blocking waits SHALL complete
-
-#### Scenario: File load already in flight
-
-- **WHEN** a caller observes a file-backed asset with status `LOADING`
-- **THEN** it SHALL return that asset without re-opening or re-reading the product
-
-#### Scenario: Recursive file dependency load
-
-- **WHEN** a file-product load recursively loads its dependencies
-- **THEN** the load orchestration lock SHALL be recursive and SHALL NOT deadlock
+#### Scenario: Cyclic product dependencies fail cleanly without deadlocking
+- **WHEN** product A depends on product B and product B depends on product A
+- **THEN** `AssetManager` detects the cycle via `inFlightDepEdges`, completes the load as `FAILED`, and unblocks all waiters
 
 ### Requirement: Generated child requests have individual terminal results
 
@@ -250,18 +157,11 @@ Registering a source asset SHALL resolve its UUID from the directory manifest if
 - **THEN** the system SHALL return the manifest UUID and MUST NOT derive a new UUID from the path
 
 ### Requirement: Migration preserves existing references
+`AssetDataBase::MigrateLegacyIdentity` SHALL deterministically seed legacy `(bundle, path)` UUIDs into per-directory `assets.jsonl` manifests without reading or writing `assets.db`, preserving any existing manifest UUIDs idempotently.
 
-Before identity assignment stops deriving from paths, a one-time migration SHALL scan the source mounts (filtered by builder-known extensions, including world files) and seed each manifest entry with its legacy path-derived UUID, computed from the asset's mount/legacy bundle role to match the old `(bundle, path)` scheme, so that references serialized by earlier builds continue to resolve. `assets.db`, when present, MAY be used as a cross-check but MUST NOT be required.
-
-#### Scenario: Existing reference still resolves after migration
-
-- **WHEN** a world or asset payload holds a UUID produced by the legacy path-derived scheme
-- **THEN** after migration the resolver SHALL map that UUID to the same source asset
-
-#### Scenario: Migration does not require assets.db
-
-- **WHEN** migration runs on a fresh checkout with no `assets.db`
-- **THEN** it SHALL still seed manifests from the scanned source tree and preserve existing references
+#### Scenario: Repeated migration is idempotent
+- **WHEN** `MigrateLegacyIdentity` runs twice on a workspace
+- **THEN** the second run leaves existing `assets.jsonl` UUIDs unchanged
 
 ### Requirement: Generated sources obtain identity through the resolver
 
@@ -273,37 +173,22 @@ Source documents whose identity was previously computed from their path (world d
 - **THEN** its persist ID SHALL come from the resolver and match the pre-migration path-derived value
 
 ### Requirement: Source identity resolution
+`AssetDataBase` SHALL resolve source UUIDs, logical paths, mounts, and generated-child owners strictly from in-memory COW snapshots backed by per-directory `assets.jsonl` manifests.
 
-For identity and authoring (registration, build, mutation), the system SHALL resolve a source asset by path through the directory manifest (with a parsed-manifest cache) and by UUID through the identity map. Source identity resolution MUST NOT depend on `assets.db` being present. This is not an asset-data load path; asset data is always loaded from cooked products.
-
-#### Scenario: Resolve by path
-
-- **WHEN** `FindAsset(path)` is called for a migrated asset
-- **THEN** the system SHALL return the source info whose UUID matches the directory manifest
-
-#### Scenario: Resolve by UUID without assets.db
-
-- **WHEN** `assets.db` is absent but directory manifests exist
-- **THEN** resolving a known UUID SHALL still yield the correct source asset after the cache is rebuilt
+#### Scenario: Generated child resolves to its owning source
+- **WHEN** a caller queries `GetOwner(childUuid, owner)` for a generated sub-asset
+- **THEN** `AssetDataBase` returns the owning source UUID from the manifest catalog
 
 ### Requirement: Runtime lookup is independent of assets.db
+Runtime path-to-UUID lookup in mounted product bundles SHALL read the binary `SPDI v1` `product.idx` file (32B header + FNV-1a64 sorted entry table + string table + body checksum) with lock-free `O(log N)` binary search on the validated buffer. `ProductIndex::Upsert` SHALL prune any stale path previously mapped to the same UUID. `ProductIndexCache::Get` SHALL NOT cache an empty snapshot when an existing `product.idx` fails to read or parse, and writers (`PublishProducts`, `CookCache`) SHALL fail explicitly rather than overwriting an existing unreadable/corrupt `product.idx`.
 
-The shipped runtime MUST NOT read `assets.db` or source `assets.jsonl` manifests. Runtime path-to-UUID lookup SHALL use a generated product index emitted into the product bundle; each index entry SHALL be a JSON Lines record `{"path","id"}` mapping a logical path to a UUID, and product payloads SHALL remain UUID-keyed.
+#### Scenario: Binary product.idx resolves paths without JSON parsing
+- **WHEN** `AssetManager::ResolveProductPath` or `LoadAssetFromPath` queries a mounted bundle containing `product.idx`
+- **THEN** it performs `O(log N)` binary search directly on the `SPDI v1` buffer without JSON parsing
 
-#### Scenario: Runtime resolves a path without assets.db
-
-- **WHEN** runtime calls `LoadAssetFromPath` in a build that ships no `assets.db`
-- **THEN** the system SHALL resolve the UUID through the generated product index and load the product payload
-
-#### Scenario: Runtime bundle contains no assets.db
-
-- **WHEN** the runtime bundle is assembled
-- **THEN** it SHALL contain the generated product index and MUST NOT contain `assets.db` or `assets.jsonl`
-
-#### Scenario: Lookup spans multiple product bundles
-
-- **WHEN** a runtime path→uuid lookup is made and products are split across bundles (e.g. textures in a platform bundle)
-- **THEN** the resolver SHALL consult the merged indexes of all added product bundles
+#### Scenario: Corrupt existing product.idx is not silently wiped on publish
+- **WHEN** an existing `product.idx` on disk is corrupt and a new product is published
+- **THEN** publication reports `CommittedNeedsRepair` instead of overwriting the index with only the new entry
 
 ### Requirement: Mount-based logical namespace
 
@@ -358,32 +243,18 @@ The `AssetTypeId` SHALL be the same identifier string across `AssetTraits<T>::AS
 - **THEN** that declared type SHALL equal the `AssetTypeId` of the assets it accepts, so type-based selection and validation agree with the handler and header type
 
 ### Requirement: Asset dependency provider
+`AssetDependencyGraph` SHALL synchronize reverse-edge construction (`EnsureReverse`), deduplicate edges while rejecting self-loops, and expose `TopologicalWaves(waves, cycleNodes)` using Kahn's algorithm to produce parallel cook waves and report any cycle nodes.
 
-An `IAssetDependencyProvider` SHALL expose forward dependencies, reverse dependents, and full-graph iteration for assets.
-
-#### Scenario: Forward dependencies
-
-- **WHEN** the dependencies of an asset are queried
-- **THEN** the provider SHALL return the direct dependencies recorded for that asset
-
-#### Scenario: Reverse dependents
-
-- **WHEN** the dependents of an asset are queried
-- **THEN** the provider SHALL return the assets that reference it, computed by inverting the forward graph
+#### Scenario: Independent sources are grouped into parallel topological waves
+- **WHEN** `TopologicalWaves` runs on a DAG with independent sources and downstream dependents
+- **THEN** independent sources appear in the same wave before any dependent wave, and cyclic graphs return `false` with `cycleNodes` populated
 
 ### Requirement: Dependency data provenance
+Runtime dependency traversal SHALL read dependency UUID lists from `SPRD v2` product headers and resolve paths through binary `product.idx` without touching authoring sources.
 
-At runtime the forward graph SHALL be assembled from product headers; in the editor/build it SHALL be assembled from the source dependencies and persisted only as a derived cache. Dependencies SHALL NOT be stored in `assets.jsonl` or `product.index`.
-
-#### Scenario: Runtime graph from product headers
-
-- **WHEN** the runtime needs an asset's dependencies
-- **THEN** it SHALL read them from the product header
-
-#### Scenario: Editor graph not in the manifest or index
-
-- **WHEN** the dependency graph is persisted in the editor
-- **THEN** it SHALL live in the dev cache and MUST NOT appear in `assets.jsonl` or `product.index`
+#### Scenario: Runtime resolves transitive dependencies solely from cooked products
+- **WHEN** a cooked product header lists dependency UUIDs
+- **THEN** `AssetManager` loads all transitive dependencies from mounted bundles and `product.idx`
 
 ### Requirement: Dependency impact reporting
 
@@ -407,36 +278,25 @@ The existing source manifest and catalog SHALL record generated children by stab
 - **THEN** the dependency retains the child UUID while recook routing resolves the actual owner source
 
 ### Requirement: Move and rename preserve identity
+`AssetDataBase::MoveAsset` SHALL preserve the source UUID, update both logical `path` and `ext` via COW `AssetSourceInfo` replacement, and prune any stale path entry from writable bundle `product.idx` files via `AssetManager::RemoveProductPathFromWritableBundles`.
 
-Moving or renaming a source asset SHALL keep its UUID unchanged by relocating the corresponding manifest entry to the destination directory, and MUST NOT modify any asset references.
-
-#### Scenario: Rename in the same directory
-
-- **WHEN** a source asset is renamed in place
-- **THEN** its manifest entry SHALL be rewritten with the new filename and the same UUID
-
-#### Scenario: Move to another directory
-
-- **WHEN** a source asset is moved to a different directory within the writable mount
-- **THEN** the old directory manifest entry SHALL be removed, the new directory manifest SHALL record the same UUID, and existing references SHALL continue to resolve
+#### Scenario: Moving a source updates extension and prunes stale product index path
+- **WHEN** a source is moved or renamed via `MoveAsset`
+- **THEN** its UUID is preserved, `ext` reflects the new filename, concurrent readers holding previous `AssetSourcePtr` snapshots see immutable state, and the old path is removed from writable `product.idx`
 
 ### Requirement: Delete removes identity
+`AssetDataBase::DeleteAsset` SHALL remove the source and its generated records from the manifest catalog and invoke `AssetManager::RemoveProductsFromWritableBundles` to delete writable `<uuid>.bin` products, prune `product.idx`, and notify `ProductChangeFeed`.
 
-Deleting a source asset SHALL remove its manifest entry and its identity-map record; a manifest with no remaining entries SHALL be removed. Products generated from the deleted source are not removed by this operation and are reclaimed by a later build.
-
-#### Scenario: Delete cleans identity
-
-- **WHEN** a source asset is deleted
-- **THEN** its file, manifest entry, and identity-map record SHALL all be removed
+#### Scenario: Deleting a source cleans writable bundle products
+- **WHEN** `DeleteAsset` removes a source with cooked products in a writable bundle
+- **THEN** the source manifest entry, writable `<uuid>.bin` files, and `product.idx` entries are removed
 
 ### Requirement: Duplicate assigns a new identity
+`AssetDataBase::DuplicateAsset` SHALL acquire the source directory lock before reading source bytes and cook configuration, then assign a fresh UUID in the destination directory manifest.
 
-Duplicating a source asset SHALL create the new file with a newly generated UUID and leave the original asset and its references unchanged. Two different source paths MUST NOT share a UUID in the manifests.
-
-#### Scenario: Duplicate does not alias identity
-
-- **WHEN** a source asset is duplicated
-- **THEN** the duplicate SHALL have a distinct UUID and the original's UUID SHALL be unchanged
+#### Scenario: Concurrent edit during duplication sees consistent source bytes
+- **WHEN** `DuplicateAsset` duplicates an asset in a writable mount
+- **THEN** the source directory is locked while reading source content and cook settings
 
 ### Requirement: Content 模块与 adaptor / builder 分层
 
@@ -482,92 +342,26 @@ Content 的 AnimationBuilder SHALL 仅声明 .clip，QueryType SHALL 返回 Anim
 - **WHEN** Animation.Builder 随工具模块加载
 - **THEN** .graph SHALL 由其唯一处理，卸载或缺失时 SHALL 明确不可用而非退回旧空 Graph
 
-### Requirement: Registered derived-data builders
-
-The framework SHALL allow derived-data builders to be registered by a stable string id, and each
-builder SHALL declare a version so that changing its build algorithm invalidates previously cached
-results.
-
-#### Scenario: Builder resolved by id
-
-- **WHEN** a builder is registered under an id
-- **THEN** the derived data cache SHALL resolve that builder by id for subsequent fetches
-
-### Requirement: Content-addressed caching
-
-The derived data cache SHALL store a builder's output under a key derived from the source bytes,
-the builder id, the builder version, the settings string, and the platform. A fetch SHALL return the
-stored output when the key is unchanged and SHALL run the builder and store the output on a miss;
-changing any key input SHALL produce a miss.
-
-#### Scenario: Cache hit avoids rebuild
-
-- **WHEN** the same source, builder, version, settings, and platform are fetched twice
-- **THEN** the builder SHALL run only once and both fetches SHALL return identical output
-
-#### Scenario: Settings and platform are part of the key
-
-- **WHEN** the same source is fetched with a different settings string or a different platform
-- **THEN** the cache SHALL run the builder and store a separate entry
-
-#### Scenario: Builder version invalidates
-
-- **WHEN** the registered builder's version changes for otherwise identical inputs
-- **THEN** the cache SHALL miss and run the builder again
-
-### Requirement: Failure is reported without caching
-
-The derived data cache SHALL report failure when no builder is registered for the requested id or
-when the builder fails to build, and SHALL NOT write a cache entry in that case.
-
-#### Scenario: Unknown builder
-
-- **WHEN** a fetch is requested for an unregistered builder id
-- **THEN** the cache SHALL report failure without writing an entry
-
 ### Requirement: Flat products have a checked versioned identity envelope
+Cooked products SHALL use the `SPRD v2` binary envelope (`ProductCodec`): a 64-byte fixed little-endian prefix (`magic`, `version=2`, `flags`, `codecId`, `uuid`, `headerSize`, `headerChecksum`, `bulkSize`, `bulkChecksum`), an optionally LZ4-compressed header section (strictly bounded by `MAX_HEADER_BYTES`), and a raw bulk section. Runtime header loading (`ProductCodec::ReadPrefixAndHeader`) SHALL validate and read only the 64B prefix + header section via `IFile::ReadRange` without scanning or copying the bulk section.
 
-Each cooked asset SHALL use one UUID-addressed product file at `<uuid[0:2]>/<uuid>.bin`. The file SHALL begin with a 40-byte prefix containing magic `0x44525053`, version `1`, the UUID, exact body byte length and FNV-1a64 body checksum. The loader and inspection SHALL reject unsupported versions, wrong identity, truncation, trailing bytes and checksum mismatches before accepting decoded content. There SHALL be no group manifest or legacy/headerless product fallback.
-
-#### Scenario: Corrupt or incompatible product
-- **WHEN** a product has a wrong magic/version/UUID, invalid body length or checksum mismatch
-- **THEN** loading and inspection fail explicitly without accepting a partial asset
-
-#### Scenario: Development output reset
-- **WHEN** the storage change is adopted before the first formal release
-- **THEN** old cook output is cleared and rebuilt rather than migrated or read through another format
+#### Scenario: Header inspection skips multi-megabyte bulk payload
+- **WHEN** `ProductCodec::ReadPrefixAndHeader` opens a `SPRD v2` product with a large bulk payload
+- **THEN** only the prefix and header section are read and checksum-verified while `bulkOffset` and `bulkSize` are recorded for lazy reads
 
 ### Requirement: Checked product saves report the actual publication result
+`AssetManager::PublishProducts` SHALL encode and stage product files outside bundle locks, verify staged writes via `WriteFileExclusive` and `GetSize()`, atomically replace final `<uuid>.bin` files under the bundle lock, update `product.idx`, and return structured `ProductStatus` with recovery diagnostics on failure.
 
-SaveAsset and SaveProducts SHALL return explicit ProductStatus carrying publication and recovery state. A batch SHALL encode, validate and stage all products with required write, flush and readback checks before replacing destinations. Each destination replacement SHALL be atomic. A failure SHALL propagate through the builder and package flow; no failed batch SHALL be reported as a successful cook. Partial replacement SHALL invalidate the affected batch without claiming restoration of the previous complete batch. An index failure after all validated products have been replaced SHALL retain those products, invalidate loaded-cache entries, and report CommittedNeedsRepair; UUID-addressed reads may validate and load them, but package/cook completion remains failed until repair. Compensation failures SHALL report RollbackFailed with residual paths and stages.
-
-#### Scenario: Encoding or staging fails
-- **WHEN** an input fails encoding, a staged write or flush fails, or readback does not match
-- **THEN** the batch reports failure without replacing any destination
-- **AND** any retained temporary file is reported with its recovery stage and path
-
-#### Scenario: Failure after one destination was replaced
-- **WHEN** a later atomic replacement fails
-- **THEN** the batch is invalidated and reports that recook is required
-- **AND** failed invalidation cleanup identifies residual products without claiming rollback
-
-#### Scenario: Index fails after validated products commit
-- **WHEN** all products are replaced but index persistence fails
-- **THEN** the save reports CommittedNeedsRepair and retains the validated products
-- **AND** a later successful recook repairs the index before reporting cook success
+#### Scenario: Staging occurs before acquiring bundle lock
+- **WHEN** `PublishProducts` writes a product batch to a writable bundle
+- **THEN** encoding and staging run without holding the bundle lock and partial failures report explicit commit state and cleanup diagnostics
 
 ### Requirement: Loaded asset instances retain active data
+Loaded `AssetBase` instances SHALL bind product bulk ranges lazily via `BindProductBulk`, supporting `ReadBulk`, `ReadBulkAsync` (on `ioPool`), and `ReleaseBulk`. Before replacing or deleting a product `.bin`, `AssetManager` SHALL pin active bulk handles (`PinBulkForReload`) so in-flight readers complete safely, and SHALL broadcast `OnAssetReload` and append to `ProductChangeFeed`.
 
-A successful save SHALL allow subsequent loads to create a new immutable loaded instance with its own instance ID/revision. Existing referenced assets SHALL retain their loaded data and bound bulk bytes while in use; bulk reads SHALL NOT reopen a UUID path and silently select a newer file. Renderer/GPU borrowers SHALL keep their exact data through existing retirement protocols. ProductsOnly loads and InspectProduct SHALL not require source data or initiate cook. Inspection SHALL expose checked formatVersion/checksum without a runtime group.
-
-#### Scenario: Reload with retained bulk readers
-- **WHEN** a product file is replaced while a consumer retains a loaded asset
-- **THEN** the old asset's data and bulk reads remain bound to its selected content
-- **AND** a later load returns a distinct instance rather than mutating the retained object
-
-#### Scenario: Products-only inspection
-- **WHEN** a checked product is inspected with no source catalog
-- **THEN** type, dependencies, format version, checksum and payload are read from the product without loading dependencies or mutating the asset cache
+#### Scenario: Lazy bulk reads work across concurrent product hot-reload
+- **WHEN** an active asset reads bulk bytes via `ReadBulkAsync` while a new product version is published
+- **THEN** the pinned file handle serves the in-flight read cleanly and `ProductChangeFeed` records the updated UUID
 
 ### Requirement: Host World cooking consumes existing component metadata owners
 
@@ -625,22 +419,18 @@ Cook submission SHALL capture source fields and their owning filesystem under me
 - **THEN** a concurrent memory-only source reader SHALL not wait for that input I/O to finish
 
 ### Requirement: Versioned cook publication
-Cook requests SHALL retain owned source bytes, identity, path, mount and effective settings. Coalescing SHALL include these input versions and the local source/configuration incarnation. Source authoring replacement and generated-identity commits SHALL use the source directory serialization protocol. Obsolete generated metadata and product publication SHALL be rejected before replacement. Declared builder configuration files SHALL be checked for changes; a preset reload invalidates previous in-process requests. External workers SHALL carry the same input fingerprint and report actual builder failure. All completion subscribers SHALL complete on success, failure, cancellation or stale input.
+`AssetManager::PublishProducts` SHALL honor versioned `AssetPublicationGuard` metadata when committing in-process or batch cooks, rejecting stale publications that conflict with newer snapshots without referencing removed external worker protocols.
 
-#### Scenario: Source changes during cook
-- **WHEN** source bytes, source incarnation or cook settings change after submission
-- **THEN** the old request cannot replace products or commit generated identities for the new input
-
-#### Scenario: A worker has an older source overlay snapshot
-- **WHEN** a newer worker has published a Project mapping that the older catalog does not own or has not observed
-- **THEN** the older publication retains that mapping while its Engine product remains addressable by UUID
+#### Scenario: Stale cook publication does not overwrite a newer product
+- **WHEN** an older publication token attempts to commit after a newer revision has been recorded
+- **THEN** `PublishProducts` rejects or skips stale index updates without regressing the bundle
 
 ### Requirement: Separate asset memory and file-lock phases
-Asset memory readers SHALL NOT wait for source filesystem I/O under assetMutex. Source writers SHALL serialize before taking directory locks, release filesystem locks before publishing mutable catalog memory, and capture owned data before submitting cook work. Busy directory locks SHALL use bounded retries and observe reset cancellation.
+`AssetDataBase` SHALL return mount lists and filesystems (`GetMounts`, `GetEngineFs`, `GetWorkSpaceFs`) by value under `assetMutex`, clear `manifests` on filesystem swap, and mutate source metadata exclusively via copy-on-write `AssetSourceInfo` replacement so readers never observe torn state or hold locks across disk I/O.
 
-#### Scenario: Manifest persistence is delayed
-- **WHEN** a writer is waiting for or writing a manifest
-- **THEN** an independent reader can obtain the last published source snapshot
+#### Scenario: Filesystem swap clears cached manifests safely
+- **WHEN** `SetWorkSpaceFs` or `SetEngineFs` replaces a mounted filesystem
+- **THEN** cached directory manifests are cleared and prior callers holding by-value filesystem handles remain safe
 
 ### Requirement: Edit-time OpenUSD authoring is strictly isolated from runtime binary world loading
 
@@ -675,3 +465,17 @@ Standard OpenUSD schemas (`UsdGeomXformable`, `UsdGeomCamera`, `UsdLuxDistantLig
 - **WHEN** an actor carries both `CameraComponent` and `DirectLightComponent` alongside reflected components with nested structs, `Uuid`/enum/narrow-int arrays, or struct sequences overridden and shrunk in a stronger sublayer
 - **THEN** exporting to `.usda` and compiling back to `WorldAssetData` SHALL preserve every component and composed sequence value without prim-type, attribute-name, or stale-field collision
 - **AND** unsupported reflected field types (such as associative maps or raw pointers), out-of-range narrow integers, and unregistered enum tokens SHALL fail explicitly instead of being silently dropped
+
+### Requirement: Bounded Binary Asset Deserialization & Exclusive Enum Validation
+Binary asset decoders (`TerrainAssetData`, `VegetationAssetData`, `MaterialAssetData`, `MaterialInstanceAssetData`, `LodGroupAssetData`, `NaviMeshData`, `SkinAssetData`, and `PhysicsAssetCodec`) SHALL validate format versions, exclusive `END` enum upper bounds (and legal bitmasks such as `cullMode`) on raw integer values before casting, and declared element/byte counts against both explicit upper limits and remaining stream bytes before allocating memory. On failure, decoders SHALL invalidate the input archive (or return an error status) without clobbering pre-existing valid output data.
+
+#### Scenario: Truncated, oversized, or out-of-range enum payload fails safely without clobbering
+- **WHEN** a binary asset stream declares an oversized count, truncated payload, invalid bitmask, or enum value `>= END`
+- **THEN** deserialization fails without allocating the oversized container, marks the archive invalid, and leaves any prior valid target object unmodified
+
+### Requirement: Headless AssetTool Terrain Metadata Availability
+`configs/modules_asset_tool.json` SHALL include `TerrainRender` (gated by `SKY_BUILD_TERRAIN`) as a dependency of `SkyTerrain.Builder`, and `plugins/terrain/plugin.json` SHALL declare `AssetTool` and `SandboxEditor` as consumers of `TerrainRender` so `.terrain` assets cook cleanly in headless `AssetTool`. `TerrainBuilderModule` SHALL register `TerrainBuilder` once in `RegisterMeta()` in compliance with `modules/spec.md`.
+
+#### Scenario: AssetTool cooks a terrain source asset end-to-end
+- **WHEN** `AssetTool --cook-all` runs on a project containing a `.terrain` source asset with `SKY_BUILD_TERRAIN=ON`
+- **THEN** `TerrainRender` registers the `Terrain` asset handler before `SkyTerrain.Builder` runs and the `.terrain` product is written and indexed in `product.idx`

@@ -35,7 +35,8 @@ TEST(CurveBuilder, CooksValidSourcesAndKeepsPreviousProductOnFailure)
             R"({"version":1,"channels":1,"interpolation":"linear","preWrap":"clamp","postWrap":"clamp","keys":[{"time":0,"value":[0]},{"time":1,"value":[1]}]})");
         const auto info = catalog->RegisterAsset("fade.curve", false);
         ASSERT_NE(info, nullptr);
-        AssetBuilderManager::Get()->BuildRequestSync(info->uuid, "curve-tests");
+        AssetBuilderManager::Get()->RequestCook(info->uuid, "curve-tests");
+        AssetExecutor::Get()->WaitForAll();
         const auto productFile = products->OpenFile(ProductFilePath(info->uuid));
         ASSERT_NE(productFile, nullptr);
         std::vector<uint8_t> first;
@@ -44,7 +45,8 @@ TEST(CurveBuilder, CooksValidSourcesAndKeepsPreviousProductOnFailure)
 
         write(
             R"({"version":1,"channels":1,"interpolation":"step","preWrap":"mirror","postWrap":"mirror","keys":[{"time":0,"value":[0]},{"time":1,"value":[2]}]})");
-        AssetBuilderManager::Get()->BuildRequestSync(info->uuid, "curve-tests");
+        AssetBuilderManager::Get()->RequestCook(info->uuid, "curve-tests");
+        AssetExecutor::Get()->WaitForAll();
         const auto changed = products->OpenFile(ProductFilePath(info->uuid));
         ASSERT_NE(changed, nullptr);
         std::vector<uint8_t> recooked;
@@ -52,7 +54,8 @@ TEST(CurveBuilder, CooksValidSourcesAndKeepsPreviousProductOnFailure)
         EXPECT_NE(recooked, first);
 
         write(R"({"version":2,"channels":1,"interpolation":"linear","preWrap":"clamp","postWrap":"clamp","keys":[{"time":0,"value":[0]}]})");
-        AssetBuilderManager::Get()->BuildRequestSync(info->uuid, "curve-tests");
+        AssetBuilderManager::Get()->RequestCook(info->uuid, "curve-tests");
+        AssetExecutor::Get()->WaitForAll();
         const auto failed = products->OpenFile(ProductFilePath(info->uuid));
         ASSERT_NE(failed, nullptr);
         std::vector<uint8_t> second;

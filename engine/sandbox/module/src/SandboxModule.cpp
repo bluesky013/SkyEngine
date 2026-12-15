@@ -34,7 +34,6 @@
 
 #include <framework/asset/AssetDataBase.h>
 #include <framework/asset/AssetManager.h>
-#include <framework/asset/DerivedDataCache.h>
 #include <framework/interface/ISystem.h>
 #include <framework/interface/Interface.h>
 #include <framework/platform/PlatformBase.h>
@@ -634,7 +633,7 @@ namespace sky::editor {
 
     void SandboxModule::OpenProject(const std::string &skyprojPath)
     {
-        if (projectCreation.valid()) {
+        if (projectCreationThread.joinable()) {
             return;
         }
         if (!project.Read(skyprojPath)) {
@@ -674,7 +673,7 @@ namespace sky::editor {
 
     void SandboxModule::AddProject()
     {
-        if (browser == nullptr || projectCreation.valid()) {
+        if (browser == nullptr || projectCreationThread.joinable()) {
             return;
         }
         FileBrowserRequest request;
@@ -690,7 +689,7 @@ namespace sky::editor {
 
     void SandboxModule::OnFileBrowserResult(const FileBrowserResult &result)
     {
-        if (!result.accepted || hubView == nullptr || projectCreation.valid()) {
+        if (!result.accepted || hubView == nullptr || projectCreationThread.joinable()) {
             return;
         }
         if (result.directory) {
@@ -799,7 +798,7 @@ namespace sky::editor {
 
     void SandboxModule::CreateProjectFromResult(const FileBrowserResult &result)
     {
-        if (hubView == nullptr || projectCreation.valid()) {
+        if (hubView == nullptr || projectCreationThread.joinable()) {
             return;
         }
         const std::filesystem::path target(result.path);
@@ -838,27 +837,23 @@ namespace sky::editor {
 
     void SandboxModule::StartProjectCreation(sky::ProcessDesc desc, std::string path, std::chrono::milliseconds timeout)
     {
-        if (projectCreation.valid()) {
+        if (projectCreationThread.joinable()) {
             return;
         }
         projectCreationState   = std::make_shared<ProjectCreationState>();
         projectCreationStarted = std::chrono::steady_clock::now();
         hubView->SetBusy(true);
         hubView->SetStatus("Creating project: starting Python (0s)");
-        try {
-            // The worker owns the process; UI and registry changes stay on the main thread.
-            projectCreation =
-                std::async(std::launch::async, [desc = std::move(desc), path = std::move(path), state = projectCreationState, timeout]() {
-                    ProjectCreationResult result{path, {}, {}};
-                    auto                  process = sky::CreateProcess();
-                    if (state->cancel.load()) {
-                        result.error = "Project creation cancelled";
-                        return result;
-                    }
-                    if (!process || !process->Start(desc)) {
-                        result.error = "Cannot start Python (check SKY_PYTHON and PATH)";
-                        return result;
-                    }
+        // The worker owns the process; UI and registry changes stay on the main thread.
+        projectCreationThread =
+            std::thread([desc = std::move(desc), path = std::move(path), state = projectCreationState, timeout]() {
+                ProjectCreationResult result{path, {}, {}};
+                auto                  process = sky::CreateProcess();
+                if (state->cancel.load()) {
+                    result.error = "Project creation cancelled";
+                } else if (!process || !process->Start(desc)) {
+                    result.error = "Cannot start Python (check SKY_PYTHON and PATH)";
+                } else {
                     const auto  deadline = std::chrono::steady_clock::now() + timeout;
                     std::string pendingLine;
                     bool        stdoutEof  = false;
@@ -917,22 +912,21 @@ namespace sky::editor {
                         readOutput(false);
                         readOutput(true);
                     }
-                    return result;
-                });
-        }
-        catch (const std::exception &error) {
-            projectCreationState.reset();
-            hubView->SetBusy(false);
-            hubView->SetStatus(std::string("Cannot start project creation: ") + error.what());
-        }
+                }
+                {
+                    std::lock_guard<std::mutex> lock(state->resultMutex);
+                    state->result = std::move(result);
+                }
+                state->finished.store(true, std::memory_order_release);
+            });
     }
 
     void SandboxModule::PollProjectCreation()
     {
-        if (!projectCreation.valid()) {
+        if (!projectCreationThread.joinable() || !projectCreationState) {
             return;
         }
-        if (projectCreation.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+        if (!projectCreationState->finished.load(std::memory_order_acquire)) {
             const char *stages[] = {"starting Python", "copying game template", "creating platform launchers", "creating asset directories",
                                     "writing project descriptor"};
             const auto  seconds = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - projectCreationStarted).count();
@@ -940,12 +934,11 @@ namespace sky::editor {
                                "s)");
             return;
         }
+        projectCreationThread.join();
         ProjectCreationResult result;
-        try {
-            result = projectCreation.get();
-        }
-        catch (const std::exception &error) {
-            result.error = std::string("Project creation failed: ") + error.what();
+        {
+            std::lock_guard<std::mutex> lock(projectCreationState->resultMutex);
+            result = std::move(projectCreationState->result);
         }
         projectCreationState.reset();
         hubView->SetBusy(false);
@@ -977,10 +970,11 @@ namespace sky::editor {
 
     void SandboxModule::CancelProjectCreation()
     {
-        if (projectCreation.valid()) {
-            projectCreationState->cancel.store(true);
-            projectCreation.wait();
-            projectCreation = {};
+        if (projectCreationThread.joinable()) {
+            if (projectCreationState) {
+                projectCreationState->cancel.store(true);
+            }
+            projectCreationThread.join();
         }
         projectCreationState.reset();
     }
@@ -1026,7 +1020,7 @@ namespace sky::editor {
 
     void SandboxModule::NewProject()
     {
-        if (browser == nullptr || projectCreation.valid()) {
+        if (browser == nullptr || projectCreationThread.joinable()) {
             return;
         }
         const std::string projectsDir = DefaultProjectsDirectory();

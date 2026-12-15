@@ -143,7 +143,8 @@ namespace sky::editor {
 
         void OnAssetBuildFinished(const sky::AssetBuildResult &result) override
         {
-            owner->OnBuildFinished(result.uuid, result.target, result.retCode == sky::AssetBuildRetCode::SUCCESS, result.error);
+            const bool ok = result.retCode == sky::AssetBuildRetCode::SUCCESS || result.retCode == sky::AssetBuildRetCode::SKIPPED;
+            owner->OnBuildFinished(result.uuid, result.target, ok, result.error);
         }
 
         EditorAssetCatalog *owner;
@@ -152,7 +153,19 @@ namespace sky::editor {
     EditorAssetCatalog::EditorAssetCatalog() : listener(std::make_unique<BuildListener>(this))
     {
     }
-    EditorAssetCatalog::~EditorAssetCatalog() = default;
+    EditorAssetCatalog::~EditorAssetCatalog()
+    {
+        std::vector<Uuid> toDisconnect;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex);
+            toDisconnect.swap(trackedCooks);
+        }
+        if (listener) {
+            for (const auto &uuid : toDisconnect) {
+                sky::AssetEvent::DisConnect(uuid, listener.get());
+            }
+        }
+    }
 
     EditorAssetItem EditorAssetCatalog::MakeItem(const sky::AssetSourceInfo &source) const
     {
@@ -578,17 +591,17 @@ namespace sky::editor {
             }
         }
 
+        const auto cookCfg = sky::AssetBuilderManager::Get()->GetCookConfig();
         for (const auto &target : ResolveTargets(*source)) {
             EditorAssetTargetInfo info;
-            info.target     = target;
-            info.hasProduct = HasProduct(uuid, target);
+            const auto            bundle   = cookCfg.ResolveBundleForTarget(target);
+            const auto            override = cookCfg.GetTargetSettings(db->GetCookJson(uuid), target);
+            info.target                    = target;
+            info.hasProduct                = HasProduct(uuid, bundle);
             if (auto iter = states.find(target); iter != states.end()) {
                 info.state = iter->second.state;
                 info.error = iter->second.error;
             }
-            const auto &cookCfg  = sky::AssetBuilderManager::Get()->GetCookConfig();
-            const auto  override = cookCfg.GetTargetSettings(db->GetCookJson(uuid), target);
-            const auto  bundle   = cookCfg.ResolveBundleForTarget(target);
             for (const auto &[key, value] : sky::AssetBuilderManager::Get()->GetBuilderSettings(source->ext, bundle, override)) {
                 info.settings.push_back({key, value});
             }
@@ -610,7 +623,7 @@ namespace sky::editor {
     std::vector<Uuid> EditorAssetCatalog::GetDependents(const Uuid &uuid) const
     {
         // Build the reverse graph on demand (not just on an explicit Refresh).
-        if (!graphBuilt) {
+        if (!graphBuilt.load(std::memory_order_acquire)) {
             RebuildGraph();
         }
         std::lock_guard lock(stateMutex);
@@ -697,9 +710,9 @@ namespace sky::editor {
         if (!source || source->ext.empty()) {
             return false;
         }
-        const auto mount =
-            std::find_if(db->GetMounts().begin(), db->GetMounts().end(), [&source](const auto &entry) { return entry.id == source->mount; });
-        if (mount == db->GetMounts().end() || !mount->writable) {
+        const auto mounts = db->GetMounts();
+        const auto mount  = std::find_if(mounts.begin(), mounts.end(), [&source](const auto &entry) { return entry.id == source->mount; });
+        if (mount == mounts.end() || !mount->writable) {
             return false;
         }
         const auto targets = ResolveTargets(*source);
@@ -806,11 +819,14 @@ namespace sky::editor {
 
     void EditorAssetCatalog::TrackCook(const Uuid &uuid)
     {
-        if (std::find(trackedCooks.begin(), trackedCooks.end(), uuid) != trackedCooks.end()) {
-            return;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex);
+            if (std::find(trackedCooks.begin(), trackedCooks.end(), uuid) != trackedCooks.end()) {
+                return;
+            }
+            trackedCooks.push_back(uuid);
         }
-        trackedCooks.push_back(uuid);
-        sky::AsseEvent::Connect(uuid, listener.get());
+        sky::AssetEvent::Connect(uuid, listener.get());
     }
 
     void EditorAssetCatalog::RebuildGraph() const
@@ -831,7 +847,7 @@ namespace sky::editor {
 
         std::lock_guard lock(stateMutex);
         dependents = std::move(reverse);
-        graphBuilt = true;
+        graphBuilt.store(true, std::memory_order_release);
     }
 
     void EditorAssetCatalog::Refresh()

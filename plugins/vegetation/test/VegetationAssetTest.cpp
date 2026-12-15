@@ -4,12 +4,16 @@
 
 #include <vegetation/VegetationAsset.h>
 
+#include <core/archive/MemoryStreamArchive.h>
 #include <core/file/FileSystem.h>
 #include <framework/serialization/BinaryArchive.h>
 
 #include <gtest/gtest.h>
 
+#include <cstring>
 #include <filesystem>
+#include <limits>
+#include <vector>
 
 using namespace sky;
 using namespace sky::vegetation;
@@ -112,4 +116,45 @@ TEST(VegetationAssetTest, SaveLoadRoundTrip)
     EXPECT_FLOAT_EQ(dst.instances[0].rotation, 45.f);
     EXPECT_FLOAT_EQ(dst.instances[0].scale, 1.2f);
     EXPECT_EQ(dst.instances[0].speciesIndex, 1u);
+}
+
+TEST(VegetationAssetTest, RejectsInvalidVersionAndOversizedCountsWithoutClobbering)
+{
+    OMemoryArchive      stream;
+    BinaryOutputArchive writer(stream);
+    BuildSampleData().Save(writer);
+    ASSERT_TRUE(writer.IsValid());
+    const std::vector<char> validBytes(stream.Data(), stream.Data() + stream.Size());
+
+    const auto expectRejectedPreservesValid = [](const std::vector<char> &bytes) {
+        auto               existing = BuildSampleData();
+        IMemoryArchive     inStream(bytes.data(), bytes.size());
+        BinaryInputArchive reader(inStream);
+        existing.Load(reader);
+        EXPECT_FALSE(reader.IsValid());
+        EXPECT_EQ(existing.palette.biomes.size(), 1u);
+        EXPECT_EQ(existing.instances.size(), 1u);
+    };
+
+    // Invalid version.
+    {
+        auto bad = validBytes;
+        const uint32_t badVersion = 7;
+        std::memcpy(bad.data(), &badVersion, sizeof(badVersion));
+        expectRejectedPreservesValid(bad);
+    }
+
+    // Oversized biomeCount (offset 12).
+    {
+        auto bad = validBytes;
+        const uint32_t huge = std::numeric_limits<uint32_t>::max();
+        std::memcpy(bad.data() + 12, &huge, sizeof(huge));
+        expectRejectedPreservesValid(bad);
+    }
+
+    // Truncated stream.
+    {
+        std::vector<char> truncated(validBytes.begin(), validBytes.begin() + 16);
+        expectRejectedPreservesValid(truncated);
+    }
 }

@@ -1,12 +1,15 @@
 #include "OHOSBundleFileSystem.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <core/archive/MemoryStreamArchive.h>
 #include <core/logger/Logger.h>
 #include <limits>
+#include <mutex>
 #include <rawfile/raw_file.h>
 #include <rawfile/raw_file_manager.h>
-#include <sstream>
 #include <string_view>
+#include <unistd.h>
 
 namespace sky {
 
@@ -67,30 +70,89 @@ namespace sky {
             return true;
         }
 
-        class RawfileArchive final : public IStreamArchive {
-        public:
-            explicit RawfileArchive(std::string data) : IStreamArchive(stream), stream(std::move(data), std::ios::in | std::ios::binary)
-            {
-            }
-
-        private:
-            std::istringstream stream;
-        };
-
         class Rawfile final : public IFile {
         public:
             Rawfile(std::shared_ptr<NativeResourceManager> resources, std::string name) : manager(std::move(resources)), path(std::move(name))
             {
             }
 
-            void ReadData(uint64_t offset, uint64_t size, uint8_t *out) override
+            ~Rawfile() override
             {
+                if (hasRawDesc) {
+                    OH_ResourceManager_ReleaseRawFileDescriptor64(&rawDesc);
+                    hasRawDesc = false;
+                }
+            }
+
+            bool GetSize(uint64_t &outSize) const override
+            {
+                if (EnsureRawFd()) {
+                    outSize = rawLength;
+                    return true;
+                }
                 auto          file   = Open();
                 const int64_t length = file ? OH_ResourceManager_GetRawFileSize64(file.get()) : -1;
-                if (length < 0 || offset > static_cast<uint64_t>(length) || size > static_cast<uint64_t>(length) - offset ||
-                    size > std::numeric_limits<size_t>::max() ||
-                    OH_ResourceManager_SeekRawFile64(file.get(), static_cast<int64_t>(offset), SEEK_SET) != 0 ||
-                    !ReadExact(file.get(), out, static_cast<size_t>(size))) {
+                if (length < 0) {
+                    return false;
+                }
+                outSize = static_cast<uint64_t>(length);
+                return true;
+            }
+
+            FileReadResult ReadRange(uint64_t offset, uint64_t size, uint8_t *out) const override
+            {
+                if (size != 0 && out == nullptr) {
+                    return {FileReadError::IOError, 0};
+                }
+                if (EnsureRawFd()) {
+                    if (offset > rawLength || size > rawLength - offset) {
+                        return {FileReadError::OutOfRange, 0};
+                    }
+                    uint64_t totalRead = 0;
+                    while (totalRead < size) {
+                        const uint64_t relOffset = offset + totalRead;
+                        if (rawStart > static_cast<uint64_t>(std::numeric_limits<off_t>::max()) - relOffset) {
+                            return {FileReadError::OutOfRange, totalRead};
+                        }
+                        const size_t  chunk = static_cast<size_t>(std::min<uint64_t>(size - totalRead, static_cast<uint64_t>(std::numeric_limits<ssize_t>::max())));
+                        const ssize_t n     = pread(rawDesc.fd, out + totalRead, chunk, static_cast<off_t>(rawStart + relOffset));
+                        if (n < 0) {
+                            if (errno == EINTR) {
+                                continue;
+                            }
+                            return {FileReadError::IOError, totalRead};
+                        }
+                        if (n == 0) {
+                            return {FileReadError::ShortRead, totalRead};
+                        }
+                        totalRead += static_cast<uint64_t>(n);
+                    }
+                    return {FileReadError::None, totalRead};
+                }
+                auto          file   = Open();
+                const int64_t length = file ? OH_ResourceManager_GetRawFileSize64(file.get()) : -1;
+                if (!file) {
+                    return {FileReadError::NotFound, 0};
+                }
+                if (length < 0 || offset > static_cast<uint64_t>(length) || size > static_cast<uint64_t>(length) - offset) {
+                    return {FileReadError::OutOfRange, 0};
+                }
+                if (size == 0) {
+                    return {FileReadError::None, 0};
+                }
+                if (size > std::numeric_limits<size_t>::max() ||
+                    OH_ResourceManager_SeekRawFile64(file.get(), static_cast<int64_t>(offset), SEEK_SET) != 0) {
+                    return {FileReadError::IOError, 0};
+                }
+                if (!ReadExact(file.get(), out, static_cast<size_t>(size))) {
+                    return {FileReadError::ShortRead, 0};
+                }
+                return {FileReadError::None, size};
+            }
+
+            void ReadData(uint64_t offset, uint64_t size, uint8_t *out) override
+            {
+                if (!ReadRange(offset, size, out)) {
                     LOG_E(TAG, "Cannot read rawfile range '%s'", path.c_str());
                 }
             }
@@ -98,13 +160,12 @@ namespace sky {
             bool ReadBin(std::vector<uint8_t> &out) override
             {
                 out.clear();
-                auto          file   = Open();
-                const int64_t length = file ? OH_ResourceManager_GetRawFileSize64(file.get()) : -1;
-                if (length < 0 || static_cast<uint64_t>(length) > out.max_size()) {
+                uint64_t length = 0;
+                if (!GetSize(length) || length > out.max_size()) {
                     return false;
                 }
                 out.resize(static_cast<size_t>(length));
-                if (!ReadExact(file.get(), out.data(), out.size())) {
+                if (!ReadRange(0, length, out.data())) {
                     out.clear();
                     return false;
                 }
@@ -113,32 +174,33 @@ namespace sky {
 
             BinaryDataPtr ReadBin() override
             {
-                auto          file   = Open();
-                const int64_t length = file ? OH_ResourceManager_GetRawFileSize64(file.get()) : -1;
-                if (length < 0 || static_cast<uint64_t>(length) > std::numeric_limits<uint32_t>::max()) {
+                uint64_t length = 0;
+                if (!GetSize(length) || length > std::numeric_limits<uint32_t>::max()) {
                     return {};
                 }
                 BinaryDataPtr data = new BinaryData(static_cast<uint32_t>(length));
-                return ReadExact(file.get(), data->Data(), data->Size()) ? data : BinaryDataPtr{};
+                return ReadRange(0, length, data->Data()) ? data : BinaryDataPtr{};
             }
 
             bool ReadString(std::string &out) override
             {
                 out.clear();
-                std::vector<uint8_t> bytes;
-                if (!ReadBin(bytes) || bytes.size() > out.max_size()) {
+                uint64_t length = 0;
+                if (!GetSize(length) || length > out.max_size()) {
                     return false;
                 }
-                if (!bytes.empty()) {
-                    out.assign(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+                out.resize(static_cast<size_t>(length));
+                if (!ReadRange(0, length, reinterpret_cast<uint8_t *>(out.data()))) {
+                    out.clear();
+                    return false;
                 }
                 return true;
             }
 
             IStreamArchivePtr ReadAsArchive() override
             {
-                std::string bytes;
-                return ReadString(bytes) ? IStreamArchivePtr(new RawfileArchive(std::move(bytes))) : IStreamArchivePtr{};
+                const BinaryDataPtr data = ReadBin();
+                return data != nullptr ? IStreamArchivePtr(new IMemoryArchive(data)) : IStreamArchivePtr{};
             }
             OStreamArchivePtr WriteAsArchive() override
             {
@@ -154,12 +216,44 @@ namespace sky {
             }
 
         private:
+            bool EnsureRawFd() const
+            {
+                std::lock_guard<std::mutex> lock(fdMutex);
+                if (fdProbed) {
+                    return hasRawDesc;
+                }
+                fdProbed  = true;
+                auto file = Open();
+                if (!file) {
+                    return false;
+                }
+                RawFileDescriptor64 desc{};
+                if (OH_ResourceManager_GetRawFileDescriptor64(file.get(), &desc)) {
+                    if (desc.fd >= 0 && desc.start >= 0 && desc.length >= 0) {
+                        rawDesc    = desc;
+                        rawStart   = static_cast<uint64_t>(desc.start);
+                        rawLength  = static_cast<uint64_t>(desc.length);
+                        hasRawDesc = true;
+                        return true;
+                    }
+                    OH_ResourceManager_ReleaseRawFileDescriptor64(&desc);
+                }
+                return false;
+            }
+
             RawFileHandle Open() const
             {
                 return RawFileHandle(OH_ResourceManager_OpenRawFile64(manager.get(), path.c_str()));
             }
+
             std::shared_ptr<NativeResourceManager> manager;
             std::string                            path;
+            mutable std::mutex                     fdMutex;
+            mutable bool                           fdProbed   = false;
+            mutable bool                           hasRawDesc = false;
+            mutable RawFileDescriptor64            rawDesc{};
+            mutable uint64_t                       rawStart  = 0;
+            mutable uint64_t                       rawLength = 0;
         };
 
         class RawfileSystem final : public IFileSystem {

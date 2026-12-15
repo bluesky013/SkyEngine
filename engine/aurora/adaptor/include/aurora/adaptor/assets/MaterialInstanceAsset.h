@@ -35,6 +35,10 @@ namespace sky::aurora {
             uint32_t typeValue = 0;
             ar.LoadValue(name);
             ar.LoadValue(typeValue);
+            if (!ar.IsValid() || typeValue >= static_cast<uint32_t>(MaterialPropertyType::END)) {
+                ar.Invalidate();
+                return;
+            }
             type = static_cast<MaterialPropertyType>(typeValue);
             detail::LoadPropertyValue(ar, value);
         }
@@ -88,24 +92,42 @@ namespace sky::aurora {
 
         void Load(BinaryInputArchive &ar)
         {
-            ar.LoadValue(version);
-            if (version != CURRENT_VERSION) {
-                clear();
+            MaterialInstanceAssetData candidate;
+            ar.LoadValue(candidate.version);
+            if (!ar.IsValid() || candidate.version != CURRENT_VERSION) {
+                ar.Invalidate();
                 return;
             }
-            ar.LoadValue(material);
+            ar.LoadValue(candidate.material);
             uint32_t valueCount = 0;
             ar.LoadValue(valueCount);
-            valueOverrides.resize(valueCount);
-            for (auto &value : valueOverrides) {
+            const uint64_t valueRemaining = ar.GetRemainingBytes();
+            if (!ar.IsValid() || valueCount > 4096 || valueCount > valueRemaining / (sizeof(uint32_t) * 2)) {
+                ar.Invalidate();
+                return;
+            }
+            candidate.valueOverrides.resize(valueCount);
+            for (auto &value : candidate.valueOverrides) {
                 value.Load(ar);
+                if (!ar.IsValid()) {
+                    return;
+                }
             }
             uint32_t textureCount = 0;
             ar.LoadValue(textureCount);
-            textureOverrides.resize(textureCount);
-            for (auto &texture : textureOverrides) {
-                texture.Load(ar);
+            const uint64_t textureRemaining = ar.GetRemainingBytes();
+            if (!ar.IsValid() || textureCount > 4096 || textureCount > textureRemaining / (sizeof(uint32_t) + sizeof(Uuid::data))) {
+                ar.Invalidate();
+                return;
             }
+            candidate.textureOverrides.resize(textureCount);
+            for (auto &texture : candidate.textureOverrides) {
+                texture.Load(ar);
+                if (!ar.IsValid()) {
+                    return;
+                }
+            }
+            *this = std::move(candidate);
         }
 
         void clear()

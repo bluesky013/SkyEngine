@@ -14,7 +14,12 @@
 #include <framework/asset/AssetBuilderManager.h>
 #include <framework/asset/AssetCommon.h>
 #include <framework/asset/AssetDataBase.h>
+#include <framework/asset/AssetEvent.h>
+#include <framework/asset/AssetExecutor.h>
+#include <framework/asset/AssetManager.h>
+#include <framework/asset/AssetProductBundle.h>
 #include <framework/asset/CookConfig.h>
+#include <framework/asset/ProductCodec.h>
 #include <framework/serialization/SerializationContext.h>
 
 #include <core/file/FileSystem.h>
@@ -704,4 +709,59 @@ TEST_F(GeneratedSourceSave, GenericCookRejectsSceneBackendsWithoutExportingAnImp
     }
     builders->SetCookConfig(previousConfig);
     EXPECT_TRUE(registry->Unregister(".scene-export-test", "SceneCookGateTest"));
+}
+
+TEST_F(GeneratedSourceSave, DestructorDisconnectsTrackedListeners)
+{
+    const sky::Uuid tracked = sky::Uuid::Create();
+    {
+        EditorAssetCatalog localCatalog;
+        localCatalog.BeginCook(tracked, {"common"});
+    }
+    // Broadcasting after destruction must not dereference the destroyed BuildListener.
+    sky::AssetBuildResult result{};
+    result.uuid    = tracked;
+    result.target  = "common";
+    result.retCode = sky::AssetBuildRetCode::SKIPPED;
+    sky::AssetEvent::BroadCast(tracked, &sky::IAssetEvent::OnAssetBuildFinished, result);
+}
+
+TEST_F(GeneratedSourceSave, TargetInfosChecksResolvedBundleAndSkippedIsReady)
+{
+    const auto created = sky::AssetDataBase::Get()->CreateAsset("workspace", sky::FilePath("bundle_check.t1"), {});
+    ASSERT_TRUE(created);
+    const sky::Uuid id = created.source->uuid;
+
+    auto      *builders = sky::AssetBuilderManager::Get();
+    const auto prevCfg  = builders->GetCookConfig();
+    sky::CookConfig cfg;
+    ASSERT_TRUE(cfg.Parse(R"({"targets":{"pc_target":{"bundle":"tex_pc_stage3"}}})"));
+    builders->SetCookConfig(cfg);
+
+    sky::NativeFileSystemPtr bundleFs = new sky::NativeFileSystem(sky::FilePath(root / "products_tex_pc_stage3"));
+    sky::AssetManager::Get()->AddAssetProductBundle(new sky::AssetProductBundle(bundleFs, "tex_pc_stage3"));
+    std::vector<uint8_t> encoded;
+    const std::string    payload = "ok";
+    ASSERT_TRUE(sky::ProductCodec::EncodePayload(id, "T1", {},
+                                                 {reinterpret_cast<const uint8_t *>(payload.data()), payload.size()}, {}, false,
+                                                 sky::CompressionMethod::LZ4, encoded));
+    const auto rel = sky::ProductFilePath(id);
+    const auto tmp = sky::FilePath(rel.GetStr() + ".tmp");
+    ASSERT_TRUE(bundleFs->WriteFileExclusive(tmp, encoded));
+    ASSERT_TRUE(bundleFs->ReplaceFileAtomic(tmp, rel));
+
+    EditorAssetCatalog::Get()->BeginCook(id, {"pc_target"});
+    sky::AssetBuildResult skipped{};
+    skipped.uuid    = id;
+    skipped.target  = "pc_target";
+    skipped.retCode = sky::AssetBuildRetCode::SKIPPED;
+    sky::AssetEvent::BroadCast(id, &sky::IAssetEvent::OnAssetBuildFinished, skipped);
+
+    const auto infos = EditorAssetCatalog::Get()->GetTargetInfos(id);
+    ASSERT_EQ(infos.size(), 1U);
+    EXPECT_EQ(infos[0].target, "pc_target");
+    EXPECT_TRUE(infos[0].hasProduct);
+    EXPECT_EQ(infos[0].state, AssetCookState::Ready);
+
+    builders->SetCookConfig(prevCfg);
 }

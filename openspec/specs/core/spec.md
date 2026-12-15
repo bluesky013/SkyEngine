@@ -277,53 +277,40 @@ A `.pkg` SHALL be a read-only container with a 48-byte versioned header recordin
 - **THEN** the produced `.pkg` SHALL have identical entry order and content bytes
 
 ### Requirement: PackageFileSystem implements the existing read interface
+`PackageFileSystem` SHALL implement `IFileSystem` and `PackageFile` SHALL implement `IFile`, including positional `GetSize` and `ReadRange` backed by the underlying volume `IFile`.
 
-`PackageFileSystem` SHALL implement the existing `IFileSystem` seam and `PackageFile` SHALL implement `IFile` without changing their method signatures, and the filesystem SHALL be read-only so `IsReadOnly()` returns true, `CreateOrOpenFile` returns null, and write/rename/lock/remove operations report unsupported. `NativeFile::ReadData` SHALL support 64-bit offsets without 32-bit signed truncation.
-
-#### Scenario: Read a file
-- **WHEN** a caller opens an existing entry and calls `ReadData`/`ReadBin`/`ReadString`/`ReadAsArchive`
-- **THEN** the returned bytes SHALL equal the bytes stored in the container
-
-#### Scenario: Positional reads
-- **WHEN** a caller reads a sub-range or obtains a readable archive for an entry
-- **THEN** the read SHALL be served from that entry's `[offset,size)` slice without reading unrelated entries
-
-#### Scenario: Missing entry
-- **WHEN** `FileExist`/`OpenFile` is called for a path not in the TOC
-- **THEN** it SHALL return false/null without crashing
-
-#### Scenario: Writes are refused
-- **WHEN** a caller calls `CreateOrOpenFile`, `CreateSubSystem(..., true)`, or a write operation on the pkg filesystem
-- **THEN** it SHALL return null/unsupported and SHALL NOT modify the container
+#### Scenario: PackageFile supports concurrent positional reads
+- **WHEN** multiple threads call `PackageFile::ReadRange` on files within a mounted `.pkg` volume
+- **THEN** each read translates the entry offset against the volume `IFile::ReadRange` without shared seek state
 
 ### Requirement: Sub-path views and unique identity
+`PackageFileSystem::CreateSubSystem` SHALL return scoped sub-views with unique identity paths suitable for mounting binary `product.idx` and product bundles inside packages.
 
-`PackageFileSystem::CreateSubSystem(prefix, false)` SHALL return a read-only view rooted at `prefix` in the same container, and `GetPath()` SHALL return a value that uniquely identifies the container plus the current prefix so path-keyed caches do not collide. `MultiFileSystem` SHALL implement `CreateSubSystem` and unique `GetPath()`.
-
-#### Scenario: Mount a product bundle sub-path
-- **WHEN** the runtime calls `CreateSubSystem("products/common", false)` on the bundle pkg filesystem
-- **THEN** the returned view SHALL resolve `product.index` and `<uuid>.bin` paths relative to that prefix
-
-#### Scenario: Distinct cache identities
-- **WHEN** two views of the same container (or different containers) are queried for their path
-- **THEN** they SHALL return distinct identity strings
+#### Scenario: Scoped sub-view mounts bundle product.idx
+- **WHEN** a caller creates a sub-system for `"products/common"` inside a `PackageFileSystem`
+- **THEN** `OpenFile("product.idx")` resolves only the `products/common/product.idx` entry within that scope
 
 ### Requirement: Multi-volume packages are discovered and mounted together
+`PackageFileSystem` SHALL discover and mount all companion volume files referenced by the package metadata, and SHALL validate each physical volume's `IFile::GetSize()` against both its metadata `expectedSize` and `tocOffset + tocSize` before accepting the mount.
 
-Each package group SHALL provide a fixed-path manifest at the bundle root (`resource.meta` for configs/assets, `shader.meta` for the separate shader-cache group) describing `formatVersion`, `packageId`, `volumeCount`, and the volume file names/sizes; the runtime SHALL read every present group manifest, open all listed volumes via `PackageFileSystem::Create`, verify each volume header's `packageId`/`volumeIndex`/`volumeCount`/`size` is consecutive and consistent within its group, and merge all groups into one O(1) lookup index with each logical path appearing in at most one volume.
+#### Scenario: Truncated or trailing-corrupt volume is rejected on mount
+- **WHEN** a `.pkg` volume file is truncated or shorter than its declared `expectedSize` or `tocOffset + tocSize`
+- **THEN** `PackageFileSystem` fails to mount and rejects reads from the corrupt package
 
-#### Scenario: Mount all volumes
-- **WHEN** `resource.meta` lists `resource001.pkg`, `resource002.pkg`, `resource003.pkg`
-- **THEN** the runtime SHALL open all three and make every entry across them readable through one bundle filesystem
+### Requirement: Checked thread-safe file size and range reads
+`IFile` SHALL expose `bool GetSize(uint64_t &outSize) const` and `FileReadResult ReadRange(uint64_t offset, uint64_t size, uint8_t *out) const` returning explicit `FileReadError` (`None`, `NotFound`, `OutOfRange`, `ShortRead`, `Corrupt`, `IOError`, `END`) and actual bytes read. Implementations on Native (Win32 `FILE_FLAG_OVERLAPPED` with per-call event / POSIX `pread`), Android (`AAsset_openFileDescriptor64` + `pread64`), HarmonyOS (`OH_ResourceManager_GetRawFileDescriptor64` + `pread64`), and `PackageFile` SHALL support concurrent positional reads without mutating shared seek cursors and SHALL guard against signed offset overflow and resource handle leaks.
 
-#### Scenario: Two package groups
-- **WHEN** both `resource.meta` and `shader.meta` are present
-- **THEN** the runtime SHALL mount both groups so `configs/...` resolves from the resource group and `products/shaders/...` from the shader group
+#### Scenario: Concurrent positional reads on a shared file handle
+- **WHEN** multiple worker threads invoke `IFile::ReadRange` concurrently at disjoint offsets on the same `IFile`
+- **THEN** each call returns exact bytes for its requested range without interfering with other threads
 
-#### Scenario: Missing or mismatched volume
-- **WHEN** a listed volume is absent or its `packageId`/version/index/size/path-uniqueness does not match the manifest
-- **THEN** mounting SHALL fail with an explicit error (returning null) and SHALL NOT fall back or serve a partial package
+#### Scenario: Out-of-range read returns explicit error
+- **WHEN** a caller calls `ReadRange(offset, size, out)` with `offset + size` exceeding file size
+- **THEN** `ReadRange` returns `FileReadError::OutOfRange` without reading out of bounds
 
-#### Scenario: Manifest is the discovery entry
-- **WHEN** the bundle filesystem cannot enumerate directories (e.g. Android assets or HarmonyOS rawfile)
-- **THEN** the runtime SHALL discover volumes solely from `resource.meta` / `shader.meta` by fixed path
+### Requirement: Unified logical path canonicalization and consistent FilePath hashing
+`core` SHALL provide `NormalizeLogicalPath(std::string_view raw, std::string &out, bool allowEmpty = false)` that normalizes separators to `/`, collapses duplicate slashes and leading `./`, and rejects `..` traversal, absolute paths, and `:` prefixes. `FilePath::HashValue()` SHALL hash the normalized path string so equal `FilePath` values always produce equal hashes. `FileTransaction` SHALL retry `EINTR` on atomic POSIX writes and flush parent directories (`FlushDirectory`).
+
+#### Scenario: Path traversal and absolute paths are rejected
+- **WHEN** `NormalizeLogicalPath` receives `"../secret"`, `"/abs/path"`, or `"C:/foo"`
+- **THEN** it returns `false` without mutating caller state

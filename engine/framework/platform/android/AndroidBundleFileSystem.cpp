@@ -6,12 +6,15 @@
 #include "AndroidAssetArchive.h"
 #include "AndroidAssetUtils.h"
 
+#include <algorithm>
 #include <android/asset_manager.h>
+#include <cerrno>
 #include <core/logger/Logger.h>
 #include <framework/platform/PlatformBase.h>
 #include <game-activity/native_app_glue/android_native_app_glue.h>
 #include <limits>
 #include <memory>
+#include <unistd.h>
 
 static const char *TAG = "AndroidAsset";
 
@@ -94,18 +97,119 @@ namespace sky {
         valid = NormalizeAndroidAssetPath(name.GetStr(), path);
     }
 
-    void AndroidAssetFile::ReadData(uint64_t offset, uint64_t size, uint8_t *out)
+    AndroidAssetFile::~AndroidAssetFile()
     {
-        const auto asset = valid ? OpenAsset(path, AASSET_MODE_RANDOM) : AssetHandle{};
-        if (!asset || (size != 0 && out == nullptr) || size > std::numeric_limits<size_t>::max()) {
-            return;
+        if (rawFd >= 0) {
+            close(rawFd);
+            rawFd = -1;
+        }
+    }
+
+    bool AndroidAssetFile::EnsureRawFd() const
+    {
+        std::lock_guard<std::mutex> lock(fdMutex);
+        if (fdProbed) {
+            return rawFd >= 0;
+        }
+        fdProbed = true;
+        if (!valid) {
+            return false;
+        }
+        const auto asset = OpenAsset(path, AASSET_MODE_RANDOM);
+        if (!asset) {
+            return false;
+        }
+        off64_t start  = 0;
+        off64_t length = 0;
+        const int fd   = AAsset_openFileDescriptor64(asset.get(), &start, &length);
+        if (fd >= 0 && start >= 0 && length >= 0) {
+            rawFd     = fd;
+            rawStart  = static_cast<uint64_t>(start);
+            rawLength = static_cast<uint64_t>(length);
+            return true;
+        }
+        if (fd >= 0) {
+            close(fd);
+        }
+        return false;
+    }
+
+    bool AndroidAssetFile::GetSize(uint64_t &outSize) const
+    {
+        if (EnsureRawFd()) {
+            outSize = rawLength;
+            return true;
+        }
+        const auto asset = valid ? OpenAsset(path, AASSET_MODE_UNKNOWN) : AssetHandle{};
+        if (!asset) {
+            return false;
         }
         const auto length = AAsset_getLength64(asset.get());
-        if (length < 0 || offset > static_cast<uint64_t>(length) || size > static_cast<uint64_t>(length) - offset ||
+        if (length < 0) {
+            return false;
+        }
+        outSize = static_cast<uint64_t>(length);
+        return true;
+    }
+
+    FileReadResult AndroidAssetFile::ReadRange(uint64_t offset, uint64_t size, uint8_t *out) const
+    {
+        if (!valid) {
+            return {FileReadError::NotFound, 0};
+        }
+        if (size != 0 && out == nullptr) {
+            return {FileReadError::IOError, 0};
+        }
+        if (EnsureRawFd()) {
+            if (offset > rawLength || size > rawLength - offset) {
+                return {FileReadError::OutOfRange, 0};
+            }
+            uint64_t totalRead = 0;
+            while (totalRead < size) {
+                const uint64_t relOffset = offset + totalRead;
+                if (rawStart > static_cast<uint64_t>(std::numeric_limits<off64_t>::max()) - relOffset) {
+                    return {FileReadError::OutOfRange, totalRead};
+                }
+                const size_t  chunk = static_cast<size_t>(std::min<uint64_t>(size - totalRead, static_cast<uint64_t>(std::numeric_limits<ssize_t>::max())));
+                const ssize_t n     = pread64(rawFd, out + totalRead, chunk, static_cast<off64_t>(rawStart + relOffset));
+                if (n < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    return {FileReadError::IOError, totalRead};
+                }
+                if (n == 0) {
+                    return {FileReadError::ShortRead, totalRead};
+                }
+                totalRead += static_cast<uint64_t>(n);
+            }
+            return {FileReadError::None, totalRead};
+        }
+
+        const auto asset = OpenAsset(path, AASSET_MODE_RANDOM);
+        if (!asset) {
+            return {FileReadError::NotFound, 0};
+        }
+        const auto length = AAsset_getLength64(asset.get());
+        if (length < 0 || offset > static_cast<uint64_t>(length) || size > static_cast<uint64_t>(length) - offset) {
+            return {FileReadError::OutOfRange, 0};
+        }
+        if (size == 0) {
+            return {FileReadError::None, 0};
+        }
+        if (size > std::numeric_limits<size_t>::max() ||
             AAsset_seek64(asset.get(), static_cast<off64_t>(offset), SEEK_SET) < 0) {
-            return;
+            return {FileReadError::IOError, 0};
         }
         if (!ReadAsset(asset.get(), reinterpret_cast<char *>(out), static_cast<size_t>(size))) {
+            return {FileReadError::ShortRead, 0};
+        }
+        return {FileReadError::None, size};
+    }
+
+    void AndroidAssetFile::ReadData(uint64_t offset, uint64_t size, uint8_t *out)
+    {
+        if (!ReadRange(offset, size, out)) {
             LOG_E(TAG, "Short read from APK asset '%s'", path.c_str());
         }
     }

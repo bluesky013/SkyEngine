@@ -5,6 +5,7 @@
 #pragma once
 
 #include <core/archive/StreamArchive.h>
+#include <core/file/FileSystem.h>
 #include <core/name/Name.h>
 #include <core/template/ReferenceObject.h>
 #include <core/util/Macros.h>
@@ -15,6 +16,7 @@
 
 #include <core/async/ThreadPool.h>
 
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -122,12 +124,30 @@ namespace sky {
         {
             return immutableBulk ? immutableBulk->Bytes() : std::span<const uint8_t>(bulk);
         }
-        // ---- bulk payload (load side: read a byte range of the bulk on demand) ----
+        // ---- bulk payload (load side: lazy positional range read via IFile::ReadRange) ----
         bool HasBulk() const
         {
-            return immutableBulk || productStream != nullptr;
+            std::lock_guard<std::mutex> lock(bulkMutex);
+            return immutableBulk != nullptr || !bulk.empty() || ownedBulk != nullptr || (bulkFile != nullptr && bulkSize != 0);
+        }
+        uint64_t GetBulkSize() const
+        {
+            std::lock_guard<std::mutex> lock(bulkMutex);
+            if (immutableBulk) {
+                return immutableBulk->Bytes().size();
+            }
+            if (!bulk.empty()) {
+                return bulk.size();
+            }
+            if (ownedBulk) {
+                return ownedBulk->size();
+            }
+            return bulkSize;
         }
         std::vector<uint8_t> ReadBulk(uint64_t offset, uint64_t size) const;
+        void                 ReadBulkAsync(uint64_t offset, uint64_t size, std::function<void(std::vector<uint8_t>)> onReady) const;
+        // Releases CPU-side bulk backing/file handle once a consumer has uploaded the data (e.g. to GPU).
+        void ReleaseBulk();
 
         virtual const uint8_t *GetData() const = 0;
 
@@ -176,11 +196,16 @@ namespace sky {
         // build side
         std::vector<uint8_t>                      bulk;
         std::shared_ptr<const ImmutableAssetBulk> immutableBulk;
-        // load side
-        uint64_t                  bulkStart = 0;
-        mutable IStreamArchivePtr productStream;
-        uint64_t                  revision = 1;
-        mutable std::mutex        bulkMutex;
+        // load side (lazy read-only file binding; ownedBulk populated only on hot-reload pin)
+        void BindProductBulk(FilePtr file, uint64_t offset, uint64_t size);
+        void PinBulkForReload();
+
+        FilePtr                               bulkFile;
+        uint64_t                              bulkOffset = 0;
+        uint64_t                              bulkSize   = 0;
+        std::shared_ptr<std::vector<uint8_t>> ownedBulk;
+        uint64_t                              revision = 1;
+        mutable std::mutex                    bulkMutex;
 
         std::atomic<Status> status = Status::INITIAL;
         mutable std::mutex  asyncMutex;
@@ -214,7 +239,7 @@ namespace sky {
         }
 
         template <typename Func>
-        const CounterPtr<T> &GetOrCreateResource(Func &&createFn)
+        CounterPtr<T> GetOrCreateResource(Func &&createFn)
         {
             std::lock_guard<std::mutex> lock(mutex);
             if (cacheObject) {
@@ -293,7 +318,13 @@ namespace sky {
             DataType &assetData = asset->Data();
             if (SERIALIZE_TYPE == SerializeType::JSON) {
                 JsonInputArchive jArchive(archive);
+                if (!jArchive.GetError().empty()) {
+                    return false;
+                }
                 jArchive.LoadValueById(&assetData, TypeInfo<DataType>::RegisteredId());
+                if (!jArchive.GetError().empty()) {
+                    return false;
+                }
             } else if (SERIALIZE_TYPE == SerializeType::BIN) {
                 BinaryInputArchive bArchive(archive);
                 bArchive.LoadObject(&assetData, TypeInfo<DataType>::RegisteredId());
@@ -337,21 +368,6 @@ namespace sky {
             if constexpr (requires(const DataType &data) { AssetTraits<T>::ValidateTransientMetadata(data, bulkSize, references); })
                 return AssetTraits<T>::ValidateTransientMetadata(std::static_pointer_cast<Asset<T>>(asset)->Data(), bulkSize, references);
             return {ProductError::Unsupported, "Asset schema requires complete transient validation"};
-        }
-
-    protected:
-        virtual void LoadBinary(BinaryInputArchive &archive)
-        {
-        }
-        virtual void SaveBinary(BinaryOutputArchive &archive)
-        {
-        }
-
-        virtual void LoadJson(JsonInputArchive &archive)
-        {
-        }
-        virtual void SaveJson(JsonOutputArchive &archive)
-        {
         }
     };
 } // namespace sky

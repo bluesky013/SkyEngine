@@ -30,8 +30,9 @@
 
 #include <atomic>
 #include <chrono>
-#include <future>
 #include <memory>
+#include <mutex>
+#include <thread>
 
 namespace sky::editor {
     class WorldEditorState;
@@ -66,14 +67,17 @@ namespace sky::editor {
     private:
         friend class SandboxProjectTestAccess;
 
-        struct ProjectCreationState {
-            std::atomic_bool cancel{false};
-            std::atomic_uint stage{0};
-        };
         struct ProjectCreationResult {
             std::string path;
             std::string error;
             std::string output;
+        };
+        struct ProjectCreationState {
+            std::atomic_bool      cancel{false};
+            std::atomic_bool      finished{false};
+            std::atomic_uint      stage{0};
+            std::mutex            resultMutex;
+            ProjectCreationResult result;
         };
         void StartProjectCreation(sky::ProcessDesc desc, std::string path, std::chrono::milliseconds timeout = std::chrono::seconds(30));
         void PollProjectCreation();
@@ -278,7 +282,7 @@ namespace sky::editor {
         FileBrowserDialog                    *browser = nullptr;
         ProjectDescriptor                     project;
         sky::ProjectLock                      projectLock;
-        std::future<ProjectCreationResult>    projectCreation;
+        std::thread                           projectCreationThread;
         std::shared_ptr<ProjectCreationState> projectCreationState;
         std::chrono::steady_clock::time_point projectCreationStarted;
 

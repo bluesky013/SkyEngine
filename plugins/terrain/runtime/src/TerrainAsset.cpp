@@ -11,6 +11,15 @@
 namespace sky::terrain {
 
     namespace {
+        constexpr uint32_t MAX_TERRAIN_MANIFEST      = 65536;
+        constexpr uint32_t MAX_TERRAIN_TILES         = 65536;
+        constexpr uint32_t MAX_TERRAIN_LODS          = 16;
+        constexpr uint32_t MAX_TERRAIN_SPLATS        = 64;
+        constexpr uint64_t MAX_TERRAIN_PAYLOAD_BYTES = 512ULL * 1024 * 1024;
+        constexpr uint64_t MIN_MANIFEST_ENTRY_BYTES  = sizeof(int32_t) * 2 + sizeof(float) * 8 + sizeof(uint32_t);
+        constexpr uint64_t MIN_TILE_ENTRY_BYTES      = sizeof(int32_t) * 2 + sizeof(uint32_t);
+        constexpr uint64_t MIN_LOD_ENTRY_BYTES       = sizeof(uint32_t) * 2;
+
         void SaveRaw(BinaryOutputArchive &archive, const std::vector<uint8_t> &data)
         {
             const auto size = static_cast<uint32_t>(data.size());
@@ -20,14 +29,20 @@ namespace sky::terrain {
             }
         }
 
-        void LoadRaw(BinaryInputArchive &archive, std::vector<uint8_t> &data)
+        bool LoadRaw(BinaryInputArchive &archive, std::vector<uint8_t> &data, uint64_t &payloadBytes)
         {
             uint32_t size = 0;
             archive.LoadValue(size);
+            const uint64_t remaining = archive.GetRemainingBytes();
+            if (!archive.IsValid() || size > MAX_TERRAIN_PAYLOAD_BYTES - payloadBytes || size > remaining) {
+                return false;
+            }
             data.resize(size);
             if (size > 0) {
                 archive.LoadValue(reinterpret_cast<char *>(data.data()), size);
             }
+            payloadBytes += size;
+            return archive.IsValid();
         }
 
         void SaveVec3(BinaryOutputArchive &archive, const Vector3 &v)
@@ -47,6 +62,11 @@ namespace sky::terrain {
 
     void TerrainAssetData::Save(BinaryOutputArchive &archive) const
     {
+        if (version != 1 || meta.heightFormat >= TerrainHeightFormat::END || manifest.size() > MAX_TERRAIN_MANIFEST ||
+            tiles.size() > MAX_TERRAIN_TILES) {
+            archive.Invalidate();
+            return;
+        }
         archive.SaveValue(version);
 
         archive.SaveValue(meta.tileSize);
@@ -88,23 +108,39 @@ namespace sky::terrain {
 
     void TerrainAssetData::Load(BinaryInputArchive &archive)
     {
-        archive.LoadValue(version);
+        TerrainAssetData candidate;
+        archive.LoadValue(candidate.version);
+        if (!archive.IsValid() || candidate.version != 1) {
+            archive.Invalidate();
+            return;
+        }
 
-        archive.LoadValue(meta.tileSize);
-        archive.LoadValue(meta.resolution);
-        archive.LoadValue(meta.heightFormat);
-        archive.LoadValue(meta.heightScale);
-        archive.LoadValue(meta.heightOffset);
-        archive.LoadValue(meta.tileCountX);
-        archive.LoadValue(meta.tileCountY);
-        archive.LoadValue(meta.layerCount);
-        archive.LoadValue(meta.lodCount);
-        LoadVec3(archive, meta.origin);
+        uint8_t heightFormatValue = 0;
+        archive.LoadValue(candidate.meta.tileSize);
+        archive.LoadValue(candidate.meta.resolution);
+        archive.LoadValue(heightFormatValue);
+        archive.LoadValue(candidate.meta.heightScale);
+        archive.LoadValue(candidate.meta.heightOffset);
+        archive.LoadValue(candidate.meta.tileCountX);
+        archive.LoadValue(candidate.meta.tileCountY);
+        archive.LoadValue(candidate.meta.layerCount);
+        archive.LoadValue(candidate.meta.lodCount);
+        LoadVec3(archive, candidate.meta.origin);
+        if (!archive.IsValid() || heightFormatValue >= static_cast<uint8_t>(TerrainHeightFormat::END)) {
+            archive.Invalidate();
+            return;
+        }
+        candidate.meta.heightFormat = static_cast<TerrainHeightFormat>(heightFormatValue);
 
         uint32_t manifestCount = 0;
         archive.LoadValue(manifestCount);
-        manifest.resize(manifestCount);
-        for (auto &info : manifest) {
+        const uint64_t manifestRemaining = archive.GetRemainingBytes();
+        if (!archive.IsValid() || manifestCount > MAX_TERRAIN_MANIFEST || manifestCount > manifestRemaining / MIN_MANIFEST_ENTRY_BYTES) {
+            archive.Invalidate();
+            return;
+        }
+        candidate.manifest.resize(manifestCount);
+        for (auto &info : candidate.manifest) {
             archive.LoadValue(info.coord.x);
             archive.LoadValue(info.coord.y);
             LoadVec3(archive, info.bounds.min);
@@ -112,27 +148,56 @@ namespace sky::terrain {
             archive.LoadValue(info.minHeight);
             archive.LoadValue(info.maxHeight);
             archive.LoadValue(info.lodCount);
+            if (!archive.IsValid()) {
+                return;
+            }
         }
 
         uint32_t tileCount = 0;
         archive.LoadValue(tileCount);
-        tiles.resize(tileCount);
-        for (auto &tile : tiles) {
+        const uint64_t tileRemaining = archive.GetRemainingBytes();
+        if (!archive.IsValid() || tileCount > MAX_TERRAIN_TILES || tileCount > tileRemaining / MIN_TILE_ENTRY_BYTES) {
+            archive.Invalidate();
+            return;
+        }
+        candidate.tiles.resize(tileCount);
+        uint64_t payloadBytes = 0;
+        for (auto &tile : candidate.tiles) {
             archive.LoadValue(tile.coord.x);
             archive.LoadValue(tile.coord.y);
             uint32_t lodCount = 0;
             archive.LoadValue(lodCount);
+            const uint64_t lodRemaining = archive.GetRemainingBytes();
+            if (!archive.IsValid() || lodCount > MAX_TERRAIN_LODS || lodCount > lodRemaining / MIN_LOD_ENTRY_BYTES) {
+                archive.Invalidate();
+                return;
+            }
             tile.lods.resize(lodCount);
             for (auto &lod : tile.lods) {
-                LoadRaw(archive, lod.height);
+                if (!LoadRaw(archive, lod.height, payloadBytes)) {
+                    archive.Invalidate();
+                    return;
+                }
                 uint32_t splatCount = 0;
                 archive.LoadValue(splatCount);
+                const uint64_t splatRemaining = archive.GetRemainingBytes();
+                if (!archive.IsValid() || splatCount > MAX_TERRAIN_SPLATS || splatCount > splatRemaining / sizeof(uint32_t)) {
+                    archive.Invalidate();
+                    return;
+                }
                 lod.splat.resize(splatCount);
                 for (auto &splat : lod.splat) {
-                    LoadRaw(archive, splat);
+                    if (!LoadRaw(archive, splat, payloadBytes)) {
+                        archive.Invalidate();
+                        return;
+                    }
                 }
             }
         }
+        if (!archive.IsValid()) {
+            return;
+        }
+        *this = std::move(candidate);
     }
 
     void TerrainAssetData::Reflect(SerializationContext *context)

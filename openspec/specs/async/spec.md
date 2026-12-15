@@ -7,18 +7,11 @@ Define worker execution and asynchronous asset/file operations, including owners
 ## Requirements
 
 ### Requirement: Asset async uses the engine thread pool
+`AssetExecutor` SHALL separate asset work across three pools: a bounded `ioPool` for parallel file/header/bulk reads, a `loaderPool` for dependency-driven deserialization, and a lazily-initialized `cookPool` for offline/editor cooking (zero cook threads spawned in shipped runtime). `~AssetExecutor()` SHALL drain all work and destroy `cookPool` before `ioPool`, `loaderPool`, and synchronization primitives.
 
-Asset asynchronous execution SHALL use `sky::ThreadPool` (`engine/core/include/core/async/ThreadPool.h`). `Framework` public headers MUST NOT expose taskflow types or include `<taskflow/taskflow.hpp>`.
-
-#### Scenario: No taskflow in public headers
-
-- **WHEN** a translation unit includes `framework/asset/Asset.h` or `framework/asset/AssetExecutor.h`
-- **THEN** it SHALL compile without taskflow headers, and no `tf::` type SHALL appear in those public interfaces
-
-#### Scenario: Load work runs on the thread pool
-
-- **WHEN** an asset is loaded asynchronously
-- **THEN** its deserialization SHALL execute on the engine `ThreadPool` rather than a taskflow executor
+#### Scenario: Runtime never starts cook worker threads when no cook is requested
+- **WHEN** a shipped runtime loads cooked products through `AssetManager` without triggering cooks
+- **THEN** `AssetExecutor` serves reads on `ioPool` and deserialization on `loaderPool` without spawning `cookPool` threads
 
 ### Requirement: Dependency-ordered async loading is preserved
 
@@ -35,33 +28,18 @@ Asset loading SHALL still schedule dependencies before the dependent asset, and 
 - **THEN** the wait SHALL return once the asset reaches LOADED or FAILED (after its dependencies have finished)
 
 ### Requirement: Pending asset tasks can be drained
+`AssetExecutor` SHALL track in-flight load tasks (`activeLoadTasks`) separately from cook tasks (`activeCookTasks`) so `WaitForLoads()` drains all multi-hop `ioPool`/`loaderPool` work safely even when invoked from a `cookPool` worker, and `WaitForAll()` drains all three pools and `inflightKeys` completely without an arbitrary pass cap.
 
-The asset executor SHALL expose a wait-for-all that blocks until every queued asset task has finished, used before flushing persistent state.
-
-#### Scenario: Drain before saving
-
-- **WHEN** the asset database is saved
-- **THEN** the executor SHALL drain all pending asset tasks before the state is written
+#### Scenario: Cook worker drains multi-hop loads without deadlocking on itself
+- **WHEN** a cook task running on `cookPool` calls `AssetExecutor::WaitForLoads()`
+- **THEN** `WaitForLoads()` drains all queued `ioPool` and `loaderPool` tasks until `activeLoadTasks == 0` and returns without waiting on `cookPool`
 
 ### Requirement: Asset event callbacks are delivered on the main thread
+`AssetManager` SHALL deliver asset load, reload, and cook completion notifications on the main thread through the framework event queue, without relying on any out-of-process worker monitor.
 
-Any `IAssetEvent` broadcast that can originate off the main thread SHALL be posted to the
-`ThreadRole::Main` queue (explicitly, at the emit site) and SHALL run when the main role dispatches
-(once per frame, before the module/editor tick), never on a worker. This covers
-`OnAssetBuildFinished` (from the build worker and the out-of-process monitor) and `OnAssetLoaded`
-(from the load worker).
-
-#### Scenario: Build completion on the main thread
-- **WHEN** an asset build completes on a worker thread
-- **THEN** `OnAssetBuildFinished` SHALL be invoked on the main thread
-
-#### Scenario: Asset loaded on the main thread
-- **WHEN** an asset finishes loading on a worker thread
-- **THEN** `OnAssetLoaded` SHALL be invoked on the main thread
-
-#### Scenario: Dispatch before the tick
-- **WHEN** the application frame begins
-- **THEN** the main role's queue SHALL be dispatched before the module/editor tick
+#### Scenario: Background load and cook completions fire on the main thread
+- **WHEN** an async load or cook finishes on a worker pool
+- **THEN** the completion event is marshaled to and delivered on the main thread
 
 ### Requirement: On-demand load completion is not deferred
 

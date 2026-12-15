@@ -123,11 +123,13 @@ namespace sky::aurora {
     enum class Filter : uint32_t {
         NEAREST = 0,
         LINEAR  = 1,
+        END,
     };
 
     enum class MipFilter : uint32_t {
         NEAREST = 0,
         LINEAR  = 1,
+        END,
     };
 
     enum class WrapMode : uint32_t {
@@ -136,6 +138,7 @@ namespace sky::aurora {
         CLAMP_TO_EDGE        = 2,
         CLAMP_TO_BORDER      = 3,
         MIRROR_CLAMP_TO_EDGE = 4,
+        END,
     };
 
     enum class PresentMode : uint32_t { IMMEDIATE = 0, VSYNC = 1 };
@@ -160,11 +163,13 @@ namespace sky::aurora {
         ONE_MINUS_SRC1_COLOR     = 16,
         SRC1_ALPHA               = 17,
         ONE_MINUS_SRC1_ALPHA     = 18,
+        END,
     };
 
     enum class BlendOp : uint32_t {
         ADD      = 0,
         SUBTRACT = 1,
+        END,
     };
 
     enum class CompareOp : uint32_t {
@@ -176,6 +181,7 @@ namespace sky::aurora {
         NOT_EQUAL        = 5,
         GREATER_OR_EQUAL = 6,
         ALWAYS           = 7,
+        END,
     };
 
     enum class StencilOp : uint32_t {
@@ -187,6 +193,7 @@ namespace sky::aurora {
         INVERT              = 5,
         INCREMENT_AND_WRAP  = 6,
         DECREMENT_AND_WRAP  = 7,
+        END,
     };
 
     enum class SampleCount : uint32_t {
@@ -212,11 +219,13 @@ namespace sky::aurora {
         FILL  = 0,
         LINE  = 1,
         POINT = 2,
+        END,
     };
 
     enum class FrontFace : uint32_t {
         CW  = 0,
         CCW = 1,
+        END,
     };
 
     enum class LoadOp : uint32_t { DONT_CARE = 0, LOAD = 1, CLEAR = 2 };

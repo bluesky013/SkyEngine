@@ -32,7 +32,7 @@
 #include <framework/asset/AssetBuilderManager.h>
 #include <framework/asset/AssetDataBase.h>
 #include <framework/asset/AssetManager.h>
-#include <framework/asset/DerivedDataCache.h>
+#include <editor/core/resource/UiIconCache.h>
 #include <framework/platform/PlatformBase.h>
 #include <framework/window/NativeWindowManager.h>
 #include <framework/world/ComponentFactory.h>
@@ -316,7 +316,7 @@ namespace sky::editor {
         renderer.SetSurfaceGeometryCallback(
             [this](const std::string &panelId, float x, float y, float w, float h) { shell.SetFloatingGeometry(panelId, x, y, w, h); });
 
-        sky::DerivedDataCache::Get().SetRoot(SandboxResources::CacheRoot());
+        UiIconCache::Get()->SetRoot(SandboxResources::CacheRoot());
         InstallUiIconBuilder();
         shell.SetLogService(&logService);
         shell.SetCommandController(&commandController);

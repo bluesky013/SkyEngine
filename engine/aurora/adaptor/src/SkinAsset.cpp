@@ -32,10 +32,19 @@ namespace sky::aurora {
 
     void SkinAssetData::Load(BinaryInputArchive &ar)
     {
-        clear();
-        ar.LoadValue(version);
-        if (version != CURRENT_VERSION) {
-            validation = {SkinError::UnsupportedVersion, "obsolete AuroraSkin product; recook the owner source"};
+        SkinAssetData candidate;
+        const auto    fail = [&](SkinError error, const char *message) {
+            ar.Invalidate();
+            // Preserve previously valid output on decode failure; fresh/invalid objects record the failure status.
+            if (!(version == CURRENT_VERSION && validation && !binding.binds.empty())) {
+                clear();
+                validation = {error, message};
+            }
+        };
+
+        ar.LoadValue(candidate.version);
+        if (!ar.IsValid() || candidate.version != CURRENT_VERSION) {
+            fail(SkinError::UnsupportedVersion, "obsolete AuroraSkin product; recook the owner source");
             return;
         }
         const auto readName = [&ar](std::string &value) {
@@ -50,38 +59,53 @@ namespace sky::aurora {
             }
             return ar.IsValid() && value.find('\0') == std::string::npos;
         };
-        ar.LoadValue(sourceOwner);
-        ar.LoadValue(binding.mode);
-        ar.LoadValue(binding.input.modelSpaceSignature);
-        ar.LoadValue(binding.targetLayoutSignature);
+        ar.LoadValue(candidate.sourceOwner);
+        uint8_t modeValue = 0;
+        ar.LoadValue(modeValue);
+        if (!ar.IsValid() || modeValue >= static_cast<uint8_t>(SkinBindingMode::END)) {
+            fail(SkinError::InvalidData, "invalid Skin binding mode");
+            return;
+        }
+        candidate.binding.mode = static_cast<SkinBindingMode>(modeValue);
+        ar.LoadValue(candidate.binding.input.modelSpaceSignature);
+        ar.LoadValue(candidate.binding.targetLayoutSignature);
         uint32_t count = 0;
         ar.LoadValue(count);
         if (!ar.IsValid() || count == 0 || count > 256) {
-            validation = {SkinError::InvalidData, "invalid Skin input slot count"};
+            fail(SkinError::InvalidData, "invalid Skin input slot count");
             return;
         }
-        binding.input.slots.resize(count);
-        for (auto &slot : binding.input.slots) {
+        candidate.binding.input.slots.resize(count);
+        for (auto &slot : candidate.binding.input.slots) {
             if (!readName(slot)) {
-                validation = {SkinError::InvalidData, "invalid Skin input slot name"};
+                fail(SkinError::InvalidData, "invalid Skin input slot name");
                 return;
             }
         }
         ar.LoadValue(count);
-        if (!ar.IsValid() || count != binding.input.slots.size()) {
-            validation = {SkinError::InvalidData, "Skin bind count differs from its input layout"};
+        if (!ar.IsValid() || count != candidate.binding.input.slots.size()) {
+            fail(SkinError::InvalidData, "Skin bind count differs from its input layout");
             return;
         }
-        binding.binds.resize(count);
-        for (auto &bind : binding.binds) {
+        candidate.binding.binds.resize(count);
+        for (auto &bind : candidate.binding.binds) {
             if (!readName(bind.targetBone)) {
-                validation = {SkinError::InvalidData, "invalid Skin target name"};
+                fail(SkinError::InvalidData, "invalid Skin target name");
                 return;
             }
             ar.LoadValue(bind.targetIndex);
             ar.LoadValue(reinterpret_cast<char *>(bind.inverseBind.v), sizeof(bind.inverseBind.v));
         }
-        validation = ar.IsValid() ? Skin::Validate(binding) : SkinStatus{SkinError::InvalidData, "truncated Skin binding data"};
+        if (!ar.IsValid()) {
+            fail(SkinError::InvalidData, "truncated Skin binding data");
+            return;
+        }
+        candidate.validation = Skin::Validate(candidate.binding);
+        if (!candidate.validation) {
+            fail(candidate.validation.error, candidate.validation.message.c_str());
+            return;
+        }
+        *this = std::move(candidate);
     }
 
 } // namespace sky::aurora

@@ -32,7 +32,7 @@ namespace sky::aurora {
         }
     };
 
-    enum class SkinBindingMode : uint8_t { Named, Indexed };
+    enum class SkinBindingMode : uint8_t { Named, Indexed, END };
 
     struct SkinInputLayout {
         uint64_t                 modelSpaceSignature = 0;

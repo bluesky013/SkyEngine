@@ -14,13 +14,11 @@ namespace {
     public:
         void Bind(std::vector<uint8_t> value)
         {
-            bytes         = std::move(value);
-            productStream = new IMemoryArchive(bytes.data(), bytes.size());
-            bulkStart     = 0;
+            bulk.clear();
+            if (!value.empty()) {
+                AddBulk(value.data(), value.size());
+            }
         }
-
-    private:
-        std::vector<uint8_t> bytes;
     };
 
     AnimNodeChannelData ConstantChannel()

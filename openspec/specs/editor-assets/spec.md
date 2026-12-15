@@ -4,6 +4,7 @@
 
 Define editor asset discovery, catalog, cooking, viewers and asset previews.
 ## Requirements
+
 ### Requirement: Asset browser panel
 
 The editor shell SHALL provide an asset browser panel registered as a built-in panel view (id
@@ -287,22 +288,11 @@ type. The existing asset-typed property field lookup SHALL be preserved as a que
 - **THEN** the result SHALL come from the same catalog service
 
 ### Requirement: Cook and product state
+`EditorAssetCatalog` SHALL map `AssetBuildRetCode::SKIPPED` to `Ready` product status, guard `trackedCooks` under `stateMutex`, use an atomic `graphBuilt` flag, and disconnect all tracked `BuildListener` subscriptions in `~EditorAssetCatalog()`.
 
-The catalog SHALL report, per asset UUID, its cook/product state (at least: not-cooked, cooking,
-ready, failed) and the error text when failed. State transitions SHALL be driven by the asset
-build-finished event and cook triggers, not by polling the filesystem.
-
-#### Scenario: State before cook
-- **WHEN** an asset has no product for the current target
-- **THEN** the catalog SHALL report it as not-cooked
-
-#### Scenario: State on completion
-- **WHEN** the asset build-finished event reports success for an asset
-- **THEN** the catalog SHALL report that asset as ready
-
-#### Scenario: State on failure
-- **WHEN** the asset build-finished event reports failure for an asset
-- **THEN** the catalog SHALL report that asset as failed with the reported error text
+#### Scenario: Skipped cook reports Ready and catalog teardown leaves no dangling listeners
+- **WHEN** an incremental cook completes with `SKIPPED` or `EditorAssetCatalog` is destroyed while cooks are tracked
+- **THEN** the catalog displays `Ready` for skipped targets and unsubscribes all listeners on destruction without dangling callbacks
 
 ### Requirement: Effective cook configuration inspection
 
@@ -410,36 +400,18 @@ otherwise, and SHALL notify observers. The catalog SHALL NOT auto-trigger a cook
 - **THEN** the manifest is unchanged
 
 ### Requirement: Editor cook requests are deferred and deduplicated
+`AssetCookService::RequestCook` SHALL offload source snapshot preparation and build submission onto `AssetExecutor::PushCookTask(...)` off the UI thread, support direct tracking of generated child assets, allow cooking scene sources (including `.usda`/`.usd`) whenever a registered `AssetBuilder` handles their extension, and serve `AssetMutationService::Import(..., cook=true)`.
 
-Editor-initiated cooking SHALL NOT run inside the pointer/key/text event dispatch. Triggers SHALL
-only enqueue a request; the queue SHALL be drained at a safe point in the frame (the editor tick, on
-the main thread). Repeated requests for the same asset SHALL be coalesced into a single build.
-
-#### Scenario: Trigger from an event returns immediately
-- **WHEN** the user Saves / Closes an asset or picks `Assets > Cook`, inside the event handler
-- **THEN** the request SHALL only be enqueued and the handler SHALL return without running any cook
-
-#### Scenario: Drain once per frame
-- **WHEN** the editor ticks
-- **THEN** the pending cook requests SHALL be submitted on the main thread, once per frame
-
-#### Scenario: Duplicate requests coalesce
-- **WHEN** the same asset is requested more than once before the next drain
-- **THEN** exactly one build SHALL be submitted
+#### Scenario: Import with cook=true routes through AssetCookService off the UI thread
+- **WHEN** a user imports an asset with `cook=true` or requests a cook on a generated child or `.usda` scene
+- **THEN** the request is deduplicated and prepared/executed on `cookPool` without blocking the UI thread
 
 ### Requirement: Cooking never blocks the UI thread
+UI-thread cook triggers SHALL NOT perform synchronous source disk I/O, manifest locking, or `std::async`/`try-catch` blocking waits; project creation in `SandboxModule` SHALL run on an exception-free background `std::thread` with shared atomic/mutex state.
 
-The editor SHALL NOT block the main thread waiting for a cook. In-process cook builds SHALL run on a
-dedicated cook pool, and the UI SHALL surface cook state without a blocking wait and refresh
-locally on completion.
-
-#### Scenario: No blocking wait
-- **WHEN** a cook is in flight
-- **THEN** the main thread SHALL continue ticking and drawing (no `WaitForAll` on the UI thread)
-
-#### Scenario: Local refresh on completion
-- **WHEN** a cook completes
-- **THEN** the editor SHALL clear the cook state and refresh locally, without a full shell rebuild
+#### Scenario: Project creation and cook submission keep the UI responsive
+- **WHEN** the editor creates a new project or submits a cook batch
+- **THEN** neither operation executes blocking disk I/O or throws C++ exceptions on the UI thread
 
 ### Requirement: Asset viewer widget
 

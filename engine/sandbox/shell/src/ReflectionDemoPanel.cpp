@@ -9,10 +9,10 @@
 #include <editor/core/EditorCore.h>
 #include <editor/core/property/ReflectionDemoTypes.h>
 #include <editor/core/resource/SandboxResources.h>
+#include <editor/core/resource/UiIconCache.h>
 
 #include <core/math/Vector2.h>
 #include <core/type/TypeInfo.h>
-#include <framework/asset/DerivedDataCache.h>
 #include <framework/serialization/SerializationContext.h>
 #include <ui/IUITextureRegistry.h>
 #include <ui/text/UITextSystem.h>
@@ -28,17 +28,6 @@ namespace sky::editor {
     namespace {
 
         namespace uc = uidraw;
-
-        const char *kDdcPlatform()
-        {
-#if defined(_WIN32)
-            return "Win32";
-#elif defined(__APPLE__)
-            return "MacOS";
-#else
-            return "Linux";
-#endif
-        }
 
         bool ReadAllBytes(const std::string &path, std::vector<uint8_t> &out)
         {
@@ -231,8 +220,7 @@ namespace sky::editor {
                 std::vector<uint8_t> source;
                 const std::string    path = SandboxResources::Resolve("icons/save.svg");
                 if (ReadAllBytes(path, source)) {
-                    const std::string settings = std::to_string(size) + "x" + std::to_string(size);
-                    if (!sky::DerivedDataCache::Get().Fetch(source, "ui-icon-svg", settings, kDdcPlatform(), pixels)) {
+                    if (!UiIconCache::Get()->FetchSvgRgba(source, size, size, pixels)) {
                         pixels.clear();
                     }
                 }

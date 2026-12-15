@@ -10,12 +10,44 @@
 #include <core/file/FileIO.h>
 #include <core/util/String.h>
 #include <filesystem>
-#include <limits>
-#if defined(SKY_PLATFORM_WINDOWS)
-    #include <windows.h>
-#endif
 
 namespace sky {
+
+    bool NormalizeLogicalPath(std::string_view raw, std::string &out, bool allowEmpty)
+    {
+        out.clear();
+        if (raw.find('\0') != std::string_view::npos || raw.find(':') != std::string_view::npos) {
+            return false;
+        }
+        if (!raw.empty() && (raw.front() == '/' || raw.front() == '\\')) {
+            return false;
+        }
+        std::string normalized;
+        normalized.reserve(raw.size());
+        size_t offset = 0;
+        while (offset < raw.size()) {
+            const size_t           end     = raw.find_first_of("/\\", offset);
+            const std::string_view segment = raw.substr(offset, (end == std::string_view::npos ? raw.size() : end) - offset);
+            if (segment == "..") {
+                return false;
+            }
+            if (!segment.empty() && segment != ".") {
+                if (!normalized.empty()) {
+                    normalized.push_back('/');
+                }
+                normalized.append(segment);
+            }
+            if (end == std::string_view::npos) {
+                break;
+            }
+            offset = end + 1;
+        }
+        if (normalized.empty() && !allowEmpty) {
+            return false;
+        }
+        out = std::move(normalized);
+        return true;
+    }
 
     FilePath::FilePath() : FilePath("")
     {
@@ -27,6 +59,7 @@ namespace sky {
 
     FilePath::FilePath(const std::filesystem::path &filePath_) : filePath(filePath_) // NOLINT
     {
+        filePath.make_preferred();
     }
 
     FilePath::FilePath(const std::string &filePath_) : filePath(filePath_) // NOLINT
@@ -36,14 +69,16 @@ namespace sky {
 
     void FilePath::MakeDirectory() const
     {
-        if (!std::filesystem::exists(filePath)) {
-            std::filesystem::create_directories(filePath);
+        std::error_code error;
+        if (!std::filesystem::exists(filePath, error) && !error) {
+            std::filesystem::create_directories(filePath, error);
         }
     }
 
     bool FilePath::Exist() const
     {
-        return std::filesystem::exists(filePath);
+        std::error_code error;
+        return std::filesystem::exists(filePath, error) && !error;
     }
 
     FilePath FilePath::Parent() const
@@ -53,7 +88,9 @@ namespace sky {
 
     FilePath FilePath::FullPath() const
     {
-        return FilePath(std::filesystem::absolute(filePath));
+        std::error_code error;
+        const auto      abs = std::filesystem::absolute(filePath, error);
+        return error ? FilePath(filePath) : FilePath(abs);
     }
 
     std::string FilePath::FileName() const
@@ -88,8 +125,9 @@ namespace sky {
 
     FilePath FilePath::Relative(const FilePath &base) const
     {
-        auto result = std::filesystem::relative(filePath, base.filePath);
-        return FilePath(result);
+        std::error_code error;
+        const auto      result = std::filesystem::relative(filePath, base.filePath, error);
+        return error ? FilePath(filePath.lexically_relative(base.filePath)) : FilePath(result);
     }
 
     FilePath &FilePath::operator/=(const FilePath &sub)
@@ -138,25 +176,48 @@ namespace sky {
         return sky::ReadString(filePath, out);
     }
 
+    bool NativeFile::GetSize(uint64_t &outSize) const
+    {
+        if (EnsureReadHandle()) {
+            return QueryHandleSize(outSize);
+        }
+        std::error_code error;
+        const auto      sz = std::filesystem::file_size(std::filesystem::path(filePath.GetStr()), error);
+        if (error) {
+            return false;
+        }
+        outSize = static_cast<uint64_t>(sz);
+        return true;
+    }
+
+    FileReadResult NativeFile::ReadRange(uint64_t offset, uint64_t size, uint8_t *out) const
+    {
+        if (size == 0) {
+            uint64_t fileSize = 0;
+            if (!GetSize(fileSize)) {
+                return {FileReadError::NotFound, 0};
+            }
+            return offset <= fileSize ? FileReadResult{FileReadError::None, 0} : FileReadResult{FileReadError::OutOfRange, 0};
+        }
+        if (out == nullptr) {
+            return {FileReadError::IOError, 0};
+        }
+        if (!EnsureReadHandle()) {
+            return {FileReadError::NotFound, 0};
+        }
+        uint64_t fileSize = 0;
+        if (!QueryHandleSize(fileSize)) {
+            return {FileReadError::IOError, 0};
+        }
+        if (offset > fileSize || size > fileSize - offset) {
+            return {FileReadError::OutOfRange, 0};
+        }
+        return ReadRangeFromHandle(offset, size, out);
+    }
+
     void NativeFile::ReadData(uint64_t offset, uint64_t size, uint8_t *out)
     {
-        if (size == 0 || out == nullptr) {
-            return;
-        }
-        if (offset > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max()) ||
-            size > static_cast<uint64_t>(std::numeric_limits<std::streamsize>::max())) {
-            return;
-        }
-        std::ifstream stream = filePath.OpenIFStream(std::ios::binary);
-        if (!stream.is_open()) {
-            return;
-        }
-
-        stream.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
-        if (!stream.good()) {
-            return;
-        }
-        stream.read(reinterpret_cast<char *>(out), static_cast<std::streamsize>(size));
+        (void)ReadRange(offset, size, out);
     }
 
     uint64_t NativeFile::AppendData(const char *data, uint64_t size)
@@ -165,43 +226,6 @@ namespace sky {
         file.write(reinterpret_cast<const char *>(data), size);
         auto offset = file.tellp();
         return static_cast<uint64_t>(offset) - size;
-    }
-
-    void RawBufferView::ReadData(uint64_t offset, uint64_t size, uint8_t *out)
-    {
-    }
-
-    bool RawBufferView::ReadBin(std::vector<uint8_t> &out)
-    {
-        return true;
-    }
-
-    BinaryDataPtr RawBufferView::ReadBin()
-    {
-        return nullptr;
-    }
-
-    bool RawBufferView::ReadString(std::string &out)
-    {
-        return true;
-    }
-
-    IStreamArchivePtr RawBufferView::ReadAsArchive()
-    {
-        SKY_ASSERT(0) // read only
-        return {};
-    }
-
-    OStreamArchivePtr RawBufferView::WriteAsArchive()
-    {
-        SKY_ASSERT(0) // read only
-        return {};
-    }
-
-    uint64_t RawBufferView::AppendData(const char *data, uint64_t size)
-    {
-        SKY_ASSERT(0) // read only
-        return 0;
     }
 
     NativeFileSystem::NativeFileSystem(const FilePath &root) : fsRoot(root.FullPath())
@@ -247,10 +271,10 @@ namespace sky {
 
     void NativeFileSystem::Copy(const FilePath &from, const FilePath &to) const
     {
-        auto fromPath = from.filePath.is_absolute() ? from.filePath : (fsRoot / from).filePath;
-        auto toPath   = to.filePath.is_absolute() ? to.filePath : (fsRoot / to).filePath;
-
-        std::filesystem::copy(fromPath, toPath, std::filesystem::copy_options::overwrite_existing);
+        auto            fromPath = from.filePath.is_absolute() ? from.filePath : (fsRoot / from).filePath;
+        auto            toPath   = to.filePath.is_absolute() ? to.filePath : (fsRoot / to).filePath;
+        std::error_code error;
+        std::filesystem::copy(fromPath, toPath, std::filesystem::copy_options::overwrite_existing, error);
     }
 
     bool NativeFileSystem::IsSubDir(const std::string &path) const

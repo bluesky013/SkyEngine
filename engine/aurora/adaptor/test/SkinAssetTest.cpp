@@ -65,4 +65,19 @@ TEST(SkinAsset, RejectsLegacyAndTruncatedProducts)
     EXPECT_FALSE(asset->Data().IsLoadValid());
     EXPECT_EQ(asset->Data().validation.error, SkinError::InvalidData);
     EXPECT_EQ(FetchOrCreateSkinByAsset(asset), nullptr);
+
+    // Failed load must not clobber a previously valid SkinAssetData.
+    IMemoryArchive     validStream(bytes.Data(), bytes.Size());
+    BinaryInputArchive validReader(validStream);
+    SkinAssetData      preserved;
+    preserved.Load(validReader);
+    ASSERT_TRUE(preserved.IsLoadValid());
+    ASSERT_EQ(preserved.binding.binds.size(), 1U);
+
+    IMemoryArchive     badStream(bytes.Data(), bytes.Size() - 1);
+    BinaryInputArchive badReader(badStream);
+    preserved.Load(badReader);
+    EXPECT_FALSE(badReader.IsValid());
+    EXPECT_TRUE(preserved.IsLoadValid());
+    EXPECT_EQ(preserved.binding.binds.size(), 1U);
 }

@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <type_traits>
 #include <vector>
 
@@ -50,34 +51,42 @@ namespace sky::aurora::cook {
         PFN_CompressBlocksBC7 S_CompressBlocksBC7   = nullptr;
 
         std::unique_ptr<DynamicModule> ISPC_MODULE;
+        std::mutex                     ISPC_MODULE_MUTEX;
 
         void LoadIspcModule()
         {
+            std::lock_guard<std::mutex> lock(ISPC_MODULE_MUTEX);
             if (ISPC_MODULE) {
                 return;
             }
-            ISPC_MODULE = std::make_unique<DynamicModule>("ispc_texcomp");
-            ISPC_MODULE->Load();
+            auto module = std::make_unique<DynamicModule>("ispc_texcomp");
+            if (!module->Load()) {
+                ISPC_MODULE = std::move(module);
+                return;
+            }
 
-            S_BC7_ultrafast       = reinterpret_cast<PFN_GetProfile>(ISPC_MODULE->GetAddress("GetProfile_ultrafast"));
-            S_BC7_veryfast        = reinterpret_cast<PFN_GetProfile>(ISPC_MODULE->GetAddress("GetProfile_veryfast"));
-            S_BC7_fast            = reinterpret_cast<PFN_GetProfile>(ISPC_MODULE->GetAddress("GetProfile_fast"));
-            S_BC7_basic           = reinterpret_cast<PFN_GetProfile>(ISPC_MODULE->GetAddress("GetProfile_basic"));
-            S_BC7_slow            = reinterpret_cast<PFN_GetProfile>(ISPC_MODULE->GetAddress("GetProfile_slow"));
-            S_BC7_alpha_ultrafast = reinterpret_cast<PFN_GetProfile>(ISPC_MODULE->GetAddress("GetProfile_alpha_ultrafast"));
-            S_BC7_alpha_veryfast  = reinterpret_cast<PFN_GetProfile>(ISPC_MODULE->GetAddress("GetProfile_alpha_veryfast"));
-            S_BC7_alpha_fast      = reinterpret_cast<PFN_GetProfile>(ISPC_MODULE->GetAddress("GetProfile_alpha_fast"));
-            S_BC7_alpha_basic     = reinterpret_cast<PFN_GetProfile>(ISPC_MODULE->GetAddress("GetProfile_alpha_basic"));
-            S_BC7_alpha_slow      = reinterpret_cast<PFN_GetProfile>(ISPC_MODULE->GetAddress("GetProfile_alpha_slow"));
-            S_CompressBlocksBC7   = reinterpret_cast<PFN_CompressBlocksBC7>(ISPC_MODULE->GetAddress("CompressBlocksBC7"));
+            S_BC7_ultrafast       = reinterpret_cast<PFN_GetProfile>(module->GetAddress("GetProfile_ultrafast"));
+            S_BC7_veryfast        = reinterpret_cast<PFN_GetProfile>(module->GetAddress("GetProfile_veryfast"));
+            S_BC7_fast            = reinterpret_cast<PFN_GetProfile>(module->GetAddress("GetProfile_fast"));
+            S_BC7_basic           = reinterpret_cast<PFN_GetProfile>(module->GetAddress("GetProfile_basic"));
+            S_BC7_slow            = reinterpret_cast<PFN_GetProfile>(module->GetAddress("GetProfile_slow"));
+            S_BC7_alpha_ultrafast = reinterpret_cast<PFN_GetProfile>(module->GetAddress("GetProfile_alpha_ultrafast"));
+            S_BC7_alpha_veryfast  = reinterpret_cast<PFN_GetProfile>(module->GetAddress("GetProfile_alpha_veryfast"));
+            S_BC7_alpha_fast      = reinterpret_cast<PFN_GetProfile>(module->GetAddress("GetProfile_alpha_fast"));
+            S_BC7_alpha_basic     = reinterpret_cast<PFN_GetProfile>(module->GetAddress("GetProfile_alpha_basic"));
+            S_BC7_alpha_slow      = reinterpret_cast<PFN_GetProfile>(module->GetAddress("GetProfile_alpha_slow"));
+            S_CompressBlocksBC7   = reinterpret_cast<PFN_CompressBlocksBC7>(module->GetAddress("CompressBlocksBC7"));
+            ISPC_MODULE           = std::move(module);
         }
 
-        void CompressBC7(const uint8_t *ptr, uint32_t stride, uint32_t width, uint32_t height, uint8_t *out, Quality quality, bool hasAlpha)
+        bool CompressBC7(
+            const uint8_t *ptr, uint32_t stride, uint32_t width, uint32_t height, uint8_t *out, Quality quality, bool hasAlpha, std::string &error)
         {
             LoadIspcModule();
             if (S_CompressBlocksBC7 == nullptr) {
-                LOG_E(TAG, "ispc_texcomp module unavailable; BC7 compression skipped");
-                return;
+                error = "ispc_texcomp module unavailable for BC7 compression";
+                LOG_E(TAG, "%s", error.c_str());
+                return false;
             }
 
             bc7_enc_settings settings = {};
@@ -90,7 +99,9 @@ namespace sky::aurora::cook {
             case Quality::SLOW: profile = hasAlpha ? S_BC7_alpha_slow : S_BC7_slow; break;
             }
             if (profile == nullptr) {
-                return;
+                error = "ispc_texcomp BC7 quality profile symbol unavailable";
+                LOG_E(TAG, "%s", error.c_str());
+                return false;
             }
             profile(&settings);
 
@@ -101,6 +112,7 @@ namespace sky::aurora::cook {
             surface.stride       = static_cast<int32_t>(stride);
 
             S_CompressBlocksBC7(&surface, out, &settings);
+            return true;
         }
 
 #endif
@@ -117,8 +129,15 @@ namespace sky::aurora::cook {
             return ASTCENC_PRE_MEDIUM;
         }
 
-        void CompressASTC(
-            const uint8_t *ptr, uint32_t width, uint32_t height, uint32_t blockSize, bool srgb, uint8_t *out, uint32_t outSize, Quality quality)
+        bool CompressASTC(const uint8_t *ptr,
+                          uint32_t       width,
+                          uint32_t       height,
+                          uint32_t       blockSize,
+                          bool           srgb,
+                          uint8_t       *out,
+                          uint32_t       outSize,
+                          Quality        quality,
+                          std::string   &error)
         {
             astcenc_config        config  = {};
             const astcenc_profile profile = srgb ? ASTCENC_PRF_LDR_SRGB : ASTCENC_PRF_LDR;
@@ -126,15 +145,17 @@ namespace sky::aurora::cook {
 
             astcenc_error err = astcenc_config_init(profile, blockSize, blockSize, 1, QualityToAstc(quality), flags, &config);
             if (err != ASTCENC_SUCCESS) {
-                LOG_E(TAG, "astcenc_config_init failed: %s", astcenc_get_error_string(err));
-                return;
+                error = std::string("astcenc_config_init failed: ") + astcenc_get_error_string(err);
+                LOG_E(TAG, "%s", error.c_str());
+                return false;
             }
 
             astcenc_context *context = nullptr;
             err                      = astcenc_context_alloc(&config, 1, &context, nullptr);
             if (err != ASTCENC_SUCCESS) {
-                LOG_E(TAG, "astcenc_context_alloc failed: %s", astcenc_get_error_string(err));
-                return;
+                error = std::string("astcenc_context_alloc failed: ") + astcenc_get_error_string(err);
+                LOG_E(TAG, "%s", error.c_str());
+                return false;
             }
 
             astcenc_image image = {};
@@ -147,33 +168,53 @@ namespace sky::aurora::cook {
 
             const astcenc_swizzle swizzle = {ASTCENC_SWZ_R, ASTCENC_SWZ_G, ASTCENC_SWZ_B, ASTCENC_SWZ_A};
             err                           = astcenc_compress_image(context, &image, &swizzle, out, outSize, 0);
-            if (err != ASTCENC_SUCCESS) {
-                LOG_E(TAG, "astcenc_compress_image failed: %s", astcenc_get_error_string(err));
-            }
             astcenc_context_free(context);
+            if (err != ASTCENC_SUCCESS) {
+                error = std::string("astcenc_compress_image failed: ") + astcenc_get_error_string(err);
+                LOG_E(TAG, "%s", error.c_str());
+                return false;
+            }
+            return true;
         }
 
     } // namespace
 
     void ImageCompressor::DoWork()
     {
+        succeeded = false;
+        error.clear();
+
         const auto &targetFormat = ResolveImageFormat(payload.config);
         const auto &info         = GetImageFormatInfo(targetFormat);
         if (!info.isCompressed) {
+            succeeded = true;
             return;
         }
 #if !defined(SKY_COOK_HAS_ISPC_TEXCOMP)
         if (payload.config.encode == ImageEncode::BC7) {
-            LOG_E(TAG, "BC7 compression is unavailable on this platform; use ASTC");
+            error = "BC7 compression is unavailable on this platform; use ASTC";
+            LOG_E(TAG, "%s", error.c_str());
             return;
         }
 #endif
 
-        SKY_ASSERT(payload.mip < payload.image->mips.size());
-        SKY_ASSERT(payload.mip < payload.compressed->mips.size());
+        if (!payload.image || !payload.compressed || payload.mip >= payload.image->mips.size() || payload.mip >= payload.compressed->mips.size()) {
+            error = "image compression payload is missing or mip index is out of range";
+            LOG_E(TAG, "%s", error.c_str());
+            return;
+        }
+        if (payload.image->format != PixelFormat::RGBA8_UNORM && payload.image->format != PixelFormat::RGBA8_SRGB) {
+            error = "LDR block compression requires RGBA8 input format";
+            LOG_E(TAG, "%s", error.c_str());
+            return;
+        }
 
         const ImageMipData &src = payload.image->mips[payload.mip];
-        SKY_ASSERT(src.depth == 1);
+        if (!src.data || src.width == 0 || src.height == 0 || src.depth != 1) {
+            error = "image compression requires a non-empty 2D mip slice";
+            LOG_E(TAG, "%s", error.c_str());
+            return;
+        }
 
         const uint32_t blockW = info.blockWidth;
         const uint32_t blockH = info.blockHeight;
@@ -211,10 +252,16 @@ namespace sky::aurora::cook {
 
         if (payload.config.encode == ImageEncode::BC7) {
 #if defined(SKY_COOK_HAS_ISPC_TEXCOMP)
-            CompressBC7(srcPtr, srcStride, extW, extH, dst.data.get(), payload.config.quality, payload.hasAlpha);
+            succeeded = CompressBC7(srcPtr, srcStride, extW, extH, dst.data.get(), payload.config.quality, payload.hasAlpha, error);
 #endif
         } else {
-            CompressASTC(srcPtr, extW, extH, payload.config.astcBlock, payload.config.srgb, dst.data.get(), dataSize, payload.config.quality);
+            succeeded = CompressASTC(srcPtr, extW, extH, payload.config.astcBlock, payload.config.srgb, dst.data.get(), dataSize,
+                                     payload.config.quality, error);
+        }
+        if (!succeeded) {
+            dst.data.reset();
+            dst.dataLength = 0;
+            dst.rowPitch   = 0;
         }
     }
 

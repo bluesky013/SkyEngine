@@ -18,6 +18,7 @@ Provide portable checked Preferences capture, validation, storage and publicatio
 
 Provide shared editor chrome and reflected controls behind the editor framework, with consistent actions, appearance and data-view separation.
 ## Requirements
+
 ### Requirement: Extension UI seam module
 
 The editor SHALL provide a UI-dependent editor module **`EditorUi`** (target `EditorUi`, source
@@ -1109,47 +1110,18 @@ editor runs from the deployed output directory.
   the block-glyph provider
 
 ### Requirement: SVG icon rasterization through the DDC
+Editor SVG icon rasterization SHALL use the private Sandbox `UiIconCache` (`sky::Singleton<UiIconCache>` in `EditorCore`) paired with `UiIconBuilder` (`SandboxModule` / `nanosvg`) instead of Framework `DerivedDataCache`. `UiIconCache` SHALL key entries by SHA-256 of `(version, width, height, svgBytes)`, guard state with a mutex, reuse a cached `NativeFileSystemPtr`, enforce `MAX_ICON_DIM = 2048`, preserve aspect ratio when rasterizing, and persist entries via exclusive temp-file write plus atomic replace.
 
-The editor SHALL provide a UI icon builder that converts SVG source bytes into RGBA8 pixels at a
-requested pixel size, registered with the derived data cache under a stable id so that results are
-cached and reused across runs.
-
-#### Scenario: Icon rasterized and cached
-
-- **WHEN** the icon builder builds an SVG at a requested pixel size
-- **THEN** it SHALL emit RGBA8 pixels at that size and the derived data cache SHALL store the result
-
-#### Scenario: Requested size is part of the cache key
-
-- **WHEN** the same SVG is built at two different requested sizes
-- **THEN** each size SHALL be stored as its own cache entry
-
-#### Scenario: Invalid source fails gracefully
-
-- **WHEN** the source bytes are empty or cannot be parsed as SVG
-- **THEN** the builder SHALL report failure without emitting pixels
+#### Scenario: Rasterized SVG icon hits Sandbox UiIconCache on second load
+- **WHEN** the editor requests the same SVG icon bytes and dimensions twice
+- **THEN** the first request rasterizes via `UiIconBuilder` and writes atomically to `ui-icons/<prefix>/<sha256>.rgba`, and the second request loads directly from `UiIconCache`
 
 ### Requirement: Resource-backed icon bake in the editor
+Editor resource-backed icons SHALL be rasterized and cached through `UiIconCache` without depending on any Framework derived-data cache service.
 
-The editor SHALL bake UI icons from SVG sources stored under the sandbox resources tree and SHALL
-store the derived output under the sandbox resources directory, so a control bound to a resource
-icon renders from the cache; when the source cannot be read it SHALL fall back to a directly
-generated glyph.
-
-#### Scenario: Icon baked from a resource SVG
-
-- **WHEN** the editor displays a control bound to `resources/icons/<name>.svg`
-- **THEN** the icon SHALL be rasterized through the derived data cache and the derived bytes SHALL be stored under the sandbox resources directory
-
-#### Scenario: Missing source still draws an icon
-
-- **WHEN** the source SVG cannot be read
-- **THEN** the control SHALL draw a directly generated icon without failing
-
-#### Scenario: Icon control is interactive
-
-- **WHEN** the pointer moves over or presses the icon control
-- **THEN** the control SHALL show hover and press feedback in response
+#### Scenario: Editor icons build without Framework DerivedDataCache
+- **WHEN** `SandboxModule` initializes editor icons
+- **THEN** `UiIconCache` serves rasterized icons from the Sandbox private cache directory
 
 ### Requirement: Icon dependency isolation
 

@@ -68,7 +68,7 @@ if (TARGET SandboxEditor)
     add_dependencies(SandboxEditor ${_sandbox_modules})
 endif ()
 
-# Tools are always available on desktop (AssetTool is the out-of-process cook worker);
+# Tools are always available on desktop (AssetTool is the CLI cook/package tool);
 # the SKY_BUILD_TOOL gate only controls the optional developer tools inside tools/.
 if (NOT ANDROID AND NOT CMAKE_SYSTEM_NAME STREQUAL "OHOS")
     add_subdirectory(tools)

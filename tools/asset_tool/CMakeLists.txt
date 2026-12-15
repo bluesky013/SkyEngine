@@ -1,7 +1,6 @@
 sky_add_exe(TARGET AssetTool
     SOURCES
         main.cpp
-        CookWorkerHost.cpp
         ProductAudit.cpp
     LIBS
         Framework

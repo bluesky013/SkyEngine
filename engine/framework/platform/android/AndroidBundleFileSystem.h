@@ -5,15 +5,18 @@
 #pragma once
 
 #include <core/file/FileSystem.h>
+#include <mutex>
 
 namespace sky {
 
     class AndroidAssetFile : public IFile {
     public:
         explicit AndroidAssetFile(const FilePath &name);
-        ~AndroidAssetFile() override = default;
+        ~AndroidAssetFile() override;
 
-        void ReadData(uint64_t offset, uint64_t size, uint8_t *out) override;
+        bool           GetSize(uint64_t &outSize) const override;
+        FileReadResult ReadRange(uint64_t offset, uint64_t size, uint8_t *out) const override;
+        void           ReadData(uint64_t offset, uint64_t size, uint8_t *out) override;
 
         IStreamArchivePtr ReadAsArchive() override;
         OStreamArchivePtr WriteAsArchive() override;
@@ -31,10 +34,16 @@ namespace sky {
             return path;
         }
 
-        //        void ReadData(uint64_t offset, uint64_t size, uint8_t *out) override;
     private:
-        std::string path;
-        bool        valid = false;
+        bool EnsureRawFd() const;
+
+        std::string        path;
+        bool               valid = false;
+        mutable std::mutex fdMutex;
+        mutable bool       fdProbed    = false;
+        mutable int        rawFd       = -1;
+        mutable uint64_t   rawStart    = 0;
+        mutable uint64_t   rawLength   = 0;
     };
 
     class AndroidBundleFileSystem : public IFileSystem {

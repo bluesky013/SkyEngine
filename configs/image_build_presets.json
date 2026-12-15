@@ -17,7 +17,7 @@
     "tex_mobile": {
       "encode": "ASTC",
       "block": 4,
-      "quality": "MEDIUM",
+      "quality": "FAST",
       "srgb": true,
       "maxSize": 1024,
       "generateMip": true

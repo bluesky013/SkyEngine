@@ -115,7 +115,7 @@ namespace sky {
         bool                 AttachComponent(ComponentPtr &component);
 
         void SaveJson(JsonOutputArchive &archive);
-        bool LoadJson(JsonInputArchive &archive, std::string *error = nullptr);
+        bool LoadJson(JsonInputArchive &archive, std::string *error = nullptr, bool skipMetadataOnlyComponents = false);
 
         void SetParent(Actor *parent);
 

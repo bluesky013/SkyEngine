@@ -46,12 +46,20 @@ namespace sky {
 
     void AssetBuilder::AddAssetDependency(const std::shared_ptr<AssetBase> &asset, const AssetBuildRequest &request, const Uuid &id)
     {
-        if (!id) {
+        if (!id || (asset && asset->GetUuid() == id)) {
             return;
         }
-        asset->AddDependencies(id);
-        if (AssetDataBase::Get()->Exists(id)) {
-            request.assetInfo->dependencies.emplace_back(id);
+        if (asset) {
+            const auto &existing = asset->GetDependencies();
+            if (std::find(existing.begin(), existing.end(), id) == existing.end()) {
+                asset->AddDependencies(id);
+            }
+        }
+        if (request.assetInfo && request.assetInfo->uuid != id && AssetDataBase::Get()->Exists(id)) {
+            auto &deps = request.assetInfo->dependencies;
+            if (std::find(deps.begin(), deps.end(), id) == deps.end()) {
+                deps.emplace_back(id);
+            }
         }
     }
 

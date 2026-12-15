@@ -689,3 +689,132 @@ TEST(CookAssetWriterTest, RejectsBc7WithoutIspcTexcomp)
     EXPECT_FALSE(result.error.empty());
 }
 #endif
+
+TEST(CookAssetWriterTest, ImageBuilderPlatformDependentAndHdrSkipsLdrCompression)
+{
+    AuroraImageBuilder builder;
+    EXPECT_TRUE(builder.IsPlatformDependent());
+
+    std::error_code tmpEc;
+    const auto      directory = std::filesystem::temp_directory_path(tmpEc) / ("sky_image_hdr_astc_" + Uuid::Create().ToString());
+    ASSERT_FALSE(tmpEc);
+    std::filesystem::create_directories(directory, tmpEc);
+    ASSERT_FALSE(tmpEc);
+    struct Cleanup {
+        std::filesystem::path path;
+        ~Cleanup()
+        {
+            std::error_code error;
+            std::filesystem::remove_all(path, error);
+        }
+    } cleanup{directory};
+
+    NativeFileSystemPtr files = new NativeFileSystem(FilePath(directory));
+    {
+        std::ofstream config(directory / "image_build_presets.json");
+        config << R"({"defaultBundle":"hdr_astc","bundles":{"hdr_astc":{"encode":"ASTC","block":4,"quality":"FAST","srgb":true,"generateMip":false},"hdr_bc7":{"encode":"BC7","quality":"FAST","srgb":true,"generateMip":false}}})";
+    }
+    {
+        std::ofstream hdr(directory / "env.hdr", std::ios::binary);
+        hdr << "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 2 +X 2\n";
+        for (int i = 0; i < 4; ++i) {
+            const char pixel[]{char(128), char(64), char(32), char(129)};
+            hdr.write(pixel, 4);
+        }
+    }
+
+    auto *manager = AssetManager::Get();
+    manager->RegisterAssetHandler<Texture>();
+    manager->AddAssetProductBundle(new HashedAssetBundle(files, "hdr_astc"));
+    manager->AddAssetProductBundle(new HashedAssetBundle(files, "hdr_bc7"));
+    builder.LoadConfig(files);
+
+    AssetBuildRequest request;
+    request.file            = files->OpenFile("env.hdr");
+    request.assetInfo       = new AssetSourceInfo();
+    request.assetInfo->uuid = Uuid::Create();
+    request.assetInfo->path = FilePath("env.hdr");
+    request.assetInfo->ext  = ".hdr";
+    request.target          = "windows";
+    request.bundle          = "hdr_astc";
+    AssetBuildResult result;
+    builder.Request(request, result);
+    ASSERT_EQ(result.retCode, AssetBuildRetCode::SUCCESS) << result.error;
+
+    const auto cooked = manager->LoadAsset<Texture>(request.assetInfo->uuid);
+    ASSERT_TRUE(cooked);
+    cooked->BlockUntilLoaded();
+    ASSERT_TRUE(cooked->IsLoaded());
+    EXPECT_EQ(cooked->Data().format, PixelFormat::RGBA32_SFLOAT);
+
+    // HDR must also succeed under a BC7 bundle preset on platforms without ISPC BC7 support.
+    AssetBuildRequest bc7Request;
+    bc7Request.file            = files->OpenFile("env.hdr");
+    bc7Request.assetInfo       = new AssetSourceInfo();
+    bc7Request.assetInfo->uuid = Uuid::Create();
+    bc7Request.assetInfo->path = FilePath("env.hdr");
+    bc7Request.assetInfo->ext  = ".hdr";
+    bc7Request.target          = "windows";
+    bc7Request.bundle          = "hdr_bc7";
+    AssetBuildResult bc7Result;
+    builder.Request(bc7Request, bc7Result);
+    ASSERT_EQ(bc7Result.retCode, AssetBuildRetCode::SUCCESS) << bc7Result.error;
+    const auto bc7Cooked = manager->LoadAsset<Texture>(bc7Request.assetInfo->uuid);
+    ASSERT_TRUE(bc7Cooked);
+    bc7Cooked->BlockUntilLoaded();
+    ASSERT_TRUE(bc7Cooked->IsLoaded());
+    EXPECT_EQ(bc7Cooked->Data().format, PixelFormat::RGBA32_SFLOAT);
+
+    // Direct ImageCompressor call on float HDR format fails explicitly instead of emitting garbage blocks.
+    auto hdrObj  = ImageObject::CreateImage2D(4, 4, PixelFormat::RGBA32_SFLOAT);
+    auto compObj = CompressedImage::CreateFromImageObject(hdrObj, PixelFormat::ASTC_4x4_UNORM_BLOCK);
+    ImageCompressor::Payload payload;
+    payload.image             = hdrObj;
+    payload.compressed        = compObj;
+    payload.config.encode     = ImageEncode::ASTC;
+    payload.config.astcBlock  = 4;
+    payload.mip               = 0;
+    ImageCompressor compressor(payload);
+    compressor.DoWork();
+    EXPECT_FALSE(compressor.HasSucceeded());
+    EXPECT_FALSE(compressor.GetError().empty());
+}
+
+TEST(CookSourceTest, KtxParserRejectsMalformedHeadersAndOverflowingOffsets)
+{
+    CookImageSource existing;
+    existing.asset.width = 42;
+
+    // Truncated KTX1 (< 64 bytes).
+    std::vector<uint8_t> shortKtx1 = {0xAB, 0x4B, 0x54, 0x58, 0x20, 0x31, 0x31, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0};
+    EXPECT_FALSE(LoadKtx(shortKtx1, existing));
+    EXPECT_EQ(existing.asset.width, 42u);
+
+    // KTX1 with kvBytes larger than buffer.
+    auto badKv = MakeKtx1();
+    const uint32_t huge = 0x7FFFFFFFu;
+    std::memcpy(badKv.data() + 60, &huge, sizeof(huge));
+    EXPECT_FALSE(LoadKtx(badKv, existing));
+    EXPECT_EQ(existing.asset.width, 42u);
+
+    // KTX1 with zero height.
+    auto zeroH = MakeKtx1();
+    const uint32_t zero = 0u;
+    std::memcpy(zeroH.data() + 40, &zero, sizeof(zero));
+    EXPECT_FALSE(LoadKtx(zeroH, existing));
+    EXPECT_EQ(existing.asset.width, 42u);
+
+    // KTX2 with levelCount exceeding level index table bytes.
+    std::vector<uint8_t> badKtx2(80, 0);
+    const uint8_t        ktx2Magic[12] = {0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A};
+    std::memcpy(badKtx2.data(), ktx2Magic, 12);
+    const uint32_t vkRgba8 = 37;
+    const uint32_t dim     = 4;
+    const uint32_t levels  = 8;
+    std::memcpy(badKtx2.data() + 12, &vkRgba8, 4);
+    std::memcpy(badKtx2.data() + 20, &dim, 4);
+    std::memcpy(badKtx2.data() + 24, &dim, 4);
+    std::memcpy(badKtx2.data() + 40, &levels, 4);
+    EXPECT_FALSE(LoadKtx(badKtx2, existing));
+    EXPECT_EQ(existing.asset.width, 42u);
+}

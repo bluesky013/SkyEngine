@@ -17,7 +17,7 @@
 
 namespace sky::phy {
 
-    enum class ShapeType : uint8_t { Box = 0, Sphere, Capsule, HeightField, TriangleMesh, ConvexHull, Compound };
+    enum class ShapeType : uint8_t { Box = 0, Sphere, Capsule, HeightField, TriangleMesh, ConvexHull, Compound, END };
 
     // Backend-neutral shape description. A single tagged struct keeps serialization and editing simple
     // and avoids exposing any backend shape type; unused members are ignored per `type`.

@@ -29,6 +29,10 @@ namespace sky::builder {
             return true;
         }
 
+        void Shutdown() override
+        {
+        }
+
         void Tick(float delta) override
         {
         }

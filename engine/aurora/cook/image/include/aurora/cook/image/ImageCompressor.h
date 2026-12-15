@@ -9,6 +9,8 @@
 #include <aurora/cook/image/ImageBuildConfig.h>
 #include <aurora/cook/image/ImageProcess.h>
 
+#include <string>
+
 namespace sky::aurora::cook {
 
     class ImageCompressor : public ImageProcess {
@@ -27,10 +29,14 @@ namespace sky::aurora::cook {
         }
         ~ImageCompressor() override = default;
 
-        void DoWork() override;
+        void               DoWork() override;
+        bool               HasSucceeded() const { return succeeded; }
+        const std::string &GetError() const { return error; }
 
     private:
-        Payload payload;
+        Payload     payload;
+        bool        succeeded = false;
+        std::string error;
     };
 
 } // namespace sky::aurora::cook

@@ -28,13 +28,17 @@ namespace sky {
 
         virtual const std::vector<std::string> &GetExtensions() const = 0;
 
-        virtual void Import(const AssetImportRequest &request) const
+        // Monotonic builder algorithm version; bumping invalidates CookCache entries.
+        virtual uint32_t GetVersion() const
         {
+            return 1;
         }
 
-        virtual Any RequireImportSetting(const FilePath &request) const
+        // Whether outputs vary by target platform (e.g. BC7 vs ASTC textures, platform shaders).
+        // Platform-independent builders share portable CookKeys and reuse cached products across targets.
+        virtual bool IsPlatformDependent() const
         {
-            return Any{};
+            return false;
         }
 
         virtual void Request(const AssetBuildRequest &request, AssetBuildResult &result)

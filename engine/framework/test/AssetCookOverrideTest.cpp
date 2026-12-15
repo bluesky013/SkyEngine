@@ -71,7 +71,8 @@ TEST(AssetCookOverrideTest, BuildRequestCarriesManifestOverride)
 
     ASSERT_TRUE(db->SetCookJson(src->uuid, R"({"settings":{"common":{"maxSize":"321","generateMip":"false"}}})"));
 
-    manager->BuildRequestSync(src->uuid, "common");
+    manager->RequestCook(src->uuid, "common");
+    AssetExecutor::Get()->WaitForAll();
     EXPECT_EQ(builder->lastTarget, "common");
     ASSERT_EQ(builder->lastSettings.count("maxSize"), 1u);
     EXPECT_EQ(builder->lastSettings.at("maxSize"), "321");

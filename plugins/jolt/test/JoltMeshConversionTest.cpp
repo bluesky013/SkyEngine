@@ -28,7 +28,6 @@ namespace {
             Data().Load(input);
             Data().vertexData.clear();
             Data().indexData.clear();
-            productStream = new IMemoryArchive(bulk.data(), bulk.size());
         }
     };
     void CookQuad(Asset<aurora::Mesh> &asset)

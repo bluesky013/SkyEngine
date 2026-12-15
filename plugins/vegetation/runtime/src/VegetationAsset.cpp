@@ -11,6 +11,16 @@
 namespace sky::vegetation {
 
     namespace {
+        constexpr uint32_t MAX_VEGETATION_BIOMES        = 1024;
+        constexpr uint32_t MAX_VEGETATION_SPECIES       = 1024;
+        constexpr uint32_t MAX_VEGETATION_DENSITY_MAPS  = 4096;
+        constexpr uint32_t MAX_VEGETATION_INSTANCES     = 4U * 1024U * 1024U;
+        constexpr uint32_t MAX_VEGETATION_UUID_STR      = 256;
+        constexpr uint64_t MAX_VEGETATION_PAYLOAD_BYTES = 256ULL * 1024 * 1024;
+        constexpr uint64_t MIN_BIOME_BYTES              = sizeof(uint32_t) * 3 + sizeof(float) * 6;
+        constexpr uint64_t MIN_SPECIES_BYTES            = sizeof(uint32_t) + sizeof(float) * 5;
+        constexpr uint64_t MIN_DENSITY_MAP_BYTES        = sizeof(float) * 4 + sizeof(uint32_t) * 3;
+        constexpr uint64_t MIN_INSTANCE_BYTES           = sizeof(float) * 5 + sizeof(uint32_t) * 2;
 
         void SaveRaw(BinaryOutputArchive &archive, const std::vector<uint8_t> &data)
         {
@@ -21,14 +31,35 @@ namespace sky::vegetation {
             }
         }
 
-        void LoadRaw(BinaryInputArchive &archive, std::vector<uint8_t> &data)
+        bool LoadRaw(BinaryInputArchive &archive, std::vector<uint8_t> &data, uint64_t &payloadBytes)
         {
             uint32_t size = 0;
             archive.LoadValue(size);
+            const uint64_t remaining = archive.GetRemainingBytes();
+            if (!archive.IsValid() || size > MAX_VEGETATION_PAYLOAD_BYTES - payloadBytes || size > remaining) {
+                return false;
+            }
             data.resize(size);
             if (size > 0) {
                 archive.LoadValue(reinterpret_cast<char *>(data.data()), size);
             }
+            payloadBytes += size;
+            return archive.IsValid();
+        }
+
+        bool LoadBoundedString(BinaryInputArchive &archive, std::string &out, uint32_t maxLen)
+        {
+            uint32_t len = 0;
+            archive.LoadValue(len);
+            const uint64_t remaining = archive.GetRemainingBytes();
+            if (!archive.IsValid() || len > maxLen || len > remaining) {
+                return false;
+            }
+            out.resize(len);
+            if (len > 0) {
+                archive.LoadValue(out.data(), len);
+            }
+            return archive.IsValid();
         }
 
         void SaveVec3(BinaryOutputArchive &archive, const Vector3 &v)
@@ -49,6 +80,11 @@ namespace sky::vegetation {
 
     void VegetationAssetData::Save(BinaryOutputArchive &archive) const
     {
+        if (version != 1 || palette.biomes.size() > MAX_VEGETATION_BIOMES || densityMaps.size() > MAX_VEGETATION_DENSITY_MAPS ||
+            instances.size() > MAX_VEGETATION_INSTANCES) {
+            archive.Invalidate();
+            return;
+        }
         archive.SaveValue(version);
         archive.SaveValue(config.seed);
         archive.SaveValue(config.pointsPerSquareMeter);
@@ -96,14 +132,24 @@ namespace sky::vegetation {
 
     void VegetationAssetData::Load(BinaryInputArchive &archive)
     {
-        archive.LoadValue(version);
-        archive.LoadValue(config.seed);
-        archive.LoadValue(config.pointsPerSquareMeter);
+        VegetationAssetData candidate;
+        archive.LoadValue(candidate.version);
+        archive.LoadValue(candidate.config.seed);
+        archive.LoadValue(candidate.config.pointsPerSquareMeter);
+        if (!archive.IsValid() || candidate.version != 1) {
+            archive.Invalidate();
+            return;
+        }
 
         uint32_t biomeCount = 0;
         archive.LoadValue(biomeCount);
-        palette.biomes.resize(biomeCount);
-        for (auto &biome : palette.biomes) {
+        const uint64_t biomeRemaining = archive.GetRemainingBytes();
+        if (!archive.IsValid() || biomeCount > MAX_VEGETATION_BIOMES || biomeCount > biomeRemaining / MIN_BIOME_BYTES) {
+            archive.Invalidate();
+            return;
+        }
+        candidate.palette.biomes.resize(biomeCount);
+        for (auto &biome : candidate.palette.biomes) {
             archive.LoadValue(biome.id);
             archive.LoadValue(biome.minSlopeDeg);
             archive.LoadValue(biome.maxSlopeDeg);
@@ -115,40 +161,69 @@ namespace sky::vegetation {
 
             uint32_t speciesCount = 0;
             archive.LoadValue(speciesCount);
+            const uint64_t speciesRemaining = archive.GetRemainingBytes();
+            if (!archive.IsValid() || speciesCount > MAX_VEGETATION_SPECIES || speciesCount > speciesRemaining / MIN_SPECIES_BYTES) {
+                archive.Invalidate();
+                return;
+            }
             biome.species.resize(speciesCount);
             for (auto &species : biome.species) {
                 std::string meshStr;
-                archive.LoadValue(meshStr);
+                if (!LoadBoundedString(archive, meshStr, MAX_VEGETATION_UUID_STR)) {
+                    archive.Invalidate();
+                    return;
+                }
                 species.mesh = Uuid::CreateFromString(meshStr);
                 archive.LoadValue(species.density);
                 archive.LoadValue(species.scaleMin);
                 archive.LoadValue(species.scaleMax);
                 archive.LoadValue(species.rotationJitter);
                 archive.LoadValue(species.windResponse);
+                if (!archive.IsValid()) {
+                    return;
+                }
             }
         }
 
         uint32_t mapCount = 0;
         archive.LoadValue(mapCount);
-        densityMaps.resize(mapCount);
-        for (auto &map : densityMaps) {
+        const uint64_t mapRemaining = archive.GetRemainingBytes();
+        if (!archive.IsValid() || mapCount > MAX_VEGETATION_DENSITY_MAPS || mapCount > mapRemaining / MIN_DENSITY_MAP_BYTES) {
+            archive.Invalidate();
+            return;
+        }
+        candidate.densityMaps.resize(mapCount);
+        uint64_t payloadBytes = 0;
+        for (auto &map : candidate.densityMaps) {
             LoadVec3(archive, map.origin);
             archive.LoadValue(map.resolution);
             archive.LoadValue(map.sizeX);
             archive.LoadValue(map.sizeY);
-            LoadRaw(archive, map.data);
+            if (!LoadRaw(archive, map.data, payloadBytes)) {
+                archive.Invalidate();
+                return;
+            }
         }
 
         uint32_t instanceCount = 0;
         archive.LoadValue(instanceCount);
-        instances.resize(instanceCount);
-        for (auto &instance : instances) {
+        const uint64_t instanceRemaining = archive.GetRemainingBytes();
+        if (!archive.IsValid() || instanceCount > MAX_VEGETATION_INSTANCES || instanceCount > instanceRemaining / MIN_INSTANCE_BYTES) {
+            archive.Invalidate();
+            return;
+        }
+        candidate.instances.resize(instanceCount);
+        for (auto &instance : candidate.instances) {
             LoadVec3(archive, instance.position);
             archive.LoadValue(instance.rotation);
             archive.LoadValue(instance.scale);
             archive.LoadValue(instance.biomeId);
             archive.LoadValue(instance.speciesIndex);
+            if (!archive.IsValid()) {
+                return;
+            }
         }
+        *this = std::move(candidate);
     }
 
     void VegetationAssetData::Reflect(SerializationContext *context)

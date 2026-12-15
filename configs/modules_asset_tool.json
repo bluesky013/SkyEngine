@@ -39,8 +39,15 @@
       "buildOption": "SKY_BUILD_RECAST"
     },
     {
-      "name": "SkyTerrain.Builder",
+      "name": "TerrainRender",
       "dependencies": [],
+      "buildOption": "SKY_BUILD_TERRAIN"
+    },
+    {
+      "name": "SkyTerrain.Builder",
+      "dependencies": [
+        "TerrainRender"
+      ],
       "buildOption": "SKY_BUILD_TERRAIN"
     },
     {

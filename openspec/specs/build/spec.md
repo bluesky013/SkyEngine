@@ -169,24 +169,18 @@ Test sources, test helpers, and test fixtures for an engine module SHALL live un
 - **THEN** it SHALL NOT reference sources under another engine module's `test` directory through `${ENGINE_ROOT}/engine/...`
 
 ### Requirement: Framework test helpers move with FrameworkTest
+`FrameworkTest` helper executables (such as `ProcessHelper`) SHALL build and deploy alongside `FrameworkTest`; the retired out-of-process cook stub `CookWorkerStub` is removed.
 
-The `ProcessHelper` and `CookWorkerStub` executables, the framework fixture assets/configs, and the generated engine/project root header SHALL live in `engine/framework/test` and SHALL be built only with `FrameworkTest`. The generated project root SHALL point at the framework test fixture root.
-
-#### Scenario: Helper executables deploy beside FrameworkTest
-- **WHEN** `FrameworkTest` is built
-- **THEN** `ProcessHelper` and `CookWorkerStub` SHALL be built and deployed next to it, preserving the process and out-of-process cook tests
-
-#### Scenario: Fixture root survives relocation
-- **WHEN** `AssetManagerTest` resolves its project fixture files
-- **THEN** the generated `PROJECT_ROOT` SHALL point at the relocated framework test fixtures
+#### Scenario: FrameworkTest builds and deploys without CookWorkerStub
+- **WHEN** `FrameworkTest` is configured and built
+- **THEN** `ProcessHelper` builds cleanly and no `CookWorkerStub` target is defined
 
 ### Requirement: Existing test target names remain stable
+Core and Framework unit test target names (`CoreTest`, `FrameworkTest`, `ProcessHelper`, `EditorCoreTest`, `EditorShellTest`, `Aurora.CookTest`, `Aurora.AdaptorTest`) SHALL remain stable after removing retired `CookWorkerStub`.
 
-The colocation move SHALL preserve the existing test executable names: `CoreTest`, `FrameworkTest`, `UICoreTest`, `UITextTest`, `UITextFreeTypeTest`, `UIEditorTest`, `UIShaderTest`, `ProcessHelper`, and `CookWorkerStub`.
-
-#### Scenario: Documented test commands still resolve
-- **WHEN** a developer runs a previously documented test target name
-- **THEN** the same test executable SHALL exist after the move
+#### Scenario: Active test targets remain addressable by existing CMake names
+- **WHEN** CI or developers build the standard test targets
+- **THEN** all active test targets configure and build without referencing retired `CookWorkerStub`
 
 ### Requirement: Legacy render tests are removed
 

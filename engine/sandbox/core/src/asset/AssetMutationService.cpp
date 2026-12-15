@@ -4,6 +4,7 @@
 
 #include <editor/core/asset/AssetMutationService.h>
 
+#include <editor/core/asset/AssetCookService.h>
 #include <editor/core/asset/EditorAssetCatalog.h>
 
 #include <framework/asset/AssetDataBase.h>
@@ -60,10 +61,13 @@ namespace sky::editor {
         if (db == nullptr) {
             return {};
         }
-        auto source = db->ImportAsset(sky::FilePath(sourceFile), sky::FilePath(relative), cook);
+        auto source = db->ImportAsset(sky::FilePath(sourceFile), sky::FilePath(relative), false);
         EditorAssetCatalog::Get()->Refresh();
-        if (!source)
+        if (!source) {
             LOG_E("AssetMutation", "%s", source.Describe().c_str());
+        } else if (cook && source.source) {
+            AssetCookService::Get()->RequestCook(source.source->uuid);
+        }
         return source.source ? source.source->uuid : Uuid{};
     }
 

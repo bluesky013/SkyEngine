@@ -73,22 +73,11 @@ container at the same logical path.
 - **THEN** the container SHALL contain `products/bundles.json` and it SHALL list exactly the packaged bundles
 
 ### Requirement: Runtime mounts exactly the manifest's bundles
+Shipped runtimes SHALL mount every product bundle listed in `bundles.json` through the unified `AssetProductBundle` implementation backed by either loose files or a mounted `PackageFileSystem`.
 
-The runtime SHALL read `products/bundles.json` through the platform bundle filesystem, add exactly the listed bundles
-through `AssetManager::AddAssetProductBundle` (no filesystem enumeration), fall back to `common` with a log when the
-manifest is missing, and work whether the bundle filesystem is a native directory or a read-only `.pkg` container.
-
-#### Scenario: Mount from manifest
-- **WHEN** the runtime starts from a package whose `products/bundles.json` lists `["common","tex_hd"]`
-- **THEN** it SHALL mount `common` and `tex_hd` (and only those)
-
-#### Scenario: Missing manifest
-- **WHEN** `products/bundles.json` is absent
-- **THEN** the runtime SHALL log a warning and mount `common` without crashing
-
-#### Scenario: Mount from a pkg container
-- **WHEN** the runtime's bundle filesystem is a `.pkg` containing `products/bundles.json`
-- **THEN** the runtime SHALL mount the listed bundles as read-only `PackageAssetBundle`s exactly as it does for the loose layout
+#### Scenario: Unified AssetProductBundle mounts loose and packaged bundles identically
+- **WHEN** the runtime mounts bundles declared in `bundles.json`
+- **THEN** both loose and `.pkg`-backed bundles mount as `AssetProductBundle` instances reading binary `SPDI v1` `product.idx`
 
 ### Requirement: Single export preset schema manifest
 
@@ -194,63 +183,18 @@ scaffolded files SHALL come from the engine templates (`engine/templates/{game,l
 - **THEN** the `<name>.skyproj` `modules` list and the project `configs/modules_game.json` SHALL include the game module id
 
 ### Requirement: Packaging ships cooked products, not source assets
+`python/package_project.py` SHALL forward explicit `--bundles` to `AssetTool --cook-all` (preserving unrelated bundles in `products/` when cooking a subset), audit package dependency closures via `AssetTool --audit-products`, prune staged `.bin` files and binary `SPDI v1` `product.idx` entries (with bounds-checked string offsets) to the audited `asset-closure.json`, and remove `asset-closure.json` from the final shipped package.
 
-A shipped project SHALL package the **cooked product bundles** for the target platform (`product.index` +
-`<uuid>.bin` payloads), not the raw `assets/` source files. The runtime SHALL load product bundles (the engine
-`common`/platform bundles plus the project's cooked bundle); it SHALL NOT require the raw `assets/` directory.
-The `--project <dir>` dev mode (loading from the project tree, including on-demand cook in the editor) is a
-development convenience and is not the shipping layout.
-
-#### Scenario: Shipped layout contains products
-
-- **WHEN** a project is packaged for a platform
-- **THEN** the output SHALL contain that platform's product bundle(s) (cooked), and SHALL NOT ship the source `assets/`
-
-#### Scenario: Runtime reads products
-
-- **WHEN** the shipped game runs
-- **THEN** `AssetManager` SHALL resolve assets from product bundles only (no source catalog)
-
-#### Scenario: Dev mode differs
-
-- **WHEN** the game runs via `--project <dir>` from the project tree
-- **THEN** it MAY read the project's `assets/` (and on-demand cook in the editor); this is not the shipping layout
+#### Scenario: Staged package ships only closure-pruned products and binary product.idx
+- **WHEN** `package_project.py` packages a project containing unused cooked products
+- **THEN** unreferenced `.bin` files and their `product.idx` entries are pruned from the staged package and `asset-closure.json` is deleted before finalizing
 
 ### Requirement: Configurable bundle id, signing, and IDE project generation
+Export project generation SHALL support multi-ABI Android `abiFilters` (`{{ANDROID_ABIS_GROOVY}}`), read Android signing passwords exclusively from environment variables (`SKY_ANDROID_STORE_PASSWORD`, `SKY_ANDROID_KEY_PASSWORD`) without writing plaintext passwords into generated `build.gradle`, and include a default `windows` export preset in `engine/templates/game/export_presets.json`.
 
-Project packaging SHALL support a configurable application identity and platform signing settings, and SHALL
-generate the platform IDE project from the same project configuration:
-
-- **Bundle id**: a project setting maps to Android `applicationId` (and Gradle `namespace`) and to Apple
-  `CFBundleIdentifier`; the value SHALL flow from the project descriptor/settings, not be hardcoded.
-- **Signing settings**: Android keystore (path/alias/passwords, kept out of VCS) and Apple team, signing identity
-  and provisioning profile SHALL be configurable per project and forwarded into the generated platform build.
-- **IDE project generation**: the project SHALL generate an Android Studio Gradle project and an Xcode
-  project (iOS/macOS) carrying the resolved identity and signing settings, so the game can be opened/run from the IDE.
-- **Apple package collection**: the public package command SHALL require explicit `signing=off` before building
-  or modifying an Apple bundle. It SHALL collect an unsigned iOS IPA or macOS app ZIP after staging resources;
-  it SHALL NOT present this collector as a signed Xcode archive/export or notarization workflow.
-- The same project configuration SHALL drive IDE project generation, native build and the supported package output.
-
-#### Scenario: Custom bundle id
-
-- **WHEN** a project sets its application id
-- **THEN** the generated Android `applicationId`/`namespace` and Apple `CFBundleIdentifier` SHALL use that value
-
-#### Scenario: Signing configured
-
-- **WHEN** signing settings are configured for platform project generation
-- **THEN** the generated build SHALL receive those settings; Android release packaging SHALL use its configured keystore, while Apple package collection with signing enabled SHALL fail before building or changing the bundle and direct signed distribution to a separate Xcode archive/export workflow
-
-#### Scenario: Generate IDE projects
-
-- **WHEN** IDE project generation is requested
-- **THEN** an Android Studio Gradle project and an Xcode project SHALL be produced with the resolved identity and signing settings
-
-#### Scenario: End-to-end packaging
-
-- **WHEN** a project is packaged for a supported platform
-- **THEN** one configuration SHALL drive the native build and staged resources into the selected Android APK or, with Apple signing disabled, `Payload/<name>.app` inside an unsigned IPA or `<name>.app` inside a macOS ZIP; signed Apple archive/export SHALL remain a separate distribution step
+#### Scenario: Generated Android build.gradle contains multi-ABI config and zero plaintext passwords
+- **WHEN** an Android release project is generated with multiple ABIs and signing configuration
+- **THEN** `build.gradle` configures all requested `abiFilters` and references `System.getenv("SKY_ANDROID_STORE_PASSWORD")` / `System.getenv("SKY_ANDROID_KEY_PASSWORD")`
 
 ### Requirement: Game module builds cross-platform with preset-selected packing
 

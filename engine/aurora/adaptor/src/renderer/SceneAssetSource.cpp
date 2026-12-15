@@ -228,7 +228,7 @@ namespace sky::aurora {
                 }
                 void OnAssetReload() override
                 {
-                    ++source.revision;
+                    source.MarkWatchedReload(id);
                 }
                 void OnAssetReset() override
                 {
@@ -245,7 +245,15 @@ namespace sky::aurora {
             }
             uint64_t Revision() const override
             {
-                return revision.load() + AssetManager::Get()->GetProductChangeSerial();
+                return revision.load() + watchedSerial.load() + AssetManager::Get()->GetProductChangeSerial();
+            }
+            void MarkWatchedReload(const Uuid &id)
+            {
+                {
+                    std::lock_guard<std::mutex> lock(watchMutex);
+                    watchedDirty.insert(id);
+                }
+                ++watchedSerial;
             }
             bool Invalidate(const Uuid &) override
             {
@@ -259,9 +267,94 @@ namespace sky::aurora {
             }
             void Refresh()
             {
-                const auto current = Revision();
-                if (current == loadedRevision)
+                const auto manual        = revision.load();
+                const auto watched       = watchedSerial.load();
+                const auto productSerial = AssetManager::Get()->GetProductChangeSerial();
+                const auto current       = manual + watched + productSerial;
+                if (current == loadedRevision) {
                     return;
+                }
+                std::unordered_set<Uuid> watchedChanged;
+                {
+                    std::lock_guard<std::mutex> lock(watchMutex);
+                    watchedChanged.swap(watchedDirty);
+                }
+                std::vector<Uuid> changed;
+                if (manual == lastManualRevision && AssetManager::Get()->ConsumeProductChanges(lastProductSerial, changed)) {
+                    std::unordered_set<Uuid> dirty(changed.begin(), changed.end());
+                    dirty.insert(watchedChanged.begin(), watchedChanged.end());
+                    if (!dirty.empty()) {
+                        bool anyImageOrMaterial = false;
+                        const Name texType(AssetTraits<Texture>::ASSET_TYPE.data());
+                        const Name matType(AssetTraits<Material>::ASSET_TYPE.data());
+                        const Name matInstType(AssetTraits<MaterialInstance>::ASSET_TYPE.data());
+                        for (const auto &id : dirty) {
+                            if (const auto assetIt = assets.find(id); assetIt != assets.end() && assetIt->second) {
+                                const Name type = assetIt->second->GetType();
+                                if (type == texType || type == matType || type == matInstType) {
+                                    anyImageOrMaterial = true;
+                                    break;
+                                }
+                            }
+                        }
+                        for (auto it = imageCache.begin(); it != imageCache.end();) {
+                            if (dirty.contains(std::get<0>(it->first))) {
+                                anyImageOrMaterial = true;
+                                it                 = imageCache.erase(it);
+                            } else {
+                                ++it;
+                            }
+                        }
+                        for (auto it = materialCache.begin(); it != materialCache.end();) {
+                            if (anyImageOrMaterial || dirty.contains(std::get<0>(it->first))) {
+                                anyImageOrMaterial = true;
+                                it                 = materialCache.erase(it);
+                            } else {
+                                ++it;
+                            }
+                        }
+                        for (auto it = skeletalCache.begin(); it != skeletalCache.end();) {
+                            const auto &meshId = std::get<0>(it->first);
+                            const auto &skinId = std::get<1>(it->first);
+                            const auto &rigId  = std::get<2>(it->first);
+                            const auto &matId  = std::get<3>(it->first);
+                            if (anyImageOrMaterial || dirty.contains(meshId) || dirty.contains(skinId) || dirty.contains(rigId) ||
+                                dirty.contains(matId)) {
+                                dirty.insert(meshId);
+                                dirty.insert(skinId);
+                                dirty.insert(rigId);
+                                if (matId) {
+                                    dirty.insert(matId);
+                                }
+                                it = skeletalCache.erase(it);
+                            } else {
+                                ++it;
+                            }
+                        }
+                        for (auto it = cache.begin(); it != cache.end();) {
+                            const auto &meshId = std::get<0>(it->first);
+                            const auto &matId  = std::get<1>(it->first);
+                            if (anyImageOrMaterial || dirty.contains(meshId) || dirty.contains(matId)) {
+                                dirty.insert(meshId);
+                                it = cache.erase(it);
+                            } else {
+                                ++it;
+                            }
+                        }
+                        for (auto it = meshPayloads.begin(); it != meshPayloads.end();) {
+                            it = dirty.contains(std::get<0>(it->first)) ? meshPayloads.erase(it) : std::next(it);
+                        }
+                        for (const auto &id : dirty) {
+                            assets.erase(id);
+                            watches.erase(id);
+                            bounds.erase(id);
+                        }
+                        skinBindings.PruneExpired();
+                        RecountPayloads();
+                    }
+                    loadedRevision = manual + watched + lastProductSerial;
+                    return;
+                }
                 cache.clear();
                 meshPayloads.clear();
                 chargedArtifacts.clear();
@@ -273,9 +366,11 @@ namespace sky::aurora {
                 assets.clear();
                 watches.clear();
                 bounds.clear();
-                cachedBytes    = 0;
-                pruneAssets    = false;
-                loadedRevision = current;
+                cachedBytes        = 0;
+                pruneAssets        = false;
+                lastManualRevision = manual;
+                lastProductSerial  = AssetManager::Get()->GetProductChangeSerial();
+                loadedRevision     = manual + watched + lastProductSerial;
             }
             SceneAssetSource(ShaderResources                                      inShaders,
                              std::function<AssetPtr(const Uuid &)>                load,
@@ -1197,7 +1292,12 @@ namespace sky::aurora {
             SkinBindingCache                                                                                           skinBindings;
             std::map<std::tuple<Uuid, API, uint64_t, SceneImageUsage>, std::shared_ptr<const RenderResourcePayload>>   imageCache;
             std::atomic<uint64_t>                                                                                      revision{1};
-            uint64_t                                                                                                   loadedRevision = 1;
+            std::atomic<uint64_t>                                                                                      watchedSerial{0};
+            std::mutex                                                                                                 watchMutex;
+            std::unordered_set<Uuid>                                                                                   watchedDirty;
+            uint64_t                                                                                                   lastManualRevision = 1;
+            uint64_t                                                                                                   lastProductSerial  = AssetManager::Get()->GetProductChangeSerial();
+            uint64_t                                                                                                   loadedRevision     = 1 + lastProductSerial;
             std::map<Uuid, std::optional<AABB>>                                                                        bounds;
             std::map<Uuid, std::unique_ptr<AssetWatch>>                                                                watches;
             uint64_t                                                                                                   cachedBytes  = 0;

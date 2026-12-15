@@ -32,6 +32,10 @@ namespace sky::aurora {
         }
         void LoadConfig(const FileSystemPtr &cfg) override;
         void Request(const AssetBuildRequest &request, AssetBuildResult &result) override;
+        bool IsPlatformDependent() const override
+        {
+            return true;
+        }
 
         // Effective image settings for a product bundle (from image_build_presets.json).
         std::vector<std::pair<std::string, std::string>> DescribeSettings(const ProductBundleKey &bundle) const override;

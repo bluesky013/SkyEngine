@@ -47,6 +47,11 @@ namespace sky::aurora {
             ar.LoadValue(passOp);
             ar.LoadValue(depthFailOp);
             ar.LoadValue(compareOp);
+            if (!ar.IsValid() || failOp >= static_cast<uint32_t>(StencilOp::END) || passOp >= static_cast<uint32_t>(StencilOp::END) ||
+                depthFailOp >= static_cast<uint32_t>(StencilOp::END) || compareOp >= static_cast<uint32_t>(CompareOp::END)) {
+                ar.Invalidate();
+                return;
+            }
             s.failOp      = static_cast<StencilOp>(failOp);
             s.passOp      = static_cast<StencilOp>(passOp);
             s.depthFailOp = static_cast<StencilOp>(depthFailOp);
@@ -84,6 +89,12 @@ namespace sky::aurora {
             ar.LoadValue(dstAlpha);
             ar.LoadValue(colorBlendOp);
             ar.LoadValue(alphaBlendOp);
+            if (!ar.IsValid() || srcColor >= static_cast<uint32_t>(BlendFactor::END) || dstColor >= static_cast<uint32_t>(BlendFactor::END) ||
+                srcAlpha >= static_cast<uint32_t>(BlendFactor::END) || dstAlpha >= static_cast<uint32_t>(BlendFactor::END) ||
+                colorBlendOp >= static_cast<uint32_t>(BlendOp::END) || alphaBlendOp >= static_cast<uint32_t>(BlendOp::END)) {
+                ar.Invalidate();
+                return;
+            }
             s.srcColor     = static_cast<BlendFactor>(srcColor);
             s.dstColor     = static_cast<BlendFactor>(dstColor);
             s.srcAlpha     = static_cast<BlendFactor>(srcAlpha);
@@ -136,11 +147,18 @@ namespace sky::aurora {
             ar.LoadValue(rs.depthStencil.stencilTest);
             ar.LoadValue(rs.depthStencil.rsv);
             ar.LoadValue(compareOp);
+            if (!ar.IsValid() || compareOp >= static_cast<uint32_t>(CompareOp::END)) {
+                ar.Invalidate();
+                return;
+            }
             rs.depthStencil.compareOp = static_cast<CompareOp>(compareOp);
             ar.LoadValue(rs.depthStencil.minDepth);
             ar.LoadValue(rs.depthStencil.maxDepth);
             LoadStencilState(ar, rs.depthStencil.front);
             LoadStencilState(ar, rs.depthStencil.back);
+            if (!ar.IsValid()) {
+                return;
+            }
 
             ar.LoadValue(rs.rasterState.depthClampEnable);
             ar.LoadValue(rs.rasterState.rasterizerDiscardEnable);
@@ -150,11 +168,19 @@ namespace sky::aurora {
             ar.LoadValue(rs.rasterState.depthBiasClamp);
             ar.LoadValue(rs.rasterState.depthBiasSlopeFactor);
             ar.LoadValue(rs.rasterState.lineWidth);
-            ar.LoadValue(rs.rasterState.cullMode);
-            uint32_t frontFace   = 0;
-            uint32_t polygonMode = 0;
+            uint32_t cullModeBits = 0;
+            uint32_t frontFace    = 0;
+            uint32_t polygonMode  = 0;
+            ar.LoadValue(cullModeBits);
             ar.LoadValue(frontFace);
             ar.LoadValue(polygonMode);
+            constexpr uint32_t validCullMask = static_cast<uint32_t>(CullModeFlagBits::FRONT) | static_cast<uint32_t>(CullModeFlagBits::BACK);
+            if (!ar.IsValid() || (cullModeBits & ~validCullMask) != 0 || frontFace >= static_cast<uint32_t>(FrontFace::END) ||
+                polygonMode >= static_cast<uint32_t>(PolygonMode::END)) {
+                ar.Invalidate();
+                return;
+            }
+            rs.rasterState.cullMode    = CullingModeFlags(cullModeBits);
             rs.rasterState.frontFace   = static_cast<FrontFace>(frontFace);
             rs.rasterState.polygonMode = static_cast<PolygonMode>(polygonMode);
 
@@ -167,6 +193,9 @@ namespace sky::aurora {
             rs.blendStates.resize(blendCount);
             for (auto &blend : rs.blendStates) {
                 LoadBlendState(ar, blend);
+                if (!ar.IsValid()) {
+                    return;
+                }
             }
 
             ar.LoadValue(rs.alphaToCoverage);
@@ -198,6 +227,12 @@ namespace sky::aurora {
             ar.LoadValue(u);
             ar.LoadValue(v);
             ar.LoadValue(w);
+            if (!ar.IsValid() || mag >= static_cast<uint32_t>(Filter::END) || min >= static_cast<uint32_t>(Filter::END) ||
+                mip >= static_cast<uint32_t>(MipFilter::END) || u >= static_cast<uint32_t>(WrapMode::END) ||
+                v >= static_cast<uint32_t>(WrapMode::END) || w >= static_cast<uint32_t>(WrapMode::END)) {
+                ar.Invalidate();
+                return;
+            }
             value.magFilter    = static_cast<Filter>(mag);
             value.minFilter    = static_cast<Filter>(min);
             value.mipmapMode   = static_cast<MipFilter>(mip);
@@ -275,6 +310,10 @@ namespace sky::aurora {
         {
             uint32_t index = 0;
             ar.LoadValue(index);
+            if (!ar.IsValid() || index >= std::variant_size_v<MaterialPropertyValue>) {
+                ar.Invalidate();
+                return;
+            }
             LoadVariantByIndex(ar, index, value);
         }
 
@@ -318,7 +357,8 @@ namespace sky::aurora {
             }
             uint32_t count = 0;
             ar.LoadValue(count);
-            if (count > 1024) {
+            const uint64_t remaining = ar.GetRemainingBytes();
+            if (!ar.IsValid() || count > 1024 || count > remaining / sizeof(uint32_t)) {
                 ar.Invalidate();
                 return;
             }
@@ -331,7 +371,7 @@ namespace sky::aurora {
                 uint32_t type = 0;
                 if (!legacy)
                     ar.LoadValue(type);
-                if (type >= static_cast<uint32_t>(ShaderVariantType::END) ||
+                if (!ar.IsValid() || type >= static_cast<uint32_t>(ShaderVariantType::END) ||
                     (type == static_cast<uint32_t>(ShaderVariantType::BOOL) && entry.value > 1)) {
                     ar.Invalidate();
                     return;
@@ -339,15 +379,22 @@ namespace sky::aurora {
                 entry.type = static_cast<ShaderVariantType>(type);
             }
             detail::LoadRenderState(ar, renderState);
+            if (!ar.IsValid()) {
+                return;
+            }
             ar.LoadValue(count);
-            if (count > 1024) {
-                tag.clear();
+            const uint64_t aliasRemaining = ar.GetRemainingBytes();
+            if (!ar.IsValid() || count > 1024 || count > aliasRemaining / (sizeof(uint32_t) * 2)) {
+                ar.Invalidate();
                 return;
             }
             aliases.resize(count);
             for (auto &alias : aliases) {
                 ar.LoadValue(alias.alias);
                 ar.LoadValue(alias.target);
+                if (!ar.IsValid()) {
+                    return;
+                }
             }
         }
     };
@@ -369,6 +416,10 @@ namespace sky::aurora {
             uint32_t typeValue = 0;
             ar.LoadValue(name);
             ar.LoadValue(typeValue);
+            if (!ar.IsValid() || typeValue >= static_cast<uint32_t>(MaterialPropertyType::END)) {
+                ar.Invalidate();
+                return;
+            }
             type = static_cast<MaterialPropertyType>(typeValue);
             detail::LoadPropertyValue(ar, value);
         }
@@ -396,34 +447,43 @@ namespace sky::aurora {
 
         void Load(BinaryInputArchive &ar)
         {
-            ar.LoadValue(version);
-            if (version != CURRENT_VERSION && version != 3) {
-                clear();
+            MaterialAssetData candidate;
+            ar.LoadValue(candidate.version);
+            if (!ar.IsValid() || (candidate.version != CURRENT_VERSION && candidate.version != 3)) {
                 ar.Invalidate();
                 return;
             }
-            const bool legacy       = version == 3;
-            version                 = CURRENT_VERSION;
+            const bool legacy = candidate.version == 3;
+            candidate.version = CURRENT_VERSION;
             uint32_t techniqueCount = 0;
             ar.LoadValue(techniqueCount);
-            if (techniqueCount > 32) {
+            const uint64_t techRemaining = ar.GetRemainingBytes();
+            if (!ar.IsValid() || techniqueCount > 32 || techniqueCount > techRemaining / sizeof(uint32_t)) {
                 ar.Invalidate();
                 return;
             }
-            techniques.resize(techniqueCount);
-            for (auto &technique : techniques) {
+            candidate.techniques.resize(techniqueCount);
+            for (auto &technique : candidate.techniques) {
                 technique.Load(ar, legacy);
+                if (!ar.IsValid()) {
+                    return;
+                }
             }
             uint32_t propertyCount = 0;
             ar.LoadValue(propertyCount);
-            if (propertyCount > 4096) {
+            const uint64_t propRemaining = ar.GetRemainingBytes();
+            if (!ar.IsValid() || propertyCount > 4096 || propertyCount > propRemaining / (sizeof(uint32_t) * 2)) {
                 ar.Invalidate();
                 return;
             }
-            properties.resize(propertyCount);
-            for (auto &property : properties) {
+            candidate.properties.resize(propertyCount);
+            for (auto &property : candidate.properties) {
                 property.Load(ar);
+                if (!ar.IsValid()) {
+                    return;
+                }
             }
+            *this = std::move(candidate);
         }
 
         void clear()

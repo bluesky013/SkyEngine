@@ -87,9 +87,10 @@ namespace sky::aurora {
             return;
         }
         std::string                  bundleKey;
-        const cook::MeshBuildConfig *config = presets->Resolve(request.target, bundleKey);
+        const std::string           &resolveKey = request.bundle.empty() ? request.target : request.bundle;
+        const cook::MeshBuildConfig *config     = presets->Resolve(resolveKey, bundleKey);
         if (config == nullptr) {
-            result.error = "no mesh build configuration for target '" + request.target + "'";
+            result.error = "no mesh build configuration for bundle '" + resolveKey + "'";
             LOG_E(TAG, "%s", result.error.c_str());
             return;
         }
