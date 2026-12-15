@@ -4,6 +4,7 @@
 
 #include <mcp_editor/McpEditorProvider.h>
 
+#include "McpEditorHelpers.h"
 #include "McpJsonReflection.h"
 
 #include <core/logger/Logger.h>
@@ -13,7 +14,6 @@
 #include <editor/core/asset/AssetMutationService.h>
 #include <editor/core/asset/EditorAssetCatalog.h>
 #include <editor/core/command/CommandService.h>
-#include <editor/core/command/UndoCommand.h>
 #include <editor/core/document/EditorWorldContext.h>
 #include <editor/core/log/LogService.h>
 #include <editor/core/play/PlaySession.h>
@@ -22,15 +22,12 @@
 #include <editor/core/viewport/EditorCamera.h>
 #include <editor/core/viewport/ViewportManager.h>
 #include <framework/asset/AssetDataBase.h>
-#include <framework/serialization/SerializationContext.h>
 #include <framework/world/Actor.h>
-#include <framework/world/TransformComponent.h>
 #include <framework/world/World.h>
 #include <mcp/McpRegistry.h>
 #include <rapidjson/document.h>
 #include <rapidjson/stringbuffer.h>
 #include <rapidjson/writer.h>
-#include <script/ScriptReflectionBridge.h>
 
 #include <algorithm>
 #include <cctype>
@@ -46,49 +43,47 @@ static const char *AUDIT_TAG = "McpAudit";
 namespace sky::mcp {
 namespace {
 
-    using JsonValue = rapidjson::Value;
-    using JsonAlloc = rapidjson::Document::AllocatorType;
+    using detail::AddStr;
+    using detail::BeginHostSceneEdit;
+    using detail::ContainsCaseInsensitive;
+    using detail::EditableSceneContext;
+    using detail::EndHostSceneEdit;
+    using detail::FindComponentByTypeName;
+    using detail::IsPieActive;
+    using detail::JsonAlloc;
+    using detail::JsonValue;
+    using detail::McpPreExecutedBatchCommand;
+    using detail::NotifyAfterEdit;
+    using detail::ParseObjectArgs;
+    using detail::ReadComponentPropertyJson;
+    using detail::RequireEditableScene;
+    using detail::RequireReadableScene;
+    using detail::RollbackExecutedCommands;
+    using detail::SerializeActorDetail;
+    using detail::SerializeActorSummary;
+    using detail::ToJson;
+    using detail::ToLowerCopy;
 
-    void AddStr(JsonValue &obj, const char *key, std::string_view val, JsonAlloc &alloc)
+    std::string_view ResolveSceneMode(const editor::SceneDocument *doc, const World *world)
     {
-        JsonValue v;
-        v.SetString(val.data(), static_cast<rapidjson::SizeType>(val.size()), alloc);
-        obj.AddMember(rapidjson::StringRef(key), v, alloc);
-    }
-
-    std::string ToJson(const rapidjson::Document &doc)
-    {
-        rapidjson::StringBuffer                    buf;
-        rapidjson::Writer<rapidjson::StringBuffer> writer(buf);
-        doc.Accept(writer);
-        return std::string(buf.GetString(), buf.GetSize());
-    }
-
-    bool ParseObjectArgs(std::string_view jsonText, rapidjson::Document &doc)
-    {
-        if (jsonText.empty()) {
-            doc.SetObject();
-            return true;
+        if (doc != nullptr) {
+            return (doc->AllowsDirectWorldEditing() && !doc->SupportsStructureCommands()) ? "DirectWorld" : "SceneDocument";
         }
-        doc.Parse(jsonText.data(), jsonText.size());
-        return !doc.HasParseError() && doc.IsObject();
+        return world != nullptr ? "DirectWorld" : "None";
     }
 
-    std::string ToLowerCopy(std::string_view text)
+    bool IsSceneEditable(const editor::EditorHostServices &services,
+                         const editor::SceneDocument      *doc,
+                         const editor::EditorWorldContext *worldCtx,
+                         const World                      *world)
     {
-        std::string out(text);
-        std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) {
-            return static_cast<char>(std::tolower(c));
-        });
-        return out;
-    }
-
-    bool ContainsCaseInsensitive(std::string_view haystack, std::string_view needle)
-    {
-        if (needle.empty()) {
-            return true;
+        if (IsPieActive(services) || world == nullptr) {
+            return false;
         }
-        return ToLowerCopy(haystack).find(ToLowerCopy(needle)) != std::string::npos;
+        if (doc != nullptr) {
+            return !doc->IsReadOnly();
+        }
+        return worldCtx != nullptr && worldCtx->IsEditable();
     }
 
     std::string_view PlayStateToString(editor::PlayState state)
@@ -121,458 +116,17 @@ namespace {
         }
     }
 
-    bool IsPieActive(const editor::EditorHostServices &services)
-    {
-        return services.playSession != nullptr && services.playSession->GetState() != editor::PlayState::Editing;
-    }
-
-    McpStatus RequireWorld(World *&outWorld)
-    {
-        outWorld      = nullptr;
-        auto *ctx     = editor::EditorWorldContext::Get();
-        auto *world   = ctx != nullptr ? ctx->GetWorld() : nullptr;
-        if (world == nullptr) {
-            return McpStatus::Error(McpErrorCode::CONFLICT_STATE, "no active editor world");
-        }
-        outWorld = world;
-        return McpStatus::Success();
-    }
-
-    McpStatus RequireEditableWorld(const editor::EditorHostServices &services, World *&outWorld)
-    {
-        outWorld = nullptr;
-        if (IsPieActive(services)) {
-            return McpStatus::Error(McpErrorCode::CONFLICT_STATE, "cannot mutate edit world while Play-In-Editor is active");
-        }
-        auto *ctx = editor::EditorWorldContext::Get();
-        if (ctx == nullptr || ctx->GetWorld() == nullptr) {
-            return McpStatus::Error(McpErrorCode::CONFLICT_STATE, "no active editor world");
-        }
-        if (!ctx->IsEditable()) {
-            return McpStatus::Error(McpErrorCode::CONFLICT_STATE, "editor world is currently read-only");
-        }
-        outWorld = ctx->GetWorld();
-        return McpStatus::Success();
-    }
-
-    std::string ResolveComponentTypeName(const ComponentBase &comp)
-    {
-        if (const auto *node = GetTypeNode(comp.GetTypeId()); node != nullptr && node->info != nullptr) {
-            return std::string(node->info->name);
-        }
-        return comp.GetTypeId().ToString();
-    }
-
-    ComponentBase *FindComponentByTypeName(Actor &actor, std::string_view typeName)
-    {
-        auto *ctx = SerializationContext::Get();
-        if (ctx != nullptr) {
-            if (const auto *node = ctx->FindType(typeName); node != nullptr && node->info != nullptr) {
-                if (auto *comp = actor.GetComponent(node->info->registeredId); comp != nullptr) {
-                    return comp;
-                }
-            }
-        }
-        for (const auto &entry : actor.GetComponents()) {
-            if (entry.second != nullptr && ResolveComponentTypeName(*entry.second) == typeName) {
-                return entry.second.get();
-            }
-        }
-        return nullptr;
-    }
-
-    struct ResolvedComponentTarget {
-        bool                 isPersistentData = false;
-        const TypeInfoRT    *ownerType        = nullptr;
-        void                *ownerPtr         = nullptr;
-        std::string          topField;
-        std::string          subField;
-    };
-
-    McpStatus ResolveComponentMemberTarget(ComponentBase           &comp,
-                                           std::string_view         propertyPath,
-                                           ResolvedComponentTarget &outTarget)
-    {
-        if (propertyPath.empty()) {
-            return McpStatus::Error(McpErrorCode::INVALID_REQUEST, "property path is empty");
-        }
-        const size_t dot = propertyPath.find('.');
-        outTarget.topField = dot == std::string_view::npos ? std::string(propertyPath)
-                                                           : std::string(propertyPath.substr(0, dot));
-        outTarget.subField = dot == std::string_view::npos ? std::string() : std::string(propertyPath.substr(dot + 1));
-
-        // Prefer ComponentAdaptor persistent data when the field is declared there.
-        if (const auto *pType = comp.GetPersistentDataType(); pType != nullptr && comp.GetPersistentData() != nullptr) {
-            if (const auto *pNode = GetTypeNode(pType);
-                pNode != nullptr && pNode->members.find(outTarget.topField) != pNode->members.end()) {
-                outTarget.isPersistentData = true;
-                outTarget.ownerType        = pType;
-                outTarget.ownerPtr         = comp.GetPersistentData();
-                return McpStatus::Success();
-            }
-        }
-
-        // Fall back to the reflected component object itself (e.g. TransformComponent::translation).
-        const auto *compNode = GetTypeNode(comp.GetTypeId());
-        void       *compPtr  = comp.GetReflectedObject();
-        if (compNode != nullptr && compNode->info != nullptr && compPtr != nullptr &&
-            compNode->members.find(outTarget.topField) != compNode->members.end()) {
-            outTarget.isPersistentData = false;
-            outTarget.ownerType        = compNode->info;
-            outTarget.ownerPtr         = compPtr;
-            return McpStatus::Success();
-        }
-
-        return McpStatus::Error(McpErrorCode::NOT_FOUND,
-                                "property '" + outTarget.topField + "' not found on component '" +
-                                    ResolveComponentTypeName(comp) + "'");
-    }
-
-    McpStatus ReadComponentPropertyJson(ComponentBase   &comp,
-                                        std::string_view propertyPath,
-                                        JsonValue       &outVal,
-                                        JsonAlloc       &alloc)
-    {
-        ResolvedComponentTarget target;
-        const auto              rStatus = ResolveComponentMemberTarget(comp, propertyPath, target);
-        if (!rStatus) {
-            return rStatus;
-        }
-        auto                 ownerObj = script::ScriptObject::BorrowMutable(target.ownerPtr, target.ownerType);
-        script::ScriptObject memberObj;
-        const auto           gDiag = script::ScriptReflectionBridge::GetMember(ownerObj, target.topField, memberObj);
-        if (!gDiag) {
-            return McpStatus::Error(McpErrorCode::NOT_FOUND, gDiag.message);
-        }
-        if (!target.subField.empty()) {
-            script::ScriptObject subObj;
-            const auto           sDiag = script::ScriptReflectionBridge::GetMember(memberObj, target.subField, subObj);
-            if (!sDiag) {
-                return McpStatus::Error(McpErrorCode::NOT_FOUND, sDiag.message);
-            }
-            return ScriptObjectToJsonValue(subObj, outVal, alloc);
-        }
-        return ScriptObjectToJsonValue(memberObj, outVal, alloc);
-    }
-
-    void SerializeActorSummary(const Actor &actor, JsonValue &outObj, JsonAlloc &alloc)
-    {
-        outObj.SetObject();
-        AddStr(outObj, "uuid", actor.GetUuid().ToString(), alloc);
-        AddStr(outObj, "name", actor.GetName(), alloc);
-
-        if (const auto *trans = actor.GetComponent<TransformComponent>(); trans != nullptr) {
-            if (const auto *parentTrans = trans->GetParent(); parentTrans != nullptr && parentTrans->GetActor() != nullptr) {
-                AddStr(outObj, "parentUuid", parentTrans->GetActor()->GetUuid().ToString(), alloc);
-            }
-            const auto &pos = trans->GetLocalTranslation();
-            JsonValue   tArr(rapidjson::kArrayType);
-            tArr.PushBack(pos.x, alloc);
-            tArr.PushBack(pos.y, alloc);
-            tArr.PushBack(pos.z, alloc);
-            outObj.AddMember("translation", tArr, alloc);
-        }
-
-        JsonValue comps(rapidjson::kArrayType);
-        for (const auto &entry : actor.GetComponents()) {
-            if (entry.second == nullptr) {
-                continue;
-            }
-            const std::string cName = ResolveComponentTypeName(*entry.second);
-            JsonValue         cv;
-            cv.SetString(cName.data(), static_cast<rapidjson::SizeType>(cName.size()), alloc);
-            comps.PushBack(cv, alloc);
-        }
-        outObj.AddMember("components", comps, alloc);
-    }
-
-    void SerializeActorDetail(Actor &actor, JsonValue &outObj, JsonAlloc &alloc)
-    {
-        SerializeActorSummary(actor, outObj, alloc);
-
-        JsonValue compDetails(rapidjson::kObjectType);
-        for (const auto &entry : actor.GetComponents()) {
-            if (entry.second == nullptr) {
-                continue;
-            }
-            auto             *comp  = entry.second.get();
-            const std::string cName = ResolveComponentTypeName(*comp);
-            JsonValue         cObj(rapidjson::kObjectType);
-
-            if (const auto *pType = comp->GetPersistentDataType();
-                pType != nullptr && comp->GetPersistentData() != nullptr) {
-                auto obj = script::ScriptObject::BorrowConst(comp->GetPersistentData(), pType);
-                JsonValue props;
-                if (ScriptObjectToJsonValue(obj, props, alloc) && props.IsObject()) {
-                    cObj.AddMember("properties", props, alloc);
-                }
-            } else if (const auto *cNode = GetTypeNode(comp->GetTypeId());
-                       cNode != nullptr && cNode->info != nullptr && comp->GetReflectedObject() != nullptr) {
-                auto obj = script::ScriptObject::BorrowConst(comp->GetReflectedObject(), cNode->info);
-                JsonValue props;
-                if (ScriptObjectToJsonValue(obj, props, alloc) && props.IsObject()) {
-                    cObj.AddMember("properties", props, alloc);
-                }
-            }
-
-            JsonValue cKey;
-            cKey.SetString(cName.data(), static_cast<rapidjson::SizeType>(cName.size()), alloc);
-            compDetails.AddMember(cKey, cObj, alloc);
-        }
-        outObj.AddMember("componentData", compDetails, alloc);
-    }
-
-    void NotifyAfterEdit(const editor::EditorHostServices &, std::string_view resourceUri)
-    {
-        editor::EditorCore::GetPropertyChanges().Notify();
-        if (!resourceUri.empty()) {
-            if (auto *reg = McpRegistry::Get(); reg != nullptr) {
-                reg->NotifyResourceUpdated(resourceUri);
-            }
-        }
-    }
-
-    World *ResolveBoundEditableWorld(const Uuid &expectedRuntimeId)
-    {
-        auto *ctx   = editor::EditorWorldContext::Get();
-        auto *world = (ctx != nullptr && ctx->IsEditable()) ? ctx->GetWorld() : nullptr;
-        if (world == nullptr || world->GetRuntimeId() != expectedRuntimeId) {
-            return nullptr;
-        }
-        return world;
-    }
-
-    class McpActorCreateCommand final : public editor::UndoCommand {
-    public:
-        McpActorCreateCommand(Uuid                   inWorldRuntimeId,
-                              std::unique_ptr<Actor> inActor,
-                              Uuid                   inParentUuid)
-            : UndoCommand("MCP: actor_create")
-            , worldRuntimeId(inWorldRuntimeId)
-            , actorUuid(inActor != nullptr ? inActor->GetUuid() : Uuid{})
-            , parentUuid(inParentUuid)
-            , detachedActor(std::move(inActor))
-        {
-        }
-
-        void Do() override
-        {
-            (void)TryDo();
-        }
-
-        void Undo() override
-        {
-            (void)TryUndo();
-        }
-
-        bool TryDo() override
-        {
-            auto *world = ResolveBoundEditableWorld(worldRuntimeId);
-            if (world == nullptr || detachedActor == nullptr) {
-                return false;
-            }
-            Actor *attached = world->TryAttachToWorld(detachedActor);
-            if (attached == nullptr) {
-                return false;
-            }
-            if (static_cast<bool>(parentUuid)) {
-                if (auto *parent = world->GetActorByUuid(parentUuid); parent != nullptr) {
-                    attached->SetParent(parent);
-                }
-            }
-            return true;
-        }
-
-        bool TryUndo() override
-        {
-            auto *world = ResolveBoundEditableWorld(worldRuntimeId);
-            if (world == nullptr || !static_cast<bool>(actorUuid)) {
-                return false;
-            }
-            auto *actor = world->GetActorByUuid(actorUuid);
-            if (actor == nullptr) {
-                return false;
-            }
-            detachedActor = world->DetachFromWorld(actor);
-            return detachedActor != nullptr;
-        }
-
-        const Uuid &GetActorUuid() const
-        {
-            return actorUuid;
-        }
-
-    private:
-        Uuid                   worldRuntimeId;
-        Uuid                   actorUuid;
-        Uuid                   parentUuid;
-        std::unique_ptr<Actor> detachedActor;
-    };
-
-    class McpActorDeleteCommand final : public editor::UndoCommand {
-    public:
-        McpActorDeleteCommand(Uuid inWorldRuntimeId, Uuid inActorUuid)
-            : UndoCommand("MCP: actor_delete"), worldRuntimeId(inWorldRuntimeId), actorUuid(inActorUuid)
-        {
-        }
-
-        void Do() override
-        {
-            (void)TryDo();
-        }
-
-        void Undo() override
-        {
-            (void)TryUndo();
-        }
-
-        bool TryDo() override
-        {
-            auto *world = ResolveBoundEditableWorld(worldRuntimeId);
-            if (world == nullptr || !static_cast<bool>(actorUuid)) {
-                return false;
-            }
-            auto *actor = world->GetActorByUuid(actorUuid);
-            if (actor == nullptr) {
-                return false;
-            }
-            if (const auto *trans = actor->GetComponent<TransformComponent>();
-                trans != nullptr && trans->GetParent() != nullptr && trans->GetParent()->GetActor() != nullptr) {
-                parentUuid = trans->GetParent()->GetActor()->GetUuid();
-            }
-            detachedActor = world->DetachFromWorld(actor);
-            return detachedActor != nullptr;
-        }
-
-        bool TryUndo() override
-        {
-            auto *world = ResolveBoundEditableWorld(worldRuntimeId);
-            if (world == nullptr || detachedActor == nullptr) {
-                return false;
-            }
-            Actor *attached = world->TryAttachToWorld(detachedActor);
-            if (attached == nullptr) {
-                return false;
-            }
-            if (static_cast<bool>(parentUuid)) {
-                if (auto *parent = world->GetActorByUuid(parentUuid); parent != nullptr) {
-                    attached->SetParent(parent);
-                }
-            }
-            return true;
-        }
-
-    private:
-        Uuid                   worldRuntimeId;
-        Uuid                   actorUuid;
-        Uuid                   parentUuid;
-        std::unique_ptr<Actor> detachedActor;
-    };
-
-    class McpComponentPropertyCommand final : public editor::UndoCommand {
-    public:
-        McpComponentPropertyCommand(Uuid        inWorldRuntimeId,
-                                    Uuid        inActorUuid,
-                                    std::string inCompTypeName,
-                                    std::string inTopField,
-                                    bool        inIsPersistent,
-                                    Any         inOldValue,
-                                    Any         inNewValue)
-            : UndoCommand("MCP: component_set_property")
-            , worldRuntimeId(inWorldRuntimeId)
-            , actorUuid(inActorUuid)
-            , compTypeName(std::move(inCompTypeName))
-            , topField(std::move(inTopField))
-            , isPersistent(inIsPersistent)
-            , oldValue(std::move(inOldValue))
-            , newValue(std::move(inNewValue))
-        {
-        }
-
-        void Do() override
-        {
-            (void)TryDo();
-        }
-
-        void Undo() override
-        {
-            (void)TryUndo();
-        }
-
-        bool TryDo() override
-        {
-            return ApplyValue(newValue);
-        }
-
-        bool TryUndo() override
-        {
-            return ApplyValue(oldValue);
-        }
-
-        const std::string &GetLastError() const
-        {
-            return lastError;
-        }
-
-    private:
-        bool ApplyValue(const Any &val)
-        {
-            auto *world = ResolveBoundEditableWorld(worldRuntimeId);
-            if (world == nullptr) {
-                lastError = "bound edit world is no longer active or editable";
-                return false;
-            }
-            auto *actor = world->GetActorByUuid(actorUuid);
-            if (actor == nullptr) {
-                lastError = "actor no longer exists";
-                return false;
-            }
-            auto *comp = FindComponentByTypeName(*actor, compTypeName);
-            if (comp == nullptr) {
-                lastError = "component no longer exists";
-                return false;
-            }
-            if (isPersistent) {
-                if (!comp->SetPersistentField(topField, val, &lastError)) {
-                    return false;
-                }
-                return true;
-            }
-            const auto *compNode = GetTypeNode(comp->GetTypeId());
-            void       *compPtr  = comp->GetReflectedObject();
-            if (compNode == nullptr || compNode->info == nullptr || compPtr == nullptr) {
-                lastError = "component reflection object unavailable";
-                return false;
-            }
-            auto       ownerObj = script::ScriptObject::BorrowMutable(compPtr, compNode->info);
-            const auto diag     = script::ScriptReflectionBridge::SetMember(ownerObj, topField, val);
-            if (!diag) {
-                lastError = diag.message;
-                return false;
-            }
-            comp->NotifyDataChanged(topField);
-            return true;
-        }
-
-        Uuid        worldRuntimeId;
-        Uuid        actorUuid;
-        std::string compTypeName;
-        std::string topField;
-        bool        isPersistent = false;
-        Any         oldValue;
-        Any         newValue;
-        std::string lastError;
-    };
-
 } // namespace
 
-    McpEditorProvider::McpEditorProvider() : captureState(std::make_shared<CaptureRegistry>())
+    McpEditorProvider::McpEditorProvider()
+        : captureState(std::make_shared<CaptureRegistry>()), cookState(std::make_shared<CookRegistry>())
     {
     }
 
     McpEditorProvider::~McpEditorProvider()
     {
         CancelPendingCaptures();
+        CancelPendingCooks();
     }
 
     std::string_view McpEditorProvider::GetProviderId() const
@@ -602,6 +156,32 @@ namespace {
         }
     }
 
+    void McpEditorProvider::CancelPendingCooks()
+    {
+        if (cookState == nullptr) {
+            return;
+        }
+        std::vector<std::shared_ptr<PendingCook>> snapshot;
+        {
+            std::lock_guard<std::mutex> lock(cookState->mutex);
+            snapshot.reserve(cookState->pending.size());
+            for (const auto &kv : cookState->pending) {
+                snapshot.push_back(kv.second);
+            }
+            cookState->pending.clear();
+        }
+        auto      *catalog   = editor::EditorAssetCatalog::Get();
+        const auto cancelled = McpStatus::Error(McpErrorCode::CANCELLED, "asset cook wait cancelled on teardown");
+        for (const auto &entry : snapshot) {
+            if (catalog != nullptr && entry->observerId != 0) {
+                catalog->RemoveObserver(entry->observerId);
+            }
+            if (!entry->completed.exchange(true, std::memory_order_acq_rel) && entry->done) {
+                entry->done(McpToolResult::FromError(cancelled));
+            }
+        }
+    }
+
     bool McpEditorProvider::Register(McpRegistry &reg)
     {
         const auto owner = GetProviderId();
@@ -617,15 +197,17 @@ namespace {
             desc.requiredTier = McpPermissionTier::READ_ONLY;
 
             ok = reg.RegisterResource(owner, std::move(desc), [](const McpResourceReadRequest &req) {
-                World     *world  = nullptr;
-                const auto status = RequireWorld(world);
+                EditableSceneContext ctx;
+                const auto           status = RequireReadableScene(ctx);
                 if (!status) {
                     return McpResourceResult::FromError(req.uri, status);
                 }
                 const auto         *worldCtx = editor::EditorWorldContext::Get();
+                World              *world    = ctx.CurrentWorld();
                 rapidjson::Document doc(rapidjson::kObjectType);
                 auto               &alloc = doc.GetAllocator();
-                doc.AddMember("editable", worldCtx != nullptr && worldCtx->IsEditable(), alloc);
+                doc.AddMember("editable", IsSceneEditable(ctx.services, ctx.document, worldCtx, world), alloc);
+                AddStr(doc, "sceneMode", ResolveSceneMode(ctx.document, world), alloc);
                 JsonValue actorsArr(rapidjson::kArrayType);
                 for (const auto &actorPtr : world->GetActors()) {
                     if (actorPtr == nullptr) {
@@ -652,8 +234,8 @@ namespace {
             desc.requiredTier = McpPermissionTier::READ_ONLY;
 
             ok = reg.RegisterResource(owner, std::move(desc), [](const McpResourceReadRequest &req) {
-                World     *world  = nullptr;
-                const auto status = RequireWorld(world);
+                EditableSceneContext ctx;
+                const auto           status = RequireReadableScene(ctx);
                 if (!status) {
                     return McpResourceResult::FromError(req.uri, status);
                 }
@@ -667,7 +249,7 @@ namespace {
                     return McpResourceResult::FromError(
                         req.uri, McpStatus::Error(McpErrorCode::INVALID_REQUEST, "invalid actor uuid format"));
                 }
-                auto *actor = world->GetActorByUuid(id);
+                auto *actor = ctx.CurrentWorld()->GetActorByUuid(id);
                 if (actor == nullptr) {
                     return McpResourceResult::FromError(
                         req.uri, McpStatus::Error(McpErrorCode::NOT_FOUND, "actor not found: " + it->second));
@@ -686,19 +268,32 @@ namespace {
             McpResourceDesc desc;
             desc.uri          = "sky://editor/state";
             desc.name         = "Editor State";
-            desc.description  = "Active editor world editability, Play-In-Editor state, undo/redo counts, and viewports.";
+            desc.description  = "Active editor SceneDocument/world editability, active edit layer, Play-In-Editor state, undo/redo counts, and viewports.";
             desc.mimeType     = "application/json";
             desc.requiredTier = McpPermissionTier::READ_ONLY;
 
             ok = reg.RegisterResource(owner, std::move(desc), [](const McpResourceReadRequest &req) {
                 const auto          services = editor::EditorHostServiceRegistry::Get()->GetServices();
+                auto               *sceneDoc = services.getSceneDocument ? services.getSceneDocument() : nullptr;
                 const auto         *worldCtx = editor::EditorWorldContext::Get();
+                World              *world    = (sceneDoc != nullptr && sceneDoc->GetWorld() != nullptr)
+                                                   ? sceneDoc->GetWorld()
+                                                   : (worldCtx != nullptr ? worldCtx->GetWorld() : nullptr);
                 const auto         &cmdSvc   = editor::EditorCore::GetCommandService();
                 rapidjson::Document doc(rapidjson::kObjectType);
                 auto               &alloc = doc.GetAllocator();
 
-                doc.AddMember("hasWorld", worldCtx != nullptr && worldCtx->GetWorld() != nullptr, alloc);
-                doc.AddMember("editable", worldCtx != nullptr && worldCtx->IsEditable() && !IsPieActive(services), alloc);
+                doc.AddMember("hasWorld", world != nullptr, alloc);
+                doc.AddMember("hasSceneDocument", sceneDoc != nullptr, alloc);
+                AddStr(doc, "sceneMode", ResolveSceneMode(sceneDoc, world), alloc);
+                doc.AddMember("editable", IsSceneEditable(services, sceneDoc, worldCtx, world), alloc);
+                doc.AddMember("dirty", sceneDoc != nullptr && sceneDoc->IsDirty(), alloc);
+                if (sceneDoc != nullptr) {
+                    AddStr(doc, "activeEditLayer", sceneDoc->GetActiveEditLayer(), alloc);
+                    if (sceneDoc->IsReadOnly()) {
+                        AddStr(doc, "readOnlyReason", sceneDoc->GetReadOnlyReason(), alloc);
+                    }
+                }
                 doc.AddMember("canUndo", cmdSvc.CanUndo(), alloc);
                 doc.AddMember("canRedo", cmdSvc.CanRedo(), alloc);
                 doc.AddMember("undoCount", cmdSvc.GetUndoCount(), alloc);
@@ -742,12 +337,13 @@ namespace {
             desc.idempotentHint  = true;
 
             ok = reg.RegisterTool(owner, std::move(desc), [](const McpToolInvocation &inv, McpContinuation done) {
-                World     *world  = nullptr;
-                const auto status = RequireWorld(world);
+                EditableSceneContext ctx;
+                const auto           status = RequireReadableScene(ctx);
                 if (!status) {
                     done(McpToolResult::FromError(status));
                     return;
                 }
+                World              *world = ctx.CurrentWorld();
                 rapidjson::Document args;
                 if (!ParseObjectArgs(inv.argumentsJson, args)) {
                     done(McpToolResult::FromError(
@@ -794,20 +390,18 @@ namespace {
         {
             McpToolDesc desc;
             desc.name        = "actor_create";
-            desc.description = "Create an actor in the edit world inside an undoable CommandService transaction.";
+            desc.description = "Create an actor through SceneDocument (or direct world) inside an undoable CommandService transaction.";
             desc.inputSchemaJson =
-                R"({"type":"object","properties":{"name":{"type":"string","default":"Actor"},"parentUuid":{"type":"string","default":""},"translation":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"components":{"type":"array","items":{"type":"string"}}}})";
+                R"({"type":"object","properties":{"name":{"type":"string","default":"Actor"},"creatorId":{"type":"string","default":""},"parentUuid":{"type":["string","null"],"default":""},"translation":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"rotationEuler":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"scale":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"components":{"type":"array","items":{"type":"string"}}}})";
             desc.requiredTier    = McpPermissionTier::EDITOR_SAFE;
             desc.readOnlyHint    = false;
             desc.destructiveHint = false;
             desc.idempotentHint  = false;
 
             ok = reg.RegisterTool(owner, std::move(desc), [](const McpToolInvocation &inv, McpContinuation done) {
-                const auto services = editor::EditorHostServiceRegistry::Get()->GetServices();
-                World     *world    = nullptr;
-                const auto wStatus  = RequireEditableWorld(services, world);
-                if (!wStatus) {
-                    done(McpToolResult::FromError(wStatus));
+                EditableSceneContext ctx;
+                if (const auto sStatus = RequireEditableScene(ctx); !sStatus) {
+                    done(McpToolResult::FromError(sStatus));
                     return;
                 }
                 rapidjson::Document args;
@@ -817,91 +411,50 @@ namespace {
                     return;
                 }
 
-                std::string actorName = "Actor";
-                if (args.HasMember("name") && args["name"].IsString()) {
-                    actorName = args["name"].GetString();
-                }
-
                 Uuid parentUuid;
-                if (args.HasMember("parentUuid") && args["parentUuid"].IsString() &&
-                    args["parentUuid"].GetStringLength() > 0) {
-                    parentUuid = Uuid::CreateFromString(args["parentUuid"].GetString());
-                    if (!static_cast<bool>(parentUuid) || world->GetActorByUuid(parentUuid) == nullptr) {
+                if (args.HasMember("parentUuid") && !args["parentUuid"].IsNull()) {
+                    if (!args["parentUuid"].IsString()) {
                         done(McpToolResult::FromError(
-                            McpStatus::Error(McpErrorCode::NOT_FOUND, "parent actor not found")));
+                            McpStatus::Error(McpErrorCode::INVALID_REQUEST, "'parentUuid' must be a string or null")));
                         return;
                     }
-                }
-
-                auto newActor = std::make_unique<Actor>(Uuid::Create());
-                newActor->SetName(actorName);
-                auto *trans = newActor->AddComponent<TransformComponent>();
-                if (args.HasMember("translation")) {
-                    if (!args["translation"].IsArray() || args["translation"].Size() != 3 ||
-                        !args["translation"][0].IsNumber() || !args["translation"][1].IsNumber() ||
-                        !args["translation"][2].IsNumber()) {
-                        done(McpToolResult::FromError(McpStatus::Error(
-                            McpErrorCode::INVALID_REQUEST, "'translation' must be a 3-number array")));
-                        return;
-                    }
-                    if (trans != nullptr) {
-                        const auto &t = args["translation"];
-                        trans->SetLocalTranslation(
-                            Vector3(static_cast<float>(t[0].GetDouble()),
-                                    static_cast<float>(t[1].GetDouble()),
-                                    static_cast<float>(t[2].GetDouble())));
-                    }
-                }
-
-                if (args.HasMember("components")) {
-                    if (!args["components"].IsArray()) {
-                        done(McpToolResult::FromError(McpStatus::Error(
-                            McpErrorCode::INVALID_REQUEST, "'components' must be an array of component type names")));
-                        return;
-                    }
-                    auto *ctx = SerializationContext::Get();
-                    for (rapidjson::SizeType i = 0; i < args["components"].Size(); ++i) {
-                        if (!args["components"][i].IsString()) {
-                            done(McpToolResult::FromError(McpStatus::Error(
-                                McpErrorCode::INVALID_REQUEST, "'components' entries must be strings")));
-                            return;
-                        }
-                        const std::string compName = args["components"][i].GetString();
-                        if (compName == "TransformComponent") {
-                            continue;
-                        }
-                        const auto *node = ctx != nullptr ? ctx->FindType(compName) : nullptr;
-                        if (node == nullptr || node->info == nullptr) {
+                    if (args["parentUuid"].GetStringLength() > 0) {
+                        parentUuid = Uuid::CreateFromString(args["parentUuid"].GetString());
+                        if (!static_cast<bool>(parentUuid)) {
                             done(McpToolResult::FromError(
-                                McpStatus::Error(McpErrorCode::NOT_FOUND, "unknown component type: " + compName)));
-                            return;
-                        }
-                        if (newActor->AddComponent(node->info->registeredId) == nullptr) {
-                            done(McpToolResult::FromError(
-                                McpStatus::Error(McpErrorCode::INTERNAL_ERROR, "failed to add component: " + compName)));
+                                McpStatus::Error(McpErrorCode::INVALID_REQUEST, "invalid parentUuid format")));
                             return;
                         }
                     }
                 }
 
-                const Uuid createdId = newActor->GetUuid();
-                auto      &cmdSvc    = editor::EditorCore::GetCommandService();
-                cmdSvc.BeginTransaction("MCP: actor_create");
-                const bool executed = cmdSvc.Execute(
-                    std::make_unique<McpActorCreateCommand>(world->GetRuntimeId(), std::move(newActor), parentUuid));
-                cmdSvc.EndTransaction();
-                if (!executed) {
+                BeginHostSceneEdit(ctx);
+                std::vector<editor::UndoCommandPtr> executed;
+                Uuid                                createdId;
+                std::string                         actorName;
+                const auto                          stepSt =
+                    detail::ExecuteActorCreateStep(ctx, args, parentUuid, executed, createdId, actorName);
+                if (!stepSt) {
+                    RollbackExecutedCommands(executed);
+                    done(McpToolResult::FromError(stepSt));
+                    return;
+                }
+
+                auto      &cmdSvc   = editor::EditorCore::GetCommandService();
+                const bool recorded = cmdSvc.Execute(
+                    std::make_unique<McpPreExecutedBatchCommand>("MCP: actor_create", std::move(executed)));
+                if (!recorded) {
                     done(McpToolResult::FromError(
-                        McpStatus::Error(McpErrorCode::INTERNAL_ERROR, "failed to attach actor to world")));
+                        McpStatus::Error(McpErrorCode::INTERNAL_ERROR, "failed to record actor_create in CommandService")));
                     return;
                 }
 
                 LOG_I(AUDIT_TAG, "tool=actor_create uuid=%s name=%s", createdId.ToString().c_str(), actorName.c_str());
-                NotifyAfterEdit(services, "sky://world/hierarchy");
+                EndHostSceneEdit(ctx, true, "sky://world/hierarchy");
 
                 rapidjson::Document doc(rapidjson::kObjectType);
                 auto               &alloc = doc.GetAllocator();
-                if (const auto *created = world->GetActorByUuid(createdId); created != nullptr) {
+                if (const auto *created = ctx.CurrentWorld()->GetActorByUuid(createdId); created != nullptr) {
                     JsonValue summary;
                     SerializeActorSummary(*created, summary, alloc);
                     static_cast<JsonValue &>(doc) = std::move(summary);
@@ -916,7 +469,7 @@ namespace {
         {
             McpToolDesc desc;
             desc.name        = "actor_delete";
-            desc.description = "Delete an actor from the edit world inside an undoable CommandService transaction.";
+            desc.description = "Delete an actor (or subtree) through SceneDocument (or direct world) inside an undoable CommandService transaction.";
             desc.inputSchemaJson =
                 R"({"type":"object","properties":{"uuid":{"type":"string"}},"required":["uuid"]})";
             desc.requiredTier    = McpPermissionTier::EDITOR_SAFE;
@@ -925,11 +478,9 @@ namespace {
             desc.idempotentHint  = false;
 
             ok = reg.RegisterTool(owner, std::move(desc), [](const McpToolInvocation &inv, McpContinuation done) {
-                const auto services = editor::EditorHostServiceRegistry::Get()->GetServices();
-                World     *world    = nullptr;
-                const auto wStatus  = RequireEditableWorld(services, world);
-                if (!wStatus) {
-                    done(McpToolResult::FromError(wStatus));
+                EditableSceneContext ctx;
+                if (const auto sStatus = RequireEditableScene(ctx); !sStatus) {
+                    done(McpToolResult::FromError(sStatus));
                     return;
                 }
                 rapidjson::Document args;
@@ -939,24 +490,31 @@ namespace {
                     return;
                 }
                 const Uuid id = Uuid::CreateFromString(args["uuid"].GetString());
-                if (!static_cast<bool>(id) || world->GetActorByUuid(id) == nullptr) {
-                    done(McpToolResult::FromError(
-                        McpStatus::Error(McpErrorCode::NOT_FOUND, "actor not found")));
+                if (!static_cast<bool>(id)) {
+                    done(McpToolResult::FromError(McpStatus::Error(McpErrorCode::INVALID_REQUEST, "invalid actor uuid")));
                     return;
                 }
 
-                auto &cmdSvc = editor::EditorCore::GetCommandService();
-                cmdSvc.BeginTransaction("MCP: actor_delete");
-                const bool executed = cmdSvc.Execute(std::make_unique<McpActorDeleteCommand>(world->GetRuntimeId(), id));
-                cmdSvc.EndTransaction();
-                if (!executed) {
+                BeginHostSceneEdit(ctx);
+                std::vector<editor::UndoCommandPtr> executed;
+                const auto                          stepSt = detail::ExecuteActorDeleteStep(ctx, id, executed);
+                if (!stepSt) {
+                    RollbackExecutedCommands(executed);
+                    done(McpToolResult::FromError(stepSt));
+                    return;
+                }
+
+                auto      &cmdSvc   = editor::EditorCore::GetCommandService();
+                const bool recorded = cmdSvc.Execute(
+                    std::make_unique<McpPreExecutedBatchCommand>("MCP: actor_delete", std::move(executed)));
+                if (!recorded) {
                     done(McpToolResult::FromError(
-                        McpStatus::Error(McpErrorCode::INTERNAL_ERROR, "failed to delete actor")));
+                        McpStatus::Error(McpErrorCode::INTERNAL_ERROR, "failed to record actor_delete in CommandService")));
                     return;
                 }
 
                 LOG_I(AUDIT_TAG, "tool=actor_delete uuid=%s", id.ToString().c_str());
-                NotifyAfterEdit(services, "sky://world/hierarchy");
+                EndHostSceneEdit(ctx, true, "sky://world/hierarchy");
 
                 rapidjson::Document doc(rapidjson::kObjectType);
                 auto               &alloc = doc.GetAllocator();
@@ -979,8 +537,8 @@ namespace {
             desc.idempotentHint  = true;
 
             ok = reg.RegisterTool(owner, std::move(desc), [](const McpToolInvocation &inv, McpContinuation done) {
-                World     *world  = nullptr;
-                const auto status = RequireWorld(world);
+                EditableSceneContext ctx;
+                const auto           status = RequireReadableScene(ctx);
                 if (!status) {
                     done(McpToolResult::FromError(status));
                     return;
@@ -994,8 +552,8 @@ namespace {
                         McpErrorCode::INVALID_REQUEST, "expected string arguments 'actorUuid', 'componentType', 'property'")));
                     return;
                 }
-                const Uuid id = Uuid::CreateFromString(args["actorUuid"].GetString());
-                auto      *actor = static_cast<bool>(id) ? world->GetActorByUuid(id) : nullptr;
+                const Uuid id    = Uuid::CreateFromString(args["actorUuid"].GetString());
+                auto      *actor = static_cast<bool>(id) ? ctx.CurrentWorld()->GetActorByUuid(id) : nullptr;
                 if (actor == nullptr) {
                     done(McpToolResult::FromError(McpStatus::Error(McpErrorCode::NOT_FOUND, "actor not found")));
                     return;
@@ -1026,126 +584,83 @@ namespace {
         {
             McpToolDesc desc;
             desc.name        = "component_set_property";
-            desc.description = "Write a reflected component property inside an undoable CommandService transaction.";
+            desc.description = "Write a reflected component property (or clear an authored USD layer opinion with clearOpinion: true) inside an undoable transaction.";
             desc.inputSchemaJson =
-                R"({"type":"object","properties":{"actorUuid":{"type":"string"},"componentType":{"type":"string"},"property":{"type":"string"},"value":{}},"required":["actorUuid","componentType","property","value"]})";
+                R"({"type":"object","properties":{"actorUuid":{"type":"string"},"componentType":{"type":"string"},"property":{"type":"string"},"value":{},"clearOpinion":{"type":"boolean","default":false}},"required":["actorUuid","componentType","property"]})";
             desc.requiredTier    = McpPermissionTier::EDITOR_SAFE;
             desc.readOnlyHint    = false;
             desc.destructiveHint = false;
             desc.idempotentHint  = true;
 
             ok = reg.RegisterTool(owner, std::move(desc), [](const McpToolInvocation &inv, McpContinuation done) {
-                const auto services = editor::EditorHostServiceRegistry::Get()->GetServices();
-                World     *world    = nullptr;
-                const auto wStatus  = RequireEditableWorld(services, world);
-                if (!wStatus) {
-                    done(McpToolResult::FromError(wStatus));
+                EditableSceneContext ctx;
+                if (const auto sStatus = RequireEditableScene(ctx); !sStatus) {
+                    done(McpToolResult::FromError(sStatus));
                     return;
                 }
                 rapidjson::Document args;
                 if (!ParseObjectArgs(inv.argumentsJson, args) || !args.HasMember("actorUuid") ||
                     !args["actorUuid"].IsString() || !args.HasMember("componentType") ||
                     !args["componentType"].IsString() || !args.HasMember("property") ||
-                    !args["property"].IsString() || !args.HasMember("value")) {
+                    !args["property"].IsString()) {
                     done(McpToolResult::FromError(McpStatus::Error(
                         McpErrorCode::INVALID_REQUEST,
-                        "expected 'actorUuid', 'componentType', 'property', and 'value'")));
+                        "expected 'actorUuid', 'componentType', and 'property'")));
+                    return;
+                }
+                const bool clearOpinion =
+                    args.HasMember("clearOpinion") && args["clearOpinion"].IsBool() && args["clearOpinion"].GetBool();
+                if (!clearOpinion && !args.HasMember("value")) {
+                    done(McpToolResult::FromError(McpStatus::Error(
+                        McpErrorCode::INVALID_REQUEST, "expected 'value' or 'clearOpinion': true")));
                     return;
                 }
 
-                const Uuid id    = Uuid::CreateFromString(args["actorUuid"].GetString());
-                auto      *actor = static_cast<bool>(id) ? world->GetActorByUuid(id) : nullptr;
-                if (actor == nullptr) {
-                    done(McpToolResult::FromError(McpStatus::Error(McpErrorCode::NOT_FOUND, "actor not found")));
+                const Uuid id = Uuid::CreateFromString(args["actorUuid"].GetString());
+                if (!static_cast<bool>(id)) {
+                    done(McpToolResult::FromError(McpStatus::Error(McpErrorCode::INVALID_REQUEST, "invalid actorUuid")));
                     return;
                 }
                 const std::string compTypeName = args["componentType"].GetString();
-                auto             *comp         = FindComponentByTypeName(*actor, compTypeName);
-                if (comp == nullptr) {
-                    done(McpToolResult::FromError(McpStatus::Error(McpErrorCode::NOT_FOUND, "component not found")));
+                const std::string propPath     = args["property"].GetString();
+                const JsonValue  *valPtr       = args.HasMember("value") ? &args["value"] : nullptr;
+
+                BeginHostSceneEdit(ctx);
+                std::vector<editor::UndoCommandPtr> executed;
+                const auto                          stepSt =
+                    detail::ExecuteComponentPropertyStep(ctx, id, compTypeName, propPath, valPtr, clearOpinion, executed);
+                if (!stepSt) {
+                    RollbackExecutedCommands(executed);
+                    done(McpToolResult::FromError(stepSt));
                     return;
                 }
 
-                ResolvedComponentTarget target;
-                const auto rStatus = ResolveComponentMemberTarget(*comp, args["property"].GetString(), target);
-                if (!rStatus) {
-                    done(McpToolResult::FromError(rStatus));
-                    return;
-                }
-
-                auto                 ownerObj = script::ScriptObject::BorrowMutable(target.ownerPtr, target.ownerType);
-                script::ScriptObject currentMember;
-                const auto           gDiag = script::ScriptReflectionBridge::GetMember(ownerObj, target.topField, currentMember);
-                if (!gDiag) {
-                    done(McpToolResult::FromError(McpStatus::Error(McpErrorCode::NOT_FOUND, gDiag.message)));
-                    return;
-                }
-
-                Any oldTopAny = currentMember.ToAny();
-                if (!oldTopAny) {
-                    done(McpToolResult::FromError(
-                        McpStatus::Error(McpErrorCode::INTERNAL_ERROR, "failed to snapshot previous property value")));
-                    return;
-                }
-
-                Any newTopAny;
-                if (target.subField.empty()) {
-                    const auto cStatus = JsonValueToAny(args["value"], currentMember.Info(), newTopAny);
-                    if (!cStatus) {
-                        done(McpToolResult::FromError(cStatus));
-                        return;
-                    }
-                } else {
-                    auto                 copyObj = script::ScriptObject::FromOwned(oldTopAny);
-                    script::ScriptObject subMember;
-                    const auto           subGet = script::ScriptReflectionBridge::GetMember(copyObj, target.subField, subMember);
-                    if (!subGet) {
-                        done(McpToolResult::FromError(McpStatus::Error(McpErrorCode::NOT_FOUND, subGet.message)));
-                        return;
-                    }
-                    Any        newSubAny;
-                    const auto cStatus = JsonValueToAny(args["value"], subMember.Info(), newSubAny);
-                    if (!cStatus) {
-                        done(McpToolResult::FromError(cStatus));
-                        return;
-                    }
-                    const auto setDiag = script::ScriptReflectionBridge::SetMember(copyObj, target.subField, newSubAny);
-                    if (!setDiag) {
-                        done(McpToolResult::FromError(McpStatus::Error(McpErrorCode::INVALID_REQUEST, setDiag.message)));
-                        return;
-                    }
-                    newTopAny = copyObj.ToAny();
-                }
-
-                auto  cmd    = std::make_unique<McpComponentPropertyCommand>(world->GetRuntimeId(),
-                                                                         id,
-                                                                         compTypeName,
-                                                                         target.topField,
-                                                                         target.isPersistentData,
-                                                                         std::move(oldTopAny),
-                                                                         std::move(newTopAny));
-                auto *rawCmd = cmd.get();
-                auto &cmdSvc = editor::EditorCore::GetCommandService();
-                cmdSvc.BeginTransaction("MCP: component_set_property");
-                const bool executed = cmdSvc.Execute(std::move(cmd));
-                cmdSvc.EndTransaction();
-                if (!executed) {
+                auto      &cmdSvc   = editor::EditorCore::GetCommandService();
+                const bool recorded = cmdSvc.Execute(
+                    std::make_unique<McpPreExecutedBatchCommand>("MCP: component_set_property", std::move(executed)));
+                if (!recorded) {
                     done(McpToolResult::FromError(McpStatus::Error(
-                        McpErrorCode::INVALID_REQUEST,
-                        rawCmd->GetLastError().empty() ? "property assignment rejected" : rawCmd->GetLastError())));
+                        McpErrorCode::INTERNAL_ERROR, "failed to record component_set_property in CommandService")));
                     return;
                 }
 
-                LOG_I(AUDIT_TAG, "tool=component_set_property actor=%s component=%s property=%s",
-                      id.ToString().c_str(), compTypeName.c_str(), args["property"].GetString());
-                NotifyAfterEdit(services, "sky://world/actor/" + id.ToString());
+                LOG_I(AUDIT_TAG, "tool=component_set_property actor=%s component=%s property=%s clearOpinion=%d",
+                      id.ToString().c_str(), compTypeName.c_str(), propPath.c_str(), clearOpinion ? 1 : 0);
+                EndHostSceneEdit(ctx, false, "sky://world/actor/" + id.ToString());
 
                 rapidjson::Document doc(rapidjson::kObjectType);
                 auto               &alloc = doc.GetAllocator();
                 doc.AddMember("ok", true, alloc);
-                JsonValue updatedVal;
-                if (ReadComponentPropertyJson(*comp, args["property"].GetString(), updatedVal, alloc)) {
-                    doc.AddMember("value", updatedVal, alloc);
+                if (clearOpinion) {
+                    doc.AddMember("clearedOpinion", true, alloc);
+                }
+                if (auto *updatedActor = ctx.CurrentWorld()->GetActorByUuid(id); updatedActor != nullptr) {
+                    if (auto *updatedComp = FindComponentByTypeName(*updatedActor, compTypeName); updatedComp != nullptr) {
+                        JsonValue updatedVal;
+                        if (ReadComponentPropertyJson(*updatedComp, propPath, updatedVal, alloc)) {
+                            doc.AddMember("value", updatedVal, alloc);
+                        }
+                    }
                 }
                 done(McpToolResult::OkJson(ToJson(doc)));
             }) && ok;
@@ -1163,18 +678,17 @@ namespace {
             desc.idempotentHint  = false;
 
             ok = reg.RegisterTool(owner, std::move(desc), [](const McpToolInvocation &, McpContinuation done) {
-                const auto services = editor::EditorHostServiceRegistry::Get()->GetServices();
-                World     *world    = nullptr;
-                const auto wStatus  = RequireEditableWorld(services, world);
-                if (!wStatus) {
-                    done(McpToolResult::FromError(wStatus));
+                EditableSceneContext ctx;
+                if (const auto sStatus = RequireEditableScene(ctx); !sStatus) {
+                    done(McpToolResult::FromError(sStatus));
                     return;
                 }
+                BeginHostSceneEdit(ctx);
                 auto      &cmdSvc = editor::EditorCore::GetCommandService();
                 const bool undone = cmdSvc.Undo();
                 if (undone) {
                     LOG_I(AUDIT_TAG, "tool=editor_undo remainingUndo=%u", cmdSvc.GetUndoCount());
-                    NotifyAfterEdit(services, "sky://world/hierarchy");
+                    EndHostSceneEdit(ctx, true, "sky://world/hierarchy");
                 }
                 rapidjson::Document doc(rapidjson::kObjectType);
                 auto               &alloc = doc.GetAllocator();
@@ -1199,18 +713,17 @@ namespace {
             desc.idempotentHint  = false;
 
             ok = reg.RegisterTool(owner, std::move(desc), [](const McpToolInvocation &, McpContinuation done) {
-                const auto services = editor::EditorHostServiceRegistry::Get()->GetServices();
-                World     *world    = nullptr;
-                const auto wStatus  = RequireEditableWorld(services, world);
-                if (!wStatus) {
-                    done(McpToolResult::FromError(wStatus));
+                EditableSceneContext ctx;
+                if (const auto sStatus = RequireEditableScene(ctx); !sStatus) {
+                    done(McpToolResult::FromError(sStatus));
                     return;
                 }
+                BeginHostSceneEdit(ctx);
                 auto      &cmdSvc = editor::EditorCore::GetCommandService();
                 const bool redone = cmdSvc.Redo();
                 if (redone) {
                     LOG_I(AUDIT_TAG, "tool=editor_redo remainingRedo=%u", cmdSvc.GetRedoCount());
-                    NotifyAfterEdit(services, "sky://world/hierarchy");
+                    EndHostSceneEdit(ctx, true, "sky://world/hierarchy");
                 }
                 rapidjson::Document doc(rapidjson::kObjectType);
                 auto               &alloc = doc.GetAllocator();
@@ -1227,7 +740,7 @@ namespace {
         {
             McpToolDesc desc;
             desc.name            = "world_save";
-            desc.description     = "Save the active edit world via the host DocumentService.";
+            desc.description     = "Save the active SceneDocument edit layer / edit world via the host DocumentService.";
             desc.inputSchemaJson = R"({"type":"object","properties":{}})";
             desc.requiredTier    = McpPermissionTier::EDITOR_SAFE;
             desc.readOnlyHint    = false;
@@ -1235,28 +748,39 @@ namespace {
             desc.idempotentHint  = true;
 
             ok = reg.RegisterTool(owner, std::move(desc), [](const McpToolInvocation &, McpContinuation done) {
-                const auto services = editor::EditorHostServiceRegistry::Get()->GetServices();
-                World     *world    = nullptr;
-                const auto wStatus  = RequireEditableWorld(services, world);
-                if (!wStatus) {
-                    done(McpToolResult::FromError(wStatus));
+                EditableSceneContext ctx;
+                if (const auto sStatus = RequireEditableScene(ctx); !sStatus) {
+                    done(McpToolResult::FromError(sStatus));
                     return;
                 }
-                if (!services.saveWorld) {
+                BeginHostSceneEdit(ctx);
+                std::string err;
+                bool        saved = false;
+                if (ctx.services.saveWorld) {
+                    saved = ctx.services.saveWorld(err);
+                } else if (ctx.document != nullptr) {
+                    saved = ctx.document->SaveActiveLayer();
+                    if (!saved) {
+                        err = ctx.document->GetLastError();
+                    }
+                } else {
                     done(McpToolResult::FromError(
                         McpStatus::Error(McpErrorCode::UNSUPPORTED, "world save callback is not bound by host")));
                     return;
                 }
-                std::string err;
-                if (!services.saveWorld(err)) {
+                if (!saved) {
                     done(McpToolResult::FromError(
                         McpStatus::Error(McpErrorCode::INTERNAL_ERROR, err.empty() ? "world save failed" : err)));
                     return;
                 }
                 LOG_I(AUDIT_TAG, "tool=world_save ok=true");
+                EndHostSceneEdit(ctx, false, "sky://scene/layers");
                 rapidjson::Document doc(rapidjson::kObjectType);
                 auto               &alloc = doc.GetAllocator();
                 doc.AddMember("saved", true, alloc);
+                if (ctx.document != nullptr) {
+                    AddStr(doc, "activeEditLayer", ctx.document->GetActiveEditLayer(), alloc);
+                }
                 done(McpToolResult::OkJson(ToJson(doc)));
             }) && ok;
         }
@@ -1339,19 +863,20 @@ namespace {
             }) && ok;
         }
 
-        // Tool: asset_cook (Tier 2)
+        // Tool: asset_cook (Tier 2, optionally async when wait: true)
         {
             McpToolDesc desc;
             desc.name        = "asset_cook";
-            desc.description = "Enqueue an asset cook request (or cook-all) through AssetCookService without blocking.";
+            desc.description = "Enqueue an asset cook request (or cook-all) through AssetCookService, optionally awaiting Ready/Failed without blocking.";
             desc.inputSchemaJson =
-                R"({"type":"object","properties":{"uuid":{"type":"string","default":""},"all":{"type":"boolean","default":false}}})";
+                R"({"type":"object","properties":{"uuid":{"type":"string","default":""},"all":{"type":"boolean","default":false},"wait":{"type":"boolean","default":false}}})";
             desc.requiredTier    = McpPermissionTier::ASSET_AND_CONSOLE;
             desc.readOnlyHint    = false;
             desc.destructiveHint = false;
             desc.idempotentHint  = true;
+            desc.isAsync         = true;
 
-            ok = reg.RegisterTool(owner, std::move(desc), [](const McpToolInvocation &inv, McpContinuation done) {
+            ok = reg.RegisterTool(owner, std::move(desc), [cookWeak = std::weak_ptr<CookRegistry>(cookState)](const McpToolInvocation &inv, McpContinuation done) {
                 rapidjson::Document args;
                 if (!ParseObjectArgs(inv.argumentsJson, args)) {
                     done(McpToolResult::FromError(
@@ -1366,9 +891,15 @@ namespace {
                 }
 
                 const bool cookAll = args.HasMember("all") && args["all"].IsBool() && args["all"].GetBool();
+                const bool wait    = args.HasMember("wait") && args["wait"].IsBool() && args["wait"].GetBool();
                 rapidjson::Document doc(rapidjson::kObjectType);
                 auto               &alloc = doc.GetAllocator();
                 if (cookAll) {
+                    if (wait) {
+                        done(McpToolResult::FromError(
+                            McpStatus::Error(McpErrorCode::INVALID_REQUEST, "'wait': true is only supported for single-asset 'uuid' cook")));
+                        return;
+                    }
                     cookSvc->RequestCookAll();
                     LOG_I(AUDIT_TAG, "tool=asset_cook scope=all");
                     doc.AddMember("queued", true, alloc);
@@ -1388,14 +919,95 @@ namespace {
                         McpStatus::Error(McpErrorCode::INVALID_REQUEST, "invalid asset uuid")));
                     return;
                 }
-                cookSvc->RequestCook(id);
-                LOG_I(AUDIT_TAG, "tool=asset_cook uuid=%s", id.ToString().c_str());
-                doc.AddMember("queued", true, alloc);
-                AddStr(doc, "uuid", id.ToString(), alloc);
-                if (const auto *catalog = editor::EditorAssetCatalog::Get(); catalog != nullptr) {
-                    AddStr(doc, "cookState", CookStateToString(catalog->GetCookState(id)), alloc);
+
+                if (!wait) {
+                    cookSvc->RequestCook(id);
+                    LOG_I(AUDIT_TAG, "tool=asset_cook uuid=%s wait=false", id.ToString().c_str());
+                    doc.AddMember("queued", true, alloc);
+                    AddStr(doc, "uuid", id.ToString(), alloc);
+                    if (const auto *catalog = editor::EditorAssetCatalog::Get(); catalog != nullptr) {
+                        AddStr(doc, "cookState", CookStateToString(catalog->GetCookState(id)), alloc);
+                    }
+                    done(McpToolResult::OkJson(ToJson(doc)));
+                    return;
                 }
-                done(McpToolResult::OkJson(ToJson(doc)));
+
+                const auto state = cookWeak.lock();
+                if (state == nullptr) {
+                    done(McpToolResult::FromError(
+                        McpStatus::Error(McpErrorCode::CANCELLED, "editor MCP provider is shutting down")));
+                    return;
+                }
+                auto *catalog = editor::EditorAssetCatalog::Get();
+                if (catalog == nullptr) {
+                    done(McpToolResult::FromError(
+                        McpStatus::Error(McpErrorCode::INTERNAL_ERROR, "EditorAssetCatalog unavailable for cook wait")));
+                    return;
+                }
+
+                // Reject unknown UUIDs up front so wait:true cannot hang indefinitely on unregistered assets.
+                const auto initialCookState = catalog->GetCookState(id);
+                editor::EditorAssetItem existingItem;
+                const bool knownInCatalog = catalog->Find(id, existingItem);
+                const bool knownInDb      = AssetDataBase::Get() != nullptr && AssetDataBase::Get()->FindAsset(id) != nullptr;
+                if (initialCookState != editor::AssetCookState::Cooking && !knownInCatalog && !knownInDb) {
+                    done(McpToolResult::FromError(
+                        McpStatus::Error(McpErrorCode::NOT_FOUND, "asset uuid not found for cook wait: " + id.ToString())));
+                    return;
+                }
+
+                auto entry                = std::make_shared<PendingCook>();
+                entry->token              = state->nextToken.fetch_add(1, std::memory_order_acq_rel);
+                entry->startStateRevision = catalog->GetStateRevision();
+                entry->assetUuid          = id;
+                entry->done               = std::move(done);
+
+                auto tryResolve = [cookWeak, entry]() {
+                    auto *cat = editor::EditorAssetCatalog::Get();
+                    if (cat == nullptr) {
+                        return;
+                    }
+                    // Wait until state revision advances past submission so stale Ready/Failed states are never returned.
+                    if (cat->GetStateRevision() <= entry->startStateRevision) {
+                        return;
+                    }
+                    const auto cookStatus = cat->GetCookState(entry->assetUuid);
+                    if (cookStatus != editor::AssetCookState::Ready && cookStatus != editor::AssetCookState::Failed) {
+                        return;
+                    }
+                    if (entry->completed.exchange(true, std::memory_order_acq_rel)) {
+                        return;
+                    }
+                    if (entry->observerId != 0) {
+                        cat->RemoveObserver(entry->observerId);
+                    }
+                    if (const auto locked = cookWeak.lock(); locked != nullptr) {
+                        std::lock_guard<std::mutex> lock(locked->mutex);
+                        locked->pending.erase(entry->token);
+                    }
+                    rapidjson::Document resDoc(rapidjson::kObjectType);
+                    auto               &rAlloc = resDoc.GetAllocator();
+                    resDoc.AddMember("queued", true, rAlloc);
+                    resDoc.AddMember("waited", true, rAlloc);
+                    AddStr(resDoc, "uuid", entry->assetUuid.ToString(), rAlloc);
+                    AddStr(resDoc, "cookState", CookStateToString(cookStatus), rAlloc);
+                    std::string errMsg;
+                    if (cookStatus == editor::AssetCookState::Failed && cat->GetCookError(entry->assetUuid, errMsg) && !errMsg.empty()) {
+                        AddStr(resDoc, "cookError", errMsg, rAlloc);
+                    }
+                    entry->done(McpToolResult::OkJson(ToJson(resDoc)));
+                };
+
+                // Register observer before RequestCook so synchronous or immediate completions are never missed.
+                entry->observerId = catalog->AddObserver(tryResolve);
+                {
+                    std::lock_guard<std::mutex> lock(state->mutex);
+                    state->pending.emplace(entry->token, entry);
+                }
+
+                cookSvc->RequestCook(id);
+                LOG_I(AUDIT_TAG, "tool=asset_cook uuid=%s wait=true", id.ToString().c_str());
+                tryResolve();
             }) && ok;
         }
 
@@ -1888,12 +1500,15 @@ namespace {
             }) && ok;
         }
 
+        ok = detail::RegisterSceneAuthoringTools(reg, owner) && ok;
+
         return ok;
     }
 
     void McpEditorProvider::Unregister(McpRegistry &reg)
     {
         CancelPendingCaptures();
+        CancelPendingCooks();
         reg.UnregisterByOwner(GetProviderId());
     }
 

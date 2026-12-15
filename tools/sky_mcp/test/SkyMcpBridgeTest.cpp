@@ -117,9 +117,11 @@ TEST(SkyMcpBridgeTest, InitializeOfflineConnectReconnectAndNotifications)
         // Verify engine notification push is forwarded through bridge.
         server1.NotifyResourceUpdated("sky://world/hierarchy");
         for (int i = 0; i < 50; ++i) {
-            std::lock_guard<std::mutex> lock(notifMutex);
-            if (!emitted.empty()) {
-                break;
+            {
+                std::lock_guard<std::mutex> lock(notifMutex);
+                if (!emitted.empty()) {
+                    break;
+                }
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }

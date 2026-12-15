@@ -443,6 +443,22 @@ namespace sky::editor {
             renderer.RequestSceneReadback();
             return true;
         };
+        hostServices.getSceneDocument = [this]() -> SceneDocument * {
+            return worldDocument.get();
+        };
+        hostServices.beforeSceneEdit = [this]() {
+            if (viewportController) {
+                viewportController->Cancel();
+            }
+        };
+        hostServices.afterSceneEdit = [this](bool rebuildBindings) {
+            if (rebuildBindings && worldDocument) {
+                BindWorldEditor(worldDocument.get());
+            }
+            RefreshLayerActions();
+            RefreshOpinionActions();
+            RefreshDocumentInfo();
+        };
         EditorHostServiceRegistry::Get()->BindServices(std::move(hostServices));
         EditorHostServiceRegistry::Get()->SetProjectRoot(project.Dir());
 
