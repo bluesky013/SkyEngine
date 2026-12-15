@@ -4,9 +4,12 @@
 
 #include <network/world/NetworkWorldHost.h>
 
+#include <framework/world/Actor.h>
 #include <framework/world/World.h>
 #include <network/detail/ByteCodec.h>
+#include <network/world/NetIdentityComponent.h>
 
+#include <algorithm>
 #include <vector>
 
 namespace sky::net {
@@ -39,6 +42,22 @@ namespace sky::net {
     {
         connectObserver    = host.AddConnectObserver([this](ConnectionId id) { HandleConnect(id); });
         disconnectObserver = host.AddDisconnectObserver([this](ConnectionId id, DisconnectReason) { HandleDisconnect(id); });
+        sessionObserver = host.AddSessionObserver([this](ConnectionId, SessionId session) {
+            if (!server) {
+                localSession = session;
+                // Refresh client proxy roles if any actors spawned before HelloAck completed.
+                for (const auto &actor : this->world.GetActors()) {
+                    if (auto *identity = actor->GetComponent<NetIdentityComponent>()) {
+                        if (!identity->HasAuthority()) {
+                            const bool ownedLocally = IsValid(localSession) && IsValid(identity->GetOwnerSession()) &&
+                                                      identity->GetOwnerSession() == localSession;
+                            identity->SetNetRole(ownedLocally ? NetAuthorityRole::AutonomousProxy
+                                                              : NetAuthorityRole::SimulatedProxy);
+                        }
+                    }
+                }
+            }
+        });
         host.RegisterChannelHandler(CHANNEL_WORLD_LIFECYCLE,
                                     [this](ConnectionId id, ChannelId channel, MessageSequence seq,
                                            std::span<const uint8_t> payload) {
@@ -49,6 +68,7 @@ namespace sky::net {
     NetworkWorldHost::~NetworkWorldHost()
     {
         host.UnregisterChannelHandler(CHANNEL_WORLD_LIFECYCLE);
+        host.RemoveSessionObserver(sessionObserver);
         host.RemoveConnectObserver(connectObserver);
         host.RemoveDisconnectObserver(disconnectObserver);
     }
@@ -69,6 +89,7 @@ namespace sky::net {
         if (!server) {
             return;
         }
+        TrackAuthoritativeActor(actorUuid, archetypeTag, ownerSession);
         std::vector<uint8_t> msg;
         EncodeSpawn(actorUuid, archetypeTag, ownerSession, msg);
         for (const ConnectionId conn : connections) {
@@ -81,11 +102,42 @@ namespace sky::net {
         if (!server) {
             return;
         }
+        UntrackAuthoritativeActor(actorUuid);
         std::vector<uint8_t> msg;
         EncodeDespawn(actorUuid, msg);
         for (const ConnectionId conn : connections) {
             host.Send(conn, CHANNEL_WORLD_LIFECYCLE, msg, DeliveryMode::ReliableOrdered);
         }
+    }
+
+    void NetworkWorldHost::TrackAuthoritativeActor(const Uuid &actorUuid, uint32_t archetypeTag, SessionId ownerSession)
+    {
+        trackedActors[actorUuid] = TrackedActor{actorUuid, archetypeTag, ownerSession};
+    }
+
+    void NetworkWorldHost::UntrackAuthoritativeActor(const Uuid &actorUuid)
+    {
+        trackedActors.erase(actorUuid);
+    }
+
+    uint32_t NetworkWorldHost::SyncAllActorsTo(ConnectionId target)
+    {
+        if (!server || !IsValid(target) || trackedActors.empty()) {
+            return 0u;
+        }
+        std::vector<TrackedActor> ordered;
+        ordered.reserve(trackedActors.size());
+        for (const auto &entry : trackedActors) {
+            ordered.push_back(entry.second);
+        }
+        std::sort(ordered.begin(), ordered.end(), [](const TrackedActor &a, const TrackedActor &b) {
+            return a.actorUuid.word[0] != b.actorUuid.word[0] ? a.actorUuid.word[0] < b.actorUuid.word[0]
+                                                              : a.actorUuid.word[1] < b.actorUuid.word[1];
+        });
+        for (const auto &item : ordered) {
+            SendActorSpawn(target, item.actorUuid, item.archetypeTag, item.ownerSession);
+        }
+        return static_cast<uint32_t>(ordered.size());
     }
 
     uint32_t NetworkWorldHost::PostTickApply()
@@ -100,8 +152,22 @@ namespace sky::net {
                 if (actor == nullptr) {
                     actor = world.CreateActor(op.actorUuid);
                 }
-                if (actor != nullptr && onActorSpawned) {
-                    onActorSpawned(actor, op.archetypeTag, op.ownerSession);
+                if (actor != nullptr) {
+                    auto *identity = actor->GetComponent<NetIdentityComponent>();
+                    if (identity == nullptr) {
+                        identity = actor->AddComponent<NetIdentityComponent>();
+                    }
+                    if (identity != nullptr) {
+                        identity->SetOwnerSession(op.ownerSession);
+                        identity->SetArchetypeTag(op.archetypeTag);
+                        const bool ownedLocally =
+                            IsValid(localSession) && IsValid(op.ownerSession) && op.ownerSession == localSession;
+                        identity->SetNetRole(ownedLocally ? NetAuthorityRole::AutonomousProxy
+                                                          : NetAuthorityRole::SimulatedProxy);
+                    }
+                    if (onActorSpawned) {
+                        onActorSpawned(actor, op.archetypeTag, op.ownerSession);
+                    }
                 }
                 ++applied;
             } else if (op.kind == WorldLifecycleMessage::ActorDespawn) {
@@ -119,6 +185,9 @@ namespace sky::net {
     {
         if (server) {
             connections.insert(id);
+            if (autoSyncOnConnect && !trackedActors.empty()) {
+                SyncAllActorsTo(id);
+            }
         }
     }
 

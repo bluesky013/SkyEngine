@@ -38,6 +38,7 @@ namespace sky::net {
         SessionRevoke    = 4,
         ValidateTicket   = 5,
         MatchResult      = 6,
+        EntityHandover   = 7,
         UserBase         = 100,
         Count            = 0xFFFFu
     };
@@ -95,6 +96,52 @@ namespace sky::net {
                 return false;
             }
             parsed.payload.assign(payloadBytes.begin(), payloadBytes.end());
+            out = std::move(parsed);
+            return true;
+        }
+    };
+
+    // Framework-free payload for seamless cross-server entity authority migration.
+    struct EntityHandoverPacket {
+        static constexpr uint32_t MAX_STATE_BYTES = 1u * 1024u * 1024u;
+
+        uint64_t             uuidWord0    = 0;
+        uint64_t             uuidWord1    = 0;
+        uint32_t             archetypeTag = 0;
+        SessionId            ownerSession = INVALID_SESSION_ID;
+        std::vector<uint8_t> stateBlob;
+
+        bool Encode(std::vector<uint8_t> &out) const
+        {
+            if (stateBlob.size() > MAX_STATE_BYTES) {
+                return false;
+            }
+            out.clear();
+            out.reserve(8u + 8u + 4u + 8u + 4u + stateBlob.size());
+            ByteWriter writer(out);
+            writer.U64(uuidWord0);
+            writer.U64(uuidWord1);
+            writer.U32(archetypeTag);
+            writer.U64(ownerSession.value);
+            writer.U32(static_cast<uint32_t>(stateBlob.size()));
+            writer.Bytes(stateBlob);
+            return true;
+        }
+
+        static bool Decode(std::span<const uint8_t> data, EntityHandoverPacket &out)
+        {
+            ByteReader reader(data);
+            EntityHandoverPacket parsed;
+            uint64_t ownerVal = 0;
+            uint32_t blobSize = 0;
+            std::span<const uint8_t> blobSpan;
+            if (!reader.U64(parsed.uuidWord0) || !reader.U64(parsed.uuidWord1) ||
+                !reader.U32(parsed.archetypeTag) || !reader.U64(ownerVal) || !reader.U32(blobSize) ||
+                blobSize > MAX_STATE_BYTES || !reader.Bytes(blobSize, blobSpan) || !reader.Rest().empty()) {
+                return false;
+            }
+            parsed.ownerSession = SessionId{ownerVal};
+            parsed.stateBlob.assign(blobSpan.begin(), blobSpan.end());
             out = std::move(parsed);
             return true;
         }

@@ -7,6 +7,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 #include <span>
 #include <type_traits>
 #include <vector>
@@ -37,6 +38,13 @@ namespace sky::net {
             for (uint32_t i = 0; i < 8; ++i) {
                 buffer.push_back(static_cast<uint8_t>((value >> (i * 8u)) & 0xFFu));
             }
+        }
+
+        void F32(float value)
+        {
+            uint32_t bits = 0;
+            std::memcpy(&bits, &value, sizeof(bits));
+            U32(bits);
         }
 
         void Bytes(std::span<const uint8_t> data) { buffer.insert(buffer.end(), data.begin(), data.end()); }
@@ -83,6 +91,16 @@ namespace sky::net {
                 value |= static_cast<uint64_t>(data[offset + i]) << (i * 8u);
             }
             offset += 8;
+            return true;
+        }
+
+        bool F32(float &value)
+        {
+            uint32_t bits = 0;
+            if (!U32(bits)) {
+                return false;
+            }
+            std::memcpy(&value, &bits, sizeof(bits));
             return true;
         }
 

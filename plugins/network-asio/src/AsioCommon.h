@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
@@ -140,13 +141,12 @@ namespace sky::net::asio_detail {
         return ConfigureSslContext(cfg, *clientSsl, false);
     }
 
-    inline size_t RunIoWithTimeoutNoThrow(asio::io_context &io, uint32_t waitMs)
+    inline size_t RunIoWithTimeoutNoThrow(asio::io_context &io, asio::steady_timer &timer, uint32_t waitMs)
     {
         asio::error_code ec;
         if (waitMs == 0u) {
             return io.poll(ec);
         }
-        asio::steady_timer timer(io);
         timer.expires_after(std::chrono::milliseconds(waitMs));
         // Completion of the timer itself wakes io.run_one() without stopping the io_context.
         timer.async_wait([](const asio::error_code &) {});
@@ -155,6 +155,16 @@ namespace sky::net::asio_detail {
         timer.cancel(cancelEc);
         const size_t rest = io.poll(ec);
         return first + rest;
+    }
+
+    inline size_t RunIoWithTimeoutNoThrow(asio::io_context &io, uint32_t waitMs)
+    {
+        if (waitMs == 0u) {
+            asio::error_code ec;
+            return io.poll(ec);
+        }
+        asio::steady_timer timer(io);
+        return RunIoWithTimeoutNoThrow(io, timer, waitMs);
     }
 
     inline bool BindTcpAcceptor(asio::io_context &io, const NetworkAddress &bindAddress,

@@ -153,6 +153,42 @@ namespace sky::net {
         return SendEvent(target, static_cast<uint16_t>(ClusterMessageType::SessionRevoke), bytes);
     }
 
+    void ClusterNode::BindEntityHandover(EntityHandoverHandler handler)
+    {
+        if (!handler) {
+            UnbindEntityHandover();
+            return;
+        }
+        RegisterRequestHandler(static_cast<uint16_t>(ClusterMessageType::EntityHandover),
+                               [cb = std::move(handler)](ConnectionId sender, std::span<const uint8_t> payload,
+                                                         std::vector<uint8_t> &) -> ClusterStatus {
+                                   EntityHandoverPacket packet;
+                                   if (!EntityHandoverPacket::Decode(payload, packet)) {
+                                       return ClusterStatus::InvalidFrame;
+                                   }
+                                   return cb(sender, packet);
+                               });
+    }
+
+    void ClusterNode::UnbindEntityHandover()
+    {
+        UnregisterRequestHandler(static_cast<uint16_t>(ClusterMessageType::EntityHandover));
+    }
+
+    uint64_t ClusterNode::SendEntityHandover(ConnectionId target, const EntityHandoverPacket &packet,
+                                             uint32_t timeoutMs, ResponseCallback onReply)
+    {
+        std::vector<uint8_t> bytes;
+        if (!packet.Encode(bytes)) {
+            if (onReply) {
+                onReply(ClusterStatus::InvalidFrame, {});
+            }
+            return 0u;
+        }
+        return SendRequest(target, static_cast<uint16_t>(ClusterMessageType::EntityHandover), bytes, timeoutMs,
+                           std::move(onReply));
+    }
+
     void ClusterNode::HandleMessage(ConnectionId id, ChannelId channel, MessageSequence,
                                     std::span<const uint8_t> payload)
     {

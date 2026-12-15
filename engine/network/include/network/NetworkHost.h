@@ -76,6 +76,7 @@ namespace sky::net {
         void SetKeyRing(const ResumeKeyRing &ring);
         const ResumeKeyRing &GetKeyRing() const { return tokenCodec.KeyRing(); }
         void SetServer(bool isServer);
+        bool IsServer() const { return server; }
 
         void RevokeSession(SessionId session, uint64_t expiresAtMs = 0);
         bool IsSessionRevoked(SessionId session, uint64_t nowMs) const;
@@ -225,13 +226,13 @@ namespace sky::net {
 
         struct BackendEventSink;
 
-        void EnqueueConnected(INetBackend *backend, ConnectionId id);
-        void EnqueueDisconnected(ConnectionId id, DisconnectReason reason);
-        void EnqueueMessage(ConnectionId id, ChannelId channel, MessageSequence sequence,
+        void EnqueueConnected(uint32_t laneIndex, INetBackend *backend, ConnectionId id);
+        void EnqueueDisconnected(uint32_t laneIndex, ConnectionId id, DisconnectReason reason);
+        void EnqueueMessage(uint32_t laneIndex, ConnectionId id, ChannelId channel, MessageSequence sequence,
                             std::span<const uint8_t> payload);
-        void EnqueueError(ConnectionId id, NetResult error);
+        void EnqueueError(uint32_t laneIndex, ConnectionId id, NetResult error);
 
-        void PushEvent(QueuedEvent &&event);
+        void PushEvent(uint32_t laneIndex, QueuedEvent &&event);
         void PumpAll(uint32_t waitMs);
         void DrainEvents();
         void HandleOverflow();
@@ -295,13 +296,17 @@ namespace sky::net {
         // Buffer pool MUST outlive queued events and outbound commands.
         NetBufferPool bufferPool;
 
-        mutable std::mutex    queueMutex;
-        std::deque<QueuedEvent> eventQueue;
-        uint32_t              queueCapacity = 1;
-        std::unordered_map<ConnectionId, uint32_t, ConnectionIdHash> queuedPerConnection;
-        std::vector<ConnectionId> overflowConnections;
+        // Per-lane cache-line-isolated inbound event queues avoid cross-lane mutex contention.
+        struct alignas(64) LaneInboundQueue {
+            mutable std::mutex                                           mutex;
+            std::deque<QueuedEvent>                                      events;
+            std::unordered_map<ConnectionId, uint32_t, ConnectionIdHash> queuedPerConnection;
+            std::vector<ConnectionId>                                    overflowConnections;
+        };
+        std::vector<std::unique_ptr<LaneInboundQueue>> laneInbounds;
+        uint32_t                                       queueCapacity = 1;
 
-        struct LaneOutboundQueue {
+        struct alignas(64) LaneOutboundQueue {
             mutable std::mutex   mutex;
             std::deque<Outbound> commands;
         };

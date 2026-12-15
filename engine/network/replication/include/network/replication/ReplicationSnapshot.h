@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <span>
 #include <unordered_map>
 #include <unordered_set>
@@ -40,11 +41,50 @@ namespace sky::net {
         }
     };
 
+    // Immutable ref-counted byte buffer shared across GatherFrame, baselines, and pending snapshots (O(1) copy).
+    struct NetByteBlob {
+        std::shared_ptr<const std::vector<uint8_t>> data;
+
+        static NetByteBlob FromVector(std::vector<uint8_t> &&bytes)
+        {
+            if (bytes.empty()) {
+                return {};
+            }
+            return NetByteBlob{std::make_shared<const std::vector<uint8_t>>(std::move(bytes))};
+        }
+
+        bool   Empty() const noexcept { return !data || data->empty(); }
+        size_t Size() const noexcept { return data ? data->size() : 0u; }
+
+        std::span<const uint8_t> Span() const noexcept
+        {
+            return data ? std::span<const uint8_t>(*data) : std::span<const uint8_t>{};
+        }
+
+        void Clear() noexcept { data.reset(); }
+
+        bool operator==(const NetByteBlob &rhs) const noexcept
+        {
+            if (data == rhs.data) {
+                return true;
+            }
+            if (Empty() && rhs.Empty()) {
+                return true;
+            }
+            if (!data || !rhs.data) {
+                return false;
+            }
+            return *data == *rhs.data;
+        }
+
+        bool operator!=(const NetByteBlob &rhs) const noexcept { return !(*this == rhs); }
+    };
+
     // Encoded bytes for one record, cached per server and validated by revision.
     struct EncodedRecord {
-        uint32_t             revision = 0;
-        std::vector<uint8_t> full;
-        std::vector<std::vector<uint8_t>> fields;
+        uint32_t                 revision = 0;
+        NetByteBlob              full;
+        std::vector<NetByteBlob> fields;
     };
 
     // Per-server cache keyed by (entity,type) reusing one encode per tick; node-based storage keeps pointers stable.
@@ -68,7 +108,7 @@ namespace sky::net {
         {
             EncodedRecord &entry = entries[key];
             entry.revision = revision;
-            entry.full.clear();
+            entry.full.Clear();
             entry.fields.clear();
             return entry;
         }
@@ -83,20 +123,20 @@ namespace sky::net {
 
     // One record gathered once per server tick and shared across all connections.
     struct GatheredRecord {
-        RecordKey                                key{};
-        FieldMask                                dirty        = 0;
-        uint32_t                                 fieldCount   = 0;
-        uint32_t                                 revision     = 0;
-        const std::vector<uint8_t>              *cachedFull   = nullptr;
-        const std::vector<std::vector<uint8_t>> *cachedFields = nullptr;
-        std::vector<uint8_t>                     ownedFull;
-        std::vector<std::vector<uint8_t>>        ownedFields;
+        RecordKey                       key{};
+        FieldMask                       dirty        = 0;
+        uint32_t                        fieldCount   = 0;
+        uint32_t                        revision     = 0;
+        const NetByteBlob              *cachedFull   = nullptr;
+        const std::vector<NetByteBlob> *cachedFields = nullptr;
+        NetByteBlob                     ownedFull;
+        std::vector<NetByteBlob>        ownedFields;
 
-        const std::vector<uint8_t> &Full() const
+        const NetByteBlob &Full() const
         {
             return cachedFull != nullptr ? *cachedFull : ownedFull;
         }
-        const std::vector<std::vector<uint8_t>> &Fields() const
+        const std::vector<NetByteBlob> &Fields() const
         {
             return cachedFields != nullptr ? *cachedFields : ownedFields;
         }
@@ -112,12 +152,12 @@ namespace sky::net {
     class SnapshotCodec {
     public:
         struct PendingRecord {
-            RecordKey                         key{};
-            uint32_t                          fieldCount = 0;
-            FieldMask                         mask       = 0;
-            uint32_t                          revision   = 0;
-            std::vector<uint8_t>              full;
-            std::vector<std::vector<uint8_t>> fields;
+            RecordKey                key{};
+            uint32_t                 fieldCount = 0;
+            FieldMask                mask       = 0;
+            uint32_t                 revision   = 0;
+            NetByteBlob              full;
+            std::vector<NetByteBlob> fields;
         };
 
         struct PendingSnapshot {
@@ -131,14 +171,14 @@ namespace sky::net {
             uint32_t         ticksSinceAck = 0;
             bool             hasBaseline   = false;
             // Latest transmitted values (avoid redundant sends during RTT) and confirmed acked baseline.
-            std::unordered_map<RecordKey, std::vector<uint8_t>, RecordKeyHash>              baseline;
-            std::unordered_map<RecordKey, std::vector<std::vector<uint8_t>>, RecordKeyHash> fieldBaseline;
-            std::unordered_map<RecordKey, uint32_t, RecordKeyHash>                          baselineRevision;
-            std::unordered_map<RecordKey, std::vector<uint8_t>, RecordKeyHash>              ackedBaseline;
-            std::unordered_map<RecordKey, std::vector<std::vector<uint8_t>>, RecordKeyHash> ackedFieldBaseline;
-            std::unordered_map<RecordKey, uint32_t, RecordKeyHash>                          deferredTicks;
-            std::deque<PendingSnapshot>                                                     pendingSnapshots;
-            std::unordered_set<ReplicatedEntityId>                                          visibleEntities;
+            std::unordered_map<RecordKey, NetByteBlob, RecordKeyHash>              baseline;
+            std::unordered_map<RecordKey, std::vector<NetByteBlob>, RecordKeyHash> fieldBaseline;
+            std::unordered_map<RecordKey, uint32_t, RecordKeyHash>                 baselineRevision;
+            std::unordered_map<RecordKey, NetByteBlob, RecordKeyHash>              ackedBaseline;
+            std::unordered_map<RecordKey, std::vector<NetByteBlob>, RecordKeyHash> ackedFieldBaseline;
+            std::unordered_map<RecordKey, uint32_t, RecordKeyHash>                 deferredTicks;
+            std::deque<PendingSnapshot>                                            pendingSnapshots;
+            std::unordered_set<ReplicatedEntityId>                                 visibleEntities;
         };
 
         // Stage 1 (shared per tick): gather and encode all records once for reuse across connections.
@@ -181,6 +221,8 @@ namespace sky::net {
                                ReplicationTypeId &typeIdOut, std::span<const uint8_t> &payloadOut);
         static bool ParseAck(std::span<const uint8_t> data, SnapshotSequence &sequenceOut);
         static bool ParseAck(std::span<const uint8_t> data, SnapshotSequence &sequenceOut, uint32_t &ackBitfieldOut);
+
+        static bool IsCompressionAvailable();
     };
 
 } // namespace sky::net

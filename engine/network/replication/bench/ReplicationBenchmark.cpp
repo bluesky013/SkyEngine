@@ -6,13 +6,16 @@
 
 #include <network/replication/ReplicationSnapshot.h>
 
+#include <core/async/ThreadPool.h>
 #include <network/NetworkSession.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <span>
 #include <vector>
 
 using namespace sky::net;
@@ -305,13 +308,14 @@ int main()
     }
     std::printf("\n");
 
-    // --- 6. Multi-connection aggregate: per-conn, cached, and shared gather ---
+    // --- 6. Multi-connection aggregate: per-conn, cached, shared gather, and 4-thread parallel ---
     std::printf("[multi-connection] 1000 entities, all change, per tick\n");
-    std::printf("  %-12s %-16s %-16s %-18s %-10s\n", "connections", "no-cache ms/tick", "cache ms/tick",
-                "shared-gather ms", "speedup");
+    std::printf("  %-12s %-14s %-14s %-16s %-16s %-10s\n", "connections", "no-cache ms", "cache ms",
+                "shared-1T ms", "parallel-4T ms", "speedup");
     {
         constexpr uint32_t MC_ENTITIES = 1000;
-        for (uint32_t connectionCount : {4u, 16u, 64u}) {
+        sky::ThreadPool    pool(4);
+        for (uint32_t connectionCount : {4u, 16u, 64u, 128u}) {
             BenchSource server;
             for (ReplicatedEntityId i = 1; i <= MC_ENTITIES; ++i) {
                 server.Add(i, PAYLOAD_SIZE);
@@ -325,14 +329,27 @@ int main()
                 std::vector<SnapshotCodec::ConnectionState> states(connectionCount);
                 EncodedRecordCache cache;
                 TickSnapshotFrame  frame;
+                std::vector<std::vector<std::vector<uint8_t>>> perConnMessages(connectionCount);
                 std::vector<std::vector<uint8_t>> messages;
                 const double ms = TimeMs([&]() {
-                    for (uint32_t i = 0; i < 200; ++i) {
+                    for (uint32_t i = 0; i < 100; ++i) {
                         for (auto *record : server.records) {
                             record->state[0] = static_cast<uint8_t>(i);
                             ++record->revision;
                         }
-                        if (mode == 2) {
+                        if (mode == 3) {
+                            SnapshotCodec::GatherFrame(server, frame, &cache);
+                            const uint32_t batches = std::min<uint32_t>(4u, connectionCount);
+                            auto fut = pool.Parallel(batches, [&](uint32_t b, uint32_t total, sky::ThreadContext &) {
+                                const uint32_t begin = (connectionCount * b) / total;
+                                const uint32_t end   = (connectionCount * (b + 1u)) / total;
+                                for (uint32_t c = begin; c < end; ++c) {
+                                    SnapshotCodec::BuildStateMessagesFromFrame(frame, server, states[c], config, i + 1,
+                                                                               ConnectionId{c + 1, 1}, perConnMessages[c]);
+                                }
+                            });
+                            fut.wait();
+                        } else if (mode == 2) {
                             SnapshotCodec::GatherFrame(server, frame, &cache);
                             for (uint32_t c = 0; c < connectionCount; ++c) {
                                 SnapshotCodec::BuildStateMessagesFromFrame(frame, server, states[c], config, i + 1,
@@ -346,14 +363,15 @@ int main()
                         }
                     }
                 });
-                return ms / 200.0;
+                return ms / 100.0;
             };
 
             const double noCache      = run(0);
             const double withCache    = run(1);
             const double sharedGather = run(2);
-            std::printf("  %-12u %-16.3f %-16.3f %-18.3f %-10.2f\n", connectionCount, noCache, withCache,
-                        sharedGather, noCache / sharedGather);
+            const double parallel4T   = run(3);
+            std::printf("  %-12u %-14.3f %-14.3f %-16.3f %-16.3f %-10.2f\n", connectionCount, noCache, withCache,
+                        sharedGather, parallel4T, noCache / parallel4T);
         }
     }
     std::printf("\n");
@@ -378,6 +396,50 @@ int main()
         });
         std::printf("  issue %.0f/s, verify %.0f/s\n", TOKEN_ITERATIONS * 1000.0 / issueMs,
                     TOKEN_ITERATIONS * 1000.0 / verifyMs);
+    }
+    std::printf("\n");
+
+    // --- 8. LZ4 optional snapshot block compression ---
+    std::printf("[compression] 500 entities x 64B semi-repetitive state (LZ4 available=%s)\n",
+                SnapshotCodec::IsCompressionAvailable() ? "yes" : "no");
+    {
+        BenchSource source;
+        for (uint32_t e = 1; e <= 500; ++e) {
+            auto *rec = source.Add(e, 64);
+            std::memset(rec->state.data(), 0x2Au, rec->state.size());
+            std::memcpy(rec->state.data(), &e, sizeof(e));
+        }
+        ReplicationConfig rawCfg;
+        rawCfg.maxEntitiesPerSnapshot = 1000;
+        rawCfg.bandwidthBudgetBytes   = 1u << 20;
+        rawCfg.maxMessageBytes        = 65536;
+        rawCfg.enableCompression      = false;
+
+        ReplicationConfig compCfg = rawCfg;
+        compCfg.enableCompression         = true;
+        compCfg.compressionThresholdBytes = 256;
+
+        std::vector<std::vector<uint8_t>> rawMsgs;
+        std::vector<std::vector<uint8_t>> compMsgs;
+        SnapshotCodec::ConnectionState rawState;
+        SnapshotCodec::ConnectionState compState;
+        const double rawMs = TimeMs([&]() {
+            for (int i = 0; i < 200; ++i) {
+                rawState = {};
+                SnapshotCodec::BuildStateMessages(source, rawState, rawCfg, 1, ConnectionId{1, 1}, rawMsgs);
+            }
+        }) / 200.0;
+        const double compMs = TimeMs([&]() {
+            for (int i = 0; i < 200; ++i) {
+                compState = {};
+                SnapshotCodec::BuildStateMessages(source, compState, compCfg, 1, ConnectionId{2, 1}, compMsgs);
+            }
+        }) / 200.0;
+        size_t rawBytes = 0, compBytes = 0;
+        for (const auto &m : rawMsgs) rawBytes += m.size();
+        for (const auto &m : compMsgs) compBytes += m.size();
+        std::printf("  raw: %zu B (%.3f ms), compressed: %zu B (%.3f ms), ratio=%.2fx\n", rawBytes, rawMs, compBytes,
+                    compMs, compBytes > 0 ? static_cast<double>(rawBytes) / static_cast<double>(compBytes) : 1.0);
     }
 
     return 0;

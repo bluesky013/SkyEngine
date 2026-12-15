@@ -41,6 +41,9 @@ namespace sky::net {
         float    starvationBoostPerTick  = 0.25f;
         // Maximum in-flight snapshots tracked per connection for selective-ack baseline recovery.
         uint32_t pendingSnapshotWindow   = 64;
+        // Optional LZ4 block compression for snapshot bodies at or above compressionThresholdBytes.
+        bool     enableCompression         = false;
+        uint32_t compressionThresholdBytes = 256;
     };
 
 } // namespace sky::net

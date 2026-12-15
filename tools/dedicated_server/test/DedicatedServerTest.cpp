@@ -15,6 +15,8 @@
 #include <network/enet/EnetBackend.h>
 #include <network/replication/ReplicationHost.h>
 #include <network/world/ActorReplicationSource.h>
+#include <network/world/NetIdentityComponent.h>
+#include <network/world/NetworkRpcHost.h>
 #include <network/world/NetworkWorldHost.h>
 #ifdef SKY_DEDICATED_SERVER_GNS
 #include <network/gns/GnsBackend.h>
@@ -348,4 +350,127 @@ TEST(DedicatedServerTest, CustomBackendFactoryInjectsWebSocketTransport)
     client.Stop();
     clientBackend.Shutdown();
     ds.Stop();
+}
+
+TEST(DedicatedServerTest, DedicatedServerWebSocketWorkersMetricsAndSeamlessActorHandover)
+{
+    ResumeKeyRing sharedRing;
+    sharedRing.AddKey(1, ResumeKeyRing::DeriveKeyFromSeed(0x55AA55AA12345678ull), 0, true);
+
+    // Server B (destination) listens on WebSocket game port + TCP cluster port.
+    DedicatedServerConfig dstCfg;
+    dstCfg.gameBackend        = DedicatedGameBackend::WebSocket;
+    dstCfg.gameBindAddress    = "127.0.0.1:39742";
+    dstCfg.controlBindAddress = "";
+    dstCfg.clusterBindAddress = "127.0.0.1:39745";
+    dstCfg.workerThreads      = 2;
+    dstCfg.enableCompression  = true;
+    dstCfg.keyRing            = sharedRing;
+    DedicatedServerHost dstDs(dstCfg);
+    ASSERT_TRUE(dstDs.Start());
+    ASSERT_NE(dstDs.GetWorkerPool(), nullptr);
+    ASSERT_NE(dstDs.GetRpcHost(), nullptr);
+
+    // Server A (source) listens on WebSocket game port + HTTP control port and connects to Server B's cluster port.
+    DedicatedServerConfig srcCfg;
+    srcCfg.gameBackend        = DedicatedGameBackend::WebSocket;
+    srcCfg.gameBindAddress    = "127.0.0.1:39741";
+    srcCfg.controlBindAddress = "127.0.0.1:39749";
+    srcCfg.workerThreads      = 2;
+    srcCfg.enableCompression  = true;
+    srcCfg.keyRing            = sharedRing;
+    DedicatedServerHost srcDs(srcCfg);
+    ASSERT_TRUE(srcDs.Start());
+
+    const Uuid rotTypeId = TypeInfoObj<SimpleRotateComponent>::Get()->RtInfo()->registeredId;
+    srcDs.GetReplicationSource()->RegisterComponent(rotTypeId, ROTATE_REPL_TYPE);
+    dstDs.GetReplicationSource()->RegisterComponent(rotTypeId, ROTATE_REPL_TYPE);
+
+    // Connect Server A's cluster host to Server B.
+    bool clusterReady = false;
+    ConnectionId clusterConn = INVALID_CONNECTION_ID;
+    srcDs.GetClusterHost()->AddConnectObserver([&](ConnectionId id) {
+        clusterConn  = id;
+        clusterReady = true;
+    });
+    ASSERT_TRUE(IsValid(srcDs.GetClusterHost()->Connect(NetworkAddress::Parse("127.0.0.1:39745"))));
+
+    // Connect a WebSocket game client to Server A.
+    AsioWebSocketBackend cliBackend;
+    ASSERT_TRUE(cliBackend.Init());
+    NetworkHostConfig cliCfg;
+    cliCfg.role = NetworkRole::Client;
+    NetworkHost cliHost(cliCfg);
+    ASSERT_TRUE(cliHost.AttachBackend(NetworkRole::Client, &cliBackend));
+    ASSERT_TRUE(cliHost.Start());
+
+    SessionId initialSession = INVALID_SESSION_ID;
+    SessionId resumedSession = INVALID_SESSION_ID;
+    bool      redirected     = false;
+    cliHost.AddSessionObserver([&](ConnectionId, SessionId s) {
+        if (!IsValid(initialSession)) {
+            initialSession = s;
+        } else {
+            resumedSession = s;
+        }
+    });
+    cliHost.AddRedirectObserver([&](const NetworkAddress &target, SessionId, const ResumeToken &token) {
+        redirected = true;
+        cliHost.Connect(target, &token);
+    });
+    ASSERT_TRUE(IsValid(cliHost.Connect(NetworkAddress::Parse("127.0.0.1:39741"))));
+
+    const auto readyDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < readyDeadline && (!clusterReady || !IsValid(initialSession))) {
+        srcDs.Step(1.0 / 30.0);
+        dstDs.Step(1.0 / 30.0);
+        cliHost.Update();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    ASSERT_TRUE(clusterReady);
+    ASSERT_TRUE(IsValid(initialSession));
+
+    // Check Prometheus metrics include Phase 4 worker/pool/RPC gauges.
+    const std::string prom = srcDs.GetControlService()->FormatPrometheusMetrics();
+    EXPECT_NE(prom.find("sky_net_worker_threads 2"), std::string::npos);
+    EXPECT_NE(prom.find("sky_net_rpc_sent_total "), std::string::npos);
+    EXPECT_NE(prom.find("sky_net_pool_hits_total "), std::string::npos);
+
+    // Spawn an owned authoritative actor on Server A and hand it over to Server B seamlessly.
+    const Uuid heroId = Uuid::CreateWithSeed(991122);
+    Actor     *heroA  = srcDs.GetWorld()->CreateActor(heroId);
+    auto      *rotA   = heroA->AddComponent<SimpleRotateComponent>();
+    rotA->SetSpeed(19.5f);
+    auto *identA = heroA->AddComponent<NetIdentityComponent>();
+    identA->SetNetRole(NetAuthorityRole::Authority);
+    identA->SetOwnerSession(initialSession);
+    identA->SetArchetypeTag(88u);
+
+    ASSERT_TRUE(srcDs.HandoverActorToPeer(clusterConn, NetworkAddress::Parse("127.0.0.1:39742"), heroId));
+
+    const auto handoverDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+    while (std::chrono::steady_clock::now() < handoverDeadline &&
+           (dstDs.GetWorld()->GetActorByUuid(heroId) == nullptr ||
+            srcDs.GetWorld()->GetActorByUuid(heroId) != nullptr || !IsValid(resumedSession))) {
+        srcDs.Step(1.0 / 30.0);
+        dstDs.Step(1.0 / 30.0);
+        cliHost.Update();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+
+    EXPECT_TRUE(redirected);
+    EXPECT_EQ(resumedSession, initialSession);
+    EXPECT_EQ(srcDs.GetWorld()->GetActorByUuid(heroId), nullptr);
+    Actor *heroB = dstDs.GetWorld()->GetActorByUuid(heroId);
+    ASSERT_NE(heroB, nullptr);
+    ASSERT_NE(heroB->GetComponent<SimpleRotateComponent>(), nullptr);
+    EXPECT_FLOAT_EQ(heroB->GetComponent<SimpleRotateComponent>()->GetSpeed(), 19.5f);
+    ASSERT_NE(heroB->GetComponent<NetIdentityComponent>(), nullptr);
+    EXPECT_EQ(heroB->GetComponent<NetIdentityComponent>()->GetOwnerSession(), initialSession);
+    EXPECT_EQ(heroB->GetComponent<NetIdentityComponent>()->GetArchetypeTag(), 88u);
+
+    cliHost.Stop();
+    cliBackend.Shutdown();
+    srcDs.Stop();
+    dstDs.Stop();
 }

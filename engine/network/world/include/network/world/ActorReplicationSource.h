@@ -12,6 +12,8 @@
 
 #include <functional>
 #include <span>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -59,10 +61,14 @@ namespace sky::net {
         QuantizedFieldSpec       quantize;
     };
 
+    using OnRepCallback = std::function<void(ReplicatedEntityId entity, const Uuid &componentTypeId,
+                                             std::string_view fieldName)>;
+
     // A component type and its replicated members (from REPLICATED reflection flags).
     struct ActorReplicationType {
         Uuid                          componentTypeId;
-        ReplicationTypeId             type = 0;
+        ReplicationTypeId             type      = 0;
+        bool                          isDynamic = false;
         std::vector<ReplicatedMember> members;
 
         // Per-iteration bucket of live components of this type (dense, deterministic order).
@@ -76,6 +82,7 @@ namespace sky::net {
         ComponentBase              *component = nullptr;
         ReplicatedEntityId          entity    = 0;
         uint32_t                    revision  = 0;
+        const OnRepCallback        *onRep     = nullptr;
 
         ReplicatedEntityId Entity() const override
         {
@@ -86,16 +93,17 @@ namespace sky::net {
             return type != nullptr ? type->type : 0;
         }
 
-        void     Encode(std::vector<uint8_t> &out) const override;
-        uint32_t Revision() const override { return revision; }
-        void     Apply(std::span<const uint8_t> data) override;
+        void      Encode(std::vector<uint8_t> &out) const override;
+        FieldMask DirtyMask() const override;
+        uint32_t  Revision() const override;
+        void      Apply(std::span<const uint8_t> data) override;
 
-        uint32_t FieldCount() const override
-        {
-            return type != nullptr ? static_cast<uint32_t>(type->members.size()) : 0u;
-        }
-        void EncodeField(uint32_t index, std::vector<uint8_t> &out) const override;
-        void ApplyField(uint32_t index, std::span<const uint8_t> data) override;
+        uint32_t FieldCount() const override;
+        void     EncodeField(uint32_t index, std::vector<uint8_t> &out) const override;
+        void     ApplyField(uint32_t index, std::span<const uint8_t> data) override;
+
+    private:
+        mutable std::vector<uint8_t> fieldScratch;
     };
 
     // Reflection-driven replication source over World Actors/Components with O(1) entity lookup.
@@ -105,8 +113,13 @@ namespace sky::net {
         ~ActorReplicationSource() override;
 
         void RegisterComponent(const Uuid &componentTypeId, ReplicationTypeId replicationTypeId);
+        // Registers DynamicReplicatedComponent for field-level dynamic property-bag delta replication.
+        void RegisterDynamicComponent(ReplicationTypeId replicationTypeId);
         // Configures compact quantized serialization for a specific reflected replicated field.
         bool SetFieldQuantization(ReplicationTypeId replicationTypeId, const QuantizedFieldSpec &spec);
+
+        // Fires inside ReplicationApplyScope whenever a replicated field or dynamic slot is applied on a client.
+        void SetOnRepCallback(OnRepCallback cb) { onRepCallback = std::move(cb); }
 
         // Enables monotonic revision tracking so unchanged components skip reflection encoding.
         void     EnableRevisionTracking(bool enabled);
@@ -116,6 +129,10 @@ namespace sky::net {
         // Updates an attached spatial interest index from TransformComponent world translations.
         void SetSpatialIndex(ISpatialInterestIndex *index) { spatialIndex = index; }
         void SyncSpatialPositions();
+
+        // Captures/restores all registered replicated components of one Actor for seamless zone handover.
+        bool CaptureActorState(const Uuid &actorUuid, std::vector<uint8_t> &out) const;
+        bool RestoreActorState(const Uuid &actorUuid, std::span<const uint8_t> data);
 
         void                ForEachRecord(const std::function<void(IReplicationRecord &)> &fn) override;
         IReplicationRecord *CreateReplica(ReplicatedEntityId entity, ReplicationTypeId type) override;
@@ -132,12 +149,16 @@ namespace sky::net {
     private:
         ActorReplicationType *FindType(ReplicationTypeId type);
         Actor                *FindActor(ReplicatedEntityId entity) const;
+        void                  InsertSortedActor(Actor *actor);
+        void                  RemoveSortedActor(Actor *actor);
 
         World                                          &world;
         std::unordered_map<ReplicatedEntityId, Actor *> actorIndex;
+        std::vector<Actor *>                            sortedActors;
         std::unordered_map<ReplicatedEntityId, uint32_t> actorRevisions;
         bool                                            revisionTracking = false;
         ISpatialInterestIndex                          *spatialIndex     = nullptr;
+        OnRepCallback                                   onRepCallback;
         std::vector<ActorReplicationType>               types;
         std::unordered_map<ReplicationTypeId, size_t>   typeIndex;
         std::unordered_map<Uuid, size_t>                componentTypeLookup;

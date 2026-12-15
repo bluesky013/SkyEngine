@@ -9,6 +9,8 @@
 #include <editor/core/extension/EditorExtensionHost.h>
 #include <editor/core/extension/EditorExtensionRegistry.h>
 #include <framework/serialization/SerializationContext.h>
+#include <framework/world/World.h>
+#include <network/world/NetworkRpcHost.h>
 
 #include "LoopbackBackend.h"
 #include "LoopbackHarness.h"
@@ -151,4 +153,59 @@ TEST(NetworkEditorTest, SharedModelExtensionOwnsLifetimeAndDestructorUnregisters
     // Destructor must clean up all registered actions automatically.
     EXPECT_EQ(actions->Find(ACTION_TOGGLE_DIAGNOSTICS), nullptr);
     EXPECT_EQ(actions->Find(ACTION_RESET_DIAGNOSTICS), nullptr);
+}
+
+TEST(NetworkEditorTest, DiagnosticsModelSamplesRpcStatsLaneDepthAndTimeSeries)
+{
+    LoopbackBackend serverBackend;
+    LoopbackBackend clientBackend;
+    ASSERT_TRUE(serverBackend.Init());
+    ASSERT_TRUE(clientBackend.Init());
+
+    NetworkHost server(ServerHostConfig());
+    server.SetServer(true);
+    ASSERT_TRUE(server.AttachBackend(NetworkRole::Server, &serverBackend));
+    ASSERT_NE(server.Listen(NetworkAddress::Parse("127.0.0.1:42009")), nullptr);
+    ASSERT_TRUE(server.Start());
+
+    NetworkHost client(ClientHostConfig());
+    ASSERT_TRUE(client.AttachBackend(NetworkRole::Client, &clientBackend));
+    ASSERT_TRUE(client.Start());
+
+    std::unique_ptr<World> srvWorld(World::CreateWorld());
+    std::unique_ptr<World> cliWorld(World::CreateWorld());
+    NetworkRpcHost         srvRpc(server, *srvWorld);
+    srvRpc.SetServer(true);
+    NetworkRpcHost         cliRpc(client, *cliWorld);
+    cliRpc.SetServer(false);
+    srvRpc.RegisterHandler("Diag.Ping", RpcKind::Server, false, [](const RpcContext &, std::span<const uint8_t>) {});
+
+    ASSERT_TRUE(IsValid(client.Connect(NetworkAddress::Parse("127.0.0.1:42009"))));
+    for (int i = 0; i < 4; ++i) {
+        server.Update();
+        client.Update();
+    }
+    const std::vector<uint8_t> body{0x01};
+    ASSERT_EQ(cliRpc.CallServerRpc(1u, "Diag.Ping", body), NetResult::Ok);
+    for (int i = 0; i < 4; ++i) {
+        server.Update();
+        client.Update();
+    }
+
+    NetworkDiagnosticsModel model;
+    model.SampleFrom(server, 0.1, 1.25, 10, nullptr, &srvRpc);
+    model.SampleFrom(server, 0.1, 1.75, 10, nullptr, &srvRpc);
+
+    EXPECT_EQ(model.Latest().rpcReceived, 1u);
+    EXPECT_EQ(model.Latest().rpcRejected, 0u);
+    const auto rttSeries  = model.GetRttSeries();
+    const auto replSeries = model.GetReplTickMsSeries();
+    ASSERT_EQ(rttSeries.size(), 2u);
+    ASSERT_EQ(replSeries.size(), 2u);
+    EXPECT_DOUBLE_EQ(replSeries[0], 1.25);
+    EXPECT_DOUBLE_EQ(replSeries[1], 1.75);
+    EXPECT_NE(model.FormatSummaryText().find("RPC=0/1(rej=0)"), std::string::npos);
+
+    client.Stop();
+    server.Stop();
 }

@@ -169,7 +169,23 @@ namespace sky::net {
             << "# TYPE sky_repl_tick_duration_ms gauge\n"
             << "sky_repl_tick_duration_ms " << appMetrics.tickDurationMs << "\n"
             << "# TYPE sky_repl_entities gauge\n"
-            << "sky_repl_entities " << appMetrics.replicatedEntities << "\n";
+            << "sky_repl_entities " << appMetrics.replicatedEntities << "\n"
+            << "# TYPE sky_net_pool_hits_total counter\n"
+            << "sky_net_pool_hits_total " << stats.poolHits << "\n"
+            << "# TYPE sky_net_pool_misses_total counter\n"
+            << "sky_net_pool_misses_total " << stats.poolMisses << "\n"
+            << "# TYPE sky_net_io_lanes gauge\n"
+            << "sky_net_io_lanes " << stats.laneCount << "\n"
+            << "# TYPE sky_net_worker_threads gauge\n"
+            << "sky_net_worker_threads " << appMetrics.workerThreads << "\n"
+            << "# TYPE sky_net_max_lane_queue_depth gauge\n"
+            << "sky_net_max_lane_queue_depth " << appMetrics.maxLaneQueueDepth << "\n"
+            << "# TYPE sky_net_rpc_sent_total counter\n"
+            << "sky_net_rpc_sent_total " << appMetrics.rpcSent << "\n"
+            << "# TYPE sky_net_rpc_received_total counter\n"
+            << "sky_net_rpc_received_total " << appMetrics.rpcReceived << "\n"
+            << "# TYPE sky_net_rpc_rejected_total counter\n"
+            << "sky_net_rpc_rejected_total " << appMetrics.rpcRejected << "\n";
         return oss.str();
     }
 

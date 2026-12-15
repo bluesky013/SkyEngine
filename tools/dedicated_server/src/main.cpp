@@ -49,10 +49,20 @@ int main(int argc, char **argv)
                 config.gameBackend = sky::net::DedicatedGameBackend::Gns;
             } else if (std::strcmp(name, "enet") == 0) {
                 config.gameBackend = sky::net::DedicatedGameBackend::Enet;
+            } else if (std::strcmp(name, "ws") == 0) {
+                config.gameBackend = sky::net::DedicatedGameBackend::WebSocket;
             } else {
-                std::fprintf(stderr, "Unknown --backend '%s' (expected 'enet' or 'gns')\n", name);
+                std::fprintf(stderr, "Unknown --backend '%s' (expected 'enet', 'gns', or 'ws')\n", name);
                 return 2;
             }
+        } else if (std::strcmp(argv[i], "--cluster-bind") == 0 && i + 1 < argc) {
+            config.clusterBindAddress = argv[++i];
+        } else if (std::strcmp(argv[i], "--workers") == 0 && i + 1 < argc) {
+            config.workerThreads = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (std::strcmp(argv[i], "--lanes") == 0 && i + 1 < argc) {
+            config.ioLaneCount = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (std::strcmp(argv[i], "--compress") == 0) {
+            config.enableCompression = true;
         } else if (std::strcmp(argv[i], "--require-encryption") == 0) {
             config.requireEncryption = true;
         } else if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {

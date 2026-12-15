@@ -32,6 +32,7 @@ namespace sky::net {
 
         struct LaneWorker {
             asio::io_context         io;
+            asio::steady_timer       pollTimer{io};
             std::mutex               eventMutex;
             std::deque<PendingEvent> events;
             std::atomic<bool>        wakeupPending{false};
@@ -519,7 +520,7 @@ namespace sky::net {
             hasQueued = !worker.events.empty();
         }
         const bool woke = worker.wakeupPending.exchange(false);
-        asio_detail::RunIoWithTimeoutNoThrow(worker.io, (waitMs == 0 || woke || hasQueued) ? 0u : waitMs);
+        asio_detail::RunIoWithTimeoutNoThrow(worker.io, worker.pollTimer, (waitMs == 0 || woke || hasQueued) ? 0u : waitMs);
 
         std::deque<Impl::PendingEvent> local;
         {

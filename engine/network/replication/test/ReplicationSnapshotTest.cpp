@@ -2,7 +2,9 @@
 // Created on 2026/09/25.
 //
 
+#include <network/replication/NetBitStream.h>
 #include <network/replication/NetQuantize.h>
+#include <network/replication/NetworkReplay.h>
 #include <network/replication/ReplicationSnapshot.h>
 #include <network/replication/ReplicationTick.h>
 #include <network/replication/SpatialInterest.h>
@@ -1000,4 +1002,233 @@ TEST(SpatialInterestTest, NonFiniteAndHugeRadiusQueriesStayFastAndSafe)
     grid.Query(hugeViewer, prev, visible);
     EXPECT_EQ(visible.size(), 1u);
     EXPECT_EQ(visible.count(1), 1u);
+}
+
+TEST(ReplicationSnapshotTest, SharedBlobPointerIdentityAcrossConnectionsAndPendingWindow)
+{
+    struct BlobRecord : public IReplicationRecord {
+        ReplicatedEntityId   entity = 1;
+        uint32_t             rev    = 1;
+        std::vector<uint8_t> data   = {0x10, 0x20, 0x30, 0x40};
+
+        ReplicatedEntityId Entity() const override { return entity; }
+        ReplicationTypeId  Type() const override { return 77; }
+        void               Encode(std::vector<uint8_t> &out) const override { out = data; }
+        FieldMask          DirtyMask() const override { return 0; }
+        uint32_t           Revision() const override { return rev; }
+        void               Apply(std::span<const uint8_t> in) override { data.assign(in.begin(), in.end()); }
+    };
+    struct BlobSource : public IReplicationSource {
+        BlobRecord rec;
+        void ForEachRecord(const std::function<void(IReplicationRecord &)> &fn) override { fn(rec); }
+        IReplicationRecord *CreateReplica(ReplicatedEntityId, ReplicationTypeId) override { return &rec; }
+        bool                DestroyReplica(ReplicatedEntityId, ReplicationTypeId) override { return true; }
+        IReplicationRecord *FindReplica(ReplicatedEntityId, ReplicationTypeId) override { return &rec; }
+    };
+
+    BlobSource         source;
+    EncodedRecordCache cache;
+    TickSnapshotFrame  frame;
+    SnapshotCodec::GatherFrame(source, frame, &cache);
+    ASSERT_EQ(frame.records.size(), 1u);
+
+    ReplicationConfig              cfg;
+    SnapshotCodec::ConnectionState stateA;
+    SnapshotCodec::ConnectionState stateB;
+    std::vector<std::vector<uint8_t>> msgsA;
+    std::vector<std::vector<uint8_t>> msgsB;
+    SnapshotCodec::BuildStateMessagesFromFrame(frame, source, stateA, cfg, 1, ConnectionId{1, 1}, msgsA);
+    SnapshotCodec::BuildStateMessagesFromFrame(frame, source, stateB, cfg, 1, ConnectionId{2, 1}, msgsB);
+
+    const RecordKey key{1, 77};
+    ASSERT_EQ(stateA.baseline.count(key), 1u);
+    ASSERT_EQ(stateB.baseline.count(key), 1u);
+    ASSERT_FALSE(stateA.pendingSnapshots.empty());
+    ASSERT_FALSE(stateA.pendingSnapshots.back().records.empty());
+
+    // Both connections and the pending window share the exact same immutable NetByteBlob allocation.
+    const auto *ptrFrame = frame.records[0].Full().data.get();
+    ASSERT_NE(ptrFrame, nullptr);
+    EXPECT_EQ(stateA.baseline[key].data.get(), ptrFrame);
+    EXPECT_EQ(stateB.baseline[key].data.get(), ptrFrame);
+    EXPECT_EQ(stateA.pendingSnapshots.back().records[0].full.data.get(), ptrFrame);
+
+    // Mutating the record allocates a new immutable blob without disturbing old baselines.
+    source.rec.data[0] = 0x99;
+    source.rec.rev     = 2;
+    SnapshotCodec::GatherFrame(source, frame, &cache);
+    EXPECT_NE(frame.records[0].Full().data.get(), ptrFrame);
+    EXPECT_EQ(stateA.baseline[key].Span()[0], 0x10u);
+    EXPECT_EQ(frame.records[0].Full().Span()[0], 0x99u);
+}
+
+TEST(ReplicationSnapshotTest, Lz4CompressionShrinksRepetitiveSnapshotsAndRejectsCorruptStreams)
+{
+    MockSource server;
+    for (ReplicatedEntityId e = 1; e <= 32; ++e) {
+        std::vector<uint8_t> payload(64, 0x3Cu);
+        payload[0] = static_cast<uint8_t>(e);
+        server.Add(e, 100, std::move(payload));
+    }
+
+    ReplicationConfig rawCfg;
+    rawCfg.maxMessageBytes   = 8192;
+    rawCfg.bandwidthBudgetBytes = 8192;
+    rawCfg.enableCompression = false;
+    SnapshotCodec::ConnectionState rawState;
+    std::vector<std::vector<uint8_t>> rawMsgs;
+    SnapshotCodec::BuildStateMessages(server, rawState, rawCfg, 1, ConnectionId{1, 1}, rawMsgs);
+    ASSERT_EQ(rawMsgs.size(), 1u);
+
+    ReplicationConfig compCfg = rawCfg;
+    compCfg.enableCompression         = true;
+    compCfg.compressionThresholdBytes = 128;
+    SnapshotCodec::ConnectionState compState;
+    std::vector<std::vector<uint8_t>> compMsgs;
+    SnapshotCodec::BuildStateMessages(server, compState, compCfg, 1, ConnectionId{2, 1}, compMsgs);
+    ASSERT_EQ(compMsgs.size(), 1u);
+
+    if (SnapshotCodec::IsCompressionAvailable()) {
+        EXPECT_LT(compMsgs[0].size(), rawMsgs[0].size());
+        EXPECT_NE((compMsgs[0][1] & 0x02u), 0u);
+    }
+
+    // ParseState + ApplyState transparently decompresses and restores every record.
+    SnapshotSequence parsedSeq  = 0;
+    SnapshotSequence parsedBase = 0;
+    bool             parsedFull = false;
+    ASSERT_TRUE(SnapshotCodec::ParseState(compMsgs[0], parsedSeq, parsedBase, parsedFull));
+    EXPECT_EQ(parsedSeq, 1u);
+    EXPECT_TRUE(parsedFull);
+
+    MockSource client;
+    SnapshotSequence appliedSeq = 0;
+    ASSERT_TRUE(SnapshotCodec::ApplyState(client, compMsgs[0], appliedSeq));
+    EXPECT_EQ(appliedSeq, 1u);
+    ASSERT_EQ(client.records.size(), 32u);
+    EXPECT_EQ(static_cast<MockRecord *>(client.FindReplica(17, 100))->state[0], 17u);
+    EXPECT_EQ(static_cast<MockRecord *>(client.FindReplica(17, 100))->state[63], 0x3Cu);
+
+    // Reject unknown flag bits.
+    auto badFlags = compMsgs[0];
+    badFlags[1] |= 0x04u;
+    EXPECT_FALSE(SnapshotCodec::ParseState(badFlags, parsedSeq, parsedBase, parsedFull));
+    EXPECT_FALSE(SnapshotCodec::ApplyState(client, badFlags, appliedSeq));
+
+    if (SnapshotCodec::IsCompressionAvailable()) {
+        // Reject zip-bomb rawSize > 1MB and corrupted LZ4 stream.
+        auto zipBomb = compMsgs[0];
+        zipBomb[12] = 0xFF;
+        zipBomb[13] = 0xFF;
+        zipBomb[14] = 0xFF;
+        zipBomb[15] = 0x7F;
+        EXPECT_FALSE(SnapshotCodec::ApplyState(client, zipBomb, appliedSeq));
+
+        // Truncated LZ4 stream must fail decompression cleanly.
+        auto corrupt = compMsgs[0];
+        ASSERT_GT(corrupt.size(), 20u);
+        corrupt.resize(20u);
+        EXPECT_FALSE(SnapshotCodec::ApplyState(client, corrupt, appliedSeq));
+    }
+}
+
+TEST(NetBitStreamTest, PacksAndUnpacksArbitraryBitWidthsSafely)
+{
+    std::vector<uint8_t> bytes;
+    {
+        NetBitWriter writer(bytes);
+        writer.WriteBool(true);
+        writer.WriteBool(false);
+        writer.WriteBits(0x15u, 5);
+        writer.WriteRangedInt(-12, -50, 50);
+        writer.WriteQuantizedFloat(1.25f, -10.0f, 10.0f, 12);
+        writer.WriteQuantizedFloat(std::numeric_limits<float>::quiet_NaN(), -10.0f, 10.0f, 10);
+        writer.WriteQuantizedFloat(std::numeric_limits<float>::infinity(), -10.0f, 10.0f, 10);
+        writer.Flush();
+        EXPECT_EQ(writer.BitSize(), 1u + 1u + 5u + 7u + 12u + 10u + 10u);
+        EXPECT_EQ(bytes.size(), 6u);
+    }
+
+    NetBitReader reader(bytes);
+    bool     b0   = false;
+    bool     b1   = true;
+    uint64_t raw5 = 0;
+    int32_t  ri   = 0;
+    float    qf   = 0.0f;
+    float    nanQ = 1.0f;
+    float    infQ = 0.0f;
+    ASSERT_TRUE(reader.ReadBool(b0));
+    ASSERT_TRUE(reader.ReadBool(b1));
+    ASSERT_TRUE(reader.ReadBits(5, raw5));
+    ASSERT_TRUE(reader.ReadRangedInt(-50, 50, ri));
+    ASSERT_TRUE(reader.ReadQuantizedFloat(-10.0f, 10.0f, 12, qf));
+    ASSERT_TRUE(reader.ReadQuantizedFloat(-10.0f, 10.0f, 10, nanQ));
+    ASSERT_TRUE(reader.ReadQuantizedFloat(-10.0f, 10.0f, 10, infQ));
+    EXPECT_TRUE(b0);
+    EXPECT_FALSE(b1);
+    EXPECT_EQ(raw5, 0x15u);
+    EXPECT_EQ(ri, -12);
+    EXPECT_NEAR(qf, 1.25f, 0.01f);
+    EXPECT_FLOAT_EQ(nanQ, -10.0f);
+    EXPECT_FLOAT_EQ(infQ, 10.0f);
+
+    // Out-of-bounds read must fail without mutating output.
+    uint64_t untouched = 0xCAFEu;
+    EXPECT_FALSE(reader.ReadBits(8, untouched));
+    EXPECT_EQ(untouched, 0xCAFEu);
+    EXPECT_FALSE(reader.Ok());
+}
+
+TEST(NetworkReplayTest, RecorderAndPlayerReconstructTicksAndSeek)
+{
+    MockSource server;
+    auto      *rec = server.Add(10, 100, {1u, 2u, 3u});
+
+    ReplayRecorder recorder;
+    recorder.Begin(30);
+
+    std::vector<uint8_t> spawnMsg;
+    SnapshotCodec::BuildSpawn(10, 100, rec->state, spawnMsg);
+    ASSERT_TRUE(recorder.RecordEvent(1, spawnMsg));
+
+    ReplicationConfig              cfg;
+    SnapshotCodec::ConnectionState state;
+    for (uint32_t tick = 2; tick <= 4; ++tick) {
+        rec->state[0] = static_cast<uint8_t>(tick * 10u);
+        std::vector<uint8_t> snap;
+        SnapshotCodec::BuildState(server, state, cfg, tick, snap);
+        ASSERT_FALSE(snap.empty());
+        ASSERT_TRUE(recorder.RecordSnapshot(tick, snap));
+    }
+
+    std::vector<uint8_t> despawnMsg;
+    SnapshotCodec::BuildDespawn(10, 100, despawnMsg);
+    ASSERT_TRUE(recorder.RecordEvent(5, despawnMsg));
+
+    std::vector<uint8_t> stream;
+    recorder.Finalize(stream);
+    ASSERT_GT(stream.size(), 14u);
+
+    ReplayPlayer player;
+    ASSERT_TRUE(player.Load(stream));
+    EXPECT_EQ(player.TickRateHz(), 30u);
+    EXPECT_EQ(player.FrameCount(), 5u);
+    EXPECT_EQ(player.MaxTick(), 5u);
+
+    // Seek to tick 3 -> entity 10 exists with state[0] == 30.
+    MockSource replayWorld;
+    EXPECT_EQ(player.SeekToTick(3, replayWorld), 3u);
+    auto *got = static_cast<MockRecord *>(replayWorld.FindReplica(10, 100));
+    ASSERT_NE(got, nullptr);
+    EXPECT_EQ(got->state[0], 30u);
+
+    // Step 2 more ticks -> tick 4 updates to 40, tick 5 despawns entity 10.
+    EXPECT_EQ(player.Step(2.0 / 30.0, replayWorld), 2u);
+    EXPECT_EQ(replayWorld.FindReplica(10, 100), nullptr);
+    EXPECT_TRUE(player.IsFinished());
+
+    // Corrupted magic and invalid enum record kind must be rejected.
+    auto badMagic = stream;
+    badMagic[0] ^= 0xFFu;
+    EXPECT_FALSE(player.Load(badMagic));
 }

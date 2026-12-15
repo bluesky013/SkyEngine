@@ -4,7 +4,10 @@
 
 #include <network/replication/ReplicationHost.h>
 
+#include <core/async/ThreadPool.h>
 #include <core/logger/Logger.h>
+
+#include <algorithm>
 
 namespace sky::net {
 
@@ -40,6 +43,23 @@ namespace sky::net {
         return result;
     }
 
+    std::vector<ConnectionId> ReplicationHost::GetConnectionsViewing(ReplicatedEntityId entity) const
+    {
+        std::vector<ConnectionId> result;
+        result.reserve(connections.size());
+        for (const auto &entry : connections) {
+            const ConnectionId id = entry.first;
+            const bool hasFilter  = (spatialIndex != nullptr && viewers.find(id) != viewers.end());
+            if (!hasFilter || entry.second.visibleEntities.find(entity) != entry.second.visibleEntities.end()) {
+                result.push_back(id);
+            }
+        }
+        std::sort(result.begin(), result.end(), [](const ConnectionId &a, const ConnectionId &b) {
+            return a.index != b.index ? a.index < b.index : a.generation < b.generation;
+        });
+        return result;
+    }
+
     void ReplicationHost::Update(double deltaSeconds)
     {
         if (!server) {
@@ -64,30 +84,86 @@ namespace sky::net {
             // Stage 1: single shared gather + encode for all connections on this tick.
             SnapshotCodec::GatherFrame(source, sharedFrame, &encodeCache);
 
-            for (auto &entry : connections) {
-                ReplicationConfig effectiveConfig = config;
-                const uint32_t maxUserPayload = host.GetMaxUserPayload(entry.first);
-                if (maxUserPayload > 0 && effectiveConfig.maxMessageBytes > maxUserPayload) {
-                    effectiveConfig.maxMessageBytes = maxUserPayload;
-                }
-
+            auto buildForConnection = [&](ConnectionId connId, SnapshotCodec::ConnectionState &connState,
+                                          const ReplicationConfig &effectiveConfig, const ViewerInterest *viewer,
+                                          std::vector<std::vector<uint8_t>> &messages) {
                 const std::unordered_set<ReplicatedEntityId> *visibleFilter = nullptr;
                 std::unordered_set<ReplicatedEntityId>        nextVisible;
-                if (spatialIndex != nullptr) {
+                if (spatialIndex != nullptr && viewer != nullptr) {
+                    spatialIndex->Query(*viewer, connState.visibleEntities, nextVisible);
+                    connState.visibleEntities = std::move(nextVisible);
+                    visibleFilter             = &connState.visibleEntities;
+                }
+                const SnapshotSequence firstSequence = connState.lastSent + 1;
+                SnapshotCodec::BuildStateMessagesFromFrame(sharedFrame, source, connState, effectiveConfig,
+                                                           firstSequence, connId, messages, visibleFilter);
+            };
+
+            if (workerPool != nullptr && connections.size() >= parallelThreshold && workerPool->GetThreadCount() > 1u) {
+                struct ConnWork {
+                    ConnectionId                       id;
+                    SnapshotCodec::ConnectionState    *state  = nullptr;
+                    const ViewerInterest              *viewer = nullptr;
+                    ReplicationConfig                  effectiveConfig;
+                    std::vector<std::vector<uint8_t>>  messages;
+                };
+                std::vector<ConnWork> work;
+                work.reserve(connections.size());
+                for (auto &entry : connections) {
+                    ConnWork item;
+                    item.id              = entry.first;
+                    item.state           = &entry.second;
+                    item.effectiveConfig = config;
+                    const uint32_t maxUserPayload = host.GetMaxUserPayload(entry.first);
+                    if (maxUserPayload > 0 && item.effectiveConfig.maxMessageBytes > maxUserPayload) {
+                        item.effectiveConfig.maxMessageBytes = maxUserPayload;
+                    }
                     const auto viewerIt = viewers.find(entry.first);
                     if (viewerIt != viewers.end()) {
-                        spatialIndex->Query(viewerIt->second, entry.second.visibleEntities, nextVisible);
-                        entry.second.visibleEntities = nextVisible;
-                        visibleFilter = &entry.second.visibleEntities;
+                        item.viewer = &viewerIt->second;
+                    }
+                    work.push_back(std::move(item));
+                }
+                std::sort(work.begin(), work.end(), [](const ConnWork &a, const ConnWork &b) {
+                    return a.id.index != b.id.index ? a.id.index < b.id.index : a.id.generation < b.id.generation;
+                });
+
+                const uint32_t batchCount = std::min<uint32_t>(workerPool->GetThreadCount(),
+                                                               static_cast<uint32_t>(work.size()));
+                auto done = workerPool->Parallel(batchCount, [&](uint32_t batchIdx, uint32_t totalBatches,
+                                                                 sky::ThreadContext &) {
+                    const size_t total = work.size();
+                    const size_t begin = (total * batchIdx) / totalBatches;
+                    const size_t end   = (total * (batchIdx + 1u)) / totalBatches;
+                    for (size_t idx = begin; idx < end; ++idx) {
+                        auto &item = work[idx];
+                        buildForConnection(item.id, *item.state, item.effectiveConfig, item.viewer, item.messages);
+                    }
+                });
+                done.wait();
+
+                for (const auto &item : work) {
+                    for (const auto &message : item.messages) {
+                        host.Send(item.id, REPLICATION_STATE_CHANNEL, message, DeliveryMode::UnreliableSequenced);
                     }
                 }
-
-                std::vector<std::vector<uint8_t>> messages;
-                const SnapshotSequence firstSequence = entry.second.lastSent + 1;
-                SnapshotCodec::BuildStateMessagesFromFrame(sharedFrame, source, entry.second, effectiveConfig,
-                                                           firstSequence, entry.first, messages, visibleFilter);
-                for (const auto &message : messages) {
-                    host.Send(entry.first, REPLICATION_STATE_CHANNEL, message, DeliveryMode::UnreliableSequenced);
+            } else {
+                for (auto &entry : connections) {
+                    ReplicationConfig effectiveConfig = config;
+                    const uint32_t maxUserPayload = host.GetMaxUserPayload(entry.first);
+                    if (maxUserPayload > 0 && effectiveConfig.maxMessageBytes > maxUserPayload) {
+                        effectiveConfig.maxMessageBytes = maxUserPayload;
+                    }
+                    const ViewerInterest *viewer = nullptr;
+                    const auto viewerIt = viewers.find(entry.first);
+                    if (viewerIt != viewers.end()) {
+                        viewer = &viewerIt->second;
+                    }
+                    std::vector<std::vector<uint8_t>> messages;
+                    buildForConnection(entry.first, entry.second, effectiveConfig, viewer, messages);
+                    for (const auto &message : messages) {
+                        host.Send(entry.first, REPLICATION_STATE_CHANNEL, message, DeliveryMode::UnreliableSequenced);
+                    }
                 }
             }
         }

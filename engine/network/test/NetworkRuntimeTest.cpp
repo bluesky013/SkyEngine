@@ -442,3 +442,29 @@ TEST(NetworkRuntimeTest, OwnedThreadMarshalsListenConnectAndReconnectOntoIoThrea
     EXPECT_EQ(backend.listenThread, backend.pumpThread);
     EXPECT_EQ(backend.connectThread, backend.pumpThread);
 }
+
+TEST(NetworkRuntimeTest, ShardedBufferPoolRecyclesConcurrentlyAcrossLanes)
+{
+    NetBufferPool            pool(32);
+    std::vector<std::thread> workers;
+    workers.reserve(4);
+    for (uint32_t lane = 0; lane < 4u; ++lane) {
+        workers.emplace_back([&pool, lane]() {
+            std::vector<uint8_t> payload(64u + lane * 32u, static_cast<uint8_t>(lane + 1u));
+            for (int i = 0; i < 200; ++i) {
+                PooledNetBuffer b = pool.FrameWithHeader(CHANNEL_USER_BASE, 0, payload, lane);
+                ASSERT_EQ(b.Size(), 2u + payload.size());
+                ASSERT_EQ(b[0], CHANNEL_USER_BASE);
+            }
+        });
+    }
+    for (auto &t : workers) {
+        t.join();
+    }
+    const NetBufferPoolStats stats = pool.GetStats();
+    EXPECT_EQ(stats.inUse, 0u);
+    EXPECT_GT(stats.hits, 700u);
+    EXPECT_GE(stats.cached, 4u);
+    pool.ClearCache();
+    EXPECT_EQ(pool.GetStats().cached, 0u);
+}
