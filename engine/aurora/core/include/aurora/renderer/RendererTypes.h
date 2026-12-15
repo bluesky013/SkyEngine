@@ -8,7 +8,6 @@
 #include <core/math/Matrix4.h>
 #include <core/name/Name.h>
 #include <cstdint>
-#include <functional>
 #include <limits>
 #include <string>
 #include <thread>
@@ -120,12 +119,14 @@ namespace sky::aurora {
         bool                      gpuProfiling          = false;
         uint64_t                  transientPoolBytes    = 256ull * 1024 * 1024;
         TransientAliasingMode     transientAliasingMode = TransientAliasingMode::HEAP;
+        using MemoryInfoUpdatedFn = void (*)(const DeviceMemoryInfo &);
+
         // Optional host-owned scheduler for texture streaming reads; null runs them inline (tests).
-        IStreamingReadScheduler                    *streamingScheduler  = nullptr;
+        IStreamingReadScheduler *streamingScheduler  = nullptr;
         // Base streaming policy configuration (CVar overrides still apply on top).
-        TextureStreamingConfig                      streamingConfig;
-        // Optional host callback invoked when RHI device memory info is queried or refreshed.
-        std::function<void(const DeviceMemoryInfo &)> onMemoryInfoUpdated;
+        TextureStreamingConfig   streamingConfig;
+        // Optional stateless host callback invoked when RHI device memory info is queried or refreshed.
+        MemoryInfoUpdatedFn      onMemoryInfoUpdated = nullptr;
     };
 
     inline std::pair<uint32_t, uint32_t> ResolveDefaultRendererWorkers(uint32_t hardwareThreads = 0) noexcept
