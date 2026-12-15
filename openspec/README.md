@@ -74,6 +74,8 @@
 `specs/weather/spec.md` 在该 change 经用户确认归档时生成。
 `script` 领域由 `add-unified-script-abstraction` 引入，已登记到 `capability-map.json`；主规范
 `specs/script/spec.md` 在该 change 经用户确认归档时生成。
+`mcp` 领域由 `add-engine-mcp-interface` 引入，已登记到 `capability-map.json`；主规范
+`specs/mcp/spec.md` 在该 change 经用户确认归档时生成。
 
 ## 维护方式
 
