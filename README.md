@@ -2,6 +2,7 @@
 
 [![Build Windows](https://github.com/Zhuyin-Graphics/SkyEngine/actions/workflows/build-windows.yml/badge.svg)](https://github.com/Zhuyin-Graphics/SkyEngine/actions/workflows/build-windows.yml)
 [![Build macOS-x86](https://github.com/Zhuyin-Graphics/SkyEngine/actions/workflows/build-macos-x86.yml/badge.svg)](https://github.com/Zhuyin-Graphics/SkyEngine/actions/workflows/build-macos-x86.yml)
+[![Build macOS-arm](https://github.com/Zhuyin-Graphics/SkyEngine/actions/workflows/build-macos-arm.yml/badge.svg)](https://github.com/Zhuyin-Graphics/SkyEngine/actions/workflows/build-macos-arm.yml)
 [![Build Linux](https://github.com/Zhuyin-Graphics/SkyEngine/actions/workflows/build-linux.yml/badge.svg)](https://github.com/Zhuyin-Graphics/SkyEngine/actions/workflows/build-linux.yml)
 [![Build Android](https://github.com/Zhuyin-Graphics/SkyEngine/actions/workflows/build-android.yml/badge.svg)](https://github.com/Zhuyin-Graphics/SkyEngine/actions/workflows/build-android.yml)
 [![Build iOS](https://github.com/Zhuyin-Graphics/SkyEngine/actions/workflows/build-ios.yml/badge.svg)](https://github.com/Zhuyin-Graphics/SkyEngine/actions/workflows/build-ios.yml)
@@ -46,11 +47,11 @@ GitHub Actions workflows run on pushes and pull requests to `main`, and can also
 | --- | --- | --- | --- | --- |
 | Windows (`Win32`, x86_64) | `build-windows.yml` | `windows-2022`, MSVC 2022 + Ninja Multi-Config + `sccache`, Debug | Full build (`SandboxEditor` + tests; USD/Python/Tracy off) + headless CTest (`-LE '^(gpu\|locale)$'`) | [![Build Windows](https://github.com/Zhuyin-Graphics/SkyEngine/actions/workflows/build-windows.yml/badge.svg)](https://github.com/Zhuyin-Graphics/SkyEngine/actions/workflows/build-windows.yml) |
 | macOS Intel (`MacOS-x86`, x86_64) | `build-macos-x86.yml` | `macos-15-intel`, Apple Clang + Ninja Multi-Config + `sccache`, Debug | Full build (`SandboxEditor` + tests; USD/Python/Tracy off) + headless CTest (`-LE '^(gpu\|locale)$'`) | [![Build macOS-x86](https://github.com/Zhuyin-Graphics/SkyEngine/actions/workflows/build-macos-x86.yml/badge.svg)](https://github.com/Zhuyin-Graphics/SkyEngine/actions/workflows/build-macos-x86.yml) |
+| macOS Apple Silicon (`MacOS-arm`, arm64) | `build-macos-arm.yml` | `macos-15`, Apple Clang + Ninja Multi-Config + `sccache`, Debug | Full build (`SandboxEditor` + tests; USD/Python/Tracy off) + headless CTest (`-LE '^(gpu\|locale)$'`) | [![Build macOS-arm](https://github.com/Zhuyin-Graphics/SkyEngine/actions/workflows/build-macos-arm.yml/badge.svg)](https://github.com/Zhuyin-Graphics/SkyEngine/actions/workflows/build-macos-arm.yml) |
 | Linux (`Linux`, x86_64) | `build-linux.yml` | `ubuntu-24.04`, GCC + Ninja + `sccache`, Debug | Full build (`SandboxEditor` + tests; USD/Python/Tracy off) + headless CTest (`-LE '^(gpu\|locale)$'`) | [![Build Linux](https://github.com/Zhuyin-Graphics/SkyEngine/actions/workflows/build-linux.yml/badge.svg)](https://github.com/Zhuyin-Graphics/SkyEngine/actions/workflows/build-linux.yml) |
 | Android (`Android`, arm64-v8a) | `build-android.yml` | `ubuntu-latest`, Gradle Prefab + NDK r28 + `sccache` (API 31), Debug | Runtime APK compile & `.so` inventory check (`SKY_BUILD_SANDBOX=OFF`, `SKY_BUILD_TOOL=OFF`, `SKY_BUILD_TEST=OFF`) | [![Build Android](https://github.com/Zhuyin-Graphics/SkyEngine/actions/workflows/build-android.yml/badge.svg)](https://github.com/Zhuyin-Graphics/SkyEngine/actions/workflows/build-android.yml) |
 | iOS (`IOS`, OS64 arm64) | `build-ios.yml` | `macos-15`, Xcode + `ios-cmake` (iOS 13.0+), Debug | Unsigned runtime cross-compile (`SKY_BUILD_SANDBOX=OFF`, `SKY_BUILD_TOOL=OFF`, `SKY_BUILD_TEST=OFF`, `CODE_SIGNING_ALLOWED=NO`) | [![Build iOS](https://github.com/Zhuyin-Graphics/SkyEngine/actions/workflows/build-ios.yml/badge.svg)](https://github.com/Zhuyin-Graphics/SkyEngine/actions/workflows/build-ios.yml) |
 | Build contracts (`source-ownership`) | `build-contracts.yml` | `windows-latest`, Python 3 | CMake source-ownership contract tests without third-party SDKs | [![Build contracts](https://github.com/Zhuyin-Graphics/SkyEngine/actions/workflows/build-contracts.yml/badge.svg)](https://github.com/Zhuyin-Graphics/SkyEngine/actions/workflows/build-contracts.yml) |
-| macOS Apple Silicon (`MacOS-arm`, arm64) | — | — | Local Xcode build supported; no CI job or prebuilt archive yet | Not in CI |
 | HarmonyOS (`HarmonyOS`, arm64-v8a) | — | — | Local build via Huawei OHOS Native SDK (API 26) | Not in CI |
 
 ## Repository Layout
@@ -162,7 +163,7 @@ python3 python/third_party.py -p Linux -o <thirdparty_root> -t sfmt
 # Check a shared Windows installation against this checkout's dependency list
 python3 python/third_party.py -p Win32 -o D:/Code/Engine/sky_3rd --check --strict
 
-# Or fetch a pinned prebuilt Debug SDK archive (Win32 / MacOS-x86 / Linux / Android / IOS)
+# Or fetch a pinned prebuilt Debug SDK archive (Win32 / MacOS-x86 / MacOS-arm / Linux / Android / IOS)
 python3 python/third_party_fetch.py -p Linux -o ../sky_3rd --config Debug
 ```
 

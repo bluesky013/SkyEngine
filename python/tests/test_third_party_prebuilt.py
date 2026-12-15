@@ -451,6 +451,29 @@ class ThirdPartyPrebuiltTest(unittest.TestCase):
             self.assertNotIn(omitted, selected)
         self.assertEqual(UPLOAD.main(['-p', 'Linux', '-o', '/tmp/sky_3rd', '--build', '--config', 'Debug', '--dry-run']), 0)
 
+    def test_macos_arm_package_selection_and_upload_build_mode(self):
+        cfg = PREBUILT.load_prebuilt_config(ROOT)
+        packages = PREBUILT.load_thirdparty_packages(ROOT)
+        definitions = {pkg['name']: pkg for pkg in packages}
+        excluded = PREBUILT.resolve_exclude_set(cfg)
+        selected = {pkg['name'] for pkg in PREBUILT.select_prebuilt_packages(packages, 'MacOS-arm', excluded=excluded)}
+        for required in ('sfmt', 'rapidjson', 'miniaudio', 'googletest', 'vulkan_headers', 'vma', 'recast', 'enet', 'jolt', 'lz4', 'zlib', 'tracy', 'freetype', 'assimp', 'meshoptimizer', 'stb', 'nanosvg', 'astc', 'slang', 'acl'):
+            self.assertIn(required, selected)
+        for omitted in ('usd', 'onetbb', 'cpython', 'openssl', 'GKlib', 'metis', 'dxcompiler', 'd3d12ma', 'ispc_texcomp', 'ios-cmake'):
+            self.assertNotIn(omitted, selected)
+        self.assertEqual(UPLOAD.main(['-p', 'MacOS-arm', '-o', '/tmp/sky_3rd', '--build', '--config', 'Debug', '--dry-run']), 0)
+
+        freetype = definitions['freetype']
+        arm_key = PREBUILT.compute_package_key(freetype, 'MacOS-arm', definitions=definitions, engine_root=ROOT)
+        x86_key = PREBUILT.compute_package_key(freetype, 'MacOS-x86', definitions=definitions, engine_root=ROOT)
+        win_key = PREBUILT.compute_package_key(freetype, 'Win32', definitions=definitions, engine_root=ROOT)
+        linux_key = PREBUILT.compute_package_key(freetype, 'Linux', definitions=definitions, engine_root=ROOT)
+        no_arm_freetype = {k: v for k, v in freetype.items() if k != 'options_MacOS-arm'}
+        self.assertNotEqual(arm_key, PREBUILT.compute_package_key(no_arm_freetype, 'MacOS-arm', definitions=definitions, engine_root=ROOT))
+        self.assertEqual(x86_key, PREBUILT.compute_package_key(no_arm_freetype, 'MacOS-x86', definitions=definitions, engine_root=ROOT))
+        self.assertEqual(win_key, PREBUILT.compute_package_key(no_arm_freetype, 'Win32', definitions=definitions, engine_root=ROOT))
+        self.assertEqual(linux_key, PREBUILT.compute_package_key(no_arm_freetype, 'Linux', definitions=definitions, engine_root=ROOT))
+
     def test_linux_config_sets_pic_and_resolves_generator(self):
         bootstrap = _load_third_party_module()
         with mock.patch.object(bootstrap.shutil, 'which', return_value=None), \
