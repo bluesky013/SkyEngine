@@ -1006,37 +1006,50 @@ TEST(SceneImageConversion, CompressedMaterialImagesUseBlockPitch)
 
 TEST(SceneImageConversion, CookedCompressedProductFlowsThroughConversion)
 {
-    cook::ImageBuildConfig config;
-    config.encode = cook::ImageEncode::BC7;
-    config.srgb   = false;
+    const auto verifyCooked = [](const cook::ImageBuildConfig &config, PixelFormat expectedFormat) {
+        auto image = cook::ImageObject::CreateImage2D(64, 64, PixelFormat::RGBA8_UNORM);
+        image->FillMip0();
+        auto compressed = cook::CompressedImage::CreateFromImageObject(image, cook::ResolveImageFormat(config));
+        cook::ImageCompressor::Payload payload;
+        payload.image      = image;
+        payload.compressed = compressed;
+        payload.config     = config;
+        payload.mip        = 0;
+        cook::ImageCompressor compressor(payload);
+        compressor.DoWork();
+        ASSERT_TRUE(compressor.HasSucceeded()) << compressor.GetError();
 
-    auto image = cook::ImageObject::CreateImage2D(64, 64, PixelFormat::RGBA8_UNORM);
-    image->FillMip0();
-    auto compressed = cook::CompressedImage::CreateFromImageObject(image, cook::ResolveImageFormat(config));
-    cook::ImageCompressor::Payload payload;
-    payload.image      = image;
-    payload.compressed = compressed;
-    payload.config     = config;
-    payload.mip        = 0;
-    cook::ImageCompressor(payload).DoWork();
+        ImageAssetData cooked;
+        cook::WriteImageAsset(*compressed, ImageAssetType::TEXTURE_2D, cooked);
+        cooked.dataSize      = cooked.rawData.size();
+        const auto fallback  = ComputeImageFallback(cooked);
+        cooked.fallbackMip   = fallback.mipLevel;
+        cooked.fallbackBytes = fallback.bytes;
 
-    ImageAssetData cooked;
-    cook::WriteImageAsset(*compressed, ImageAssetType::TEXTURE_2D, cooked);
-    cooked.dataSize = cooked.rawData.size();
-    const auto fallback = ComputeImageFallback(cooked);
-    cooked.fallbackMip   = fallback.mipLevel;
-    cooked.fallbackBytes = fallback.bytes;
+        Asset<Texture> asset;
+        asset.SetUuid(Uuid::CreateWithSeed(716));
+        asset.Data()      = cooked;
+        const auto result = ConvertSceneImage(asset, {API::VULKAN, 9}, SceneImageUsage::MATERIAL);
+        ASSERT_TRUE(std::holds_alternative<RenderResourcePayload>(result));
+        const auto &converted = std::get<RenderResourcePayload>(result);
+        ASSERT_TRUE(converted.metadata.image);
+        EXPECT_EQ(converted.metadata.image->format, expectedFormat);
+        EXPECT_EQ(converted.bytes.size(), cooked.dataSize);
+        EXPECT_EQ(converted.resource.residency, ResidencyLevel::FULL);
+    };
 
-    Asset<Texture> asset;
-    asset.SetUuid(Uuid::CreateWithSeed(716));
-    asset.Data() = cooked;
-    const auto result = ConvertSceneImage(asset, {API::VULKAN, 9}, SceneImageUsage::MATERIAL);
-    ASSERT_TRUE(std::holds_alternative<RenderResourcePayload>(result));
-    const auto &converted = std::get<RenderResourcePayload>(result);
-    ASSERT_TRUE(converted.metadata.image);
-    EXPECT_EQ(converted.metadata.image->format, PixelFormat::BC7_UNORM_BLOCK);
-    EXPECT_EQ(converted.bytes.size(), cooked.dataSize);
-    EXPECT_EQ(converted.resource.residency, ResidencyLevel::FULL);
+    cook::ImageBuildConfig astcConfig;
+    astcConfig.encode    = cook::ImageEncode::ASTC;
+    astcConfig.astcBlock = 4;
+    astcConfig.srgb      = false;
+    verifyCooked(astcConfig, PixelFormat::ASTC_4x4_UNORM_BLOCK);
+
+#if defined(SKY_COOK_HAS_ISPC_TEXCOMP)
+    cook::ImageBuildConfig bc7Config;
+    bc7Config.encode = cook::ImageEncode::BC7;
+    bc7Config.srgb   = false;
+    verifyCooked(bc7Config, PixelFormat::BC7_UNORM_BLOCK);
+#endif
 }
 
 
