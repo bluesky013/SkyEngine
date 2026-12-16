@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <core/util/Uuid.h>
 #include <editor/core/extension/EditorHostServices.h>
 #include <mcp/IMcpProvider.h>
 #include <mcp/McpTypes.h>
@@ -17,8 +18,8 @@
 
 namespace sky::mcp {
 
-    // Registers editor-tier MCP resources and tools (World, Actor, Property/Undo, Asset, Log, Profiler, PIE, Viewport)
-    // backed by EditorCore's EditorHostServiceRegistry.
+    // Registers editor-tier MCP resources and tools (SceneDocument / Multi-Layer, World, Actor,
+    // Property/Undo, Asset, Log, Profiler, PIE, Viewport) backed by EditorCore's EditorHostServiceRegistry.
     class McpEditorProvider final : public IMcpProvider {
     public:
         McpEditorProvider();
@@ -30,6 +31,9 @@ namespace sky::mcp {
 
         // Cancels all in-flight async viewport capture requests with McpErrorCode::CANCELLED.
         void CancelPendingCaptures();
+
+        // Cancels all in-flight async asset_cook(wait: true) requests with McpErrorCode::CANCELLED.
+        void CancelPendingCooks();
 
     private:
         struct PendingCapture {
@@ -44,7 +48,23 @@ namespace sky::mcp {
             std::unordered_map<uint64_t, std::shared_ptr<PendingCapture>> pending;
         };
 
+        struct PendingCook {
+            uint64_t          token              = 0;
+            uint32_t          observerId         = 0;
+            uint64_t          startStateRevision = 0;
+            Uuid              assetUuid;
+            std::atomic<bool> completed{false};
+            McpContinuation   done;
+        };
+
+        struct CookRegistry {
+            std::atomic<uint64_t>                                      nextToken{1};
+            std::mutex                                                 mutex;
+            std::unordered_map<uint64_t, std::shared_ptr<PendingCook>> pending;
+        };
+
         std::shared_ptr<CaptureRegistry> captureState;
+        std::shared_ptr<CookRegistry>    cookState;
     };
 
 } // namespace sky::mcp

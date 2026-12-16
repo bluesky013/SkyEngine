@@ -1,3 +1,21 @@
+# Lightweight Core-only procedural modeling + .skymesh recipe kernel shared by
+# AuroraCook.Static and Aurora.Editor.Mcp.Static without pulling Assimp/RHI.
+file(GLOB_RECURSE PROCEDURAL_SRC_FILES procedural/src/*)
+file(GLOB_RECURSE PROCEDURAL_INC_FILES procedural/include/*)
+
+sky_add_library(TARGET AuroraProcedural.Static STATIC
+    SOURCES
+        ${PROCEDURAL_SRC_FILES}
+        ${PROCEDURAL_INC_FILES}
+    PRIVATE_INC
+        procedural/src
+    PUBLIC_INC
+        procedural/include
+    LINK_LIBS
+        Core
+    )
+set_target_properties(AuroraProcedural.Static PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
 # one AuroraCook.Static for all cookers; each cooker contributes its sources
 # under <name>/src + <name>/include and its own third-party deps
 file(GLOB_RECURSE SRC_FILES image/src/* mesh/src/* material/src/* lodgroup/src/*)
@@ -48,6 +66,7 @@ sky_add_library(TARGET AuroraCook.Static STATIC
         material/include
         lodgroup/include
     LINK_LIBS
+        AuroraProcedural.Static
         Aurora.Assets.Static
         Aurora.RHI.Data.Static
         Framework

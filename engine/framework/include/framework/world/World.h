@@ -149,6 +149,15 @@ namespace sky {
 
         void             AddSubSystem(const Name &name, IWorldSubSystem *);
         IWorldSubSystem *GetSubSystem(const Name &name) const;
+        std::vector<Name> GetSubSystemNames() const
+        {
+            std::vector<Name> names;
+            names.reserve(subSystems.size());
+            for (const auto &entry : subSystems) {
+                names.push_back(entry.first);
+            }
+            return names;
+        }
 
         // Iterates the attached subsystems and forwards to the matching
         // IWorldSubSystem hook (used to start/stop a runtime world).

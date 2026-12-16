@@ -318,6 +318,50 @@ TEST_F(PreparedSceneTest, ResidentVersionChangeInvalidatesBoundsWithoutEntityUpd
     EXPECT_EQ(old->views[0].draws[0].mesh.resource.revision, 1u);
 }
 
+TEST_F(PreparedSceneTest, FallbackDefersSubMeshMissingFromPreviousRevision)
+{
+    Apply({Entity({a, {0, 1}})});
+    {
+        const auto mTicket = Request({a, {0, 1}}, ResourceBindingSlot::MESH);
+        RenderResourcePayload payload{mTicket.resource, Name("prepare-test"), std::vector<uint8_t>(16),
+                                      {AABB{Vector3(-0.1f), Vector3(0.1f)}, {}, {}, {1u}}};
+        EXPECT_EQ(RenderResourceCpuBytes(payload), 16u + sizeof(uint32_t));
+        ASSERT_FALSE(catalog->Supply(mTicket, payload));
+        ASSERT_FALSE(catalog->AdoptResident(mTicket, mTicket.resource, std::make_shared<ResourceBacking>()));
+        Ready(Request({a, {0, 1}}, ResourceBindingSlot::MATERIAL), {}, {});
+    }
+    auto first = Run();
+    ASSERT_TRUE(first);
+    ASSERT_EQ(first->views[0].draws.size(), 1u);
+
+    // Hot-reload adds subMesh 1 on revision 2; while revision 2 uploads, fallback revision 1 only has 1 section.
+    auto added         = Entity({a, {1, 1}});
+    added.mesh->mesh   = {Resource(1, 2), 1};
+    added.mesh->subMesh = 1u;
+    Apply({added});
+    const auto rev2Ticket = Request({a, {1, 1}}, ResourceBindingSlot::MESH, 1);
+    Ready(Request({a, {1, 1}}, ResourceBindingSlot::MATERIAL, 1), {}, {});
+
+    auto duringUpload = Run();
+    ASSERT_TRUE(duringUpload);
+    ASSERT_EQ(duringUpload->views[0].draws.size(), 1u);
+    EXPECT_EQ(duringUpload->views[0].draws[0].subMesh, 0u);
+
+    RenderResourcePayload rev2Payload{rev2Ticket.resource, Name("prepare-test"), std::vector<uint8_t>(16),
+                                      {AABB{Vector3(-0.1f), Vector3(0.1f)}, {}, {}, {2u}}};
+    ASSERT_FALSE(catalog->Supply(rev2Ticket, rev2Payload));
+    ASSERT_FALSE(catalog->AdoptResident(rev2Ticket, rev2Ticket.resource, std::make_shared<ResourceBacking>()));
+    Apply({});
+
+    auto afterUpload = Run();
+    ASSERT_TRUE(afterUpload);
+    ASSERT_EQ(afterUpload->views[0].draws.size(), 2u);
+    const bool hasSubMesh1Rev2 = std::any_of(afterUpload->views[0].draws.begin(), afterUpload->views[0].draws.end(), [](const PreparedDrawPacket &d) {
+        return d.subMesh == 1u && d.mesh.resource.revision == 2u;
+    });
+    EXPECT_TRUE(hasSubMesh1Rev2);
+}
+
 TEST_F(PreparedSceneTest, DeletionAndGenerationReplacementDoNotReuseOldBindings)
 {
     Apply({Entity({a, {0, 1}})});

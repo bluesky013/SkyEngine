@@ -105,6 +105,7 @@ namespace sky::editor {
     public:
         virtual ~IEditorAssetCatalog() = default;
 
+        // Empty type returns all registered items.
         virtual std::vector<EditorAssetItem> Gather(const std::string &type) const                 = 0;
         virtual bool                         GetType(const Uuid &uuid, std::string &outType) const = 0;
         virtual bool                         GetName(const Uuid &uuid, std::string &outName) const = 0;

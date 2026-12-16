@@ -9,6 +9,7 @@
 #include <aurora/cook/material/AuroraMaterialBuilder.h>
 #include <aurora/cook/material/AuroraMaterialInstanceBuilder.h>
 #include <aurora/cook/mesh/AuroraMeshBuilder.h>
+#include <aurora/cook/mesh/AuroraProceduralMeshBuilder.h>
 #include <aurora/cook/mesh/MeshAuthoringCompiler.h>
 #include <framework/asset/AssetBuilderManager.h>
 #include <framework/interface/IModule.h>
@@ -48,6 +49,7 @@ namespace sky::aurora {
 
         AssetBuilderManager::Get()->RegisterBuilder(new AuroraImageBuilder());
         AssetBuilderManager::Get()->RegisterBuilder(new AuroraMeshBuilder(DefinitionMeshPresets()));
+        AssetBuilderManager::Get()->RegisterBuilder(new AuroraProceduralMeshBuilder(DefinitionMeshPresets()));
         AssetBuilderManager::Get()->RegisterBuilder(new AuroraMaterialBuilder());
         AssetBuilderManager::Get()->RegisterBuilder(new AuroraMaterialInstanceBuilder());
         AssetBuilderManager::Get()->RegisterBuilder(new AuroraLodGroupBuilder());

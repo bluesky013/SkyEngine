@@ -941,3 +941,49 @@ TEST_F(AsyncSceneMaterialSource, CacheEvictionPreservesReloadWatchForRetainedMat
     EXPECT_NE(current->material.material->techniques.front().parameters.values.front().value.bytes, bytes);
     EXPECT_EQ(first->material.material->techniques.front().parameters.values.front().value.bytes, bytes);
 }
+
+TEST_F(AsyncSceneMaterialSource, MeshPayloadCacheRebuildsWhenSectionCountChangesBeforeRefresh)
+{
+    auto mesh = std::make_shared<LoadedSceneTestAsset<Mesh>>();
+    mesh->SetUuid(Uuid::Create());
+    mesh->Data()           = ScenePrimitiveMesh(ScenePrimitive::CUBE);
+    mesh->Data().subMeshes = {{0, 36, 0}};
+    mesh->Data().materials = {materials[0]->GetUuid()};
+
+    source = CreateTestSceneAssetSource(
+        files,
+        [this, mesh](const Uuid &id) -> AssetPtr {
+            if (id == mesh->GetUuid()) {
+                return mesh;
+            }
+            if (id == materials[0]->GetUuid()) {
+                return materials[0];
+            }
+            return {};
+        },
+        {}, {}, SceneMaterialCompilation::Asynchronous);
+
+    // First resolve caches the 1-section meshPayload, then returns pending while shader compilation is blocked.
+    const auto first = source->ResolveMesh(mesh->GetUuid(), {}, {API::VULKAN, 9});
+    EXPECT_TRUE(std::holds_alternative<std::monostate>(first));
+
+    // Simulate a mesh section count change before Refresh() clears meshPayloads.
+    mesh->Data().subMeshes = {{0, 18, 0}, {18, 18, 1}};
+    mesh->Data().materials = {materials[0]->GetUuid(), materials[0]->GetUuid()};
+    compiler->Release();
+
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    auto       second   = source->ResolveMesh(mesh->GetUuid(), {}, {API::VULKAN, 9});
+    while (std::holds_alternative<std::monostate>(second) && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(1ms);
+        second = source->ResolveMesh(mesh->GetUuid(), {}, {API::VULKAN, 9});
+    }
+    ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMeshResources>>(second));
+    const auto &ready = std::get<std::shared_ptr<const SceneMeshResources>>(second);
+    ASSERT_TRUE(ready);
+    ASSERT_EQ(ready->parts.size(), 2u);
+    ASSERT_FALSE(ready->payloads.empty());
+    ASSERT_TRUE(ready->payloads.front()->mesh);
+    ASSERT_EQ(ready->payloads.front()->mesh->lods.size(), 1u);
+    EXPECT_EQ(ready->payloads.front()->mesh->lods[0].sections.size(), 2u);
+}
