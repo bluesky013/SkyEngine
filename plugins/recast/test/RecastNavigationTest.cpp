@@ -3,9 +3,14 @@
 //
 
 #include <framework/compression/Compressor.h>
+#include <framework/serialization/SerializationContext.h>
+#include <framework/world/TransformComponent.h>
 #include <navigation/NaviMeshFactory.h>
 #include <navigation/NaviMeshTypes.h>
+#include <navigation/NavigationComponentData.h>
 #include <navigation/NavigationSystem.h>
+#include <navigation/components/NavigationComponents.h>
+#include <recast/RecastNavCrowd.h>
 #include <recast/RecastNaviMesh.h>
 #include <recast/RecastNaviMeshGenerator.h>
 #include <recast/RecastQueryFilter.h>
@@ -24,6 +29,17 @@ using namespace sky;
 using namespace sky::ai;
 
 namespace {
+    class RecastNavigationTestMetadata final : public testing::Environment {
+    public:
+        void SetUp() override
+        {
+            auto *ctx = SerializationContext::Get();
+            RegisterNavigationSharedMeta(ctx);
+            RegisterNavigationComponents(ctx);
+        }
+    };
+    const auto *recastTestMetadata = testing::AddGlobalTestEnvironment(new RecastNavigationTestMetadata());
+
     class CopyCompressor final : public ICompressor {
     public:
         uint32_t CompressBound(uint32_t size) override
@@ -56,6 +72,10 @@ namespace {
         NaviQueryFilter *CreateQueryFilter() override
         {
             return new RecastQueryFilter();
+        }
+        INavCrowd *CreateCrowd() override
+        {
+            return new RecastNavCrowd();
         }
     };
 
@@ -478,4 +498,287 @@ TEST_F(RecastNavigationTest, ConcurrentQueriesSurviveUnrelatedTileReplacement)
         EXPECT_TRUE(reader.get());
     }
     EXPECT_TRUE(writer.get());
+}
+
+TEST_F(RecastNavigationTest, NonPowerOfTwoTileSizeDoesNotTruncateAndRoundTrips)
+{
+    mesh->SetResolution({0.3f, 0.25f, 10.f}); // 10.0 / 0.3 = 33.333... -> 33 exact voxels
+    const auto generator = Build();
+    ASSERT_TRUE(generator->HasSucceeded()) << generator->GetError();
+
+    NaviMeshData data;
+    generator->CollectTiles(data);
+    EXPECT_EQ(data.params.tileVoxels, 33);
+    ASSERT_FALSE(data.tiles.empty());
+
+    CounterPtr<NaviMesh> reloaded = new RecastNaviMesh();
+    ASSERT_TRUE(reloaded->LoadData(data));
+    NaviQueryFilterPtr filter = new RecastQueryFilter();
+    NaviPath           path;
+    EXPECT_EQ(reloaded->QueryPath({-15.f, 0.f, 0.f}, {15.f, 0.f, 0.f}, filter, {}, path), NaviQueryResult::SUCCESS);
+}
+
+TEST_F(RecastNavigationTest, FailedIncrementalApplyBuildRestoresPriorTiles)
+{
+    const auto initial = Build();
+    ASSERT_TRUE(initial->HasSucceeded()) << initial->GetError();
+    NaviMeshData data;
+    initial->CollectTiles(data);
+
+    NaviMeshData corrupt;
+    corrupt.mode   = NaviMeshExportMode::Tiled;
+    corrupt.params = data.params;
+    corrupt.tiles.push_back(NaviMeshTilePayload{0, 0, 0, {0xff, 0x00, 0x01, 0x02}});
+
+    EXPECT_FALSE(mesh->ApplyBuild(corrupt, {{0, 0}}));
+    // Prior tile (0,0) covering [-20,-10]x[-10,0] must remain intact and queryable.
+    NaviPath path;
+    EXPECT_EQ(Query({-15.f, 0.f, -5.f}, {15.f, 0.f, -5.f}, path), NaviQueryResult::SUCCESS);
+}
+
+TEST_F(RecastNavigationTest, ExtendedSpatialQueriesAndPartialPaths)
+{
+    provider.planes      = {{-20.f, -5.f, -10.f, 10.f, 0.f}, {5.f, 20.f, -10.f, 10.f, 0.f}};
+    const auto generator = Build();
+    ASSERT_TRUE(generator->HasSucceeded()) << generator->GetError();
+
+    NaviQueryFilterPtr filter = new RecastQueryFilter();
+
+    NaviPointHit nearest;
+    ASSERT_EQ(mesh->FindNearestPoint({-12.f, 3.f, 2.f}, {5.f, 5.f, 5.f}, filter, nearest), NaviQueryResult::SUCCESS);
+    EXPECT_TRUE(nearest.valid);
+    EXPECT_NE(nearest.polyRef, 0u);
+    EXPECT_NEAR(nearest.point.x, -12.f, 0.25f);
+    EXPECT_NEAR(nearest.point.y, 0.f, 0.5f);
+
+    // Raycast unobstructed within left island.
+    NaviRaycastHit clearHit;
+    ASSERT_EQ(mesh->Raycast({-15.f, 0.f, 0.f}, {-8.f, 0.f, 0.f}, {2.f, 2.f, 2.f}, filter, clearHit), NaviQueryResult::SUCCESS);
+    EXPECT_FALSE(clearHit.hit);
+    EXPECT_FLOAT_EQ(clearHit.t, 1.f);
+
+    // Raycast hitting the cliff edge at x = -5.
+    NaviRaycastHit edgeHit;
+    ASSERT_EQ(mesh->Raycast({-15.f, 0.f, 0.f}, {10.f, 0.f, 0.f}, {2.f, 2.f, 2.f}, filter, edgeHit), NaviQueryResult::SUCCESS);
+    EXPECT_TRUE(edgeHit.hit);
+    EXPECT_LT(edgeHit.t, 1.f);
+    EXPECT_LT(edgeHit.hitPoint.x, -4.f);
+
+    NaviPointHit rnd;
+    ASSERT_EQ(mesh->FindRandomPoint(filter, rnd), NaviQueryResult::SUCCESS);
+    EXPECT_TRUE(rnd.valid);
+
+    NaviPointHit circleRnd;
+    ASSERT_EQ(mesh->FindRandomPointAroundCircle({-12.f, 0.f, 0.f}, 3.f, {2.f, 2.f, 2.f}, filter, circleRnd), NaviQueryResult::SUCCESS);
+    EXPECT_TRUE(circleRnd.valid);
+
+    // Partial path across disconnected islands succeeds only when allowPartialPath == true.
+    NaviPathQueryParam partialParam;
+    partialParam.allowPartialPath = true;
+    NaviPath partialPath;
+    ASSERT_EQ(mesh->QueryPath({-15.f, 0.f, 0.f}, {15.f, 0.f, 0.f}, filter, partialParam, partialPath), NaviQueryResult::SUCCESS);
+    EXPECT_TRUE(partialPath.partial);
+    EXPECT_FALSE(partialPath.points.empty());
+}
+
+TEST_F(RecastNavigationTest, DynamicObstaclesCarveAndRestorePath)
+{
+    // Narrow corridor: x in [-15, 15], z in [-2, 2].
+    provider.planes      = {{-15.f, 15.f, -2.f, 2.f, 0.f}};
+    const auto generator = Build();
+    ASSERT_TRUE(generator->HasSucceeded()) << generator->GetError();
+
+    NaviQueryFilterPtr filter = new RecastQueryFilter();
+    NaviPath           path;
+    ASSERT_EQ(mesh->QueryPath({-12.f, 0.f, 0.f}, {12.f, 0.f, 0.f}, filter, {}, path), NaviQueryResult::SUCCESS);
+
+    const uint64_t       revBefore = mesh->GetRevision();
+    const NaviObstacleId obsId     = mesh->AddBoxObstacle({0.f, 0.f, 0.f}, {1.5f, 2.f, 3.f}, 0.f);
+    ASSERT_NE(obsId, INVALID_NAVI_OBSTACLE);
+    ASSERT_TRUE(mesh->UpdateObstacles(16));
+    EXPECT_GT(mesh->GetRevision(), revBefore);
+    EXPECT_EQ(mesh->GetObstacleCount(), 1u);
+
+    // Corridor should now be blocked.
+    EXPECT_EQ(mesh->QueryPath({-12.f, 0.f, 0.f}, {12.f, 0.f, 0.f}, filter, {}, path), NaviQueryResult::FAILED);
+
+    // Remove obstacle -> corridor opens again.
+    ASSERT_TRUE(mesh->RemoveObstacle(obsId));
+    ASSERT_TRUE(mesh->UpdateObstacles(16));
+    EXPECT_EQ(mesh->GetObstacleCount(), 0u);
+    EXPECT_EQ(mesh->QueryPath({-12.f, 0.f, 0.f}, {12.f, 0.f, 0.f}, filter, {}, path), NaviQueryResult::SUCCESS);
+}
+
+TEST_F(RecastNavigationTest, ModifierVolumeBlocksAndMarksAreaFlags)
+{
+    provider.planes = {{-15.f, 15.f, -6.f, 6.f, 0.f}};
+    // Mark central band x in [-2, 2], z in [-6, 6] as Water.
+    const NaviModifierId waterId = system->AddModifierVolume({AABB{{-2.f, -1.f, -6.f}, {2.f, 2.f, 6.f}}, NaviAreaType::Water});
+    ASSERT_NE(waterId, INVALID_NAVI_MODIFIER);
+
+    const auto generator = Build();
+    ASSERT_TRUE(generator->HasSucceeded()) << generator->GetError();
+
+    // Filter allowing Swim traverses water.
+    NaviQueryFilterPtr swimFilter = new RecastQueryFilter();
+    swimFilter->SetIncludeFlags(NAVI_FLAG_WALK | NAVI_FLAG_SWIM);
+    NaviPath path;
+    EXPECT_EQ(mesh->QueryPath({-10.f, 0.f, 0.f}, {10.f, 0.f, 0.f}, swimFilter, {}, path), NaviQueryResult::SUCCESS);
+
+    // Filter excluding Swim cannot cross the water band.
+    NaviQueryFilterPtr walkOnlyFilter = new RecastQueryFilter();
+    walkOnlyFilter->SetIncludeFlags(NAVI_FLAG_WALK);
+    walkOnlyFilter->SetExcludeFlags(NAVI_FLAG_SWIM);
+    EXPECT_EQ(mesh->QueryPath({-10.f, 0.f, 0.f}, {10.f, 0.f, 0.f}, walkOnlyFilter, {}, path), NaviQueryResult::FAILED);
+
+    // Replace with Blocked volume -> fails even with NAVI_FLAG_ALL.
+    ASSERT_TRUE(system->UpdateModifierVolume(waterId, {AABB{{-2.f, -1.f, -6.f}, {2.f, 2.f, 6.f}}, NaviAreaType::Blocked}));
+    const auto blockedGen = Build();
+    ASSERT_TRUE(blockedGen->HasSucceeded()) << blockedGen->GetError();
+    EXPECT_EQ(mesh->QueryPath({-10.f, 0.f, 0.f}, {10.f, 0.f, 0.f}, swimFilter, {}, path), NaviQueryResult::FAILED);
+}
+
+TEST_F(RecastNavigationTest, OffMeshLinkBridgesDisconnectedIslands)
+{
+    provider.planes = {{-20.f, -3.f, -8.f, 8.f, 0.f}, {3.f, 20.f, -8.f, 8.f, 0.f}};
+    NaviOffMeshLink jumpLink;
+    jumpLink.start         = {-5.f, 0.f, 0.f};
+    jumpLink.end           = {5.f, 0.f, 0.f};
+    jumpLink.radius        = 1.2f;
+    jumpLink.bidirectional = true;
+    jumpLink.area          = NaviAreaType::Jump;
+    jumpLink.flags         = NAVI_FLAG_JUMP;
+    ASSERT_NE(system->AddOffMeshLink(jumpLink), INVALID_NAVI_OFFMESH_LINK);
+
+    const auto generator = Build();
+    ASSERT_TRUE(generator->HasSucceeded()) << generator->GetError();
+
+    NaviQueryFilterPtr jumpFilter = new RecastQueryFilter();
+    jumpFilter->SetIncludeFlags(NAVI_FLAG_WALK | NAVI_FLAG_JUMP);
+    NaviPath path;
+    ASSERT_EQ(mesh->QueryPath({-12.f, 0.f, 0.f}, {12.f, 0.f, 0.f}, jumpFilter, {}, path), NaviQueryResult::SUCCESS);
+    EXPECT_GE(path.points.size(), 2u);
+
+    // Excluding Jump flag prevents crossing the gap.
+    NaviQueryFilterPtr noJump = new RecastQueryFilter();
+    noJump->SetIncludeFlags(NAVI_FLAG_WALK);
+    noJump->SetExcludeFlags(NAVI_FLAG_JUMP);
+    EXPECT_EQ(mesh->QueryPath({-12.f, 0.f, 0.f}, {12.f, 0.f, 0.f}, noJump, {}, path), NaviQueryResult::FAILED);
+
+    // Persisted NaviMeshData carries off-mesh links and reloads with link intact.
+    NaviMeshData exported;
+    generator->CollectTiles(exported);
+    EXPECT_EQ(exported.offMeshLinks.size(), 1u);
+    CounterPtr<NaviMesh> loaded = new RecastNaviMesh();
+    ASSERT_TRUE(loaded->LoadData(exported));
+    EXPECT_EQ(loaded->QueryPath({-12.f, 0.f, 0.f}, {12.f, 0.f, 0.f}, jumpFilter, {}, path), NaviQueryResult::SUCCESS);
+}
+
+TEST_F(RecastNavigationTest, DetourCrowdAndNavAgentComponentMoveAndAvoid)
+{
+    const auto generator = Build();
+    ASSERT_TRUE(generator->HasSucceeded()) << generator->GetError();
+    system->OnNavMeshChanged();
+
+    auto *crowd = system->GetCrowd();
+    ASSERT_NE(crowd, nullptr);
+    ASSERT_TRUE(crowd->IsInitialized());
+
+    // Create two actors with NavAgentComponent walking directly toward each other.
+    auto *actorA = world->CreateActor("AgentA");
+    auto *tcA    = actorA->GetComponent<TransformComponent>();
+    ASSERT_NE(tcA, nullptr);
+    tcA->SetWorldTranslation({-10.f, 0.f, 0.f});
+    auto *agentA = actorA->AddComponent<NavAgentComponent>();
+    ASSERT_NE(agentA, nullptr);
+
+    auto *actorB = world->CreateActor("AgentB");
+    auto *tcB    = actorB->GetComponent<TransformComponent>();
+    ASSERT_NE(tcB, nullptr);
+    tcB->SetWorldTranslation({10.f, 0.f, 0.f});
+    auto *agentB = actorB->AddComponent<NavAgentComponent>();
+    ASSERT_NE(agentB, nullptr);
+
+    ASSERT_TRUE(agentA->SetMoveTarget({10.f, 0.f, 0.f}));
+    ASSERT_TRUE(agentB->SetMoveTarget({-10.f, 0.f, 0.f}));
+    EXPECT_EQ(crowd->GetActiveAgentCount(), 2u);
+
+    // Step simulation for 3 seconds (60 ticks at 0.05s).
+    for (int step = 0; step < 60; ++step) {
+        world->Tick(0.05f);
+    }
+
+    const Vector3 posA = tcA->GetWorldTransform().translation;
+    const Vector3 posB = tcB->GetWorldTransform().translation;
+    EXPECT_GT(posA.x, -5.f); // Moved significantly toward +10
+    EXPECT_LT(posB.x, 5.f);  // Moved significantly toward -10
+    const float dist = std::sqrt((posA.x - posB.x) * (posA.x - posB.x) + (posA.z - posB.z) * (posA.z - posB.z));
+    EXPECT_GT(dist, 0.5f);   // Local avoidance prevents overlapping
+}
+
+TEST_F(RecastNavigationTest, InspectorDataChangesCrowdResetGenerationAndObstacleMeshRebuildSyncCorrectly)
+{
+    const auto generator = Build();
+    ASSERT_TRUE(generator->HasSucceeded()) << generator->GetError();
+    system->OnNavMeshChanged();
+
+    // 1) Inspector ApplyPersistentData triggers OnDataChanged() on NavObstacleComponent and NavAgentComponent.
+    auto *obsActor = world->CreateActor("InspectorObstacle");
+    auto *obsComp  = obsActor->AddComponent<NavObstacleComponent>();
+    ASSERT_NE(obsComp, nullptr);
+    ASSERT_NE(obsComp->GetObstacleId(), INVALID_NAVI_OBSTACLE);
+    const NaviObstacleId firstObsId = obsComp->GetObstacleId();
+
+    NavObstacleData editedObs = obsComp->GetObstacleData();
+    editedObs.radius          = 2.25f;
+    std::string applyError;
+    ASSERT_TRUE(obsComp->ApplyPersistentData(&editedObs, applyError, "radius")) << applyError;
+    world->Tick(0.05f);
+    EXPECT_NE(obsComp->GetObstacleId(), INVALID_NAVI_OBSTACLE);
+    EXPECT_NE(obsComp->GetObstacleId(), firstObsId);
+
+    // 2) Rebuilding the NavMesh bumps meshGeneration; NavObstacleComponent must recreate its dynamic obstacle.
+    const auto rebuilt = Build();
+    ASSERT_TRUE(rebuilt->HasSucceeded()) << rebuilt->GetError();
+    EXPECT_EQ(mesh->GetObstacleCount(), 0u);
+    world->Tick(0.05f);
+    EXPECT_EQ(mesh->GetObstacleCount(), 1u);
+    EXPECT_NE(obsComp->GetObstacleId(), INVALID_NAVI_OBSTACLE);
+
+    // 3) Single-tile obstacle UpdateObstacles bumps revision once when upToDate==true on first step, then stays steady.
+    const NaviObstacleId directObs = mesh->AddCylinderObstacle({0.f, 0.f, 0.f}, 0.5f, 2.f);
+    ASSERT_NE(directObs, INVALID_NAVI_OBSTACLE);
+    const uint64_t revBeforeUpdate = mesh->GetRevision();
+    ASSERT_TRUE(mesh->UpdateObstacles(8));
+    const uint64_t revAfterUpdate = mesh->GetRevision();
+    EXPECT_GT(revAfterUpdate, revBeforeUpdate);
+    ASSERT_TRUE(mesh->UpdateObstacles(8));
+    EXPECT_EQ(mesh->GetRevision(), revAfterUpdate);
+    ASSERT_TRUE(mesh->RemoveObstacle(directObs));
+    ASSERT_TRUE(mesh->UpdateObstacles(8));
+
+    // 4) Crowd reset bumps generation; two NavAgentComponents never alias slot 0 after reset.
+    auto *actorA = world->CreateActor("GenAgentA");
+    auto *actorB = world->CreateActor("GenAgentB");
+    actorA->GetComponent<TransformComponent>()->SetWorldTranslation({-6.f, 0.f, 0.f});
+    actorB->GetComponent<TransformComponent>()->SetWorldTranslation({6.f, 0.f, 0.f});
+    auto *agentA = actorA->AddComponent<NavAgentComponent>();
+    auto *agentB = actorB->AddComponent<NavAgentComponent>();
+    ASSERT_NE(agentA, nullptr);
+    ASSERT_NE(agentB, nullptr);
+    const uint64_t genBefore = system->GetCrowd()->GetGeneration();
+
+    // Incremental tile notification preserves crowd and generation.
+    system->OnNavMeshTilesChanged();
+    EXPECT_EQ(system->GetCrowd()->GetGeneration(), genBefore);
+    EXPECT_EQ(system->GetCrowd()->GetActiveAgentCount(), 2u);
+
+    // Full navmesh reset bumps crowd generation and both agents re-register cleanly with distinct IDs.
+    system->OnNavMeshChanged();
+    EXPECT_GT(system->GetCrowd()->GetGeneration(), genBefore);
+    world->Tick(0.05f);
+    EXPECT_EQ(system->GetCrowd()->GetActiveAgentCount(), 2u);
+    EXPECT_NE(agentA->GetCrowdAgentId(), INVALID_CROWD_AGENT);
+    EXPECT_NE(agentB->GetCrowdAgentId(), INVALID_CROWD_AGENT);
+    EXPECT_NE(agentA->GetCrowdAgentId(), agentB->GetCrowdAgentId());
 }

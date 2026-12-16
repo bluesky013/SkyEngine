@@ -611,6 +611,103 @@ TEST_F(WeatherParticles, CameraRelativeViewsOwnSeparateStorageAndPruneIndependen
     EXPECT_EQ(particles->GetActiveParticleCount(), 0u);
 }
 
+TEST(WeatherParticle, SpatialVolumesDrivePerPositionPrecipitation)
+{
+    WorldPtr   world(World::CreateWorld());
+    const auto worldId = world->GetRuntimeId();
+
+    WeatherSnapshot snapshot;
+    snapshot.stamp               = {worldId, 1, 1, 1, 0};
+    snapshot.state.rainRate      = 0.f;
+    snapshot.state.wind          = {0.f, 0.f, 0.f};
+
+    WeatherVolume rainZone;
+    rainZone.id               = Uuid::Create();
+    rainZone.shape            = WeatherVolumeShape::BOX;
+    rainZone.worldToLocal     = Matrix4::Identity();
+    rainZone.worldToLocal[3]  = {-50.f, 0.f, 0.f, 1.f};
+    rainZone.halfExtents      = {10.f, 10.f, 10.f};
+    rainZone.blendDistance    = 0.f;
+    rainZone.priority         = 1;
+    rainZone.weight           = 1.f;
+    rainZone.state.rainRate   = 0.006f;
+    rainZone.state.wind       = {4.f, 0.f, -2.f};
+    snapshot.volumes          = {rainZone};
+
+    const auto actorA = Uuid::Create();
+    const auto actorB = Uuid::Create();
+    PrecipitationComponent compA, compB;
+    PrecipitationSettings  settings;
+    settings.referenceRate = 0.003f;
+    ASSERT_TRUE(compA.SetSettings(settings));
+    ASSERT_TRUE(compB.SetSettings(settings));
+    ASSERT_TRUE(PrecipitationRegistry::Get()->Attach(worldId, actorA, compA));
+    ASSERT_TRUE(PrecipitationRegistry::Get()->Attach(worldId, actorB, compB));
+
+    struct StaticSession final : IWeatherSession {
+        std::shared_ptr<const WeatherSnapshot> snapshot;
+        WeatherResult<uint64_t>                Enqueue(const WeatherCommand &) override
+        {
+            return uint64_t{1};
+        }
+        std::shared_ptr<const WeatherSnapshot> AcquireSnapshot() const override
+        {
+            return snapshot;
+        }
+        std::vector<WeatherCommandCompletion> DrainCompletions() override
+        {
+            return {};
+        }
+        WeatherDiagnostics GetDiagnostics() const override
+        {
+            return {};
+        }
+        WeatherStatus Save(WeatherCheckpoint &) const override
+        {
+            return {};
+        }
+        WeatherStatus Restore(const WeatherCheckpoint &) override
+        {
+            return {};
+        }
+    };
+    auto session      = std::make_shared<StaticSession>();
+    session->snapshot = std::make_shared<WeatherSnapshot>(snapshot);
+    struct LocalProvider final : IWeatherWorldProvider {
+        LocalProvider(Uuid inId, std::shared_ptr<IWeatherSession> inSession) : id(inId), session(std::move(inSession))
+        {
+        }
+        Uuid                             id;
+        std::shared_ptr<IWeatherSession> session;
+        WeatherResult<std::shared_ptr<IWeatherSession>> Resolve(const Uuid &query) override
+        {
+            if (query != id)
+                return WeatherError{WeatherErrorCode::NOT_READY, "Missing"};
+            return session;
+        }
+    } provider(worldId, session);
+    auto *service = Interface<IWeatherWorldProvider>::Get();
+    service->Register(provider);
+
+    WeatherParticleInputs                          inputs;
+    std::array<particle::ParticleInputRequest, 2>  requests{
+        particle::ParticleInputRequest{actorA, Uuid::Create(), {0.f, 0.f, 0.f}},
+        particle::ParticleInputRequest{actorB, Uuid::Create(), {50.f, 0.f, 0.f}},
+    };
+    std::vector<particle::ParticleInstanceInput> output;
+    std::string                                  error;
+    ASSERT_TRUE(inputs.Evaluate(worldId, requests, output, error)) << error;
+    ASSERT_EQ(output.size(), 2u);
+    EXPECT_FLOAT_EQ(output[0].rateScale, 0.f);
+    EXPECT_FLOAT_EQ(output[1].rateScale, 2.f);
+    EXPECT_FLOAT_EQ(output[1].advectionVelocity.x, 4.f);
+    EXPECT_FLOAT_EQ(output[1].advectionVelocity.z, -2.f);
+
+    service->UnRegister();
+    PrecipitationRegistry::Get()->Detach(worldId, actorA, compA);
+    PrecipitationRegistry::Get()->Detach(worldId, actorB, compB);
+}
+
 int main(int argc, char **argv)
 {
     testing::InitGoogleTest(&argc, argv);

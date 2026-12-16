@@ -9,6 +9,7 @@
 #include <framework/serialization/BinaryArchive.h>
 #include <framework/serialization/SerializationContext.h>
 
+#include <cmath>
 #include <set>
 #include <tuple>
 #include <utility>
@@ -17,21 +18,47 @@ namespace sky::ai {
 
     namespace {
         constexpr uint32_t MAX_ASSET_TILES         = 65536;
+        constexpr uint32_t MAX_OFFMESH_LINKS       = 65536;
         constexpr uint64_t MAX_ASSET_PAYLOAD_BYTES = 256ULL * 1024 * 1024;
         constexpr uint64_t MIN_TILE_BYTES          = sizeof(int32_t) * 2 + sizeof(uint32_t) * 2;
+        constexpr uint64_t OFFMESH_LINK_BYTES =
+            sizeof(float) * 7 + sizeof(uint8_t) * 2 + sizeof(uint16_t) + sizeof(uint32_t);
 
         using TileIdentity = std::tuple<int32_t, int32_t, uint32_t>;
 
-        bool ValidMode(NaviMeshExportMode mode)
+        bool ValidModeRaw(uint32_t raw)
         {
-            return static_cast<uint32_t>(mode) < static_cast<uint32_t>(NaviMeshExportMode::END);
+            return raw < static_cast<uint32_t>(NaviMeshExportMode::END);
+        }
+
+        bool ValidVersion(uint32_t version)
+        {
+            return version == NaviMeshBuildParams::VERSION_V1 || version == NaviMeshBuildParams::CURRENT_VERSION;
+        }
+
+        bool ValidOffMeshLink(const NaviOffMeshLink &link)
+        {
+            return std::isfinite(link.start.x) && std::isfinite(link.start.y) && std::isfinite(link.start.z) &&
+                   std::isfinite(link.end.x) && std::isfinite(link.end.y) && std::isfinite(link.end.z) &&
+                   std::isfinite(link.radius) && link.radius > 0.f && IsValidNaviArea(link.area);
         }
 
         bool CanSave(const NaviMeshData &data)
         {
-            if (!ValidMode(data.mode) || data.params.version != 1 || data.tiles.size() > MAX_ASSET_TILES ||
-                data.fullData.size() > MAX_ASSET_PAYLOAD_BYTES)
+            if (!ValidModeRaw(static_cast<uint32_t>(data.mode)) || !ValidVersion(data.params.version) ||
+                data.tiles.size() > MAX_ASSET_TILES || data.fullData.size() > MAX_ASSET_PAYLOAD_BYTES ||
+                data.offMeshLinks.size() > MAX_OFFMESH_LINKS) {
                 return false;
+            }
+            if (data.params.version == NaviMeshBuildParams::CURRENT_VERSION &&
+                (data.params.maxTiles == 0 || data.params.maxTiles > (1U << 20) || data.params.tileVoxels < 0 || data.params.tileVoxels > 255)) {
+                return false;
+            }
+            for (const auto &link : data.offMeshLinks) {
+                if (!ValidOffMeshLink(link)) {
+                    return false;
+                }
+            }
             uint64_t               bytes = data.fullData.size();
             std::set<TileIdentity> seen;
             for (const auto &tile : data.tiles) {
@@ -88,7 +115,7 @@ namespace sky::ai {
             archive.Invalidate();
             return;
         }
-        archive.SaveValue(mode);
+        archive.SaveValue(static_cast<uint32_t>(mode));
         archive.SaveValue(params.version);
 
         archive.SaveValue(params.agent.height);
@@ -106,6 +133,11 @@ namespace sky::ai {
         SaveVector3(archive, params.bounds.min);
         SaveVector3(archive, params.bounds.max);
 
+        if (params.version == NaviMeshBuildParams::CURRENT_VERSION) {
+            archive.SaveValue(params.tileVoxels);
+            archive.SaveValue(params.maxTiles);
+        }
+
         archive.SaveValue(static_cast<uint32_t>(tiles.size()));
         for (const auto &tile : tiles) {
             archive.SaveValue(tile.tx);
@@ -115,20 +147,35 @@ namespace sky::ai {
         }
 
         SaveRaw(archive, fullData);
+
+        if (params.version == NaviMeshBuildParams::CURRENT_VERSION) {
+            archive.SaveValue(static_cast<uint32_t>(offMeshLinks.size()));
+            for (const auto &link : offMeshLinks) {
+                SaveVector3(archive, link.start);
+                SaveVector3(archive, link.end);
+                archive.SaveValue(link.radius);
+                archive.SaveValue(static_cast<uint8_t>(link.bidirectional ? 1u : 0u));
+                archive.SaveValue(static_cast<uint8_t>(link.area));
+                archive.SaveValue(link.flags);
+                archive.SaveValue(link.userId);
+            }
+        }
     }
 
     void NaviMeshData::Load(BinaryInputArchive &archive)
     {
         NaviMeshData loaded;
+        // Invalidate archive on failure without modifying caller's existing valid data.
         const auto fail = [&] { archive.Invalidate(); };
-        uint32_t modeValue = 0;
-        archive.LoadValue(modeValue);
+
+        uint32_t rawMode = 0;
+        archive.LoadValue(rawMode);
         archive.LoadValue(loaded.params.version);
-        if (!archive.IsValid() || modeValue >= static_cast<uint32_t>(NaviMeshExportMode::END) || loaded.params.version != 1) {
+        if (!archive.IsValid() || !ValidModeRaw(rawMode) || !ValidVersion(loaded.params.version)) {
             fail();
             return;
         }
-        loaded.mode = static_cast<NaviMeshExportMode>(modeValue);
+        loaded.mode = static_cast<NaviMeshExportMode>(rawMode);
 
         archive.LoadValue(loaded.params.agent.height);
         archive.LoadValue(loaded.params.agent.radius);
@@ -145,11 +192,26 @@ namespace sky::ai {
         LoadVector3(archive, loaded.params.bounds.min);
         LoadVector3(archive, loaded.params.bounds.max);
 
-        uint32_t tileCount = 0;
+        const bool isV2 = loaded.params.version == NaviMeshBuildParams::CURRENT_VERSION;
+        if (isV2) {
+            archive.LoadValue(loaded.params.tileVoxels);
+            archive.LoadValue(loaded.params.maxTiles);
+            if (!archive.IsValid() || loaded.params.tileVoxels < 0 || loaded.params.tileVoxels > 255 || loaded.params.maxTiles == 0 ||
+                loaded.params.maxTiles > (1U << 20)) {
+                fail();
+                return;
+            }
+        } else {
+            loaded.params.tileVoxels = ComputeTileVoxels(loaded.params.resolution.tileSize, loaded.params.resolution.cellSize);
+            loaded.params.maxTiles   = NaviDefaults::MAX_TILES;
+        }
+
+        const uint64_t trailingHeaderBytes = isV2 ? sizeof(uint32_t) * 2 : sizeof(uint32_t);
+        uint32_t       tileCount           = 0;
         archive.LoadValue(tileCount);
         const uint64_t remaining = archive.GetRemainingBytes();
-        if (!archive.IsValid() || tileCount > MAX_ASSET_TILES || remaining < sizeof(uint32_t) ||
-            tileCount > (remaining - sizeof(uint32_t)) / MIN_TILE_BYTES) {
+        if (!archive.IsValid() || tileCount > MAX_ASSET_TILES || remaining < trailingHeaderBytes ||
+            tileCount > (remaining - trailingHeaderBytes) / MIN_TILE_BYTES) {
             fail();
             return;
         }
@@ -161,17 +223,54 @@ namespace sky::ai {
             archive.LoadValue(tile.tx);
             archive.LoadValue(tile.ty);
             archive.LoadValue(tile.layer);
-            const uint64_t reservedBytes = (tileCount - i - 1) * MIN_TILE_BYTES + sizeof(uint32_t);
-            if (!seen.emplace(tile.tx, tile.ty, tile.layer).second || !LoadRaw(archive, tile.data, reservedBytes, payloadBytes)) {
+            const uint64_t reservedBytes = (tileCount - i - 1) * MIN_TILE_BYTES + trailingHeaderBytes;
+            if (!archive.IsValid() || !seen.emplace(tile.tx, tile.ty, tile.layer).second ||
+                !LoadRaw(archive, tile.data, reservedBytes, payloadBytes)) {
                 fail();
                 return;
             }
         }
 
-        if (!LoadRaw(archive, loaded.fullData, 0, payloadBytes)) {
+        const uint64_t fullReserved = isV2 ? sizeof(uint32_t) : 0;
+        if (!LoadRaw(archive, loaded.fullData, fullReserved, payloadBytes)) {
             fail();
             return;
         }
+
+        if (isV2) {
+            uint32_t linkCount = 0;
+            archive.LoadValue(linkCount);
+            const uint64_t linkRemaining = archive.GetRemainingBytes();
+            if (!archive.IsValid() || linkCount > MAX_OFFMESH_LINKS ||
+                linkCount > linkRemaining / OFFMESH_LINK_BYTES) {
+                fail();
+                return;
+            }
+            loaded.offMeshLinks.resize(linkCount);
+            for (uint32_t i = 0; i < linkCount; ++i) {
+                auto   &link       = loaded.offMeshLinks[i];
+                uint8_t rawBidir   = 0;
+                uint8_t rawArea    = 0;
+                LoadVector3(archive, link.start);
+                LoadVector3(archive, link.end);
+                archive.LoadValue(link.radius);
+                archive.LoadValue(rawBidir);
+                archive.LoadValue(rawArea);
+                archive.LoadValue(link.flags);
+                archive.LoadValue(link.userId);
+                if (!archive.IsValid() || rawBidir > 1 || rawArea >= static_cast<uint8_t>(NaviAreaType::END)) {
+                    fail();
+                    return;
+                }
+                link.bidirectional = rawBidir != 0;
+                link.area          = static_cast<NaviAreaType>(rawArea);
+                if (!ValidOffMeshLink(link)) {
+                    fail();
+                    return;
+                }
+            }
+        }
+
         *this = std::move(loaded);
     }
 

@@ -15,6 +15,63 @@ namespace sky::weather {
         {
             return stamp.world && stamp.generation != 0 && stamp.revision != 0;
         }
+
+        WeatherResult<EnvironmentFrame> EvaluateEnvironmentImpl(const EnvironmentSettings &settings,
+                                                                const WeatherSnapshot     *snapshot,
+                                                                double                     hostSeconds,
+                                                                const Vector3             *samplePosition)
+        {
+            if (auto error = ValidateEnvironment(settings))
+                return WeatherError{WeatherErrorCode::INVALID_ARGUMENT, *error};
+            if (!std::isfinite(hostSeconds))
+                return WeatherError{WeatherErrorCode::INVALID_ARGUMENT, "Environment host time must be finite"};
+            EnvironmentFrame frame;
+            frame.values           = settings.values;
+            frame.enabled          = settings.enabled;
+            frame.skyEnabled       = settings.skyEnabled;
+            frame.animationSeconds = hostSeconds;
+            if (UsesWeather(settings)) {
+                if (!snapshot || snapshot->stopped) {
+                    if (settings.weather.requireWeather)
+                        return WeatherError{WeatherErrorCode::NOT_READY, "Environment requires a live Weather snapshot"};
+                } else {
+                    if (!ValidStamp(snapshot->stamp) || !std::isfinite(snapshot->simulationSeconds) || snapshot->simulationSeconds < 0.0)
+                        return WeatherError{WeatherErrorCode::INVALID_ARGUMENT, "Invalid Weather snapshot identity or clock"};
+                    WeatherState sampled = snapshot->state;
+                    if (samplePosition) {
+                        if (auto error = snapshot->Sample(*samplePosition, sampled))
+                            return *error;
+                    }
+                    if (auto error = ValidateWeatherState(sampled))
+                        return *error;
+                    frame.source        = snapshot->stamp;
+                    const auto &binding = settings.weather;
+                    if (binding.cloudCoverage)
+                        frame.values.clouds.coverage = sampled.cloudCoverage;
+                    if (binding.cloudWind)
+                        frame.values.clouds.wind = sampled.wind;
+                    if (binding.fogExtinction)
+                        frame.values.fog.extinction = sampled.extinction;
+                    if (binding.simulationClock) {
+                        frame.weatherClock     = true;
+                        frame.animationSeconds = snapshot->simulationSeconds;
+                    }
+                }
+            }
+            auto celestial = EvaluateCelestial(settings.celestial, snapshot);
+            if (auto *error = std::get_if<WeatherError>(&celestial))
+                return *error;
+            frame.celestial    = std::get<CelestialFrame>(celestial);
+            const auto &clouds = frame.values.clouds;
+            frame.cloudOffset  = {static_cast<float>(WrappedTravel(frame.animationSeconds, double(clouds.wind.x) / clouds.scale)),
+                                  static_cast<float>(WrappedTravel(frame.animationSeconds, double(clouds.wind.z) / clouds.scale))};
+            // Float rounding at the periodic boundary maps to the equivalent zero phase.
+            frame.cloudOffset.x = std::fmod(frame.cloudOffset.x, float(ENVIRONMENT_CLOUD_MOTION_PERIOD));
+            frame.cloudOffset.y = std::fmod(frame.cloudOffset.y, float(ENVIRONMENT_CLOUD_MOTION_PERIOD));
+            if (auto error = ValidateEnvironmentFrame(frame))
+                return *error;
+            return frame;
+        }
     } // namespace
 
     WeatherStatus ValidateEnvironmentFrame(const EnvironmentFrame &frame)
@@ -33,51 +90,15 @@ namespace sky::weather {
 
     WeatherResult<EnvironmentFrame> EvaluateEnvironment(const EnvironmentSettings &settings, const WeatherSnapshot *snapshot, double hostSeconds)
     {
-        if (auto error = ValidateEnvironment(settings))
-            return WeatherError{WeatherErrorCode::INVALID_ARGUMENT, *error};
-        if (!std::isfinite(hostSeconds))
-            return WeatherError{WeatherErrorCode::INVALID_ARGUMENT, "Environment host time must be finite"};
-        EnvironmentFrame frame;
-        frame.values           = settings.values;
-        frame.enabled          = settings.enabled;
-        frame.skyEnabled       = settings.skyEnabled;
-        frame.animationSeconds = hostSeconds;
-        if (UsesWeather(settings)) {
-            if (!snapshot || snapshot->stopped) {
-                if (settings.weather.requireWeather)
-                    return WeatherError{WeatherErrorCode::NOT_READY, "Environment requires a live Weather snapshot"};
-            } else {
-                if (!ValidStamp(snapshot->stamp) || !std::isfinite(snapshot->simulationSeconds) || snapshot->simulationSeconds < 0.0)
-                    return WeatherError{WeatherErrorCode::INVALID_ARGUMENT, "Invalid Weather snapshot identity or clock"};
-                if (auto error = ValidateWeatherState(snapshot->state))
-                    return *error;
-                frame.source        = snapshot->stamp;
-                const auto &binding = settings.weather;
-                if (binding.cloudCoverage)
-                    frame.values.clouds.coverage = snapshot->state.cloudCoverage;
-                if (binding.cloudWind)
-                    frame.values.clouds.wind = snapshot->state.wind;
-                if (binding.fogExtinction)
-                    frame.values.fog.extinction = snapshot->state.extinction;
-                if (binding.simulationClock) {
-                    frame.weatherClock     = true;
-                    frame.animationSeconds = snapshot->simulationSeconds;
-                }
-            }
-        }
-        auto celestial = EvaluateCelestial(settings.celestial, snapshot);
-        if (auto *error = std::get_if<WeatherError>(&celestial))
-            return *error;
-        frame.celestial    = std::get<CelestialFrame>(celestial);
-        const auto &clouds = frame.values.clouds;
-        frame.cloudOffset  = {static_cast<float>(WrappedTravel(frame.animationSeconds, double(clouds.wind.x) / clouds.scale)),
-                              static_cast<float>(WrappedTravel(frame.animationSeconds, double(clouds.wind.z) / clouds.scale))};
-        // Float rounding at the periodic boundary maps to the equivalent zero phase.
-        frame.cloudOffset.x = std::fmod(frame.cloudOffset.x, float(ENVIRONMENT_CLOUD_MOTION_PERIOD));
-        frame.cloudOffset.y = std::fmod(frame.cloudOffset.y, float(ENVIRONMENT_CLOUD_MOTION_PERIOD));
-        if (auto error = ValidateEnvironmentFrame(frame))
-            return *error;
-        return frame;
+        return EvaluateEnvironmentImpl(settings, snapshot, hostSeconds, nullptr);
+    }
+
+    WeatherResult<EnvironmentFrame> EvaluateEnvironmentAt(const EnvironmentSettings &settings,
+                                                          const WeatherSnapshot     *snapshot,
+                                                          double                     hostSeconds,
+                                                          const Vector3             &samplePosition)
+    {
+        return EvaluateEnvironmentImpl(settings, snapshot, hostSeconds, &samplePosition);
     }
 
     WeatherStatus ContinueEnvironmentMotion(EnvironmentFrame &next, const EnvironmentFrame &previous)

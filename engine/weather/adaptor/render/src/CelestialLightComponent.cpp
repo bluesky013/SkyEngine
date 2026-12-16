@@ -47,7 +47,6 @@ namespace sky::weather {
     }
     void CelestialLightComponent::Reflect(SerializationContext *context)
     {
-        context->Register<CelestialLightSettings>("CelestialLightSettings").Member<&CelestialLightSettings::moon>("moon");
         context->Register<CelestialLightComponent>("WeatherCelestialLightComponent");
         ComponentFactory::Get()->RegisterComponent<CelestialLightComponent>("Weather");
     }

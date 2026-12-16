@@ -112,6 +112,9 @@
     {
       "name": "SandboxModule",
       "dependencies": [
+        "Content.World",
+        "Audio.World",
+        "Script.World",
         "Aurora.Render",
         "Aurora.ShaderCompiler",
         "Aurora.Render.Editor",
@@ -120,8 +123,16 @@
         "Content.Editor"
       ],
       "optionalDependencies": [
+        "JoltPhysicsModule",
+        "JoltPhysicsRenderModule",
         "RecastNavigation.Editor",
         "Animation.Editor",
+        "SoftBody.World",
+        "SoftBody.Editor",
+        "Particle.Editor",
+        "Weather.Render",
+        "Weather.Particle",
+        "Weather.Editor",
         "SkyUsd.Editor"
       ]
     },
@@ -132,7 +143,9 @@
     },
     {
       "name": "JoltPhysicsRenderModule",
-      "dependencies": [],
+      "dependencies": [
+        "Aurora.Metadata"
+      ],
       "buildOption": "SKY_BUILD_JOLT"
     },
     {
@@ -168,6 +181,9 @@
       "dependencies": [
         "RecastNavigation",
         "Content.Metadata"
+      ],
+      "optionalDependencies": [
+        "JoltPhysicsModule"
       ]
     },
     {
@@ -241,6 +257,21 @@
         "Weather.Metadata",
         "Weather.World",
         "Particle.World"
+      ]
+    },
+    {
+      "name": "Weather.Builder",
+      "buildOption": "SKY_BUILD_WEATHER",
+      "dependencies": [
+        "Weather.Metadata"
+      ]
+    },
+    {
+      "name": "Weather.Editor",
+      "buildOption": "SKY_BUILD_WEATHER",
+      "dependencies": [
+        "Weather.Metadata",
+        "Weather.World"
       ]
     },
     {

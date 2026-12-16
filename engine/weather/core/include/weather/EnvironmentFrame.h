@@ -23,6 +23,10 @@ namespace sky::weather {
 
     WeatherStatus                   ValidateEnvironmentFrame(const EnvironmentFrame &);
     WeatherResult<EnvironmentFrame> EvaluateEnvironment(const EnvironmentSettings &, const WeatherSnapshot *, double hostSeconds);
+    WeatherResult<EnvironmentFrame> EvaluateEnvironmentAt(const EnvironmentSettings &,
+                                                          const WeatherSnapshot *,
+                                                          double         hostSeconds,
+                                                          const Vector3 &samplePosition);
     // Cosmetic integration at extraction cadence; discontinuities keep the freshly evaluated anchor.
     WeatherStatus ContinueEnvironmentMotion(EnvironmentFrame &next, const EnvironmentFrame &previous);
 } // namespace sky::weather

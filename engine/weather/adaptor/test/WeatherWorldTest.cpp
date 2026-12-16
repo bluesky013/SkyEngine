@@ -7,6 +7,7 @@
 #include <core/archive/StreamArchive.h>
 #include <framework/interface/Interface.h>
 #include <framework/serialization/JsonArchive.h>
+#include <framework/world/TransformComponent.h>
 #include <framework/world/WorldDesc.h>
 #include <framework/world/WorldSubSystemRegistry.h>
 #include <gtest/gtest.h>
@@ -14,6 +15,7 @@
 #include <weather/IWeatherSession.h>
 #include <weather/assets/WeatherArchive.h>
 #include <weather/world/WeatherSystem.h>
+#include <weather/world/WeatherVolumeComponent.h>
 
 using namespace sky;
 using namespace sky::weather;
@@ -250,11 +252,70 @@ TEST_F(WeatherWorld, DirectJsonPreservesSupportedDoubleConfigBoundaries)
     }
 }
 
+TEST_F(WeatherWorld, WeatherVolumeComponentSyncsInlineVolumesAndTransformOnPreTick)
+{
+    WorldPtr world(World::CreateWorld());
+    auto     weather = std::make_unique<WeatherSystem>();
+    WeatherConfig config;
+    config.initial.rainRate      = 0.f;
+    config.initial.cloudCoverage = 0.1f;
+    ASSERT_FALSE(weather->SetConfig(config));
+    world->AddSubSystem(Name(WeatherSystem::NAME.data()), weather.release());
+
+    auto *actor = world->CreateActor("StormBox");
+    ASSERT_NE(actor, nullptr);
+    auto *transform = actor->GetComponent<TransformComponent>();
+    if (!transform)
+        transform = actor->AddComponent<TransformComponent>();
+    ASSERT_NE(transform, nullptr);
+    Transform local;
+    local.translation = {30.f, 0.f, 0.f};
+    transform->SetLocalTransform(local);
+    auto *volume = actor->AddComponent<WeatherVolumeComponent>();
+    ASSERT_NE(volume, nullptr);
+    WeatherVolumeSettings settings;
+    settings.shape               = WeatherVolumeShape::BOX;
+    settings.halfExtents         = {5.f, 5.f, 5.f};
+    settings.blendDistance       = 5.f;
+    settings.priority            = 10;
+    settings.weight              = 1.f;
+    settings.state.rainRate      = 0.5f;
+    settings.state.cloudCoverage = 0.9f;
+    ASSERT_TRUE(volume->SetSettings(settings));
+
+    world->StartSimulation();
+    world->Tick(0.1f);
+
+    auto *provider = Interface<IWeatherWorldProvider>::Get()->GetApi();
+    ASSERT_NE(provider, nullptr);
+    const auto resolved = provider->Resolve(world->GetRuntimeId());
+    ASSERT_TRUE(std::holds_alternative<std::shared_ptr<IWeatherSession>>(resolved));
+    const auto snapshot = std::get<std::shared_ptr<IWeatherSession>>(resolved)->AcquireSnapshot();
+    ASSERT_NE(snapshot, nullptr);
+    ASSERT_EQ(snapshot->volumes.size(), 1u);
+
+    WeatherState outside, inside;
+    ASSERT_FALSE(snapshot->Sample({0.f, 0.f, 0.f}, outside));
+    ASSERT_FALSE(snapshot->Sample({30.f, 0.f, 0.f}, inside));
+    EXPECT_FLOAT_EQ(outside.rainRate, 0.f);
+    EXPECT_FLOAT_EQ(inside.rainRate, 0.5f);
+    EXPECT_FLOAT_EQ(inside.cloudCoverage, 0.9f);
+
+    // Disabling the volume removes it from the published snapshot on next PreTick.
+    settings.enabled = false;
+    ASSERT_TRUE(volume->SetSettings(settings));
+    world->Tick(0.1f);
+    const auto afterDisable = std::get<std::shared_ptr<IWeatherSession>>(resolved)->AcquireSnapshot();
+    ASSERT_NE(afterDisable, nullptr);
+    EXPECT_TRUE(afterDisable->volumes.empty());
+}
+
 int main(int argc, char **argv)
 {
     testing::InitGoogleTest(&argc, argv);
     sky::content::RegisterContentAssets(sky::SerializationContext::Get());
     RegisterWeatherMetadata(SerializationContext::Get());
+    WeatherVolumeComponent::Reflect(SerializationContext::Get());
     SerializationContext::Get()->Register<WeatherReader>("WeatherTestReader");
     return RUN_ALL_TESTS();
 }

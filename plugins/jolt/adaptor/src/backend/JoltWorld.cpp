@@ -222,7 +222,7 @@ namespace sky::phy {
         if (!Ready()) {
             return {};
         }
-        if (!ValidTransform(desc.transform) || desc.kind > BodyKind::Kinematic || !Finite(desc.mass) || desc.mass <= 0 || !Finite(desc.inertia) ||
+        if (!ValidTransform(desc.transform) || desc.kind >= BodyKind::END || !Finite(desc.mass) || desc.mass <= 0 || !Finite(desc.inertia) ||
             desc.inertia.x < 0 || desc.inertia.y < 0 || desc.inertia.z < 0) {
             Fail(PhysicsError::InvalidArgument, "Invalid body descriptor");
             return {};
@@ -337,7 +337,7 @@ namespace sky::phy {
         if (!Ready())
             return status;
         auto *entry = Resolve(id);
-        if (!entry || entry->kind != Kind::Body || kind > BodyKind::Kinematic || !Finite(mass) || mass <= 0) {
+        if (!entry || entry->kind != Kind::Body || kind >= BodyKind::END || !Finite(mass) || mass <= 0) {
             Fail(PhysicsError::InvalidArgument, "Invalid body properties or handle");
             return status;
         }

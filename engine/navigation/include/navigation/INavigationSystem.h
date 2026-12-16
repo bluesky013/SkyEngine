@@ -6,9 +6,12 @@
 
 #include <core/async/Task.h>
 #include <framework/world/World.h>
+#include <navigation/INavCrowd.h>
 #include <navigation/NaviGeometryProvider.h>
 #include <navigation/NaviMeshTypes.h>
 #include <navigation/NaviPath.h>
+
+#include <vector>
 
 namespace sky::ai {
     class NaviPathQueryTask : public Task {
@@ -29,6 +32,11 @@ namespace sky::ai {
         static constexpr std::string_view   NAME                                        = "Navigation";
         virtual const CounterPtr<NaviMesh> &GetNaviMesh() const                         = 0;
         virtual void                        OnNavMeshChanged()                          = 0;
+        // Lightweight notification for incremental tile updates (cancels stale queries without tearing down streaming or crowd).
+        virtual void                        OnNavMeshTilesChanged()
+        {
+            OnNavMeshChanged();
+        }
         virtual bool                        SetupStreaming(const NaviMeshData &data)    = 0;
         virtual void                        SetStreamingEnabled(bool enable)            = 0;
         virtual void                        SetStreamingFocus(const Vector3 &position)  = 0;
@@ -41,8 +49,79 @@ namespace sky::ai {
         virtual void                                        RemoveGeometryProvider(INaviGeometryProvider *provider)          = 0;
         virtual const std::vector<INaviGeometryProvider *> &GetGeometryProviders() const                                     = 0;
         virtual NaviPathQueryTaskPtr RequestPath(const Vector3 &start, const Vector3 &end, const NaviQueryFilterPtr &filter) = 0;
-        virtual void                 CancelPath(const NaviPathQueryTaskPtr &task)                                            = 0;
-        virtual void                 SetQueryBudget(uint32_t maxConcurrent)                                                  = 0;
-        virtual uint32_t             GetActiveQueryCount() const                                                             = 0;
+        virtual NaviPathQueryTaskPtr
+        RequestPath(const Vector3 &start, const Vector3 &end, const NaviQueryFilterPtr &filter, const NaviPathQueryParam &param)
+        {
+            (void)param;
+            return RequestPath(start, end, filter);
+        }
+        virtual void     CancelPath(const NaviPathQueryTaskPtr &task) = 0;
+        virtual void     SetQueryBudget(uint32_t maxConcurrent)       = 0;
+        virtual uint32_t GetActiveQueryCount() const                  = 0;
+
+        // Dynamic obstacles backed by the active nav mesh tile cache.
+        virtual NaviObstacleId AddCylinderObstacle(const Vector3 &position, float radius, float height)
+        {
+            auto mesh = GetNaviMesh();
+            return mesh ? mesh->AddCylinderObstacle(position, radius, height) : INVALID_NAVI_OBSTACLE;
+        }
+        virtual NaviObstacleId AddBoxObstacle(const Vector3 &center, const Vector3 &halfExtents, float yRadians)
+        {
+            auto mesh = GetNaviMesh();
+            return mesh ? mesh->AddBoxObstacle(center, halfExtents, yRadians) : INVALID_NAVI_OBSTACLE;
+        }
+        virtual bool RemoveObstacle(NaviObstacleId id)
+        {
+            auto mesh = GetNaviMesh();
+            return mesh ? mesh->RemoveObstacle(id) : false;
+        }
+
+        // World-scoped build modifiers and off-mesh links consumed by generation and tile-cache mesh processing.
+        virtual NaviModifierId AddModifierVolume(const NaviModifierVolume &)
+        {
+            return INVALID_NAVI_MODIFIER;
+        }
+        virtual bool UpdateModifierVolume(NaviModifierId, const NaviModifierVolume &)
+        {
+            return false;
+        }
+        virtual void RemoveModifierVolume(NaviModifierId)
+        {
+        }
+        virtual std::vector<NaviModifierVolume> GetModifierVolumes() const
+        {
+            return {};
+        }
+
+        virtual NaviOffMeshLinkId AddOffMeshLink(const NaviOffMeshLink &)
+        {
+            return INVALID_NAVI_OFFMESH_LINK;
+        }
+        virtual bool UpdateOffMeshLink(NaviOffMeshLinkId, const NaviOffMeshLink &)
+        {
+            return false;
+        }
+        virtual void RemoveOffMeshLink(NaviOffMeshLinkId)
+        {
+        }
+        virtual std::vector<NaviOffMeshLink> GetOffMeshLinks() const
+        {
+            return {};
+        }
+
+        virtual INavCrowd *GetCrowd()
+        {
+            return nullptr;
+        }
+        virtual const INavCrowd *GetCrowd() const
+        {
+            return nullptr;
+        }
+
+        virtual NaviMeshStats GetStats() const
+        {
+            auto mesh = GetNaviMesh();
+            return mesh ? mesh->GetStats() : NaviMeshStats{};
+        }
     };
 } // namespace sky::ai

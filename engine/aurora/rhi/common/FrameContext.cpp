@@ -1,7 +1,6 @@
 
 #include <common/FrameContext.h>
 #include <common/FrameTransientPool.h>
-#include <common/FrameTransientPool.h>
 
 #include <algorithm>
 #include <array>

@@ -54,8 +54,9 @@ namespace sky::weather {
             return false;
         }
         std::vector<particle::ParticleInstanceInput> values;
-        for (const auto &binding : settings) {
-            const auto evaluated = EvaluatePrecipitation(binding, *snapshot);
+        values.reserve(settings.size());
+        for (size_t i = 0; i < settings.size(); ++i) {
+            const auto evaluated = EvaluatePrecipitationAt(settings[i], *snapshot, requests[i].position);
             if (const auto *failure = std::get_if<WeatherError>(&evaluated)) {
                 error = failure->message;
                 return false;

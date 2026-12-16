@@ -11,7 +11,6 @@
 #include <aurora/adaptor/renderer/ISceneLightInputProvider.h>
 #include <aurora/adaptor/renderer/ISceneRenderExtensionSource.h>
 #include <aurora/adaptor/renderer/SceneAssetSource.h>
-#include <aurora/adaptor/renderer/SceneExtensionRetirementQueue.h>
 #include <aurora/adaptor/renderer/SceneRenderExtensionSourceRegistry.h>
 #include <aurora/pipeline/SceneHighlight.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
@@ -20,6 +19,7 @@
 #include <aurora/shader/ShaderResolver.h>
 #include <cmath>
 #include <core/logger/Logger.h>
+#include <core/profile/Profiler.h>
 #include <cstdio>
 #include <editor/core/document/EditorWorldContext.h>
 #include <editor/core/resource/SandboxResources.h>
@@ -193,7 +193,6 @@ namespace sky::editor {
     {
         if (!host.Get() || started)
             return;
-        ++extensionEpoch;
         auto *window = NativeWindowManager::Get()->GetMainWindow();
         if (!window) {
             Fail({RendererErrorCode::NOT_READY, "Editor main window is unavailable"});
@@ -223,6 +222,7 @@ namespace sky::editor {
         view.scene  = SCENE;
         view.output = CONTENT;
         pending->commands.push_back(CreateView{{0, 1}, view});
+        extensionHost.Begin(SCENE_FEATURE);
         started = true;
         if (IsGpuProfileActive())
             gpuProfile.lastProgress = std::chrono::steady_clock::now();
@@ -345,6 +345,7 @@ namespace sky::editor {
                     previewSessions->OnEvent(event);
                 if (const auto *failure = std::get_if<RendererFailure>(&event))
                     Fail(failure->error);
+                extensionHost.OnEvent(event);
                 ObserveGpuProfile(event);
                 if (const auto *pixels = std::get_if<ViewportReadback>(&event); pixels && readback) {
                     LOG_I("EditorRender", "scene readback delivered (%ux%u)", pixels->extent.width, pixels->extent.height);
@@ -381,9 +382,13 @@ namespace sky::editor {
     }
     void EditorRenderer::Tick(float delta)
     {
+        SKY_PROFILE_NAME("EditorRenderer::Tick")
         if (!started || !host.Get())
             return;
-        Poll();
+        {
+            SKY_PROFILE_NAME("EditorRender::Poll")
+            Poll();
+        }
         const auto profileTimeout = std::chrono::seconds(gpuProfile.completedFrames ? 120 : 600);
         if (IsGpuProfileActive() && std::chrono::steady_clock::now() - gpuProfile.lastProgress > profileTimeout) {
             Fail({RendererErrorCode::NOT_READY, gpuProfile.completedFrames ? "GPU profiling made no completed World-frame progress for 120 seconds"
@@ -394,9 +399,12 @@ namespace sky::editor {
             return;
         if (!framePacer->CanBuild())
             return;
+        if (std::isfinite(delta) && delta > 0.f)
+            presentationSeconds += static_cast<double>(delta);
         pending               = std::make_unique<FramePacket>();
         pending->sequence     = ++sequence;
         pending->deltaSeconds = delta;
+        pending->timeSeconds  = presentationSeconds;
         std::unique_ptr<ISceneLightInputExtraction> lightExtraction;
         if (auto *provider = Interface<ISceneLightInputProvider>::Get()->GetApi()) {
             auto extraction = provider->BeginExtraction(pending->timeSeconds);
@@ -407,36 +415,40 @@ namespace sky::editor {
             lightExtraction = std::move(std::get<std::unique_ptr<ISceneLightInputExtraction>>(extraction));
         }
         std::vector<std::string> closed;
-        for (auto &surface : surfaces) {
-            if (surface->closed && !surface->closeNotified) {
-                surface->closeNotified = true;
-                closed.push_back(surface->panelId);
+        {
+            SKY_PROFILE_NAME("EditorRender::SurfacesAndGuiPaint")
+            for (auto &surface : surfaces) {
+                if (surface->closed && !surface->closeNotified) {
+                    surface->closeNotified = true;
+                    closed.push_back(surface->panelId);
+                }
+                const bool   created = surface->output->IsCreated();
+                ViewportDesc desc{ViewportKind::NATIVE_WINDOW, surface->extent, PixelFormat::BGRA8_UNORM,
+                                  reinterpret_cast<uintptr_t>(surface->window->GetNativeHandle())};
+                if (!surface->output->Prepare(*pending, desc, surface->closed, surface->window->RetainNativeHandle()))
+                    continue;
+                if (!created) {
+                    surface->revision        = 0;
+                    surface->submittedExtent = surface->extent;
+                } else if (surface->extent.width != surface->submittedExtent.width || surface->extent.height != surface->submittedExtent.height) {
+                    pending->commands.push_back(ResizeViewport{surface->output->Output(), surface->extent, ++surface->revision});
+                    surface->submittedExtent = surface->extent;
+                }
+                if (!surface->extent.width || !surface->extent.height)
+                    continue;
+                surface->paint.Begin({0, 0, float(surface->extent.width), float(surface->extent.height)});
+                if (withPreview && surface->panelId == "SkyEngine Preview")
+                    surface->paint.AddTexturedQuad({0, 0, float(surface->extent.width), float(surface->extent.height)}, {0, 0, 1, 1}, 1, 0xFFFFFFFF);
+                else if (guiSource)
+                    guiSource(surface->id, surface->paint, surface->extent.width, surface->extent.height);
             }
-            const bool   created = surface->output->IsCreated();
-            ViewportDesc desc{ViewportKind::NATIVE_WINDOW, surface->extent, PixelFormat::BGRA8_UNORM,
-                              reinterpret_cast<uintptr_t>(surface->window->GetNativeHandle())};
-            if (!surface->output->Prepare(*pending, desc, surface->closed, surface->window->RetainNativeHandle()))
-                continue;
-            if (!created) {
-                surface->revision        = 0;
-                surface->submittedExtent = surface->extent;
-            } else if (surface->extent.width != surface->submittedExtent.width || surface->extent.height != surface->submittedExtent.height) {
-                pending->commands.push_back(ResizeViewport{surface->output->Output(), surface->extent, ++surface->revision});
-                surface->submittedExtent = surface->extent;
-            }
-            if (!surface->extent.width || !surface->extent.height)
-                continue;
-            surface->paint.Begin({0, 0, float(surface->extent.width), float(surface->extent.height)});
-            if (withPreview && surface->panelId == "SkyEngine Preview")
-                surface->paint.AddTexturedQuad({0, 0, float(surface->extent.width), float(surface->extent.height)}, {0, 0, 1, 1}, 1, 0xFFFFFFFF);
-            else if (guiSource)
-                guiSource(surface->id, surface->paint, surface->extent.width, surface->extent.height);
         }
         if (sceneExtent.width != submittedSceneExtent.width || sceneExtent.height != submittedSceneExtent.height) {
             pending->commands.push_back(ResizeViewport{CONTENT, sceneExtent, ++sceneRevision});
             submittedSceneExtent = sceneExtent;
         }
         if (sceneBridge && !sceneSource) {
+            SKY_PROFILE_NAME("EditorRender::SceneBridge")
             if (const auto error = sceneBridge->Append(*pending, SCENE, CONTENT)) {
                 Fail(*error);
                 return;
@@ -482,22 +494,19 @@ namespace sky::editor {
         }
         if (sceneSource)
             sceneSource(*pending, scene.GetSceneId());
-        if (!sceneSource)
+        if (!sceneSource) {
+            SKY_PROFILE_NAME("EditorRender::SceneOverlays")
             SceneOverlayRegistry::Get()->Append(*pending, scene.GetSceneId(), EditorWorldContext::Get()->GetWorld(), host.Get()->GetInfo(),
                                                 sceneResources);
+        }
         if (previewSessions) {
             if (const auto error = previewSessions->Append(*pending)) {
                 Fail(*error);
                 return;
             }
         }
-        std::vector<SceneExtensionRetirement> retirements;
-        SceneExtensionRetirementQueue::Get()->Drain(retirements);
-        for (const auto &retirement : retirements)
-            if (retirement.scene == SCENE_FEATURE)
-                pending->featureCommands.push_back(RetireSceneExtension{retirement.extension, retirement.scene});
-        auto *extensionSources = SceneRenderExtensionSourceRegistry::Get();
-        if (!extensionSources->Empty()) {
+        extensionHost.DrainRetirements(*pending, host.Get()->GetInfo().deviceEpoch);
+        if (extensionHost.HasSources()) {
             std::vector<SceneExtensionSourceView> extensionViews;
             const auto                           *world = EditorWorldContext::Get()->GetWorld();
             if (!sceneSource && world) {
@@ -507,26 +516,28 @@ namespace sky::editor {
             }
             if (previewSessions)
                 previewSessions->CollectExtensionViews(extensionViews);
-            if (const auto error = extensionSources->Append(
-                    *pending, {SCENE_FEATURE, extensionEpoch, host.Get()->GetInfo(), sceneResources, extensionViews, shaderResources})) {
+            if (const auto error = extensionHost.AppendSources(*pending, host.Get()->GetInfo(), sceneResources, extensionViews, shaderResources)) {
                 Fail(*error);
                 return;
             }
         }
         lightExtraction.reset();
-        // All windows finish glyph generation before snapshots select the final atlas revision.
-        for (const auto &surface : surfaces) {
-            if (surface->closed || surface->output->IsRetiring() || !surface->extent.width || !surface->extent.height)
-                continue;
-            auto snapshot = textures->Snapshot(Name(UI_FEATURE), surface->output->Output(), surface->extent, surface->paint.GetDrawData(),
-                                               {CONTENT, sceneRevision});
-            if (const auto *error = std::get_if<RendererError>(&snapshot)) {
-                Fail(*error);
-                return;
+        {
+            SKY_PROFILE_NAME("EditorRender::UiSnapshotsAndFlush")
+            // All windows finish glyph generation before snapshots select the final atlas revision.
+            for (const auto &surface : surfaces) {
+                if (surface->closed || surface->output->IsRetiring() || !surface->extent.width || !surface->extent.height)
+                    continue;
+                auto snapshot = textures->Snapshot(Name(UI_FEATURE), surface->output->Output(), surface->extent, surface->paint.GetDrawData(),
+                                                   {CONTENT, sceneRevision});
+                if (const auto *error = std::get_if<RendererError>(&snapshot)) {
+                    Fail(*error);
+                    return;
+                }
+                pending->extensions.push_back(std::move(std::get<FrameExtensionPayload>(snapshot)));
             }
-            pending->extensions.push_back(std::move(std::get<FrameExtensionPayload>(snapshot)));
+            textures->Flush(*pending);
         }
-        textures->Flush(*pending);
         if (sceneReadbackRequested) {
             pending->readbacks.push_back(CONTENT);
             sceneReadbackRequested = false;
@@ -534,7 +545,10 @@ namespace sky::editor {
         }
         if (IsGpuProfileActive() && sceneWorldBound && sceneBridge && !sceneSource)
             gpuProfile.pending = GpuProfileFrame{pending->sequence, sceneExtent};
-        Submit();
+        {
+            SKY_PROFILE_NAME("EditorRender::Submit")
+            Submit();
+        }
         std::erase_if(surfaces, [&](const auto &surface) {
             if (!surface->closed || surface->output->IsCreated())
                 return false;
@@ -551,6 +565,7 @@ namespace sky::editor {
         if (IsGpuProfileActive())
             FailGpuProfile(error.message);
         LOG_E("EditorRender", "%s", error.message.c_str());
+        pending.reset();
         if (host.Get())
             host.Get()->RequestShutdown();
         if (auto *system = Interface<ISystemNotify>::Get()->GetApi())
@@ -596,6 +611,8 @@ namespace sky::editor {
         guiSource   = {};
         sceneSource = {};
         pending.reset();
+        const uint64_t deviceEpoch = host.Get() ? host.Get()->GetInfo().deviceEpoch : 0;
+        extensionHost.Reset(deviceEpoch);
         host.Shutdown();
         SceneOverlayRegistry::Get()->OnRendererStopped();
         if (previewSessions) {
@@ -622,7 +639,8 @@ namespace sky::editor {
         for (auto &surface : surfaces)
             surface->window->SetCloseDeferred(false);
         surfaces.clear();
-        sequence       = 0;
+        sequence            = 0;
+        presentationSeconds = 0.0;
         nextSurfaceId  = 1;
         nextViewportId = 1024;
         sceneRevision = viewRevision = 0;
@@ -652,8 +670,10 @@ namespace sky::editor {
     void EditorRenderer::DestroySurface(uint32_t id)
     {
         for (auto &surface : surfaces)
-            if (surface->id == id)
-                surface->closed = true;
+            if (surface->id == id) {
+                surface->closed        = true;
+                surface->closeNotified = true;
+            }
     }
     uint32_t EditorRenderer::SurfaceIdForWindow(const NativeWindow *window) const
     {

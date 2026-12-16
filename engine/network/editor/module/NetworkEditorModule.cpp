@@ -26,11 +26,10 @@ namespace sky::net::editor {
             if (initialized) {
                 return true;
             }
-            if (!extensionStaged) {
+            if (!stagedExtension) {
                 auto sharedModel = std::make_shared<NetworkDiagnosticsModel>();
                 if (auto *registry = sky::editor::EditorExtensionRegistry::Get()) {
-                    registry->Add(std::make_unique<NetworkEditorExtension>(std::move(sharedModel)));
-                    extensionStaged = true;
+                    stagedExtension = registry->Add(std::make_unique<NetworkEditorExtension>(std::move(sharedModel)));
                 }
             }
             initialized = true;
@@ -39,12 +38,13 @@ namespace sky::net::editor {
 
         void Shutdown() override
         {
+            stagedExtension.Reset();
             initialized = false;
         }
 
     private:
-        bool initialized     = false;
-        bool extensionStaged = false;
+        bool                               initialized = false;
+        sky::editor::ScopedEditorExtension stagedExtension;
     };
 
 } // namespace sky::net::editor

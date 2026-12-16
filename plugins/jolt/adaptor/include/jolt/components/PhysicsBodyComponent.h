@@ -19,7 +19,7 @@ namespace sky {
 namespace sky::phy {
 
     class IPhysicsWorld;
-    enum class PhysicsShapeSource : uint8_t { Inline, Asset };
+    enum class PhysicsShapeSource : uint8_t { Inline, Asset, END };
 
     struct PhysicsBodyData {
         float    mass = 1.f;

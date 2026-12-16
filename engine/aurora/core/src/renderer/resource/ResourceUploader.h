@@ -48,6 +48,7 @@ namespace sky::aurora {
         size_t                                 PollCompleted(std::span<FrameCompletion>);
         uint64_t                               InflightBytes() const noexcept;
         uint64_t                               PendingResourceBytes() const noexcept;
+        bool                                   HasPendingWork() const noexcept;
 
     private:
         ResourceUploader();

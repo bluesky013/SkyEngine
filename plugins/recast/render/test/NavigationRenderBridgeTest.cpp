@@ -120,6 +120,12 @@ TEST(NavigationRenderBridgeTest, EmitsOwnedTrianglePayloadAndReusesUnchangedGeom
     FramePacket unchanged;
     EXPECT_TRUE(bridge.Append(unchanged, SLOT, INFO, Triangle(), resources, resources.materialId));
     EXPECT_TRUE(unchanged.commands.empty());
+    // While the previous mesh upload is still in flight, replacement must defer instead of cancelling the upload.
+    FramePacket deferred;
+    EXPECT_TRUE(bridge.Append(deferred, SLOT, INFO, Triangle(2), resources, resources.materialId));
+    EXPECT_TRUE(deferred.commands.empty());
+    EXPECT_TRUE(deferred.releasedResources.empty());
+    bridge.OnEvent(ResourceStateChanged{payload.resource, RenderResourceState::RESIDENT});
     FramePacket updated;
     EXPECT_TRUE(bridge.Append(updated, SLOT, INFO, Triangle(2), resources, resources.materialId));
     EXPECT_EQ(Count<SetRenderMesh>(updated), 1u);
@@ -198,6 +204,12 @@ TEST(NavigationRenderBridgeTest, MaterialOwnsDependenciesWithoutAnyPlaneAssetAnd
     EXPECT_EQ(resources.loads, 1u);
     const auto oldTexture = std::get<ResourceCpuReady>(create.commands.front()).payload.resource;
     EXPECT_EQ(oldTexture.product, resources.textureId);
+    const auto meshCmd = std::ranges::find_if(create.commands, [](const auto &command) {
+        const auto *ready = std::get_if<ResourceCpuReady>(&command);
+        return ready && ready->payload.mesh.has_value();
+    });
+    ASSERT_NE(meshCmd, create.commands.end());
+    bridge.OnEvent(ResourceStateChanged{std::get<ResourceCpuReady>(*meshCmd).payload.resource, RenderResourceState::RESIDENT});
     ++resources.revision;
     FramePacket update;
     ASSERT_TRUE(bridge.Append(update, SLOT, INFO, Triangle(), resources, resources.materialId));
@@ -228,4 +240,39 @@ TEST(NavigationRenderBridgeTest, PendingOrFailedMaterialPublishesNoPartialResour
     EXPECT_EQ(bridge.GetError(), "Material failed");
     resources.failed = false;
     EXPECT_TRUE(bridge.Append(packet, SLOT, INFO, Triangle(), resources, resources.materialId));
+}
+
+TEST(NavigationRenderBridgeTest, BoundsReflectYOffsetAndSetTintRebindsMaterial)
+{
+    NavigationRenderBridge bridge;
+    MaterialSource         resources;
+    FramePacket            first;
+    ASSERT_TRUE(bridge.Append(first, SLOT, INFO, Triangle(), resources, resources.materialId));
+    const auto meshCmd = std::ranges::find_if(first.commands, [](const auto &command) {
+        const auto *ready = std::get_if<ResourceCpuReady>(&command);
+        return ready && ready->payload.mesh.has_value();
+    });
+    ASSERT_NE(meshCmd, first.commands.end());
+    ASSERT_TRUE(std::get<ResourceCpuReady>(*meshCmd).payload.metadata.bounds.has_value());
+    EXPECT_FLOAT_EQ(std::get<ResourceCpuReady>(*meshCmd).payload.metadata.bounds->min.y, 0.02f);
+    EXPECT_FLOAT_EQ(std::get<ResourceCpuReady>(*meshCmd).payload.metadata.bounds->max.y, 0.02f);
+
+    bridge.OnEvent(ResourceStateChanged{std::get<ResourceCpuReady>(*meshCmd).payload.resource, RenderResourceState::RESIDENT});
+    bridge.SetTint({0.95f, 0.25f, 0.20f, 0.55f});
+    FramePacket recolored;
+    ASSERT_TRUE(bridge.Append(recolored, SLOT, INFO, Triangle(), resources, resources.materialId));
+    const auto matCmd = std::ranges::find_if(recolored.commands, [](const auto &command) {
+        const auto *ready = std::get_if<ResourceCpuReady>(&command);
+        return ready && ready->payload.material.has_value();
+    });
+    ASSERT_NE(matCmd, recolored.commands.end());
+    const auto &values    = std::get<ResourceCpuReady>(*matCmd).payload.material->techniques.front().parameters.values;
+    const auto  tintValue = std::ranges::find(values, Name("gMaterial.tint"), &RenderMaterialValue::name);
+    ASSERT_NE(tintValue, values.end());
+    Vector4 tint;
+    std::memcpy(&tint, tintValue->value.bytes.data(), sizeof(tint));
+    EXPECT_FLOAT_EQ(tint.x, 0.95f);
+    EXPECT_FLOAT_EQ(tint.y, 0.25f);
+    EXPECT_FLOAT_EQ(tint.z, 0.20f);
+    EXPECT_FLOAT_EQ(tint.w, 0.55f);
 }

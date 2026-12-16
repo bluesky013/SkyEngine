@@ -256,6 +256,32 @@ TEST(OctreeTest, ClearTree)
     ASSERT_EQ(octree.GetElementCount(), 1);
 }
 
+TEST(OctreeTest, UpdateElementMovingAcrossOctantsRemainsQueryable)
+{
+    Octree<TestOctElementRef>      octree(4.f);
+    std::vector<TestOctElementRef> elements;
+    for (uint32_t i = 0; i < 8; ++i) {
+        TestOctElementRef ele = new TestOctElement(i + 1);
+        const float       p   = -1.5f + static_cast<float>(i) * 0.05f;
+        ele->boundingBox      = AABB{Vector3(p - 0.02f, p - 0.02f, p - 0.02f), Vector3(p + 0.02f, p + 0.02f, p + 0.02f)};
+        octree.AddElement(ele);
+        elements.push_back(ele);
+    }
+    ASSERT_GT(octree.GetNodeCount(), 1u);
+    ASSERT_NE(elements[0]->index.nodeIndex, 0u);
+
+    elements[0]->boundingBox = AABB{Vector3(1.2f, 1.2f, 1.2f), Vector3(1.4f, 1.4f, 1.4f)};
+    octree.UpdateElement(elements[0]->index, elements[0]);
+
+    bool found = false;
+    octree.ForeachWithBoundTest(AABB{Vector3(1.1f, 1.1f, 1.1f), Vector3(1.5f, 1.5f, 1.5f)}, [&](const TestOctElementRef &ele) {
+        if (ele->id == elements[0]->id) {
+            found = true;
+        }
+    });
+    EXPECT_TRUE(found);
+}
+
 TEST(OctreeTest, LargeScaleTest)
 {
     Octree<TestOctElementRef> octree(10.f);
@@ -344,6 +370,44 @@ TEST(OctreeTest, InvalidRemoveHandling)
     octree.RemoveElement(invalidIndex);  // Should handle gracefully
 
     ASSERT_EQ(octree.GetElementCount(), 0);
+}
+
+TEST(OctreeTest, QueryCullsDisjointChildrenAndKeepsOutOfRootElements)
+{
+    Octree<TestOctElementRef> octree(2.f);
+
+    // Populate two opposite octants deeply enough to subdivide.
+    for (uint32_t i = 0; i < 6; ++i) {
+        auto pos         = new TestOctElement(100 + i);
+        pos->boundingBox = AABB{Vector3(0.4f + i * 0.02f), Vector3(0.45f + i * 0.02f)};
+        octree.AddElement(pos);
+
+        auto neg         = new TestOctElement(200 + i);
+        neg->boundingBox = AABB{Vector3(-0.7f + i * 0.02f), Vector3(-0.65f + i * 0.02f)};
+        octree.AddElement(neg);
+    }
+
+    // Element outside root [-1, 1] must stay in root and remain queryable.
+    auto outside         = new TestOctElement(999);
+    outside->boundingBox = AABB{Vector3(2.4f, 2.4f, 2.4f), Vector3(2.6f, 2.6f, 2.6f)};
+    octree.AddElement(outside);
+
+    ASSERT_GT(octree.GetNodeCount(), 1u);
+
+    std::vector<TestOctElementRef> result;
+    octree.ForeachWithBoundTest(AABB{Vector3(0.35f), Vector3(0.75f)},
+                                [&result](const TestOctElementRef &ele) { result.emplace_back(ele); });
+    ASSERT_EQ(result.size(), 6u);
+    for (const auto &ele : result) {
+        EXPECT_GE(ele->id, 100u);
+        EXPECT_LT(ele->id, 200u);
+    }
+
+    result.clear();
+    octree.ForeachWithBoundTest(AABB{Vector3(2.3f), Vector3(2.7f)},
+                                [&result](const TestOctElementRef &ele) { result.emplace_back(ele); });
+    ASSERT_EQ(result.size(), 1u);
+    EXPECT_EQ(result[0]->id, 999u);
 }
 
 // =============================================================================

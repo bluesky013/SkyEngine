@@ -31,6 +31,8 @@ namespace sky::weather {
         uint64_t                        generation = 0;
         WeatherConfig                   config;
         std::shared_ptr<WeatherSession> session;
+        std::vector<WeatherVolume>      lastVolumes;
+        bool                            hasVolumeError = false;
         WeatherStatus                   lastError;
         bool                            running = false;
     };

@@ -17,14 +17,19 @@ namespace sky {
         PrepareWork();
 
         CounterPtr<Task> thisTask = this;
-        isDone.store(false);
+        auto             state    = std::make_shared<WaitState>();
+        waitState                 = state;
 
-        handle = TaskExecutor::Get()->GetPool().CreateTask([thisTask](ThreadContext &) mutable {
+        handle = TaskExecutor::Get()->GetPool().CreateTask([thisTask, state](ThreadContext &) mutable {
             const bool result = thisTask->DoWork();
             thisTask->OnComplete(result);
-            thisTask->isDone.store(true);
-            // The queued node owns its execution lifetime; do not retain a Task -> node -> Task cycle.
+            // Release worker's Task ownership before signaling Wait() so caller-side teardown never races with worker destruction.
             thisTask = nullptr;
+            {
+                std::lock_guard<std::mutex> lock(state->mutex);
+                state->done.store(true, std::memory_order_release);
+            }
+            state->cv.notify_all();
         });
 
         for (const auto &dep : dependencies) {
@@ -35,15 +40,26 @@ namespace sky {
         TaskExecutor::Get()->GetPool().Submit(handle);
     }
 
+    void Task::Wait() const
+    {
+        auto state = waitState;
+        if (handle == nullptr || !state || state->done.load(std::memory_order_acquire)) {
+            return;
+        }
+        std::unique_lock<std::mutex> lock(state->mutex);
+        state->cv.wait(lock, [&state]() { return state->done.load(std::memory_order_acquire); });
+    }
+
     bool Task::IsWorking() const
     {
-        return handle != nullptr && !isDone.load();
+        const auto state = waitState;
+        return handle != nullptr && state && !state->done.load(std::memory_order_acquire);
     }
 
     void Task::ResetTask()
     {
         handle = nullptr;
-        isDone.store(false);
+        waitState.reset();
         dependencies.clear();
     }
 

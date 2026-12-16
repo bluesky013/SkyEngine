@@ -6,17 +6,15 @@
 
 #include <Recast.h>
 #include <core/async/Task.h>
+#include <navigation/NavigationOctree.h>
 #include <recast/RecastNaviMesh.h>
+
+#include <memory>
+#include <vector>
 
 struct rcHeightfield;
 struct rcHeightfieldLayerSet;
 struct rcCompactHeightfield;
-
-struct dtTileCacheAlloc;
-struct dtTileCacheLayer;
-struct dtTileCacheContourSet;
-struct dtTileCachePolyMesh;
-struct dtTileCacheCompressor;
 
 namespace sky::ai {
     struct RecastTileBuildContext;
@@ -31,19 +29,6 @@ namespace sky::ai {
         std::vector<RecastMeshTileData> layerData;
     };
 
-    struct RecastTileCacheContext {
-        RecastTileCacheContext() = default;
-        ~RecastTileCacheContext();
-
-        dtTileCacheAlloc      *allocator  = nullptr;
-        dtTileCacheCompressor *compressor = nullptr;
-
-        dtTileCacheLayer               *cacheLayer = nullptr;
-        dtTileCacheContourSet          *contourSet = nullptr;
-        dtTileCachePolyMesh            *polyMesh   = nullptr;
-        std::vector<RecastMeshTileData> layerData;
-    };
-
     struct RecastTileBuildParam {
         RecastTile coord;
     };
@@ -53,7 +38,7 @@ namespace sky::ai {
         explicit RecastTileGenerator(const rcConfig &cfg, const RecastTileBuildParam &param);
         ~RecastTileGenerator() override = default;
 
-        void Setup(const std::shared_ptr<NaviOctree> &octree);
+        void Setup(const std::shared_ptr<NaviOctree> &octree, const std::shared_ptr<const std::vector<NaviModifierVolume>> &modifiers = {});
 
         std::vector<RecastMeshTileData> &GetData()
         {
@@ -78,17 +63,19 @@ namespace sky::ai {
         bool CreateCompactHeightField(RecastTileBuildContext &buildCtx, RecastRasterizeContext &rasterizeContext) const;
         void FilterProcess(RecastTileBuildContext &buildCtx, RecastRasterizeContext &rasterizeContext) const;
         bool ErodeWalkableArea(RecastTileBuildContext &buildCtx, RecastRasterizeContext &rasterizeContext) const;
+        void ApplyModifierVolumes(RecastTileBuildContext &buildCtx, RecastRasterizeContext &rasterizeContext) const;
         bool BuildLayers(RecastTileBuildContext &buildCtx, RecastRasterizeContext &rasterizeContext) const;
         bool BuildTileCache(RecastTileBuildContext &buildCtx, RecastRasterizeContext &rasterizeContext);
 
         bool RasterizeTriangles(RecastTileBuildContext &buildCtx, RecastRasterizeContext &rasterizeContext);
         bool RasterizeGeometry(RecastTileBuildContext &buildCtx, RecastRasterizeContext &rasterizeContext);
 
-        rcConfig                    config;
-        RecastTileBuildParam        buildParam;
-        std::shared_ptr<NaviOctree> octree;
-        NaviCompressor              compressor;
-        std::atomic_bool            succeeded{false};
+        rcConfig                                             config;
+        RecastTileBuildParam                                 buildParam;
+        std::shared_ptr<NaviOctree>                          octree;
+        std::shared_ptr<const std::vector<NaviModifierVolume>> modifierVolumes;
+        NaviCompressor                                       compressor;
+        std::atomic_bool                                     succeeded{false};
 
         std::vector<uint8_t>            triAreas;
         std::vector<RecastMeshTileData> data;

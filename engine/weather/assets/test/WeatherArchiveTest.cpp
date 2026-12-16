@@ -3,14 +3,18 @@
 //
 
 #include <cmath>
+#include <core/hash/Fnv1a.h>
 #include <framework/serialization/BinaryArchive.h>
 #include <framework/serialization/JsonArchive.h>
 #include <framework/serialization/PropertyCommon.h>
 #include <framework/serialization/SerializationContext.h>
+#include <framework/world/ComponentFactory.h>
 #include <gtest/gtest.h>
 #include <limits>
 #include <sstream>
+#include <weather/EnvironmentSettings.h>
 #include <weather/assets/WeatherArchive.h>
+#include <weather/assets/WeatherPresetAsset.h>
 
 using namespace sky;
 using namespace sky::weather;
@@ -160,6 +164,161 @@ TEST(WeatherArchive, ReflectedConfigBoundsAgreeWithDomainValidation)
         ++(config.*bound.member);
         EXPECT_TRUE(ValidateWeatherConfig(config));
     }
+}
+
+TEST(WeatherArchive, WeatherPresetSourceAndAssetDataRoundTripAndRejectInvalid)
+{
+    WeatherPresetSourceData source;
+    source.state.temperature   = 281.25f;
+    source.state.humidity      = 0.78f;
+    source.state.wind          = {-4.5f, 0.5f, 2.25f};
+    source.state.rainRate      = 0.004f;
+    source.state.snowRate      = 0.f;
+    source.state.cloudCoverage = 0.85f;
+    source.state.extinction    = 0.003f;
+
+    std::string json;
+    ASSERT_TRUE(WriteWeatherPresetSource(source, json));
+    WeatherPresetSourceData parsed;
+    std::string             error;
+    ASSERT_TRUE(ParseWeatherPresetSource(json, parsed, error)) << error;
+    EXPECT_EQ(parsed.version, WEATHER_PRESET_SOURCE_VERSION);
+    EXPECT_FLOAT_EQ(parsed.state.temperature, source.state.temperature);
+    EXPECT_FLOAT_EQ(parsed.state.wind.x, source.state.wind.x);
+    EXPECT_FLOAT_EQ(parsed.state.cloudCoverage, source.state.cloudCoverage);
+
+    // Invalid JSON shapes and out-of-range fields fail without overwriting `parsed`.
+    EXPECT_FALSE(ParseWeatherPresetSource(R"({"version":2,"state":{}})", parsed, error));
+    EXPECT_FALSE(ParseWeatherPresetSource(R"({"version":1,"state":{"humidity":true}})", parsed, error));
+    EXPECT_FALSE(ParseWeatherPresetSource(R"({"version":1,"state":{"wind":[1,2]}})", parsed, error));
+    EXPECT_FALSE(ParseWeatherPresetSource(R"({"version":1,"state":{"temperature":-5}})", parsed, error));
+    EXPECT_FLOAT_EQ(parsed.state.temperature, source.state.temperature);
+
+    // Binary WeatherPresetAssetData round-trip and every truncation rejected cleanly.
+    WeatherPresetAssetData assetData;
+    assetData.sourceHash = 0x123456789abcdef0ULL;
+    assetData.state      = source.state;
+    assetData.valid      = true;
+    std::stringstream   stream;
+    OStreamArchive      output(stream);
+    BinaryOutputArchive writer(output);
+    assetData.Save(writer);
+    const auto bytes = stream.str();
+    for (size_t size = 0; size <= bytes.size(); ++size) {
+        std::istringstream     truncated(bytes.substr(0, size));
+        IStreamArchive         input(truncated);
+        BinaryInputArchive     reader(input);
+        WeatherPresetAssetData decoded;
+        decoded.Load(reader);
+        EXPECT_EQ(decoded.IsLoadValid(), size == bytes.size());
+        if (size == bytes.size()) {
+            EXPECT_EQ(decoded.sourceHash, assetData.sourceHash);
+            EXPECT_FLOAT_EQ(decoded.state.rainRate, source.state.rainRate);
+        }
+    }
+}
+
+TEST(WeatherArchive, CheckpointV2PreservesLayersAndLoadsLegacyV1)
+{
+    WeatherCheckpoint checkpoint;
+    checkpoint.simulationSeconds = 12.5;
+    checkpoint.paused            = true;
+    WeatherLayerState layer;
+    layer.id                  = "storm.zone";
+    layer.priority            = 42;
+    layer.sourceWeight        = 0.25f;
+    layer.targetWeight        = 0.9f;
+    layer.fadeStart           = 10.0;
+    layer.fadeDuration        = 5.0;
+    layer.state.rainRate      = 0.5f;
+    layer.state.cloudCoverage = 0.95f;
+    checkpoint.layers.push_back(layer);
+
+    std::stringstream   stream;
+    OStreamArchive      output(stream);
+    BinaryOutputArchive writer(output);
+    ASSERT_FALSE(SaveWeatherCheckpoint(writer, checkpoint));
+    std::istringstream inputStream(stream.str());
+    IStreamArchive     input(inputStream);
+    BinaryInputArchive reader(input);
+    WeatherCheckpoint  decoded;
+    ASSERT_FALSE(LoadWeatherCheckpoint(reader, decoded));
+    ASSERT_EQ(decoded.layers.size(), 1u);
+    EXPECT_EQ(decoded.layers[0].id, "storm.zone");
+    EXPECT_EQ(decoded.layers[0].priority, 42);
+    EXPECT_FLOAT_EQ(decoded.layers[0].targetWeight, 0.9f);
+    EXPECT_FLOAT_EQ(decoded.layers[0].state.rainRate, 0.5f);
+    EXPECT_TRUE(decoded.paused);
+
+    // Construct a legacy v1 checkpoint binary stream and confirm backward-compatible loading.
+    std::stringstream   v1Stream;
+    OStreamArchive      v1Out(v1Stream);
+    BinaryOutputArchive v1Writer(v1Out);
+    auto                writeState = [&](const WeatherState &s) {
+        v1Writer.SaveValue(s.temperature);
+        v1Writer.SaveValue(s.humidity);
+        v1Writer.SaveValue(s.wind.x);
+        v1Writer.SaveValue(s.wind.y);
+        v1Writer.SaveValue(s.wind.z);
+        v1Writer.SaveValue(s.rainRate);
+        v1Writer.SaveValue(s.snowRate);
+        v1Writer.SaveValue(s.cloudCoverage);
+        v1Writer.SaveValue(s.extinction);
+    };
+    v1Writer.SaveValue(uint32_t{0x57434b50});
+    v1Writer.SaveValue(uint32_t{1});
+    writeState(checkpoint.config.initial);
+    v1Writer.SaveValue(checkpoint.config.stepSeconds);
+    v1Writer.SaveValue(checkpoint.config.daySeconds);
+    v1Writer.SaveValue(checkpoint.config.timeScale);
+    v1Writer.SaveValue(checkpoint.config.maxSteps);
+    v1Writer.SaveValue(checkpoint.config.commandCapacity);
+    v1Writer.SaveValue(uint32_t{0});
+    writeState(checkpoint.source);
+    writeState(checkpoint.target);
+    v1Writer.SaveValue(checkpoint.simulationSeconds);
+    v1Writer.SaveValue(checkpoint.transitionStart);
+    v1Writer.SaveValue(checkpoint.transitionDuration);
+    v1Writer.SaveValue(checkpoint.timeDebt);
+    v1Writer.SaveValue(checkpoint.timeScale);
+    v1Writer.SaveValue(checkpoint.tick);
+    v1Writer.SaveValue(checkpoint.nextCommandId);
+    v1Writer.SaveValue(uint32_t{1});
+    std::istringstream v1InStream(v1Stream.str());
+    IStreamArchive     v1In(v1InStream);
+    BinaryInputArchive v1Reader(v1In);
+    WeatherCheckpoint  decodedV1;
+    ASSERT_FALSE(LoadWeatherCheckpoint(v1Reader, decodedV1));
+    EXPECT_TRUE(decodedV1.layers.empty());
+    EXPECT_DOUBLE_EQ(decodedV1.simulationSeconds, 12.5);
+    EXPECT_TRUE(decodedV1.paused);
+}
+
+TEST(WeatherMetadata, PublishesPersistentComponentSchemasWithoutRuntimeRenderModule)
+{
+    const auto *factory = ComponentFactory::Get();
+    const Uuid  envId   = Uuid::CreateWithSeed(Fnv1a32("WeatherEnvironmentComponent"));
+    const Uuid  lightId = Uuid::CreateWithSeed(Fnv1a32("WeatherCelestialLightComponent"));
+
+    // Runtime component factories remain absent when only Weather.Metadata is loaded.
+    EXPECT_EQ(factory->Find(envId), nullptr);
+    EXPECT_EQ(factory->Find(lightId), nullptr);
+
+    const auto *envSchema   = factory->GetPersistentDataType(envId);
+    const auto *lightSchema = factory->GetPersistentDataType(lightId);
+    ASSERT_NE(envSchema, nullptr);
+    ASSERT_NE(lightSchema, nullptr);
+    EXPECT_EQ(envSchema->registeredId, TypeInfo<EnvironmentSettings>::RegisteredId());
+    EXPECT_EQ(lightSchema->registeredId, TypeInfo<CelestialLightSettings>::RegisteredId());
+
+    const auto validator = factory->GetPersistentDataValidator(envId);
+    ASSERT_NE(validator, nullptr);
+    EnvironmentSettings valid;
+    std::string         error;
+    EXPECT_TRUE(validator(&valid, error));
+    EnvironmentSettings invalid = valid;
+    invalid.values.physical.steps = 3;
+    EXPECT_FALSE(validator(&invalid, error));
 }
 
 int main(int argc, char **argv)

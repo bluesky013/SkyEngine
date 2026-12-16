@@ -17,49 +17,6 @@
 using namespace sky::aurora;
 using namespace sky::aurora::test;
 
-TEST(BufferResourceTest, ConcreteTypeUsage)
-{
-    VertexBuffer vb;
-    vb.Init(nullptr, 256);
-    EXPECT_TRUE(vb.GetUsage().TestBit(BufferUsageFlagBit::VERTEX));
-
-    IndexBuffer ib;
-    ib.Init(nullptr, 256);
-    EXPECT_TRUE(ib.GetUsage().TestBit(BufferUsageFlagBit::INDEX));
-
-    UniformBuffer ub;
-    ub.Init(nullptr, 256);
-    EXPECT_TRUE(ub.GetUsage().TestBit(BufferUsageFlagBit::UNIFORM));
-
-    StorageBuffer sb;
-    sb.Init(nullptr, 256);
-    EXPECT_TRUE(sb.GetUsage().TestBit(BufferUsageFlagBit::STORAGE));
-    EXPECT_TRUE(sb.GetUsage().TestBit(BufferUsageFlagBit::VERTEX));
-    EXPECT_TRUE(sb.GetUsage().TestBit(BufferUsageFlagBit::INDEX));
-    EXPECT_TRUE(sb.GetUsage().TestBit(BufferUsageFlagBit::INDIRECT));
-}
-
-TEST(BufferResourceTest, ConcreteTypes)
-{
-    VertexBuffer  vb;
-    IndexBuffer   ib;
-    UniformBuffer ub;
-    StorageBuffer sb;
-
-    VertexLayout layout;
-    layout.stride = 32;
-    layout.semantics.Set(VertexSemantic::POSITION);
-    vb.SetLayout(layout);
-    EXPECT_EQ(vb.GetLayout().stride, 32u);
-
-    ib.SetIndexType(IndexType::U32);
-    EXPECT_EQ(ib.GetIndexType(), IndexType::U32);
-
-    EXPECT_FALSE(vb.IsCreated());
-    EXPECT_EQ(vb.GetBuffer(), nullptr);
-    EXPECT_EQ(sb.AsVertex(0), nullptr);
-}
-
 // DynamicBuffer inflight ring: two in-flight frames cycle between two
 // distinct buffers, then wrap back.
 TEST_F(AuroraVulkanTest, DynamicBufferRing)

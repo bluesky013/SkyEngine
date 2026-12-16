@@ -2,7 +2,7 @@ file(GLOB_RECURSE SOFTBODY_EDITOR_SOURCES src/*.cpp include/*.h)
 sky_add_library(TARGET SoftBody.Editor.Static STATIC
     SOURCES ${SOFTBODY_EDITOR_SOURCES}
     PUBLIC_INC include
-    LINK_LIBS SoftBody.Assets.Static SoftBody.Authoring.Static EditorCore Aurora.Render.Editor
+    LINK_LIBS SoftBody.Assets.Static SoftBody.Authoring.Static EditorCore Aurora.Render.Editor.Interface
 )
 sky_add_module(TARGET SoftBody.Editor
     SOURCES module/SoftBodyEditorModule.cpp

@@ -18,6 +18,7 @@
 #include <core/cmdline/CmdParser.h>
 #include <core/file/FileUtil.h>
 #include <core/logger/Logger.h>
+#include <core/profile/Profiler.h>
 #include <cstdlib>
 #include <editor/core/EditorCore.h>
 #include <editor/core/actor/EditorActorCreation.h>
@@ -29,6 +30,7 @@
 #include <editor/core/layout/LayoutPersistence.h>
 #include <editor/core/preferences/ProjectEditorSettings.h>
 #include <editor/core/property/ReflectionDemoTypes.h>
+#include <editor/ui/EditorPanelProvider.h>
 #include <editor/ui/UiTheme.h>
 #include <framework/application/ModuleManager.h>
 
@@ -1070,6 +1072,7 @@ namespace sky::editor {
 
     void SandboxModule::PaintGui(uint32_t surfaceId, sky::ui::UIPaintContext &context, uint32_t width, uint32_t height)
     {
+        SKY_PROFILE_NAME("SandboxModule::PaintGui")
         if (hubMode && hubContext != nullptr) {
             hubContext->SetContentSize(static_cast<float>(width), static_cast<float>(height));
             hubContext->Layout();
@@ -1095,6 +1098,7 @@ namespace sky::editor {
 
     void SandboxModule::Tick(float delta)
     {
+        SKY_PROFILE_NAME("SandboxModule::Tick")
         if (!initialized) {
             return;
         }
@@ -1126,14 +1130,20 @@ namespace sky::editor {
             if (!viewportController->HasPendingRelease())
                 viewportController->Tick(delta);
         }
-        DrainSceneActions();
+        {
+            SKY_PROFILE_NAME("Sandbox::DrainSceneActions")
+            DrainSceneActions();
+        }
         if (!hubMode) {
-            // Run deferred cook requests (main thread) before rendering, then coalesce any build
-            // completions into a single catalog rescan this frame.
-            AssetCookService::Get()->Drain();
-            EditorAssetCatalog::Get()->FlushRefresh();
+            {
+                SKY_PROFILE_NAME("Sandbox::AssetCookAndCatalog")
+                // Run deferred cook requests (main thread) before rendering, then coalesce any build
+                // completions into a single catalog rescan this frame.
+                AssetCookService::Get()->Drain();
+                EditorAssetCatalog::Get()->FlushRefresh();
 
-            logService.Pump();
+                logService.Pump();
+            }
 
             // Tear-out: a tab dragged out of the dock area floats into its own
             // window (created here, then bound to the shell's per-window context).
@@ -1179,47 +1189,110 @@ namespace sky::editor {
                     }
                 }
             }
-            BindWorldEditor(worldDocument.get());
-            if (playSession.GetState() == PlayState::Editing)
-                RefreshActorCreationActions();
-            worldEditor->Tick();
-            RefreshOpinionActions();
-            shell.TickAssetViews(delta);
-            shell.TickTooltips(delta);
+            {
+                SKY_PROFILE_NAME("Sandbox::WorldEditorAndShell")
+                BindWorldEditor(worldDocument.get());
+                if (playSession.GetState() == PlayState::Editing)
+                    RefreshActorCreationActions();
+                worldEditor->Tick();
+                RefreshOpinionActions();
+                shell.TickAssetViews(delta);
+                shell.TickTooltips(delta);
+            }
             if (quitAfterAssetClose) {
                 if (!shell.IsAssetViewerOpen())
                     Quit();
                 else if (!shell.AreAssetViewsClosing())
                     quitAfterAssetClose = false;
             }
-            // Play-In-Editor: advances the runtime world only while playing; the
-            // edit world is never ticked.
-            playSession.Tick(delta);
-            if (viewportController) {
-                viewportController->SetEditing(playSession.GetState() == PlayState::Editing);
-                if (!shell.IsPanelInputActive("viewport"))
-                    viewportController->Cancel();
-                if (displayedViewportSpeed != viewportController->settings.speed)
-                    RefreshViewportSpeedAction();
-                renderer.SetPickContext(viewportController->PickContext());
-                const auto &theme = GetDefaultUiTheme();
-                renderer.SetSelection(viewportController->SelectedActors(), {theme.colors.selectionOutline, theme.colors.selectionOccluded,
-                                                                             theme.metrics.selectionWidth, theme.metrics.selectionMarkerRadius});
-                renderer.SetEditorCamera(viewportController->IsEditing() ? std::optional{viewportController->camera} : std::nullopt);
-                if (!viewportController->Error().empty() && viewportController->Error() != viewportError) {
-                    viewportError = viewportController->Error();
-                    LOG_W(TAG, "%s", viewportError.c_str());
+            {
+                SKY_PROFILE_NAME("Sandbox::PlaySessionTick")
+                // Play-In-Editor: advances the runtime world only while playing; the
+                // edit world is never ticked.
+                playSession.Tick(delta);
+            }
+            {
+                SKY_PROFILE_NAME("Sandbox::ViewportController")
+                if (viewportController) {
+                    viewportController->SetEditing(playSession.GetState() == PlayState::Editing);
+                    if (!shell.IsPanelInputActive("viewport"))
+                        viewportController->Cancel();
+                    if (displayedViewportSpeed != viewportController->settings.speed)
+                        RefreshViewportSpeedAction();
+                    renderer.SetPickContext(viewportController->PickContext());
+                    const auto &theme = GetDefaultUiTheme();
+                    renderer.SetSelection(viewportController->SelectedActors(), {theme.colors.selectionOutline, theme.colors.selectionOccluded,
+                                                                                 theme.metrics.selectionWidth, theme.metrics.selectionMarkerRadius});
+                    renderer.SetEditorCamera(viewportController->IsEditing() ? std::optional{viewportController->camera} : std::nullopt);
+                    if (!viewportController->Error().empty() && viewportController->Error() != viewportError) {
+                        viewportError = viewportController->Error();
+                        LOG_W(TAG, "%s", viewportError.c_str());
+                    }
                 }
             }
-            // Reflect document edits (-> title/status dirty marker).
-            RefreshDocumentInfo();
+            {
+                SKY_PROFILE_NAME("Sandbox::RefreshDocumentInfo")
+                // Reflect document edits (-> title/status dirty marker).
+                RefreshDocumentInfo();
+            }
         }
         auto *displayWorld = playSession.GetWorld() ? playSession.GetWorld().Get() : worldDocument ? worldDocument->GetWorld() : nullptr;
+        std::string worldSourcePath;
+        {
+            SKY_PROFILE_NAME("Sandbox::ResolveWorldPath")
+            if (worldDocument) {
+                const std::string &rawPath = worldDocument->GetPath();
+                const auto         wsFs    = AssetDataBase::Get()->GetWorkSpaceFs();
+                const std::string  wsRoot  = wsFs ? wsFs->GetPath().GetStr() : std::string{};
+                if (cachedWorldSourceValid && rawPath == cachedWorldSourceRaw && wsRoot == cachedWorldWorkspaceRoot) {
+                    worldSourcePath = cachedWorldSourcePath;
+                } else {
+                    worldSourcePath = rawPath;
+                    const std::filesystem::path rawFsPath(rawPath);
+                    if (!wsRoot.empty() && !rawPath.empty()) {
+                        std::error_code ec;
+                        const auto base = std::filesystem::weakly_canonical(std::filesystem::path(wsRoot), ec);
+                        if (!ec) {
+                            const auto target = rawFsPath.is_absolute() ? rawFsPath : (base / rawFsPath);
+                            const auto full   = std::filesystem::weakly_canonical(target, ec);
+                            if (!ec) {
+                                const auto rel = std::filesystem::relative(full, base, ec);
+                                if (!ec) {
+                                    if (!rel.empty() && !rel.is_absolute() && *rel.begin() != "..") {
+                                        worldSourcePath = rel.generic_string();
+                                    }
+                                    cachedWorldSourceRaw     = rawPath;
+                                    cachedWorldWorkspaceRoot = wsRoot;
+                                    cachedWorldSourcePath    = worldSourcePath;
+                                    cachedWorldSourceValid   = true;
+                                }
+                            }
+                        }
+                    } else {
+                        cachedWorldSourceRaw     = rawPath;
+                        cachedWorldWorkspaceRoot = wsRoot;
+                        cachedWorldSourcePath    = worldSourcePath;
+                        cachedWorldSourceValid   = true;
+                    }
+                }
+            } else {
+                InvalidateWorldSourcePathCache();
+            }
+        }
         EditorWorldContext::Get()->SetWorld(displayWorld, !hubMode && playSession.GetState() == PlayState::Editing && worldDocument &&
-                                                              worldDocument->AllowsDirectWorldEditing());
+                                                              worldDocument->AllowsDirectWorldEditing(),
+                                            std::move(worldSourcePath));
+        if (!hubMode) {
+            SKY_PROFILE_NAME("Sandbox::PanelProvidersTick")
+            EditorPanelProviderRegistry::Get()->TickAll(delta);
+        }
         renderer.SetWorld(displayWorld);
-        renderer.Tick(delta);
+        {
+            SKY_PROFILE_NAME("Sandbox::RendererTick")
+            renderer.Tick(delta);
+        }
         if (viewportController) {
+            SKY_PROFILE_NAME("Sandbox::ProcessPicking")
             viewportController->ProcessPicking();
             const auto preparation = renderer.GetScenePreparationStatus();
             shell.SetInteractionStatus(!viewportController->Error().empty()           ? viewportController->Error()
@@ -1237,6 +1310,7 @@ namespace sky::editor {
 
     void SandboxModule::Shutdown()
     {
+        InvalidateWorldSourcePathCache();
         EditorCore::GetCommandService().SetHistoryDispatcher({});
         EditorCore::GetCommandService().SetExecutionDispatcher({});
         CancelSceneActions();
@@ -1254,6 +1328,10 @@ namespace sky::editor {
         if (worldEditor)
             worldEditor->SetStructureDispatcher({});
         EditorWorldContext::Get()->Clear();
+        EditorPanelProviderRegistry::Get()->SetHostObserver({}, {});
+        for (const auto &actionId : externalPanelActions)
+            EditorActionRegistry::Get()->Remove("global", actionId);
+        externalPanelActions.clear();
         StopPlay();
         shell.SetWorldDocument(nullptr);
         BindWorldEditor(nullptr);
@@ -1290,6 +1368,7 @@ namespace sky::editor {
             extensionHost.UnregisterAll();
             logService.Uninstall();
         }
+        shell.SetTextSystem(nullptr);
         if (initialized) {
             renderer.Shutdown();
         }

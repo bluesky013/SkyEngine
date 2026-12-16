@@ -6,7 +6,7 @@ sky_add_library(TARGET Weather.Particle.Static STATIC
 sky_add_module(TARGET Weather.Particle
     SOURCES module/WeatherParticleModule.cpp
     LINK_LIBS Weather.Particle.Static)
-sky_add_dependency(TARGET Weather.Particle DEPENDENCIES Launcher SandboxEditor)
+sky_add_dependency(TARGET Weather.Particle DEPENDENCIES Launcher SandboxEditor AssetTool)
 
 if (SKY_BUILD_TEST)
     sky_add_test(TARGET Weather.ParticleContractTest

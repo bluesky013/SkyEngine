@@ -7,6 +7,7 @@
 #include <aurora/adaptor/ShaderCacheHost.h>
 #include <aurora/adaptor/renderer/RenderSceneProxy.h>
 #include <aurora/adaptor/renderer/RendererHost.h>
+#include <aurora/adaptor/renderer/SceneExtensionHost.h>
 #include <aurora/renderer/RenderCommands.h>
 #include <aurora/rhi/Core.h>
 #include <aurora/rhi/VulkanConfig.h>
@@ -259,6 +260,7 @@ namespace sky::editor {
         std::shared_ptr<aurora::IFrameGraphFeature>   feature;
         std::vector<std::unique_ptr<Surface>>         surfaces;
         uint64_t                                      sequence       = 0;
+        double                                        presentationSeconds = 0.0;
         uint32_t                                      nextSurfaceId  = 1;
         uint32_t                                      nextViewportId = 1024;
         bool                                          started = false, withPreview = false;
@@ -269,6 +271,7 @@ namespace sky::editor {
         std::unique_ptr<aurora::RenderSceneBridge>    sceneBridge;
         std::shared_ptr<aurora::ISceneResourceSource> sceneResources;
         aurora::ShaderResources                       shaderResources;
+        aurora::SceneExtensionHost                    extensionHost;
         aurora::ShaderCacheHostConfig                 shaderCacheConfig;
         bool                                          ownsLocalShaderCache = false;
         std::optional<uint32_t>                       prepareWorkersOverride;
@@ -276,7 +279,6 @@ namespace sky::editor {
         std::optional<aurora::TransientAliasingMode>  aliasingModeOverride;
         aurora::Extent2D                              sceneExtent{640, 360}, submittedSceneExtent{640, 360};
         uint64_t                                      sceneRevision = 0, viewRevision = 0;
-        uint64_t                                      extensionEpoch = 1;
         std::string                                   sceneIssue;
         ui::UIBuiltinFontProvider                     builtinFont;
 #if defined(SKY_BUILD_FREETYPE)

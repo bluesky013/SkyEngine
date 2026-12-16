@@ -88,6 +88,9 @@ jobs:
           path: ${{ runner.temp }}/sccache
           key: ${{ steps.sccache-cache.outputs.cache-primary-key }}
 
+      - name: List skipped GPU/locale tests
+        run: ctest --test-dir build -C Debug -N -L '^(gpu|locale)$'
+
       - name: Run headless tests
         run: |
           ctest --test-dir build -C Debug --output-on-failure --timeout 180 \

@@ -92,9 +92,11 @@ the plugin. All descriptor names/enabled flags are restored; typed config data r
 
 - **Physics** (`plugins/jolt/adaptor/JoltModule.cpp`): registers under `PHYSICS_SYSTEM_NAME` (`"Physics"`)
   with `PhysicsSubSystemConfig` (8 fields) as its config type; the factory creates a `PhysicsSystem`.
-- **Navigation** (`plugins/recast/RecastModule.cpp`): registers under `NavigationSystem::NAME`
-  (`"Navigation"`) with `NavigationSubSystemConfig` (6 fields); the factory creates a
-  `NavigationSystem`.
+- **Navigation** (`plugins/recast/RecastModule.cpp`): registers under `INavigationSystem::NAME`
+  (`"Navigation"`) with `NavigationSubSystemConfig` (including `navMeshAsset`, voxel/agent settings,
+  build bounds, streaming radii, and budgets) for both runtime creation and persistent schema
+  (`RegisterPersistentSchema` + `collectAssetReferences` emitting `"NaviMesh"` roots); the factory
+  creates a `NavigationSystem`. See [Navigation System Design](navigation-system-design.md).
 
 Both modules unregister on `Shutdown`, and both list themselves in `configs/modules_editor.json` so
 the editor loads them. For the editor to see these subsystems, the modules must be in that manifest.

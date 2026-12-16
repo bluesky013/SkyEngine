@@ -6,8 +6,11 @@
 #include <editor/render/CpuViewportPicker.h>
 
 #include "ViewportPickIndex.h"
+#include <algorithm>
+#include <array>
 #include <aurora/adaptor/renderer/SceneAssetSource.h>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <gtest/gtest.h>
 #include <random>
@@ -1207,4 +1210,27 @@ TEST_F(CpuViewportPickerTest, SelectionFeedbackUsesOwnedBoundsAndCustomProviderL
     EXPECT_TRUE(picker.SelectionBounds(actor).surface);
     picker.Reset();
     EXPECT_FALSE(picker.SelectionBounds(actor).bounds);
+}
+
+TEST_F(CpuViewportPickerTest, MultiComponentSelectionBoundsMergesPayloadFallbackPerComponent)
+{
+    const auto mesh  = PickMesh();
+    const Uuid actor = Uuid::CreateWithSeed(771);
+    auto       first = Instance(mesh, 2);
+    first.actor      = actor;
+    first.component  = Uuid::CreateWithSeed(1);
+    first.bounds     = AABB{{-1, -1, 0}, {1, 1, 0}};
+
+    auto second      = Instance(mesh, 8);
+    second.actor     = actor;
+    second.component = Uuid::CreateWithSeed(2);
+    second.bounds.reset(); // Forces fallback to payload->metadata.bounds on the second component.
+
+    scene->instances = {first, second};
+    scene->revision  = 2;
+    picker.Prepare(scene, request.context);
+    const auto bounds = picker.SelectionBounds(actor);
+    ASSERT_TRUE(bounds.bounds);
+    EXPECT_FLOAT_EQ(bounds.bounds->min.z, 2.f);
+    EXPECT_FLOAT_EQ(bounds.bounds->max.z, 8.f);
 }

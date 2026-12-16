@@ -90,10 +90,12 @@ namespace {
         {
             return 0;
         }
-        bool SampleRegionLod0(const AABB &, ITerrainRegionSink &) const override
+        bool SampleRegionLod0(const AABB &bounds, ITerrainRegionSink &) const override
         {
+            sampledBounds.push_back(bounds);
             return coverage;
         }
+        mutable std::vector<AABB> sampledBounds;
         bool ConsumeResidencyDelta(std::vector<TerrainTileLodRef> &, std::vector<TerrainTileLodRef> &) override
         {
             return false;
@@ -159,6 +161,7 @@ namespace {
         bool     destroyed              = false;
         uint32_t removals               = 0;
         size_t   providersAtDestruction = 0;
+        uint32_t navMeshChangedCalls    = 0;
     };
 
     class TrackingNavigationSystem final : public INavigationSystem {
@@ -177,6 +180,7 @@ namespace {
         }
         void OnNavMeshChanged() override
         {
+            ++lifetime.navMeshChangedCalls;
         }
         bool SetupStreaming(const NaviMeshData &) override
         {
@@ -396,4 +400,50 @@ TEST(TerrainNavRebuildTest, BridgeUnregistersProviderBeforeReleasingItsLastWorld
 
     bridge.Shutdown();
     EXPECT_EQ(lifetime.removals, 1u);
+}
+
+TEST(TerrainNavRebuildTest, BorderMarginAndExponentialBackoffAndNavMeshNotification)
+{
+    FakeTerrainSystem  terrain;
+    NavigationLifetime lifetime;
+    WorldPtr           world      = World::CreateWorld();
+    auto              *navigation = new TrackingNavigationSystem(lifetime);
+    world->AddSubSystem(Name(INavigationSystem::NAME.data()), navigation);
+
+    auto *factory     = new FakeFactory();
+    factory->succeeds = false;
+    ASSERT_TRUE(NaviMeshFactory::Get()->Register(factory));
+
+    NaviMeshBuildParams params = MakeNavParams();
+    params.resolution.cellSize = 0.5f;
+    params.borderSize          = 4; // 2.0m border margin
+
+    TerrainNavRebuildCoordinator coordinator;
+    coordinator.Setup(&terrain, params, world);
+
+    // Terrain tile (1, 1) covers [16, 32] -> nav tiles (1..3, 1..3).
+    // First probed nav tile (1, 1) covers [10, 20]x[10, 20]; with 2.0m border margin, probe covers [8, 22]x[8, 22].
+    terrain.NotifyTilesChanged({{1, 1}});
+    EXPECT_GT(coordinator.Update(), 0u);
+    ASSERT_FALSE(terrain.sampledBounds.empty());
+    EXPECT_LE(terrain.sampledBounds.front().min.x, 8.01f);
+    EXPECT_GE(terrain.sampledBounds.front().max.x, 21.99f);
+    TaskExecutor::Get()->WaitForAll();
+
+    // First failure retries immediately on next Update(); second consecutive failure applies backoff.
+    EXPECT_GT(coordinator.Update(), 0u);
+    TaskExecutor::Get()->WaitForAll();
+    EXPECT_EQ(coordinator.Update(), 0u); // Backoff tick skipped!
+    EXPECT_EQ(coordinator.GetConsecutiveFailures(), 2u);
+
+    // Succeeding clears failures and notifies INavigationSystem::OnNavMeshChanged().
+    factory->succeeds = true;
+    EXPECT_GT(coordinator.Update(), 0u);
+    TaskExecutor::Get()->WaitForAll();
+    EXPECT_EQ(coordinator.Update(), 0u);
+    EXPECT_EQ(coordinator.GetConsecutiveFailures(), 0u);
+    EXPECT_EQ(lifetime.navMeshChangedCalls, 1u);
+
+    coordinator.Shutdown();
+    NaviMeshFactory::Get()->UnRegister();
 }

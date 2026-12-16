@@ -18,16 +18,24 @@ namespace sky::weather {
         void          Stop();
         WeatherStatus Save(WeatherCheckpoint &out) const override;
         WeatherStatus Restore(const WeatherCheckpoint &value) override;
+        WeatherStatus SetVolumes(std::vector<WeatherVolume> value) override;
+        WeatherStatus SetVolumes(std::vector<WeatherVolume> value, bool publish);
+        WeatherStatus ApplyPendingControls() override
+        {
+            return Advance(0.0, false);
+        }
 
         WeatherResult<uint64_t>                Enqueue(const WeatherCommand &) override;
         std::shared_ptr<const WeatherSnapshot> AcquireSnapshot() const override;
         std::vector<WeatherCommandCompletion>  DrainCompletions() override;
+        bool                                   ConsumeCompletion(uint64_t commandId, WeatherCommandOutcome *outOutcome = nullptr) override;
         WeatherDiagnostics                     GetDiagnostics() const override;
 
     private:
         void                                             Publish();
         WeatherCheckpoint                                state;
         WeatherStamp                                     stamp;
+        std::vector<WeatherVolume>                       volumes;
         std::vector<std::pair<uint64_t, WeatherCommand>> pending;
         std::vector<WeatherCommandCompletion>            completions;
         mutable std::mutex                               publishedMutex;

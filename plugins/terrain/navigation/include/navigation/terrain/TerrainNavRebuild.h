@@ -24,13 +24,16 @@ namespace sky::terrain {
 namespace sky::ai {
 
     // Rebuilds overlapping nav tiles only when terrain LOD0 is resident.
-    // Failed builds and changes arriving during a build remain queued.
+    // Failed builds and changes arriving during a build remain queued with backoff on repeated failures.
     class TerrainNavRebuildCoordinator : public terrain::ITerrainChangeListener {
     public:
         TerrainNavRebuildCoordinator() = default;
         ~TerrainNavRebuildCoordinator() override;
 
         void Setup(terrain::ITerrainSystem *inTerrain, const NaviMeshBuildParams &inParams, const WorldPtr &inWorld);
+        // Non-owning variant for world subsystems (e.g. TerrainSystem) to avoid World <-> Subsystem reference cycles.
+        void SetupBorrowed(terrain::ITerrainSystem *inTerrain, const NaviMeshBuildParams &inParams, World *inWorld);
+        void UpdateBuildParams(const NaviMeshBuildParams &inParams);
         void Shutdown();
 
         // ITerrainChangeListener: queue overlapping nav tiles for rebuild.
@@ -47,19 +50,27 @@ namespace sky::ai {
         {
             return lastBuiltTiles;
         }
+        uint32_t GetConsecutiveFailures() const
+        {
+            return consecutiveFailures;
+        }
 
     private:
         std::vector<NaviMeshTileCoord> MapTerrainTile(const terrain::TerrainTileCoord &coord) const;
         bool                           HasLod0Coverage(const NaviMeshTileCoord &tile) const;
+        World                         *ResolveWorld() const;
 
         terrain::ITerrainSystem *terrain = nullptr;
         NaviMeshBuildParams      navParams;
-        WorldPtr                 world;
+        WorldPtr                 ownedWorld;
+        World                   *borrowedWorld = nullptr;
 
         CounterPtr<NaviMeshGenerator>  inFlight;
         std::vector<NaviMeshTileCoord> inFlightTiles;
         std::unordered_set<uint64_t>   pendingTiles;
         std::vector<NaviMeshTileCoord> lastBuiltTiles;
+        uint32_t                       consecutiveFailures   = 0;
+        uint32_t                       retryBackoffRemaining = 0;
     };
 
 } // namespace sky::ai

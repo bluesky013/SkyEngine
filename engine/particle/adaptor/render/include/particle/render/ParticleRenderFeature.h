@@ -1,7 +1,7 @@
 #pragma once
 
 #include <aurora/adaptor/renderer/ISceneRenderExtensionSource.h>
-#include <aurora/adaptor/renderer/SceneExtensionRetirementQueue.h>
+#include <aurora/adaptor/renderer/SceneExtensionRegistration.h>
 #include <aurora/renderer/IRenderFeature.h>
 #include <aurora/shader/ShaderFileSystem.h>
 #include <particle/ParticleRenderTypes.h>
@@ -55,7 +55,7 @@ namespace sky::particle {
     // World input and resource publication belong to the host's main-thread packet producer.
     class ParticleRenderSource final : public aurora::ISceneRenderExtensionSource, public IParticleRenderSink, public IParticleViewProvider {
     public:
-        explicit ParticleRenderSource(aurora::RenderFeatureId id) : id(id)
+        explicit ParticleRenderSource(aurora::RenderFeatureId id) : registration(id)
         {
         }
         void                                 Submit(std::shared_ptr<const ParticleRenderFrame>) override;
@@ -77,12 +77,7 @@ namespace sky::particle {
                                                             std::vector<aurora::RenderResourceKey> &);
         void                                 MergeAdditions(aurora::FramePacket &, aurora::FramePacket &&);
 
-        std::shared_ptr<ParticleRenderFeature>                               feature;
-        aurora::ShaderResources                                              shaders;
-        aurora::RenderFeatureId                                              id;
-        aurora::RenderFeatureId                                              registeredScene;
-        uint64_t                                                             registeredEpoch       = 0;
-        uint64_t                                                             registeredDeviceEpoch = 0;
+        aurora::SceneExtensionRegistration<ParticleRenderFeature>            registration;
         std::unordered_map<Uuid, std::shared_ptr<const ParticleRenderFrame>> frames;
         std::unordered_map<Uuid, std::vector<ViewBinding>>                   views;
         std::vector<aurora::RenderResourceKey>                               published;

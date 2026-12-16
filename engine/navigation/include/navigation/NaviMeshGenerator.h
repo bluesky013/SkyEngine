@@ -20,6 +20,11 @@ namespace sky::ai {
         ~NaviMeshGenerator() override = default;
 
         virtual void             Setup(const WorldPtr &world) = 0;
+        // Non-owning entry for world subsystems (e.g. TerrainSystem) so callers never synthesize a RefObject owner from a raw World*.
+        virtual void             SetupBorrowed(World *world)
+        {
+            (void)world;
+        }
         virtual bool             HasSucceeded() const         = 0;
         virtual std::string_view GetError() const             = 0;
 

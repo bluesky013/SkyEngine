@@ -10,6 +10,10 @@
 #include <physics/PhysicsBackendRegistry.h>
 #include <physics/PhysicsMesh.h>
 
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
 using namespace sky;
 using namespace sky::phy;
 
@@ -242,4 +246,132 @@ TEST_F(JoltIntegrationTest, AllListenersSeeOrderedFrameEventsAndPollingDoesNotRe
     EXPECT_TRUE(current.empty());
     system.RemoveEventListener(&first);
     system.RemoveEventListener(&second);
+}
+
+TEST_F(JoltIntegrationTest, GatherCollisionMeshesTriangulatesStaticPrimitivesAndExcludesDynamicAndTrigger)
+{
+    WorldPtr world = World::CreateWorld();
+    auto    *phy   = AttachPhysicsSystem(*world, {});
+    ASSERT_NE(phy, nullptr);
+
+    // Static Box -> should be gathered as 8 verts / 36 indices.
+    auto *boxActor = world->CreateActor("StaticBox");
+    auto *boxBody  = boxActor->AddComponent<PhysicsBodyComponent>();
+    ShapeDesc boxShape;
+    boxShape.type    = ShapeType::Box;
+    boxShape.halfExt = {5.f, 0.5f, 5.f};
+    ASSERT_TRUE(boxBody->SetKind(BodyKind::Static));
+    ASSERT_TRUE(boxBody->SetShape(boxShape));
+
+    // Static Sphere -> should be gathered.
+    auto *sphereActor = world->CreateActor("StaticSphere");
+    auto *sphereBody  = sphereActor->AddComponent<PhysicsBodyComponent>();
+    ShapeDesc sphereShape;
+    sphereShape.type   = ShapeType::Sphere;
+    sphereShape.radius = 1.f;
+    ASSERT_TRUE(sphereBody->SetKind(BodyKind::Static));
+    ASSERT_TRUE(sphereBody->SetShape(sphereShape));
+
+    // Static Compound (Box + Capsule) -> should emit 2 meshes.
+    auto *compActor = world->CreateActor("StaticCompound");
+    auto *compBody  = compActor->AddComponent<PhysicsBodyComponent>();
+    ShapeDesc compShape;
+    compShape.type = ShapeType::Compound;
+    ShapeDesc childBox;
+    childBox.type    = ShapeType::Box;
+    childBox.halfExt = {1.f, 1.f, 1.f};
+    ShapeDesc childCap;
+    childCap.type   = ShapeType::Capsule;
+    childCap.radius = 0.5f;
+    childCap.height = 1.f;
+    compShape.children.push_back(childBox);
+    compShape.children.push_back(childCap);
+    ASSERT_TRUE(compBody->SetKind(BodyKind::Static));
+    ASSERT_TRUE(compBody->SetShape(compShape));
+
+    // Dynamic Box -> must be EXCLUDED from navmesh collision gather.
+    auto *dynActor = world->CreateActor("DynamicBox");
+    auto *dynBody  = dynActor->AddComponent<PhysicsBodyComponent>();
+    ASSERT_TRUE(dynBody->SetKind(BodyKind::Dynamic));
+    ASSERT_TRUE(dynBody->SetShape(boxShape));
+
+    std::vector<CollisionMeshInstance> gathered;
+    phy->GatherCollisionMeshes(gathered);
+    // Expected: StaticBox (1) + StaticSphere (1) + StaticCompound children (2) = 4; DynamicBox excluded.
+    EXPECT_EQ(gathered.size(), 4u);
+    for (const auto &inst : gathered) {
+        ASSERT_NE(inst.mesh, nullptr);
+        EXPECT_FALSE(inst.mesh->position.empty());
+        EXPECT_FALSE(inst.mesh->indexRaw.empty());
+        EXPECT_FALSE(inst.mesh->views.empty());
+    }
+}
+
+TEST_F(JoltIntegrationTest, GatherCollisionMeshesCentersHeightFieldRespectsUpAxisAndMatchesJoltScaleOrder)
+{
+    WorldPtr world = World::CreateWorld();
+    auto    *phy   = AttachPhysicsSystem(*world, {});
+    ASSERT_NE(phy, nullptr);
+
+    // 3x3 HeightField with scaleX=2, scaleZ=4, upAxis=1 -> centered in X in [-2, 2], Z in [-4, 4].
+    auto     *hfActor = world->CreateActor("StaticHeightField");
+    auto     *hfBody  = hfActor->AddComponent<PhysicsBodyComponent>();
+    ShapeDesc hfShape;
+    hfShape.type         = ShapeType::HeightField;
+    hfShape.cols         = 3;
+    hfShape.rows         = 3;
+    hfShape.scaleX       = 2.f;
+    hfShape.scaleZ       = 4.f;
+    hfShape.heightScale  = 1.f;
+    hfShape.heightOffset = 1.5f;
+    hfShape.upAxis       = 1;
+    hfShape.samples.assign(9, 0.f);
+    ASSERT_TRUE(hfBody->SetKind(BodyKind::Static));
+    ASSERT_TRUE(hfBody->SetShape(hfShape));
+
+    // Static Box with 90-degree local Y rotation under non-uniform actor scale (3, 1, 1).
+    auto *rotActor = world->CreateActor("ScaledRotatedBox");
+    auto *rotTc    = rotActor->GetComponent<TransformComponent>();
+    ASSERT_NE(rotTc, nullptr);
+    Transform actorXf;
+    actorXf.scale = {3.f, 1.f, 1.f};
+    rotTc->SetLocalTransform(actorXf);
+    auto     *rotBody = rotActor->AddComponent<PhysicsBodyComponent>();
+    ShapeDesc rotBox;
+    rotBox.type     = ShapeType::Box;
+    rotBox.halfExt  = {2.f, 0.5f, 1.f};
+    rotBox.rotation = Quaternion(0.f, std::sin(3.14159265f * 0.25f), 0.f, std::cos(3.14159265f * 0.25f));
+    ASSERT_TRUE(rotBody->SetKind(BodyKind::Static));
+    ASSERT_TRUE(rotBody->SetShape(rotBox));
+
+    std::vector<CollisionMeshInstance> gathered;
+    phy->GatherCollisionMeshes(gathered);
+    ASSERT_EQ(gathered.size(), 2u);
+
+    auto worldBounds = [](const CollisionMeshInstance &inst) {
+        AABB         box{{1e9f, 1e9f, 1e9f}, {-1e9f, -1e9f, -1e9f}};
+        const size_t n = inst.mesh->position.size() / inst.mesh->vtxStride;
+        for (size_t i = 0; i < n; ++i) {
+            Vector3 v;
+            std::memcpy(&v, inst.mesh->position.data() + i * inst.mesh->vtxStride, sizeof(v));
+            const Vector3 w = inst.transform.Translate(v);
+            box.min         = {std::min(box.min.x, w.x), std::min(box.min.y, w.y), std::min(box.min.z, w.z)};
+            box.max         = {std::max(box.max.x, w.x), std::max(box.max.y, w.y), std::max(box.max.z, w.z)};
+        }
+        return box;
+    };
+
+    const AABB hfBounds = worldBounds(gathered[0]);
+    EXPECT_NEAR(hfBounds.min.x, -2.f, 1e-4f);
+    EXPECT_NEAR(hfBounds.max.x, 2.f, 1e-4f);
+    EXPECT_NEAR(hfBounds.min.y, 1.5f, 1e-4f);
+    EXPECT_NEAR(hfBounds.max.y, 1.5f, 1e-4f);
+    EXPECT_NEAR(hfBounds.min.z, -4.f, 1e-4f);
+    EXPECT_NEAR(hfBounds.max.z, 4.f, 1e-4f);
+
+    const AABB rotBounds = worldBounds(gathered[1]);
+    EXPECT_NEAR(rotBounds.min.x, -3.f, 1e-3f);
+    EXPECT_NEAR(rotBounds.max.x, 3.f, 1e-3f);
+    EXPECT_NEAR(rotBounds.min.z, -2.f, 1e-3f);
+    EXPECT_NEAR(rotBounds.max.z, 2.f, 1e-3f);
 }

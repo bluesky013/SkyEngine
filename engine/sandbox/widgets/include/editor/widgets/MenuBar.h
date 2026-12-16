@@ -99,9 +99,10 @@ namespace sky::editor {
         int32_t                hoverItem       = -1;
         int32_t                hoverSubItem    = -1;
         float                  barHeight       = 24.0f;
-        std::shared_ptr<void>  lifetime        = std::make_shared<int>(0);
-        uint64_t               menusGeneration = 0;
-        bool                   refreshingState = false;
+        std::shared_ptr<void>          lifetime        = std::make_shared<int>(0);
+        uint64_t                       menusGeneration = 0;
+        bool                           refreshingState = false;
+        std::vector<EditorActionState> resolvedStatesScratch;
     };
 
 } // namespace sky::editor

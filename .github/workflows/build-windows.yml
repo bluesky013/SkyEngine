@@ -96,6 +96,10 @@ jobs:
           path: ${{ runner.temp }}/sccache
           key: ${{ steps.sccache-cache.outputs.cache-primary-key }}
 
+      - name: List skipped GPU/locale tests
+        shell: pwsh
+        run: ctest --test-dir build -C Debug -N -L '^(gpu|locale)$'
+
       - name: Run headless tests
         shell: pwsh
         run: |

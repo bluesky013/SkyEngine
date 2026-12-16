@@ -6,6 +6,7 @@
 #include <physics/PhysicsMesh.h>
 
 #include <aurora/adaptor/assets/MeshAsset.h>
+#include <core/logger/Logger.h>
 #include <framework/asset/AssetManager.h>
 #include <framework/interface/IModule.h>
 
@@ -25,6 +26,9 @@ namespace sky::phy {
                         return nullptr;
                     }
                     asset->BlockUntilLoaded();
+                    if (!asset->IsLoaded()) {
+                        return nullptr;
+                    }
                     std::string error;
                     auto        mesh = ConvertAuroraCollisionMesh(*asset, error);
                     if (!mesh)

@@ -3,9 +3,11 @@
 #include "ShaderArtifactTest.h"
 
 #include <algorithm>
+#include <atomic>
 #include <core/file/MultiFileSystem.h>
 #include <gtest/gtest.h>
 #include <limits>
+#include <thread>
 #include <type_traits>
 
 using namespace sky;
@@ -323,4 +325,30 @@ TEST(ShaderCacheStoreTest, StableNamesAndCanonicalSpecializationInputs)
     changed                        = key;
     changed.producer.configuration = 1;
     EXPECT_NE(CompileHash(key), CompileHash(changed));
+}
+
+TEST(ShaderCacheStoreTest, ConcurrentWritesSerializeThroughSingletonState)
+{
+    ShaderCacheDirectory directory("concurrent-store");
+    std::atomic<uint32_t> failures{0};
+    std::vector<std::thread> workers;
+    for (uint32_t worker = 0; worker < 4; ++worker) {
+        workers.emplace_back([&, worker]() {
+            for (uint32_t item = 0; item < 6; ++item) {
+                const auto name = "shader_" + std::to_string(worker) + "_" + std::to_string(item) + ".slang";
+                const auto key  = TestCacheKey({}, name);
+                const auto art  = TestArtifact(key);
+                ShaderBlobStore store(directory.fs.Get(), directory.fs.Get());
+                if (!store.Store(key, art) || !UpsertLocalArtifact(*directory.fs, "vulkan", key.sourcePath, {}, key.schemaFp, key, art, {})) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (auto &worker : workers)
+        worker.join();
+    EXPECT_EQ(failures.load(std::memory_order_relaxed), 0u);
+    ShaderCacheIndex index;
+    ASSERT_TRUE(LoadIndex(*directory.fs, "vulkan", index));
+    EXPECT_EQ(index.paths.size(), 24u);
 }

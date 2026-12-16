@@ -55,7 +55,9 @@
     },
     {
       "name": "JoltPhysicsRenderModule",
-      "dependencies": []
+      "dependencies": [
+        "Aurora.Metadata"
+      ]
     },
     {
       "name": "TerrainRender",

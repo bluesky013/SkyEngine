@@ -57,3 +57,28 @@ TEST(BinaryArchiveStatus, OversizedStringPreservesPreviousOutput)
     EXPECT_FALSE(archive.IsValid());
     EXPECT_EQ(retained, "previous");
 }
+
+TEST(BinaryArchiveStatus, LoadEnumU32ChecksRangeBeforeNarrowingAndPreservesOutput)
+{
+    enum class SmallEnum : uint8_t { A = 0, B = 1, END };
+    OMemoryArchive      validBytes;
+    BinaryOutputArchive writer(validBytes);
+    writer.SaveEnumU32(SmallEnum::B);
+    IMemoryArchive     validInput(validBytes.Data(), validBytes.Size());
+    BinaryInputArchive validReader(validInput);
+    SmallEnum          loaded = SmallEnum::A;
+    validReader.LoadEnumU32(loaded);
+    EXPECT_TRUE(validReader.IsValid());
+    EXPECT_EQ(loaded, SmallEnum::B);
+
+    for (const uint32_t bad : {static_cast<uint32_t>(SmallEnum::END), 256u}) {
+        OMemoryArchive encoded;
+        encoded.Save(bad);
+        IMemoryArchive     input(encoded.Data(), encoded.Size());
+        BinaryInputArchive reader(input);
+        SmallEnum          retained = SmallEnum::B;
+        reader.LoadEnumU32(retained);
+        EXPECT_FALSE(reader.IsValid());
+        EXPECT_EQ(retained, SmallEnum::B);
+    }
+}

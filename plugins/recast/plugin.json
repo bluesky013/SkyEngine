@@ -3,7 +3,9 @@
         {
             "name": "RecastNavigation",
             "dependencies": [
-                "Launcher"
+                "Launcher",
+                "SandboxEditor",
+                "AssetTool"
             ]
         },
         {

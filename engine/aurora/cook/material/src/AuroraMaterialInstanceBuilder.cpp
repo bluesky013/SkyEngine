@@ -46,6 +46,10 @@ namespace sky::aurora {
 
         MaterialInstanceSource source;
         archive.LoadValueObject(source);
+        if (!archive.GetError().empty()) {
+            result.error = archive.GetError();
+            return;
+        }
         if (source.material) {
             data.material = source.material;
             AddAssetDependency(asset, request, source.material);

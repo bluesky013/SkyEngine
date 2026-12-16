@@ -606,3 +606,150 @@ TEST_F(ResourceCatalogTest, ReleasedExternalImageDependencyKeepsOnlyItsExactVers
     EXPECT_EQ(catalog->Prune(store), 1u);
     EXPECT_TRUE(std::holds_alternative<RendererError>(catalog->GetStatus(tickets[0])));
 }
+
+TEST_F(ResourceCatalogTest, IncrementalVersionsDrainDirtyKeysAndCrossStoreRequestInvalidatesCache)
+{
+    CpuSceneStore otherStore;
+    EXPECT_NE(store.StoreId(), 0u);
+    EXPECT_NE(otherStore.StoreId(), 0u);
+    EXPECT_NE(store.StoreId(), otherStore.StoreId());
+
+    // Initial DrainDirtyKeys signals full scan once, then switches to incremental key tracking.
+    std::vector<RenderResourceKey> dirty;
+    EXPECT_FALSE(catalog->DrainDirtyKeys(dirty));
+
+    const auto mut0  = catalog->MutationVersion();
+    const auto res0  = catalog->ResidentVersion();
+    const auto fail0 = catalog->FailureVersion();
+
+    const auto req = Request();
+    EXPECT_GT(catalog->MutationVersion(), mut0);
+    EXPECT_GT(catalog->ResidentVersion(), res0);
+    EXPECT_EQ(catalog->FailureVersion(), fail0);
+
+    dirty.clear();
+    EXPECT_TRUE(catalog->DrainDirtyKeys(dirty));
+    ASSERT_EQ(dirty.size(), 1u);
+    EXPECT_EQ(dirty.front(), Key());
+
+    // No-op re-request must not advance versions or re-dirty keys.
+    const auto mut1 = catalog->MutationVersion();
+    const auto res1 = catalog->ResidentVersion();
+    EXPECT_FALSE(Request().needsCpuData);
+    EXPECT_EQ(catalog->MutationVersion(), mut1);
+    EXPECT_EQ(catalog->ResidentVersion(), res1);
+    dirty.clear();
+    EXPECT_TRUE(catalog->DrainDirtyKeys(dirty));
+    EXPECT_TRUE(dirty.empty());
+
+    // Supply + AdoptResident advances resident version and dirties key once.
+    auto payload = Payload();
+    ASSERT_FALSE(catalog->Supply(req.ticket, payload));
+    ASSERT_FALSE(catalog->AdoptResident(req.ticket, Key(), std::make_shared<ResourceBacking>()));
+    EXPECT_GT(catalog->ResidentVersion(), res1);
+    dirty.clear();
+    EXPECT_TRUE(catalog->DrainDirtyKeys(dirty));
+    ASSERT_EQ(dirty.size(), 1u);
+    EXPECT_EQ(dirty.front(), Key());
+
+    // Freeze caches store's refresh state; Request against another store must invalidate that cache
+    // so Prune(store) still detects and evicts the foreign store's subscription even when store did not mutate.
+    (void)catalog->Freeze(store);
+    const SceneId         otherScene{2, 1};
+    const RenderEntityRef otherEntity{otherScene, {0, 1}};
+    FramePacket           otherPkt;
+    otherPkt.sequence = 1;
+    otherPkt.commands = {CreateScene{otherScene, {}}, CreateRenderEntity{.id = otherEntity, .mesh = Desc(Key(99))}};
+    ASSERT_TRUE(otherStore.Apply(otherPkt).Succeeded());
+    const auto otherReq = catalog->Request(otherStore, {otherEntity, ResourceBindingSlot::MESH, 1, 1});
+    ASSERT_TRUE(std::holds_alternative<ResourceRequest>(otherReq));
+    EXPECT_EQ(catalog->Prune(store), 1u);
+    EXPECT_EQ(Status(req.ticket).state, RenderResourceState::RESIDENT);
+}
+
+TEST_F(ResourceCatalogTest, ReleaseAdvancesResidentVersionAndLargeExternalSetPrunesAccurately)
+{
+    std::vector<RenderResourceKey> externalKeys;
+    externalKeys.reserve(24);
+    for (uint32_t i = 0; i < 24; ++i) {
+        RenderResourceKey texKey{Uuid::CreateWithSeed(7200 + i), 1, 3, epoch};
+        const auto        requested = catalog->Request(texKey);
+        ASSERT_TRUE(std::holds_alternative<ResourceRequest>(requested));
+        const auto            ticket = std::get<ResourceRequest>(requested).ticket;
+        RenderResourcePayload texPayload{texKey, Name("material-image"), std::vector<uint8_t>(16, 128)};
+        texPayload.metadata.image = RenderImageLayout{2, 2};
+        ASSERT_FALSE(catalog->Supply(ticket, texPayload));
+        const auto resBeforeRelease = catalog->ResidentVersion();
+        catalog->Release(texKey);
+        EXPECT_GT(catalog->ResidentVersion(), resBeforeRelease);
+        externalKeys.push_back(texKey);
+    }
+
+    // Keep the first 20 keys (> 16 exercises the set-backed Prune/PinExternal path); drop the last 4.
+    const std::span<const RenderResourceKey> kept(externalKeys.data(), 20);
+    auto                                     frozen = catalog->Freeze(store, true);
+    catalog->PinExternal(frozen, kept, true);
+    EXPECT_EQ(frozen.pins.size(), 20u);
+    frozen = {};
+    EXPECT_EQ(catalog->Prune(store, kept), 4u);
+    EXPECT_EQ(catalog->Prune(store, kept), 0u);
+    EXPECT_EQ(catalog->Prune(store), 20u);
+}
+
+TEST_F(ResourceCatalogTest, SharedStandaloneOwnershipIsRefcountedAndReRequestCancelsPendingRelease)
+{
+    const RenderResourceKey sharedKey{Uuid::CreateWithSeed(7301), 1, 3, epoch};
+    const auto              firstReq  = std::get<ResourceRequest>(catalog->Request(sharedKey));
+    const auto              secondReq = std::get<ResourceRequest>(catalog->Request(sharedKey));
+    EXPECT_EQ(firstReq.ticket, secondReq.ticket);
+    EXPECT_TRUE(firstReq.needsCpuData);
+    EXPECT_TRUE(secondReq.needsCpuData);
+
+    RenderResourcePayload payload{sharedKey, Name("material-image"), std::vector<uint8_t>(16, 200)};
+    payload.metadata.image = RenderImageLayout{2, 2};
+    ASSERT_FALSE(catalog->Supply(firstReq.ticket, payload));
+
+    // First producer releases while second still holds ownership: resource must remain alive.
+    catalog->Release(sharedKey);
+    EXPECT_EQ(catalog->Prune(store), 0u);
+    EXPECT_EQ(Status(firstReq.ticket).state, RenderResourceState::CPU_READY);
+
+    // Pin in an in-flight frame, release last owner, then re-request before the frame finishes.
+    auto frozen = catalog->Freeze(store, true, std::span{&sharedKey, 1});
+    ASSERT_EQ(frozen.pins.size(), 1u);
+    catalog->Release(sharedKey);
+    EXPECT_EQ(catalog->Prune(store), 0u);
+    const auto reacquired = std::get<ResourceRequest>(catalog->Request(sharedKey));
+    EXPECT_EQ(reacquired.ticket, firstReq.ticket);
+    EXPECT_FALSE(reacquired.needsCpuData);
+    frozen = {};
+    EXPECT_EQ(catalog->Prune(store), 0u);
+    EXPECT_EQ(Status(firstReq.ticket).state, RenderResourceState::CPU_READY);
+
+    // Final release makes the resource eligible for eviction.
+    catalog->Release(sharedKey);
+    EXPECT_EQ(catalog->Prune(store), 1u);
+    EXPECT_TRUE(std::holds_alternative<RendererError>(catalog->GetStatus(firstReq.ticket)));
+
+    // Retry on a failed standalone entry must not leak an extra standalone refcount.
+    const auto failReq = std::get<ResourceRequest>(catalog->Request(sharedKey));
+    ASSERT_FALSE(catalog->Fail(failReq.ticket, {RendererErrorCode::OUT_OF_MEMORY, "injected"}));
+    const auto retryReq = std::get<ResourceRequest>(catalog->Request(sharedKey, true));
+    EXPECT_NE(retryReq.ticket, failReq.ticket);
+    EXPECT_TRUE(retryReq.needsCpuData);
+    catalog->Release(sharedKey);
+    EXPECT_EQ(catalog->Prune(store), 1u);
+
+    // Release on a subscribed resource must not mark it released or evict it while subscribed.
+    const RenderResourceKey subKey = Key();
+    const auto              sub    = Subscriber();
+    const auto              subReq = Request(sub);
+    auto                    subPay = Payload(subKey);
+    ASSERT_FALSE(catalog->Supply(subReq.ticket, subPay));
+    const uint64_t versionBeforeRelease = catalog->MutationVersion();
+    catalog->Release(subKey);
+    EXPECT_EQ(catalog->MutationVersion(), versionBeforeRelease);
+    EXPECT_EQ(catalog->Prune(store), 0u);
+    ASSERT_FALSE(catalog->Cancel(sub));
+    EXPECT_EQ(catalog->Prune(store), 1u);
+}

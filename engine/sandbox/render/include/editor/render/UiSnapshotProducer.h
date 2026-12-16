@@ -36,6 +36,8 @@ namespace sky::editor {
             bool                      dirty = true;
         };
         std::optional<aurora::RendererError>             Validate(const ui::UIImageData &, uint64_t previous = 0) const;
+        bool                                             AcceptImage(const ui::UIImageData &, uint64_t previous = 0);
+        ui::UITextureId                                  FindFreeId();
         uint64_t                                         epoch = 0, cpuBytes = 0;
         ui::UITextureId                                  nextId = 2;
         std::optional<aurora::RendererError>             failure;

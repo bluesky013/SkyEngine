@@ -4,9 +4,16 @@
 #include <editor/render/UiSnapshotProducer.h>
 
 #include <algorithm>
+#include <core/logger/Logger.h>
+#include <cstdint>
 
 namespace sky::editor {
     using namespace aurora;
+    namespace {
+        constexpr size_t   kMaxTextures = 1024;
+        constexpr uint64_t kMaxCpuBytes = 64ull * 1024 * 1024;
+    } // namespace
+
     UiSnapshotProducer::UiSnapshotProducer(uint64_t deviceEpoch) : epoch(deviceEpoch)
     {
         ui::UIImageData white{1, 1, {255, 255, 255, 255}};
@@ -18,19 +25,38 @@ namespace sky::editor {
         if (!image.width || !image.height || image.width > 16384 || image.height > 16384 ||
             uint64_t(image.width) * image.height * 4 != image.pixels.size())
             return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Invalid complete UI RGBA8 image"};
-        if (image.pixels.size() > 64ull * 1024 * 1024 - (cpuBytes - previous))
+        if (image.pixels.size() > kMaxCpuBytes - (cpuBytes - previous))
             return RendererError{RendererErrorCode::OUT_OF_MEMORY, "UI CPU image budget exceeded"};
         return {};
     }
-    ui::UITextureId UiSnapshotProducer::RegisterTexture(const ui::UIImageData &image)
+    bool UiSnapshotProducer::AcceptImage(const ui::UIImageData &image, uint64_t previous)
+    {
+        if (auto error = Validate(image, previous)) {
+            if (error->code == RendererErrorCode::OUT_OF_MEMORY)
+                LOG_W("UiSnapshotProducer", "%s", error->message.c_str());
+            else
+                failure = std::move(error);
+            return false;
+        }
+        return true;
+    }
+    ui::UITextureId UiSnapshotProducer::FindFreeId()
     {
         while (nextId != UINT32_MAX && (textures.contains(nextId) || views.contains(nextId)))
             ++nextId;
-        if (nextId == UINT32_MAX) {
-            failure = RendererError{RendererErrorCode::OUT_OF_MEMORY, "UI texture IDs exhausted"};
+        return nextId == UINT32_MAX ? 0 : nextId;
+    }
+    ui::UITextureId UiSnapshotProducer::RegisterTexture(const ui::UIImageData &image)
+    {
+        const ui::UITextureId candidate = FindFreeId();
+        if (candidate == 0) {
+            LOG_W("UiSnapshotProducer", "UI texture IDs exhausted");
             return 0;
         }
-        return RegisterTextureAs(nextId++, image);
+        const ui::UITextureId registered = RegisterTextureAs(candidate, image);
+        if (registered == candidate)
+            ++nextId;
+        return registered;
     }
     ui::UITextureId UiSnapshotProducer::RegisterTextureAs(ui::UITextureId id, const ui::UIImageData &image)
     {
@@ -38,14 +64,12 @@ namespace sky::editor {
             return 0;
         if (textures.contains(id))
             return id;
-        if (textures.size() + released.size() >= 1024) {
-            failure = RendererError{RendererErrorCode::OUT_OF_MEMORY, "UI texture count budget exceeded"};
+        if (textures.size() + released.size() >= kMaxTextures) {
+            LOG_W("UiSnapshotProducer", "UI texture count budget exceeded");
             return 0;
         }
-        if (auto error = Validate(image)) {
-            failure = std::move(error);
+        if (!AcceptImage(image))
             return 0;
-        }
         textures.emplace(id, Texture{{Uuid::Create(), 1, 0, epoch}, {}, image});
         cpuBytes += image.pixels.size();
         return id;
@@ -55,10 +79,8 @@ namespace sky::editor {
         const auto found = textures.find(id);
         if (id < 2 || found == textures.end())
             return;
-        if (auto error = Validate(image, found->second.image.pixels.size())) {
-            failure = std::move(error);
+        if (!AcceptImage(image, found->second.image.pixels.size()))
             return;
-        }
         auto &texture = found->second;
         if (texture.key.revision == UINT64_MAX) {
             failure = RendererError{RendererErrorCode::OUT_OF_MEMORY, "UI texture revisions exhausted"};
@@ -82,13 +104,12 @@ namespace sky::editor {
     }
     ui::UITextureId UiSnapshotProducer::RegisterView(ViewOutputRef view)
     {
-        while (nextId != UINT32_MAX && (textures.contains(nextId) || views.contains(nextId)))
-            ++nextId;
-        if (nextId == UINT32_MAX || views.size() >= 64)
+        const ui::UITextureId candidate = FindFreeId();
+        if (candidate == 0 || views.size() >= 64)
             return 0;
-        const auto id = nextId++;
-        views.emplace(id, view);
-        return id;
+        ++nextId;
+        views.emplace(candidate, view);
+        return candidate;
     }
     bool UiSnapshotProducer::UpdateView(ui::UITextureId id, ViewOutputRef view)
     {
@@ -132,6 +153,8 @@ namespace sky::editor {
         snapshot.output  = output;
         snapshot.indices = data.indices;
         snapshot.vertices.reserve(data.vertices.size());
+        snapshot.draws.reserve(data.commands.size());
+        constexpr float kInv255 = 1.f / 255.f;
         for (const auto &source : data.vertices) {
             RenderUiVertex vertex;
             vertex.x = source.x / extent.width;
@@ -139,7 +162,7 @@ namespace sky::editor {
             vertex.u = source.u;
             vertex.v = source.v;
             for (uint32_t channel = 0; channel < 4; ++channel)
-                vertex.color[channel] = float((source.color >> (channel * 8)) & 255) / 255;
+                vertex.color[channel] = float((source.color >> (channel * 8)) & 255) * kInv255;
             vertex.shape  = {source.u - source.roundCenterX, source.v - source.roundCenterY, source.roundHalfX, source.roundHalfY};
             vertex.radius = source.roundRadius;
             snapshot.vertices.push_back(vertex);

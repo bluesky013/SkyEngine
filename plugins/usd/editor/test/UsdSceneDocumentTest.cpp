@@ -430,4 +430,162 @@ namespace {
         ASSERT_TRUE(clearCmd->TryUndo()) << doc.GetLastError();
         EXPECT_FLOAT_EQ(doc.GetWorld()->GetActorByUuid(actorId)->GetComponent<EditorBagComponent>()->GetSpec().scale, 9.0F);
     }
+
+#if defined(SKY_USD_TEST_WEATHER)
+    TEST_F(UsdSceneDocumentTest, WeatherConfigAndVolumeAuthoringUndoAndClearOpinion)
+    {
+        const fs::path scenePath = root / "assets/weather_editor.usda";
+        {
+            std::unique_ptr<UsdSceneStage> stage;
+            ASSERT_TRUE(UsdSceneStage::Create(scenePath.string(), stage));
+            ASSERT_TRUE(stage->Save());
+        }
+
+        UsdSceneDocument doc(scenePath.string());
+        ASSERT_TRUE(doc.Load()) << doc.GetLastError();
+
+        // 1. Weather subsystem config edit, presence, CanClearConfigOpinion, and Undo.
+        bool enabled = false;
+        EXPECT_FALSE(doc.IsSubSystemEnabled("Weather", enabled));
+        auto *cfg = doc.EnsureSubSystemConfig("Weather");
+        ASSERT_NE(cfg, nullptr);
+        const auto *cfgNode = GetTypeNode(*cfg);
+        ASSERT_NE(cfgNode, nullptr);
+        PropertyDescriptor timeScaleDesc;
+        for (const auto &d : PropertyModel::BuildDescriptors(cfg->Data(), cfgNode)) {
+            if (d.GetName() == "timeScale")
+                timeScaleDesc = d;
+        }
+        ASSERT_TRUE(timeScaleDesc.IsValid());
+        const auto cfgCmd = doc.MakeConfigEditCommand("Weather", timeScaleDesc, Any(3.5));
+        ASSERT_NE(cfgCmd, nullptr);
+        ASSERT_TRUE(cfgCmd->TryDo()) << doc.GetLastError();
+        EXPECT_TRUE(doc.IsSubSystemEnabled("Weather", enabled));
+        EXPECT_TRUE(enabled);
+        EXPECT_TRUE(doc.CanClearConfigOpinion("Weather", timeScaleDesc));
+        ASSERT_TRUE(cfgCmd->TryUndo()) << doc.GetLastError();
+        EXPECT_FALSE(doc.CanClearConfigOpinion("Weather", timeScaleDesc));
+        EXPECT_FALSE(doc.IsSubSystemEnabled("Weather", enabled));
+        ASSERT_TRUE(cfgCmd->TryDo()) << doc.GetLastError();
+
+        // 2. Add actor with WeatherVolumeComponent, edit nested priority, override in sublayer, clear opinion, and cook.
+        const Uuid actorId = Uuid::Create();
+        const auto addActor = doc.MakeCreateActorCommand(actorId, "WeatherZone");
+        ASSERT_NE(addActor, nullptr);
+        ASSERT_TRUE(addActor->TryDo()) << doc.GetLastError();
+
+        const auto *volTypeNode = GetTypeNode("WeatherVolumeComponent");
+        ASSERT_NE(volTypeNode, nullptr);
+        const auto addComp = doc.MakeAddComponentCommand(actorId, volTypeNode->info->registeredId);
+        ASSERT_NE(addComp, nullptr);
+        ASSERT_TRUE(addComp->TryDo()) << doc.GetLastError();
+
+        CommandService commands;
+        PropertyForm   form(EditorCore::GetPropertyEditors());
+        auto           rebindForm = [&] {
+            auto *actor = doc.GetWorld()->GetActorByUuid(actorId);
+            ASSERT_NE(actor, nullptr);
+            ComponentBase *volComp = nullptr;
+            for (const auto &c : actor->GetComponents()) {
+                if (c->GetTypeId() == volTypeNode->info->registeredId)
+                    volComp = c.get();
+            }
+            ASSERT_NE(volComp, nullptr);
+            form.Bind({volComp, volTypeNode});
+            form.SetEditCommandFactory(
+                [&](const PropertyDescriptor &d, Any value) { return doc.MakePropertyEditCommand(actorId, d, std::move(value)); });
+        };
+        auto findVolumeChild = [&](const std::string &childName) -> PropertyField * {
+            for (auto &section : form.GetSections()) {
+                for (auto &field : section.fields) {
+                    if (field.descriptor.GetName() == "volume") {
+                        for (auto &child : field.children) {
+                            if (child.descriptor.GetName() == childName)
+                                return &child;
+                        }
+                    }
+                }
+            }
+            return nullptr;
+        };
+
+        rebindForm();
+        auto *priorityField = findVolumeChild("priority");
+        ASSERT_NE(priorityField, nullptr);
+        ASSERT_TRUE(form.Edit(*priorityField, Any(int32_t{12}), commands)) << doc.GetLastError();
+
+        // Override in stronger sublayer, then verify ClearOpinion restores base layer opinion.
+        ASSERT_TRUE(doc.AddSubLayer("layers/weather_editor/override.usda"));
+        ASSERT_TRUE(doc.SetActiveEditLayer("layers/weather_editor/override.usda"));
+        rebindForm();
+        priorityField = findVolumeChild("priority");
+        ASSERT_NE(priorityField, nullptr);
+        ASSERT_TRUE(form.Edit(*priorityField, Any(int32_t{99}), commands)) << doc.GetLastError();
+
+        ASSERT_TRUE(doc.Save()) << doc.GetLastError();
+        std::unique_ptr<UsdSceneStage> reopened;
+        ASSERT_TRUE(UsdSceneStage::Open(scenePath.string(), reopened));
+        WorldAssetData cooked;
+        std::string    cookError;
+        ASSERT_TRUE(CompileUsdStageToWorld(*reopened, cooked, cookError)) << cookError;
+        ASSERT_TRUE(cooked.Validate(cookError)) << cookError;
+    }
+#endif
+
+#if defined(SKY_USD_TEST_NAVIGATION)
+    TEST_F(UsdSceneDocumentTest, NavigationConfigAndObstacleAuthoringUndoAndSave)
+    {
+        const fs::path scenePath = root / "assets/navigation_editor.usda";
+        {
+            std::unique_ptr<UsdSceneStage> stage;
+            ASSERT_TRUE(UsdSceneStage::Create(scenePath.string(), stage));
+            ASSERT_TRUE(stage->Save());
+        }
+
+        UsdSceneDocument doc(scenePath.string());
+        ASSERT_TRUE(doc.Load()) << doc.GetLastError();
+
+        // 1. Navigation subsystem config edit + Undo.
+        bool enabled = false;
+        EXPECT_FALSE(doc.IsSubSystemEnabled("Navigation", enabled));
+        auto *cfg = doc.EnsureSubSystemConfig("Navigation");
+        ASSERT_NE(cfg, nullptr);
+        const auto *cfgNode = GetTypeNode(*cfg);
+        ASSERT_NE(cfgNode, nullptr);
+        PropertyDescriptor tileSizeDesc;
+        for (const auto &d : PropertyModel::BuildDescriptors(cfg->Data(), cfgNode)) {
+            if (d.GetName() == "tileSize")
+                tileSizeDesc = d;
+        }
+        ASSERT_TRUE(tileSizeDesc.IsValid());
+        const auto cfgCmd = doc.MakeConfigEditCommand("Navigation", tileSizeDesc, Any(12.0F));
+        ASSERT_NE(cfgCmd, nullptr);
+        ASSERT_TRUE(cfgCmd->TryDo()) << doc.GetLastError();
+        EXPECT_TRUE(doc.IsSubSystemEnabled("Navigation", enabled));
+        EXPECT_TRUE(enabled);
+        ASSERT_TRUE(cfgCmd->TryUndo()) << doc.GetLastError();
+        EXPECT_FALSE(doc.IsSubSystemEnabled("Navigation", enabled));
+        ASSERT_TRUE(cfgCmd->TryDo()) << doc.GetLastError();
+
+        // 2. Add actor with NavObstacleComponent and cook.
+        const Uuid actorId = Uuid::Create();
+        const auto addActor = doc.MakeCreateActorCommand(actorId, "NavObstacle");
+        ASSERT_NE(addActor, nullptr);
+        ASSERT_TRUE(addActor->TryDo()) << doc.GetLastError();
+
+        const auto *obsTypeNode = GetTypeNode("NavObstacleComponent");
+        ASSERT_NE(obsTypeNode, nullptr);
+        const auto addComp = doc.MakeAddComponentCommand(actorId, obsTypeNode->info->registeredId);
+        ASSERT_NE(addComp, nullptr);
+        ASSERT_TRUE(addComp->TryDo()) << doc.GetLastError();
+
+        ASSERT_TRUE(doc.Save()) << doc.GetLastError();
+        std::unique_ptr<UsdSceneStage> reopened;
+        ASSERT_TRUE(UsdSceneStage::Open(scenePath.string(), reopened));
+        WorldAssetData cooked;
+        std::string    cookError;
+        ASSERT_TRUE(CompileUsdStageToWorld(*reopened, cooked, cookError)) << cookError;
+        ASSERT_TRUE(cooked.Validate(cookError)) << cookError;
+    }
+#endif
 } // namespace

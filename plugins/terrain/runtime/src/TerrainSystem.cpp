@@ -5,10 +5,16 @@
 #include <terrain/TerrainSystem.h>
 #include <terrain/TerrainAddress.h>
 
+#include <navigation/INavigationSystem.h>
+#include <navigation/terrain/TerrainNavigationBridge.h>
+
 #include <algorithm>
 #include <cmath>
 
 namespace sky::terrain {
+
+    TerrainSystem::TerrainSystem()  = default;
+    TerrainSystem::~TerrainSystem() = default;
 
     bool TerrainTileLoadTask::DoWork()
     {
@@ -244,6 +250,10 @@ namespace sky::terrain {
     void TerrainSystem::Tick(float time)
     {
         UpdateStreaming();
+        EnsureNavigationBridge();
+        if (navBridge && navBridge->IsAttached()) {
+            navBridge->GetRebuildCoordinator().Update();
+        }
     }
 
     bool TerrainSystem::SampleRegionLod0(const AABB &bounds, ITerrainRegionSink &sink) const
@@ -320,12 +330,56 @@ namespace sky::terrain {
         }
     }
 
+    void TerrainSystem::EnsureNavigationBridge()
+    {
+        if (attachedWorld == nullptr) {
+            return;
+        }
+        auto *navSys = static_cast<ai::INavigationSystem *>(attachedWorld->GetSubSystem(Name(ai::INavigationSystem::NAME.data())));
+        if (navSys == nullptr) {
+            if (navBridge) {
+                navBridge->Shutdown(false);
+                navBridge.reset();
+            }
+            return;
+        }
+        ai::NaviMeshBuildParams params;
+        if (auto mesh = navSys->GetNaviMesh()) {
+            params.agent                  = mesh->GetAgentConfig();
+            params.resolution             = mesh->GetResolution();
+            params.bounds                 = mesh->GetBounds();
+            params.maxSimplificationError = mesh->GetMaxSimplificationError();
+            params.maxTiles               = mesh->GetMaxTiles();
+            params.tileVoxels             = ai::ComputeTileVoxels(params.resolution.tileSize, params.resolution.cellSize);
+            params.borderSize             = static_cast<int32_t>(std::ceil(params.agent.radius / std::max(params.resolution.cellSize, 1e-4f))) + 3;
+        }
+        if (navBridge && navBridge->IsAttached()) {
+            if (navBridge->GetNavigationSystem() == navSys) {
+                navBridge->UpdateBuildParams(params);
+                return;
+            }
+            navBridge->Shutdown(false);
+        }
+        if (!navBridge) {
+            navBridge = std::make_unique<ai::TerrainNavigationBridge>();
+        }
+        navBridge->SetupBorrowed(attachedWorld, this, params);
+    }
+
     void TerrainSystem::OnAttachToWorld(World &world)
     {
+        attachedWorld = &world;
+        EnsureNavigationBridge();
     }
 
     void TerrainSystem::OnDetachFromWorld(World &world)
     {
+        if (navBridge) {
+            auto *liveNav = static_cast<ai::INavigationSystem *>(world.GetSubSystem(Name(ai::INavigationSystem::NAME.data())));
+            navBridge->Shutdown(liveNav != nullptr && liveNav == navBridge->GetNavigationSystem());
+            navBridge.reset();
+        }
+        attachedWorld = nullptr;
         for (auto &entry : pendingLoads) {
             entry.second->ResetTask();
         }

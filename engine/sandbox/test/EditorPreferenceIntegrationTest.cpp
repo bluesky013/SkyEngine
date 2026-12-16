@@ -356,4 +356,37 @@ namespace sky::editor::editor_preference_integration_test {
         EXPECT_FLOAT_EQ(shell.GetSurfaceUiScale(), 2.5f);
         shell.SetPreferences(nullptr, {});
     }
+
+    TEST_F(EditorPreferenceIntegrationTest, QueuedOpenDuringCloseDrainsOnNextShellLayout)
+    {
+        PluginSettings live;
+        pages->Add({"plugin", "Plugin", &live, GetTypeNode(TypeInfo<PluginSettings>::RegisteredId())});
+        LayoutModel   layout;
+        PanelRegistry panels;
+        EditorShell   shell;
+        shell.SetPreferences(pages, {});
+        Configure(shell, layout, panels);
+        auto *dialog = Open(shell);
+        ASSERT_NE(dialog, nullptr);
+        Edit(*dialog, "value", int32_t{9});
+
+        bool requeued = false;
+        dialog->History().AddChangeCallback([&] {
+            if (!requeued) {
+                requeued = true;
+                shell.OpenPreferences();
+            }
+        });
+        dialog->Close();
+        EXPECT_TRUE(requeued);
+        EXPECT_FALSE(dialog->IsVisible());
+        EXPECT_TRUE(dialog->HasPendingTransition());
+
+        // EditorShell::Layout must drain pending preference transitions even while the dialog is invisible.
+        shell.Layout(1000.0f, 760.0f);
+        EXPECT_FALSE(dialog->HasPendingTransition());
+        EXPECT_TRUE(dialog->IsOpen());
+        EXPECT_TRUE(dialog->IsVisible());
+        shell.SetPreferences(nullptr, {});
+    }
 } // namespace sky::editor::editor_preference_integration_test

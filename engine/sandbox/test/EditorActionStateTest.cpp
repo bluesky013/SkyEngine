@@ -809,4 +809,71 @@ namespace sky::editor::action_state_test {
         EXPECT_FLOAT_EQ(glyphs->Height(), static_cast<float>(theme.fonts.label));
         EXPECT_FLOAT_EQ(glyphs->left, bounds.left + theme.metrics.controlPad);
     }
+
+    TEST_F(EditorActionStateTest, NonGlobalSnapshotIsRejectedWhenDifferentScopeIsActive)
+    {
+        auto *registry = EditorActionRegistry::Get();
+        auto *scopes   = EditorScopeStack::Get();
+        int   calls    = 0;
+        auto  action   = Action(calls);
+        action.scope   = "viewerA";
+        registry->Add(action);
+
+        scopes->Push("viewerA");
+        const auto snapshot = registry->GetSnapshot(action.id);
+        ASSERT_NE(snapshot.generation, 0u);
+        EXPECT_TRUE(registry->ResolveState(snapshot).visible);
+
+        // Pop back to global: viewerA snapshot must no longer resolve or invoke.
+        scopes->Pop("viewerA");
+        const auto globalState = registry->ResolveState(snapshot);
+        EXPECT_FALSE(globalState.visible);
+        EXPECT_FALSE(globalState.enabled);
+        EXPECT_FALSE(registry->Invoke(snapshot));
+        EXPECT_EQ(calls, 0);
+
+        // Push an unrelated scope viewerB: viewerA snapshot must still be rejected.
+        scopes->Push("viewerB");
+        const auto otherState = registry->ResolveState(snapshot);
+        EXPECT_FALSE(otherState.visible);
+        EXPECT_FALSE(otherState.enabled);
+        EXPECT_FALSE(registry->Invoke(snapshot));
+        EXPECT_EQ(calls, 0);
+    }
+
+    TEST_F(EditorActionStateTest, ToolBarRefreshPreservesManualItemEnabledState)
+    {
+        ToolBar bar(nullptr);
+        int     manualClicks = 0;
+
+        ToolBar::Item dynamicItem;
+        bool          disabledOnce = false;
+        dynamicItem.id             = "dyn";
+        dynamicItem.label          = "Dynamic";
+        dynamicItem.resolveState   = [&]() {
+            if (!disabledOnce) {
+                disabledOnce = true;
+                bar.SetItemEnabled("manual", false);
+            }
+            return EditorActionState{true, true, false};
+        };
+
+        ToolBar::Item manualItem;
+        manualItem.id      = "manual";
+        manualItem.label   = "Manual";
+        manualItem.enabled = true;
+        manualItem.action  = [&]() { ++manualClicks; };
+
+        bar.SetItems({dynamicItem, manualItem});
+        const auto &th = GetDefaultUiTheme();
+        bar.Arrange({0, 0, 600, th.metrics.toolbarHeight});
+        ASSERT_TRUE(bar.RefreshActionStates());
+
+        // Manual item must remain disabled (not overwritten by pre-refresh snapshot).
+        // Clicking across the whole toolbar must not invoke manualItem's action.
+        for (float x = th.metrics.padX; x < 300.0f; x += 8.0f) {
+            bar.OnPointerEvent(Down(x, th.metrics.toolbarHeight * 0.5f));
+        }
+        EXPECT_EQ(manualClicks, 0);
+    }
 } // namespace sky::editor::action_state_test

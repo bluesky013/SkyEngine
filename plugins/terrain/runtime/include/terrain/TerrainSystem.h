@@ -16,8 +16,13 @@
 #include <core/async/Task.h>
 
 #include <atomic>
+#include <memory>
 #include <unordered_map>
 #include <unordered_set>
+
+namespace sky::ai {
+    class TerrainNavigationBridge;
+} // namespace sky::ai
 
 namespace sky::terrain {
 
@@ -47,8 +52,8 @@ namespace sky::terrain {
     // Per-world terrain runtime: owns the field + manifest and pages per-tile LODs around a focus position.
     class TerrainSystem : public IWorldSubSystem, public ITerrainSystem {
     public:
-        TerrainSystem() = default;
-        ~TerrainSystem() override = default;
+        TerrainSystem();
+        ~TerrainSystem() override;
 
         static constexpr std::string_view NAME = "Terrain";
 
@@ -92,6 +97,7 @@ namespace sky::terrain {
     private:
         void OnAttachToWorld(World &world) override;
         void OnDetachFromWorld(World &world) override;
+        void EnsureNavigationBridge();
 
         float LodOuterLoad(uint32_t lod) const { return loadRadius * static_cast<float>(1u << lod); }
         float LodOuterUnload(uint32_t lod) const { return unloadRadius * static_cast<float>(1u << lod); }
@@ -121,6 +127,9 @@ namespace sky::terrain {
         float    loadRadius        = 128.f;
         float    unloadRadius      = 192.f;
         uint32_t loadBudgetPerTick = 4;
+
+        World                                     *attachedWorld = nullptr;
+        std::unique_ptr<ai::TerrainNavigationBridge> navBridge;
     };
 
 } // namespace sky::terrain

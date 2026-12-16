@@ -468,4 +468,9 @@ TEST(PassResourceBindings, DirectWholeBlockFastPathMatchesTransactionAndApplySet
     const PassResourceBindings *badGroups[]{&global, &incompletePass, &batch};
     EXPECT_TRUE(std::holds_alternative<FrameError>(PassResourceBindings::Apply(failCtx, failDraw, badGroups)));
     EXPECT_TRUE(failCtx.uploads.empty());
+
+    // ApplySets must reject empty or out-of-range set masks explicitly.
+    EXPECT_TRUE(std::holds_alternative<FrameError>(PassResourceBindings::ApplySets(hoistedCtx, hoistedDraw.shader, 0u, invariantGroups, hoistedDraw.groups)));
+    EXPECT_TRUE(std::holds_alternative<FrameError>(
+        PassResourceBindings::ApplySets(hoistedCtx, hoistedDraw.shader, 1u << MAX_SHADER_SETS, invariantGroups, hoistedDraw.groups)));
 }

@@ -24,9 +24,7 @@ namespace sky::builder {
             return extensions;
         }
         std::string_view QueryType(const std::string &ext) const override;
-        bool             CollectAdditionalInputFiles(const FileSystemPtr      &fs,
-                                                     const FilePath           &path,
-                                                     std::vector<std::string> &outAbsolutePaths) const override;
+        bool             CollectAdditionalInputFiles(const FileSystemPtr &fs, const FilePath &path, std::vector<std::string> &outAbsolutePaths) const override;
 
         std::vector<std::string> extensions = {".navmesh"};
     };

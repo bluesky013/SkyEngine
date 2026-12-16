@@ -5,7 +5,9 @@
 #include <aurora/pipeline/SceneMaterialContract.h>
 
 #include "MaterialBlock.h"
+#include "SceneBatch.h"
 #include "SkinningBatch.h"
+#include <aurora/renderer/RenderRasterData.h>
 #include <aurora/rhi/ShaderReflection.h>
 #include <gtest/gtest.h>
 
@@ -58,4 +60,35 @@ TEST(SceneMaterialContractTest, RigidVariantRejectsOccupiedPaletteSlotRegardless
     auto reflection                   = shared::GetSkinningBatchReflection();
     reflection.resources.front().type = ShaderResourceType::UNIFORM_BUFFER;
     EXPECT_FALSE(MatchesSceneSkinningPalette(reflection, false));
+}
+
+TEST(SceneMaterialContractTest, PromoteSceneDynamicUniformBindingsAppliesOnlyToSceneTags)
+{
+    auto makeProgram = [] {
+        RenderTechniqueData program;
+        auto                mat = shared::GetMaterialBlockReflection().resources.front();
+        auto                bat = shared::GetSceneBatchReflection().resources.front();
+        ShaderResource      custom{"gCustom", ShaderResourceType::UNIFORM_BUFFER, 1, 5, 1};
+        program.reflection.resources = {mat, bat, custom};
+        return program;
+    };
+
+    for (const auto *tag : {"opaque", "shadow", "motion"}) {
+        auto program = makeProgram();
+        PromoteSceneDynamicUniformBindings(tag, program);
+        PromoteSceneDynamicUniformBindings(tag, program); // idempotent: no duplicate policies
+        EXPECT_EQ(program.reflection.resources[0].type, ShaderResourceType::UNIFORM_BUFFER_DYNAMIC) << tag;
+        EXPECT_EQ(program.reflection.resources[1].type, ShaderResourceType::UNIFORM_BUFFER_DYNAMIC) << tag;
+        EXPECT_EQ(program.reflection.resources[2].type, ShaderResourceType::UNIFORM_BUFFER) << tag;
+        EXPECT_EQ(program.bindingPolicies.size(), 2u) << tag;
+    }
+
+    for (const auto *tag : {"custom", "post", ""}) {
+        auto program = makeProgram();
+        PromoteSceneDynamicUniformBindings(tag, program);
+        EXPECT_EQ(program.reflection.resources[0].type, ShaderResourceType::UNIFORM_BUFFER) << tag;
+        EXPECT_EQ(program.reflection.resources[1].type, ShaderResourceType::UNIFORM_BUFFER) << tag;
+        EXPECT_EQ(program.reflection.resources[2].type, ShaderResourceType::UNIFORM_BUFFER) << tag;
+        EXPECT_TRUE(program.bindingPolicies.empty()) << tag;
+    }
 }

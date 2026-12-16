@@ -717,6 +717,14 @@ namespace sky {
         End();
     }
 
+    bool JsonInputArchive::TryLoadRegisteredEnum(void *ptr, const Uuid &typeId)
+    {
+        if (GetTypeNode(typeId) == nullptr)
+            return false;
+        LoadValueById(ptr, typeId);
+        return true;
+    }
+
     Any JsonInputArchive::LoadValueById(const Uuid &typeId)
     {
         auto res = MakeAny(typeId);

@@ -19,6 +19,22 @@ namespace sky::weather {
         virtual WeatherDiagnostics                     GetDiagnostics() const                  = 0;
         virtual WeatherStatus                          Save(WeatherCheckpoint &out) const      = 0;
         virtual WeatherStatus                          Restore(const WeatherCheckpoint &value) = 0;
+        virtual WeatherStatus                          SetVolumes(std::vector<WeatherVolume>)
+        {
+            return WeatherError{WeatherErrorCode::INCOMPATIBLE, "Weather session does not support spatial volumes"};
+        }
+        // Applies admitted control commands and publishes immediately without advancing simulation time.
+        virtual WeatherStatus ApplyPendingControls()
+        {
+            return {};
+        }
+        // Removes a single completion entry owned by the caller without consuming other callers' completions.
+        virtual bool ConsumeCompletion(uint64_t commandId, WeatherCommandOutcome *outOutcome = nullptr)
+        {
+            (void)commandId;
+            (void)outOutcome;
+            return false;
+        }
     };
 
     class IWeatherWorldProvider {

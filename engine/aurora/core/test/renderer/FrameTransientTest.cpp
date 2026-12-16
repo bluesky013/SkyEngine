@@ -756,10 +756,11 @@ TEST_P(FrameTransientRaster, ColorAndDepthAliasPreserveScopesAndParallelDrawResu
         EXPECT_EQ(Bindings(*plan).images[colors[0].index].Get(), Bindings(*plan).images[colors[1].index].Get());
         EXPECT_EQ(Bindings(*plan).images[depths[0].index].Get(), Bindings(*plan).images[depths[1].index].Get());
         if (GetParam() != 2) {
-            const auto &passes = static_cast<const VulkanCompiledFrame &>(*plan).rasterPasses;
+            const auto &passes   = static_cast<const VulkanCompiledFrame &>(*plan).rasterPasses;
+            const bool  canMerge = GetParam() == 1 || device->GetCapability().supportsDynamicRenderingLocalRead;
             ASSERT_EQ(passes.size(), 4u);
             EXPECT_NE(passes[0].nativeScope, passes[2].nativeScope);
-            EXPECT_EQ(passes[0].nativeScope == passes[1].nativeScope, GetParam() == 1);
+            EXPECT_EQ(passes[0].nativeScope == passes[1].nativeScope, canMerge);
         }
         auto recording = Record(std::move(plan));
         ASSERT_TRUE(recording);

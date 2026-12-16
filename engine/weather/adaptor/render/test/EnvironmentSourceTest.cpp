@@ -17,6 +17,7 @@
 #include <aurora/adaptor/components/EnvironmentComponent.h>
 #include <aurora/adaptor/renderer/SceneExtensionRetirementQueue.h>
 #include <content/assets/WorldAsset.h>
+#include <core/file/FileSystem.h>
 #include <framework/serialization/BinaryArchive.h>
 #include <framework/world/World.h>
 #include <framework/world/WorldDesc.h>
@@ -27,11 +28,14 @@
 #include <sstream>
 #include <weather/assets/WeatherArchive.h>
 
+#include "SceneExtensionTestSupport.h"
+
 using namespace sky;
 using namespace sky::weather;
 
 TEST(EnvironmentSource, WorldsFreezeIndependentlyAndErrorsAreAtomic)
 {
+    aurora::test::SceneExtensionRetirementScope scope;
     const auto           a = Uuid::Create(), b = Uuid::Create();
     EnvironmentComponent first, second, duplicate;
     auto                *registry = EnvironmentRegistry::Get();
@@ -524,4 +528,16 @@ TEST(EnvironmentSource, MissingFogFieldsCookWithExplicitDefaultsAndPreserveAutho
         EXPECT_NE(error.find("Missing required World field"), std::string::npos);
         EXPECT_EQ(encode(product), bytes);
     }
+}
+
+TEST(EnvironmentSource, RetirementCarriesSessionEpochsAndDefersRegistrationWhileRetiring)
+{
+    EnvironmentRenderSource source({aurora::BuiltinRenderFeatureIndex::WEATHER, 3});
+    aurora::test::ExpectSceneExtensionRetirementContract(source, aurora::BuiltinRenderFeatureIndex::WEATHER, 5, 11);
+}
+
+TEST(EnvironmentSource, ProductsShaderModeWorksWithoutSourceBundle)
+{
+    EnvironmentRenderSource source({aurora::BuiltinRenderFeatureIndex::WEATHER, 4});
+    aurora::test::ExpectProductsModeWithoutSourceBundle(source);
 }

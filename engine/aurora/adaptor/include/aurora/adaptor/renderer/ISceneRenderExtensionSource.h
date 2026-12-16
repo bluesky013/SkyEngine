@@ -34,6 +34,8 @@ namespace sky::aurora {
         std::span<const SceneExtensionSourceView> views;
         // Selected by the host; provider identities stay fixed until hostEpoch changes.
         ShaderResources shaders;
+        // Feature indices with in-flight retirement commands; new registrations wait until retired.
+        std::span<const uint32_t> retiringExtensions;
     };
 
     // Appends atomically on the main thread. The host retains BUSY packets and stops its renderer on rejection.

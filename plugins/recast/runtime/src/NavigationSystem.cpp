@@ -5,6 +5,7 @@
 #include <navigation/NavigationSystem.h>
 
 #include <core/logger/Logger.h>
+#include <core/profile/Profiler.h>
 #include <framework/asset/AssetManager.h>
 #include <navigation/NaviMeshAsset.h>
 #include <navigation/NaviMeshFactory.h>
@@ -20,6 +21,15 @@ namespace sky::ai {
         uint64_t TileKey(int32_t x, int32_t y)
         {
             return (static_cast<uint64_t>(static_cast<uint32_t>(x)) << 32) | static_cast<uint32_t>(y);
+        }
+        bool IsFiniteVec3(const Vector3 &v)
+        {
+            return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+        }
+        bool IsValidModifierBounds(const AABB &bounds)
+        {
+            return IsFiniteVec3(bounds.min) && IsFiniteVec3(bounds.max) && bounds.min.x <= bounds.max.x && bounds.min.y <= bounds.max.y &&
+                   bounds.min.z <= bounds.max.z;
         }
         class SnapshotFilter final : public NaviQueryFilter {
         public:
@@ -59,8 +69,8 @@ namespace sky::ai {
         };
         class PathQuery final : public NaviPathQueryTask {
         public:
-            PathQuery(CounterPtr<NaviMesh> mesh, Vector3 start, Vector3 end, NaviQueryFilterPtr filter)
-                : mesh(std::move(mesh)), start(start), end(end), filter(std::move(filter))
+            PathQuery(CounterPtr<NaviMesh> mesh, Vector3 start, Vector3 end, NaviQueryFilterPtr filter, NaviPathQueryParam param)
+                : mesh(std::move(mesh)), start(start), end(end), filter(std::move(filter)), param(param)
             {
             }
             bool IsFinished() const override
@@ -93,7 +103,7 @@ namespace sky::ai {
                 if (IsFinished())
                     return GetResult() == NaviQueryResult::SUCCESS;
                 if (!IsCanceled() && mesh && filter) {
-                    mesh->QueryPath(start, end, filter, {}, path);
+                    mesh->QueryPath(start, end, filter, param, path);
                 }
                 auto       expected = State::RUNNING;
                 const auto result   = path.result == NaviQueryResult::SUCCESS ? State::SUCCEEDED : State::FAILED;
@@ -107,19 +117,30 @@ namespace sky::ai {
             CounterPtr<NaviMesh> mesh;
             Vector3              start, end;
             NaviQueryFilterPtr   filter;
+            NaviPathQueryParam   param;
             NaviPath             path;
             const NaviPath       pendingPath;
             std::atomic<State>   state{State::RUNNING};
         };
     } // namespace
+
     NavigationSystem::~NavigationSystem()
     {
         CancelQueries();
+        crowd.reset();
     }
+
     bool NavigationSystem::Init(const NavigationSubSystemConfig &config, std::string &error)
     {
         if (!config.MakeSettings(agent, resolution, maxTiles, error))
             return false;
+        buildBounds            = config.GetBuildBounds();
+        maxSimplificationError = config.maxSimplificationError;
+        loadRadius             = config.streamingLoadRadius;
+        unloadRadius           = config.streamingUnloadRadius;
+        loadBudgetPerTick      = config.loadBudgetPerTick;
+        queryBudget            = config.queryBudget;
+
         if (!config.navMeshAsset)
             return true;
         auto asset = AssetManager::Get()->LoadAsset<NaviMesh>(config.navMeshAsset, AssetLoadPolicy::ProductsOnly);
@@ -147,9 +168,13 @@ namespace sky::ai {
         } else if (!naviMesh->LoadData(asset->Data())) {
             error = "Navigation mesh asset could not be initialized";
             return false;
+        } else {
+            assetOffMeshLinks = asset->Data().offMeshLinks;
         }
+        EnsureCrowd();
         return true;
     }
+
     void NavigationSystem::OnAttachToWorld(World &world)
     {
         if (!naviMesh) {
@@ -157,27 +182,56 @@ namespace sky::ai {
             if (naviMesh) {
                 naviMesh->SetAgentConfig(agent);
                 naviMesh->SetResolution(resolution);
+                naviMesh->SetBounds(buildBounds);
                 naviMesh->SetMaxTiles(maxTiles);
+                naviMesh->SetMaxSimplificationError(maxSimplificationError);
             }
         }
         if (naviMesh) {
-            naviMesh->navSystem = this;
-            naviMesh->OnAttachToWorld(world);
+            naviMesh->AttachToWorld(world, this);
+            SyncOffMeshLinksToMesh();
+            EnsureCrowd();
         }
     }
+
     void NavigationSystem::OnDetachFromWorld(World &world)
     {
         CancelQueries();
+        activeQueries.clear();
+        crowd.reset();
         if (naviMesh) {
-            naviMesh->OnDetachFromWorld(world);
-            naviMesh->navSystem = nullptr;
-            naviMesh            = nullptr;
+            naviMesh->DetachFromWorld(world);
+            naviMesh = nullptr;
         }
+        geometryProviders.clear();
+        modifierVolumes.clear();
+        assetOffMeshLinks.clear();
+        offMeshLinks.clear();
         availableTiles.clear();
         loadedTiles.clear();
         tileRetries.clear();
         hasParams = false;
     }
+
+    void NavigationSystem::OnWorldReset(World &)
+    {
+        CancelQueries();
+        if (crowd) {
+            crowd->Reset();
+        }
+        availableTiles.clear();
+        loadedTiles.clear();
+        tileRetries.clear();
+        hasParams        = false;
+        streamingEnabled = false;
+        modifierVolumes.clear();
+        assetOffMeshLinks.clear();
+        offMeshLinks.clear();
+        if (naviMesh) {
+            naviMesh->SetOffMeshLinks({});
+        }
+    }
+
     bool NavigationSystem::SetStreamingRadii(float load, float unload)
     {
         if (!std::isfinite(load) || !std::isfinite(unload) || load < 0 || unload < load)
@@ -186,6 +240,7 @@ namespace sky::ai {
         unloadRadius = unload;
         return true;
     }
+
     bool NavigationSystem::SetupStreaming(const NaviMeshData &data)
     {
         if (!naviMesh || data.mode != NaviMeshExportMode::Tiled || !std::isfinite(data.params.resolution.tileSize) ||
@@ -199,7 +254,12 @@ namespace sky::ai {
             layers.push_back(tile);
         }
         CancelQueries();
+        const auto priorAssetLinks = assetOffMeshLinks;
+        assetOffMeshLinks          = data.offMeshLinks;
+        SyncOffMeshLinksToMesh();
         if (!naviMesh->PrepareStreaming(data.params)) {
+            assetOffMeshLinks = priorAssetLinks;
+            SyncOffMeshLinksToMesh();
             hasParams = false;
             availableTiles.clear();
             loadedTiles.clear();
@@ -211,8 +271,10 @@ namespace sky::ai {
         loadedTiles.clear();
         tileRetries.clear();
         hasParams = true;
+        EnsureCrowd();
         return true;
     }
+
     double NavigationSystem::TileDistanceSquared(uint64_t key) const
     {
         const auto   x    = static_cast<int32_t>(key >> 32);
@@ -222,6 +284,7 @@ namespace sky::ai {
         const double dz   = buildParams.bounds.min.z + (static_cast<double>(y) + .5) * size - focus.z;
         return dx * dx + dz * dz;
     }
+
     uint32_t NavigationSystem::GetPendingLoadCount() const
     {
         if (!streamingEnabled || !hasParams || !naviMesh || !std::isfinite(focus.x) || !std::isfinite(focus.z))
@@ -231,6 +294,7 @@ namespace sky::ai {
             return !loadedTiles.contains(entry.first) && TileDistanceSquared(entry.first) <= radiusSquared;
         }));
     }
+
     void NavigationSystem::RetryTile(uint64_t key, TileRetry &retry, bool needsRemoval)
     {
         retry.failures       = std::min(retry.failures + 1, 7u);
@@ -240,6 +304,7 @@ namespace sky::ai {
             LOG_E("Navigation", "Tile (%d,%d) streaming failed; removal pending: %u", static_cast<int32_t>(key >> 32),
                   static_cast<int32_t>(static_cast<uint32_t>(key)), static_cast<unsigned>(needsRemoval));
     }
+
     void NavigationSystem::UpdateStreaming()
     {
         if (!streamingEnabled || !hasParams || !naviMesh || !std::isfinite(focus.x) || !std::isfinite(focus.z))
@@ -307,42 +372,204 @@ namespace sky::ai {
             }
         }
     }
+
     void NavigationSystem::AddGeometryProvider(INaviGeometryProvider *provider)
     {
         if (provider && std::find(geometryProviders.begin(), geometryProviders.end(), provider) == geometryProviders.end())
             geometryProviders.push_back(provider);
     }
+
     void NavigationSystem::RemoveGeometryProvider(INaviGeometryProvider *provider)
     {
         std::erase(geometryProviders, provider);
     }
+
     NaviPathQueryTaskPtr NavigationSystem::RequestPath(const Vector3 &start, const Vector3 &end, const NaviQueryFilterPtr &filter)
+    {
+        return RequestPath(start, end, filter, {});
+    }
+
+    NaviPathQueryTaskPtr
+    NavigationSystem::RequestPath(const Vector3 &start, const Vector3 &end, const NaviQueryFilterPtr &filter, const NaviPathQueryParam &param)
     {
         std::erase_if(activeQueries, [](const auto &task) { return task->IsFinished(); });
         if (!naviMesh || !filter || activeQueries.size() >= queryBudget)
             return nullptr;
         NaviQueryFilterPtr   snapshot = new SnapshotFilter(*filter);
-        NaviPathQueryTaskPtr task     = new PathQuery(naviMesh, start, end, std::move(snapshot));
+        NaviPathQueryTaskPtr task     = new PathQuery(naviMesh, start, end, std::move(snapshot), param);
         activeQueries.push_back(task);
         task->StartAsync();
         return task;
     }
+
     void NavigationSystem::CancelPath(const NaviPathQueryTaskPtr &task)
     {
         if (task)
             task->Cancel();
     }
+
     void NavigationSystem::CancelQueries()
     {
         for (const auto &task : activeQueries)
             task->Cancel();
         std::erase_if(activeQueries, [](const auto &task) { return task->IsFinished(); });
     }
-    void NavigationSystem::Tick(float)
+
+    NaviModifierId NavigationSystem::AddModifierVolume(const NaviModifierVolume &volume)
     {
-        std::erase_if(activeQueries, [](const auto &task) { return task->IsFinished(); });
-        UpdateStreaming();
+        if (!IsValidNaviArea(volume.area) || !IsValidModifierBounds(volume.bounds)) {
+            return INVALID_NAVI_MODIFIER;
+        }
+        const NaviModifierId id = nextModifierId++;
+        modifierVolumes.emplace(id, volume);
+        return id;
     }
+
+    bool NavigationSystem::UpdateModifierVolume(NaviModifierId id, const NaviModifierVolume &volume)
+    {
+        if (!IsValidNaviArea(volume.area) || !IsValidModifierBounds(volume.bounds)) {
+            return false;
+        }
+        const auto it = modifierVolumes.find(id);
+        if (it == modifierVolumes.end()) {
+            return false;
+        }
+        it->second = volume;
+        return true;
+    }
+
+    void NavigationSystem::RemoveModifierVolume(NaviModifierId id)
+    {
+        modifierVolumes.erase(id);
+    }
+
+    std::vector<NaviModifierVolume> NavigationSystem::GetModifierVolumes() const
+    {
+        std::vector<std::pair<NaviModifierId, const NaviModifierVolume *>> ordered;
+        ordered.reserve(modifierVolumes.size());
+        for (const auto &[id, vol] : modifierVolumes) {
+            ordered.emplace_back(id, &vol);
+        }
+        std::sort(ordered.begin(), ordered.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+        std::vector<NaviModifierVolume> out;
+        out.reserve(ordered.size());
+        for (const auto &[id, vol] : ordered) {
+            out.push_back(*vol);
+        }
+        return out;
+    }
+
+    void NavigationSystem::SyncOffMeshLinksToMesh()
+    {
+        if (!naviMesh) {
+            return;
+        }
+        naviMesh->SetOffMeshLinks(GetOffMeshLinks());
+    }
+
+    NaviOffMeshLinkId NavigationSystem::AddOffMeshLink(const NaviOffMeshLink &link)
+    {
+        if (!IsValidNaviArea(link.area) || link.area == NaviAreaType::Blocked || !std::isfinite(link.radius) || link.radius <= 0.f ||
+            !IsFiniteVec3(link.start) || !IsFiniteVec3(link.end)) {
+            return INVALID_NAVI_OFFMESH_LINK;
+        }
+        const NaviOffMeshLinkId id = nextOffMeshLinkId++;
+        offMeshLinks.emplace(id, link);
+        SyncOffMeshLinksToMesh();
+        return id;
+    }
+
+    bool NavigationSystem::UpdateOffMeshLink(NaviOffMeshLinkId id, const NaviOffMeshLink &link)
+    {
+        if (!IsValidNaviArea(link.area) || link.area == NaviAreaType::Blocked || !std::isfinite(link.radius) || link.radius <= 0.f ||
+            !IsFiniteVec3(link.start) || !IsFiniteVec3(link.end)) {
+            return false;
+        }
+        const auto it = offMeshLinks.find(id);
+        if (it == offMeshLinks.end()) {
+            return false;
+        }
+        it->second = link;
+        SyncOffMeshLinksToMesh();
+        return true;
+    }
+
+    void NavigationSystem::RemoveOffMeshLink(NaviOffMeshLinkId id)
+    {
+        if (offMeshLinks.erase(id) > 0) {
+            SyncOffMeshLinksToMesh();
+        }
+    }
+
+    std::vector<NaviOffMeshLink> NavigationSystem::GetOffMeshLinks() const
+    {
+        std::vector<std::pair<NaviOffMeshLinkId, const NaviOffMeshLink *>> ordered;
+        ordered.reserve(offMeshLinks.size());
+        for (const auto &[id, link] : offMeshLinks) {
+            ordered.emplace_back(id, &link);
+        }
+        std::sort(ordered.begin(), ordered.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+        std::vector<NaviOffMeshLink> out;
+        out.reserve(assetOffMeshLinks.size() + ordered.size());
+        out.insert(out.end(), assetOffMeshLinks.begin(), assetOffMeshLinks.end());
+        for (const auto &[id, link] : ordered) {
+            out.push_back(*link);
+        }
+        return out;
+    }
+
+    void NavigationSystem::EnsureCrowd()
+    {
+        if (!naviMesh) {
+            return;
+        }
+        if (!crowd) {
+            crowd = NaviMeshFactory::Get()->CreateCrowd();
+        }
+        if (crowd && !crowd->IsInitialized()) {
+            crowd->Init(*naviMesh, 128, std::max(agent.radius * 4.f, 2.f));
+        }
+    }
+
+    INavCrowd *NavigationSystem::GetCrowd()
+    {
+        EnsureCrowd();
+        return crowd.get();
+    }
+
+    const INavCrowd *NavigationSystem::GetCrowd() const
+    {
+        return crowd.get();
+    }
+
+    NaviMeshStats NavigationSystem::GetStats() const
+    {
+        NaviMeshStats stats = naviMesh ? naviMesh->GetStats() : NaviMeshStats{};
+        if (crowd && crowd->IsInitialized()) {
+            stats.crowdAgentCount = crowd->GetActiveAgentCount();
+        }
+        return stats;
+    }
+
+    void NavigationSystem::Tick(float time)
+    {
+        SKY_PROFILE_NAME("Nav::Tick")
+        std::erase_if(activeQueries, [](const auto &task) { return task->IsFinished(); });
+        {
+            SKY_PROFILE_NAME("Nav::UpdateStreaming")
+            UpdateStreaming();
+        }
+        if (naviMesh) {
+            SKY_PROFILE_NAME("Nav::UpdateObstacles")
+            naviMesh->UpdateObstacles();
+        }
+        EnsureCrowd();
+        if (crowd && crowd->IsInitialized() && std::isfinite(time) && time > 0.f) {
+            SKY_PROFILE_NAME("Nav::CrowdUpdate")
+            crowd->Update(time);
+        }
+    }
+
     void NavigationSystem::OnNavMeshChanged()
     {
         streamingEnabled = false;
@@ -350,6 +577,15 @@ namespace sky::ai {
         availableTiles.clear();
         loadedTiles.clear();
         tileRetries.clear();
+        CancelQueries();
+        if (crowd) {
+            crowd->Reset();
+        }
+        EnsureCrowd();
+    }
+
+    void NavigationSystem::OnNavMeshTilesChanged()
+    {
         CancelQueries();
     }
 } // namespace sky::ai

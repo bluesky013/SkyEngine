@@ -51,6 +51,7 @@ sky_add_test(TARGET EditorRenderTest
         EditorWindowEventBindingTest.cpp
         EditorPreviewSessionTest.cpp
         CpuViewportPickerTest.cpp
+        UiSnapshotProducerTest.cpp
         main.cpp
     INCS
         ${CMAKE_CURRENT_SOURCE_DIR}/../render/src
@@ -126,6 +127,7 @@ if (SKY_BUILD_SANDBOX AND SKY_BUILD_TEST)
             EditorWidgetsTest.cpp
             GraphCanvasTest.cpp
             EditorScrollbarTest.cpp
+            ReflectedFormSlotTest.cpp
             ReflectedFormWidgetsTest.cpp
             TooltipHostTest.cpp
             main.cpp

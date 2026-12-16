@@ -7,7 +7,6 @@
 #include <navigation/NaviMesh.h>
 
 #include <cstdint>
-#include <memory>
 #include <vector>
 
 namespace sky {
@@ -21,12 +20,17 @@ namespace sky::ai {
     enum class NaviMeshExportMode : uint32_t { Tiled = 0, Full, END };
 
     struct NaviMeshBuildParams {
+        static constexpr uint32_t VERSION_V1      = 1;
+        static constexpr uint32_t CURRENT_VERSION = 2;
+
         NaviAgentConfig    agent;
         NaviMeshResolution resolution;
         AABB               bounds;
-        float              maxSimplificationError = 1.3f;
+        float              maxSimplificationError = NaviDefaults::MAX_SIMPLIFICATION_ERROR;
         int32_t            borderSize             = 0;
-        uint32_t           version                = 1;
+        uint32_t           version                = CURRENT_VERSION;
+        int32_t            tileVoxels             = 0;
+        uint32_t           maxTiles               = NaviDefaults::MAX_TILES;
     };
 
     struct NaviMeshTilePayload {
@@ -43,6 +47,7 @@ namespace sky::ai {
         NaviMeshBuildParams              params;
         std::vector<NaviMeshTilePayload> tiles;
         std::vector<uint8_t>             fullData;
+        std::vector<NaviOffMeshLink>     offMeshLinks;
 
         void Load(BinaryInputArchive &archive);
         void Save(BinaryOutputArchive &archive) const;

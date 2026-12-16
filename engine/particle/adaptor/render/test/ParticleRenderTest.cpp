@@ -1,9 +1,13 @@
 #include <aurora/adaptor/renderer/RenderSceneBridge.h>
 #include <aurora/shader/ShaderFileSystem.h>
+#include <core/file/FileSystem.h>
 #include <gtest/gtest.h>
 #include <particle/render/ParticleRenderFeature.h>
 #include <particle/render/ParticleRenderPayload.h>
 
+#include "SceneExtensionTestSupport.h"
+
+#include <array>
 #include <cstring>
 #include <limits>
 
@@ -200,6 +204,7 @@ TEST(ParticleRender, FailedAppendPreservesPacketAndCanRetryRegistration)
 
 TEST(ParticleRender, ModuleRetirementRequestsHostFlush)
 {
+    aurora::test::SceneExtensionRetirementScope scope;
     ParticleRenderSource source({BuiltinRenderFeatureIndex::PARTICLE, 42});
     auto                 images = std::make_shared<Images>();
     const auto           world  = Uuid::Create();
@@ -209,8 +214,6 @@ TEST(ParticleRender, ModuleRetirementRequestsHostFlush)
     FramePacket                                   packet;
     ASSERT_FALSE(source.Append(packet, context));
     std::vector<SceneExtensionRetirement> pending;
-    SceneExtensionRetirementQueue::Get()->Drain(pending);
-    pending.clear();
     source.RequestRetire();
     SceneExtensionRetirementQueue::Get()->Drain(pending);
     ASSERT_EQ(pending.size(), 1u);
@@ -283,4 +286,47 @@ TEST(ParticleRender, PublishedViewLimitRejectsWithoutReplacingValidViews)
     ASSERT_EQ(preserved.size(), identities.size());
     for (size_t index = 0; index < identities.size(); ++index)
         EXPECT_EQ(preserved[index].id, identities[index].id);
+}
+
+TEST(ParticleRender, RequestRetireIsIdempotentCapturesEpochsAndDefersWhileRetiring)
+{
+    ParticleRenderSource source({BuiltinRenderFeatureIndex::PARTICLE, 7});
+    aurora::test::ExpectSceneExtensionRetirementContract(source, BuiltinRenderFeatureIndex::PARTICLE, 4, 9);
+}
+
+TEST(ParticleRender, ProductsShaderModeWorksWithoutSourceBundle)
+{
+    ParticleRenderSource source({BuiltinRenderFeatureIndex::PARTICLE, 8});
+    aurora::test::ExpectProductsModeWithoutSourceBundle(source);
+}
+
+TEST(ParticleRender, ValidateRejectsNonFiniteInstanceData)
+{
+    ParticleRenderSource        source({BuiltinRenderFeatureIndex::PARTICLE, 8});
+    SceneExtensionSourceContext context{{BuiltinRenderFeatureIndex::EDITOR_SCENE, 1}, 1, {API::VULKAN, 1}, {}, {}, {}};
+    context.shaders.mode = ShaderResourceMode::PRODUCTS;
+    context.shaders.products = new NativeFileSystem(".");
+    FramePacket ready;
+    ASSERT_FALSE(source.Append(ready, context));
+
+    // Feature::Validate must reject untrusted wire payloads with non-finite instance data.
+    ParticleRenderFeature feature(context.shaders);
+    auto                  frame = std::make_shared<ParticleRenderFrame>();
+    frame->world                = Uuid::Create();
+    ParticleRenderEmitter emitter;
+    emitter.type    = ParticleRendererType::SPRITE;
+    emitter.texture = Uuid::Create();
+    ParticleRenderInstance inst;
+    inst.position = {1.f, 2.f, 3.f};
+    emitter.instances.push_back(inst);
+    frame->emitters.push_back(emitter);
+    const std::array<ParticleRenderTexture, 1> textures{{{emitter.texture, {Uuid::Create(), 1, 3, 1}}}};
+    auto                                       encoded = EncodeParticleRenderFrame(*frame, {0, 1}, textures);
+    ASSERT_TRUE(std::holds_alternative<FrameExtensionPayload>(encoded));
+    auto tampered = std::get<FrameExtensionPayload>(std::move(encoded));
+    ASSERT_FALSE(feature.Validate(tampered).has_value());
+    const float nanValue = std::numeric_limits<float>::quiet_NaN();
+    ASSERT_GE(tampered.bytes.size(), 20u + sizeof(float));
+    std::memcpy(tampered.bytes.data() + 20, &nanValue, sizeof(float));
+    EXPECT_TRUE(feature.Validate(tampered).has_value());
 }

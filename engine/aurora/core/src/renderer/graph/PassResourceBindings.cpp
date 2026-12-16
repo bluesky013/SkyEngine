@@ -240,7 +240,9 @@ namespace sky::aurora {
                                                          std::span<const PassResourceBindings *const> groups,
                                                          FrameBindingGroups                          &out)
     {
-        return ApplyTransaction(context, shader, setMask & kAllSetsMask, groups, out, nullptr, nullptr);
+        if (setMask == 0u || (setMask & ~kAllSetsMask) != 0u)
+            return Invalid("Binding set mask is empty or out of range");
+        return ApplyTransaction(context, shader, setMask, groups, out, nullptr, nullptr);
     }
 
     FrameOperationResult PassResourceBindings::ApplyTransaction(FrameGraphServices                          &context,

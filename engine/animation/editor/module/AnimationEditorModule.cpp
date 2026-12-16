@@ -44,8 +44,8 @@ namespace sky::animation::editor {
                     return false;
             for (const auto *type : {"AnimationGraph", "AnimationClip", "AuroraSkeleton"})
                 registry->Register(type, &provider);
-            sky::editor::EditorExtensionRegistry::Get()->Add(std::make_unique<content::editor::ContentEditorExtension>());
-            initialized = true;
+            stagedExtension = sky::editor::EditorExtensionRegistry::Get()->Add(std::make_unique<content::editor::ContentEditorExtension>());
+            initialized     = true;
             return true;
         }
         void Shutdown() override
@@ -53,6 +53,7 @@ namespace sky::animation::editor {
             if (!initialized)
                 return;
             initialized = false;
+            stagedExtension.Reset();
             content::editor::UnregisterContentAssetViews();
             auto *registry = sky::editor::AssetViewProviderRegistry::Get();
             for (const auto *type : {"AnimationGraph", "AnimationClip", "AuroraSkeleton"})
@@ -61,8 +62,9 @@ namespace sky::animation::editor {
         }
 
     private:
-        GraphViewProvider provider;
-        bool              initialized = false;
+        GraphViewProvider                  provider;
+        sky::editor::ScopedEditorExtension stagedExtension;
+        bool                               initialized = false;
     };
 } // namespace sky::animation::editor
 REGISTER_MODULE_TAGGED(sky::animation::editor::AnimationEditorModule)

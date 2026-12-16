@@ -44,7 +44,7 @@ namespace sky::aurora::editor {
 
         // Stage the aurora editor extension; the editor host drains it (SandboxModule::BuildEditor)
         // and calls Register() for the per-asset views + GetIconDirectories() for the icon root.
-        sky::editor::EditorExtensionRegistry::Get()->Add(std::make_unique<AuroraEditorExtension>());
+        stagedExtension = sky::editor::EditorExtensionRegistry::Get()->Add(std::make_unique<AuroraEditorExtension>());
 #ifdef SKY_AURORA_EDITOR_HAS_MCP
         if (auto *mcpReg = sky::mcp::McpRegistry::Get(); mcpReg != nullptr && impl != nullptr) {
             impl->mcpProvider = std::make_unique<AuroraMcpProvider>();
@@ -66,6 +66,7 @@ namespace sky::aurora::editor {
             impl->mcpProvider.reset();
         }
 #endif
+        stagedExtension.Reset();
         UnregisterAuroraAssetViews();
     }
 

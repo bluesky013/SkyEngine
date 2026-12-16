@@ -8,13 +8,16 @@
 #include <aurora/adaptor/ShaderCacheHost.h>
 #include <aurora/adaptor/renderer/RenderSceneProxy.h>
 #include <aurora/adaptor/renderer/RendererHost.h>
+#include <aurora/adaptor/renderer/SceneExtensionHost.h>
 #include <aurora/rhi/Core.h>
 #include <aurora/rhi/VulkanConfig.h>
 #include <aurora/shader/ShaderFileSystem.h>
 #include <framework/window/IWindowEvent.h>
+#include <framework/world/IGameWorld.h>
 
 #include <memory>
 #include <thread>
+#include <vector>
 
 namespace sky {
     struct StartArguments;
@@ -25,7 +28,7 @@ namespace sky::aurora {
     class IRendererProvider;
 
     // Reusable launcher host; Aurora.Render owns module lifecycle and runtime metadata.
-    class AuroraModule : public sky::IWindowEvent, public ILauncherSceneSource {
+    class AuroraModule : public sky::IWindowEvent, public sky::IGameWorldEvent, public ILauncherSceneSource {
     public:
         AuroraModule();
         AuroraModule(std::unique_ptr<IRendererProvider>, FileSystemPtr bundle);
@@ -40,6 +43,7 @@ namespace sky::aurora {
         void                                                   OnWindowResize(const WindowResizeEvent &) override;
         void                                                   OnSurfaceChanged(const NativeWindow *) override;
         void                                                   OnWindowClose(const NativeWindow *) override;
+        void                                                   OnGameWorldChanged(World *world) override;
 
     private:
         std::optional<RendererError> ProcessArgs(const sky::StartArguments &args);
@@ -63,6 +67,7 @@ namespace sky::aurora {
         NativeWindow                 *window = nullptr;
         FileSystemPtr                 bundle;
         ShaderResources               shaderResources;
+        SceneExtensionHost            extensionHost;
         std::shared_ptr<const void>   desiredSurfaceLease;
         std::shared_ptr<const void>   activeSurfaceLease;
         uintptr_t                     desiredSurface = 0;
@@ -74,10 +79,10 @@ namespace sky::aurora {
         OutputState outputState = OutputState::ABSENT;
         Extent2D    extent{1280, 720};
         Extent2D    submittedExtent{1280, 720};
-        uint64_t    sequence          = 0;
-        uint64_t    hostEpoch         = 0;
-        uint64_t    revision          = 0;
-        uint64_t    viewRevision      = 0;
+        uint64_t    sequence            = 0;
+        uint64_t    revision            = 0;
+        uint64_t    viewRevision        = 0;
+        double      presentationSeconds = 0.0;
         bool        viewCreated       = false;
         bool        replaceOutput     = false;
         bool        started           = false;

@@ -3,8 +3,8 @@ sky_find_3rd(TARGET recast DIR recast)
 
 file(GLOB_RECURSE SHARED_SOURCES shared/src/*.cpp shared/include/*.h)
 sky_add_library(TARGET RecastNavigation.Shared.Static STATIC
-    SOURCES ${SHARED_SOURCES} src/NavigationSubSystemConfig.cpp include/recast/NavigationSubSystemConfig.h
-    PUBLIC_INC shared/include include
+    SOURCES ${SHARED_SOURCES}
+    PUBLIC_INC shared/include
     LINK_LIBS Navigation Framework
 )
 set_target_properties(RecastNavigation.Shared.Static PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -18,9 +18,6 @@ sky_add_library(TARGET RecastNavigation.Runtime.Static STATIC
 set_target_properties(RecastNavigation.Runtime.Static PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 file(GLOB_RECURSE BACKEND_SOURCES src/*.cpp include/*.h)
-list(REMOVE_ITEM BACKEND_SOURCES
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/NavigationSubSystemConfig.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/include/recast/NavigationSubSystemConfig.h)
 sky_add_library(TARGET RecastNavigation.Static STATIC
     SOURCES ${BACKEND_SOURCES}
     PRIVATE_INC src
@@ -38,7 +35,7 @@ if ((SKY_DEVELOP OR SKY_BUILD_TEST) AND NOT SKY_MOBILE)
     add_subdirectory(builder)
 endif ()
 add_subdirectory(render)
-if (TARGET EditorCore AND TARGET EditorRender)
+if (TARGET EditorCore AND TARGET EditorRender AND TARGET EditorUi AND TARGET EditorWidgets)
     add_subdirectory(editor)
 endif ()
 sky_plugin_apply_target_dependencies(CONFIG "${CMAKE_CURRENT_LIST_DIR}/plugin.json")

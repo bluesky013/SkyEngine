@@ -107,7 +107,7 @@ namespace sky::phy {
         if (!ValidateShapeImpl(desc.shape, why)) {
             return false;
         }
-        if (desc.kind > BodyKind::Kinematic || !std::isfinite(desc.mass) || desc.mass <= 0.f) {
+        if (desc.kind >= BodyKind::END || !std::isfinite(desc.mass) || desc.mass <= 0.f) {
             return Fail(why, "body kind and mass must be valid");
         }
         const auto &transform = desc.transform;

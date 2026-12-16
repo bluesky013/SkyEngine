@@ -233,6 +233,7 @@ namespace sky::editor {
         uint64_t                     opinionRevision = ~uint64_t{0};
         std::vector<std::string>     builtinCreators;
         std::vector<std::string>     creationActions;
+        std::vector<std::string>     externalPanelActions;
         std::vector<std::string>     layerActions;
         uint64_t                     creationRevision = ~uint64_t{0};
         std::weak_ptr<SceneDocument> creationDocument;
@@ -282,6 +283,17 @@ namespace sky::editor {
         bool           lastDocReadOnly = false;
         std::string    lastDocActiveLayer;
         bool           docInfoApplied  = false; // forces the first title/status push
+        bool           cachedWorldSourceValid = false;
+        std::string    cachedWorldSourceRaw;
+        std::string    cachedWorldWorkspaceRoot;
+        std::string    cachedWorldSourcePath;
+        void           InvalidateWorldSourcePathCache() noexcept
+        {
+            cachedWorldSourceValid = false;
+            cachedWorldSourceRaw.clear();
+            cachedWorldWorkspaceRoot.clear();
+            cachedWorldSourcePath.clear();
+        }
 
         // UI-linked shell that composes the panels from the services above.
         EditorShell shell;

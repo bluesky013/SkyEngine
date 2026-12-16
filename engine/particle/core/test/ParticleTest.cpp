@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <particle/ParticleEffect.h>
 #include <particle/ParticleProgram.h>
 #include <particle/ParticleSolver.h>
 
@@ -427,4 +428,24 @@ TEST(ParticleSolver, InvalidProgramDoesNotReplaceAnInitializedSolver)
     invalid.layout.stride = 0;
     EXPECT_FALSE(solver.Init(invalid));
     EXPECT_EQ(solver.GetStorage().aliveCount, count);
+}
+
+TEST(ParticleEffect, EnumValidatorsAcceptLastValidAndRejectEndAndOutOfRange)
+{
+    constexpr auto lastAttribute = static_cast<ParticleAttribute>(PARTICLE_ATTRIBUTE_COUNT - 1u);
+    EXPECT_TRUE(IsValidAttribute(lastAttribute));
+    EXPECT_FALSE(IsValidAttribute(ParticleAttribute::END));
+    EXPECT_FALSE(IsValidAttribute(static_cast<ParticleAttribute>(static_cast<uint8_t>(ParticleAttribute::END) + 1u)));
+
+    EXPECT_TRUE(IsValidModuleType(static_cast<ParticleModuleType>(static_cast<uint8_t>(ParticleModuleType::END) - 1u)));
+    EXPECT_FALSE(IsValidModuleType(ParticleModuleType::END));
+    EXPECT_FALSE(IsValidModuleType(static_cast<ParticleModuleType>(static_cast<uint8_t>(ParticleModuleType::END) + 1u)));
+
+    EXPECT_TRUE(IsValidSimTarget(static_cast<ParticleSimTarget>(static_cast<uint8_t>(ParticleSimTarget::END) - 1u)));
+    EXPECT_FALSE(IsValidSimTarget(ParticleSimTarget::END));
+    EXPECT_FALSE(IsValidSimTarget(static_cast<ParticleSimTarget>(static_cast<uint8_t>(ParticleSimTarget::END) + 1u)));
+
+    EXPECT_TRUE(IsValidRendererType(static_cast<ParticleRendererType>(static_cast<uint8_t>(ParticleRendererType::END) - 1u)));
+    EXPECT_FALSE(IsValidRendererType(ParticleRendererType::END));
+    EXPECT_FALSE(IsValidRendererType(static_cast<ParticleRendererType>(static_cast<uint8_t>(ParticleRendererType::END) + 1u)));
 }

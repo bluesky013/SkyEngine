@@ -49,19 +49,18 @@ namespace sky::particle {
     {
         if (payload.feature != GetName())
             return aurora::RendererError{aurora::RendererErrorCode::INVALID_PACKET, "Invalid particle render payload"};
-        return ValidateParticleRenderPayload(payload);
+        return ValidateParticleRenderPayload(payload, true);
     }
 
     aurora::FrameOperationResult ParticleRenderFeature::Prepare(aurora::FrameFeaturePrepareContext &context)
     {
-        const auto info = context.GetRendererInfo();
-        const bool temporal =
-            std::ranges::any_of(context.GetInputs().prepared->extensions, [](const auto &payload) { return payload.conservativeRasterVisibility; });
+        const auto info       = context.GetRendererInfo();
+        const bool temporal   = context.HasTemporalResponseDemand();
         const bool sameDevice = shaderBackend == info.backend && shaderEpoch == info.deviceEpoch;
         if (sameDevice && spriteShader && (!temporal || reactiveShader))
             return aurora::FrameOperationComplete{};
-        if (files.mode == aurora::ShaderResourceMode::DEVELOPMENT && !files.sources)
-            return aurora::FrameError{aurora::FrameErrorCode::INVALID_STATE, "Particle shader sources are unavailable"};
+        if (!files.IsReady())
+            return aurora::FrameError{aurora::FrameErrorCode::INVALID_STATE, "Particle shader resources are unavailable"};
         aurora::ShaderTechnique technique;
         technique.vertex   = {.relativePath = "particle/ParticleSprite.slang", .entry = "VSMain"};
         technique.fragment = {.relativePath = "particle/ParticleSprite.slang", .entry = "FSMain"};

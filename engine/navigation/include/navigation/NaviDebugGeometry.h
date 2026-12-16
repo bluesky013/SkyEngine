@@ -22,4 +22,11 @@ namespace sky::ai {
         std::vector<NaviDebugVertex> vertices;
     };
 
+    struct NaviCategorizedDebugGeometry {
+        NaviDebugGeometry navMesh;
+        NaviDebugGeometry obstacles;
+        NaviDebugGeometry offMeshLinks;
+        NaviDebugGeometry crowdAgents;
+    };
+
 } // namespace sky::ai

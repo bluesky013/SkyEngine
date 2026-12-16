@@ -317,6 +317,7 @@ namespace sky::editor {
         sceneContext  = std::move(context);
         sceneType     = std::move(type);
         worldDocument = std::move(document);
+        InvalidateWorldSourcePathCache();
         sceneStatus.clear();
         BindWorldEditor(worldDocument.get());
         shell.SetWorldDocument(worldDocument.get());
@@ -361,6 +362,7 @@ namespace sky::editor {
             return;
         }
         if (worldDocument->Save()) {
+            InvalidateWorldSourcePathCache();
             sceneStatus.clear();
             LOG_I(TAG, "saved scene");
             RefreshDocumentInfo();
@@ -408,6 +410,7 @@ namespace sky::editor {
         shell.SetWorldDocument(nullptr);
         BindWorldEditor(nullptr);
         worldDocument.reset();
+        InvalidateWorldSourcePathCache();
         sceneDocuments.CloseAll();
         sceneContext = {};
         sceneType.clear();

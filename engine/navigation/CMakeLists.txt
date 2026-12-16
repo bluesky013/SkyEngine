@@ -2,7 +2,6 @@ set(CURRENT_FOLDER Engine)
 
 file(GLOB_RECURSE SRC_FILES src/*)
 file(GLOB_RECURSE INC_FILES include/*)
-file(GLOB_RECURSE TEST_FILES test/*)
 
 sky_add_library(TARGET Navigation STATIC
     SOURCES

@@ -20,6 +20,7 @@ namespace sky::ai {
             .Member<&NaviMeshSourceData::cellHeight>("cellHeight")
             .Member<&NaviMeshSourceData::tileSize>("tileSize")
             .Member<&NaviMeshSourceData::maxSimplificationError>("maxSimplificationError")
+            .Member<&NaviMeshSourceData::maxTiles>("maxTiles")
             .Member<&NaviMeshSourceData::boundsMinX>("boundsMinX")
             .Member<&NaviMeshSourceData::boundsMinY>("boundsMinY")
             .Member<&NaviMeshSourceData::boundsMinZ>("boundsMinZ")

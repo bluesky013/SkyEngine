@@ -1,3 +1,11 @@
+add_library(Aurora.Pipeline.Interface INTERFACE)
+target_compile_features(Aurora.Pipeline.Interface INTERFACE cxx_std_20)
+target_include_directories(Aurora.Pipeline.Interface INTERFACE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>)
+target_link_libraries(Aurora.Pipeline.Interface INTERFACE Aurora.Renderer.Interface)
+install(TARGETS Aurora.Pipeline.Interface EXPORT SkyEngineExport)
+
 file(GLOB_RECURSE SRC_FILES src/*)
 file(GLOB_RECURSE INC_FILES include/*)
 
@@ -11,10 +19,9 @@ sky_add_library(TARGET Aurora.Pipeline.Static STATIC
     PRIVATE_INC
         src
         shaders
-    PUBLIC_INC
-        include
     LINK_LIBS
         Core
+        Aurora.Pipeline.Interface
         Aurora.RHI.Static
         Aurora.Core.Static
 )

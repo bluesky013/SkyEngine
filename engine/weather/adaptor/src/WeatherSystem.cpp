@@ -7,6 +7,10 @@
 #include <framework/interface/Interface.h>
 #include <framework/world/WorldSubSystemRegistry.h>
 #include <weather/WeatherSession.h>
+#include <weather/world/WeatherVolumeComponent.h>
+
+#include <algorithm>
+#include <cstring>
 
 namespace sky::weather {
     // Entries are removed before their World is destroyed; discovery and mutation are host-thread-only.
@@ -43,6 +47,32 @@ namespace sky::weather {
             if (found != entries.end() && found->second.session == session)
                 entries.erase(found);
         }
+
+        bool SameWeatherState(const WeatherState &a, const WeatherState &b)
+        {
+            return a.temperature == b.temperature && a.humidity == b.humidity && a.wind.x == b.wind.x && a.wind.y == b.wind.y &&
+                   a.wind.z == b.wind.z && a.rainRate == b.rainRate && a.snowRate == b.snowRate && a.cloudCoverage == b.cloudCoverage &&
+                   a.extinction == b.extinction;
+        }
+
+        bool SameWeatherVolume(const WeatherVolume &a, const WeatherVolume &b)
+        {
+            return a.id == b.id && a.shape == b.shape && a.priority == b.priority && a.radius == b.radius &&
+                   a.blendDistance == b.blendDistance && a.weight == b.weight && a.halfExtents.x == b.halfExtents.x &&
+                   a.halfExtents.y == b.halfExtents.y && a.halfExtents.z == b.halfExtents.z &&
+                   std::memcmp(&a.worldToLocal, &b.worldToLocal, sizeof(Matrix4)) == 0 && SameWeatherState(a.state, b.state);
+        }
+
+        bool SameWeatherVolumes(const std::vector<WeatherVolume> &a, const std::vector<WeatherVolume> &b)
+        {
+            if (a.size() != b.size())
+                return false;
+            for (size_t i = 0; i < a.size(); ++i) {
+                if (!SameWeatherVolume(a[i], b[i]))
+                    return false;
+            }
+            return true;
+        }
     } // namespace
 
     WeatherStatus WeatherSystem::SetConfig(const WeatherConfig &value)
@@ -59,6 +89,8 @@ namespace sky::weather {
     {
         RemoveSession(identity, session);
         session.reset();
+        lastVolumes.clear();
+        hasVolumeError = false;
         identity       = world->GetRuntimeId();
         auto &provider = *WeatherWorldProvider::Get();
         if (!provider.active) {
@@ -87,8 +119,10 @@ namespace sky::weather {
     {
         RemoveSession(identity, session);
         session.reset();
-        world   = nullptr;
-        running = false;
+        lastVolumes.clear();
+        hasVolumeError = false;
+        world          = nullptr;
+        running        = false;
     }
 
     void WeatherSystem::OnWorldReset(World &)
@@ -112,8 +146,30 @@ namespace sky::weather {
             return;
         if (world->GetRuntimeId() != identity)
             ResetSession();
-        if (session)
+        if (session) {
+            std::vector<WeatherVolume> collected;
+            std::vector<WeatherError>  volumeErrors;
+            WeatherVolumeRegistry::Get()->CollectVolumes(identity, collected, &volumeErrors);
+            if (collected.size() > 1) {
+                std::sort(collected.begin(), collected.end(), [](const WeatherVolume &lhs, const WeatherVolume &rhs) {
+                    if (lhs.priority != rhs.priority)
+                        return lhs.priority < rhs.priority;
+                    return lhs.id < rhs.id;
+                });
+            }
+            WeatherStatus volumeStatus;
+            if (hasVolumeError || !SameWeatherVolumes(collected, lastVolumes)) {
+                volumeStatus   = session->SetVolumes(collected, false);
+                hasVolumeError = static_cast<bool>(volumeStatus);
+                if (!volumeStatus)
+                    lastVolumes = std::move(collected);
+            }
             lastError = session->Advance(static_cast<double>(time), running);
+            if (!lastError && volumeStatus)
+                lastError = std::move(volumeStatus);
+            else if (!lastError && !volumeErrors.empty())
+                lastError = std::move(volumeErrors.front());
+        }
     }
 
     const WeatherStatus &WeatherSystem::GetLastError() const

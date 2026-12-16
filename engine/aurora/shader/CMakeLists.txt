@@ -75,7 +75,6 @@ endif()
 
 if (SKY_BUILD_TEST)
     set(GPU_TEST_FILES
-        ${CMAKE_CURRENT_SOURCE_DIR}/test/RgBlockDescTest.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/test/SlangVulkanTest.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/test/SlangD3D12Test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/test/SlangMetalTest.cpp

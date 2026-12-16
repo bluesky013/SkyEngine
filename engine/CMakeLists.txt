@@ -59,6 +59,10 @@ if (SKY_BUILD_PARTICLE AND SKY_DEVELOP AND SKY_BUILD_SANDBOX)
     add_subdirectory(particle/editor)
 endif ()
 
+if (SKY_BUILD_WEATHER AND SKY_DEVELOP AND SKY_BUILD_SANDBOX)
+    add_subdirectory(weather/editor)
+endif ()
+
 if (SKY_BUILD_SANDBOX OR SKY_BUILD_TEST)
     add_subdirectory(content/editor)
     add_subdirectory(network/editor)

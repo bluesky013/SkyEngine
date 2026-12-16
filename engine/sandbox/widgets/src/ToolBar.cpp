@@ -67,25 +67,32 @@ namespace sky::editor {
                     *busy = false;
             }
         } guard{alive, &refreshingState};
-        const uint64_t generation = itemsGeneration;
-        auto           refreshed  = items;
-        bool           changed    = false;
-        for (auto &item : refreshed) {
-            if (!item.resolveState)
-                continue;
-            const auto resolve = item.resolveState;
-            const auto state   = resolve();
-            if (alive.expired() || generation != itemsGeneration)
-                return false;
-            changed |=
-                item.enabled != state.enabled || item.visible != state.visible || item.checkable != state.checkable || item.checked != state.checked;
-            item.enabled   = state.enabled;
-            item.visible   = state.visible;
-            item.checkable = state.checkable;
-            item.checked   = state.checked;
+        const uint64_t                 generation = itemsGeneration;
+        std::vector<EditorActionState> resolvedStates;
+        resolvedStates.reserve(items.size());
+        bool changed = false;
+        for (size_t i = 0; i < items.size(); ++i) {
+            EditorActionState state{items[i].enabled, items[i].visible, items[i].checkable, items[i].checked};
+            if (items[i].resolveState) {
+                const auto resolve = items[i].resolveState;
+                state              = resolve();
+                if (alive.expired() || generation != itemsGeneration)
+                    return false;
+                changed |= items[i].enabled != state.enabled || items[i].visible != state.visible ||
+                           items[i].checkable != state.checkable || items[i].checked != state.checked;
+            }
+            resolvedStates.push_back(state);
         }
-        if (changed)
-            items = std::move(refreshed);
+        if (changed) {
+            for (size_t i = 0; i < items.size(); ++i) {
+                if (!items[i].resolveState)
+                    continue;
+                items[i].enabled   = resolvedStates[i].enabled;
+                items[i].visible   = resolvedStates[i].visible;
+                items[i].checkable = resolvedStates[i].checkable;
+                items[i].checked   = resolvedStates[i].checked;
+            }
+        }
         if (hoverItem >= 0 && !items[static_cast<size_t>(hoverItem)].visible)
             hoverItem = -1;
         if (changed)

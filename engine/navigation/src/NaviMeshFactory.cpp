@@ -30,4 +30,8 @@ namespace sky::ai {
     {
         return factory ? factory->CreateQueryFilter() : nullptr;
     }
+    std::unique_ptr<INavCrowd> NaviMeshFactory::CreateCrowd()
+    {
+        return std::unique_ptr<INavCrowd>(factory ? factory->CreateCrowd() : nullptr);
+    }
 } // namespace sky::ai

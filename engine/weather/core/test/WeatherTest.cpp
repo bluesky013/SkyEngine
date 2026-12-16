@@ -6,6 +6,7 @@
 #include <cmath>
 #include <gtest/gtest.h>
 #include <limits>
+#include <string>
 #include <thread>
 #include <weather/WeatherSession.h>
 
@@ -293,6 +294,192 @@ TEST(Weather, ConcurrentSnapshotAcquisitionSeesCompletePublications)
     stop.store(true);
     reader.join();
     EXPECT_FALSE(invalid.load());
+}
+
+TEST(Weather, LayeredOverridesBlendByPriorityFadeClearAndPersistInCheckpoint)
+{
+    WeatherSession session;
+    auto           config = Config();
+    config.initial.rainRate      = 0.f;
+    config.initial.cloudCoverage = 0.2f;
+    config.initial.wind          = {2.f, 0.f, 0.f};
+    ASSERT_FALSE(session.Init(config, Uuid::Create(), 1));
+
+    WeatherCommand low;
+    low.type                 = WeatherCommandType::SET_LAYER;
+    low.layerId              = "overcast";
+    low.priority             = 10;
+    low.weight               = 1.f;
+    low.value                = 0.0;
+    low.target.cloudCoverage = 0.8f;
+    low.target.rainRate      = 0.2f;
+    low.target.wind          = {10.f, 0.f, 0.f};
+    ASSERT_TRUE(std::holds_alternative<uint64_t>(session.Enqueue(low)));
+
+    WeatherCommand high;
+    high.type                 = WeatherCommandType::SET_LAYER;
+    high.layerId              = "squall";
+    high.priority             = 20;
+    high.weight               = 0.5f;
+    high.value                = 1.0;
+    high.target.cloudCoverage = 1.f;
+    high.target.rainRate      = 1.f;
+    high.target.wind          = {20.f, 0.f, 0.f};
+    ASSERT_TRUE(std::holds_alternative<uint64_t>(session.Enqueue(high)));
+
+    ASSERT_FALSE(session.Advance(0.0));
+    // At t=0 high layer has fadeDuration=1.0 starting from 0 -> only low layer applies.
+    EXPECT_NEAR(session.AcquireSnapshot()->state.cloudCoverage, 0.8f, 1e-4f);
+    EXPECT_NEAR(session.AcquireSnapshot()->state.rainRate, 0.2f, 1e-4f);
+    EXPECT_EQ(session.GetDiagnostics().activeLayers, 2u);
+
+    // Advance 1.0s (4 steps of 0.25s = 1.0s): high layer reaches targetWeight=0.5 over low layer.
+    ASSERT_FALSE(session.Advance(1.0));
+    EXPECT_NEAR(session.AcquireSnapshot()->state.cloudCoverage, 0.9f, 1e-4f);
+    EXPECT_NEAR(session.AcquireSnapshot()->state.rainRate, 0.6f, 1e-4f);
+    EXPECT_NEAR(session.AcquireSnapshot()->state.wind.x, 15.f, 1e-4f);
+
+    // Base transition must remain independent of active layers.
+    WeatherCommand baseTransition;
+    baseTransition.type                 = WeatherCommandType::TRANSITION;
+    baseTransition.value                = 0.0;
+    baseTransition.target.cloudCoverage = 0.1f;
+    baseTransition.target.rainRate      = 0.f;
+    baseTransition.target.wind          = {4.f, 0.f, 0.f};
+    ASSERT_TRUE(std::holds_alternative<uint64_t>(session.Enqueue(baseTransition)));
+    ASSERT_FALSE(session.Advance(0.0));
+
+    // Checkpoint round-trip preserves active layers.
+    (void)session.DrainCompletions();
+    WeatherCheckpoint saved;
+    ASSERT_FALSE(session.Save(saved));
+    ASSERT_EQ(saved.layers.size(), 2u);
+
+    WeatherSession restored;
+    ASSERT_FALSE(restored.Init(config, Uuid::Create(), 2));
+    ASSERT_FALSE(restored.Restore(saved));
+    EXPECT_NEAR(restored.AcquireSnapshot()->state.rainRate, 0.6f, 1e-4f);
+
+    // Clear both layers: base transition state (0.1 cloud, 4 wind) becomes visible cleanly.
+    WeatherCommand clearLow{WeatherCommandType::CLEAR_LAYER, {}, 0.0, "overcast"};
+    WeatherCommand clearHigh{WeatherCommandType::CLEAR_LAYER, {}, 0.5, "squall"};
+    ASSERT_TRUE(std::holds_alternative<uint64_t>(restored.Enqueue(clearLow)));
+    ASSERT_TRUE(std::holds_alternative<uint64_t>(restored.Enqueue(clearHigh)));
+    ASSERT_FALSE(restored.Advance(0.0));
+    EXPECT_EQ(restored.GetDiagnostics().activeLayers, 1u); // overcast pruned immediately
+    ASSERT_FALSE(restored.Advance(0.5));
+    EXPECT_EQ(restored.GetDiagnostics().activeLayers, 0u); // squall pruned after fade completes
+    EXPECT_NEAR(restored.AcquireSnapshot()->state.cloudCoverage, 0.1f, 1e-4f);
+    EXPECT_NEAR(restored.AcquireSnapshot()->state.rainRate, 0.f, 1e-4f);
+    EXPECT_NEAR(restored.AcquireSnapshot()->state.wind.x, 4.f, 1e-4f);
+}
+
+TEST(Weather, SpatialVolumesBlendBoxSpherePriorityAndBatch)
+{
+    WeatherSession session;
+    auto           config        = Config();
+    config.initial.rainRate      = 0.f;
+    config.initial.cloudCoverage = 0.1f;
+    config.initial.extinction    = 0.f;
+    ASSERT_FALSE(session.Init(config, Uuid::Create(), 1));
+
+    // Low-priority box centered at (20, 0, 0), halfExtents = (5, 5, 5), blendDistance = 5.
+    WeatherVolume box;
+    box.id                  = Uuid::Create();
+    box.shape               = WeatherVolumeShape::BOX;
+    box.worldToLocal        = Matrix4::Identity();
+    box.worldToLocal[3]     = {-20.f, 0.f, 0.f, 1.f};
+    box.halfExtents         = {5.f, 5.f, 5.f};
+    box.blendDistance       = 5.f;
+    box.priority            = 5;
+    box.weight              = 1.f;
+    box.state.rainRate      = 0.4f;
+    box.state.cloudCoverage = 0.7f;
+    box.state.extinction    = 0.01f;
+
+    // Higher-priority sphere centered at (22, 0, 0), radius = 2, blendDistance = 0.
+    WeatherVolume sphere;
+    sphere.id                  = Uuid::Create();
+    sphere.shape               = WeatherVolumeShape::SPHERE;
+    sphere.worldToLocal        = Matrix4::Identity();
+    sphere.worldToLocal[3]     = {-22.f, 0.f, 0.f, 1.f};
+    sphere.radius              = 2.f;
+    sphere.blendDistance       = 0.f;
+    sphere.priority            = 15;
+    sphere.weight              = 1.f;
+    sphere.state.rainRate      = 0.9f;
+    sphere.state.cloudCoverage = 1.f;
+    sphere.state.extinction    = 0.05f;
+
+    // Submit out-of-priority order to verify deterministic sorting.
+    ASSERT_FALSE(session.SetVolumes({sphere, box}));
+    EXPECT_EQ(session.GetDiagnostics().activeVolumes, 2u);
+    const auto snapshot = session.AcquireSnapshot();
+    ASSERT_NE(snapshot, nullptr);
+
+    // 4 probe points: far outside (0), halfway through box blend (12.5 -> d=2.5, smoothstep(0.5)=0.5),
+    // inside box only (17), inside overlapping higher-priority sphere (22).
+    const std::array<Vector3, 4> positions{{{0.f, 0.f, 0.f}, {12.5f, 0.f, 0.f}, {17.f, 0.f, 0.f}, {22.f, 0.f, 0.f}}};
+    std::array<WeatherState, 4>  samples;
+    ASSERT_FALSE(snapshot->SampleBatch(positions, samples));
+    EXPECT_NEAR(samples[0].rainRate, 0.f, 1e-5f);
+    EXPECT_NEAR(samples[1].rainRate, 0.2f, 1e-4f);
+    EXPECT_NEAR(samples[2].rainRate, 0.4f, 1e-5f);
+    EXPECT_NEAR(samples[3].rainRate, 0.9f, 1e-5f);
+    EXPECT_NEAR(samples[3].extinction, 0.05f, 1e-5f);
+
+    // Invalid volume shape (END) rejected without overwriting existing volumes.
+    WeatherVolume bad = box;
+    bad.shape         = WeatherVolumeShape::END;
+    EXPECT_TRUE(session.SetVolumes({bad}));
+    EXPECT_EQ(session.GetDiagnostics().activeVolumes, 2u);
+
+    // Empty and duplicate volume IDs are rejected without mutating active volumes.
+    WeatherVolume emptyId = box;
+    emptyId.id            = {};
+    EXPECT_TRUE(session.SetVolumes({emptyId}));
+    WeatherVolume duplicateId = sphere;
+    duplicateId.id            = box.id;
+    EXPECT_TRUE(session.SetVolumes({box, duplicateId}));
+    EXPECT_EQ(session.GetDiagnostics().activeVolumes, 2u);
+}
+
+TEST(Weather, LayerCapacityOverflowCancelsCommandWithoutDeadlockingSession)
+{
+    WeatherSession session;
+    ASSERT_FALSE(session.Init(Config(), Uuid::Create(), 1));
+    for (uint32_t i = 0; i < WeatherLimits::MAX_LAYERS; ++i) {
+        WeatherCommand add;
+        add.type    = WeatherCommandType::SET_LAYER;
+        add.layerId = "layer_" + std::to_string(i);
+        ASSERT_TRUE(std::holds_alternative<uint64_t>(session.Enqueue(add)));
+    }
+    WeatherCommand overflow;
+    overflow.type    = WeatherCommandType::SET_LAYER;
+    overflow.layerId = "layer_overflow";
+    const auto overflowId = session.Enqueue(overflow);
+    ASSERT_TRUE(std::holds_alternative<uint64_t>(overflowId));
+
+    const auto err = session.Advance(0.0);
+    ASSERT_TRUE(err);
+    EXPECT_EQ(err->code, WeatherErrorCode::CAPACITY);
+    EXPECT_EQ(session.GetDiagnostics().pendingCommands, 0u);
+    EXPECT_EQ(session.GetDiagnostics().activeLayers, WeatherLimits::MAX_LAYERS);
+
+    const auto completions = session.DrainCompletions();
+    ASSERT_EQ(completions.size(), WeatherLimits::MAX_LAYERS + 1u);
+    EXPECT_EQ(completions.back().id, std::get<uint64_t>(overflowId));
+    EXPECT_EQ(completions.back().outcome, WeatherCommandOutcome::CANCELLED);
+
+    // Session stays usable: clearing one layer allows adding another and checkpointing cleanly.
+    WeatherCommand clear{WeatherCommandType::CLEAR_LAYER, {}, 0.0, "layer_0"};
+    ASSERT_TRUE(std::holds_alternative<uint64_t>(session.Enqueue(clear)));
+    ASSERT_TRUE(std::holds_alternative<uint64_t>(session.Enqueue(overflow)));
+    EXPECT_FALSE(session.Advance(0.0));
+    EXPECT_EQ(session.GetDiagnostics().activeLayers, WeatherLimits::MAX_LAYERS);
+    (void)session.DrainCompletions();
+    WeatherCheckpoint checkpoint;
+    EXPECT_FALSE(session.Save(checkpoint));
 }
 
 int main(int argc, char **argv)

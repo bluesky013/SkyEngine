@@ -8,9 +8,11 @@
 
 namespace sky::weather {
     namespace {
-        constexpr uint32_t PRESET_MAGIC     = 0x57505253;
-        constexpr uint32_t CHECKPOINT_MAGIC = 0x57434b50;
-        constexpr uint32_t VERSION          = 1;
+        constexpr uint32_t PRESET_MAGIC          = 0x57505253;
+        constexpr uint32_t CHECKPOINT_MAGIC      = 0x57434b50;
+        constexpr uint32_t PRESET_VERSION        = 1;
+        constexpr uint32_t CHECKPOINT_VERSION_V1 = 1;
+        constexpr uint32_t CHECKPOINT_VERSION    = 2;
 
         void SaveState(BinaryOutputArchive &archive, const WeatherState &value)
         {
@@ -36,12 +38,15 @@ namespace sky::weather {
             archive.LoadValue(value.cloudCoverage);
             archive.LoadValue(value.extinction);
         }
-        bool Header(BinaryInputArchive &archive, uint32_t expected)
+        bool ReadHeader(BinaryInputArchive &archive, uint32_t expectedMagic, uint32_t &outVersion)
         {
             uint32_t magic = 0, version = 0;
             archive.LoadValue(magic);
             archive.LoadValue(version);
-            return archive.IsValid() && magic == expected && version == VERSION;
+            if (!archive.IsValid() || magic != expectedMagic)
+                return false;
+            outVersion = version;
+            return true;
         }
         WeatherStatus Invalid(BinaryInputArchive &archive)
         {
@@ -61,14 +66,15 @@ namespace sky::weather {
         if (const auto error = ValidateWeatherState(value))
             return error;
         archive.SaveValue(PRESET_MAGIC);
-        archive.SaveValue(VERSION);
+        archive.SaveValue(PRESET_VERSION);
         SaveState(archive, value);
         return WriteResult(archive);
     }
 
     WeatherStatus LoadWeatherPreset(BinaryInputArchive &archive, WeatherState &out)
     {
-        if (!Header(archive, PRESET_MAGIC))
+        uint32_t version = 0;
+        if (!ReadHeader(archive, PRESET_MAGIC, version) || version != PRESET_VERSION)
             return Invalid(archive);
         WeatherState value;
         LoadState(archive, value);
@@ -83,7 +89,7 @@ namespace sky::weather {
         if (const auto error = ValidateWeatherCheckpoint(value))
             return error;
         archive.SaveValue(CHECKPOINT_MAGIC);
-        archive.SaveValue(VERSION);
+        archive.SaveValue(CHECKPOINT_VERSION);
         SaveState(archive, value.config.initial);
         archive.SaveValue(value.config.stepSeconds);
         archive.SaveValue(value.config.daySeconds);
@@ -100,13 +106,24 @@ namespace sky::weather {
         archive.SaveValue(value.timeScale);
         archive.SaveValue(value.tick);
         archive.SaveValue(value.nextCommandId);
+        archive.SaveValue(static_cast<uint32_t>(value.layers.size()));
+        for (const auto &layer : value.layers) {
+            archive.SaveValue(layer.id);
+            archive.SaveValue(layer.priority);
+            archive.SaveValue(layer.sourceWeight);
+            archive.SaveValue(layer.targetWeight);
+            archive.SaveValue(layer.fadeStart);
+            archive.SaveValue(layer.fadeDuration);
+            SaveState(archive, layer.state);
+        }
         archive.SaveValue(uint32_t(value.paused));
         return WriteResult(archive);
     }
 
     WeatherStatus LoadWeatherCheckpoint(BinaryInputArchive &archive, WeatherCheckpoint &out)
     {
-        if (!Header(archive, CHECKPOINT_MAGIC))
+        uint32_t version = 0;
+        if (!ReadHeader(archive, CHECKPOINT_MAGIC, version) || (version != CHECKPOINT_VERSION_V1 && version != CHECKPOINT_VERSION))
             return Invalid(archive);
         WeatherCheckpoint value;
         uint32_t          initialPaused = 0, paused = 0;
@@ -126,12 +143,30 @@ namespace sky::weather {
         archive.LoadValue(value.timeScale);
         archive.LoadValue(value.tick);
         archive.LoadValue(value.nextCommandId);
+        if (version == CHECKPOINT_VERSION) {
+            uint32_t layerCount = 0;
+            archive.LoadValue(layerCount);
+            if (!archive.IsValid() || layerCount > WeatherLimits::MAX_LAYERS)
+                return Invalid(archive);
+            value.layers.resize(layerCount);
+            for (auto &layer : value.layers) {
+                archive.LoadValue(layer.id);
+                archive.LoadValue(layer.priority);
+                archive.LoadValue(layer.sourceWeight);
+                archive.LoadValue(layer.targetWeight);
+                archive.LoadValue(layer.fadeStart);
+                archive.LoadValue(layer.fadeDuration);
+                LoadState(archive, layer.state);
+                if (!archive.IsValid())
+                    return Invalid(archive);
+            }
+        }
         archive.LoadValue(paused);
         if (!archive.IsValid() || initialPaused > 1 || paused > 1 || ValidateWeatherCheckpoint(value))
             return Invalid(archive);
         value.config.paused = initialPaused != 0;
         value.paused        = paused != 0;
-        out                 = value;
+        out                 = std::move(value);
         return {};
     }
 } // namespace sky::weather

@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <limits>
@@ -48,9 +49,11 @@ namespace {
             AssetExecutor::Get()->WaitForAll();
             PhysicsBackendRegistry::Get().Unregister();
             fs.Reset(nullptr);
-            std::error_code error;
-            std::filesystem::remove_all(root, error);
-            EXPECT_FALSE(error);
+            if (!root.empty()) {
+                std::error_code error;
+                std::filesystem::remove_all(root, error);
+                EXPECT_FALSE(error);
+            }
         }
         AssetBuildResult Build(const Uuid &id, const std::string &extension, const std::string &text)
         {
@@ -636,7 +639,12 @@ namespace {
     protected:
         void SetUp() override
         {
+            benchmarkActive     = false;
+            const char *enabled = std::getenv("SKY_PHYSICS_STREAMING_BENCHMARK");
+            if (enabled == nullptr || enabled[0] == '\0' || std::strcmp(enabled, "0") == 0)
+                GTEST_SKIP() << "Set SKY_PHYSICS_STREAMING_BENCHMARK=1 to run streaming benchmarks";
             PhysicsAssetStreamingTest::SetUp();
+            benchmarkActive = true;
             RecordProperty("poll_sleep_ms", 1);
             RecordProperty("simulation_enabled", 0);
             RecordProperty("os_file_cache", "Uncontrolled; freshly cooked inputs may be OS-cached");
@@ -650,6 +658,9 @@ namespace {
 
         void TearDown() override
         {
+            if (!benchmarkActive)
+                return;
+            benchmarkActive = false;
             cook.Report("fixture_publish");
             RecordProperty("sampled_peak_bodies", std::to_string(peak.bodyCount));
             RecordProperty("sampled_peak_shape_resources", std::to_string(peak.shapeResourceCount));
@@ -659,6 +670,8 @@ namespace {
                         peak.shapePreparationCount, static_cast<unsigned long long>(peak.shapeSourceBytes));
             PhysicsAssetStreamingTest::TearDown();
         }
+
+        bool benchmarkActive = false;
 
         bool Publish(const ShapeDesc &shape, Uuid &id)
         {
@@ -842,7 +855,7 @@ namespace {
     };
 } // namespace
 
-TEST_F(PhysicsStreamingBenchmark, DISABLED_SharedCollisionAndMaterialPaging)
+TEST_F(PhysicsStreamingBenchmark, SharedCollisionAndMaterialPaging)
 {
     Uuid shape;
     ASSERT_TRUE(Publish(ShapeDesc{}, shape));
@@ -853,7 +866,7 @@ TEST_F(PhysicsStreamingBenchmark, DISABLED_SharedCollisionAndMaterialPaging)
     RunPaging(cells, 64, 1, 20);
 }
 
-TEST_F(PhysicsStreamingBenchmark, DISABLED_UniqueCollisionPaging)
+TEST_F(PhysicsStreamingBenchmark, UniqueCollisionPaging)
 {
     std::vector<Uuid> shapes;
     for (uint32_t index = 0; index < 128; ++index) {
@@ -869,7 +882,7 @@ TEST_F(PhysicsStreamingBenchmark, DISABLED_UniqueCollisionPaging)
     RunPaging(cells, 32, 128, 5);
 }
 
-TEST_F(PhysicsStreamingBenchmark, DISABLED_ResidentShapeReuseAcrossCells)
+TEST_F(PhysicsStreamingBenchmark, ResidentShapeReuseAcrossCells)
 {
     Uuid shape;
     ASSERT_TRUE(Publish(ShapeDesc{}, shape));
@@ -887,7 +900,7 @@ TEST_F(PhysicsStreamingBenchmark, DISABLED_ResidentShapeReuseAcrossCells)
     anchorRetire.Report("anchor_retire");
 }
 
-TEST_F(PhysicsStreamingBenchmark, DISABLED_TriangleMeshPaging)
+TEST_F(PhysicsStreamingBenchmark, TriangleMeshPaging)
 {
     Uuid shape;
     ASSERT_TRUE(PublishGrid(128, shape));
@@ -896,7 +909,7 @@ TEST_F(PhysicsStreamingBenchmark, DISABLED_TriangleMeshPaging)
     RunPaging(cells, 16, 1, 5);
 }
 
-TEST_F(PhysicsStreamingBenchmark, DISABLED_CancelAdmittedPreparationAndReload)
+TEST_F(PhysicsStreamingBenchmark, CancelAdmittedPreparationAndReload)
 {
     Uuid shape;
     ASSERT_TRUE(PublishGrid(64, shape));

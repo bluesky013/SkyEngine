@@ -290,7 +290,7 @@ void EditorHostNativeTest::CheckProductionPicking(bool tsaa)
 {
     using namespace sky::editor;
     SetWindowPos(static_cast<HWND>(window->GetNativeHandle()), nullptr, 0, 0, 1000, 800, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-    WorldDocument document("");
+    WorldDocument document("", WorldDocument::Access::LEGACY_EDITABLE);
     if (tsaa) {
         auto *environment = document.GetWorld()->CreateActor("TSAA environment")->AddComponent<EnvironmentComponent>();
         ASSERT_TRUE(environment->SetHdr(true));

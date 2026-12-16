@@ -11,48 +11,198 @@
 #include <navigation/NaviMeshSource.h>
 #include <recast/NavigationSubSystemConfig.h>
 
+#include <content/assets/WorldAsset.h>
 #include <content/assets/WorldSource.h>
 #include <core/async/Task.h>
 #include <core/file/FileSystem.h>
 #include <core/name/Name.h>
 #include <framework/asset/AssetDataBase.h>
 #include <framework/asset/AssetManager.h>
+#include <framework/serialization/BinaryArchive.h>
 #include <framework/serialization/JsonArchive.h>
 #include <framework/world/Actor.h>
+#include <framework/world/ComponentFactory.h>
 #include <framework/world/World.h>
 #include <framework/world/WorldDesc.h>
 #include <framework/world/WorldSubSystemRegistry.h>
 
+#include <algorithm>
+#include <cctype>
+#include <filesystem>
+
 namespace sky::builder {
 
-    std::string_view NaviMeshBuilder::QueryType(const std::string &ext) const
+    namespace {
+        std::string LowerExtension(const std::string &path)
+        {
+            std::string ext = std::filesystem::path(path).extension().string();
+            std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            return ext;
+        }
+
+        bool SanitizeNavigationConfig(Any &configAny, std::string &error)
+        {
+            ai::NavigationSubSystemConfig config;
+            if (configAny) {
+                const auto *authored = configAny.GetAsConst<ai::NavigationSubSystemConfig>();
+                if (!authored) {
+                    error = "Unexpected navigation config type in the source world";
+                    return false;
+                }
+                config = *authored;
+            }
+            config.navMeshAsset = {};
+            config.streaming    = false;
+            configAny           = Any(std::in_place_type<ai::NavigationSubSystemConfig>, config);
+            return true;
+        }
+
+        // Instantiate only runtime-available components and subsystems (e.g. Transform, Physics, Navigation)
+        // so headless AssetTool can bake scenes containing render/audio metadata-only components without Aurora.Render.
+        bool InstantiateNavigationBuildWorld(const WorldAssetData &cookedData, WorldPtr &outWorld, std::string &error)
+        {
+            WorldCookInput decoded;
+            if (!DecodeWorldData(cookedData, decoded, error)) {
+                return false;
+            }
+
+            const auto *factory = ComponentFactory::Get();
+            for (auto &actor : decoded.actors) {
+                std::erase_if(actor.components, [&](const WorldCookComponent &comp) { return factory->Find(comp.componentType) == nullptr; });
+            }
+
+            auto             &registry = WorldSubSystemRegistry::Get();
+            const std::string navName(ai::INavigationSystem::NAME.data());
+            std::erase_if(decoded.subSystems, [&](const WorldCookSubSystem &entry) {
+                return entry.name != navName && !registry.IsRegistered(Name(entry.name.c_str()));
+            });
+
+            auto found = std::find_if(decoded.subSystems.begin(), decoded.subSystems.end(),
+                                      [&](const WorldCookSubSystem &entry) { return entry.name == navName; });
+            if (found == decoded.subSystems.end()) {
+                decoded.subSystems.push_back(
+                    {navName, true, Any(std::in_place_type<ai::NavigationSubSystemConfig>, ai::NavigationSubSystemConfig{})});
+            } else {
+                found->enabled = true;
+                if (!SanitizeNavigationConfig(found->config, error)) {
+                    return false;
+                }
+            }
+
+            WorldAssetData sanitized;
+            if (!CookWorldData(decoded, sanitized, error)) {
+                return false;
+            }
+            return InstantiateWorldAsset(sanitized, outWorld, error);
+        }
+
+        bool LoadWorldFromCookedProduct(const std::string        &sceneRel,
+                                        const AssetBuildRequest  &request,
+                                        WorldPtr                 &outWorld,
+                                        std::string              &error)
+        {
+            auto *db      = AssetDataBase::Get();
+            auto *manager = AssetManager::Get();
+
+            Uuid           sceneUuid;
+            AssetSourcePtr sceneInfo = db->FindAsset(FilePath(sceneRel));
+            if (sceneInfo && sceneInfo->uuid) {
+                sceneUuid = sceneInfo->uuid;
+            } else {
+                sceneUuid = manager->ResolveAssetPath(sceneRel, AssetLoadPolicy::ProductsOnly);
+            }
+            if (!sceneUuid) {
+                error = "Referenced non-.world scene must be registered or cooked as a World asset";
+                return false;
+            }
+
+            const ProductBundleKey bundleKey = request.bundle.empty() ? request.target : request.bundle;
+            AssetProductInspection inspection;
+            const auto             inspectStatus = manager->InspectProduct(sceneUuid, bundleKey, inspection);
+            if (!inspectStatus) {
+                error = "Referenced World scene product is unavailable: " + inspectStatus.Describe();
+                return false;
+            }
+            if (inspection.type != AssetTraits<World>::ASSET_TYPE || !inspection.payload) {
+                error = "Referenced scene asset is not a cooked World product";
+                return false;
+            }
+
+            WorldAssetData cookedData;
+            {
+                BinaryInputArchive bin(*inspection.payload);
+                cookedData.Load(bin);
+                if (!cookedData.IsLoadValid()) {
+                    error = "Failed to decode cooked World scene: " + cookedData.GetLoadError();
+                    return false;
+                }
+            }
+
+            return InstantiateNavigationBuildWorld(cookedData, outWorld, error);
+        }
+
+        bool ResolveScenePathInWorkspace(const FilePath &workspaceRoot, const std::string &sceneRel, FilePath &outPath, std::string &error)
+        {
+            if (sceneRel.empty()) {
+                error = "Navigation source requires a non-empty scene path";
+                return false;
+            }
+            const std::filesystem::path rel(sceneRel);
+            if (rel.is_absolute() || rel.has_root_name() || rel.has_root_directory()) {
+                error = "Navigation scene path must be workspace-relative";
+                return false;
+            }
+            std::error_code ec;
+            const auto      base = std::filesystem::weakly_canonical(std::filesystem::path(workspaceRoot.GetStr()), ec);
+            if (ec) {
+                error = "Failed to canonicalize workspace root";
+                return false;
+            }
+            const auto candidate = std::filesystem::weakly_canonical(base / rel, ec);
+            if (ec) {
+                error = "Failed to canonicalize navigation scene path";
+                return false;
+            }
+            const auto relativeBack = std::filesystem::relative(candidate, base, ec);
+            if (ec || relativeBack.empty() || relativeBack.is_absolute() || *relativeBack.begin() == "..") {
+                error = "Navigation scene path escapes the workspace root";
+                return false;
+            }
+            outPath = FilePath(candidate.string());
+            return true;
+        }
+    } // namespace
+
+    std::string_view NaviMeshBuilder::QueryType(const std::string &) const
     {
         return AssetTraits<ai::NaviMesh>::ASSET_TYPE;
     }
 
-    bool NaviMeshBuilder::CollectAdditionalInputFiles(const FileSystemPtr      &fs,
-                                                      const FilePath           &path,
-                                                      std::vector<std::string> &outAbsolutePaths) const
+    bool NaviMeshBuilder::CollectAdditionalInputFiles(const FileSystemPtr &fs, const FilePath &path, std::vector<std::string> &outAbsolutePaths) const
     {
         if (!fs) {
-            return true;
+            return false;
         }
-        const auto file    = fs->OpenFile(path);
-        const auto archive = file ? file->ReadAsArchive() : IStreamArchivePtr{};
+        auto file = fs->OpenFile(path);
+        if (!file) {
+            return false;
+        }
+        auto archive = file->ReadAsArchive();
         if (!archive || !archive->IsOpen()) {
-            return true;
+            return false;
         }
         ai::NaviMeshSourceData source;
         JsonInputArchive       json(*archive);
         json.LoadValueObject(source);
-        std::string normalizedScene;
-        if (!NormalizeLogicalPath(source.scene, normalizedScene)) {
-            return true;
+        if (!json.GetError().empty() || source.scene.empty()) {
+            return false;
         }
-        const auto workFs = AssetDataBase::Get()->GetWorkSpaceFs();
-        if (workFs) {
-            outAbsolutePaths.push_back((workFs->GetPath() / FilePath(normalizedScene)).GetStr());
+        FilePath    scenePath;
+        std::string error;
+        if (!ResolveScenePathInWorkspace(fs->GetPath(), source.scene, scenePath, error)) {
+            return false;
         }
+        outAbsolutePaths.push_back(scenePath.GetStr());
         return true;
     }
 
@@ -68,42 +218,40 @@ namespace sky::builder {
         {
             auto archive = request.file->ReadAsArchive();
             if (!archive || !archive->IsOpen()) {
-                result.retCode = AssetBuildRetCode::FAILED;
+                result.error = "Failed to open navigation source file";
                 return;
             }
             JsonInputArchive json(*archive);
             json.LoadValueObject(source);
+            if (!json.GetError().empty()) {
+                result.error = json.GetError();
+                return;
+            }
         }
 
+        if (source.exportMode >= static_cast<uint32_t>(ai::NaviMeshExportMode::END)) {
+            result.error = "Invalid navigation exportMode";
+            return;
+        }
+        if (source.maxTiles == 0 || source.maxTiles > (1U << 20)) {
+            result.error = "Invalid navigation maxTiles";
+            return;
+        }
+
+        const auto workspaceFs = AssetDataBase::Get()->GetWorkSpaceFs();
+        if (!workspaceFs) {
+            result.error = "Workspace filesystem is unavailable";
+            return;
+        }
+
+        FilePath scenePath;
+        if (!ResolveScenePathInWorkspace(workspaceFs->GetPath(), source.scene, scenePath, result.error)) {
+            return;
+        }
         std::string normalizedScene;
-        if (source.scene.empty() || source.exportMode >= static_cast<uint32_t>(ai::NaviMeshExportMode::END) ||
-            !NormalizeLogicalPath(source.scene, normalizedScene)) {
-            result.error = "Invalid navigation source scene path or export mode";
-            result.retCode = AssetBuildRetCode::FAILED;
+        if (!NormalizeLogicalPath(source.scene, normalizedScene)) {
+            result.error = "Invalid navigation source scene path";
             return;
-        }
-
-        const auto workFs = AssetDataBase::Get()->GetWorkSpaceFs();
-        if (!workFs) {
-            result.error = "Workspace filesystem is unavailable for navigation cook";
-            result.retCode = AssetBuildRetCode::FAILED;
-            return;
-        }
-
-        WorldPtr world;
-        {
-            const auto sceneFile    = workFs->OpenFile(FilePath(normalizedScene));
-            auto       sceneArchive = sceneFile ? sceneFile->ReadAsArchive() : IStreamArchivePtr{};
-            if (!sceneArchive || !sceneArchive->IsOpen()) {
-                result.error = "Navigation source scene cannot be opened: " + normalizedScene;
-                result.retCode = AssetBuildRetCode::FAILED;
-                return;
-            }
-            JsonInputArchive json(*sceneArchive);
-            if (!LoadWorldJson(json, world, result.error, true)) {
-                result.retCode = AssetBuildRetCode::FAILED;
-                return;
-            }
         }
 
         auto &registry = WorldSubSystemRegistry::Get();
@@ -111,32 +259,28 @@ namespace sky::builder {
             result.error = "Navigation runtime backend is unavailable";
             return;
         }
-        auto      &desc = *world->GetMutableWorldDesc();
-        const Name navigation(ai::INavigationSystem::NAME.data());
-        auto       found = std::find_if(desc.subSystems.begin(), desc.subSystems.end(), [&](const auto &entry) { return entry.name == navigation; });
-        if (found == desc.subSystems.end())
-            desc.subSystems.push_back({navigation, {}, true});
-        else {
-            ai::NavigationSubSystemConfig config;
-            if (found->config) {
-                const auto *authored = found->config.GetAsConst<ai::NavigationSubSystemConfig>();
-                if (!authored) {
-                    result.error = "Unexpected navigation config type in the source world";
-                    return;
-                }
-                config = *authored;
+
+        WorldPtr          world;
+        const std::string sceneExt = LowerExtension(normalizedScene);
+        if (sceneExt == ".world") {
+            const auto sceneFile    = workspaceFs->OpenFile(FilePath(normalizedScene));
+            auto       sceneArchive = sceneFile ? sceneFile->ReadAsArchive() : IStreamArchivePtr{};
+            if (!sceneArchive || !sceneArchive->IsOpen()) {
+                result.error = "Referenced navigation scene could not be opened: " + normalizedScene;
+                return;
             }
-            config.navMeshAsset = {};
-            config.streaming    = false;
-            found->enabled      = true;
-            found->config       = Any(std::in_place_type<ai::NavigationSubSystemConfig>, config);
+            WorldAssetData cookedData;
+            if (!CookWorldJson(*sceneArchive, cookedData, result.error)) {
+                return;
+            }
+            if (!InstantiateNavigationBuildWorld(cookedData, world, result.error)) {
+                return;
+            }
+        } else {
+            if (!LoadWorldFromCookedProduct(normalizedScene, request, world, result.error)) {
+                return;
+            }
         }
-        if (!world->Build(desc)) {
-            result.retCode = AssetBuildRetCode::FAILED;
-            result.error   = world->GetLastError();
-            return;
-        }
-        world->Init();
 
         bool prepared = false;
         for (uint32_t stage = 0; stage < 64; ++stage) {
@@ -166,13 +310,13 @@ namespace sky::builder {
 
         auto *navSys = static_cast<ai::INavigationSystem *>(world->GetSubSystem(Name(ai::INavigationSystem::NAME.data())));
         if (navSys == nullptr) {
-            result.retCode = AssetBuildRetCode::FAILED;
+            result.error = "Navigation world subsystem is unavailable";
             return;
         }
 
         auto navMesh = navSys->GetNaviMesh();
         if (navMesh == nullptr) {
-            result.retCode = AssetBuildRetCode::FAILED;
+            result.error = "Navigation mesh is unavailable";
             return;
         }
 
@@ -195,17 +339,18 @@ namespace sky::builder {
         navMesh->SetResolution(resolution);
         navMesh->SetBounds(bounds);
         navMesh->SetMaxSimplificationError(source.maxSimplificationError);
+        navMesh->SetMaxTiles(source.maxTiles);
 
         auto generator = ai::NaviMeshFactory::Get()->CreateGenerator();
         if (generator == nullptr) {
-            result.retCode = AssetBuildRetCode::FAILED;
+            result.error = "Navigation generator is unavailable";
             return;
         }
 
         generator->SetExportMode(static_cast<ai::NaviMeshExportMode>(source.exportMode));
         generator->Setup(world);
         generator->StartAsync();
-        TaskExecutor::Get()->WaitForAll();
+        generator->Wait();
         if (!generator->HasSucceeded()) {
             result.error = std::string(generator->GetError());
             return;

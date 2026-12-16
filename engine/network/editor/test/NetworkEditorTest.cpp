@@ -15,7 +15,13 @@
 #include "LoopbackBackend.h"
 #include "LoopbackHarness.h"
 
+#include <cstdint>
 #include <gtest/gtest.h>
+#include <memory>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
 
 using namespace sky;
 using namespace sky::net;
@@ -103,7 +109,8 @@ TEST(NetworkEditorTest, ConfigIsReflectedAndActionsDriveEditorActionRegistry)
     extension->BindHost(&server);
     extension->SetExportHandler([&](const std::string &summary) { exported = summary; });
 
-    sky::editor::EditorExtensionRegistry::Get()->Add(std::move(extension));
+    auto stagedHandle = sky::editor::EditorExtensionRegistry::Get()->Add(std::move(extension));
+    ASSERT_TRUE(stagedHandle);
     auto staged = sky::editor::EditorExtensionRegistry::Get()->TakeAll();
     ASSERT_EQ(staged.size(), 1u);
 

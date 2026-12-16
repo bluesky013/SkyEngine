@@ -2074,6 +2074,7 @@ TEST_P(VulkanFrameCompilerFixture, LocalReadRequiresDeclarationAndBackendSupport
     auto       compiled          = context->Compile(lease, local);
     if (supportsLocalRead) {
         ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
+        std::get<std::unique_ptr<BackendCompiledFrame>>(compiled).reset();
         EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
         const auto nextLease                           = Begin();
         std::get<FrameRasterPass>(data.passes[1]).load = LoadOp::CLEAR;

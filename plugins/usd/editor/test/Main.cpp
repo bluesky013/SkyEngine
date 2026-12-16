@@ -29,6 +29,17 @@ int main(int argc, char **argv)
     modules.RegisterModule({"Particle.Assets", {}});
     modules.RegisterModule({"Particle.World", {"Particle.Assets"}});
 #endif
+#if defined(SKY_USD_TEST_WEATHER)
+    modules.RegisterModule({"Weather.Metadata", {}});
+    modules.RegisterModule({"Weather.World", {"Weather.Metadata"}});
+    modules.RegisterModule({"Weather.Render", {"Weather.Metadata", "Aurora.Metadata"}});
+#if defined(SKY_USD_TEST_WEATHER_PARTICLE)
+    modules.RegisterModule({"Weather.Particle", {"Weather.Metadata", "Weather.World", "Particle.World"}});
+#endif
+#endif
+#if defined(SKY_USD_TEST_NAVIGATION)
+    modules.RegisterModule({"RecastNavigation", {}});
+#endif
     modules.TopoSort();
     modules.LoadModules({});
 

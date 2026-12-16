@@ -155,6 +155,7 @@ engine 内部的大模块与每个 plugin 内部，按职责拆成四类 target�
 
 ## 构建与验证（Win32 / VS 2022）
 
+- **测试分层与 headless CI**：不创建 `Instance`/`Device`、不依赖窗口/GPU 的 CPU 测试必须用普通 `TEST`/CPU fixture，放在不带 `gpu` 标签的 target，由托管 CI 执行；需要真实 GPU/显示的测试才归入 `LABELS gpu` target，由本地或自托管 runner 通过 `python python/run_gpu_tests.py`（或 `ctest -L '^gpu$'`）执行。不要仅因复用 fixture 就把纯计算测试标成 `gpu`；`locale` 测试依赖非 ASCII 代码页，单独按平台处理。详见 `docs/features/testing-and-ci.md`。
 - **生产源码只有一个编译 owner**：测试、工具和模块入口通过链接 STATIC / OBJECT 实现 target 复用代码；禁止把其它模块的 `.cpp` 放进 `SOURCES`、GLOB、`target_sources` 或 `INTERFACE_SOURCES` 来解决链接问题。缺少可链接实现时，在现有目录中建立对应实现 target；不得借机新增 core 层或搬迁目录。
 - `cmake/functions.cmake` 自动启用源码归属检查，配置结束时核验全部 target。测试只编译测试源码；共享测试 main / mock / DLL probe 可复用。只有验证不同编译契约的测试才可用 `sky_source_compile_variant` 声明精确 owner、源码、差异宏和原因；不得增加全局关闭开关或目录白名单来绕过检查。
 - 修改构建组织时运行 `CMakeSourceOwnership`（或 `python python/tests/test_cmake_source_ownership.py`）以及受影响的真实库、模块和测试。不得仅以测试程序链接成功作为模块边界正确的依据。

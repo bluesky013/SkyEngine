@@ -5,6 +5,7 @@
 #include <aurora/adaptor/renderer/ISceneLightInputProvider.h>
 #include <core/environment/Singleton.h>
 #include <framework/world/Component.h>
+#include <weather/EnvironmentSettings.h>
 #include <map>
 #include <memory>
 #include <optional>
@@ -13,9 +14,6 @@
 #include <variant>
 namespace sky::weather {
     class EnvironmentFrameEvaluator;
-    struct CelestialLightSettings {
-        bool moon = false;
-    };
     class CelestialLightComponent;
     class CelestialLightRegistry final : public Singleton<CelestialLightRegistry> {
         friend class Singleton<CelestialLightRegistry>;

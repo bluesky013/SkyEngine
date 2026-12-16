@@ -29,4 +29,5 @@ namespace sky::weather {
     };
     WeatherStatus                     ValidatePrecipitation(const PrecipitationSettings &);
     WeatherResult<PrecipitationFrame> EvaluatePrecipitation(const PrecipitationSettings &, const WeatherSnapshot &);
+    WeatherResult<PrecipitationFrame> EvaluatePrecipitationAt(const PrecipitationSettings &, const WeatherSnapshot &, const Vector3 &samplePosition);
 } // namespace sky::weather

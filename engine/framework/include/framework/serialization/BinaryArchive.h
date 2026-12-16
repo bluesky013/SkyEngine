@@ -59,6 +59,18 @@ namespace sky {
             return static_cast<uint64_t>(end - position);
         }
 
+        template <typename E, typename = std::enable_if_t<std::is_enum_v<E>>>
+        void LoadEnumU32(E &v, E end = E::END)
+        {
+            uint32_t raw = 0;
+            LoadValue(raw);
+            if (!valid || raw >= static_cast<uint32_t>(end)) {
+                valid = false;
+                return;
+            }
+            v = static_cast<E>(raw);
+        }
+
         void LoadValue(std::string &v)
         {
             uint32_t length = 0;
@@ -117,6 +129,12 @@ namespace sky {
         void SaveValue(const T &v)
         {
             SaveValue(reinterpret_cast<const char *>(std::addressof(v)), sizeof(T));
+        }
+
+        template <typename E, typename = std::enable_if_t<std::is_enum_v<E>>>
+        void SaveEnumU32(E v)
+        {
+            SaveValue(static_cast<uint32_t>(v));
         }
 
         void SaveValue(const std::string &v)

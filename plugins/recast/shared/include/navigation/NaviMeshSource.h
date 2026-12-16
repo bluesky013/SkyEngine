@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <navigation/NaviQueryTypes.h>
+
 #include <cstdint>
 #include <string>
 
@@ -17,15 +19,16 @@ namespace sky::ai {
     struct NaviMeshSourceData {
         std::string scene;
 
-        float agentHeight   = 1.8f;
-        float agentRadius   = 0.4f;
-        float agentMaxSlope = 45.f;
-        float agentMaxClimb = 0.3f;
+        float agentHeight   = NaviDefaults::AGENT_HEIGHT;
+        float agentRadius   = NaviDefaults::AGENT_RADIUS;
+        float agentMaxSlope = NaviDefaults::AGENT_MAX_SLOPE;
+        float agentMaxClimb = NaviDefaults::AGENT_MAX_CLIMB;
 
-        float cellSize               = 0.25f;
-        float cellHeight             = 0.3f;
-        float tileSize               = 10.f;
-        float maxSimplificationError = 1.3f;
+        float    cellSize               = NaviDefaults::CELL_SIZE;
+        float    cellHeight             = NaviDefaults::CELL_HEIGHT;
+        float    tileSize               = NaviDefaults::TILE_SIZE;
+        float    maxSimplificationError = NaviDefaults::MAX_SIMPLIFICATION_ERROR;
+        uint32_t maxTiles               = NaviDefaults::MAX_TILES;
 
         float boundsMinX = -50.f;
         float boundsMinY = -50.f;

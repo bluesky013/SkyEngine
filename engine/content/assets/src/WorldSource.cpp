@@ -1,5 +1,6 @@
 #include <content/assets/WorldSource.h>
 
+#include <core/logger/Logger.h>
 #include <framework/serialization/JsonArchive.h>
 #include <framework/world/TransformComponent.h>
 #include <framework/world/WorldDesc.h>
@@ -131,6 +132,27 @@ namespace sky {
                 component->CollectAssetReferences(assets);
         if (streaming)
             streaming->CollectAssetReferences(assets);
+        if (worldDesc != nullptr) {
+            auto &registry = WorldSubSystemRegistry::Get();
+            for (const WorldSubSystemDesc &entry : worldDesc->subSystems) {
+                if (!entry.config)
+                    continue;
+                const auto *schema = registry.GetPersistentSchema(entry.name);
+                if (schema && schema->collectAssetReferences) {
+                    std::vector<AssetProductReference> subAssets;
+                    std::string                        collectError;
+                    if (schema->collectAssetReferences(entry.config, subAssets, collectError)) {
+                        for (const auto &ref : subAssets) {
+                            if (ref.uuid)
+                                assets.push_back(ComponentAssetReference{ref.uuid, ref.type});
+                        }
+                    } else {
+                        LOG_W("WorldSource", "Failed to collect subsystem '%s' asset references: %s", entry.name.GetStr().data(),
+                              collectError.c_str());
+                    }
+                }
+            }
+        }
         archive.Key("assetRoots");
         archive.StartArray();
         for (const auto &asset : assets) {

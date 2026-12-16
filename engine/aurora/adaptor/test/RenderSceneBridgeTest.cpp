@@ -1510,5 +1510,90 @@ TEST_F(SceneBridgeTest, LodGroupComponentResolvesLevelZeroMeshAndEmitsIncrementa
     EXPECT_FLOAT_EQ(moved.front().world.v[13], 3.0f);
     EXPECT_FLOAT_EQ(moved.front().world.v[14], 4.0f);
 
+    EXPECT_TRUE(manager->ResetRuntimeState());
     std::filesystem::remove_all(root, error);
+}
+
+TEST_F(SceneBridgeTest, AsyncResourceFailuresSurviveNextAppendAndIgnoreForeignKeys)
+{
+    const Uuid meshUuid = Uuid::CreateWithSeed(905);
+    auto      *actor    = world->CreateActor();
+    auto      *mesh     = actor->AddComponent<StaticMeshComponent>();
+    mesh->SetMeshUuid(meshUuid);
+
+    bridge.SetWorld(world.Get());
+    const auto first   = Sync();
+    const auto created = Commands<CreateRenderEntity>(first);
+    ASSERT_EQ(created.size(), 1u);
+    ASSERT_TRUE(created.front().mesh.has_value());
+    const RenderResourceKey ownedKey = created.front().mesh->mesh.resource;
+
+    const RenderResourceKey foreignKey{Uuid::CreateWithSeed(906), 1, 1, ownedKey.deviceEpoch};
+    bridge.OnEvent(ResourceStateChanged{foreignKey, RenderResourceState::FAILED, 0, {RendererErrorCode::OUT_OF_MEMORY, "foreign"}});
+    EXPECT_TRUE(bridge.GetIssues().empty());
+
+    bridge.OnEvent(ResourceStateChanged{ownedKey, RenderResourceState::FAILED, 0, {RendererErrorCode::OUT_OF_MEMORY, "owned gpu fail"}});
+    (void)Sync();
+    ASSERT_EQ(bridge.GetIssues().size(), 1u);
+    EXPECT_EQ(bridge.GetIssues().front().message, "owned gpu fail");
+
+    // Subsequent clean frame clears the surfaced async issue.
+    (void)Sync();
+    EXPECT_TRUE(bridge.GetIssues().empty());
+}
+
+TEST_F(SceneBridgeTest, MultiComponentActorKeepsIndependentGeometrySnapshotIndices)
+{
+    const auto          root       = std::filesystem::temp_directory_path() / ("sky-multicomp-bridge-" + Uuid::Create().ToString());
+    std::error_code     fsError;
+    ASSERT_TRUE(std::filesystem::create_directories(root, fsError));
+    auto               *manager    = AssetManager::Get();
+    const auto          bundle     = "multicomp-bridge-" + Uuid::Create().ToString();
+    NativeFileSystemPtr filesystem = new NativeFileSystem(FilePath(root));
+    manager->AddAssetProductBundle(new HashedAssetBundle(filesystem, bundle));
+
+    const Uuid lodUuid    = Uuid::Create();
+    const Uuid staticMesh = Uuid::CreateWithSeed(907);
+    const Uuid lodMesh    = Uuid::CreateWithSeed(908);
+    {
+        auto asset = std::static_pointer_cast<Asset<aurora::LodGroup>>(
+            manager->CreateBuildAsset(lodUuid, Name(AssetTraits<aurora::LodGroup>::ASSET_TYPE.data())));
+        ASSERT_NE(asset, nullptr);
+        asset->Data().levels.push_back({1.0f, lodMesh});
+        ASSERT_TRUE(manager->SaveAsset(asset, bundle));
+    }
+
+    source->staticOpaque = true;
+    auto *actor          = world->CreateActor();
+    actor->AddComponent<StaticMeshComponent>()->SetMeshUuid(staticMesh);
+    auto *lod = actor->AddComponent<LodGroupComponent>();
+    lod->SetLodGroupUuid(lodUuid);
+    ASSERT_NE(lod->GetLodGroupAsset(), nullptr);
+    lod->GetLodGroupAsset()->BlockUntilLoaded();
+    ASSERT_TRUE(lod->IsLodGroupLoaded());
+
+    bridge.SetWorld(world.Get());
+    bridge.EnableGeometrySnapshots(true);
+    const auto first = Sync();
+    EXPECT_EQ(Commands<CreateRenderEntity>(first).size(), 2u);
+    const auto snapshot = bridge.GeometrySnapshot();
+    ASSERT_NE(snapshot, nullptr);
+    EXPECT_EQ(snapshot->instances.size(), 2u);
+
+    const std::array<Uuid, 1> selected{actor->GetUuid()};
+    EXPECT_EQ(bridge.Entities(selected, true).size(), 2u);
+
+    // Removing one component records its exact {actor, component} key without evicting the surviving component.
+    actor->RemoveComponent<LodGroupComponent>();
+    (void)Sync();
+    const auto afterRemove = bridge.GeometrySnapshot();
+    ASSERT_NE(afterRemove, nullptr);
+    EXPECT_EQ(afterRemove->instances.size(), 1u);
+    ASSERT_EQ(afterRemove->removed.size(), 1u);
+    EXPECT_EQ(afterRemove->removed[0].actor, actor->GetUuid());
+    EXPECT_EQ(afterRemove->removed[0].component, TypeInfo<LodGroupComponent>::RegisteredId());
+    EXPECT_EQ(bridge.Entities(selected, true).size(), 1u);
+
+    EXPECT_TRUE(manager->ResetRuntimeState());
+    std::filesystem::remove_all(root, fsError);
 }

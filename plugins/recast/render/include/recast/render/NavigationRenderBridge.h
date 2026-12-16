@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include <aurora/adaptor/renderer/RenderSceneBridge.h>
+#include <aurora/adaptor/renderer/ISceneResourceSource.h>
 #include <navigation/NaviDebugGeometry.h>
 
 namespace sky::ai {
@@ -12,6 +12,12 @@ namespace sky::ai {
     // The host supplies a collision-free entity slot and owns packet submission/retirement.
     class NavigationRenderBridge {
     public:
+        void SetTint(const Vector4 &color);
+        const Vector4 &GetTint() const
+        {
+            return tint;
+        }
+
         bool               Append(aurora::FramePacket          &packet,
                                   aurora::RenderEntityRef       entity,
                                   aurora::RendererInfo          info,
@@ -33,10 +39,12 @@ namespace sky::ai {
         aurora::RenderResourceKey              mesh, material;
         std::vector<aurora::RenderResourceKey> materialDependencies;
         Uuid                                   materialAsset;
+        Vector4                                tint{0.1f, 0.85f, 0.25f, 0.6f};
+        bool                                   tintDirty        = false;
         uint64_t                               resourceRevision = 0;
         uint64_t                               deviceEpoch = 0, geometryHash = 0, revision = 0;
         uint32_t                               generation = 1;
-        bool                                   created = false, retiring = false;
+        bool                                   created = false, retiring = false, meshUploadPending = false;
         std::string                            error;
     };
 

@@ -8,7 +8,9 @@
 #include <core/environment/Singleton.h>
 #include <core/template/ReferenceObject.h>
 #include <atomic>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 namespace sky {
@@ -22,6 +24,7 @@ namespace sky {
         ~Task() override = default;
 
         void StartAsync();
+        void Wait() const;
 
         bool IsWorking() const;
         void ResetTask();
@@ -33,9 +36,15 @@ namespace sky {
         virtual void PrepareWork() {}
         virtual void OnComplete(bool result) {}
 
-        std::atomic_bool        isDone{false};
-        TaskNodePtr             handle;
-        std::vector<TaskHandle> dependencies;
+        struct WaitState {
+            std::atomic_bool        done{false};
+            std::mutex              mutex;
+            std::condition_variable cv;
+        };
+
+        std::shared_ptr<WaitState> waitState;
+        TaskNodePtr                handle;
+        std::vector<TaskHandle>    dependencies;
     };
 
     class TaskExecutor : public Singleton<TaskExecutor> {

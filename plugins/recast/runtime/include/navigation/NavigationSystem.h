@@ -8,6 +8,7 @@
 #include <recast/NavigationSubSystemConfig.h>
 
 #include <algorithm>
+#include <memory>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -22,6 +23,7 @@ namespace sky::ai {
             return naviMesh;
         }
         void OnNavMeshChanged() override;
+        void OnNavMeshTilesChanged() override;
         bool SetupStreaming(const NaviMeshData &data) override;
         void SetStreamingEnabled(bool enable) override
         {
@@ -48,6 +50,8 @@ namespace sky::ai {
             return geometryProviders;
         }
         NaviPathQueryTaskPtr RequestPath(const Vector3 &start, const Vector3 &end, const NaviQueryFilterPtr &filter) override;
+        NaviPathQueryTaskPtr
+        RequestPath(const Vector3 &start, const Vector3 &end, const NaviQueryFilterPtr &filter, const NaviPathQueryParam &param) override;
         void                 CancelPath(const NaviPathQueryTaskPtr &task) override;
         void                 SetQueryBudget(uint32_t count) override
         {
@@ -58,12 +62,30 @@ namespace sky::ai {
             return static_cast<uint32_t>(std::ranges::count_if(activeQueries, [](const auto &task) { return !task->IsFinished(); }));
         }
 
+        NaviModifierId                  AddModifierVolume(const NaviModifierVolume &volume) override;
+        bool                            UpdateModifierVolume(NaviModifierId id, const NaviModifierVolume &volume) override;
+        void                            RemoveModifierVolume(NaviModifierId id) override;
+        std::vector<NaviModifierVolume> GetModifierVolumes() const override;
+
+        NaviOffMeshLinkId            AddOffMeshLink(const NaviOffMeshLink &link) override;
+        bool                         UpdateOffMeshLink(NaviOffMeshLinkId id, const NaviOffMeshLink &link) override;
+        void                         RemoveOffMeshLink(NaviOffMeshLinkId id) override;
+        std::vector<NaviOffMeshLink> GetOffMeshLinks() const override;
+
+        INavCrowd       *GetCrowd() override;
+        const INavCrowd *GetCrowd() const override;
+
+        NaviMeshStats GetStats() const override;
+
     private:
         void   OnAttachToWorld(World &world) override;
         void   OnDetachFromWorld(World &world) override;
+        void   OnWorldReset(World &world) override;
         void   Tick(float time) override;
         void   CancelQueries();
         void   UpdateStreaming();
+        void   SyncOffMeshLinksToMesh();
+        void   EnsureCrowd();
         double TileDistanceSquared(uint64_t key) const;
         struct TileRetry {
             uint32_t failures       = 0;
@@ -73,9 +95,12 @@ namespace sky::ai {
         void RetryTile(uint64_t key, TileRetry &retry, bool needsRemoval);
 
         CounterPtr<NaviMesh>                                           naviMesh;
+        std::unique_ptr<INavCrowd>                                     crowd;
         NaviAgentConfig                                                agent;
         NaviMeshResolution                                             resolution;
-        uint32_t                                                       maxTiles = 256;
+        AABB                                                           buildBounds            = {{-50.f, -50.f, -50.f}, {50.f, 50.f, 50.f}};
+        float                                                          maxSimplificationError = NaviDefaults::MAX_SIMPLIFICATION_ERROR;
+        uint32_t                                                       maxTiles               = NaviDefaults::MAX_TILES;
         NaviMeshBuildParams                                            buildParams;
         bool                                                           hasParams        = false;
         bool                                                           streamingEnabled = false;
@@ -83,11 +108,16 @@ namespace sky::ai {
         std::unordered_set<uint64_t>                                   loadedTiles;
         std::unordered_map<uint64_t, TileRetry>                        tileRetries;
         Vector3                                                        focus;
-        float                                                          loadRadius        = 64.f;
-        float                                                          unloadRadius      = 96.f;
-        uint32_t                                                       loadBudgetPerTick = 4;
+        float                                                          loadRadius        = NaviDefaults::STREAMING_LOAD_RADIUS;
+        float                                                          unloadRadius      = NaviDefaults::STREAMING_UNLOAD_RADIUS;
+        uint32_t                                                       loadBudgetPerTick = NaviDefaults::STREAMING_LOAD_BUDGET;
         std::vector<NaviPathQueryTaskPtr>                              activeQueries;
-        uint32_t                                                       queryBudget = 4;
+        uint32_t                                                       queryBudget = NaviDefaults::QUERY_BUDGET;
         std::vector<INaviGeometryProvider *>                           geometryProviders;
+        NaviModifierId                                                 nextModifierId = 1;
+        std::unordered_map<NaviModifierId, NaviModifierVolume>         modifierVolumes;
+        NaviOffMeshLinkId                                              nextOffMeshLinkId = 1;
+        std::vector<NaviOffMeshLink>                                   assetOffMeshLinks;
+        std::unordered_map<NaviOffMeshLinkId, NaviOffMeshLink>         offMeshLinks;
     };
 } // namespace sky::ai

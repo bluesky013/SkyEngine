@@ -6,6 +6,7 @@
 
 #include <aurora/pipeline/SceneTsaaConstants.h>
 #include <aurora/renderer/RendererTypes.h>
+#include <cmath>
 #include <core/math/Vector2.h>
 #include <optional>
 
@@ -26,6 +27,13 @@ namespace sky::aurora {
     };
 
     struct SceneTsaaSettings {
+        static constexpr float MIN_HISTORY_WEIGHT = 0.f;
+        static constexpr float MAX_HISTORY_WEIGHT = .97f;
+        static constexpr float MIN_VARIANCE_GAMMA = .5f;
+        static constexpr float MAX_VARIANCE_GAMMA = 2.f;
+        static constexpr float MIN_SHARPEN        = 0.f;
+        static constexpr float MAX_SHARPEN        = 1.f;
+
         SceneTsaaMode  mode          = SceneTsaaMode::NONE;
         float          historyWeight = .9f;
         float          varianceGamma = 1.f;
@@ -33,11 +41,48 @@ namespace sky::aurora {
         SceneTsaaDebug debug         = SceneTsaaDebug::COMPOSITE;
         bool           statistics    = false;
 
-        bool          SetMode(SceneTsaaMode);
-        bool          SetHistoryWeight(float);
-        bool          SetVarianceGamma(float);
-        bool          SetSharpen(float);
-        bool          SetDebug(SceneTsaaDebug);
+        bool IsValid() const noexcept
+        {
+            return mode < SceneTsaaMode::END && debug < SceneTsaaDebug::END && std::isfinite(historyWeight) &&
+                   historyWeight >= MIN_HISTORY_WEIGHT && historyWeight <= MAX_HISTORY_WEIGHT && std::isfinite(varianceGamma) &&
+                   varianceGamma >= MIN_VARIANCE_GAMMA && varianceGamma <= MAX_VARIANCE_GAMMA && std::isfinite(sharpen) &&
+                   sharpen >= MIN_SHARPEN && sharpen <= MAX_SHARPEN;
+        }
+        bool SetMode(SceneTsaaMode value)
+        {
+            if (value >= SceneTsaaMode::END)
+                return false;
+            mode = value;
+            return true;
+        }
+        bool SetHistoryWeight(float value)
+        {
+            if (!std::isfinite(value) || value < MIN_HISTORY_WEIGHT || value > MAX_HISTORY_WEIGHT)
+                return false;
+            historyWeight = value;
+            return true;
+        }
+        bool SetVarianceGamma(float value)
+        {
+            if (!std::isfinite(value) || value < MIN_VARIANCE_GAMMA || value > MAX_VARIANCE_GAMMA)
+                return false;
+            varianceGamma = value;
+            return true;
+        }
+        bool SetSharpen(float value)
+        {
+            if (!std::isfinite(value) || value < MIN_SHARPEN || value > MAX_SHARPEN)
+                return false;
+            sharpen = value;
+            return true;
+        }
+        bool SetDebug(SceneTsaaDebug value)
+        {
+            if (value >= SceneTsaaDebug::END)
+                return false;
+            debug = value;
+            return true;
+        }
         SceneTsaaMode GetMode() const
         {
             return mode;

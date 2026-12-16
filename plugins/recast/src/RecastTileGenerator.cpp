@@ -46,13 +46,6 @@ namespace sky::ai {
         rcFreeCompactHeightfield(compactHF);
     }
 
-    RecastTileCacheContext::~RecastTileCacheContext()
-    {
-        dtFreeTileCacheLayer(allocator, cacheLayer);
-        dtFreeTileCacheContourSet(allocator, contourSet);
-        dtFreeTileCachePolyMesh(allocator, polyMesh);
-    }
-
     RecastTileGenerator::RecastTileGenerator(const rcConfig &cfg, const RecastTileBuildParam &param) : config(cfg), buildParam(param)
     {
         const float tcs = static_cast<float>(cfg.tileSize) * cfg.cs;
@@ -74,9 +67,11 @@ namespace sky::ai {
         config.bmax[2] += static_cast<float>(cfg.borderSize) * cfg.cs;
     }
 
-    void RecastTileGenerator::Setup(const std::shared_ptr<NaviOctree> &inOctree)
+    void RecastTileGenerator::Setup(const std::shared_ptr<NaviOctree>                         &inOctree,
+                                    const std::shared_ptr<const std::vector<NaviModifierVolume>> &modifiers)
     {
-        octree = inOctree;
+        octree          = inOctree;
+        modifierVolumes = modifiers;
     }
 
     bool RecastTileGenerator::DoWork()
@@ -118,11 +113,40 @@ namespace sky::ai {
             return false;
         }
 
+        ApplyModifierVolumes(context, rasterizeContext);
+
         if (!BuildLayers(context, rasterizeContext)) {
             return false;
         }
 
         return BuildTileCache(context, rasterizeContext);
+    }
+
+    void RecastTileGenerator::ApplyModifierVolumes(RecastTileBuildContext &buildCtx, RecastRasterizeContext &rasterizeContext) const
+    {
+        if (!modifierVolumes || modifierVolumes->empty() || rasterizeContext.compactHF == nullptr) {
+            return;
+        }
+        for (const auto &volume : *modifierVolumes) {
+            if (!IsValidNaviArea(volume.area) || !std::isfinite(volume.bounds.min.x) || !std::isfinite(volume.bounds.min.y) ||
+                !std::isfinite(volume.bounds.min.z) || !std::isfinite(volume.bounds.max.x) || !std::isfinite(volume.bounds.max.y) ||
+                !std::isfinite(volume.bounds.max.z) || volume.bounds.min.x > volume.bounds.max.x ||
+                volume.bounds.min.y > volume.bounds.max.y || volume.bounds.min.z > volume.bounds.max.z) {
+                continue;
+            }
+            if (volume.bounds.max.x < config.bmin[0] || volume.bounds.min.x > config.bmax[0] ||
+                volume.bounds.max.y < config.bmin[1] || volume.bounds.min.y > config.bmax[1] ||
+                volume.bounds.max.z < config.bmin[2] || volume.bounds.min.z > config.bmax[2]) {
+                continue;
+            }
+            uint8_t rcArea = RC_WALKABLE_AREA;
+            if (volume.area == NaviAreaType::Blocked) {
+                rcArea = RC_NULL_AREA;
+            } else if (volume.area != NaviAreaType::Ground) {
+                rcArea = static_cast<uint8_t>(volume.area);
+            }
+            rcMarkBoxArea(&buildCtx, volume.bounds.min.v, volume.bounds.max.v, rcArea, *rasterizeContext.compactHF);
+        }
     }
 
     bool RecastTileGenerator::RasterizeTriangles(RecastTileBuildContext &buildCtx, RecastRasterizeContext &rasterizeContext)
@@ -261,7 +285,7 @@ namespace sky::ai {
     bool RecastTileGenerator::ErodeWalkableArea(RecastTileBuildContext &buildCtx, RecastRasterizeContext &rasterizeContext) const
     {
         if (!rcErodeWalkableArea(&buildCtx, config.walkableRadius, *rasterizeContext.compactHF)) {
-            return false; // NOLINT
+            return false;
         }
 
         return true;

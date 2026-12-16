@@ -31,9 +31,32 @@ namespace sky::ai {
         coordinator.Setup(terrain, params, world);
     }
 
-    void TerrainNavigationBridge::Shutdown()
+    void TerrainNavigationBridge::SetupBorrowed(World *world, terrain::ITerrainSystem *terrain, const NaviMeshBuildParams &params)
     {
-        if (navSystem != nullptr && provider != nullptr) {
+        Shutdown();
+        if (world == nullptr || terrain == nullptr) {
+            return;
+        }
+
+        navSystem = static_cast<INavigationSystem *>(world->GetSubSystem(Name(INavigationSystem::NAME.data())));
+        if (navSystem == nullptr) {
+            return;
+        }
+
+        provider = std::make_unique<TerrainGeometryProvider>(terrain);
+        navSystem->AddGeometryProvider(provider.get());
+
+        coordinator.SetupBorrowed(terrain, params, world);
+    }
+
+    void TerrainNavigationBridge::UpdateBuildParams(const NaviMeshBuildParams &params)
+    {
+        coordinator.UpdateBuildParams(params);
+    }
+
+    void TerrainNavigationBridge::Shutdown(bool navAlive)
+    {
+        if (navAlive && navSystem != nullptr && provider != nullptr) {
             navSystem->RemoveGeometryProvider(provider.get());
         }
         coordinator.Shutdown();

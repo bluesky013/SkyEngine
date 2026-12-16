@@ -161,39 +161,72 @@ namespace sky::editor {
 
     bool EditorActionRegistry::IsCurrent(const EditorActionSnapshot &snapshot) const
     {
-        if (snapshot.generation == 0 || snapshot.activeScope != EditorScopeStack::Get()->Active()) {
+        if (snapshot.generation == 0) {
             return false;
         }
-        const auto it = actions.find(ActionKey(ScopeOf(snapshot.action), snapshot.action.id));
+        const std::string active = EditorScopeStack::Get()->Active();
+        if (snapshot.activeScope != active) {
+            return false;
+        }
+        const std::string scope = ScopeOf(snapshot.action);
+        const auto        it    = actions.find(ActionKey(scope, snapshot.action.id));
         if (it == actions.end() || it->second.generation != snapshot.generation) {
             return false;
         }
-        // Preserve Find's existing global fallback, while rejecting chrome from another scope.
-        const auto *resolved = Find(snapshot.action.id);
-        return resolved != nullptr && ScopeOf(*resolved) == ScopeOf(snapshot.action);
+        if (scope == active) {
+            return true;
+        }
+        if (scope != EditorScopeStack::GlobalScope()) {
+            return false;
+        }
+        // Preserve Find's existing global fallback while rejecting shadowed global entries.
+        return actions.find(ActionKey(active, snapshot.action.id)) == actions.end();
     }
 
     EditorActionState EditorActionRegistry::ResolveState(const EditorActionSnapshot &snapshot) const
     {
-        const EditorActionSnapshot current = snapshot;
-        const auto                 stale   = []() { return EditorActionState{false, false, false, false}; };
-        if (!IsCurrent(current)) {
+        const auto stale = []() { return EditorActionState{false, false, false, false}; };
+        if (!IsCurrent(snapshot)) {
             return stale();
+        }
+        const bool hasCallbacks =
+            static_cast<bool>(snapshot.action.visible) || static_cast<bool>(snapshot.action.enabled) ||
+            (snapshot.action.checkable && static_cast<bool>(snapshot.action.checked));
+        if (!hasCallbacks) {
+            return EditorActionState{true, true, snapshot.action.checkable, false};
         }
         // Copy before calling user code: it may remove or replace the registration (or its owner).
-        const EditorAction &action = current.action;
-        EditorActionState   state;
+        const EditorActionSnapshot current    = snapshot;
+        const EditorAction        &action     = current.action;
+        const uint64_t             revBefore  = revision;
+        const auto                 stillValid = [&]() {
+            return (revision == revBefore && current.activeScope == EditorScopeStack::Get()->Active()) || IsCurrent(current);
+        };
+        EditorActionState state;
         state.checkable = action.checkable;
-        state.visible   = !action.visible || action.visible();
-        if (!IsCurrent(current) || !state.visible) {
-            return stale();
+        if (action.visible) {
+            state.visible = action.visible();
+            if (!stillValid() || !state.visible) {
+                return stale();
+            }
+        } else {
+            state.visible = true;
         }
-        state.enabled = !action.enabled || action.enabled();
-        if (!IsCurrent(current)) {
-            return stale();
+        if (action.enabled) {
+            state.enabled = action.enabled();
+            if (!stillValid()) {
+                return stale();
+            }
+        } else {
+            state.enabled = true;
         }
-        state.checked = state.checkable && action.checked && action.checked();
-        return IsCurrent(current) ? state : stale();
+        if (state.checkable && action.checked) {
+            state.checked = action.checked();
+            if (!stillValid()) {
+                return stale();
+            }
+        }
+        return state;
     }
 
     bool EditorActionRegistry::Invoke(const EditorActionSnapshot &snapshot, const std::function<void()> &dispatcher) const

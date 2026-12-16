@@ -5,6 +5,7 @@
 #include <aurora/pipeline/SceneMaterialContract.h>
 
 #include "MaterialBlock.h"
+#include "SceneBatch.h"
 #include "SkinningBatch.h"
 #include <algorithm>
 #include <aurora/renderer/RenderRasterData.h>
@@ -77,6 +78,27 @@ namespace sky::aurora {
             return RendererError{RendererErrorCode::INVALID_ARGUMENT, "GI metalness must be finite"};
         const float diffuse = 1 - std::clamp(surface.y, 0.f, 1.f);
         return Vector3{std::clamp(tint.x, 0.f, 1.f) * diffuse, std::clamp(tint.y, 0.f, 1.f) * diffuse, std::clamp(tint.z, 0.f, 1.f) * diffuse};
+    }
+
+    void PromoteSceneDynamicUniformBindings(std::string_view tag, RenderTechniqueData &program)
+    {
+        if (tag != "opaque" && tag != "shadow" && tag != "motion")
+            return;
+        constexpr auto kMaterial = shared::MaterialBlockBindings::gMaterial;
+        constexpr auto kBatch    = shared::SceneBatchBindings::gSceneBatch;
+        for (auto &res : program.reflection.resources) {
+            const bool isMaterial = res.set == kMaterial.set && res.binding == kMaterial.binding;
+            const bool isBatch    = res.set == kBatch.set && res.binding == kBatch.binding;
+            if (res.type == ShaderResourceType::UNIFORM_BUFFER && res.count == 1 && !res.descriptorArray && (isMaterial || isBatch)) {
+                const auto existing = std::ranges::find_if(
+                    program.bindingPolicies, [&](const auto &p) { return p.set == res.set && p.binding == res.binding; });
+                if (existing != program.bindingPolicies.end() && existing->type != ShaderResourceType::UNIFORM_BUFFER_DYNAMIC)
+                    continue;
+                res.type = ShaderResourceType::UNIFORM_BUFFER_DYNAMIC;
+                if (existing == program.bindingPolicies.end())
+                    program.bindingPolicies.push_back({res.set, res.binding, ShaderResourceType::UNIFORM_BUFFER_DYNAMIC});
+            }
+        }
     }
 
     uint32_t GetSceneMaterialResourceSet()

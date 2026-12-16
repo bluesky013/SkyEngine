@@ -2,7 +2,7 @@
 title: "Weather System Design"
 description: "Current Weather subsystem ownership, simulation, World integration, authoring and acceptance boundaries."
 module: "weather"
-updated: "2026-11-15"
+updated: "2026-12-13"
 ---
 
 ## Scope and current status
@@ -34,16 +34,17 @@ are in the [verification record](../../openspec/changes/complete-weather-initial
 |---|---|
 | `core` / `Weather.Interface` | Values, interfaces, validation, sampling and pure environment/celestial/precipitation evaluation; depends only on Core |
 | `core` / `Weather` | Concrete `WeatherSession` implementation; depends on `Weather.Interface`; its host headers have a separate include root |
-| `assets` / `Weather.Assets.Static`, `Weather.Metadata` | Versioned preset/checkpoint codecs and shared metadata; depends on `Weather.Interface` and Framework |
-| `adaptor` / `Weather.Adaptor.Static`, `Weather.World` | World subsystem, configuration and session discovery; public dependencies are `Weather.Interface` and Framework; the concrete Weather dependency is private |
+| `assets` / `Weather.Assets.Static`, `Weather.Metadata` | Versioned preset/checkpoint codecs (v1/v2), `WeatherPresetAsset` (`ASSET_TYPE = "WeatherPreset"`), `.wpreset` JSON source parser/writer and shared metadata; depends on `Weather.Interface` and Framework |
+| `builder` / `Weather.Builder.Static`, `Weather.Builder` | Offline `.wpreset` -> `WeatherPresetAsset` cook builder (`SKY_DEVELOP`); depends only on `Weather.Interface`, `Weather.Assets.Static` and Framework (no World/Runtime/Render/Editor dependency) |
+| `adaptor` / `Weather.Adaptor.Static`, `Weather.World` | World subsystem, `WeatherVolumeComponent`, configuration and session discovery; public dependencies are `Weather.Interface` and Framework; concrete `Weather` and `Weather.Assets.Static` dependencies are private |
 | `render` / `Weather.Render.Static` | Weather scene extension, background and medium composition; consumes frozen values through `Weather.Interface` and Aurora Core |
-| `adaptor/render` / `Weather.RenderAdaptor.Static`, `Weather.Render` | Components, World extraction, celestial overrides and scene-extension registration; depends on Weather rendering, Framework and Aurora adaptor contracts |
-| `adaptor/particle` / `Weather.Particle.Static`, `Weather.Particle` | Precipitation component and implementation of Particle-owned input contracts; depends on Weather values, Particle and Framework |
+| `adaptor/render` / `Weather.RenderAdaptor.Static`, `Weather.Render` | Components, per-viewport World extraction at `cameraPosition`, celestial overrides and scene-extension registration; depends on Weather rendering, Framework and Aurora adaptor contracts |
+| `adaptor/particle` / `Weather.Particle.Static`, `Weather.Particle` | Precipitation component and per-position implementation of Particle-owned input contracts; depends on Weather values, Particle and Framework |
+| `editor` / `Weather.Editor.Static`, `Weather.Editor` | Reflected `.wpreset` asset editor (`IAssetViewProvider` + `IAssetViewDataProvider`) and non-destructive `"weather.preview"` dockable panel (`EditorPanelProviderRegistry` + `ReflectedFormView`); depends on `Weather.Interface`, `Weather.Assets.Static`, Framework and Sandbox editor framework (`EditorCore`/`EditorUi`/`EditorWidgets`); never depended on by core/adaptor/render/builder |
 | Existing Aurora Core / Pipeline | Generic medium and lighting contracts, LUT/probe generation, scene stages, render resources, material lighting and display conversion |
 
 `SKY_BUILD_WEATHER` controls engine integration; the pure CPU targets remain available without it.
-Particle integration additionally requires `SKY_BUILD_PARTICLE`. No dedicated Weather editor or
-builder target exists: authoring uses the existing reflected editor and asset infrastructure.
+Particle integration additionally requires `SKY_BUILD_PARTICLE`. Offline preset cooking (`Weather.Builder`) is gated by `SKY_DEVELOP`, and editor tooling (`Weather.Editor`) is gated by `SKY_BUILD_WEATHER AND SKY_DEVELOP AND SKY_BUILD_SANDBOX`.
 Each production source has one compilation owner; tests and module entry points link that owner.
 
 The adaptor is under `engine/weather/adaptor` because it belongs to the Weather subsystem and
@@ -80,10 +81,7 @@ restart likewise do not reset authoritative World weather.
 | `rainRate`, `snowRate` | Water-equivalent mass flux in kg/m²/s |
 | `extinction` | Optical extinction in 1/m |
 
-The current field is spatially uniform. `Sample` and `SampleBatch` accept finite local-world
-positions in metres and return this global state; their existence does not imply implemented
-regional volumes, streaming cells or spatial blending. Invalid input returns an explicit error
-without partially replacing a valid batch result.
+The global weather state combines the base Hermite transition with named priority-ordered override layers (`SET_LAYER` / `CLEAR_LAYER`, sorted by `(priority ASC, id ASC)` and persisted in Checkpoint v2 with backward-compatible v1 loading). Spatial weather volumes (`WeatherVolume` Box/Sphere with world-to-local transform, `blendDistance`, `priority`, `weight`, and optional cooked `WeatherPresetAsset` reference via `WeatherVolumeComponent`) are published on `WeatherSystem::PreTick` and evaluated by `WeatherSnapshot::Sample` / `SampleBatch` in deterministic `(priority ASC, id ASC)` order. `WeatherParticleInputs` samples per emitter/camera position, and `EnvironmentRenderSource` evaluates each viewport at `SceneExtensionSourceView::cameraPosition`. Invalid input returns an explicit error without partially replacing a valid batch result.
 
 `IWeatherSession` exposes command admission, snapshot acquisition, completions, diagnostics and
 checkpoint save/restore. `WeatherSnapshot` owns its values and can outlive publication, World
@@ -232,11 +230,10 @@ outside the current implementation.
 
 | Priority | Remaining work and acceptance |
 |---|---|
-| Current acceptance | 73/73 initial-release tasks complete. Prior desktop authoring, persistence, project delivery and numeric-control acceptance remains recorded. Shared contracts and renderer quality validation passes 307 C++/native and 72 Python cases plus real Vulkan/DX12 cook/staging. Commit/archive explicitly deferred |
+| Current acceptance | Initial release 80/80 tasks complete; gameplay & authoring expansion adds `WeatherPresetAsset` + `Weather.Builder`, layered weather overrides + spatial `WeatherVolumeComponent`, `Weather.Editor` (`.wpreset` editor + live `"weather.preview"` panel), host presentation clock + runtime retirement drain, and `SkyUsd` round-trip coverage |
 | Current rendering work | LUT/DFG reuse is confirmed in steady GPU frames. Prioritize reconstruction/fallback diagnostics for expensive cloud crossings, then sky-probe reuse; keep physical error bounds and renderer-owned lifetimes |
 | Current integration limits | Clean third-party bootstrap and unsupported-platform validation remain separate from the existing Windows native/editor evidence |
-| Host presentation clock | Aurora and editor packet creation currently leave `timeSeconds` at zero; authored cloud motion without a Weather simulation clock needs an explicit monotonic host clock and integration coverage |
-| Later extensions | Weather preset UUID/product loading, regional fields/volumes, networking, automatic shelter, persistent wetness/snow and thunder |
+| Later extensions | Networking, automatic shelter, persistent wetness/snow, thunder/lightning and multi-layer Worley clouds |
 
 Render-specific limits and the optimization sequence are maintained only in the
 [Aurora design](../aurora/environment-rendering-design.md#performance-and-acceptance).

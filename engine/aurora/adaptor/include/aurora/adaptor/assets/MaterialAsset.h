@@ -28,10 +28,10 @@ namespace sky::aurora {
 
         inline void SaveStencilState(BinaryOutputArchive &ar, const StencilState &s)
         {
-            ar.SaveValue(static_cast<uint32_t>(s.failOp));
-            ar.SaveValue(static_cast<uint32_t>(s.passOp));
-            ar.SaveValue(static_cast<uint32_t>(s.depthFailOp));
-            ar.SaveValue(static_cast<uint32_t>(s.compareOp));
+            ar.SaveEnumU32(s.failOp);
+            ar.SaveEnumU32(s.passOp);
+            ar.SaveEnumU32(s.depthFailOp);
+            ar.SaveEnumU32(s.compareOp);
             ar.SaveValue(s.compareMask);
             ar.SaveValue(s.writeMask);
             ar.SaveValue(s.reference);
@@ -39,79 +39,53 @@ namespace sky::aurora {
 
         inline void LoadStencilState(BinaryInputArchive &ar, StencilState &s)
         {
-            uint32_t failOp      = 0;
-            uint32_t passOp      = 0;
-            uint32_t depthFailOp = 0;
-            uint32_t compareOp   = 0;
-            ar.LoadValue(failOp);
-            ar.LoadValue(passOp);
-            ar.LoadValue(depthFailOp);
-            ar.LoadValue(compareOp);
-            if (!ar.IsValid() || failOp >= static_cast<uint32_t>(StencilOp::END) || passOp >= static_cast<uint32_t>(StencilOp::END) ||
-                depthFailOp >= static_cast<uint32_t>(StencilOp::END) || compareOp >= static_cast<uint32_t>(CompareOp::END)) {
-                ar.Invalidate();
-                return;
-            }
-            s.failOp      = static_cast<StencilOp>(failOp);
-            s.passOp      = static_cast<StencilOp>(passOp);
-            s.depthFailOp = static_cast<StencilOp>(depthFailOp);
-            s.compareOp   = static_cast<CompareOp>(compareOp);
-            ar.LoadValue(s.compareMask);
-            ar.LoadValue(s.writeMask);
-            ar.LoadValue(s.reference);
+            StencilState loaded{};
+            ar.LoadEnumU32(loaded.failOp);
+            ar.LoadEnumU32(loaded.passOp);
+            ar.LoadEnumU32(loaded.depthFailOp);
+            ar.LoadEnumU32(loaded.compareOp);
+            ar.LoadValue(loaded.compareMask);
+            ar.LoadValue(loaded.writeMask);
+            ar.LoadValue(loaded.reference);
+            if (ar.IsValid())
+                s = loaded;
         }
 
         inline void SaveBlendState(BinaryOutputArchive &ar, const BlendState &s)
         {
             ar.SaveValue(s.blendEn);
             ar.SaveValue(s.writeMask);
-            ar.SaveValue(static_cast<uint32_t>(s.srcColor));
-            ar.SaveValue(static_cast<uint32_t>(s.dstColor));
-            ar.SaveValue(static_cast<uint32_t>(s.srcAlpha));
-            ar.SaveValue(static_cast<uint32_t>(s.dstAlpha));
-            ar.SaveValue(static_cast<uint32_t>(s.colorBlendOp));
-            ar.SaveValue(static_cast<uint32_t>(s.alphaBlendOp));
+            ar.SaveEnumU32(s.srcColor);
+            ar.SaveEnumU32(s.dstColor);
+            ar.SaveEnumU32(s.srcAlpha);
+            ar.SaveEnumU32(s.dstAlpha);
+            ar.SaveEnumU32(s.colorBlendOp);
+            ar.SaveEnumU32(s.alphaBlendOp);
         }
 
         inline void LoadBlendState(BinaryInputArchive &ar, BlendState &s)
         {
-            uint32_t srcColor     = 0;
-            uint32_t dstColor     = 0;
-            uint32_t srcAlpha     = 0;
-            uint32_t dstAlpha     = 0;
-            uint32_t colorBlendOp = 0;
-            uint32_t alphaBlendOp = 0;
-            ar.LoadValue(s.blendEn);
-            ar.LoadValue(s.writeMask);
-            ar.LoadValue(srcColor);
-            ar.LoadValue(dstColor);
-            ar.LoadValue(srcAlpha);
-            ar.LoadValue(dstAlpha);
-            ar.LoadValue(colorBlendOp);
-            ar.LoadValue(alphaBlendOp);
-            if (!ar.IsValid() || srcColor >= static_cast<uint32_t>(BlendFactor::END) || dstColor >= static_cast<uint32_t>(BlendFactor::END) ||
-                srcAlpha >= static_cast<uint32_t>(BlendFactor::END) || dstAlpha >= static_cast<uint32_t>(BlendFactor::END) ||
-                colorBlendOp >= static_cast<uint32_t>(BlendOp::END) || alphaBlendOp >= static_cast<uint32_t>(BlendOp::END)) {
-                ar.Invalidate();
-                return;
-            }
-            s.srcColor     = static_cast<BlendFactor>(srcColor);
-            s.dstColor     = static_cast<BlendFactor>(dstColor);
-            s.srcAlpha     = static_cast<BlendFactor>(srcAlpha);
-            s.dstAlpha     = static_cast<BlendFactor>(dstAlpha);
-            s.colorBlendOp = static_cast<BlendOp>(colorBlendOp);
-            s.alphaBlendOp = static_cast<BlendOp>(alphaBlendOp);
+            BlendState loaded{};
+            ar.LoadValue(loaded.blendEn);
+            ar.LoadValue(loaded.writeMask);
+            ar.LoadEnumU32(loaded.srcColor);
+            ar.LoadEnumU32(loaded.dstColor);
+            ar.LoadEnumU32(loaded.srcAlpha);
+            ar.LoadEnumU32(loaded.dstAlpha);
+            ar.LoadEnumU32(loaded.colorBlendOp);
+            ar.LoadEnumU32(loaded.alphaBlendOp);
+            if (ar.IsValid())
+                s = loaded;
         }
 
         inline void SaveRenderState(BinaryOutputArchive &ar, const MaterialRenderState &rs)
         {
-            // DepthStencil (field-wise: the structs carry padding / bools and
-            // must not be raw-copied).
+            // Field-wise: structs carry padding / bools and must not be raw-copied.
             ar.SaveValue(rs.depthStencil.depthTest);
             ar.SaveValue(rs.depthStencil.depthWrite);
             ar.SaveValue(rs.depthStencil.stencilTest);
             ar.SaveValue(rs.depthStencil.rsv);
-            ar.SaveValue(static_cast<uint32_t>(rs.depthStencil.compareOp));
+            ar.SaveEnumU32(rs.depthStencil.compareOp);
             ar.SaveValue(rs.depthStencil.minDepth);
             ar.SaveValue(rs.depthStencil.maxDepth);
             SaveStencilState(ar, rs.depthStencil.front);
@@ -127,8 +101,8 @@ namespace sky::aurora {
             ar.SaveValue(rs.rasterState.depthBiasSlopeFactor);
             ar.SaveValue(rs.rasterState.lineWidth);
             ar.SaveValue(rs.rasterState.cullMode);
-            ar.SaveValue(static_cast<uint32_t>(rs.rasterState.frontFace));
-            ar.SaveValue(static_cast<uint32_t>(rs.rasterState.polygonMode));
+            ar.SaveEnumU32(rs.rasterState.frontFace);
+            ar.SaveEnumU32(rs.rasterState.polygonMode);
 
             // Blend states (per color target)
             ar.SaveValue(static_cast<uint32_t>(rs.blendStates.size()));
@@ -141,48 +115,35 @@ namespace sky::aurora {
 
         inline void LoadRenderState(BinaryInputArchive &ar, MaterialRenderState &rs)
         {
-            uint32_t compareOp = 0;
-            ar.LoadValue(rs.depthStencil.depthTest);
-            ar.LoadValue(rs.depthStencil.depthWrite);
-            ar.LoadValue(rs.depthStencil.stencilTest);
-            ar.LoadValue(rs.depthStencil.rsv);
-            ar.LoadValue(compareOp);
-            if (!ar.IsValid() || compareOp >= static_cast<uint32_t>(CompareOp::END)) {
-                ar.Invalidate();
-                return;
-            }
-            rs.depthStencil.compareOp = static_cast<CompareOp>(compareOp);
-            ar.LoadValue(rs.depthStencil.minDepth);
-            ar.LoadValue(rs.depthStencil.maxDepth);
-            LoadStencilState(ar, rs.depthStencil.front);
-            LoadStencilState(ar, rs.depthStencil.back);
-            if (!ar.IsValid()) {
-                return;
-            }
+            MaterialRenderState loaded{};
+            ar.LoadValue(loaded.depthStencil.depthTest);
+            ar.LoadValue(loaded.depthStencil.depthWrite);
+            ar.LoadValue(loaded.depthStencil.stencilTest);
+            ar.LoadValue(loaded.depthStencil.rsv);
+            ar.LoadEnumU32(loaded.depthStencil.compareOp);
+            ar.LoadValue(loaded.depthStencil.minDepth);
+            ar.LoadValue(loaded.depthStencil.maxDepth);
+            LoadStencilState(ar, loaded.depthStencil.front);
+            LoadStencilState(ar, loaded.depthStencil.back);
 
-            ar.LoadValue(rs.rasterState.depthClampEnable);
-            ar.LoadValue(rs.rasterState.rasterizerDiscardEnable);
-            ar.LoadValue(rs.rasterState.depthBiasEnable);
-            ar.LoadValue(rs.rasterState.depthClipEnable);
-            ar.LoadValue(rs.rasterState.depthBiasConstantFactor);
-            ar.LoadValue(rs.rasterState.depthBiasClamp);
-            ar.LoadValue(rs.rasterState.depthBiasSlopeFactor);
-            ar.LoadValue(rs.rasterState.lineWidth);
+            ar.LoadValue(loaded.rasterState.depthClampEnable);
+            ar.LoadValue(loaded.rasterState.rasterizerDiscardEnable);
+            ar.LoadValue(loaded.rasterState.depthBiasEnable);
+            ar.LoadValue(loaded.rasterState.depthClipEnable);
+            ar.LoadValue(loaded.rasterState.depthBiasConstantFactor);
+            ar.LoadValue(loaded.rasterState.depthBiasClamp);
+            ar.LoadValue(loaded.rasterState.depthBiasSlopeFactor);
+            ar.LoadValue(loaded.rasterState.lineWidth);
             uint32_t cullModeBits = 0;
-            uint32_t frontFace    = 0;
-            uint32_t polygonMode  = 0;
             ar.LoadValue(cullModeBits);
-            ar.LoadValue(frontFace);
-            ar.LoadValue(polygonMode);
             constexpr uint32_t validCullMask = static_cast<uint32_t>(CullModeFlagBits::FRONT) | static_cast<uint32_t>(CullModeFlagBits::BACK);
-            if (!ar.IsValid() || (cullModeBits & ~validCullMask) != 0 || frontFace >= static_cast<uint32_t>(FrontFace::END) ||
-                polygonMode >= static_cast<uint32_t>(PolygonMode::END)) {
+            if ((cullModeBits & ~validCullMask) != 0) {
                 ar.Invalidate();
                 return;
             }
-            rs.rasterState.cullMode    = CullingModeFlags(cullModeBits);
-            rs.rasterState.frontFace   = static_cast<FrontFace>(frontFace);
-            rs.rasterState.polygonMode = static_cast<PolygonMode>(polygonMode);
+            loaded.rasterState.cullMode = CullingModeFlags(cullModeBits);
+            ar.LoadEnumU32(loaded.rasterState.frontFace);
+            ar.LoadEnumU32(loaded.rasterState.polygonMode);
 
             uint32_t blendCount = 0;
             ar.LoadValue(blendCount);
@@ -190,15 +151,15 @@ namespace sky::aurora {
                 ar.Invalidate();
                 return;
             }
-            rs.blendStates.resize(blendCount);
-            for (auto &blend : rs.blendStates) {
+            loaded.blendStates.resize(blendCount);
+            for (auto &blend : loaded.blendStates) {
                 LoadBlendState(ar, blend);
-                if (!ar.IsValid()) {
-                    return;
-                }
             }
 
-            ar.LoadValue(rs.alphaToCoverage);
+            ar.LoadValue(loaded.alphaToCoverage);
+            if (ar.IsValid()) {
+                rs = std::move(loaded);
+            }
         }
 
         // Typed property value (memory-lean: one alternative active). Textures use the Uuid
@@ -207,12 +168,12 @@ namespace sky::aurora {
 
         inline void SaveSampler(BinaryOutputArchive &ar, const Sampler::Descriptor &value)
         {
-            ar.SaveValue(static_cast<uint32_t>(value.magFilter));
-            ar.SaveValue(static_cast<uint32_t>(value.minFilter));
-            ar.SaveValue(static_cast<uint32_t>(value.mipmapMode));
-            ar.SaveValue(static_cast<uint32_t>(value.addressModeU));
-            ar.SaveValue(static_cast<uint32_t>(value.addressModeV));
-            ar.SaveValue(static_cast<uint32_t>(value.addressModeW));
+            ar.SaveEnumU32(value.magFilter);
+            ar.SaveEnumU32(value.minFilter);
+            ar.SaveEnumU32(value.mipmapMode);
+            ar.SaveEnumU32(value.addressModeU);
+            ar.SaveEnumU32(value.addressModeV);
+            ar.SaveEnumU32(value.addressModeW);
             ar.SaveValue(value.minLod);
             ar.SaveValue(value.maxLod);
             ar.SaveValue(value.maxAnisotropy);
@@ -220,29 +181,19 @@ namespace sky::aurora {
         }
         inline void LoadSampler(BinaryInputArchive &ar, Sampler::Descriptor &value)
         {
-            uint32_t mag = 0, min = 0, mip = 0, u = 0, v = 0, w = 0;
-            ar.LoadValue(mag);
-            ar.LoadValue(min);
-            ar.LoadValue(mip);
-            ar.LoadValue(u);
-            ar.LoadValue(v);
-            ar.LoadValue(w);
-            if (!ar.IsValid() || mag >= static_cast<uint32_t>(Filter::END) || min >= static_cast<uint32_t>(Filter::END) ||
-                mip >= static_cast<uint32_t>(MipFilter::END) || u >= static_cast<uint32_t>(WrapMode::END) ||
-                v >= static_cast<uint32_t>(WrapMode::END) || w >= static_cast<uint32_t>(WrapMode::END)) {
-                ar.Invalidate();
-                return;
-            }
-            value.magFilter    = static_cast<Filter>(mag);
-            value.minFilter    = static_cast<Filter>(min);
-            value.mipmapMode   = static_cast<MipFilter>(mip);
-            value.addressModeU = static_cast<WrapMode>(u);
-            value.addressModeV = static_cast<WrapMode>(v);
-            value.addressModeW = static_cast<WrapMode>(w);
-            ar.LoadValue(value.minLod);
-            ar.LoadValue(value.maxLod);
-            ar.LoadValue(value.maxAnisotropy);
-            ar.LoadValue(value.anisotropyEnable);
+            Sampler::Descriptor loaded{};
+            ar.LoadEnumU32(loaded.magFilter);
+            ar.LoadEnumU32(loaded.minFilter);
+            ar.LoadEnumU32(loaded.mipmapMode);
+            ar.LoadEnumU32(loaded.addressModeU);
+            ar.LoadEnumU32(loaded.addressModeV);
+            ar.LoadEnumU32(loaded.addressModeW);
+            ar.LoadValue(loaded.minLod);
+            ar.LoadValue(loaded.maxLod);
+            ar.LoadValue(loaded.maxAnisotropy);
+            ar.LoadValue(loaded.anisotropyEnable);
+            if (ar.IsValid())
+                value = loaded;
         }
 
         inline void SavePropertyValue(BinaryOutputArchive &ar, const MaterialPropertyValue &value)
@@ -299,10 +250,14 @@ namespace sky::aurora {
                 if (index == I) {
                     std::variant_alternative_t<I, V> alt{};
                     LoadOne(ar, alt);
-                    out = std::move(alt);
+                    if (ar.IsValid()) {
+                        out = std::move(alt);
+                    }
                     return;
                 }
                 LoadVariantByIndex<V, I + 1>(ar, index, out);
+            } else {
+                ar.Invalidate();
             }
         }
 
@@ -310,10 +265,6 @@ namespace sky::aurora {
         {
             uint32_t index = 0;
             ar.LoadValue(index);
-            if (!ar.IsValid() || index >= std::variant_size_v<MaterialPropertyValue>) {
-                ar.Invalidate();
-                return;
-            }
             LoadVariantByIndex(ar, index, value);
         }
 
@@ -338,7 +289,7 @@ namespace sky::aurora {
             for (const auto &entry : program.variant.entries) {
                 ar.SaveValue(std::string(entry.key.GetStr()));
                 ar.SaveValue(entry.value);
-                ar.SaveValue(static_cast<uint32_t>(entry.type));
+                ar.SaveEnumU32(entry.type);
             }
             detail::SaveRenderState(ar, renderState);
             ar.SaveValue(static_cast<uint32_t>(aliases.size()));
@@ -350,8 +301,9 @@ namespace sky::aurora {
 
         void Load(BinaryInputArchive &ar, bool legacy = false)
         {
-            ar.LoadValue(tag);
-            for (auto *ref : {&program.vertex, &program.fragment, &program.compute}) {
+            MaterialTechniqueData loaded;
+            ar.LoadValue(loaded.tag);
+            for (auto *ref : {&loaded.program.vertex, &loaded.program.fragment, &loaded.program.compute}) {
                 ar.LoadValue(ref->relativePath);
                 ar.LoadValue(ref->entry);
             }
@@ -362,40 +314,35 @@ namespace sky::aurora {
                 ar.Invalidate();
                 return;
             }
-            program.variant.entries.resize(count);
-            for (auto &entry : program.variant.entries) {
+            loaded.program.variant.entries.resize(count);
+            for (auto &entry : loaded.program.variant.entries) {
                 std::string name;
                 ar.LoadValue(name);
                 entry.key = Name(name.c_str());
                 ar.LoadValue(entry.value);
-                uint32_t type = 0;
                 if (!legacy)
-                    ar.LoadValue(type);
-                if (!ar.IsValid() || type >= static_cast<uint32_t>(ShaderVariantType::END) ||
-                    (type == static_cast<uint32_t>(ShaderVariantType::BOOL) && entry.value > 1)) {
+                    ar.LoadEnumU32(entry.type);
+                if (!ar.IsValid() || (entry.type == ShaderVariantType::BOOL && entry.value > 1)) {
                     ar.Invalidate();
                     return;
                 }
-                entry.type = static_cast<ShaderVariantType>(type);
             }
-            detail::LoadRenderState(ar, renderState);
-            if (!ar.IsValid()) {
+            detail::LoadRenderState(ar, loaded.renderState);
+            if (!ar.IsValid())
                 return;
-            }
             ar.LoadValue(count);
             const uint64_t aliasRemaining = ar.GetRemainingBytes();
             if (!ar.IsValid() || count > 1024 || count > aliasRemaining / (sizeof(uint32_t) * 2)) {
                 ar.Invalidate();
                 return;
             }
-            aliases.resize(count);
-            for (auto &alias : aliases) {
+            loaded.aliases.resize(count);
+            for (auto &alias : loaded.aliases) {
                 ar.LoadValue(alias.alias);
                 ar.LoadValue(alias.target);
-                if (!ar.IsValid()) {
-                    return;
-                }
             }
+            if (ar.IsValid())
+                *this = std::move(loaded);
         }
     };
 
@@ -407,21 +354,20 @@ namespace sky::aurora {
         void Save(BinaryOutputArchive &ar) const
         {
             ar.SaveValue(name);
-            ar.SaveValue(static_cast<uint32_t>(type));
+            ar.SaveEnumU32(type);
             detail::SavePropertyValue(ar, value);
         }
 
         void Load(BinaryInputArchive &ar)
         {
-            uint32_t typeValue = 0;
-            ar.LoadValue(name);
-            ar.LoadValue(typeValue);
-            if (!ar.IsValid() || typeValue >= static_cast<uint32_t>(MaterialPropertyType::END)) {
-                ar.Invalidate();
+            MaterialPropertyData loaded;
+            ar.LoadValue(loaded.name);
+            ar.LoadEnumU32(loaded.type);
+            if (!ar.IsValid())
                 return;
-            }
-            type = static_cast<MaterialPropertyType>(typeValue);
-            detail::LoadPropertyValue(ar, value);
+            detail::LoadPropertyValue(ar, loaded.value);
+            if (ar.IsValid())
+                *this = std::move(loaded);
         }
     };
 

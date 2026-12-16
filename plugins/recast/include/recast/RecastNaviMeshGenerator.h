@@ -7,8 +7,12 @@
 #include <DetourTileCache.h>
 #include <Recast.h>
 #include <navigation/NaviMeshGenerator.h>
+#include <navigation/NavigationOctree.h>
 #include <recast/RecastNaviMesh.h>
 #include <recast/RecastTileGenerator.h>
+
+#include <memory>
+#include <vector>
 
 namespace sky::ai {
 
@@ -18,6 +22,7 @@ namespace sky::ai {
         ~RecastNaviMeshGenerator() override = default;
 
         void Setup(const WorldPtr &world) override;
+        void SetupBorrowed(World *world) override;
 
         NaviMeshBuildParams GetBuildParams() const override;
         void                CollectTiles(NaviMeshData &out) const override;
@@ -31,6 +36,7 @@ namespace sky::ai {
         }
 
     private:
+        void SetupInternal();
         void SnapshotTiles(NaviMeshData &out) const;
         bool GatherGeometry(NaviOctree *octree);
         void PrepareTiles(std::vector<RecastTile> &tiles) const;
@@ -38,13 +44,16 @@ namespace sky::ai {
         bool DoWork() override;
         void PrepareWork() override;
 
-        WorldPtr                    world;
-        CounterPtr<NaviMesh>        navMesh;
-        std::shared_ptr<NaviOctree> buildOctree;
-        NaviMeshBuildParams         buildParams;
-        bool                        ready = false;
-        std::atomic_bool            succeeded{false};
-        std::string                 error;
+        WorldPtr                                              ownedWorld;
+        World                                                *world = nullptr;
+        CounterPtr<NaviMesh>                                  navMesh;
+        std::shared_ptr<NaviOctree>                           buildOctree;
+        std::shared_ptr<const std::vector<NaviModifierVolume>> modifierVolumes;
+        std::vector<NaviOffMeshLink>                          offMeshLinks;
+        NaviMeshBuildParams                                   buildParams;
+        bool                                                  ready = false;
+        std::atomic_bool                                      succeeded{false};
+        std::string                                           error;
 
         std::vector<RecastTile>                      pendingTiles;
         std::vector<CounterPtr<RecastTileGenerator>> tileGenerators;

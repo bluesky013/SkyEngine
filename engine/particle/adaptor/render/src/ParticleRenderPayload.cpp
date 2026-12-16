@@ -132,17 +132,20 @@ namespace sky::particle {
                 payload.resources.push_back(texture->resource);
             AppendBytes(payload.bytes,
                         EmitterHeader{static_cast<uint32_t>(emitter.blend), resourceIndex, static_cast<uint32_t>(emitter.instances.size())});
-            for (const auto &particle : emitter.instances)
-                AppendBytes(payload.bytes, PackParticleSpriteInstance(particle));
+            for (const auto &particle : emitter.instances) {
+                const auto packed = PackParticleSpriteInstance(particle);
+#if SKY_DEVELOP
+                std::array<float, 16> values{};
+                std::memcpy(values.data(), &packed, sizeof(values));
+                if (!std::all_of(values.begin(), values.end(), [](float value) { return std::isfinite(value); }))
+                    return aurora::RendererError{aurora::RendererErrorCode::INVALID_PACKET, "Invalid particle render payload"};
+#endif
+                AppendBytes(payload.bytes, packed);
+            }
             ++header.emitters;
         }
         std::memcpy(payload.bytes.data(), &header, sizeof(header));
-#if SKY_DEVELOP
-        constexpr bool validateValues = true;
-#else
-        constexpr bool validateValues = false;
-#endif
-        if (auto error = ValidateParticleRenderPayload(payload, validateValues))
+        if (auto error = ValidateParticleRenderPayload(payload, false))
             return *error;
         return payload;
     }

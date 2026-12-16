@@ -2,219 +2,444 @@
 // Created on 2026/11/10.
 //
 
+#include <core/hash/Fnv1a.h>
 #include <framework/serialization/PropertyCommon.h>
 #include <framework/serialization/SerializationContext.h>
+#include <framework/world/ComponentFactory.h>
 #include <weather/EnvironmentSettings.h>
 #include <weather/Precipitation.h>
 #include <weather/assets/WeatherArchive.h>
+#include <weather/assets/WeatherPresetAsset.h>
 
 #include <string>
 
 namespace sky::weather {
     void RegisterWeatherMetadata(SerializationContext *context)
     {
-        constexpr auto label = static_cast<uint32_t>(CommonPropertyKey::LABEL);
-        constexpr auto min   = static_cast<uint32_t>(CommonPropertyKey::RANGE_MIN);
-        constexpr auto max   = static_cast<uint32_t>(CommonPropertyKey::RANGE_MAX);
+        constexpr auto label      = static_cast<uint32_t>(CommonPropertyKey::LABEL);
+        constexpr auto tooltip    = static_cast<uint32_t>(CommonPropertyKey::TOOLTIP);
+        constexpr auto order      = static_cast<uint32_t>(CommonPropertyKey::ORDER);
+        constexpr auto min        = static_cast<uint32_t>(CommonPropertyKey::RANGE_MIN);
+        constexpr auto max        = static_cast<uint32_t>(CommonPropertyKey::RANGE_MAX);
+        constexpr auto step       = static_cast<uint32_t>(CommonPropertyKey::RANGE_STEP);
+        constexpr auto colorSpace = static_cast<uint32_t>(CommonPropertyKey::COLOR_SPACE);
+        constexpr auto persistDef = static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT);
+
         context->Register<PrecipitationSettings>("PrecipitationSettings")
             .Member<&PrecipitationSettings::snow>("snow")
             .Property(label, Any(std::string_view("Use Snow Rate")))
+            .Property(tooltip, Any(std::string_view("Drive precipitation from snowRate instead of rainRate")))
+            .Property(order, Any(0))
             .Member<&PrecipitationSettings::referenceRate>("referenceRate")
             .Property(label, Any(std::string_view("Reference Precipitation (kg/m2/s)")))
+            .Property(tooltip, Any(std::string_view("Water-equivalent flux corresponding to rateScale = 1.0")))
             .Property(min, Any(PrecipitationLimits::MIN_REFERENCE_RATE))
             .Property(max, Any(WeatherStateLimits::MAX_PRECIPITATION_RATE))
+            .Property(step, Any(0.0005f))
+            .Property(order, Any(1))
             .Member<&PrecipitationSettings::exposure>("exposure")
+            .Property(label, Any(std::string_view("Exposure")))
+            .Property(tooltip, Any(std::string_view("Authored local exposure scalar (0 = sheltered, 1 = open sky)")))
             .Property(min, Any(0.f))
             .Property(max, Any(1.f))
+            .Property(step, Any(0.05f))
+            .Property(order, Any(2))
             .Member<&PrecipitationSettings::windInfluence>("windInfluence")
+            .Property(label, Any(std::string_view("Wind Influence")))
             .Property(min, Any(0.f))
             .Property(max, Any(PrecipitationLimits::MAX_WIND_INFLUENCE))
-            .Member<&PrecipitationSettings::followPause>("followPause");
+            .Property(step, Any(0.1f))
+            .Property(order, Any(3))
+            .Member<&PrecipitationSettings::followPause>("followPause")
+            .Property(label, Any(std::string_view("Follow Weather Pause")))
+            .Property(order, Any(4));
+
         context->Register<SkySettings>("SkySettings")
             .Member<&SkySettings::horizon>("horizon")
+            .Property(label, Any(std::string_view("Horizon Color")))
+            .Property(colorSpace, Any(std::string_view("Linear")))
+            .Property(order, Any(0))
             .Member<&SkySettings::zenith>("zenith")
-            .Member<&SkySettings::ground>("ground");
+            .Property(label, Any(std::string_view("Zenith Color")))
+            .Property(colorSpace, Any(std::string_view("Linear")))
+            .Property(order, Any(1))
+            .Member<&SkySettings::ground>("ground")
+            .Property(label, Any(std::string_view("Ground Color")))
+            .Property(colorSpace, Any(std::string_view("Linear")))
+            .Property(order, Any(2));
+
         context->Register<HeightFogSettings>("HeightFogSettings")
             .Member<&HeightFogSettings::color>("color")
+            .Property(label, Any(std::string_view("Fog Color")))
+            .Property(colorSpace, Any(std::string_view("Linear")))
+            .Property(order, Any(0))
             .Member<&HeightFogSettings::extinction>("extinction")
             .Property(label, Any(std::string_view("Extinction (1/m)")))
             .Property(min, Any(0.f))
             .Property(max, Any(WeatherStateLimits::MAX_EXTINCTION))
+            .Property(step, Any(0.0001f))
+            .Property(order, Any(1))
             .Member<&HeightFogSettings::baseHeight>("baseHeight")
             .Property(label, Any(std::string_view("Base Height (m)")))
             .Property(min, Any(-EnvironmentLimits::MAX_ABSOLUTE_HEIGHT))
             .Property(max, Any(EnvironmentLimits::MAX_ABSOLUTE_HEIGHT))
+            .Property(step, Any(1.f))
+            .Property(order, Any(2))
             .Member<&HeightFogSettings::scaleHeight>("scaleHeight")
             .Property(label, Any(std::string_view("Scale Height (m)")))
             .Property(min, Any(EnvironmentLimits::MIN_FOG_SCALE_HEIGHT))
             .Property(max, Any(EnvironmentLimits::MAX_FOG_SCALE_HEIGHT))
+            .Property(step, Any(10.f))
+            .Property(order, Any(3))
             .Member<&HeightFogSettings::maxDistance>("maxDistance")
             .Property(label, Any(std::string_view("Maximum Distance (m)")))
             .Property(min, Any(EnvironmentLimits::MIN_FOG_DISTANCE))
             .Property(max, Any(EnvironmentLimits::MAX_FOG_DISTANCE))
+            .Property(step, Any(100.f))
+            .Property(order, Any(4))
             .Member<&HeightFogSettings::directionalExponent>("directionalExponent")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(4.f))
+            .Property(label, Any(std::string_view("Directional Exponent")))
+            .Property(persistDef, Any(4.f))
             .Property(min, Any(EnvironmentLimits::MIN_FOG_DIRECTIONAL_EXPONENT))
             .Property(max, Any(EnvironmentLimits::MAX_FOG_DIRECTIONAL_EXPONENT))
+            .Property(step, Any(0.5f))
+            .Property(order, Any(5))
             .Member<&HeightFogSettings::directionalStartDistance>("directionalStartDistance")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(100.f))
+            .Property(persistDef, Any(100.f))
             .Property(label, Any(std::string_view("Directional Inscattering Start (m)")))
             .Property(min, Any(0.f))
-            .Property(max, Any(EnvironmentLimits::MAX_FOG_DISTANCE));
+            .Property(max, Any(EnvironmentLimits::MAX_FOG_DISTANCE))
+            .Property(step, Any(10.f))
+            .Property(order, Any(6));
+
         context->Register<CloudLayerSettings>("CloudLayerSettings")
             .Member<&CloudLayerSettings::color>("color")
+            .Property(label, Any(std::string_view("Cloud Color")))
+            .Property(colorSpace, Any(std::string_view("Linear")))
+            .Property(order, Any(0))
             .Member<&CloudLayerSettings::coverage>("coverage")
+            .Property(label, Any(std::string_view("Coverage")))
             .Property(min, Any(0.f))
             .Property(max, Any(1.f))
+            .Property(step, Any(0.05f))
+            .Property(order, Any(1))
             .Member<&CloudLayerSettings::height>("height")
             .Property(label, Any(std::string_view("Layer Height (m)")))
+            .Property(step, Any(50.f))
+            .Property(order, Any(2))
             .Member<&CloudLayerSettings::scale>("scale")
+            .Property(label, Any(std::string_view("Noise Scale (m)")))
             .Property(min, Any(EnvironmentLimits::MIN_CLOUD_SCALE))
             .Property(max, Any(EnvironmentLimits::MAX_CLOUD_SCALE))
+            .Property(step, Any(100.f))
+            .Property(order, Any(3))
             .Member<&CloudLayerSettings::edge>("edge")
+            .Property(label, Any(std::string_view("Edge Softness")))
             .Property(min, Any(EnvironmentLimits::MIN_CLOUD_EDGE))
             .Property(max, Any(1.f))
+            .Property(step, Any(0.02f))
+            .Property(order, Any(4))
             .Member<&CloudLayerSettings::wind>("wind")
-            .Property(label, Any(std::string_view("Wind Velocity (m/s)")));
+            .Property(label, Any(std::string_view("Wind Velocity (m/s)")))
+            .Property(order, Any(5));
+
         context->Register<PhysicalEnvironmentSettings>("PhysicalEnvironmentSettings")
             .Member<&PhysicalEnvironmentSettings::steps>("steps")
             .Property(label, Any(std::string("View Samples (") + std::to_string(PhysicalEnvironmentLimits::ANALYTIC_SAMPLES) + " Analytic; " +
                                  std::to_string(PhysicalEnvironmentLimits::MIN_VOLUME_SAMPLES) + "-" +
                                  std::to_string(PhysicalEnvironmentLimits::MAX_VOLUME_SAMPLES) + " Volume)"))
+            .Property(tooltip, Any(std::string_view("0 uses analytic sky/fog/2D clouds; 8-96 enables physical volumetric transport (1-7 invalid)")))
             .Property(min, Any(PhysicalEnvironmentLimits::ANALYTIC_SAMPLES))
             .Property(max, Any(PhysicalEnvironmentLimits::MAX_VOLUME_SAMPLES))
+            .Property(step, Any(8u))
+            .Property(order, Any(0))
             .Member<&PhysicalEnvironmentSettings::lightSteps>("lightSteps")
+            .Property(label, Any(std::string_view("Light Samples")))
             .Property(min, Any(PhysicalEnvironmentLimits::MIN_LIGHT_SAMPLES))
             .Property(max, Any(PhysicalEnvironmentLimits::MAX_LIGHT_SAMPLES))
+            .Property(step, Any(1u))
+            .Property(order, Any(1))
             .Member<&PhysicalEnvironmentSettings::atmosphereDensity>("atmosphereDensity")
+            .Property(label, Any(std::string_view("Atmosphere Density")))
             .Property(min, Any(0.f))
             .Property(max, Any(PhysicalEnvironmentLimits::MAX_ATMOSPHERE_DENSITY))
+            .Property(step, Any(0.05f))
+            .Property(order, Any(2))
             .Member<&PhysicalEnvironmentSettings::rayleigh>("rayleigh")
+            .Property(order, Any(3))
             .Member<&PhysicalEnvironmentSettings::rayleighHeight>("rayleighHeight")
+            .Property(order, Any(4))
             .Member<&PhysicalEnvironmentSettings::mieScattering>("mieScattering")
+            .Property(order, Any(5))
             .Member<&PhysicalEnvironmentSettings::mieAbsorption>("mieAbsorption")
+            .Property(order, Any(6))
             .Member<&PhysicalEnvironmentSettings::mieHeight>("mieHeight")
+            .Property(order, Any(7))
             .Member<&PhysicalEnvironmentSettings::mieAnisotropy>("mieAnisotropy")
             .Property(min, Any(-PhysicalEnvironmentLimits::MAX_ANISOTROPY))
             .Property(max, Any(PhysicalEnvironmentLimits::MAX_ANISOTROPY))
+            .Property(step, Any(0.05f))
+            .Property(order, Any(8))
             .Member<&PhysicalEnvironmentSettings::planetRadius>("planetRadius")
+            .Property(order, Any(9))
             .Member<&PhysicalEnvironmentSettings::atmosphereHeight>("atmosphereHeight")
+            .Property(order, Any(10))
             .Member<&PhysicalEnvironmentSettings::volumetricFog>("volumetricFog")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(false))
+            .Property(label, Any(std::string_view("Volumetric Fog")))
+            .Property(persistDef, Any(false))
+            .Property(order, Any(11))
             .Member<&PhysicalEnvironmentSettings::fogAlbedo>("fogAlbedo")
             .Property(min, Any(0.f))
             .Property(max, Any(1.f))
+            .Property(step, Any(0.05f))
+            .Property(order, Any(12))
             .Member<&PhysicalEnvironmentSettings::fogAnisotropy>("fogAnisotropy")
             .Property(min, Any(-PhysicalEnvironmentLimits::MAX_ANISOTROPY))
             .Property(max, Any(PhysicalEnvironmentLimits::MAX_ANISOTROPY))
+            .Property(step, Any(0.05f))
+            .Property(order, Any(13))
             .Member<&PhysicalEnvironmentSettings::fogNoise>("fogNoise")
             .Property(min, Any(0.f))
             .Property(max, Any(1.f))
+            .Property(step, Any(0.05f))
+            .Property(order, Any(14))
             .Member<&PhysicalEnvironmentSettings::fogNoiseScale>("fogNoiseScale")
+            .Property(order, Any(15))
             .Member<&PhysicalEnvironmentSettings::cloudThickness>("cloudThickness")
+            .Property(order, Any(16))
             .Member<&PhysicalEnvironmentSettings::cloudExtinction>("cloudExtinction")
+            .Property(order, Any(17))
             .Member<&PhysicalEnvironmentSettings::cloudAlbedo>("cloudAlbedo")
             .Property(min, Any(0.f))
             .Property(max, Any(1.f))
+            .Property(step, Any(0.05f))
+            .Property(order, Any(18))
             .Member<&PhysicalEnvironmentSettings::cloudAnisotropy>("cloudAnisotropy")
             .Property(min, Any(-PhysicalEnvironmentLimits::MAX_ANISOTROPY))
             .Property(max, Any(PhysicalEnvironmentLimits::MAX_ANISOTROPY))
-            .Member<&PhysicalEnvironmentSettings::ambient>("ambient");
+            .Property(step, Any(0.05f))
+            .Property(order, Any(19))
+            .Member<&PhysicalEnvironmentSettings::ambient>("ambient")
+            .Property(order, Any(20));
+
         context->Register<EnvironmentValues>("EnvironmentValues")
             .Member<&EnvironmentValues::sky>("sky")
+            .Property(label, Any(std::string_view("Sky")))
+            .Property(order, Any(0))
             .Member<&EnvironmentValues::fog>("fog")
+            .Property(label, Any(std::string_view("Height Fog")))
+            .Property(order, Any(1))
             .Member<&EnvironmentValues::clouds>("clouds")
-            .Member<&EnvironmentValues::physical>("physical");
+            .Property(label, Any(std::string_view("Cloud Layer")))
+            .Property(order, Any(2))
+            .Member<&EnvironmentValues::physical>("physical")
+            .Property(label, Any(std::string_view("Physical Medium")))
+            .Property(order, Any(3));
+
         context->Register<EnvironmentWeatherBinding>("EnvironmentWeatherBinding")
             .Member<&EnvironmentWeatherBinding::cloudCoverage>("cloudCoverage")
             .Property(label, Any(std::string_view("Drive Cloud Coverage")))
+            .Property(order, Any(0))
             .Member<&EnvironmentWeatherBinding::cloudWind>("cloudWind")
             .Property(label, Any(std::string_view("Drive Cloud Wind")))
+            .Property(order, Any(1))
             .Member<&EnvironmentWeatherBinding::fogExtinction>("fogExtinction")
             .Property(label, Any(std::string_view("Drive Fog Extinction")))
+            .Property(order, Any(2))
             .Member<&EnvironmentWeatherBinding::simulationClock>("simulationClock")
             .Property(label, Any(std::string_view("Use Simulation Animation Clock")))
+            .Property(order, Any(3))
             .Member<&EnvironmentWeatherBinding::requireWeather>("requireWeather")
-            .Property(label, Any(std::string_view("Require Weather Source (Otherwise Use Authored Values)")));
+            .Property(label, Any(std::string_view("Require Weather Source (Otherwise Use Authored Values)")))
+            .Property(order, Any(4));
+
         context->Register<CelestialLightUnit>("CelestialLightUnit")
             .EnumRange(CelestialLightUnit::LEGACY_RELATIVE, CelestialLightUnit::END)
             .Enum(CelestialLightUnit::LEGACY_RELATIVE, "Legacy Relative")
             .Enum(CelestialLightUnit::LUX, "Lux");
+
+        context->Register<WeatherVolumeShape>("WeatherVolumeShape")
+            .EnumRange(WeatherVolumeShape::BOX, WeatherVolumeShape::END)
+            .Enum(WeatherVolumeShape::BOX, "Box")
+            .Enum(WeatherVolumeShape::SPHERE, "Sphere");
+
         context->Register<CelestialSettings>("CelestialSettings")
             .Member<&CelestialSettings::enabled>("enabled")
+            .Property(label, Any(std::string_view("Enabled")))
+            .Property(order, Any(0))
             .Member<&CelestialSettings::weatherClock>("weatherClock")
+            .Property(label, Any(std::string_view("Use Weather Day Clock")))
+            .Property(order, Any(1))
             .Member<&CelestialSettings::hour>("hour")
+            .Property(label, Any(std::string_view("Solar Hour (0-24)")))
             .Property(min, Any(0.f))
             .Property(max, Any(CelestialLimits::HOURS_PER_DAY))
+            .Property(step, Any(0.25f))
+            .Property(order, Any(2))
             .Member<&CelestialSettings::latitude>("latitude")
+            .Property(label, Any(std::string_view("Latitude (deg)")))
             .Property(min, Any(-CelestialLimits::MAX_LATITUDE))
             .Property(max, Any(CelestialLimits::MAX_LATITUDE))
+            .Property(step, Any(1.f))
+            .Property(order, Any(3))
             .Member<&CelestialSettings::declination>("declination")
+            .Property(label, Any(std::string_view("Solar Declination (deg)")))
             .Property(min, Any(-CelestialLimits::MAX_DECLINATION))
             .Property(max, Any(CelestialLimits::MAX_DECLINATION))
+            .Property(step, Any(0.5f))
+            .Property(order, Any(4))
             .Member<&CelestialSettings::sunColor>("sunColor")
+            .Property(label, Any(std::string_view("Sun Color")))
+            .Property(colorSpace, Any(std::string_view("Linear")))
+            .Property(order, Any(5))
             .Member<&CelestialSettings::moonColor>("moonColor")
+            .Property(label, Any(std::string_view("Moon Color")))
+            .Property(colorSpace, Any(std::string_view("Linear")))
+            .Property(order, Any(6))
             .Member<&CelestialSettings::unit>("unit")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(CelestialLightUnit::LEGACY_RELATIVE))
+            .Property(persistDef, Any(CelestialLightUnit::LEGACY_RELATIVE))
             .Property(label, Any(std::string_view("Light Unit (Lux Before Atmosphere)")))
+            .Property(order, Any(7))
             .Member<&CelestialSettings::sunIntensity>("sunIntensity")
+            .Property(label, Any(std::string_view("Sun Intensity")))
             .Property(min, Any(0.f))
             .Property(max, Any(CelestialLimits::MAX_ILLUMINANCE))
+            .Property(step, Any(1.f))
+            .Property(order, Any(8))
             .Member<&CelestialSettings::moonIntensity>("moonIntensity")
+            .Property(label, Any(std::string_view("Moon Intensity")))
             .Property(min, Any(0.f))
             .Property(max, Any(CelestialLimits::MAX_ILLUMINANCE))
+            .Property(step, Any(0.01f))
+            .Property(order, Any(9))
             .Member<&CelestialSettings::sunRadius>("sunRadius")
-            .Member<&CelestialSettings::moonRadius>("moonRadius");
+            .Property(label, Any(std::string_view("Sun Angular Radius (rad)")))
+            .Property(order, Any(10))
+            .Member<&CelestialSettings::moonRadius>("moonRadius")
+            .Property(label, Any(std::string_view("Moon Angular Radius (rad)")))
+            .Property(order, Any(11));
+
         context->Register<EnvironmentSettings>("EnvironmentSettings")
-            .Member<&EnvironmentSettings::values>("values")
             .Member<&EnvironmentSettings::enabled>("enabled")
+            .Property(label, Any(std::string_view("Enabled")))
+            .Property(order, Any(0))
             .Member<&EnvironmentSettings::skyEnabled>("skyEnabled")
+            .Property(label, Any(std::string_view("Sky Enabled")))
+            .Property(order, Any(1))
+            .Member<&EnvironmentSettings::values>("values")
+            .Property(label, Any(std::string_view("Environment Values")))
+            .Property(order, Any(2))
             .Member<&EnvironmentSettings::weather>("weather")
-            .Member<&EnvironmentSettings::celestial>("celestial");
+            .Property(label, Any(std::string_view("Weather Bindings")))
+            .Property(order, Any(3))
+            .Member<&EnvironmentSettings::celestial>("celestial")
+            .Property(label, Any(std::string_view("Celestial Cycle")))
+            .Property(order, Any(4));
+
         context->Register<WeatherState>("WeatherState")
             .Member<&WeatherState::temperature>("temperature")
             .Property(label, Any(std::string_view("Temperature (K)")))
+            .Property(tooltip, Any(std::string_view("Air temperature in Kelvin (288.15 K = 15 C)")))
             .Property(min, Any(WeatherStateLimits::MIN_TEMPERATURE))
             .Property(max, Any(WeatherStateLimits::MAX_TEMPERATURE))
+            .Property(step, Any(1.f))
+            .Property(order, Any(0))
             .Member<&WeatherState::humidity>("humidity")
             .Property(label, Any(std::string_view("Relative Humidity")))
             .Property(min, Any(0.f))
             .Property(max, Any(1.f))
+            .Property(step, Any(0.05f))
+            .Property(order, Any(1))
             .Member<&WeatherState::wind>("wind")
             .Property(label, Any(std::string_view("Wind Velocity (m/s)")))
+            .Property(order, Any(2))
             .Member<&WeatherState::rainRate>("rainRate")
             .Property(label, Any(std::string_view("Rain (kg/m2/s)")))
             .Property(min, Any(0.f))
             .Property(max, Any(WeatherStateLimits::MAX_PRECIPITATION_RATE))
+            .Property(step, Any(0.0005f))
+            .Property(order, Any(3))
             .Member<&WeatherState::snowRate>("snowRate")
             .Property(label, Any(std::string_view("Snow Water Equivalent (kg/m2/s)")))
             .Property(min, Any(0.f))
             .Property(max, Any(WeatherStateLimits::MAX_PRECIPITATION_RATE))
+            .Property(step, Any(0.0005f))
+            .Property(order, Any(4))
             .Member<&WeatherState::cloudCoverage>("cloudCoverage")
+            .Property(label, Any(std::string_view("Cloud Coverage")))
             .Property(min, Any(0.f))
             .Property(max, Any(1.f))
+            .Property(step, Any(0.05f))
+            .Property(order, Any(5))
             .Member<&WeatherState::extinction>("extinction")
             .Property(label, Any(std::string_view("Extinction (1/m)")))
             .Property(min, Any(0.f))
-            .Property(max, Any(WeatherStateLimits::MAX_EXTINCTION));
+            .Property(max, Any(WeatherStateLimits::MAX_EXTINCTION))
+            .Property(step, Any(0.0001f))
+            .Property(order, Any(6));
+
         context->Register<WeatherConfig>("WeatherConfig")
             .Member<&WeatherConfig::initial>("initial")
             .Property(label, Any(std::string_view("Initial Weather")))
+            .Property(order, Any(0))
             .Member<&WeatherConfig::stepSeconds>("stepSeconds")
+            .Property(label, Any(std::string_view("Simulation Step (s)")))
             .Property(min, Any(WeatherLimits::MIN_STEP_SECONDS))
             .Property(max, Any(WeatherLimits::MAX_STEP_SECONDS))
+            .Property(step, Any(0.01))
+            .Property(order, Any(1))
             .Member<&WeatherConfig::daySeconds>("daySeconds")
+            .Property(label, Any(std::string_view("Day Length (s)")))
             .Property(min, Any(WeatherLimits::MIN_DAY_SECONDS))
             .Property(max, Any(WeatherLimits::MAX_DAY_SECONDS))
+            .Property(step, Any(60.0))
+            .Property(order, Any(2))
             .Member<&WeatherConfig::timeScale>("timeScale")
+            .Property(label, Any(std::string_view("Time Scale")))
             .Property(min, Any(0.0))
             .Property(max, Any(WeatherLimits::MAX_TIME_SCALE))
+            .Property(step, Any(0.5))
+            .Property(order, Any(3))
             .Member<&WeatherConfig::maxSteps>("maxSteps")
+            .Property(label, Any(std::string_view("Max Steps Per Tick")))
             .Property(min, Any(1u))
             .Property(max, Any(WeatherLimits::MAX_STEPS))
+            .Property(step, Any(1u))
+            .Property(order, Any(4))
             .Member<&WeatherConfig::commandCapacity>("commandCapacity")
+            .Property(label, Any(std::string_view("Command Queue Capacity")))
             .Property(min, Any(1u))
             .Property(max, Any(WeatherLimits::MAX_COMMAND_CAPACITY))
-            .Member<&WeatherConfig::paused>("paused");
+            .Property(step, Any(16u))
+            .Property(order, Any(5))
+            .Member<&WeatherConfig::paused>("paused")
+            .Property(label, Any(std::string_view("Start Paused")))
+            .Property(order, Any(6));
+
+        context->Register<CelestialLightSettings>("CelestialLightSettings")
+            .Member<&CelestialLightSettings::moon>("moon")
+            .Property(label, Any(std::string_view("Moon")))
+            .Property(order, Any(0));
+
+        // Publish Weather render-component persistence schemas without loading Weather.Render into headless tools.
+        const bool envRegistered = ComponentFactory::Get()->RegisterPersistentDataType(
+            Uuid::CreateWithSeed(Fnv1a32("WeatherEnvironmentComponent")), TypeInfoObj<EnvironmentSettings>::Get()->RtInfo(),
+            [](const void *value, std::string &error) {
+                if (!value) {
+                    error = "Weather environment persistent data is missing";
+                    return false;
+                }
+                if (const auto invalid = ValidateEnvironment(*static_cast<const EnvironmentSettings *>(value))) {
+                    error = *invalid;
+                    return false;
+                }
+                return true;
+            });
+        SKY_ASSERT(envRegistered);
+        const bool celestialRegistered = ComponentFactory::Get()->RegisterPersistentDataType(
+            Uuid::CreateWithSeed(Fnv1a32("WeatherCelestialLightComponent")), TypeInfoObj<CelestialLightSettings>::Get()->RtInfo());
+        SKY_ASSERT(celestialRegistered);
+
+        RegisterWeatherAssets(context);
     }
 } // namespace sky::weather

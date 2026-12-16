@@ -67,38 +67,61 @@ namespace sky::editor {
             }
         } guard{alive, &refreshingState};
         const uint64_t generation = menusGeneration;
-        auto           refreshed  = menus;
-        bool           changed    = false;
-        const auto     refresh    = [&](const auto &self, std::vector<Item> &items) -> bool {
-            for (auto &item : items) {
-                EditorActionState state{item.enabled, item.visible, item.checkable, item.checked};
-                if (item.resolveState) {
-                    const auto resolve = item.resolveState;
+        auto          &resolvedStates = resolvedStatesScratch;
+        resolvedStates.clear();
+        bool                           changed    = false;
+        const auto                     collect    = [&](const auto &self, const std::vector<Item> &items,
+                                 bool &outAnyVisible, bool &outAnyEnabled) -> bool {
+            outAnyVisible = false;
+            outAnyEnabled = false;
+            for (size_t i = 0; i < items.size(); ++i) {
+                const size_t      slotIndex = resolvedStates.size();
+                EditorActionState state{items[i].enabled, items[i].visible, items[i].checkable, items[i].checked};
+                resolvedStates.push_back(state);
+                if (items[i].resolveState) {
+                    const auto resolve = items[i].resolveState;
                     state              = resolve();
                     if (alive.expired() || generation != menusGeneration)
                         return false;
                 }
-                if (!item.children.empty()) {
-                    if (!self(self, item.children))
+                if (!items[i].children.empty()) {
+                    bool childVisible = false;
+                    bool childEnabled = false;
+                    if (!self(self, items[i].children, childVisible, childEnabled))
                         return false;
-                    state.visible = std::any_of(item.children.begin(), item.children.end(), [](const Item &child) { return child.visible; });
-                    state.enabled =
-                        std::any_of(item.children.begin(), item.children.end(), [](const Item &child) { return child.visible && child.enabled; });
+                    state.visible = childVisible;
+                    state.enabled = childEnabled;
                 }
-                changed |= item.enabled != state.enabled || item.visible != state.visible || item.checkable != state.checkable ||
-                           item.checked != state.checked;
-                item.enabled   = state.enabled;
-                item.visible   = state.visible;
-                item.checkable = state.checkable;
-                item.checked   = state.checked;
+                resolvedStates[slotIndex] = state;
+                changed |= items[i].enabled != state.enabled || items[i].visible != state.visible ||
+                           items[i].checkable != state.checkable || items[i].checked != state.checked;
+                outAnyVisible = outAnyVisible || state.visible;
+                outAnyEnabled = outAnyEnabled || (state.visible && state.enabled);
             }
             return true;
         };
-        for (auto &menu : refreshed)
-            if (!refresh(refresh, menu.items))
+        for (size_t m = 0; m < menus.size(); ++m) {
+            bool anyVisible = false;
+            bool anyEnabled = false;
+            if (!collect(collect, menus[m].items, anyVisible, anyEnabled))
                 return false;
-        if (changed)
-            menus = std::move(refreshed);
+        }
+        if (changed) {
+            size_t     cursor = 0;
+            const auto apply  = [&](const auto &self, std::vector<Item> &items) -> void {
+                for (auto &item : items) {
+                    const auto &state = resolvedStates[cursor++];
+                    item.enabled      = state.enabled;
+                    item.visible      = state.visible;
+                    item.checkable    = state.checkable;
+                    item.checked      = state.checked;
+                    if (!item.children.empty())
+                        self(self, item.children);
+                }
+            };
+            for (auto &menu : menus)
+                apply(apply, menu.items);
+        }
         if (openIndex >= 0) {
             if (!MenuVisible(static_cast<size_t>(openIndex))) {
                 openIndex = hoverItem = hoverSubItem = -1;

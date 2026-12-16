@@ -4,9 +4,14 @@
 #include <VulkanConversion.h>
 #include <VulkanDevice.h>
 #include <algorithm>
+#include <array>
 #include <common/FrameObjectCache.h>
 #include <common/RenderPassPlanner.h>
+#include <core/profile/Profiler.h>
+#include <cstdint>
+#include <optional>
 #include <rdg/VulkanDeviceFrameContext.h>
+#include <vector>
 
 namespace sky::aurora {
     namespace {
@@ -59,7 +64,9 @@ namespace sky::aurora {
             uint32_t                                                     colorCount = 0;
             VkRenderingAttachmentInfo                                    depth{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
             VkExtent2D                                                   extent{};
-            bool                                                         requiresInline = false;
+            bool                                                         requiresInline    = false;
+            bool                                                         hasMemoryless     = false;
+            uint32_t                                                     splitBarrierCount = 0;
             std::vector<DynamicSubpass>                                  subpasses;
         };
         class VulkanDynamicRenderingEncoder final : public VulkanFrameEncoder {
@@ -108,15 +115,14 @@ namespace sky::aurora {
                     if (profilePool && singleQuerySlot != UINT32_MAX)
                         fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profilePool, singleQuerySlot);
 
-                    VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};
-                    info.flags                = inlineCommands ? 0 : VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
-                    info.renderArea.extent    = raster.extent;
-                    info.layerCount           = 1;
-                    info.colorAttachmentCount = raster.colorCount;
-                    info.pColorAttachments    = raster.colorCount ? raster.colors.data() : nullptr;
-                    info.pDepthAttachment     = raster.depth.imageView ? &raster.depth : nullptr;
-                    fn.vkCmdBeginRendering(command, &info);
                     if (inlineCommands) {
+                        VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};
+                        info.renderArea.extent    = raster.extent;
+                        info.layerCount           = 1;
+                        info.colorAttachmentCount = raster.colorCount;
+                        info.pColorAttachments    = raster.colorCount ? raster.colors.data() : nullptr;
+                        info.pDepthAttachment     = raster.depth.imageView ? &raster.depth : nullptr;
+                        fn.vkCmdBeginRendering(command, &info);
                         bool mappingActive = false;
                         for (size_t s = 0; s < raster.subpasses.size(); ++s) {
                             const auto &sub = raster.subpasses[s];
@@ -154,13 +160,129 @@ namespace sky::aurora {
                             if (profilePool && subQuery != UINT32_MAX)
                                 fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profilePool, subQuery + 1);
                         }
+                        fn.vkCmdEndRendering(command);
                     } else {
-                        for (const auto &sub : raster.subpasses) {
-                            if (sub.fragments.count > 0)
-                                fn.vkCmdExecuteCommands(command, sub.fragments.count, fragments.data() + sub.fragments.first);
+                        // Partition secondary and inline subpasses into separate vkCmdBeginRendering blocks;
+                        // emit timestamps for leading/trailing empty subpasses outside rendering to avoid empty splits.
+                        struct RenderRun {
+                            size_t first     = 0;
+                            size_t last      = 0;
+                            bool   secondary = false;
+                        };
+                        size_t firstActive = raster.subpasses.size();
+                        size_t lastActive  = 0;
+                        for (size_t s = 0; s < raster.subpasses.size(); ++s) {
+                            if (raster.subpasses[s].fragments.count > 0 || !raster.subpasses[s].draws.empty()) {
+                                firstActive = std::min(firstActive, s);
+                                lastActive  = s + 1;
+                            }
+                        }
+                        if (profilePool) {
+                            for (size_t s = 0; s < firstActive; ++s) {
+                                const uint32_t subQuery = QuerySlot(raster.subpasses[s].logicalPass);
+                                if (subQuery != UINT32_MAX) {
+                                    fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profilePool, subQuery);
+                                    fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profilePool, subQuery + 1);
+                                }
+                            }
+                        }
+                        std::vector<RenderRun> runs;
+                        for (size_t s = firstActive; s < lastActive; ++s) {
+                            const auto &sub         = raster.subpasses[s];
+                            const bool  isSecondary = sub.fragments.count > 0;
+                            const bool  hasInline =
+                                !isSecondary && (!sub.draws.empty() || (profilePool && QuerySlot(sub.logicalPass) != UINT32_MAX));
+                            if (!isSecondary && !hasInline)
+                                continue;
+                            if (!runs.empty() && runs.back().secondary == isSecondary) {
+                                runs.back().last = s + 1;
+                            } else {
+                                runs.push_back({s, s + 1, isSecondary});
+                            }
+                        }
+                        const bool writableDepth =
+                            raster.depth.imageView != VK_NULL_HANDLE && raster.depth.imageLayout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+                        for (size_t r = 0; r < runs.size(); ++r) {
+                            if (r > 0) {
+                                VkMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+                                if (raster.colorCount > 0) {
+                                    barrier.srcStageMask |= VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+                                    barrier.srcAccessMask |= VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+                                    barrier.dstStageMask |= VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+                                    barrier.dstAccessMask |= VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+                                }
+                                if (writableDepth) {
+                                    barrier.srcStageMask |= VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+                                    barrier.srcAccessMask |= VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                                    barrier.dstStageMask |= VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+                                    barrier.dstAccessMask |=
+                                        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                                }
+                                if (barrier.srcStageMask) {
+                                    VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                                    dep.memoryBarrierCount = 1;
+                                    dep.pMemoryBarriers    = &barrier;
+                                    fn.vkCmdPipelineBarrier2(command, &dep);
+                                }
+                            }
+                            auto runColors = raster.colors;
+                            auto runDepth  = raster.depth;
+                            if (r > 0) {
+                                for (uint32_t c = 0; c < raster.colorCount; ++c)
+                                    runColors[c].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                                if (runDepth.imageView)
+                                    runDepth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                            }
+                            if (r + 1 < runs.size()) {
+                                for (uint32_t c = 0; c < raster.colorCount; ++c) {
+                                    runColors[c].storeOp          = VK_ATTACHMENT_STORE_OP_STORE;
+                                    runColors[c].resolveMode      = VK_RESOLVE_MODE_NONE;
+                                    runColors[c].resolveImageView = VK_NULL_HANDLE;
+                                }
+                                if (writableDepth)
+                                    runDepth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                                if (runDepth.imageView) {
+                                    runDepth.resolveMode      = VK_RESOLVE_MODE_NONE;
+                                    runDepth.resolveImageView = VK_NULL_HANDLE;
+                                }
+                            }
+                            VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};
+                            info.flags                = runs[r].secondary ? VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT : 0;
+                            info.renderArea.extent    = raster.extent;
+                            info.layerCount           = 1;
+                            info.colorAttachmentCount = raster.colorCount;
+                            info.pColorAttachments    = raster.colorCount ? runColors.data() : nullptr;
+                            info.pDepthAttachment     = runDepth.imageView ? &runDepth : nullptr;
+                            fn.vkCmdBeginRendering(command, &info);
+                            if (runs[r].secondary) {
+                                for (size_t s = runs[r].first; s < runs[r].last; ++s) {
+                                    const auto &sub = raster.subpasses[s];
+                                    if (sub.fragments.count > 0)
+                                        fn.vkCmdExecuteCommands(command, sub.fragments.count, fragments.data() + sub.fragments.first);
+                                }
+                            } else {
+                                for (size_t s = runs[r].first; s < runs[r].last; ++s) {
+                                    const auto    &sub      = raster.subpasses[s];
+                                    const uint32_t subQuery = QuerySlot(sub.logicalPass);
+                                    if (profilePool && subQuery != UINT32_MAX)
+                                        fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profilePool, subQuery);
+                                    EncodeVulkanDraws(fn, command, raster.extent, sub.draws);
+                                    if (profilePool && subQuery != UINT32_MAX)
+                                        fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profilePool, subQuery + 1);
+                                }
+                            }
+                            fn.vkCmdEndRendering(command);
+                        }
+                        if (profilePool) {
+                            for (size_t s = lastActive; s < raster.subpasses.size(); ++s) {
+                                const uint32_t subQuery = QuerySlot(raster.subpasses[s].logicalPass);
+                                if (subQuery != UINT32_MAX) {
+                                    fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profilePool, subQuery);
+                                    fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profilePool, subQuery + 1);
+                                }
+                            }
                         }
                     }
-                    fn.vkCmdEndRendering(command);
                     if (profilePool && singleQuerySlot != UINT32_MAX)
                         fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profilePool, singleQuerySlot + 1);
                 }
@@ -203,7 +325,10 @@ namespace sky::aurora {
                                                                 VulkanDeviceFrameContext               &context,
                                                                 const DeviceFrameLease                 &lease) noexcept
     {
-        auto analysis = AnalyzeFrameGraph(*graph);
+        auto analysis = [&] {
+            SKY_PROFILE_NAME("VkCompile::Analyze")
+            return AnalyzeFrameGraph(*graph);
+        }();
         if (auto *error = std::get_if<FrameError>(&analysis))
             return std::move(*error);
         const auto &semantic = std::get<FrameGraphAnalysis>(analysis);
@@ -298,6 +423,9 @@ namespace sky::aurora {
             DynamicRasterStep step;
             step.extent     = {rp.extent.width, rp.extent.height};
             step.colorCount = rp.colorAttachmentCount;
+            for (const auto &att : rp.attachments)
+                if (att.memoryless)
+                    step.hasMemoryless = true;
 
             uint32_t                depthAttIdx = UINT32_MAX;
             std::optional<uint32_t> readOnlyDepthPhysical;
@@ -532,24 +660,23 @@ namespace sky::aurora {
         }
 
         auto ranges = PlanVulkanDrawChunks(*plan, rasterDrawCounts, context.GetParallelWorkerCount(), context.GetMaxRecordings());
-        // Within one vkCmdBeginRendering, all non-empty subpasses must agree on inline vs secondary execution.
+        // Memoryless dynamic rendering scopes cannot split across STORE/LOAD boundaries; keep mixed ones inline.
         bool needsReplan = false;
         for (size_t sIdx = 0; sIdx < encoder->steps.size(); ++sIdx) {
             auto *step = std::get_if<DynamicRasterStep>(&encoder->steps[sIdx]);
-            if (!step || step->requiresInline || step->subpasses.size() <= 1)
+            if (!step || step->requiresInline || !step->hasMemoryless || step->subpasses.size() <= 1)
                 continue;
             bool anySecondary = false;
-            bool anyNonEmptyInline = false;
+            bool anyInline    = false;
             for (size_t i = 0; i < plan->rasterPasses.size(); ++i) {
                 if (plan->rasterPasses[i].nativeScope != sIdx)
                     continue;
-                const uint32_t sub = std::get<VulkanRenderingInheritance>(plan->rasterPasses[i].inheritance).subpass;
                 if (ranges[i].count > 0)
                     anySecondary = true;
-                else if (!step->subpasses[sub].draws.empty())
-                    anyNonEmptyInline = true;
+                else
+                    anyInline = true;
             }
-            if (anySecondary && anyNonEmptyInline) {
+            if (anySecondary && anyInline) {
                 step->requiresInline = true;
                 needsReplan          = true;
                 for (size_t i = 0; i < plan->rasterPasses.size(); ++i)
@@ -562,9 +689,39 @@ namespace sky::aurora {
             ranges = PlanVulkanDrawChunks(*plan, rasterDrawCounts, context.GetParallelWorkerCount(), context.GetMaxRecordings());
         }
         for (size_t i = 0; i < plan->rasterPasses.size(); ++i) {
-            auto      &step                 = std::get<DynamicRasterStep>(encoder->steps[plan->rasterPasses[i].nativeScope]);
-            const auto sub                  = std::get<VulkanRenderingInheritance>(plan->rasterPasses[i].inheritance).subpass;
+            auto      &step               = std::get<DynamicRasterStep>(encoder->steps[plan->rasterPasses[i].nativeScope]);
+            const auto sub                = std::get<VulkanRenderingInheritance>(plan->rasterPasses[i].inheritance).subpass;
             step.subpasses[sub].fragments = ranges[i];
+        }
+        if (plan->encodeTasks.size() > 1) {
+            for (auto &encodedStep : encoder->steps) {
+                auto *step = std::get_if<DynamicRasterStep>(&encodedStep);
+                if (!step || step->requiresInline || step->subpasses.size() <= 1)
+                    continue;
+                const bool writableDepth =
+                    step->depth.imageView != VK_NULL_HANDLE && step->depth.imageLayout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+                if (step->colorCount == 0 && !writableDepth)
+                    continue;
+                bool hasSecondary = false;
+                for (const auto &sub : step->subpasses)
+                    if (sub.fragments.count > 0)
+                        hasSecondary = true;
+                if (!hasSecondary)
+                    continue;
+                std::optional<bool> lastSecondary;
+                uint32_t            runCount = 0;
+                for (const auto &sub : step->subpasses) {
+                    const bool isSecondary = sub.fragments.count > 0;
+                    if (!isSecondary && sub.draws.empty())
+                        continue;
+                    if (!lastSecondary || *lastSecondary != isSecondary) {
+                        ++runCount;
+                        lastSecondary = isSecondary;
+                    }
+                }
+                if (runCount > 1)
+                    step->splitBarrierCount = runCount - 1;
+            }
         }
 
         resources.Finish(semantic, encoder->finalBarriers);
@@ -574,6 +731,7 @@ namespace sky::aurora {
                 [](const auto &s) -> uint32_t {
                     uint32_t count = s.before.Count();
                     if constexpr (std::is_same_v<std::decay_t<decltype(s)>, DynamicRasterStep>) {
+                        count += s.splitBarrierCount;
                         for (const auto &sub : s.subpasses)
                             if (sub.needsBarrierBefore)
                                 ++count;

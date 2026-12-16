@@ -4,6 +4,7 @@
 
 #include <navigation/terrain/TerrainNavRebuild.h>
 
+#include <navigation/INavigationSystem.h>
 #include <navigation/NaviMeshFactory.h>
 
 #include <terrain/TerrainAddress.h>
@@ -37,15 +38,38 @@ namespace sky::ai {
         Shutdown();
     }
 
+    World *TerrainNavRebuildCoordinator::ResolveWorld() const
+    {
+        return ownedWorld ? ownedWorld.Get() : borrowedWorld;
+    }
+
     void TerrainNavRebuildCoordinator::Setup(terrain::ITerrainSystem *inTerrain, const NaviMeshBuildParams &inParams, const WorldPtr &inWorld)
     {
         Shutdown();
-        terrain   = inTerrain;
-        navParams = inParams;
-        world     = inWorld;
+        terrain       = inTerrain;
+        navParams     = inParams;
+        ownedWorld    = inWorld;
+        borrowedWorld = nullptr;
         if (terrain != nullptr) {
             terrain->AddChangeListener(this);
         }
+    }
+
+    void TerrainNavRebuildCoordinator::SetupBorrowed(terrain::ITerrainSystem *inTerrain, const NaviMeshBuildParams &inParams, World *inWorld)
+    {
+        Shutdown();
+        terrain       = inTerrain;
+        navParams     = inParams;
+        ownedWorld    = nullptr;
+        borrowedWorld = inWorld;
+        if (terrain != nullptr) {
+            terrain->AddChangeListener(this);
+        }
+    }
+
+    void TerrainNavRebuildCoordinator::UpdateBuildParams(const NaviMeshBuildParams &inParams)
+    {
+        navParams = inParams;
     }
 
     void TerrainNavRebuildCoordinator::Shutdown()
@@ -55,13 +79,16 @@ namespace sky::ai {
             terrain = nullptr;
         }
         if (inFlight && inFlight->IsWorking()) {
-            TaskExecutor::Get()->WaitForAll();
+            inFlight->Wait();
         }
         inFlight = nullptr;
         inFlightTiles.clear();
         pendingTiles.clear();
         lastBuiltTiles.clear();
-        world = nullptr;
+        consecutiveFailures   = 0;
+        retryBackoffRemaining = 0;
+        ownedWorld            = nullptr;
+        borrowedWorld         = nullptr;
     }
 
     std::vector<NaviMeshTileCoord> TerrainNavRebuildCoordinator::MapTerrainTile(const terrain::TerrainTileCoord &coord) const
@@ -106,10 +133,17 @@ namespace sky::ai {
         }
 
         const float navTile = navParams.resolution.tileSize;
+        const float border  = navParams.borderSize > 0 && navParams.resolution.cellSize > 0.f
+                                  ? static_cast<float>(navParams.borderSize) * navParams.resolution.cellSize
+                                  : 0.f;
         const float x0      = navParams.bounds.min.x + static_cast<float>(tile.x) * navTile;
         const float z0      = navParams.bounds.min.z + static_cast<float>(tile.y) * navTile;
 
-        const AABB region(Vector3(x0, navParams.bounds.min.y, z0), Vector3(x0 + navTile, navParams.bounds.max.y, z0 + navTile));
+        // Include Recast's border margin so GatherGeometry never fails on missing neighbor terrain tiles.
+        const AABB region(
+            Vector3(std::max(navParams.bounds.min.x, x0 - border), navParams.bounds.min.y, std::max(navParams.bounds.min.z, z0 - border)),
+            Vector3(std::min(navParams.bounds.max.x, x0 + navTile + border), navParams.bounds.max.y,
+                    std::min(navParams.bounds.max.z, z0 + navTile + border)));
 
         NullRegionSink sink;
         return terrain->SampleRegionLod0(region, sink);
@@ -130,14 +164,29 @@ namespace sky::ai {
         if (inFlight) {
             if (inFlight->IsWorking())
                 return 0;
-            if (!inFlight->HasSucceeded()) {
+            if (inFlight->HasSucceeded()) {
+                consecutiveFailures   = 0;
+                retryBackoffRemaining = 0;
+                if (auto *liveWorld = ResolveWorld()) {
+                    if (auto *navSys = static_cast<INavigationSystem *>(liveWorld->GetSubSystem(Name(INavigationSystem::NAME.data())))) {
+                        navSys->OnNavMeshTilesChanged();
+                    }
+                }
+            } else {
                 for (const auto &tile : inFlightTiles)
                     pendingTiles.insert(MakeNavTileKey(tile.x, tile.y));
+                consecutiveFailures = std::min(consecutiveFailures + 1, 8u);
+                // Retry immediately after a single transient failure; apply exponential backoff on repeated failures.
+                retryBackoffRemaining = consecutiveFailures <= 1 ? 0u : (1u << std::min(consecutiveFailures - 2u, 6u));
             }
             inFlight = nullptr;
             inFlightTiles.clear();
         }
         if (pendingTiles.empty()) {
+            return 0;
+        }
+        if (retryBackoffRemaining > 0) {
+            --retryBackoffRemaining;
             return 0;
         }
 
@@ -167,7 +216,13 @@ namespace sky::ai {
 
         generator->SetExportMode(NaviMeshExportMode::Tiled);
         generator->SetRebuildTiles(ready);
-        generator->Setup(world);
+        if (ownedWorld) {
+            generator->Setup(ownedWorld);
+        } else if (borrowedWorld != nullptr) {
+            generator->SetupBorrowed(borrowedWorld);
+        } else {
+            generator->Setup(nullptr);
+        }
         generator->StartAsync();
 
         for (const auto &tile : ready) {

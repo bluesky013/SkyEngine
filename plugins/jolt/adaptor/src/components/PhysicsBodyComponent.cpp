@@ -21,14 +21,17 @@ namespace sky::phy {
     void PhysicsBodyComponent::Reflect(SerializationContext *context)
     {
         context->Register<PhysicsShapeSource>("PhysicsShapeSource")
+            .EnumRange(PhysicsShapeSource::Inline, PhysicsShapeSource::END)
             .Enum(PhysicsShapeSource::Inline, "Inline")
             .Enum(PhysicsShapeSource::Asset, "Asset");
         context->Register<BodyKind>("PhysicsBodyKind")
+            .EnumRange(BodyKind::Static, BodyKind::END)
             .Enum(BodyKind::Static, "Static")
             .Enum(BodyKind::Dynamic, "Dynamic")
             .Enum(BodyKind::Kinematic, "Kinematic");
 
         context->Register<ShapeType>("PhysicsShapeType")
+            .EnumRange(ShapeType::Box, ShapeType::END)
             .Enum(ShapeType::Box, "Box")
             .Enum(ShapeType::Sphere, "Sphere")
             .Enum(ShapeType::Capsule, "Capsule")
@@ -88,8 +91,8 @@ namespace sky::phy {
             return false;
         }
         const auto &next = *static_cast<const PhysicsBodyData *>(candidate);
-        if (!std::isfinite(next.mass) || next.mass <= 0 || next.kind > BodyKind::Kinematic ||
-            next.shapeSource > PhysicsShapeSource::Asset || !std::isfinite(next.linearDamping) || next.linearDamping < 0 ||
+        if (!std::isfinite(next.mass) || next.mass <= 0 || next.kind >= BodyKind::END ||
+            next.shapeSource >= PhysicsShapeSource::END || !std::isfinite(next.linearDamping) || next.linearDamping < 0 ||
             !std::isfinite(next.angularDamping) || next.angularDamping < 0) {
             error = "Invalid body authoring properties";
             return false;
@@ -121,8 +124,8 @@ namespace sky::phy {
 
     bool PhysicsBodyComponent::Apply(const PhysicsBodyData &candidate)
     {
-        if (!std::isfinite(candidate.mass) || candidate.mass <= 0 || candidate.kind > BodyKind::Kinematic ||
-            candidate.shapeSource > PhysicsShapeSource::Asset || !std::isfinite(candidate.linearDamping) || candidate.linearDamping < 0 ||
+        if (!std::isfinite(candidate.mass) || candidate.mass <= 0 || candidate.kind >= BodyKind::END ||
+            candidate.shapeSource >= PhysicsShapeSource::END || !std::isfinite(candidate.linearDamping) || candidate.linearDamping < 0 ||
             !std::isfinite(candidate.angularDamping) || candidate.angularDamping < 0) {
             status = {PhysicsError::InvalidArgument, "Invalid body authoring properties"};
             return false;

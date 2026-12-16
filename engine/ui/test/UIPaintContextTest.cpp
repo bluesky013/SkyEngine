@@ -439,3 +439,45 @@ TEST(UIPaintContextTest, ShapeTextureAndClipChangesKeepDrawOrderAndSeparateBatch
     for (const uint32_t index : data.indices)
         EXPECT_LT(index, data.vertices.size());
 }
+
+TEST(UIPaintContextTest, QuadAndLineClipLargeOffscreenGeometryToClipBounds)
+{
+    UIPaintContext paint;
+    paint.Begin({0.f, 0.f, 100.f, 100.f});
+    paint.PushClip({10.f, 20.f, 90.f, 80.f});
+    paint.AddTexturedQuad({-100000.f, -100000.f, 100000.f, 100000.f}, {0.f, 0.f, 1.f, 1.f}, 5, 0xFFFFFFFF);
+    paint.AddRoundedRect({-300000.f, -300000.f, 300000.f, 300000.f}, 0xFFFFFFFF, 8.f);
+    paint.AddLine(-300000.f, 50.f, 300000.f, 50.f, 4.f, 0xFFFFFFFF);
+
+    const auto &data = paint.GetDrawData();
+    ASSERT_EQ(data.commands.size(), 2u);
+    ASSERT_FALSE(data.vertices.empty());
+    for (const auto &vertex : data.vertices) {
+        ASSERT_TRUE(std::isfinite(vertex.x) && std::isfinite(vertex.y));
+        ASSERT_TRUE(std::isfinite(vertex.u) && std::isfinite(vertex.v));
+        EXPECT_GE(vertex.x, 10.f - 1e-3f);
+        EXPECT_LE(vertex.x, 90.f + 1e-3f);
+        EXPECT_GE(vertex.y, 20.f - 1e-3f);
+        EXPECT_LE(vertex.y, 80.f + 1e-3f);
+        EXPECT_LE(std::abs(vertex.u - vertex.roundCenterX), 131072.f);
+        EXPECT_LE(std::abs(vertex.v - vertex.roundCenterY), 131072.f);
+        EXPECT_LE(vertex.roundHalfX, 131072.f);
+        EXPECT_LE(vertex.roundHalfY, 131072.f);
+    }
+}
+
+TEST(UIPaintContextTest, NonFiniteQuadAndLineCoordinatesAreRejected)
+{
+    const float    nan = std::numeric_limits<float>::quiet_NaN();
+    const float    inf = std::numeric_limits<float>::infinity();
+    UIPaintContext paint;
+    paint.Begin({0.f, 0.f, 100.f, 100.f});
+    paint.AddRect({nan, 0.f, 50.f, 50.f}, 0xFFFFFFFF);
+    paint.AddTexturedQuad({0.f, 0.f, 50.f, 50.f}, {0.f, 0.f, inf, 1.f}, 1, 0xFFFFFFFF);
+    paint.AddRoundedRect({0.f, 0.f, 50.f, 50.f}, 0xFFFFFFFF, nan);
+    paint.AddLine(0.f, 0.f, inf, 50.f, 2.f, 0xFFFFFFFF);
+    paint.AddLine(0.f, 0.f, 50.f, 50.f, nan, 0xFFFFFFFF);
+
+    EXPECT_TRUE(paint.GetDrawData().vertices.empty());
+    EXPECT_TRUE(paint.GetDrawData().commands.empty());
+}

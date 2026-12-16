@@ -12,6 +12,7 @@
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
+#include <memory>
 #include <string>
 
 namespace sky::editor {
@@ -160,14 +161,15 @@ namespace sky::editor {
                     item.icon = icon;
                 }
             }
-            const std::string id = action.id;
-            item.action          = [invoke, id, snapshot]() {
-                EditorActionRegistry::Get()->Invoke(snapshot, [invoke, id]() {
+            const std::string id     = action.id;
+            const auto        shared = std::make_shared<const EditorActionSnapshot>(snapshot);
+            item.action              = [invoke, id, shared]() {
+                EditorActionRegistry::Get()->Invoke(*shared, [invoke, id]() {
                     if (invoke)
                         invoke(id);
                 });
             };
-            item.resolveState    = [snapshot]() { return EditorActionRegistry::Get()->ResolveState(snapshot); };
+            item.resolveState = [shared]() { return EditorActionRegistry::Get()->ResolveState(*shared); };
             const auto state     = item.resolveState();
             item.enabled         = state.enabled;
             item.visible         = state.visible;
@@ -209,16 +211,17 @@ namespace sky::editor {
                 const char *l = EditorMenuLabel(action.menu);
                 current.label = l != nullptr ? l : std::string{};
             }
-            const std::string id = action.id;
+            const std::string id     = action.id;
+            const auto        shared = std::make_shared<const EditorActionSnapshot>(snapshot);
             MenuBar::Item     item;
             item.label  = action.label;
-            item.action = [invoke, id, snapshot]() {
-                EditorActionRegistry::Get()->Invoke(snapshot, [invoke, id]() {
+            item.action = [invoke, id, shared]() {
+                EditorActionRegistry::Get()->Invoke(*shared, [invoke, id]() {
                     if (invoke)
                         invoke(id);
                 });
             };
-            item.resolveState = [snapshot]() { return EditorActionRegistry::Get()->ResolveState(snapshot); };
+            item.resolveState = [shared]() { return EditorActionRegistry::Get()->ResolveState(*shared); };
             const auto state  = item.resolveState();
             item.enabled      = state.enabled;
             item.visible      = state.visible;

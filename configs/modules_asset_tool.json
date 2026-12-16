@@ -24,6 +24,11 @@
       "buildOption": "SKY_BUILD_AUDIO"
     },
     {
+      "name": "JoltPhysicsModule",
+      "dependencies": [],
+      "buildOption": "SKY_BUILD_JOLT"
+    },
+    {
       "name": "JoltPhysics.Builder",
       "dependencies": [
         "JoltPhysicsModule"
@@ -31,10 +36,18 @@
       "buildOption": "SKY_BUILD_JOLT"
     },
     {
+      "name": "RecastNavigation",
+      "dependencies": [],
+      "buildOption": "SKY_BUILD_RECAST"
+    },
+    {
       "name": "SkyNavigation.Builder",
       "dependencies": [
         "RecastNavigation",
         "Content.Metadata"
+      ],
+      "optionalDependencies": [
+        "JoltPhysicsModule"
       ],
       "buildOption": "SKY_BUILD_RECAST"
     },
@@ -97,20 +110,19 @@
       ]
     },
     {
-      "name": "Weather.Render",
-      "buildOption": "SKY_BUILD_WEATHER",
-      "dependencies": [
-        "Weather.Metadata",
-        "Aurora.Metadata"
-      ]
-    },
-    {
       "name": "Weather.Particle",
       "buildOption": "SKY_BUILD_WEATHER_PARTICLE",
       "dependencies": [
         "Weather.Metadata",
         "Weather.World",
         "Particle.World"
+      ]
+    },
+    {
+      "name": "Weather.Builder",
+      "buildOption": "SKY_BUILD_WEATHER",
+      "dependencies": [
+        "Weather.Metadata"
       ]
     },
     {

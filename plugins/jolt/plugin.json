@@ -2,11 +2,11 @@
     "targets": [
         {
             "name": "JoltPhysicsModule",
-            "dependencies": ["Launcher"]
+            "dependencies": ["Launcher", "SandboxEditor"]
         },
         {
             "name": "JoltPhysicsRenderModule",
-            "dependencies": ["Launcher"]
+            "dependencies": ["Launcher", "SandboxEditor"]
         }
     ]
 }

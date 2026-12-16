@@ -24,7 +24,18 @@ namespace sky::ai {
         ~TerrainNavigationBridge();
 
         void Setup(const WorldPtr &world, terrain::ITerrainSystem *terrain, const NaviMeshBuildParams &params);
-        void Shutdown();
+        void SetupBorrowed(World *world, terrain::ITerrainSystem *terrain, const NaviMeshBuildParams &params);
+        void UpdateBuildParams(const NaviMeshBuildParams &params);
+        // Pass navAlive=false when the Navigation subsystem has already been removed/destroyed from the world.
+        void Shutdown(bool navAlive = true);
+        bool IsAttached() const
+        {
+            return navSystem != nullptr;
+        }
+        INavigationSystem *GetNavigationSystem() const
+        {
+            return navSystem;
+        }
 
         TerrainNavRebuildCoordinator &GetRebuildCoordinator()
         {

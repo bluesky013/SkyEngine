@@ -216,6 +216,7 @@ namespace sky {
         world               = nullptr;
         const bool stop     = worldStarted;
         worldStarted        = false;
+        GameWorldEvent::BroadCast(&IGameWorldEvent::OnGameWorldChanged, nullptr);
         if (released && stop) {
             released->StopSimulation();
         }
@@ -343,6 +344,8 @@ namespace sky {
     bool GameApplication::InitStartupData()
     {
         worldReady = LoadDefaultWorld();
+        if (worldReady && world)
+            GameWorldEvent::BroadCast(&IGameWorldEvent::OnGameWorldChanged, world.Get());
         return worldReady;
     }
 

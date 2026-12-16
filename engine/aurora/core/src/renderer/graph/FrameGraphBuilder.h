@@ -13,6 +13,14 @@ namespace sky::aurora {
         {
             return id;
         }
+        uint64_t GetResetEpoch() const noexcept
+        {
+            return resetEpoch;
+        }
+        bool IsSealed() const noexcept
+        {
+            return sealed;
+        }
         uint32_t GetPassCount() const noexcept
         {
             return static_cast<uint32_t>(data.passes.size());
@@ -64,8 +72,9 @@ namespace sky::aurora {
         const char                           *InternName(const char *name);
         std::shared_ptr<std::deque<std::string>> debugNames;
 #endif
-        uint64_t                              id     = 0;
-        bool                                  sealed = false;
+        uint64_t                              id         = 0;
+        uint64_t                              resetEpoch = 0;
+        bool                                  sealed     = false;
         FrameGraphData                        data;
         std::weak_ptr<const FrozenFrameGraph> retired;
         std::vector<std::shared_ptr<const void>> retained;

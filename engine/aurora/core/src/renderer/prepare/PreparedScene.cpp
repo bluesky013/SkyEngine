@@ -18,7 +18,11 @@ namespace sky::aurora {
         {
             return {entity.scene.index, entity.scene.generation, entity.entity.index, entity.entity.generation, slot};
         }
-        using Bindings          = std::map<BindingKey, ResolvedResourceBinding>;
+        BindingKey Key(const ResolvedResourceBinding &binding)
+        {
+            return Key(binding.subscriber.entity, binding.subscriber.slot);
+        }
+        using Bindings          = std::vector<ResolvedResourceBinding>;
         constexpr uint64_t DRAW = 1, LIGHT = 2, SHADOW_CASTER = 3, GEOMETRY = 4, SCENE_LIGHT = 5;
 
         bool Finite(const AABB &b)
@@ -37,10 +41,12 @@ namespace sky::aurora {
                                                           ResourceBindingSlot          slot,
                                                           const RenderResourceBinding &desired)
         {
-            const auto it = bindings.find(Key(entity, slot));
-            if (it == bindings.end())
+            const auto target = Key(entity, slot);
+            const auto it     = std::lower_bound(bindings.begin(), bindings.end(), target,
+                                             [](const ResolvedResourceBinding &item, const BindingKey &k) { return Key(item) < k; });
+            if (it == bindings.end() || Key(*it) != target)
                 return {};
-            const auto &binding = it->second;
+            const auto &binding = *it;
             if (binding.desired != desired.resource || binding.subscriber.bindingRevision != desired.bindingRevision) {
                 context.Fail("Resource snapshot does not match the frozen entity binding");
                 return {};
@@ -240,15 +246,36 @@ namespace sky::aurora {
     {
         if (!resources || !rowsPerChunk || rowsPerChunk > 65536)
             return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Invalid scene preparation inputs or chunk size"};
-        auto bindings = std::make_shared<Bindings>();
-        for (const auto &binding : *resources) {
-            const auto &s = binding.subscriber;
+        std::shared_ptr<const Bindings> bindings;
+        bool                            strictlySorted = true;
+        for (size_t i = 0; i < resources->size(); ++i) {
+            const auto &binding = (*resources)[i];
+            const auto &s       = binding.subscriber;
             if (!s.entity.scene.IsValid() || !s.entity.entity.IsValid() ||
                 (s.slot != ResourceBindingSlot::MESH && s.slot != ResourceBindingSlot::MATERIAL) ||
-                !bindings->emplace(Key(s.entity, s.slot), binding).second ||
                 (binding.selected &&
                  (!Compatible(binding.selected->resource, binding.desired) || !IsValidRenderResourceMetadata(binding.selected->metadata))))
                 return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Invalid, duplicate or incompatible resource snapshot"};
+            if (i != 0 && strictlySorted) {
+                const auto prevKey = Key((*resources)[i - 1]);
+                const auto curKey  = Key(binding);
+                if (curKey == prevKey)
+                    return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Invalid, duplicate or incompatible resource snapshot"};
+                if (curKey < prevKey)
+                    strictlySorted = false;
+            }
+        }
+        if (strictlySorted) {
+            bindings = resources;
+        } else {
+            auto sorted = std::make_shared<Bindings>(*resources);
+            std::sort(sorted->begin(), sorted->end(), [](const ResolvedResourceBinding &a, const ResolvedResourceBinding &b) {
+                return Key(a) < Key(b);
+            });
+            for (size_t i = 1; i < sorted->size(); ++i)
+                if (Key((*sorted)[i - 1]) == Key((*sorted)[i]))
+                    return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Invalid, duplicate or incompatible resource snapshot"};
+            bindings = std::move(sorted);
         }
         PreparedSceneProgram program;
         program.frame.packetSequence = frame.Sequence();

@@ -366,13 +366,18 @@ namespace sky::aurora {
                 hoistedSets.push_back({draw.shader.Get(), std::move(groups[0]), std::move(groups[1])});
                 hoistedIt = hoistedSets.end() - 1;
             }
-            auto schema = SceneMaterialSchemaRef(*draw.shader, motion.material, schemaCache);
+            auto schema = SceneMaterialSchemaRef(draw.shader, motion.material, schemaCache, context.GetInputs().lease.context.deviceEpoch);
             if (const auto *error = std::get_if<FrameError>(&schema))
                 return *error;
+            const auto &motionResources = draw.shader->GetReflection().resources;
+            const auto  batchResource   = std::ranges::find_if(motionResources, [](const auto &res) {
+                return res.set == shared::SceneBatchBindings::gSceneBatch.set && res.binding == shared::SceneBatchBindings::gSceneBatch.binding;
+            });
+            const auto  batchType = batchResource != motionResources.end() ? batchResource->type : ShaderResourceType::UNIFORM_BUFFER;
             PassResourceBindings batch(shared::GetSceneBatchReflection()), previous(shared::GetMotionBatchReflection()),
                 skin(shared::GetSkinningBatchReflection()), oldSkin(shared::GetPreviousSkinReflection()),
                 material(*std::get<const ShaderReflection *>(schema));
-            if (auto error = Failure({batch.UniformData(shared::SceneBatchBindings::gSceneBatch, shared::SceneBatchParams{source.world}),
+            if (auto error = Failure({batch.UniformData(shared::SceneBatchBindings::gSceneBatch, shared::SceneBatchParams{source.world}, batchType),
                                       previous.UniformData(shared::MotionBatchBindings::gMotionBatch,
                                                            shared::MotionBatchParams{valid ? old->draw.world : source.world, {valid ? 1.f : 0.f, 0, 0, 0}})}))
                 return *error;

@@ -16,19 +16,28 @@ namespace sky::builder {
         NaviMeshBuilderModule()           = default;
         ~NaviMeshBuilderModule() override = default;
 
-        void RegisterMeta() override
-        {
-            AssetBuilderManager::Get()->RegisterBuilder(new NaviMeshBuilder());
-        }
-
         bool Init(const StartArguments &args) override
         {
+            // AssetBuilderManager takes ownership via unique_ptr; UnRegisterBuilder releases it on Shutdown.
+            builder = new NaviMeshBuilder();
+            AssetBuilderManager::Get()->RegisterBuilder(builder);
             return true;
+        }
+
+        void Shutdown() override
+        {
+            if (builder != nullptr) {
+                AssetBuilderManager::Get()->UnRegisterBuilder(builder);
+                builder = nullptr;
+            }
         }
 
         void Tick(float delta) override
         {
         }
+
+    private:
+        NaviMeshBuilder *builder = nullptr;
     };
 
 } // namespace sky::builder

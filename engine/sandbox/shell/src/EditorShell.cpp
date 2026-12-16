@@ -4,6 +4,7 @@
 
 #include <editor/shell/EditorShell.h>
 
+#include <core/profile/Profiler.h>
 #include <editor/core/EditorCore.h>
 #include <editor/core/document/SceneDocument.h>
 #include <editor/core/extension/EditorActionRegistry.h>
@@ -480,6 +481,7 @@ namespace sky::editor {
 
     void EditorShell::PaintSurface(uint32_t surfaceId, sky::ui::UIPaintContext &paintContext, float inWidth, float inHeight)
     {
+        SKY_PROFILE_NAME("EditorShell::PaintSurface")
         // Each window has its own DPI scale; widgets read the global default
         // theme, so switch it to the surface's scale before painting.
         const float scale = GetSurfaceUiScale(surfaceId);
@@ -489,10 +491,16 @@ namespace sky::editor {
 
         if (surfaceId == 0) {
             const std::weak_ptr<void> alive = actionLifetime;
-            Layout(inWidth, inHeight);
+            {
+                SKY_PROFILE_NAME("EditorShell::Layout")
+                Layout(inWidth, inHeight);
+            }
             if (alive.expired())
                 return;
-            Paint(paintContext);
+            {
+                SKY_PROFILE_NAME("EditorShell::Paint")
+                Paint(paintContext);
+            }
             return;
         }
         const auto it = surfaces.find(surfaceId);
@@ -1107,8 +1115,14 @@ namespace sky::editor {
                 bodyRect.top = headerRect.bottom;
             }
             if (slot.body != nullptr) {
-                SynchronizePanelLayout(slot.body);
-                slot.body->ArrangeIfNeeded(bodyRect);
+                {
+                    SKY_PROFILE_NAME("Layout::PanelSync")
+                    SynchronizePanelLayout(slot.body);
+                }
+                {
+                    SKY_PROFILE_NAME("Layout::PanelArrange")
+                    slot.body->ArrangeIfNeeded(bodyRect);
+                }
             }
             return;
         }
@@ -1282,55 +1296,80 @@ namespace sky::editor {
             ApplyTheme();
         }
 
-        RefreshActions();
+        {
+            SKY_PROFILE_NAME("Layout::RefreshActions")
+            RefreshActions();
+        }
         if (alive.expired())
             return;
 
-        if (menuBarElement != nullptr) {
-            auto *menuBar = static_cast<MenuBar *>(menuBarElement);
-            menuBar->SetBarHeight(headerHeight);
-            // Open menus own surface input, including tall submenus and outside-click dismissal.
-            const float barBottom = menuBar->IsOpen() ? height : headerHeight;
-            menuBarElement->Arrange(sky::ui::UIRect{0.0f, 0.0f, width, barBottom});
-        }
+        {
+            SKY_PROFILE_NAME("Layout::ChromeBars")
+            if (menuBarElement != nullptr) {
+                auto *menuBar = static_cast<MenuBar *>(menuBarElement);
+                menuBar->SetBarHeight(headerHeight);
+                // Open menus own surface input, including tall submenus and outside-click dismissal.
+                const float barBottom = menuBar->IsOpen() ? height : headerHeight;
+                menuBarElement->Arrange(sky::ui::UIRect{0.0f, 0.0f, width, barBottom});
+            }
 
-        const float toolBarHeight = GetDefaultUiTheme().metrics.toolbarHeight;
-        if (toolBarElement != nullptr) {
-            toolBarElement->Arrange(sky::ui::UIRect{0.0f, headerHeight, width, headerHeight + toolBarHeight});
-        }
+            const float toolBarHeight = GetDefaultUiTheme().metrics.toolbarHeight;
+            if (toolBarElement != nullptr) {
+                toolBarElement->Arrange(sky::ui::UIRect{0.0f, headerHeight, width, headerHeight + toolBarHeight});
+            }
 
-        if (statusBarElement != nullptr) {
-            statusBarElement->Arrange(sky::ui::UIRect{0.0f, height - footerHeight, width, height});
-            if (auto *statusBar = static_cast<StatusBar *>(statusBarElement)) {
-                const std::size_t selectionCount = selection != nullptr ? selection->GetSelection().size() : 0;
-                statusBar->SetText(interactionStatus.empty()
-                                       ? FormatStatusBar(documentName, documentDirty, statusProject, statusMode, statusRhi, selectionCount, statusFps)
-                                       : interactionStatus);
+            if (statusBarElement != nullptr) {
+                statusBarElement->Arrange(sky::ui::UIRect{0.0f, height - footerHeight, width, height});
+                if (auto *statusBar = static_cast<StatusBar *>(statusBarElement)) {
+                    const std::size_t selectionCount = selection != nullptr ? selection->GetSelection().size() : 0;
+                    statusBar->SetText(interactionStatus.empty()
+                                           ? FormatStatusBar(documentName, documentDirty, statusProject, statusMode, statusRhi, selectionCount, statusFps)
+                                           : interactionStatus);
+                }
             }
         }
 
+        const float toolBarHeight = GetDefaultUiTheme().metrics.toolbarHeight;
         const sky::ui::UIRect dockRect{0.0f, headerHeight + toolBarHeight, width, height - footerHeight};
         if (layoutModel != nullptr && !layoutModel->IsEmpty()) {
+            SKY_PROFILE_NAME("Layout::ApplyDockNodes")
             size_t cursor = 0;
             ApplyNode(layoutModel->GetRoot(), dockRect, cursor);
         }
-        UpdateSplitters(dockRect);
+        {
+            SKY_PROFILE_NAME("Layout::UpdateSplitters")
+            UpdateSplitters(dockRect);
+        }
 
-        if (fileBrowserElement != nullptr) {
-            fileBrowserElement->Arrange(sky::ui::UIRect{0.0f, 0.0f, width, height});
-        }
-        if (preferencesElement != nullptr) {
-            preferencesElement->Arrange(sky::ui::UIRect{0.0f, 0.0f, width, height});
-        }
-        if (newWorldElement != nullptr) {
-            newWorldElement->Arrange(sky::ui::UIRect{0.0f, 0.0f, width, height});
-        }
-        if (assetViewerElement != nullptr) {
-            auto *viewer = assetViewerElement;
-            viewer->SynchronizeLayout();
-            if (alive.expired() || viewer != assetViewerElement)
-                return;
-            viewer->ArrangeIfNeeded(sky::ui::UIRect{0.0f, 0.0f, width, height});
+        {
+            SKY_PROFILE_NAME("Layout::Modals")
+            if (fileBrowserElement != nullptr && fileBrowserElement->IsVisible()) {
+                fileBrowserElement->ArrangeIfNeeded(sky::ui::UIRect{0.0f, 0.0f, width, height});
+            }
+            if (preferencesElement != nullptr && (preferencesElement->IsVisible() || preferencesElement->HasPendingTransition())) {
+                auto *prefs = preferencesElement;
+                if (prefs->HasPendingTransition()) {
+                    prefs->SynchronizeLayout();
+                    if (alive.expired() || prefs != preferencesElement)
+                        return;
+                }
+                if (prefs->IsVisible()) {
+                    prefs->ArrangeIfNeeded(sky::ui::UIRect{0.0f, 0.0f, width, height});
+                    if (alive.expired())
+                        return;
+                }
+            }
+            if (newWorldElement != nullptr && newWorldElement->IsVisible()) {
+                newWorldElement->SynchronizeLayout();
+                newWorldElement->ArrangeIfNeeded(sky::ui::UIRect{0.0f, 0.0f, width, height});
+            }
+            if (assetViewerElement != nullptr && assetViewerElement->IsOpen()) {
+                auto *viewer = assetViewerElement;
+                viewer->SynchronizeLayout();
+                if (alive.expired() || viewer != assetViewerElement)
+                    return;
+                viewer->ArrangeIfNeeded(sky::ui::UIRect{0.0f, 0.0f, width, height});
+            }
         }
     }
 

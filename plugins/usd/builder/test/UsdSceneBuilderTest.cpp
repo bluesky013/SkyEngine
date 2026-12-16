@@ -386,4 +386,189 @@ namespace {
         ASSERT_TRUE(stage->SetAttribute(primPath, "sky:comp:ComplexFixtureComponent:channels", std::vector<uint32_t>{300u}));
         EXPECT_FALSE(CompileUsdStageToWorld(*stage, cooked, error));
     }
+
+#if defined(SKY_USD_TEST_WEATHER)
+    TEST_F(UsdSceneBuilderTest, WeatherSubsystemConfigAndComponentsRoundTripAndRejectInvalid)
+    {
+        const fs::path                 scenePath = root / "assets/weather_level.usda";
+        std::unique_ptr<UsdSceneStage> stage;
+        ASSERT_TRUE(UsdSceneStage::Create(scenePath.string(), stage));
+
+        // 1. World subsystem config: WeatherConfig.
+        ASSERT_TRUE(stage->EnsureScope(WORLD_CONFIG_PATH));
+        ASSERT_TRUE(stage->SetAttribute(WORLD_CONFIG_PATH, "sky:cfg:Weather:present", true));
+        ASSERT_TRUE(stage->SetAttribute(WORLD_CONFIG_PATH, "sky:cfg:Weather:enabled", true));
+        ASSERT_TRUE(stage->SetAttribute(WORLD_CONFIG_PATH, "sky:cfg:Weather:daySeconds", 1800.0));
+        ASSERT_TRUE(stage->SetAttribute(WORLD_CONFIG_PATH, "sky:cfg:Weather:timeScale", 4.0));
+        ASSERT_TRUE(stage->SetAttribute(WORLD_CONFIG_PATH, "sky:cfg:Weather:initial:rainRate", 0.005F));
+        ASSERT_TRUE(stage->SetAttribute(WORLD_CONFIG_PATH, "sky:cfg:Weather:initial:cloudCoverage", 0.75F));
+
+        // 2. Environment actor with WeatherEnvironmentComponent (physical + celestial Lux).
+        const Uuid  envId = Uuid::Create();
+        std::string envPath;
+        ASSERT_TRUE(stage->CreatePrim("", "Environment", "Xform", envId, envPath));
+        ASSERT_TRUE(stage->SetAttribute(envPath, "sky:comp:WeatherEnvironmentComponent:present", true));
+        ASSERT_TRUE(stage->SetAttribute(envPath, "sky:comp:WeatherEnvironmentComponent:environment:values:physical:steps", uint32_t{24}));
+        ASSERT_TRUE(stage->SetAttribute(envPath, "sky:comp:WeatherEnvironmentComponent:environment:values:clouds:coverage", 0.6F));
+        ASSERT_TRUE(stage->SetAttribute(envPath, "sky:comp:WeatherEnvironmentComponent:environment:celestial:enabled", true));
+        ASSERT_TRUE(stage->SetAttribute(envPath, "sky:comp:WeatherEnvironmentComponent:environment:celestial:unit", std::string("Lux")));
+
+        // 3. Sun actor with DirectLightComponent + WeatherCelestialLightComponent.
+        const Uuid  sunId = Uuid::Create();
+        std::string sunPath;
+        ASSERT_TRUE(stage->CreatePrim("", "Sun", "Xform", sunId, sunPath));
+        ASSERT_TRUE(stage->SetAttribute(sunPath, "sky:comp:DirectLightComponent:present", true));
+        ASSERT_TRUE(stage->SetAttribute(sunPath, "sky:comp:WeatherCelestialLightComponent:present", true));
+        ASSERT_TRUE(stage->SetAttribute(sunPath, "sky:comp:WeatherCelestialLightComponent:celestial:moon", false));
+
+        // 4. Spatial weather volume actor with Sphere shape + WeatherPreset asset UUID.
+        const Uuid  volId    = Uuid::Create();
+        const Uuid  presetId = Uuid::Create();
+        std::string volPath;
+        ASSERT_TRUE(stage->CreatePrim("", "StormVolume", "Xform", volId, volPath));
+        Transform volTransform;
+        volTransform.translation = {25.0F, 0.0F, -10.0F};
+        ASSERT_TRUE(stage->SetTransform(volPath, volTransform));
+        ASSERT_TRUE(stage->SetAttribute(volPath, "sky:comp:WeatherVolumeComponent:present", true));
+        ASSERT_TRUE(stage->SetAttribute(volPath, "sky:comp:WeatherVolumeComponent:volume:shape", std::string("Sphere")));
+        ASSERT_TRUE(stage->SetAttribute(volPath, "sky:comp:WeatherVolumeComponent:volume:radius", 15.0F));
+        ASSERT_TRUE(stage->SetAttribute(volPath, "sky:comp:WeatherVolumeComponent:volume:blendDistance", 4.0F));
+        ASSERT_TRUE(stage->SetAttribute(volPath, "sky:comp:WeatherVolumeComponent:volume:priority", int32_t{7}));
+        ASSERT_TRUE(stage->SetAttribute(volPath, "sky:comp:WeatherVolumeComponent:volume:weight", 0.85F));
+        ASSERT_TRUE(stage->SetAttribute(volPath, "sky:comp:WeatherVolumeComponent:volume:presetAsset", presetId.ToString()));
+        ASSERT_TRUE(stage->SetAttribute(volPath, "sky:comp:WeatherVolumeComponent:volume:state:rainRate", 0.02F));
+        ASSERT_TRUE(stage->SetAttribute(volPath, "sky:comp:WeatherVolumeComponent:volume:state:cloudCoverage", 0.95F));
+
+#if defined(SKY_USD_TEST_WEATHER_PARTICLE)
+        const Uuid  rainId = Uuid::Create();
+        std::string rainPath;
+        ASSERT_TRUE(stage->CreatePrim("", "RainEmitter", "Xform", rainId, rainPath));
+        ASSERT_TRUE(stage->SetAttribute(rainPath, "sky:comp:WeatherPrecipitationComponent:present", true));
+        ASSERT_TRUE(stage->SetAttribute(rainPath, "sky:comp:WeatherPrecipitationComponent:precipitation:snow", true));
+        ASSERT_TRUE(stage->SetAttribute(rainPath, "sky:comp:WeatherPrecipitationComponent:precipitation:referenceRate", 0.004F));
+        ASSERT_TRUE(stage->SetAttribute(rainPath, "sky:comp:WeatherPrecipitationComponent:precipitation:exposure", 0.8F));
+        ASSERT_TRUE(stage->SetAttribute(rainPath, "sky:comp:WeatherPrecipitationComponent:precipitation:windInfluence", 1.5F));
+#endif
+
+        ASSERT_TRUE(stage->Save());
+
+        std::string    error;
+        WorldAssetData cooked;
+        ASSERT_TRUE(CompileUsdStageToWorld(*stage, cooked, error)) << error;
+        ASSERT_TRUE(cooked.Validate(error)) << error;
+        EXPECT_EQ(cooked.subSystems.size(), 1u);
+        EXPECT_EQ(cooked.subSystems[0].name, "Weather");
+        EXPECT_TRUE(cooked.subSystems[0].enabled);
+
+        // WeatherVolumeComponent's presetAsset UUID must be collected into cooked asset roots as WeatherPreset.
+        bool foundPresetRoot = false;
+        for (const auto &ref : cooked.roots) {
+            if (ref.uuid == presetId) {
+                foundPresetRoot = true;
+                EXPECT_EQ(ref.type, "WeatherPreset");
+            }
+        }
+        EXPECT_TRUE(foundPresetRoot);
+
+        WorldPtr world;
+        ASSERT_TRUE(InstantiateWorldAsset(cooked, world, error)) << error;
+        EXPECT_NE(world->GetSubSystem(Name("Weather")), nullptr);
+        ASSERT_NE(world->GetActorByUuid(envId), nullptr);
+        ASSERT_NE(world->GetActorByUuid(sunId), nullptr);
+        ASSERT_NE(world->GetActorByUuid(volId), nullptr);
+        EXPECT_NEAR(world->GetActorByUuid(volId)->GetComponent<TransformComponent>()->GetLocalTranslation().x, 25.0F, 1e-4F);
+#if defined(SKY_USD_TEST_WEATHER_PARTICLE)
+        ASSERT_NE(world->GetActorByUuid(rainId), nullptr);
+#endif
+
+        // Invalid volume enum token or invalid physical steps (1..7) must fail cook strictly.
+        ASSERT_TRUE(stage->SetAttribute(volPath, "sky:comp:WeatherVolumeComponent:volume:shape", std::string("INVALID_SHAPE")));
+        EXPECT_FALSE(CompileUsdStageToWorld(*stage, cooked, error));
+        ASSERT_TRUE(stage->SetAttribute(volPath, "sky:comp:WeatherVolumeComponent:volume:shape", std::string("Sphere")));
+
+        ASSERT_TRUE(stage->SetAttribute(envPath, "sky:comp:WeatherEnvironmentComponent:environment:values:physical:steps", uint32_t{3}));
+        EXPECT_FALSE(CompileUsdStageToWorld(*stage, cooked, error));
+    }
+#endif
+
+#if defined(SKY_USD_TEST_NAVIGATION)
+    TEST_F(UsdSceneBuilderTest, NavigationSubsystemConfigAndComponentsRoundTripAndRejectInvalid)
+    {
+        const fs::path                 scenePath = root / "assets/navigation_level.usda";
+        std::unique_ptr<UsdSceneStage> stage;
+        ASSERT_TRUE(UsdSceneStage::Create(scenePath.string(), stage));
+
+        // 1. World subsystem config: NavigationSubSystemConfig including navMeshAsset root reference.
+        const Uuid navAssetId = Uuid::Create();
+        ASSERT_TRUE(stage->EnsureScope(WORLD_CONFIG_PATH));
+        ASSERT_TRUE(stage->SetAttribute(WORLD_CONFIG_PATH, "sky:cfg:Navigation:present", true));
+        ASSERT_TRUE(stage->SetAttribute(WORLD_CONFIG_PATH, "sky:cfg:Navigation:enabled", true));
+        ASSERT_TRUE(stage->SetAttribute(WORLD_CONFIG_PATH, "sky:cfg:Navigation:navMeshAsset", navAssetId.ToString()));
+        ASSERT_TRUE(stage->SetAttribute(WORLD_CONFIG_PATH, "sky:cfg:Navigation:streaming", true));
+        ASSERT_TRUE(stage->SetAttribute(WORLD_CONFIG_PATH, "sky:cfg:Navigation:cellSize", 0.3F));
+        ASSERT_TRUE(stage->SetAttribute(WORLD_CONFIG_PATH, "sky:cfg:Navigation:tileSize", 10.0F));
+        ASSERT_TRUE(stage->SetAttribute(WORLD_CONFIG_PATH, "sky:cfg:Navigation:maxTiles", int32_t{512}));
+
+        // 2. NavObstacleComponent (Box).
+        const Uuid  obsId = Uuid::Create();
+        std::string obsPath;
+        ASSERT_TRUE(stage->CreatePrim("", "CrateObstacle", "Xform", obsId, obsPath));
+        ASSERT_TRUE(stage->SetAttribute(obsPath, "sky:comp:NavObstacleComponent:present", true));
+        ASSERT_TRUE(stage->SetAttribute(obsPath, "sky:comp:NavObstacleComponent:obstacle:shape", std::string("Box")));
+        ASSERT_TRUE(stage->SetAttribute(obsPath, "sky:comp:NavObstacleComponent:obstacle:halfExtents", Vector3{2.0F, 1.5F, 2.0F}));
+
+        // 3. NavModifierVolumeComponent (Water).
+        const Uuid  modId = Uuid::Create();
+        std::string modPath;
+        ASSERT_TRUE(stage->CreatePrim("", "RiverZone", "Xform", modId, modPath));
+        ASSERT_TRUE(stage->SetAttribute(modPath, "sky:comp:NavModifierVolumeComponent:present", true));
+        ASSERT_TRUE(stage->SetAttribute(modPath, "sky:comp:NavModifierVolumeComponent:modifier:area", std::string("Water")));
+        ASSERT_TRUE(stage->SetAttribute(modPath, "sky:comp:NavModifierVolumeComponent:modifier:halfExtents", Vector3{5.0F, 2.0F, 5.0F}));
+
+        // 4. NavOffMeshLinkComponent (Jump).
+        const Uuid  linkId = Uuid::Create();
+        std::string linkPath;
+        ASSERT_TRUE(stage->CreatePrim("", "JumpGap", "Xform", linkId, linkPath));
+        ASSERT_TRUE(stage->SetAttribute(linkPath, "sky:comp:NavOffMeshLinkComponent:present", true));
+        ASSERT_TRUE(stage->SetAttribute(linkPath, "sky:comp:NavOffMeshLinkComponent:offMeshLink:endOffset", Vector3{0.0F, 0.0F, 6.0F}));
+        ASSERT_TRUE(stage->SetAttribute(linkPath, "sky:comp:NavOffMeshLinkComponent:offMeshLink:bidirectional", true));
+        ASSERT_TRUE(stage->SetAttribute(linkPath, "sky:comp:NavOffMeshLinkComponent:offMeshLink:area", std::string("Jump")));
+
+        // 5. NavAgentComponent.
+        const Uuid  agentId = Uuid::Create();
+        std::string agentPath;
+        ASSERT_TRUE(stage->CreatePrim("", "NpcAgent", "Xform", agentId, agentPath));
+        ASSERT_TRUE(stage->SetAttribute(agentPath, "sky:comp:NavAgentComponent:present", true));
+        ASSERT_TRUE(stage->SetAttribute(agentPath, "sky:comp:NavAgentComponent:agent:maxSpeed", 4.5F));
+        ASSERT_TRUE(stage->SetAttribute(agentPath, "sky:comp:NavAgentComponent:agent:autoMove", true));
+
+        ASSERT_TRUE(stage->Save());
+
+        std::string    error;
+        WorldAssetData cooked;
+        ASSERT_TRUE(CompileUsdStageToWorld(*stage, cooked, error)) << error;
+        ASSERT_TRUE(cooked.Validate(error)) << error;
+        EXPECT_EQ(cooked.subSystems.size(), 1u);
+        EXPECT_EQ(cooked.subSystems[0].name, "Navigation");
+        EXPECT_TRUE(cooked.subSystems[0].enabled);
+
+        // NavigationSubSystemConfig::navMeshAsset must be collected into cooked roots as NaviMesh.
+        bool foundNavRoot = false;
+        for (const auto &ref : cooked.roots) {
+            if (ref.uuid == navAssetId) {
+                foundNavRoot = true;
+                EXPECT_EQ(ref.type, "NaviMesh");
+            }
+        }
+        EXPECT_TRUE(foundNavRoot);
+
+        // Invalid enum token or invalid maxTiles must fail cook strictly.
+        ASSERT_TRUE(stage->SetAttribute(modPath, "sky:comp:NavModifierVolumeComponent:modifier:area", std::string("INVALID_AREA")));
+        EXPECT_FALSE(CompileUsdStageToWorld(*stage, cooked, error));
+        ASSERT_TRUE(stage->SetAttribute(modPath, "sky:comp:NavModifierVolumeComponent:modifier:area", std::string("Water")));
+
+        ASSERT_TRUE(stage->SetAttribute(WORLD_CONFIG_PATH, "sky:cfg:Navigation:maxTiles", int32_t{0}));
+        EXPECT_FALSE(CompileUsdStageToWorld(*stage, cooked, error));
+    }
+#endif
 } // namespace

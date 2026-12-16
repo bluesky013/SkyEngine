@@ -88,6 +88,9 @@ def copy_consumer(binary, destination, backend=None):
         if not library.is_file():
             raise SystemExit('Required runtime module is not built: ' + str(library))
         shutil.copy2(library, destination / library.name)
+    for library in binary.parent.glob('*TracyClient*' + extension + '*'):
+        if library.is_file():
+            shutil.copy2(library, destination / library.name)
     if backend == 'vulkan':
         for pattern in ('*vulkan*' + extension + '*', '*MoltenVK*' + extension + '*'):
             for library in binary.parent.glob(pattern):

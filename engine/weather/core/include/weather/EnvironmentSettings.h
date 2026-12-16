@@ -65,6 +65,9 @@ namespace sky::weather {
         EnvironmentWeatherBinding weather;
         CelestialSettings         celestial;
     };
+    struct CelestialLightSettings {
+        bool moon = false;
+    };
     bool                       UsesWeather(const EnvironmentSettings &);
     std::optional<std::string> ValidateEnvironmentValues(const EnvironmentValues &);
     std::optional<std::string> ValidateEnvironment(const EnvironmentSettings &);

@@ -13,15 +13,12 @@
 
 namespace sky::ai {
 
-    struct NaviLocation {
-        Vector3 position;
-    };
-
     // Query result: ordered world-space points plus their straight-path flags.
     struct NaviPath {
         NaviQueryResult      result = NaviQueryResult::FAILED;
         std::vector<Vector3> points;
         std::vector<uint8_t> flags;
+        bool                 partial = false;
 
         bool IsValid() const
         {
@@ -30,7 +27,8 @@ namespace sky::ai {
 
         void Reset()
         {
-            result = NaviQueryResult::FAILED;
+            result  = NaviQueryResult::FAILED;
+            partial = false;
             points.clear();
             flags.clear();
         }
