@@ -11,7 +11,7 @@
 | **编辑器文档与协作** | `engine/content/editor`（`LayeredSceneDocument`）+ `engine/sandbox`（中立 `Scene Layers` / `Prefabs` Chrome） | **零依赖** | 全平台 |
 | **离线 Cook** | `engine/content/builder`（`WorldBuilder`）→ 二进制 `WorldAssetData`（`CookCache` 折叠所有 Sublayer + Prefab 哈希） | **零依赖** | 全平台（含 Linux CI） |
 | **游戏运行态** | `Content.World` + `AssetManager`（`ProductsOnly`）仅加载二进制 `WorldAssetData` | **零依赖** | 全平台 + 移动端 |
-| **OpenUSD 交换插件** | `plugins/usd`（`SkyUsd.Core` / `SkyUsd.Metadata` / `SkyUsd.Interchange` / `SkyUsd.Editor`）：直接导出标准 `.usda`/`.usd`（保层/扁平 + Mesh/Material/Lights/Camera/Skel）与可选外部 USD 导入 | 仅本插件 `PRIVATE 3rdParty::usd` | 可选 `SKY_BUILD_USD=ON` |
+| **OpenUSD 导出插件** | `plugins/usd`（`SkyUsd.Core` / `SkyUsd.Metadata` / `SkyUsd.Exporter` / `SkyUsd.Editor`）：仅负责导出标准 `.usda`/`.usd`（保层/扁平 + Mesh/Material/Lights/Camera/Skel） | 仅本插件 `PRIVATE 3rdParty::usd` | 可选 `SKY_BUILD_USD=ON` |
 
 ## 2. 模块归属、Target 与装载入口变更
 
@@ -24,10 +24,10 @@
 | `Content.Editor.Documents` / `Content.Editor.Static` / `Content.Editor` | `STATIC` + `MODULE` | `Content.Assets.Static`, `EditorCore` (+ `EditorUi`/`EditorWidgets`) | 新增 `LayeredSceneDocument` 并在 `ContentEditorModule::Init` 注册 `.world` 至 `SceneDocumentBackendRegistry`；`NewWorldDialog` 回归中立 `"New Scene"` + `.world`；`WorldDocument` 保持旧 `.world` 只读/测试兼容 | `SandboxEditor` |
 | `SkyUsd.Core` | `SHARED` | `PUBLIC Core`, `PRIVATE 3rdParty::usd` | 保持唯一 OpenUSD SDK owner；升级底层读写封装支持 `UsdGeomMesh`/`UsdGeomSubset`/`UsdShadeMaterial`(`UsdPreviewSurface`/`UsdUVTexture`)/`UsdLuxSphereLight`+`ShapingAPI`/`UsdSkel`/`SdfReference` | `SandboxEditor`、`AssetTool`（`SKY_BUILD_USD=ON`） |
 | `SkyUsd.Metadata` | `MODULE` | `SkyUsd.Core`, `Framework`, `Core` | 不变：校验 SDK manifest 并单次 `InitializeSdkResources` | `SandboxEditor`、`AssetTool`（`SKY_BUILD_USD=ON`） |
-| `SkyUsd.Interchange.Static` / `SkyUsd.Interchange` | `STATIC` + `MODULE` | `Content.Assets.Static`, `Aurora.Assets.Static`, `Framework`, `SkyUsd.Core` | **替代原 `SkyUsd.Builder`**：不再实现 `AssetBuilder`；注册 `UsdSceneExporter` 与 `UsdSceneImporter` 到 `SceneInterchangeRegistry`，并提供跨 DLL 单例 `UsdSchemaExporterRegistry` | `SandboxEditor`、`AssetTool`（`SKY_BUILD_USD=ON`） |
-| `SkyUsd.Editor.Static` / `SkyUsd.Editor` | `STATIC` + `MODULE` | `EditorCore`, `Content.Assets.Static`, `PRIVATE SkyUsd.Interchange.Static` | **移除 `UsdSceneDocument`**：仅经 `EditorActionRegistry` 注册 OpenUSD 导出/导入菜单动作，消费 `EditorHostServiceRegistry` 与 `SceneInterchangeRegistry` | 仅 `SandboxEditor`（`SKY_BUILD_USD=ON`） |
+| `SkyUsd.Exporter.Static` / `SkyUsd.Exporter` | `STATIC` + `MODULE` | `Content.Assets.Static`, `Aurora.Assets.Static`, `Framework`, `SkyUsd.Core` | **替代原 `SkyUsd.Builder`**：纯导出模块，不再实现 `AssetBuilder` 且不做 USD 导入；注册 `UsdSceneExporter` 到 `SceneInterchangeRegistry`，并提供跨 DLL 单例 `UsdSchemaExporterRegistry` | `SandboxEditor`、`AssetTool`（`SKY_BUILD_USD=ON`） |
+| `SkyUsd.Editor.Static` / `SkyUsd.Editor` | `STATIC` + `MODULE` | `EditorCore`, `Content.Assets.Static`, `PRIVATE SkyUsd.Core` | **移除 `UsdSceneDocument` 与导入动作**：经 `EditorExtensionRegistry` 注册 OpenUSD 导出菜单，经 `SceneDocument::ExportScene` 直接导出活动内存态场景 | 仅 `SandboxEditor`（`SKY_BUILD_USD=ON`） |
 
-`configs/modules_editor.json`、`configs/modules_asset_tool.json`、`plugins/usd/plugin.json` 将 `SkyUsd.Builder` 替换为 `SkyUsd.Interchange`（保留 `buildOption: "SKY_BUILD_USD"`）；`configs/modules_game.json` 与 `configs/modules_asset_audit.json` 继续 100% 零 USD 模块。
+`configs/modules_editor.json`、`configs/modules_asset_tool.json`、`plugins/usd/plugin.json` 将 `SkyUsd.Builder` 替换为 `SkyUsd.Exporter`（保留 `buildOption: "SKY_BUILD_USD"`）；`configs/modules_game.json` 与 `configs/modules_asset_audit.json` 继续 100% 零 USD 模块。
 
 ## 3. 原生 OpenUSD-Inspired 分层场景与 Prefab 设计
 
@@ -100,15 +100,15 @@ assets/
   - `EditorHostServices::saveWorld` 调用 `worldDocument->Save()` 以确保 Assembly Root 与全部脏子层一致落盘；
   - 同步评估 `NavigationEditorService` 等非直接改 Actor 的世界服务：明确区分“只读文档”与“支持命令编辑的分层文档”。
 
-## 4. OpenUSD 导出与导入插件设计（`plugins/usd`）
+## 4. OpenUSD 纯导出插件设计（`plugins/usd`）
 
-### 4.1 引擎侧中立交换接口（`SceneInterchangeRegistry`）
+### 4.1 引擎侧中立导出接口（`SceneInterchangeRegistry`）
 
 在 `Content.Assets.Static` 中定义：
 - `SceneExportMode`（`LAYERED`, `FLATTENED`, `END`）
-- `SceneExportOptions`：`outputPath`、`mode`、`exportMeshes`（默认 `true`）、`exportMaterials`（默认 `true`）、`exportCustomComponents`（默认 `true`）、`copyTextures`（默认 `true`）
-- `ISceneExporter` / `ISceneImporter` + 跨 DLL `SceneInterchangeRegistry : public Singleton<SceneInterchangeRegistry>`
-- `AssetTool` 新增 `--export-scene <world> --format usd --output <out.usda> [--flatten] [--no-meshes] [--no-materials]` 与 `--import-scene <in.usda> --format usd --output <out.world>`，完全经 `SceneInterchangeRegistry` 调度，零 `plugins/usd` 头文件或链接依赖。
+- `SceneExportOptions`：`outputPath`、`mode`、`exportMeshes`（默认 `true`）、`exportMaterials`（默认 `true`）、`exportCustomComponents`（默认 `false`，纯净 DCC 导出）、`copyTextures`（默认 `true`）
+- `ISceneExporter` + 跨 DLL `SceneInterchangeRegistry : public Singleton<SceneInterchangeRegistry>`
+- `AssetTool` 新增 `--export-scene <world> --format usd --output <out.usda> [--flatten] [--no-meshes] [--no-materials] [--include-custom-components]`，完全经 `SceneInterchangeRegistry` 调度，零 `plugins/usd` 头文件或链接依赖。
 
 ### 4.2 保层导出与扁平导出
 
@@ -138,12 +138,7 @@ assets/
 
 注：当场景中同时存在多个需要不同 Prim 类型的组件（如同一 Actor 挂 Mesh + Camera 或 Light），采用**子 Prim 挂载策略**（主 Actor 保持 `UsdGeomXform`，Camera / Light / Mesh 必要时作为命名子 Prim 或无冲突主类型输出），彻底消除原实现中的 Prim `typeName` 抢占冲突。
 
-### 4.4 外部 USD 导入（`UsdSceneImporter`）
-
-- 仅作为一次性导入工具（`File -> Import -> Import OpenUSD Scene...` 或 `AssetTool --import-scene`），将外部 `.usda`/`.usd`（含 sublayers 与 references）转换为 SkyEngine 原生分层 `.world` + `layers/<stem>/*.layer.world` + `prefabs/*.prefab.world`。
-- 还原 `UsdGeomXformable`、`UsdGeomCamera`、`UsdLuxDistantLight`、`UsdLuxSphereLight`（+ `ShapingAPI`）及 `sky:comp:*` / `sky:cfg:*`；对外部未知 Prim/Schema 生成清晰导入报告而不静默损坏场景。
-
 ## 5. 迁移与验证策略
 
-- **Linux / `SKY_BUILD_USD=OFF` 主验证**：在当前 Linux Ninja 构建（`build_linux/`）全量编译并运行 `Content.AssetsTest`、`Content.BuilderTest`、`Content.EditorTest`、`EditorCoreTest`、`EditorShellTest`、`SandboxProjectTest`、`McpEditorTest`、`AssetTool` 端到端 Cook 与 Python 套件（`test_cmake_source_ownership.py`、`test_module_configuration.py`、`test_package_project.py`）。
-- **OpenUSD 插件验证（`SKY_BUILD_USD=ON`）**：保持 `SkyUsd.{Core,Interchange,Editor}Test` 覆盖保层导出（含 Sublayer + Prefab Reference）、扁平导出、Mesh/Material/Lights/Camera USD Schema 校验与外部 `.usda` 导入回环；在支持 OpenUSD SDK 的 Windows/macOS 桌面环境执行实测验收并在 `tasks.md` 如实区分已验证与待平台验证项。
+- **Linux / `SKY_BUILD_USD=OFF` 主验证**：在 Linux Ninja 构建全量编译并运行 `Content.AssetsTest`、`Content.BuilderTest`、`Content.EditorTest`、`EditorCoreTest`、`EditorShellTest`、`SandboxProjectTest`、`McpEditorTest`、`AssetTool` 端到端 Cook 与 Python 套件（`test_cmake_source_ownership.py`、`test_module_configuration.py`、`test_native_package_artifacts.py`）。
+- **Windows / `SKY_BUILD_USD=ON` 实测验证**：在 Windows（VS 2022 + OpenUSD `v26.11.1` SDK）全量编译并运行 `SkyUsd.CoreTest`、`SkyUsd.ExporterTest`、`SkyUsd.EditorTest`、全部引擎/编辑器/MCP 测试及真实 `AssetTool --export-scene --format usd` 保层/扁平导出验证（含 Mesh/Material/Lights/Camera/Prefab 与 DCC 纯净度断言）。

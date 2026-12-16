@@ -47,8 +47,7 @@ namespace {
                      "Modes (specify one):\n"
                      "  --cook-all                     Cook all project sources in topological waves (incremental + orphan GC)\n"
                      "  --cook-ids <uuid1,uuid2,...>   Cook specific source UUIDs\n"
-                     "  --export-scene <scene.world>   Export a native layered scene via registered interchange plugin\n"
-                     "  --import-scene <input>         Import an external scene (e.g. .usda/.usd) into a native layered .world\n"
+                     "  --export-scene <scene.world>   Export a native layered scene via registered export plugin\n"
                      "  --audit-products <manifest>    Verify a staged package asset-roots.json without source access\n"
                      "  --dump-index <product.idx>     Inspect a binary SPDI v1 product.idx file\n"
                      "  -m, --migrate                  Seed legacy (bundle, path) UUIDs into source manifests\n"
@@ -60,12 +59,12 @@ namespace {
                      "  -i, --intermediate <dir>       Intermediate directory (default: <project>/Intermediate)\n"
                      "  --target <name>                Target platform / quality tier (alias: --platform)\n"
                      "  --bundles <b1,b2,...>          Restrict cooking to the listed product bundles\n"
-                     "  --format <id>                  Interchange format ID (default: usd for export; auto by ext for import)\n"
-                     "  --output <path>                Destination path for --export-scene / --import-scene\n"
+                     "  --format <id>                  Export format ID (default: usd)\n"
+                     "  --output <path>                Destination path for --export-scene\n"
                      "  --flatten                      Export a single flattened file instead of preserving layers\n"
                      "  --no-meshes                    Skip standard geometry export during --export-scene\n"
                      "  --no-materials                 Skip standard material export during --export-scene\n"
-                     "  --no-custom-components         Skip engine custom component attributes during --export-scene\n");
+                     "  --include-custom-components    Also emit engine sky:comp:* attributes during --export-scene\n");
     }
 
     std::vector<std::string> SplitCsv(const std::string &csv)
@@ -141,17 +140,13 @@ namespace {
         {
             return exportScenePath;
         }
-        const std::string &ImportScenePath() const
+        const std::string &ExportFormat() const
         {
-            return importScenePath;
+            return exportFormat;
         }
-        const std::string &InterchangeFormat() const
+        const std::string &ExportOutput() const
         {
-            return interchangeFormat;
-        }
-        const std::string &InterchangeOutput() const
-        {
-            return interchangeOutput;
+            return exportOutput;
         }
         bool ExportFlatten() const
         {
@@ -167,7 +162,7 @@ namespace {
         }
         bool ExportCustomComponents() const
         {
-            return !exportNoCustomComponents;
+            return exportIncludeCustomComponents;
         }
 
     protected:
@@ -183,11 +178,10 @@ namespace {
                 "platform", "Target platform alias for --target", CmdValue<std::string>())("bundles", "Comma-separated product bundles to cook",
                                                                                            CmdValue<std::string>())(
                 "export-scene", "Native layered .world scene to export", CmdValue<std::string>())(
-                "import-scene", "External scene file to import into native layered .world", CmdValue<std::string>())(
-                "format", "Interchange format ID (e.g. usd)", CmdValue<std::string>())("output", "Output path for scene export/import",
-                                                                                       CmdValue<std::string>())(
+                "format", "Export format ID (e.g. usd)", CmdValue<std::string>())("output", "Output path for scene export",
+                                                                                  CmdValue<std::string>())(
                 "flatten", "Export flattened single-file scene")("no-meshes", "Skip mesh geometry export")(
-                "no-materials", "Skip material export")("no-custom-components", "Skip custom sky:comp:* attributes")("h,help", "Print usage");
+                "no-materials", "Skip material export")("include-custom-components", "Include custom sky:comp:* attributes")("h,help", "Print usage");
 
             std::vector<const char *> argv(arguments.args.begin(), arguments.args.end());
             if (argv.empty() || (argv.front() != nullptr && argv.front()[0] == '-')) {
@@ -224,19 +218,16 @@ namespace {
             if (result.count("export-scene") != 0u) {
                 exportScenePath = result["export-scene"].as<std::string>();
             }
-            if (result.count("import-scene") != 0u) {
-                importScenePath = result["import-scene"].as<std::string>();
-            }
             if (result.count("format") != 0u) {
-                interchangeFormat = result["format"].as<std::string>();
+                exportFormat = result["format"].as<std::string>();
             }
             if (result.count("output") != 0u) {
-                interchangeOutput = result["output"].as<std::string>();
+                exportOutput = result["output"].as<std::string>();
             }
-            exportFlatten           = result.count("flatten") != 0u;
-            exportNoMeshes          = result.count("no-meshes") != 0u;
-            exportNoMaterials       = result.count("no-materials") != 0u;
-            exportNoCustomComponents = result.count("no-custom-components") != 0u;
+            exportFlatten                 = result.count("flatten") != 0u;
+            exportNoMeshes                = result.count("no-meshes") != 0u;
+            exportNoMaterials             = result.count("no-materials") != 0u;
+            exportIncludeCustomComponents = result.count("include-custom-components") != 0u;
         }
 
         bool LoadConfigs() override
@@ -319,15 +310,14 @@ namespace {
         std::vector<std::string>        cookIds;
         std::string                     auditManifest;
         std::string                     exportScenePath;
-        std::string                     importScenePath;
-        std::string                     interchangeFormat;
-        std::string                     interchangeOutput;
-        bool                            migrate                  = false;
-        bool                            cookAll                  = false;
-        bool                            exportFlatten            = false;
-        bool                            exportNoMeshes           = false;
-        bool                            exportNoMaterials        = false;
-        bool                            exportNoCustomComponents = false;
+        std::string                     exportFormat;
+        std::string                     exportOutput;
+        bool                            migrate                       = false;
+        bool                            cookAll                       = false;
+        bool                            exportFlatten                 = false;
+        bool                            exportNoMeshes                = false;
+        bool                            exportNoMaterials             = false;
+        bool                            exportIncludeCustomComponents = false;
     };
 
     std::vector<Uuid> CollectProductsForSource(AssetDataBase *db, const Uuid &ownerId)
@@ -638,13 +628,13 @@ namespace {
 
     int RunSceneExport(const AssetToolApplication &app)
     {
-        const std::string format = app.InterchangeFormat().empty() ? std::string("usd") : app.InterchangeFormat();
+        const std::string format = app.ExportFormat().empty() ? std::string("usd") : app.ExportFormat();
         const auto        exporter = scene::SceneInterchangeRegistry::Get()->FindExporter(format);
         if (!exporter) {
-            LOG_E(TAG, "export-scene: no scene exporter registered for format '%s' (ensure its interchange module is enabled)", format.c_str());
+            LOG_E(TAG, "export-scene: no scene exporter registered for format '%s' (ensure its export module is enabled)", format.c_str());
             return 1;
         }
-        if (app.InterchangeOutput().empty()) {
+        if (app.ExportOutput().empty()) {
             LOG_E(TAG, "export-scene requires --output <path>");
             return 1;
         }
@@ -654,7 +644,7 @@ namespace {
             return 1;
         }
         scene::SceneExportOptions options;
-        options.outputPath             = app.InterchangeOutput();
+        options.outputPath             = app.ExportOutput();
         options.mode                   = app.ExportFlatten() ? scene::SceneExportMode::FLATTENED : scene::SceneExportMode::LAYERED;
         options.exportMeshes           = app.ExportMeshes();
         options.exportMaterials        = app.ExportMaterials();
@@ -670,38 +660,6 @@ namespace {
             return 1;
         }
         LOG_I(TAG, "export-scene: exported %zu file(s) to '%s'", result.writtenFiles.size(), options.outputPath.c_str());
-        return 0;
-    }
-
-    int RunSceneImport(const AssetToolApplication &app)
-    {
-        auto       *registry = scene::SceneInterchangeRegistry::Get();
-        std::string format   = app.InterchangeFormat();
-        auto        importer = format.empty() ? registry->FindImporterByExtension(std::filesystem::path(app.ImportScenePath()).extension().string())
-                                              : registry->FindImporter(format);
-        if (!importer) {
-            LOG_E(TAG, "import-scene: no scene importer registered for '%s' (ensure its interchange module is enabled)",
-                  format.empty() ? app.ImportScenePath().c_str() : format.c_str());
-            return 1;
-        }
-        if (app.InterchangeOutput().empty()) {
-            LOG_E(TAG, "import-scene requires --output <scene.world>");
-            return 1;
-        }
-        scene::SceneImportOptions options;
-        options.inputPath        = app.ImportScenePath();
-        options.outputWorldPath  = app.InterchangeOutput();
-        options.projectDirectory = app.ProjectPath();
-
-        const auto result = importer->ImportToLayeredWorld(options);
-        for (const auto &warn : result.warnings) {
-            LOG_W(TAG, "import-scene warning: %s", warn.c_str());
-        }
-        if (!result.ok) {
-            LOG_E(TAG, "import-scene failed: %s", result.error.c_str());
-            return 1;
-        }
-        LOG_I(TAG, "import-scene: wrote %zu file(s) to '%s'", result.writtenFiles.size(), options.outputWorldPath.c_str());
         return 0;
     }
 
@@ -746,8 +704,7 @@ int main(int argc, char **argv)
         return status ? 0 : 1;
     }
 
-    const bool hasMode = app.MigrateRequested() || app.CookAllRequested() || !app.CookIds().empty() || !app.ExportScenePath().empty() ||
-                         !app.ImportScenePath().empty();
+    const bool hasMode = app.MigrateRequested() || app.CookAllRequested() || !app.CookIds().empty() || !app.ExportScenePath().empty();
     if (!hasMode) {
         PrintUsage(stderr);
         return 1;
@@ -760,10 +717,6 @@ int main(int argc, char **argv)
 
     if (!app.ExportScenePath().empty()) {
         return RunSceneExport(app);
-    }
-
-    if (!app.ImportScenePath().empty()) {
-        return RunSceneImport(app);
     }
 
     if (app.MigrateRequested()) {

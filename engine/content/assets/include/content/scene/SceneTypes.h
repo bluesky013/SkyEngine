@@ -126,6 +126,22 @@ namespace sky::scene {
         bool        operator==(const SceneReference &) const = default;
     };
 
+    // OpenUSD SdfListOp semantics: explicit replaces weaker lists; otherwise delete removes matches,
+    // prepend inserts stronger than weaker entries, and append inserts weaker than weaker entries.
+    struct SceneReferenceListOp {
+        bool                        explicitMode = false;
+        std::vector<SceneReference> explicitItems;
+        std::vector<SceneReference> prependItems;
+        std::vector<SceneReference> appendItems;
+        std::vector<SceneReference> deleteItems;
+
+        bool Empty() const
+        {
+            return !explicitMode && explicitItems.empty() && prependItems.empty() && appendItems.empty() && deleteItems.empty();
+        }
+        bool operator==(const SceneReferenceListOp &) const = default;
+    };
+
     struct SceneTransformSpec {
         std::optional<Vector3>    translate;
         std::optional<Quaternion> orient;
@@ -176,10 +192,9 @@ namespace sky::scene {
         std::optional<Uuid>                  uuid;
         std::optional<std::string>           displayName;
         std::optional<bool>                  active;
-        std::vector<SceneReference>          references;
-        bool                                 clearReferences = false;
+        SceneReferenceListOp                 references;
         // Reserved slots for Payloads and VariantSets (preserved across load/save).
-        std::vector<SceneReference>          payloads;
+        SceneReferenceListOp                 payloads;
         SceneValueObject                     variantSets;
         std::map<std::string, std::string>   variantSelections;
         SceneTransformSpec                   transform;
@@ -188,7 +203,7 @@ namespace sky::scene {
         bool Empty() const
         {
             return specifier == PrimSpecifier::OVER && typeName.empty() && !uuid.has_value() && !displayName.has_value() &&
-                   !active.has_value() && references.empty() && !clearReferences && payloads.empty() && variantSets.empty() &&
+                   !active.has_value() && references.Empty() && payloads.Empty() && variantSets.empty() &&
                    variantSelections.empty() && transform.Empty() && components.empty();
         }
         bool operator==(const ScenePrimSpec &) const = default;
@@ -208,7 +223,6 @@ namespace sky::scene {
         std::string                          upAxis        = "Y";
         double                               metersPerUnit = 1.0;
         std::vector<std::string>             subLayers;
-        std::vector<std::string>             mutedLayers;
         std::map<std::string, ScenePrimSpec> prims;
         std::map<std::string, SceneConfigSpec> worldConfig;
 

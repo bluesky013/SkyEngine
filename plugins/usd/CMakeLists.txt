@@ -18,17 +18,22 @@ endforeach()
 sky_runtime_resource_directory(usd_runtime_directory)
 set(usd_resource_subdir "usd/${USD_SDK_ID}")
 set(usd_staged_directory "${usd_runtime_directory}/${usd_resource_subdir}")
+set(_usd_stage_config "${CMAKE_CURRENT_BINARY_DIR}/generated/$<CONFIG>/StageSdkConfig.cmake")
+file(GENERATE OUTPUT "${_usd_stage_config}"
+    CONTENT
+"set(SDK_DIRECTORY \"${USD_SDK_DIRECTORY}\")
+set(PLUGIN_DIRECTORY \"${USD_PLUGIN_RESOURCE_DIRECTORY}\")
+set(ADDITIONAL_PLUGIN_DIRECTORY \"${USD_ADDITIONAL_PLUGIN_RESOURCE_DIRECTORY}\")
+set(SDK_MANIFEST \"${USD_SDK_MANIFEST}\")
+set(RUNTIME_LIBRARIES \"${USD_RUNTIME_LIBRARIES}\")
+set(LICENSE_FILES \"${USD_LICENSE_FILES}\")
+set(DESTINATION \"${usd_staged_directory}\")
+set(RUNTIME_DIRECTORY \"${usd_runtime_directory}\")
+set(TARGET_SYSTEM \"${CMAKE_SYSTEM_NAME}\")
+")
 add_custom_target(SkyUsd.Resources.Stage
     COMMAND ${CMAKE_COMMAND}
-        "-DSDK_DIRECTORY=${USD_SDK_DIRECTORY}"
-        "-DPLUGIN_DIRECTORY=${USD_PLUGIN_RESOURCE_DIRECTORY}"
-        "-DADDITIONAL_PLUGIN_DIRECTORY=${USD_ADDITIONAL_PLUGIN_RESOURCE_DIRECTORY}"
-        "-DSDK_MANIFEST=${USD_SDK_MANIFEST}"
-        "-DRUNTIME_LIBRARIES=${USD_RUNTIME_LIBRARIES}"
-        "-DLICENSE_FILES=${USD_LICENSE_FILES}"
-        "-DDESTINATION=${usd_staged_directory}"
-        "-DRUNTIME_DIRECTORY=${usd_runtime_directory}"
-        "-DTARGET_SYSTEM=${CMAKE_SYSTEM_NAME}"
+        "-DCONFIG_FILE=${_usd_stage_config}"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/StageSdk.cmake"
     VERBATIM)
 
@@ -46,12 +51,12 @@ foreach(configuration Debug Release)
         CONTENT "#pragma once\nnamespace sky::usd::detail {\ninline constexpr unsigned char SDK_MANIFEST[] = {${manifest_bytes}};\n}\n")
 endforeach()
 target_include_directories(SkyUsd.Metadata PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated/$<IF:$<CONFIG:Debug>,Debug,Release>")
-add_subdirectory(interchange)
+add_subdirectory(exporter)
 if(SKY_BUILD_SANDBOX)
     add_subdirectory(editor)
 endif()
 
-foreach(consumer SkyUsd.Core SkyUsd.Metadata SkyUsd.Interchange SkyUsd.Editor SkyUsd.CoreTest SkyUsd.InterchangeTest SkyUsd.EditorTest)
+foreach(consumer SkyUsd.Core SkyUsd.Metadata SkyUsd.Exporter SkyUsd.Editor SkyUsd.CoreTest SkyUsd.ExporterTest SkyUsd.EditorTest)
     if(TARGET ${consumer})
         add_dependencies(${consumer} SkyUsd.Resources.Stage)
         if(APPLE)
@@ -60,13 +65,13 @@ foreach(consumer SkyUsd.Core SkyUsd.Metadata SkyUsd.Interchange SkyUsd.Editor Sk
         endif()
     endif()
 endforeach()
-foreach(test_target SkyUsd.CoreTest SkyUsd.InterchangeTest SkyUsd.EditorTest)
+foreach(test_target SkyUsd.CoreTest SkyUsd.ExporterTest SkyUsd.EditorTest)
     if(TARGET ${test_target})
         target_compile_definitions(${test_target} PRIVATE SKY_USD_TEST_PLUGIN_DIRECTORY="${usd_staged_directory}/lib/usd")
     endif()
 endforeach()
 
-install(TARGETS SkyUsd.Core SkyUsd.Metadata SkyUsd.Interchange
+install(TARGETS SkyUsd.Core SkyUsd.Metadata SkyUsd.Exporter
     LIBRARY DESTINATION bin COMPONENT UsdTools
     RUNTIME DESTINATION bin COMPONENT UsdTools)
 if(TARGET SkyUsd.Editor)

@@ -1,3 +1,6 @@
+if(DEFINED CONFIG_FILE)
+    include("${CONFIG_FILE}")
+endif()
 foreach(required SDK_DIRECTORY PLUGIN_DIRECTORY ADDITIONAL_PLUGIN_DIRECTORY SDK_MANIFEST DESTINATION RUNTIME_DIRECTORY)
     if(NOT DEFINED ${required} OR "${${required}}" STREQUAL "")
         message(FATAL_ERROR "USD staging requires ${required}")

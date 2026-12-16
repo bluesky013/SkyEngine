@@ -1,8 +1,8 @@
 ## REMOVED Requirements
 
 ### Requirement: Layer-bound Undo/Redo, cross-layer editing, and unified Inspector routing in UsdSceneDocument
-**Reason**: Direct live editing of `.usda` documents via `UsdSceneDocument` is removed so editor authoring is fully decoupled from OpenUSD; native layered scene editing is now provided by `LayeredSceneDocument` in `Content.Editor`, while `SkyUsd.Editor` only provides optional OpenUSD export/import actions.
-**Migration**: Open and author native layered `.world` scenes via `LayeredSceneDocument`; import external `.usda`/`.usd` via `File -> Import -> Import OpenUSD Scene...` and export via `File -> Export -> Export Scene as OpenUSD...`.
+**Reason**: Direct live editing of `.usda` documents via `UsdSceneDocument` is removed so editor authoring is fully decoupled from OpenUSD; native layered scene editing is now provided by `LayeredSceneDocument` in `Content.Editor`, while `SkyUsd.Editor` only provides optional export-only OpenUSD actions.
+**Migration**: Open and author native layered `.world` scenes via `LayeredSceneDocument`; export to OpenUSD via `File -> Export -> Export Scene as USD (Layered/Flattened)`.
 
 ## MODIFIED Requirements
 
@@ -17,7 +17,7 @@
 
 ### Requirement: Atomic layer saves, conflict-aware external reload, isolated PIE, and unified layer chrome
 
-Saving native scene layers SHALL write atomically (temp file + flush + atomic rename) so concurrent collaborators or AI agents never read truncated files, `SaveActiveLayer` SHALL persist only the active edit layer, and `Save` (including `EditorHostServices::saveWorld`) SHALL persist all dirty layers including the Assembly Root. `ReloadExternalChanges` SHALL reload clean layers and referenced Prefabs modified externally while reporting dirty layers skipped due to unsaved local edits. PIE SHALL run an isolated `World` captured from the edit `World` without mutating authored layers. Editor layer and Prefab chrome (`File -> Scene Layers`, `Save Active Layer`, `New Work Sublayer`, dynamic layer switching/mute/reorder, `Reload External Layers`, `Prefabs`) SHALL register through `EditorActionRegistry` with neutral labels; optional `SkyUsd.Editor` SHALL only inject `File -> Export -> Export Scene as OpenUSD...` and `File -> Import -> Import OpenUSD Scene...` when loaded.
+Saving native scene layers SHALL write atomically (temp file + flush + atomic rename) so concurrent collaborators or AI agents never read truncated files, `SaveActiveLayer` SHALL persist only the active edit layer, and `Save` (including `EditorHostServices::saveWorld`) SHALL persist all dirty layers including the Assembly Root. `ReloadExternalChanges` SHALL reload clean layers and referenced Prefabs modified externally while reporting dirty layers skipped due to unsaved local edits. PIE SHALL run an isolated `World` captured from the edit `World` without mutating authored layers. Editor layer and Prefab chrome (`File -> Scene Layers`, `Save Active Layer`, `New Work Sublayer`, dynamic layer switching/mute/reorder, `Reload External Layers`, `Prefabs`) SHALL register through `EditorActionRegistry` with neutral labels; optional `SkyUsd.Editor` SHALL only inject `File -> Export -> Export Scene as USD (Layered/Flattened)` via `EditorExtensionRegistry` when loaded, exporting the active live `SceneDocument`.
 
 #### Scenario: External sublayer edit hot-reloads while Play world stays isolated and USD menu is plugin-only
 - **WHEN** an external collaborator or AI agent updates a clean `.layer.world` or `.prefab.world` on disk and the user triggers reload

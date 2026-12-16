@@ -63,6 +63,24 @@ namespace sky::editor {
         static void Reflect();
     };
 
+    struct SceneExportDocumentRequest {
+        std::string formatId;
+        std::string outputPath;
+        std::string projectDirectory;
+        bool        flattened              = false;
+        bool        exportMeshes           = true;
+        bool        exportMaterials        = true;
+        bool        exportCustomComponents = false;
+        bool        copyTextures           = true;
+    };
+
+    struct SceneExportDocumentResult {
+        bool                     ok = false;
+        std::vector<std::string> writtenFiles;
+        std::vector<std::string> warnings;
+        std::string              error;
+    };
+
     class SceneDocument : public IWorldDocument {
     public:
         explicit SceneDocument(std::string path);
@@ -94,6 +112,8 @@ namespace sky::editor {
         virtual bool                     SaveSelectionAsPrefab(const Uuid        &entity,
                                                                const std::string &prefabAbsolutePath,
                                                                bool               replaceWithReference = false);
+        // Exports the live in-memory scene via SceneInterchangeRegistry without coupling EditorCore to any format plugin.
+        virtual SceneExportDocumentResult ExportScene(const SceneExportDocumentRequest &request) const;
 
         virtual IEditorPropertySource *GetPropertySource();
         virtual bool                   AllowsStructuralEditing() const;

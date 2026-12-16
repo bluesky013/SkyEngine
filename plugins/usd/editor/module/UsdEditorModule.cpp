@@ -1,5 +1,6 @@
 #include <usd/editor/UsdEditorActions.h>
 
+#include <editor/core/extension/EditorExtensionRegistry.h>
 #include <framework/interface/IModule.h>
 
 namespace sky::usd {
@@ -12,20 +13,17 @@ namespace sky::usd {
 
         bool Init(const StartArguments &) override
         {
-            registered = editor_ext::RegisterUsdEditorActions();
-            return registered;
+            if (!editor_ext::IsUsdExportReady()) {
+                return false;
+            }
+            editor::EditorExtensionRegistry::Get()->Add(editor_ext::CreateUsdEditorExtension());
+            return true;
         }
 
         void Shutdown() override
         {
-            if (registered) {
-                editor_ext::UnregisterUsdEditorActions();
-                registered = false;
-            }
+            editor_ext::UnregisterUsdEditorActions();
         }
-
-    private:
-        bool registered = false;
     };
 
 } // namespace sky::usd

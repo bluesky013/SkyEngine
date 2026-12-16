@@ -300,7 +300,7 @@ namespace {
     {
         const auto assetRoot = root / "assets";
         ASSERT_TRUE(fs::create_directory(assetRoot));
-        const auto path = assetRoot / "demo.usda";
+        const auto path = assetRoot / "demo.skyscene";
         std::ofstream(path) << "source scene probe";
         sky::ProjectDescriptor descriptor;
         descriptor.id            = "scene-host-test";
@@ -314,7 +314,7 @@ namespace {
         struct RegistryScope {
             ~RegistryScope()
             {
-                SceneDocumentBackendRegistry::Get()->Unregister(".usda", "host-test");
+                SceneDocumentBackendRegistry::Get()->Unregister(".skyscene", "host-test");
                 sky::AssetDataBase::Get()->Reset();
                 sky::AssetDataBase::Get()->SetWorkSpaceFs({});
             }
@@ -322,7 +322,7 @@ namespace {
         std::vector<SceneDocumentOpenContext> opened;
         std::shared_ptr<HostSceneDocument>    latest;
         ASSERT_TRUE(SceneDocumentBackendRegistry::Get()->Register(
-            ".usda", "host-test",
+            ".skyscene", "host-test",
             [&](const auto &context) {
                 opened.push_back(context);
                 latest = std::make_shared<HostSceneDocument>(context);
@@ -391,7 +391,7 @@ namespace {
         void TearDown() override
         {
             module.reset();
-            SceneDocumentBackendRegistry::Get()->Unregister(".usda", "host-test");
+            SceneDocumentBackendRegistry::Get()->Unregister(".skyscene", "host-test");
             sky::AssetDataBase::Get()->Reset();
             sky::AssetDataBase::Get()->SetWorkSpaceFs({});
             SandboxProjectTest::TearDown();
@@ -407,11 +407,11 @@ namespace {
     TEST_F(SceneHostMigrationTest, PreflightFailureDoesNotCreateDestinationOrTouchLegacy)
     {
         const auto        legacy = assets / "old.world";
-        const auto        target = assets / "converted.usda";
+        const auto        target = assets / "converted.skyscene";
         const std::string bytes  = "unsupported legacy source";
         std::ofstream(legacy) << bytes;
         ASSERT_TRUE(SceneDocumentBackendRegistry::Get()->Register(
-            ".usda", "host-test", [](const auto &context) { return std::make_shared<HostSceneDocument>(context); },
+            ".skyscene", "host-test", [](const auto &context) { return std::make_shared<HostSceneDocument>(context); },
             [&](const SceneDocumentCreateRequest &request, std::vector<std::string> &report, std::string &error) {
                 EXPECT_TRUE(request.legacy.has_value());
                 EXPECT_EQ(request.legacy->sourceBytes, bytes);
@@ -422,7 +422,7 @@ namespace {
             }));
         SandboxProjectTestAccess::CreateScene(*module, target.string(), legacy.string());
         EXPECT_FALSE(fs::exists(target));
-        EXPECT_FALSE(sky::AssetDataBase::Get()->FindAsset("workspace", sky::FilePath("converted.usda")));
+        EXPECT_FALSE(sky::AssetDataBase::Get()->FindAsset("workspace", sky::FilePath("converted.skyscene")));
         EXPECT_EQ(Read(legacy), bytes);
         EXPECT_NE(SandboxProjectTestAccess::Error(*module).find("unsupported component"), std::string::npos);
     }
@@ -430,13 +430,13 @@ namespace {
     TEST_F(SceneHostMigrationTest, PreparedImportReceivesRegisteredIdentityAndActivatesCompleteCandidate)
     {
         const auto        legacy = assets / "old.world";
-        const auto        target = assets / "converted.usda";
+        const auto        target = assets / "converted.skyscene";
         const std::string bytes  = "captured legacy fixture";
         std::ofstream(legacy) << bytes;
         std::shared_ptr<HostSceneDocument> candidate;
         bool                               prepared = false;
         ASSERT_TRUE(SceneDocumentBackendRegistry::Get()->Register(
-            ".usda", "host-test", [](const auto &context) { return std::make_shared<HostSceneDocument>(context); },
+            ".skyscene", "host-test", [](const auto &context) { return std::make_shared<HostSceneDocument>(context); },
             [&](const SceneDocumentCreateRequest &request, std::vector<std::string> &, std::string &) {
                 prepared = true;
                 EXPECT_FALSE(fs::exists(target));
@@ -472,11 +472,11 @@ namespace {
 
     TEST_F(SceneHostMigrationTest, CommitFailureKeepsActiveDocumentAndReportsRegisteredDestination)
     {
-        const auto old    = assets / "active.usda";
-        const auto target = assets / "new.usda";
+        const auto old    = assets / "active.skyscene";
+        const auto target = assets / "new.skyscene";
         std::ofstream(old) << "source scene probe";
         ASSERT_TRUE(SceneDocumentBackendRegistry::Get()->Register(
-            ".usda", "host-test",
+            ".skyscene", "host-test",
             [&](const auto &context) { return std::make_shared<HostSceneDocument>(context); },
             [](const SceneDocumentCreateRequest &request, std::vector<std::string> &, std::string &) {
                 EXPECT_FALSE(request.legacy);
@@ -491,18 +491,18 @@ namespace {
         SandboxProjectTestAccess::CreateScene(*module, target.string());
         EXPECT_EQ(SandboxProjectTestAccess::Document(*module), active);
         EXPECT_TRUE(fs::exists(target));
-        EXPECT_TRUE(sky::AssetDataBase::Get()->FindAsset("workspace", sky::FilePath("new.usda")));
+        EXPECT_TRUE(sky::AssetDataBase::Get()->FindAsset("workspace", sky::FilePath("new.skyscene")));
         EXPECT_NE(SandboxProjectTestAccess::Error(*module).find("injected preview build failure"), std::string::npos);
     }
 
     TEST_F(SceneHostMigrationTest, SceneRequestsWaitForDrainAndDiscardStaleDocumentActions)
     {
-        const auto first  = assets / "first.usda";
-        const auto second = assets / "second.usda";
+        const auto first  = assets / "first.skyscene";
+        const auto second = assets / "second.skyscene";
         std::ofstream(first) << "probe";
         std::ofstream(second) << "probe";
         unsigned opens = 0;
-        ASSERT_TRUE(SceneDocumentBackendRegistry::Get()->Register(".usda", "host-test", [&](const auto &context) {
+        ASSERT_TRUE(SceneDocumentBackendRegistry::Get()->Register(".skyscene", "host-test", [&](const auto &context) {
             ++opens;
             return std::make_shared<HostSceneDocument>(context);
         }));
@@ -521,7 +521,7 @@ namespace {
         EXPECT_TRUE(next->IsDirty());
     }
 
-    TEST_F(SceneHostMigrationTest, LegacyOpensReadOnlyAndMissingUsdProviderNeverCreatesLegacyFallback)
+    TEST_F(SceneHostMigrationTest, LegacyOpensReadOnlyAndMissingSceneProviderNeverCreatesLegacyFallback)
     {
         const auto legacy = assets / "old.world";
         {

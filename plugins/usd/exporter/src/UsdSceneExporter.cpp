@@ -372,7 +372,7 @@ namespace sky::usd {
                 }
 
                 scene::SceneLayerData prefabLayer;
-                if (const auto s = scene::LoadSceneLayerFromFile(prefabAbsPath, prefabLayer); !s) {
+                if (const auto s = scene::LoadSceneLayerFile(prefabAbsPath, prefabLayer); !s) {
                     cache.warnings.push_back("Could not load referenced prefab '" + prefabAbsPath + "': " + s.message);
                     visitingPrefabs.erase(key);
                     return {};
@@ -408,20 +408,18 @@ namespace sky::usd {
                 // Export local sublayers first (strongest first), skipping muted sublayers with a warning.
                 std::vector<std::string> mappedSubLayers;
                 for (const auto &subRel : layerData.subLayers) {
-                    const bool muted = std::find(layerData.mutedLayers.begin(), layerData.mutedLayers.end(), subRel) !=
-                                       layerData.mutedLayers.end();
-                    if (muted) {
+                    const std::string subSrcAbs = stage.ResolveLayerRelativePath(sourceAbsPath, subRel);
+                    if (stage.IsLayerMuted(subSrcAbs) || stage.IsLayerMuted(subRel)) {
                         cache.warnings.push_back("Skipped muted sublayer during USD export: " + subRel);
                         continue;
                     }
-                    const std::string subSrcAbs = stage.ResolveLayerRelativePath(sourceAbsPath, subRel);
                     const std::string subUsdRel = StripKnownWorldExt(subRel);
                     const fs::path    subDstAbs = fs::path(targetDir) / subUsdRel;
 
                     const scene::SceneLayerData *subDataPtr = stage.GetLayerData(subSrcAbs);
                     scene::SceneLayerData        loadedSub;
                     if (!subDataPtr) {
-                        if (const auto s = scene::LoadSceneLayerFromFile(subSrcAbs, loadedSub); !s) {
+                        if (const auto s = scene::LoadSceneLayerFile(subSrcAbs, loadedSub); !s) {
                             cache.warnings.push_back("Sublayer '" + subRel + "' could not be loaded: " + s.message);
                             continue;
                         }
@@ -519,23 +517,35 @@ namespace sky::usd {
                         }
                     }
 
-                    // Export referenced prefabs and bind USD references.
-                    for (const auto &ref : spec.references) {
-                        if (ref.asset.empty()) {
-                            continue;
-                        }
-                        const std::string refSrcAbs = stage.ResolveLayerRelativePath(sourceAbsPath, ref.asset);
-                        const std::string refUsdAbs = ExportPrefabIfNeeded(refSrcAbs);
-                        if (!refUsdAbs.empty()) {
-                            const std::string relToLayer = RelativeGenericPath(targetDir, refUsdAbs);
-                            if (const auto s = usdStage->AddReference(primPath, relToLayer, ref.primPath); !s) {
-                                error = s.message;
-                                return false;
+                    // Export referenced prefabs and bind USD references (from ListOp explicit/prepend/append items).
+                    const auto exportRefList = [&](const std::vector<scene::SceneReference> &refs) -> bool {
+                        for (const auto &ref : refs) {
+                            if (ref.asset.empty()) {
+                                continue;
                             }
+                            const std::string refSrcAbs = stage.ResolveLayerRelativePath(sourceAbsPath, ref.asset);
+                            const std::string refUsdAbs = ExportPrefabIfNeeded(refSrcAbs);
+                            if (!refUsdAbs.empty()) {
+                                const std::string relToLayer = RelativeGenericPath(targetDir, refUsdAbs);
+                                if (const auto s = usdStage->AddReference(primPath, relToLayer, ref.primPath); !s) {
+                                    error = s.message;
+                                    return false;
+                                }
+                            }
+                        }
+                        return true;
+                    };
+                    if (spec.references.explicitMode) {
+                        if (!exportRefList(spec.references.explicitItems)) {
+                            return false;
+                        }
+                    } else {
+                        if (!exportRefList(spec.references.prependItems) || !exportRefList(spec.references.appendItems)) {
+                            return false;
                         }
                     }
 
-                    bool primTypeClaimed = !spec.references.empty();
+                    bool primTypeClaimed = !spec.references.Empty();
                     for (const auto &[compName, compSpec] : spec.components) {
                         if (compName == "TransformComponent") {
                             continue;

@@ -49,6 +49,7 @@ namespace sky::editor {
         bool                     SaveSelectionAsPrefab(const Uuid        &entity,
                                                        const std::string &prefabAbsolutePath,
                                                        bool               replaceWithReference = false) override;
+        SceneExportDocumentResult ExportScene(const SceneExportDocumentRequest &request) const override;
 
         World                 *GetWorld() const override;
         WorldPtr               CreatePlayWorld() override;

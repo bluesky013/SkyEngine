@@ -143,6 +143,39 @@ namespace sky::scene {
             return {};
         }
 
+        SceneStatus ParseReferenceListOp(const rapidjson::Value &val, SceneReferenceListOp &out)
+        {
+            out = {};
+            if (val.IsArray()) {
+                return ParseReferences(val, out.prependItems);
+            }
+            if (!val.IsObject()) {
+                return {SceneError::PARSE_ERROR, {}, "references/payloads must be an array or ListOp object"};
+            }
+            if (val.HasMember("explicit")) {
+                out.explicitMode = true;
+                if (const auto s = ParseReferences(val["explicit"], out.explicitItems); !s) {
+                    return s;
+                }
+            }
+            if (val.HasMember("prepend")) {
+                if (const auto s = ParseReferences(val["prepend"], out.prependItems); !s) {
+                    return s;
+                }
+            }
+            if (val.HasMember("append")) {
+                if (const auto s = ParseReferences(val["append"], out.appendItems); !s) {
+                    return s;
+                }
+            }
+            if (val.HasMember("delete")) {
+                if (const auto s = ParseReferences(val["delete"], out.deleteItems); !s) {
+                    return s;
+                }
+            }
+            return {};
+        }
+
         template <typename WriterT>
         void WriteValue(WriterT &writer, const SceneValue &val)
         {
@@ -197,6 +230,34 @@ namespace sky::scene {
         }
 
         template <typename WriterT>
+        void WriteReferenceListOp(WriterT &writer, const SceneReferenceListOp &op)
+        {
+            // Keep compact array form when only prepend entries are authored.
+            if (!op.explicitMode && op.appendItems.empty() && op.deleteItems.empty()) {
+                WriteReferences(writer, op.prependItems);
+                return;
+            }
+            writer.StartObject();
+            if (op.explicitMode) {
+                writer.Key("explicit");
+                WriteReferences(writer, op.explicitItems);
+            }
+            if (!op.prependItems.empty()) {
+                writer.Key("prepend");
+                WriteReferences(writer, op.prependItems);
+            }
+            if (!op.appendItems.empty()) {
+                writer.Key("append");
+                WriteReferences(writer, op.appendItems);
+            }
+            if (!op.deleteItems.empty()) {
+                writer.Key("delete");
+                WriteReferences(writer, op.deleteItems);
+            }
+            writer.EndObject();
+        }
+
+        template <typename WriterT>
         void WriteLayer(WriterT &writer, const SceneLayerData &layer)
         {
             writer.StartObject();
@@ -221,14 +282,6 @@ namespace sky::scene {
                 writer.StartArray();
                 for (const auto &sub : layer.subLayers) {
                     writer.String(sub.data(), static_cast<rapidjson::SizeType>(sub.size()));
-                }
-                writer.EndArray();
-            }
-            if (!layer.mutedLayers.empty()) {
-                writer.Key("mutedLayers");
-                writer.StartArray();
-                for (const auto &muted : layer.mutedLayers) {
-                    writer.String(muted.data(), static_cast<rapidjson::SizeType>(muted.size()));
                 }
                 writer.EndArray();
             }
@@ -258,17 +311,13 @@ namespace sky::scene {
                         writer.Key("active");
                         writer.Bool(*spec.active);
                     }
-                    if (spec.clearReferences) {
-                        writer.Key("clearReferences");
-                        writer.Bool(true);
-                    }
-                    if (!spec.references.empty()) {
+                    if (!spec.references.Empty()) {
                         writer.Key("references");
-                        WriteReferences(writer, spec.references);
+                        WriteReferenceListOp(writer, spec.references);
                     }
-                    if (!spec.payloads.empty()) {
+                    if (!spec.payloads.Empty()) {
                         writer.Key("payloads");
-                        WriteReferences(writer, spec.payloads);
+                        WriteReferenceListOp(writer, spec.payloads);
                     }
                     if (!spec.variantSelections.empty()) {
                         writer.Key("variantSelections");
@@ -484,18 +533,6 @@ namespace sky::scene {
                 candidate.subLayers.emplace_back(subs[i].GetString(), subs[i].GetStringLength());
             }
         }
-        if (doc.HasMember("mutedLayers")) {
-            const auto &muted = doc["mutedLayers"];
-            if (!muted.IsArray() || muted.Size() > SceneLayerData::MAX_SUBLAYERS) {
-                return {SceneError::PARSE_ERROR, {}, "'mutedLayers' must be a bounded string array"};
-            }
-            for (rapidjson::SizeType i = 0; i < muted.Size(); ++i) {
-                if (!muted[i].IsString() || muted[i].GetStringLength() == 0) {
-                    return {SceneError::PARSE_ERROR, {}, "'mutedLayers' entries must be non-empty strings"};
-                }
-                candidate.mutedLayers.emplace_back(muted[i].GetString(), muted[i].GetStringLength());
-            }
-        }
 
         if (doc.HasMember("prims")) {
             const auto &prims = doc["prims"];
@@ -542,20 +579,14 @@ namespace sky::scene {
                     }
                     spec.active = obj["active"].GetBool();
                 }
-                if (obj.HasMember("clearReferences")) {
-                    if (!obj["clearReferences"].IsBool()) {
-                        return {SceneError::PARSE_ERROR, path, "Prim 'clearReferences' must be a bool"};
-                    }
-                    spec.clearReferences = obj["clearReferences"].GetBool();
-                }
                 if (obj.HasMember("references")) {
-                    if (auto status = ParseReferences(obj["references"], spec.references); !status) {
+                    if (auto status = ParseReferenceListOp(obj["references"], spec.references); !status) {
                         status.path = path;
                         return status;
                     }
                 }
                 if (obj.HasMember("payloads")) {
-                    if (auto status = ParseReferences(obj["payloads"], spec.payloads); !status) {
+                    if (auto status = ParseReferenceListOp(obj["payloads"], spec.payloads); !status) {
                         status.path = path;
                         return status;
                     }

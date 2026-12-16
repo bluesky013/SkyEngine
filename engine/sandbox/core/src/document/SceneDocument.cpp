@@ -91,6 +91,12 @@ namespace sky::editor {
     {
         return false;
     }
+    SceneExportDocumentResult SceneDocument::ExportScene(const SceneExportDocumentRequest &) const
+    {
+        SceneExportDocumentResult result;
+        result.error = "Active scene document does not support scene export";
+        return result;
+    }
     SceneDocument *SceneDocument::AsSceneDocument()
     {
         return this;

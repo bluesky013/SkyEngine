@@ -30,17 +30,12 @@ namespace sky::scene {
 
         SceneStatus Save();
         SceneStatus SaveEditLayer();
-        SceneStatus SaveLayer(const std::string &layerPath);
-        SceneStatus ExportRootToString(std::string &out) const;
-        SceneStatus ExportLayerToString(const std::string &layerPath, std::string &out) const;
         bool        IsDirty() const;
-        bool        IsLayerDirty(const std::string &layerPath) const;
         std::string GetRootLayerPath() const;
 
         // Sublayer collaboration & stack operations (strongest first).
         std::vector<std::string> GetSubLayers() const;
         std::vector<std::string> GetLocalLayerPaths() const;
-        bool                     HasLocalLayer(const std::string &layerPath) const;
         SceneStatus              AddSubLayer(const std::string &relativePath, bool createIfMissing = true);
         SceneStatus              RemoveSubLayer(const std::string &relativePath);
         SceneStatus              ReorderSubLayer(const std::string &relativePath, size_t newIndex);
@@ -52,6 +47,12 @@ namespace sky::scene {
 
         // Collects every auxiliary disk file (non-root local sublayers + transitively referenced Prefabs and their sublayers).
         void CollectAuxiliaryFilePaths(std::vector<std::string> &outAbsolutePaths) const;
+
+        // Transient OpenUSD-style SessionLayer (in-memory only, stronger than RootLayer, never dirties disk files).
+        SceneStatus SetSessionTransform(const std::string &primPath, const Transform &local);
+        SceneStatus ClearSessionTransform(const std::string &primPath);
+        void        ClearSessionLayer();
+        bool        HasSessionOverrides() const;
 
         // Read-only layer inspection for exporters (e.g. layered OpenUSD export).
         const SceneLayerData *GetRootLayerData() const;
@@ -76,13 +77,8 @@ namespace sky::scene {
         bool                                 HasComponentFieldAuthoredInEditLayer(const std::string &primPath,
                                                                                   const std::string &componentName,
                                                                                   std::string_view   fieldPath) const;
-        bool                                 IsComponentPresent(const std::string &primPath, const std::string &componentName) const;
-        std::vector<std::string>             ListComponents(const std::string &primPath) const;
         std::vector<ComposedSubSystemConfig> CollectWorldConfigs() const;
         SceneStatus                          ReadWorldConfig(const std::string &subSystemName, ComposedSubSystemConfig &out) const;
-        SceneStatus                          ReadWorldConfigField(const std::string &subSystemName,
-                                                                  std::string_view   fieldPath,
-                                                                  ScenePropertyOrigin &out) const;
         bool                                 HasWorldConfigFieldAuthoredInEditLayer(const std::string &subSystemName,
                                                                                     std::string_view   fieldPath) const;
         bool                                 IsWorldConfigPresent(const std::string &subSystemName, bool &outEnabled) const;
@@ -127,7 +123,6 @@ namespace sky::scene {
 
         // Component & WorldConfig sparse authoring.
         SceneStatus SetComponentPresent(const std::string &primPath, const std::string &componentName, bool present);
-        SceneStatus ClearComponentPresent(const std::string &primPath, const std::string &componentName);
         SceneStatus SetComponentField(const std::string &primPath,
                                       const std::string &componentName,
                                       std::string_view   fieldPath,
@@ -136,9 +131,7 @@ namespace sky::scene {
         SceneStatus SetComponentFields(const std::string &primPath, const std::string &componentName, const SceneValueObject &fields);
 
         SceneStatus SetWorldConfigPresent(const std::string &subSystemName, bool present);
-        SceneStatus ClearWorldConfigPresent(const std::string &subSystemName);
         SceneStatus SetWorldConfigEnabled(const std::string &subSystemName, bool enabled);
-        SceneStatus ClearWorldConfigEnabled(const std::string &subSystemName);
         SceneStatus SetWorldConfigField(const std::string &subSystemName, std::string_view fieldPath, const SceneValue &value);
         SceneStatus ClearWorldConfigField(const std::string &subSystemName, std::string_view fieldPath);
         SceneStatus SetWorldConfigFields(const std::string &subSystemName, const SceneValueObject &fields);

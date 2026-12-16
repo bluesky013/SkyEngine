@@ -10,7 +10,7 @@
 namespace sky::editor::test {
     class StructureDocument final : public SceneDocument {
     public:
-        StructureDocument() : SceneDocument("test.usda"), world(World::CreateWorld())
+        StructureDocument() : SceneDocument("test.world"), world(World::CreateWorld())
         {
         }
         World *GetWorld() const override

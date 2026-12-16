@@ -175,7 +175,7 @@ namespace sky::editor {
         SceneDocumentOpenContext context;
         context.sourceId         = Uuid::CreateWithSeed(43);
         context.projectDirectory = "project";
-        context.path             = "first.usda";
+        context.path             = "first.world";
         context.workspaceId      = "task-a";
         context.profileId        = "static";
         std::string error;
@@ -183,7 +183,7 @@ namespace sky::editor {
         ASSERT_TRUE(first);
         EXPECT_EQ(first->AsSceneDocument(), first.get());
         EXPECT_TRUE(error.empty());
-        context.path = "renamed.usda";
+        context.path = "renamed.world";
         EXPECT_EQ(service.OpenScene(context, ".testscene", error), first);
         EXPECT_EQ(loads, 1);
         context.workspaceId = "task-b";

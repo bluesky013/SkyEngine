@@ -214,27 +214,27 @@ namespace sky::scene {
         };
 
         struct PrimDraft {
-            bool                                      defined = false;
-            bool                                      fromReference = false;
-            std::string                               definingLayerPath;
-            std::string                               typeName;
-            std::optional<Uuid>                       uuid;
-            std::optional<std::string>                displayName;
-            std::optional<bool>                       active;
-            bool                                      referencesClosed = false;
-            std::vector<SceneReference>               references;
-            std::vector<std::string>                  referenceOwnerLayers;
-            std::optional<Vector3>                    translate;
-            std::optional<Quaternion>                 orient;
-            std::optional<Vector3>                    scale;
-            std::string                               translateLayer;
-            std::string                               orientLayer;
-            std::string                               scaleLayer;
-            bool                                      translateFromRef = false;
-            bool                                      orientFromRef    = false;
-            bool                                      scaleFromRef     = false;
-            std::map<std::string, std::optional<bool>> componentPresent;
-            std::map<std::string, SceneValueObject>    componentFields;
+            bool                                                        defined = false;
+            bool                                                        fromReference = false;
+            std::string                                                 definingLayerPath;
+            std::string                                                 typeName;
+            std::optional<Uuid>                                         uuid;
+            std::optional<std::string>                                  displayName;
+            std::optional<bool>                                         active;
+            std::vector<std::pair<SceneReferenceListOp, std::string>>   referenceListOps;
+            std::vector<SceneReference>                                 references;
+            std::vector<std::string>                                    referenceOwnerLayers;
+            std::optional<Vector3>                                      translate;
+            std::optional<Quaternion>                                   orient;
+            std::optional<Vector3>                                      scale;
+            std::string                                                 translateLayer;
+            std::string                                                 orientLayer;
+            std::string                                                 scaleLayer;
+            bool                                                        translateFromRef = false;
+            bool                                                        orientFromRef    = false;
+            bool                                                        scaleFromRef     = false;
+            std::map<std::string, std::optional<bool>>                  componentPresent;
+            std::map<std::string, SceneValueObject>                     componentFields;
         };
 
         struct ConfigDraft {
@@ -268,14 +268,8 @@ namespace sky::scene {
             if (!draft.active.has_value() && spec.active.has_value()) {
                 draft.active = spec.active;
             }
-            if (!draft.referencesClosed) {
-                for (const auto &ref : spec.references) {
-                    draft.references.push_back(ref);
-                    draft.referenceOwnerLayers.push_back(layerPath);
-                }
-                if (spec.clearReferences) {
-                    draft.referencesClosed = true;
-                }
+            if (!spec.references.Empty()) {
+                draft.referenceListOps.emplace_back(spec.references, layerPath);
             }
             if (!draft.translate.has_value() && spec.transform.translate.has_value()) {
                 draft.translate        = spec.transform.translate;
@@ -355,8 +349,17 @@ namespace sky::scene {
     } // namespace
 
     struct SceneStage::Impl {
+        struct CachedStageCompose {
+            std::vector<std::string>                       stackPaths;
+            std::map<std::string, PrimDraft>               drafts;
+            std::map<std::string, ComposedPrim>            prims;
+            std::map<std::string, ComposedSubSystemConfig> configs;
+        };
+
         std::string                                        rootLayerPath;
         std::string                                        editLayerPath;
+        SceneLayerData                                     sessionLayer;
+        std::unordered_set<std::string>                    sessionMutedLayers;
         std::map<std::string, LayerRecord>                 localLayers;
         std::map<std::string, LayerRecord>                 referencedLayers;
         std::vector<std::string>                           localLayerOrder;
@@ -366,6 +369,7 @@ namespace sky::scene {
         std::map<std::string, PrimDraft>                   composedDrafts;
         ChangeCallback                                     changeCallback;
 
+        // OpenUSD ArResolver anchor semantics: relative paths always resolve strictly against their declaring layer.
         std::string ResolveRelative(const std::string &ownerLayerPath, const std::string &rel) const
         {
             if (rel.empty()) {
@@ -375,22 +379,70 @@ namespace sky::scene {
             if (parsed.is_absolute()) {
                 return NormalizePathKey(parsed.string());
             }
-            if (!ownerLayerPath.empty()) {
-                const fs::path candidate = fs::path(ownerLayerPath).parent_path() / parsed;
-                std::error_code ec;
-                if (fs::exists(candidate, ec) && !ec) {
-                    return NormalizePathKey(candidate.string());
-                }
-            }
-            if (!rootLayerPath.empty()) {
-                const fs::path rootCandidate = fs::path(rootLayerPath).parent_path() / parsed;
-                std::error_code ec;
-                if (fs::exists(rootCandidate, ec) && !ec) {
-                    return NormalizePathKey(rootCandidate.string());
-                }
-            }
             const fs::path baseDir = !ownerLayerPath.empty() ? fs::path(ownerLayerPath).parent_path() : fs::path(rootLayerPath).parent_path();
             return NormalizePathKey((baseDir / parsed).string());
+        }
+
+        void ResolveDraftReferences(PrimDraft &draft) const
+        {
+            draft.references.clear();
+            draft.referenceOwnerLayers.clear();
+            if (draft.referenceListOps.empty()) {
+                return;
+            }
+            struct RefEntry {
+                SceneReference ref;
+                std::string    ownerLayer;
+                std::string    resolvedAsset;
+            };
+            const auto sameEntry = [](const RefEntry &a, const RefEntry &b) {
+                return a.resolvedAsset == b.resolvedAsset && a.ref.primPath == b.ref.primPath;
+            };
+            std::vector<RefEntry> composed;
+            // Apply ListOps weakest -> strongest per OpenUSD SdfListOp semantics.
+            for (auto it = draft.referenceListOps.rbegin(); it != draft.referenceListOps.rend(); ++it) {
+                const auto &[op, owner] = *it;
+                if (op.explicitMode) {
+                    composed.clear();
+                    for (const auto &r : op.explicitItems) {
+                        RefEntry e{r, owner, ResolveRelative(owner, r.asset)};
+                        if (std::find_if(composed.begin(), composed.end(), [&](const RefEntry &x) { return sameEntry(x, e); }) == composed.end()) {
+                            composed.push_back(std::move(e));
+                        }
+                    }
+                    continue;
+                }
+                for (const auto &del : op.deleteItems) {
+                    const std::string delResolved = ResolveRelative(owner, del.asset);
+                    std::erase_if(composed, [&](const RefEntry &e) {
+                        const bool sameAsset = (e.ref.asset == del.asset) || (!delResolved.empty() && e.resolvedAsset == delResolved);
+                        return sameAsset && (del.primPath.empty() || e.ref.primPath == del.primPath);
+                    });
+                }
+                std::vector<RefEntry> prepended;
+                for (const auto &r : op.prependItems) {
+                    RefEntry e{r, owner, ResolveRelative(owner, r.asset)};
+                    std::erase_if(composed, [&](const RefEntry &x) { return sameEntry(x, e); });
+                    if (std::find_if(prepended.begin(), prepended.end(), [&](const RefEntry &x) { return sameEntry(x, e); }) == prepended.end()) {
+                        prepended.push_back(std::move(e));
+                    }
+                }
+                if (!prepended.empty()) {
+                    composed.insert(composed.begin(), std::make_move_iterator(prepended.begin()), std::make_move_iterator(prepended.end()));
+                }
+                for (const auto &r : op.appendItems) {
+                    RefEntry e{r, owner, ResolveRelative(owner, r.asset)};
+                    if (std::find_if(composed.begin(), composed.end(), [&](const RefEntry &x) { return sameEntry(x, e); }) == composed.end()) {
+                        composed.push_back(std::move(e));
+                    }
+                }
+            }
+            draft.references.reserve(composed.size());
+            draft.referenceOwnerLayers.reserve(composed.size());
+            for (auto &e : composed) {
+                draft.references.push_back(std::move(e.ref));
+                draft.referenceOwnerLayers.push_back(std::move(e.ownerLayer));
+            }
         }
 
         LayerRecord *FindLocalLayer(const std::string &pathOrRel)
@@ -435,18 +487,12 @@ namespace sky::scene {
             return FindLocalLayer(rootLayerPath);
         }
 
-        bool IsMutedInRoot(const std::string &canonicalLayerPath) const
+        bool IsMutedInSession(const std::string &canonicalLayerPath) const
         {
-            const auto *root = FindLocalLayer(rootLayerPath);
-            if (!root || canonicalLayerPath == rootLayerPath) {
+            if (canonicalLayerPath.empty() || canonicalLayerPath == rootLayerPath) {
                 return false;
             }
-            for (const auto &entry : root->data.mutedLayers) {
-                if (entry == canonicalLayerPath || ResolveRelative(rootLayerPath, entry) == canonicalLayerPath) {
-                    return true;
-                }
-            }
-            return false;
+            return sessionMutedLayers.contains(canonicalLayerPath);
         }
 
         SceneStatus EnsureLayerLoaded(const std::string &canonicalPath, bool isLocal, const SceneLayerData *&outData)
@@ -492,7 +538,7 @@ namespace sky::scene {
                 visiting.erase(layerPath);
                 return status;
             }
-            if (!respectRootMute || !IsMutedInRoot(layerPath)) {
+            if (!respectRootMute || !IsMutedInSession(layerPath)) {
                 outOrderedPaths.push_back(layerPath);
             }
             const std::vector<std::string> subs = data->subLayers;
@@ -526,6 +572,7 @@ namespace sky::scene {
                                      bool                                      isLocal,
                                      uint32_t                                  refDepth,
                                      std::unordered_set<std::string>          &activeRefChain,
+                                     std::unordered_map<std::string, CachedStageCompose> &composeCache,
                                      std::vector<std::string>                 &outStackPaths,
                                      std::map<std::string, PrimDraft>         &outDrafts,
                                      std::map<std::string, ComposedPrim>      &outPrims,
@@ -537,6 +584,16 @@ namespace sky::scene {
             if (!activeRefChain.insert(rootPath).second) {
                 return {SceneError::COMPOSITION_FAILED, rootPath, "Cyclic Prefab reference detected"};
             }
+            if (!isLocal) {
+                if (const auto cachedIt = composeCache.find(rootPath); cachedIt != composeCache.end()) {
+                    outStackPaths = cachedIt->second.stackPaths;
+                    outDrafts     = cachedIt->second.drafts;
+                    outPrims      = cachedIt->second.prims;
+                    outConfigs    = cachedIt->second.configs;
+                    activeRefChain.erase(rootPath);
+                    return {};
+                }
+            }
 
             std::unordered_set<std::string> subVisiting;
             if (const auto status = CollectLayerStackRecursive(rootPath, isLocal, isLocal, 0, subVisiting, outStackPaths); !status) {
@@ -546,6 +603,16 @@ namespace sky::scene {
 
             std::map<std::string, PrimDraft>   drafts;
             std::map<std::string, ConfigDraft> configDrafts;
+
+            // Transient SessionLayer is stronger than RootLayer (OpenUSD Stage session layer semantics).
+            if (isLocal) {
+                for (const auto &[primPath, spec] : sessionLayer.prims) {
+                    ApplyPrimSpecWeaker(drafts[primPath], spec, "<session>", false, false);
+                }
+                for (const auto &[cfgName, cfgSpec] : sessionLayer.worldConfig) {
+                    ApplyConfigSpecWeaker(configDrafts[cfgName], cfgSpec);
+                }
+            }
 
             for (const auto &lp : outStackPaths) {
                 const auto *layer = LookupLoadedLayer(lp);
@@ -560,9 +627,10 @@ namespace sky::scene {
                 }
             }
 
-            // Expand LIVRPS References (Prefabs) in deterministic path order; local opinions always override references.
+            // Evaluate reference ListOps and expand LIVRPS References (Prefabs) in deterministic path order.
             std::vector<std::string> pathsWithRefs;
-            for (const auto &[primPath, draft] : drafts) {
+            for (auto &[primPath, draft] : drafts) {
+                ResolveDraftReferences(draft);
                 if (!draft.references.empty()) {
                     pathsWithRefs.push_back(primPath);
                 }
@@ -582,7 +650,8 @@ namespace sky::scene {
                     std::map<std::string, PrimDraft>               refDrafts;
                     std::map<std::string, ComposedPrim>            refPrims;
                     std::map<std::string, ComposedSubSystemConfig> refConfigs;
-                    if (const auto status = ComposeStageFile(refAbs, false, refDepth + 1, activeRefChain, refStack, refDrafts, refPrims, refConfigs);
+                    if (const auto status =
+                            ComposeStageFile(refAbs, false, refDepth + 1, activeRefChain, composeCache, refStack, refDrafts, refPrims, refConfigs);
                         !status) {
                         activeRefChain.erase(rootPath);
                         return status;
@@ -701,19 +770,25 @@ namespace sky::scene {
             }
 
             outDrafts = std::move(drafts);
+            if (!isLocal) {
+                composeCache.emplace(rootPath, CachedStageCompose{outStackPaths, outDrafts, outPrims, outConfigs});
+            }
             activeRefChain.erase(rootPath);
             return {};
         }
 
         SceneStatus Recompose(bool forceFullResync, bool emitNotice)
         {
-            std::vector<std::string>                       nextOrder;
-            std::map<std::string, PrimDraft>               nextDrafts;
-            std::map<std::string, ComposedPrim>            nextPrims;
-            std::map<std::string, ComposedSubSystemConfig> nextConfigs;
-            std::unordered_set<std::string>                activeRefChain;
+            std::vector<std::string>                            nextOrder;
+            std::map<std::string, PrimDraft>                    nextDrafts;
+            std::map<std::string, ComposedPrim>                 nextPrims;
+            std::map<std::string, ComposedSubSystemConfig>      nextConfigs;
+            std::unordered_set<std::string>                     activeRefChain;
+            std::unordered_map<std::string, CachedStageCompose> composeCache;
 
-            if (const auto status = ComposeStageFile(rootLayerPath, true, 0, activeRefChain, nextOrder, nextDrafts, nextPrims, nextConfigs); !status) {
+            if (const auto status =
+                    ComposeStageFile(rootLayerPath, true, 0, activeRefChain, composeCache, nextOrder, nextDrafts, nextPrims, nextConfigs);
+                !status) {
                 return status;
             }
 
@@ -803,7 +878,7 @@ namespace sky::scene {
             if (root->data.role == LayerRole::ASSEMBLY && !root->data.subLayers.empty() && root->data.prims.empty()) {
                 for (const auto &subRel : root->data.subLayers) {
                     const std::string subAbs = ResolveRelative(rootLayerPath, subRel);
-                    if (!subAbs.empty() && !IsMutedInRoot(subAbs) && localLayers.contains(subAbs)) {
+                    if (!subAbs.empty() && !IsMutedInSession(subAbs) && localLayers.contains(subAbs)) {
                         return subAbs;
                     }
                 }
@@ -857,12 +932,17 @@ namespace sky::scene {
             }
             for (const auto &[primPath, spec] : layer->prims) {
                 (void)primPath;
-                for (const auto &ref : spec.references) {
-                    const std::string refAbs = ResolveRelative(layerPath, ref.asset);
-                    if (!refAbs.empty()) {
-                        CollectReferencedFilesRecursive(refAbs, visited, outPaths);
+                const auto visitList = [&](const std::vector<SceneReference> &refs) {
+                    for (const auto &ref : refs) {
+                        const std::string refAbs = ResolveRelative(layerPath, ref.asset);
+                        if (!refAbs.empty()) {
+                            CollectReferencedFilesRecursive(refAbs, visited, outPaths);
+                        }
                     }
-                }
+                };
+                visitList(spec.references.explicitItems);
+                visitList(spec.references.prependItems);
+                visitList(spec.references.appendItems);
             }
         }
     };
@@ -1040,34 +1120,6 @@ namespace sky::scene {
         return {};
     }
 
-    SceneStatus SceneStage::SaveLayer(const std::string &layerPath)
-    {
-        auto *rec = impl->FindLocalLayer(layerPath);
-        if (!rec || rec->inMemory) {
-            return {SceneError::NOT_FOUND, layerPath, "Scene layer not found in local layer stack"};
-        }
-        if (const auto s = SaveSceneLayerFileAtomic(rec->path, rec->data); !s) {
-            return s;
-        }
-        SerializeSceneLayerJson(rec->data, rec->diskSerialized, true);
-        rec->dirty = false;
-        return {};
-    }
-
-    SceneStatus SceneStage::ExportRootToString(std::string &out) const
-    {
-        return ExportLayerToString(impl->rootLayerPath, out);
-    }
-
-    SceneStatus SceneStage::ExportLayerToString(const std::string &layerPath, std::string &out) const
-    {
-        const auto *rec = impl->FindLocalLayer(layerPath);
-        if (!rec) {
-            return {SceneError::NOT_FOUND, layerPath, "Scene layer not found"};
-        }
-        return SerializeSceneLayerJson(rec->data, out, true);
-    }
-
     bool SceneStage::IsDirty() const
     {
         for (const auto &[path, rec] : impl->localLayers) {
@@ -1077,12 +1129,6 @@ namespace sky::scene {
             }
         }
         return false;
-    }
-
-    bool SceneStage::IsLayerDirty(const std::string &layerPath) const
-    {
-        const auto *rec = impl->FindLocalLayer(layerPath);
-        return rec && rec->dirty;
     }
 
     std::string SceneStage::GetRootLayerPath() const
@@ -1111,11 +1157,6 @@ namespace sky::scene {
             }
         }
         return paths;
-    }
-
-    bool SceneStage::HasLocalLayer(const std::string &layerPath) const
-    {
-        return impl->FindLocalLayer(layerPath) != nullptr;
     }
 
     SceneStatus SceneStage::AddSubLayer(const std::string &relativePath, bool createIfMissing)
@@ -1165,9 +1206,7 @@ namespace sky::scene {
         }
         const std::string removedAbs = impl->ResolveRelative(impl->rootLayerPath, *it);
         subs.erase(it);
-        std::erase_if(root->data.mutedLayers, [&](const std::string &m) {
-            return m == relativePath || impl->ResolveRelative(impl->rootLayerPath, m) == removedAbs;
-        });
+        impl->sessionMutedLayers.erase(removedAbs);
         root->dirty = true;
         if (impl->editLayerPath == removedAbs) {
             impl->editLayerPath = impl->SelectDefaultEditLayer();
@@ -1199,7 +1238,7 @@ namespace sky::scene {
 
     SceneStatus SceneStage::SetLayerMuted(const std::string &layerPathOrRel, bool muted)
     {
-        auto *root = impl->FindLocalLayer(impl->rootLayerPath);
+        const auto *root = impl->FindLocalLayer(impl->rootLayerPath);
         if (!root) {
             return {SceneError::NOT_FOUND, layerPathOrRel, "Root layer not found"};
         }
@@ -1207,30 +1246,26 @@ namespace sky::scene {
         if (targetAbs == impl->rootLayerPath) {
             return {SceneError::INVALID_INPUT, layerPathOrRel, "Cannot mute the root layer"};
         }
-        // Match against an existing sublayer entry so mutedLayers stores stable relative paths.
-        std::string matchedRel;
+        bool knownSubLayer = false;
         for (const auto &subRel : root->data.subLayers) {
             if (subRel == layerPathOrRel || impl->ResolveRelative(impl->rootLayerPath, subRel) == targetAbs) {
-                matchedRel = subRel;
+                knownSubLayer = true;
                 break;
             }
         }
-        if (matchedRel.empty()) {
+        if (!knownSubLayer) {
             return {SceneError::NOT_FOUND, layerPathOrRel, "Layer is not a sublayer of this scene"};
         }
-        auto &mutedList = root->data.mutedLayers;
-        const bool alreadyMuted = std::find(mutedList.begin(), mutedList.end(), matchedRel) != mutedList.end();
+        const bool alreadyMuted = impl->sessionMutedLayers.contains(targetAbs);
         if (muted && !alreadyMuted) {
-            mutedList.push_back(matchedRel);
-            root->dirty = true;
+            impl->sessionMutedLayers.insert(targetAbs);
             if (impl->editLayerPath == targetAbs) {
                 impl->editLayerPath = impl->SelectDefaultEditLayer();
             }
             return impl->Recompose(true, true);
         }
         if (!muted && alreadyMuted) {
-            std::erase(mutedList, matchedRel);
-            root->dirty = true;
+            impl->sessionMutedLayers.erase(targetAbs);
             return impl->Recompose(true, true);
         }
         return {};
@@ -1239,7 +1274,52 @@ namespace sky::scene {
     bool SceneStage::IsLayerMuted(const std::string &layerPathOrRel) const
     {
         const std::string targetAbs = impl->ResolveRelative(impl->rootLayerPath, layerPathOrRel);
-        return impl->IsMutedInRoot(targetAbs);
+        return impl->IsMutedInSession(targetAbs);
+    }
+
+    SceneStatus SceneStage::SetSessionTransform(const std::string &primPath, const Transform &local)
+    {
+        if (!IsFiniteTransform(local)) {
+            return {SceneError::INVALID_INPUT, primPath, "Session transform contains non-finite or zero scale values"};
+        }
+        if (!impl->composedPrims.contains(primPath)) {
+            return {SceneError::NOT_FOUND, primPath, "Scene prim not found"};
+        }
+        auto &spec               = impl->sessionLayer.prims[primPath];
+        spec.specifier           = PrimSpecifier::OVER;
+        spec.transform.translate = local.translation;
+        spec.transform.orient    = local.rotation;
+        spec.transform.scale     = local.scale;
+        return impl->Recompose(false, true);
+    }
+
+    SceneStatus SceneStage::ClearSessionTransform(const std::string &primPath)
+    {
+        const auto it = impl->sessionLayer.prims.find(primPath);
+        if (it == impl->sessionLayer.prims.end()) {
+            return {};
+        }
+        it->second.transform = {};
+        if (it->second.Empty()) {
+            impl->sessionLayer.prims.erase(it);
+        }
+        return impl->Recompose(false, true);
+    }
+
+    void SceneStage::ClearSessionLayer()
+    {
+        const bool hadAny = HasSessionOverrides();
+        impl->sessionLayer.prims.clear();
+        impl->sessionLayer.worldConfig.clear();
+        impl->sessionMutedLayers.clear();
+        if (hadAny) {
+            (void)impl->Recompose(true, true);
+        }
+    }
+
+    bool SceneStage::HasSessionOverrides() const
+    {
+        return !impl->sessionLayer.prims.empty() || !impl->sessionLayer.worldConfig.empty() || !impl->sessionMutedLayers.empty();
     }
 
     std::string SceneStage::GetEditTargetLayerPath() const
@@ -1300,7 +1380,7 @@ namespace sky::scene {
         if (const auto s = impl->Recompose(true, out.changed); !s) {
             return s;
         }
-        if (!impl->FindLocalLayer(impl->editLayerPath) || impl->IsMutedInRoot(impl->editLayerPath)) {
+        if (!impl->FindLocalLayer(impl->editLayerPath) || impl->IsMutedInSession(impl->editLayerPath)) {
             impl->editLayerPath = impl->SelectDefaultEditLayer();
             out.editLayerReset  = true;
         }
@@ -1543,25 +1623,6 @@ namespace sky::scene {
         return cit != pit->second.components.end() && LookupFieldPath(cit->second.fields, fieldPath) != nullptr;
     }
 
-    bool SceneStage::IsComponentPresent(const std::string &primPath, const std::string &componentName) const
-    {
-        const auto pit = impl->composedPrims.find(primPath);
-        return pit != impl->composedPrims.end() && pit->second.components.contains(componentName);
-    }
-
-    std::vector<std::string> SceneStage::ListComponents(const std::string &primPath) const
-    {
-        std::vector<std::string> out;
-        if (const auto pit = impl->composedPrims.find(primPath); pit != impl->composedPrims.end()) {
-            out.reserve(pit->second.components.size());
-            for (const auto &[name, fields] : pit->second.components) {
-                (void)fields;
-                out.push_back(name);
-            }
-        }
-        return out;
-    }
-
     std::vector<ComposedSubSystemConfig> SceneStage::CollectWorldConfigs() const
     {
         std::vector<ComposedSubSystemConfig> out;
@@ -1580,31 +1641,6 @@ namespace sky::scene {
             return {SceneError::NOT_FOUND, subSystemName, "World subsystem config not found"};
         }
         out = it->second;
-        return {};
-    }
-
-    SceneStatus SceneStage::ReadWorldConfigField(const std::string &subSystemName, std::string_view fieldPath, ScenePropertyOrigin &out) const
-    {
-        out = {};
-        if (const auto it = impl->composedConfigs.find(subSystemName); it != impl->composedConfigs.end()) {
-            if (const auto *val = LookupFieldPath(it->second.fields, fieldPath)) {
-                out.exists = true;
-                out.value  = *val;
-            }
-        }
-        out.authoredInEditLayer = HasWorldConfigFieldAuthoredInEditLayer(subSystemName, fieldPath);
-        for (const auto &lp : impl->localLayerOrder) {
-            const auto *layer = impl->LookupLoadedLayer(lp);
-            if (!layer) {
-                continue;
-            }
-            if (const auto cit = layer->worldConfig.find(subSystemName); cit != layer->worldConfig.end()) {
-                if (LookupFieldPath(cit->second.fields, fieldPath) != nullptr) {
-                    out.resolvedLayerPath = lp;
-                    return {};
-                }
-            }
-        }
         return {};
     }
 
@@ -1874,8 +1910,12 @@ namespace sky::scene {
         const SceneLayerData backup = edit->data;
         auto                &spec   = edit->data.prims[primPath];
         SceneReference       ref{relativePrefabPath, targetPrimPath};
-        if (std::find(spec.references.begin(), spec.references.end(), ref) == spec.references.end()) {
-            spec.references.insert(spec.references.begin(), std::move(ref));
+        std::erase_if(spec.references.deleteItems, [&](const SceneReference &d) {
+            return d.asset == ref.asset && (d.primPath.empty() || d.primPath == ref.primPath);
+        });
+        auto &targetList = spec.references.explicitMode ? spec.references.explicitItems : spec.references.prependItems;
+        if (std::find(targetList.begin(), targetList.end(), ref) == targetList.end()) {
+            targetList.insert(targetList.begin(), std::move(ref));
         }
         if (const auto status = impl->Recompose(true, true); !status) {
             edit->data = backup;
@@ -1892,15 +1932,29 @@ namespace sky::scene {
         if (!edit) {
             return {SceneError::NOT_FOUND, {}, "Active edit layer is unavailable"};
         }
-        const auto it = edit->data.prims.find(primPath);
-        if (it == edit->data.prims.end()) {
-            return {SceneError::NOT_FOUND, primPath, "Prim has no edit-layer spec"};
-        }
-        const size_t removed = std::erase_if(it->second.references, [&](const SceneReference &r) {
+        const auto matchRef = [&](const SceneReference &r) {
             return r.asset == relativePrefabPath && (targetPrimPath.empty() || r.primPath == targetPrimPath);
-        });
-        if (removed == 0) {
-            return {SceneError::NOT_FOUND, relativePrefabPath, "Reference not found on active edit layer"};
+        };
+        size_t removedLocal = 0;
+        if (const auto it = edit->data.prims.find(primPath); it != edit->data.prims.end()) {
+            removedLocal += std::erase_if(it->second.references.prependItems, matchRef);
+            removedLocal += std::erase_if(it->second.references.appendItems, matchRef);
+            removedLocal += std::erase_if(it->second.references.explicitItems, matchRef);
+        }
+        // Check if a weaker layer still contributes this reference; if so, author a non-destructive delete ListOp.
+        const auto composedIt = impl->composedPrims.find(primPath);
+        const bool existsComposed =
+            composedIt != impl->composedPrims.end() &&
+            std::any_of(composedIt->second.references.begin(), composedIt->second.references.end(), matchRef);
+        if (removedLocal == 0 && !existsComposed) {
+            return {SceneError::NOT_FOUND, relativePrefabPath, "Reference not found on prim"};
+        }
+        if (existsComposed && removedLocal == 0) {
+            auto          &spec = edit->data.prims[primPath];
+            SceneReference delRef{relativePrefabPath, targetPrimPath};
+            if (std::find(spec.references.deleteItems.begin(), spec.references.deleteItems.end(), delRef) == spec.references.deleteItems.end()) {
+                spec.references.deleteItems.push_back(std::move(delRef));
+            }
         }
         PrunePrimSpec(edit->data, primPath);
         edit->dirty = true;
@@ -1934,7 +1988,7 @@ namespace sky::scene {
         if (!name.empty() && name != childName) {
             spec.displayName = name;
         }
-        spec.references.push_back({relativePrefabPath, targetPrimPath});
+        spec.references.prependItems.push_back({relativePrefabPath, targetPrimPath});
         edit->data.prims[primPath] = std::move(spec);
 
         if (const auto status = impl->Recompose(true, true); !status) {
@@ -2039,7 +2093,7 @@ namespace sky::scene {
             if (keepS) {
                 refSpec.transform.scale = keepTransform.scale;
             }
-            refSpec.references.push_back({relStr, prefabRoot});
+            refSpec.references.prependItems.push_back({relStr, prefabRoot});
             edit->data.prims[primPath] = std::move(refSpec);
             edit->dirty                = true;
             return impl->Recompose(true, true);
@@ -2189,22 +2243,6 @@ namespace sky::scene {
         return impl->Recompose(false, true);
     }
 
-    SceneStatus SceneStage::ClearComponentPresent(const std::string &primPath, const std::string &componentName)
-    {
-        auto *edit = impl->EditLayer();
-        if (!edit) {
-            return {SceneError::NOT_FOUND, {}, "Active edit layer is unavailable"};
-        }
-        if (const auto it = edit->data.prims.find(primPath); it != edit->data.prims.end()) {
-            if (const auto cit = it->second.components.find(componentName); cit != it->second.components.end()) {
-                cit->second.present.reset();
-            }
-            PrunePrimSpec(edit->data, primPath);
-            edit->dirty = true;
-        }
-        return impl->Recompose(false, true);
-    }
-
     SceneStatus SceneStage::SetComponentField(const std::string &primPath,
                                               const std::string &componentName,
                                               std::string_view   fieldPath,
@@ -2270,20 +2308,6 @@ namespace sky::scene {
         return impl->Recompose(false, true);
     }
 
-    SceneStatus SceneStage::ClearWorldConfigPresent(const std::string &subSystemName)
-    {
-        auto *edit = impl->EditLayer();
-        if (!edit) {
-            return {SceneError::NOT_FOUND, {}, "Active edit layer is unavailable"};
-        }
-        if (const auto it = edit->data.worldConfig.find(subSystemName); it != edit->data.worldConfig.end()) {
-            it->second.present.reset();
-            PruneWorldConfigSpec(edit->data, subSystemName);
-            edit->dirty = true;
-        }
-        return impl->Recompose(false, true);
-    }
-
     SceneStatus SceneStage::SetWorldConfigEnabled(const std::string &subSystemName, bool enabled)
     {
         if (subSystemName.empty()) {
@@ -2297,20 +2321,6 @@ namespace sky::scene {
         cfg.present = true;
         cfg.enabled = enabled;
         edit->dirty = true;
-        return impl->Recompose(false, true);
-    }
-
-    SceneStatus SceneStage::ClearWorldConfigEnabled(const std::string &subSystemName)
-    {
-        auto *edit = impl->EditLayer();
-        if (!edit) {
-            return {SceneError::NOT_FOUND, {}, "Active edit layer is unavailable"};
-        }
-        if (const auto it = edit->data.worldConfig.find(subSystemName); it != edit->data.worldConfig.end()) {
-            it->second.enabled.reset();
-            PruneWorldConfigSpec(edit->data, subSystemName);
-            edit->dirty = true;
-        }
         return impl->Recompose(false, true);
     }
 

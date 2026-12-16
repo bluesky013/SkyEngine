@@ -84,14 +84,36 @@ TEST(LayeredSceneStageTest, SublayerOverridesReorderMuteAndClearOpinion)
     ASSERT_EQ(lastChanges.componentChanges.size(), 1u);
     EXPECT_EQ(lastChanges.componentChanges[0].componentName, "SimpleRotateComponent");
 
-    // Muting agent layer reveals base layer values.
+    // Muting agent layer is a transient SessionLayer operation: reveals base values without dirtying disk layers.
+    ASSERT_TRUE(stage->Save());
+    EXPECT_FALSE(stage->IsDirty());
     ASSERT_TRUE(stage->SetLayerMuted("layers/town/agent.layer.world", true));
     EXPECT_TRUE(stage->IsLayerMuted("layers/town/agent.layer.world"));
+    EXPECT_FALSE(stage->IsDirty());
+    EXPECT_TRUE(stage->HasSessionOverrides());
     ASSERT_TRUE(stage->ReadTransform(lampPath, tr));
     EXPECT_FLOAT_EQ(tr.local.translation.x, 1.0F);
 
-    // Unmuting restores agent override.
+    // Unmuting restores agent override without dirtying root layer.
     ASSERT_TRUE(stage->SetLayerMuted("layers/town/agent.layer.world", false));
+    EXPECT_FALSE(stage->IsDirty());
+    EXPECT_FALSE(stage->HasSessionOverrides());
+    ASSERT_TRUE(stage->ReadTransform(lampPath, tr));
+    EXPECT_FLOAT_EQ(tr.local.translation.x, 10.0F);
+
+    // Transient SessionLayer transform overrides strongest layer without dirtying disk files.
+    Transform previewTr;
+    previewTr.translation = Vector3(42.0F, 0.0F, 0.0F);
+    ASSERT_TRUE(stage->SetSessionTransform(lampPath, previewTr));
+    EXPECT_FALSE(stage->IsDirty());
+    ASSERT_TRUE(stage->ReadTransform(lampPath, tr));
+    EXPECT_FLOAT_EQ(tr.local.translation.x, 42.0F);
+    ASSERT_TRUE(stage->ClearSessionTransform(lampPath));
+    ASSERT_TRUE(stage->ReadTransform(lampPath, tr));
+    EXPECT_FLOAT_EQ(tr.local.translation.x, 10.0F);
+    ASSERT_TRUE(stage->SetSessionTransform(lampPath, previewTr));
+    stage->ClearSessionLayer();
+    EXPECT_FALSE(stage->HasSessionOverrides());
     ASSERT_TRUE(stage->ReadTransform(lampPath, tr));
     EXPECT_FLOAT_EQ(tr.local.translation.x, 10.0F);
 
@@ -241,4 +263,38 @@ TEST(LayeredSceneStageTest, SaveSubtreeAsPrefabAndDetectWorldKinds)
     EXPECT_TRUE(IsAuxiliarySceneLayerPath("layers/main/base.layer.world"));
     EXPECT_TRUE(IsAuxiliarySceneLayerPath("prefabs/bench.prefab.world"));
     EXPECT_FALSE(IsAuxiliarySceneLayerPath("levels/main.world"));
+}
+
+TEST(LayeredSceneStageTest, ReferenceListOpNonDestructiveDeleteAcrossSublayers)
+{
+    TempDir tmp;
+
+    const fs::path              prefabPath = tmp.path / "prefabs/prop.prefab.world";
+    std::unique_ptr<SceneStage> prefabStage;
+    ASSERT_TRUE(SceneStage::CreatePrefab(prefabPath.string(), "Prop", prefabStage));
+    std::string childPath;
+    ASSERT_TRUE(prefabStage->CreatePrim("/Prop", "Badge", "Actor", Uuid::Create(), childPath));
+    ASSERT_TRUE(prefabStage->Save());
+
+    const fs::path              scenePath = tmp.path / "levels/arena.world";
+    std::unique_ptr<SceneStage> stage;
+    ASSERT_TRUE(SceneStage::Create(scenePath.string(), stage));
+    std::string instPath;
+    ASSERT_TRUE(stage->InstantiatePrefab("", "PropInst", "../../../prefabs/prop.prefab.world", "/Prop", Uuid::Create(), instPath));
+    ASSERT_TRUE(stage->Save());
+
+    ComposedPrim badge;
+    ASSERT_TRUE(stage->ReadPrim(instPath + "/Badge", badge));
+
+    // Stronger sublayer removes the weaker layer's reference via non-destructive ListOp delete.
+    ASSERT_TRUE(stage->AddSubLayer("layers/arena/override.layer.world", true));
+    ASSERT_TRUE(stage->SetEditTargetLayer("layers/arena/override.layer.world"));
+    ASSERT_TRUE(stage->RemoveReference(instPath, "../../../prefabs/prop.prefab.world", "/Prop"));
+    EXPECT_FALSE(stage->ReadPrim(instPath + "/Badge", badge));
+    ASSERT_TRUE(stage->Save());
+
+    // Reopening from disk preserves the delete ListOp cleanly.
+    std::unique_ptr<SceneStage> reopened;
+    ASSERT_TRUE(SceneStage::Open(scenePath.string(), reopened));
+    EXPECT_FALSE(reopened->ReadPrim(instPath + "/Badge", badge));
 }

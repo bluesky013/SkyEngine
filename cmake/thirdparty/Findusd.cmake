@@ -162,7 +162,9 @@ foreach(_configuration Debug Release)
         set(_condition "$<NOT:$<CONFIG:Debug>>")
     endif()
     if(WIN32)
-        file(GLOB _runtimes "${3RD_PATH}/usd/${_configuration}/bin/usd_ms.dll"
+        file(GLOB _runtimes
+            "${3RD_PATH}/usd/${_configuration}/bin/usd_ms*.dll"
+            "${3RD_PATH}/usd/${_configuration}/lib/usd_ms*.dll"
             "${3RD_PATH}/onetbb/${_configuration}/bin/tbb12*.dll")
     elseif(APPLE)
         file(GLOB _runtimes "${3RD_PATH}/usd/${_configuration}/lib/libusd_ms*.dylib"

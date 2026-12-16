@@ -1,8 +1,8 @@
 ## REMOVED Requirements
 
 ### Requirement: AssetTool hosts unified offline USD-to-World cooking under SKY_BUILD_USD
-**Reason**: Edit-time scene authoring and offline World cooking are now decoupled from OpenUSD; native layered `.world` scenes (with Sublayers and Prefab references) are cooked directly by `Content.Builder`'s `WorldBuilder` across all platforms with zero USD SDK dependency, while `plugins/usd` becomes an optional Interchange export/import plugin.
-**Migration**: Replace `.usda` scene cooking with native layered `.world` scenes cooked by `WorldBuilder`; use `SkyUsd.Interchange` via `AssetTool --import-scene` / `--export-scene` for USD file exchange.
+**Reason**: Edit-time scene authoring and offline World cooking are now decoupled from OpenUSD; native layered `.world` scenes (with Sublayers and Prefab references) are cooked directly by `Content.Builder`'s `WorldBuilder` across all platforms with zero USD SDK dependency, while `plugins/usd` becomes an optional export-only OpenUSD plugin.
+**Migration**: Replace `.usda` scene cooking with native layered `.world` scenes cooked by `WorldBuilder`; use `SkyUsd.Exporter` via `AssetTool --export-scene` for OpenUSD export.
 
 ## MODIFIED Requirements
 
@@ -25,11 +25,11 @@ Compiling a composed native layered `SceneStage` to `WorldAssetData` (via `Compi
 
 ## ADDED Requirements
 
-### Requirement: AssetTool supports plugin-backed scene export and import without linking OpenUSD
+### Requirement: AssetTool supports plugin-backed scene export without linking OpenUSD
 
-`AssetTool` SHALL expose `--export-scene <scene.world> --format <id> --output <path>` (with `--flatten`, `--no-meshes`, `--no-materials` flags) and `--import-scene <input> --format <id> --output <scene.world>` dispatched through `SceneInterchangeRegistry`. When `SKY_BUILD_USD=ON`, `AssetTool` SHALL load `SkyUsd.Metadata` and `SkyUsd.Interchange` (validating the compiled SDK manifest once per process and preserving third-party licenses in distribution packages) to provide `format=usd`; when `SKY_BUILD_USD=OFF`, `AssetTool` SHALL continue cooking all native `.world` scenes and SHALL return an explicit error only if a `usd` export/import command is invoked.
+`AssetTool` SHALL expose `--export-scene <scene.world> --format <id> --output <path>` (with `--flatten`, `--no-meshes`, `--no-materials`, `--include-custom-components` flags) dispatched through `SceneInterchangeRegistry`. When `SKY_BUILD_USD=ON`, `AssetTool` SHALL load `SkyUsd.Metadata` and `SkyUsd.Exporter` (validating the compiled SDK manifest once per process and preserving third-party licenses in distribution packages) to provide `format=usd`; when `SKY_BUILD_USD=OFF`, `AssetTool` SHALL continue cooking all native `.world` scenes and SHALL return an explicit error only if a `usd` export command is invoked.
 
-#### Scenario: AssetTool cooks native scenes without USD and exports USD when SkyUsd.Interchange is enabled
+#### Scenario: AssetTool cooks native scenes without USD and exports USD when SkyUsd.Exporter is enabled
 - **WHEN** `AssetTool --cook-all` runs with `SKY_BUILD_USD=OFF` on a project containing layered `.world` scenes and Prefabs
 - **THEN** all `World` products SHALL cook cleanly without loading any `SkyUsd.*` module
-- **AND** when `SKY_BUILD_USD=ON` and `AssetTool --export-scene` runs with `--format usd`, `SkyUsd.Interchange` SHALL write standard `.usda`/`.usd` output without `AssetTool` linking `3rdParty::usd`
+- **AND** when `SKY_BUILD_USD=ON` and `AssetTool --export-scene` runs with `--format usd`, `SkyUsd.Exporter` SHALL write standard `.usda`/`.usd` output without `AssetTool` linking `3rdParty::usd`

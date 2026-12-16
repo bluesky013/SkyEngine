@@ -81,20 +81,6 @@ namespace sky::usd {
                                   std::vector<Quaternion>,
                                   std::vector<UsdAssetPath>>;
 
-    struct UsdAttributeInfo {
-        bool        exists              = false;
-        bool        authoredInEditLayer = false;
-        std::string resolvedLayerPath;
-        UsdValue    value = false;
-    };
-
-    struct UsdTransformData {
-        Transform local;
-        bool      hasTranslate = false;
-        bool      hasOrient    = false;
-        bool      hasScale     = false;
-    };
-
     struct UsdCameraData {
         float fovY      = 60.0F;
         float aspect    = 16.0F / 9.0F;
@@ -114,12 +100,6 @@ namespace sky::usd {
         bool    hasShaping   = false;
         float   coneAngleDeg = 45.0F;
         float   coneSoftness = 0.0F;
-    };
-
-    struct UsdReferenceSpec {
-        std::string assetPath;
-        std::string primPath;
-        bool        operator==(const UsdReferenceSpec &) const = default;
     };
 
     struct UsdMeshSubsetData {
@@ -170,30 +150,15 @@ namespace sky::usd {
         UsdCameraData                 camera;
         bool                          hasDistantLight = false;
         UsdDistantLightData           distantLight;
-        bool                          hasSphereLight  = false;
-        UsdSphereLightData            sphereLight;
-        std::vector<UsdReferenceSpec> references;
+        bool                hasSphereLight = false;
+        UsdSphereLightData  sphereLight;
     };
 
-    struct UsdReloadResult {
-        bool                     changed        = false;
-        bool                     editLayerReset = false;
-        std::vector<std::string> reloadedLayers;
-        std::vector<std::string> skippedDirtyLayers;
-    };
-
-    struct UsdChangeNotice {
-        std::vector<std::string> resyncedPaths;
-        std::vector<std::string> changedPropertyPaths;
-        bool                     reloaded = false;
-    };
-
-    // Bind on the host startup thread before opening stages; Environment remains valid for the process lifetime.
+    // Bind on the host startup thread before exporting stages; Environment remains valid for the process lifetime.
     SKY_USD_API Status      InitializeSdkResources(Environment *environment, const std::string &pluginDirectory);
     SKY_USD_API Status      CheckSdkReady();
     SKY_USD_API std::string GetSdkIdentity();
 
-    // Deterministic SHA-256 derived UUID for external USD prims lacking an authored sky:uuid.
     SKY_USD_API Uuid DeriveDeterministicPrimUuid(std::string_view primPath);
 
 } // namespace sky::usd

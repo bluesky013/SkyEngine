@@ -2,6 +2,7 @@
 
 #include <content/assets/WorldAsset.h>
 #include <content/assets/WorldSource.h>
+#include <content/scene/SceneInterchange.h>
 #include <content/scene/SceneLayer.h>
 #include <content/scene/SceneReflection.h>
 #include <content/scene/SceneStage.h>
@@ -678,7 +679,6 @@ namespace sky::editor {
         }
         ++impl->editRevision;
         ++impl->configRevision;
-        MarkDirty();
         return true;
     }
 
@@ -741,6 +741,35 @@ namespace sky::editor {
         return impl->CommitLayerEdit(*this, targetLayer, [&]() {
             return impl->Check(impl->stage->SaveSubtreeAsPrefab(path, prefabAbsolutePath, replaceWithReference));
         });
+    }
+
+    SceneExportDocumentResult LayeredSceneDocument::ExportScene(const SceneExportDocumentRequest &request) const
+    {
+        SceneExportDocumentResult out;
+        if (!impl->stage) {
+            out.error = "Scene stage is not loaded";
+            return out;
+        }
+        const auto exporter = scene::SceneInterchangeRegistry::Get()->FindExporter(request.formatId);
+        if (!exporter) {
+            out.error = "No scene exporter registered for format '" + request.formatId + "'";
+            return out;
+        }
+        scene::SceneExportOptions opts;
+        opts.outputPath             = request.outputPath;
+        opts.mode                   = request.flattened ? scene::SceneExportMode::FLATTENED : scene::SceneExportMode::LAYERED;
+        opts.exportMeshes           = request.exportMeshes;
+        opts.exportMaterials        = request.exportMaterials;
+        opts.exportCustomComponents = request.exportCustomComponents;
+        opts.copyTextures           = request.copyTextures;
+        opts.projectDirectory       = request.projectDirectory;
+
+        const auto res   = exporter->ExportStage(*impl->stage, opts);
+        out.ok           = res.ok;
+        out.writtenFiles = res.writtenFiles;
+        out.warnings     = res.warnings;
+        out.error        = res.error;
+        return out;
     }
 
     World *LayeredSceneDocument::GetWorld() const

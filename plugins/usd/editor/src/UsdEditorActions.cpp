@@ -1,6 +1,5 @@
 #include <usd/editor/UsdEditorActions.h>
 
-#include <content/scene/SceneStage.h>
 #include <core/logger/Logger.h>
 #include <editor/core/document/SceneDocument.h>
 #include <editor/core/extension/EditorActionRegistry.h>
@@ -37,6 +36,53 @@ namespace sky::usd::editor_ext {
             }
             return (exportBase / stem / (stem + ".usda")).string();
         }
+
+        bool RegisterUsdEditorActions()
+        {
+            if (!CheckSdkReady()) {
+                return false;
+            }
+            auto *registry = editor::EditorActionRegistry::Get();
+
+            editor::EditorAction exportLayered;
+            exportLayered.id      = ACTION_EXPORT_USD_LAYERED;
+            exportLayered.label   = "Export Scene as USD (Layered)";
+            exportLayered.menu    = editor::EditorMenu::File;
+            exportLayered.submenu = "Export";
+            exportLayered.order   = 100;
+            exportLayered.enabled = []() { return HasActiveScene() && scene::SceneInterchangeRegistry::Get()->FindExporter("usd") != nullptr; };
+            exportLayered.invoke  = []() { (void)ExportActiveSceneToUsd(scene::SceneExportMode::LAYERED); };
+            registry->Add(std::move(exportLayered));
+
+            editor::EditorAction exportFlattened;
+            exportFlattened.id      = ACTION_EXPORT_USD_FLATTENED;
+            exportFlattened.label   = "Export Scene as USD (Flattened)";
+            exportFlattened.menu    = editor::EditorMenu::File;
+            exportFlattened.submenu = "Export";
+            exportFlattened.order   = 110;
+            exportFlattened.enabled = []() { return HasActiveScene() && scene::SceneInterchangeRegistry::Get()->FindExporter("usd") != nullptr; };
+            exportFlattened.invoke  = []() { (void)ExportActiveSceneToUsd(scene::SceneExportMode::FLATTENED); };
+            registry->Add(std::move(exportFlattened));
+            return true;
+        }
+
+        class UsdEditorExtension final : public editor::EditorExtension {
+        public:
+            const char *GetName() const override
+            {
+                return "SkyUsd.Editor";
+            }
+
+            void Register() override
+            {
+                (void)RegisterUsdEditorActions();
+            }
+
+            void Unregister() override
+            {
+                UnregisterUsdEditorActions();
+            }
+        };
     } // namespace
 
     scene::SceneExportResult ExportActiveSceneToUsd(scene::SceneExportMode mode, const std::string &outputPathOverride)
@@ -50,119 +96,30 @@ namespace sky::usd::editor_ext {
             return result;
         }
 
-        const auto exporter = scene::SceneInterchangeRegistry::Get()->FindExporter("usd");
-        if (!exporter) {
-            result.error = "OpenUSD exporter is not registered (ensure SkyUsd.Interchange is loaded)";
-            LOG_E(TAG, "%s", result.error.c_str());
-            return result;
-        }
+        editor::SceneExportDocumentRequest req;
+        req.formatId         = "usd";
+        req.outputPath       = outputPathOverride.empty() ? DefaultExportOutputPath(doc->GetPath(), mode) : outputPathOverride;
+        req.projectDirectory = editor::EditorHostServiceRegistry::Get()->GetProjectRoot();
+        req.flattened        = (mode == scene::SceneExportMode::FLATTENED);
 
-        if (doc->IsDirty()) {
-            result.warnings.push_back("Active scene has unsaved edits; exporting last saved layered scene from disk");
-            LOG_W(TAG, "Active scene '%s' has unsaved edits; exporting saved state from disk", doc->GetPath().c_str());
-        }
+        const auto exported = doc->ExportScene(req);
+        result.ok           = exported.ok;
+        result.writtenFiles = exported.writtenFiles;
+        result.warnings     = exported.warnings;
+        result.error        = exported.error;
 
-        std::unique_ptr<scene::SceneStage> stage;
-        if (const auto s = scene::SceneStage::Open(doc->GetPath(), stage); !s) {
-            result.error = "Failed to open native scene for USD export: " + s.message;
-            LOG_E(TAG, "%s", result.error.c_str());
-            return result;
-        }
-
-        scene::SceneExportOptions opts;
-        opts.outputPath       = outputPathOverride.empty() ? DefaultExportOutputPath(doc->GetPath(), mode) : outputPathOverride;
-        opts.mode             = mode;
-        opts.projectDirectory = editor::EditorHostServiceRegistry::Get()->GetProjectRoot();
-
-        auto exported = exporter->ExportStage(*stage, opts);
-        exported.warnings.insert(exported.warnings.begin(), result.warnings.begin(), result.warnings.end());
-        if (exported.ok) {
-            LOG_I(TAG, "Exported USD scene to '%s' (%zu files, %zu warnings)", opts.outputPath.c_str(),
-                  exported.writtenFiles.size(), exported.warnings.size());
+        if (result.ok) {
+            LOG_I(TAG, "Exported USD scene to '%s' (%zu files, %zu warnings)", req.outputPath.c_str(),
+                  result.writtenFiles.size(), result.warnings.size());
         } else {
-            LOG_E(TAG, "USD export failed: %s", exported.error.c_str());
-        }
-        return exported;
-    }
-
-    scene::SceneImportResult ImportUsdSceneToWorld(const std::string &inputUsdPath,
-                                                   const std::string &outputWorldPath,
-                                                   bool               openInEditor)
-    {
-        scene::SceneImportResult result;
-        const auto               importer = scene::SceneInterchangeRegistry::Get()->FindImporter("usd");
-        if (!importer) {
-            result.error = "OpenUSD importer is not registered (ensure SkyUsd.Interchange is loaded)";
-            LOG_E(TAG, "%s", result.error.c_str());
-            return result;
-        }
-
-        scene::SceneImportOptions opts;
-        opts.inputPath        = inputUsdPath;
-        opts.outputWorldPath  = outputWorldPath;
-        opts.projectDirectory = editor::EditorHostServiceRegistry::Get()->GetProjectRoot();
-
-        result = importer->ImportToLayeredWorld(opts);
-        if (!result.ok) {
-            LOG_E(TAG, "USD import failed: %s", result.error.c_str());
-            return result;
-        }
-
-        LOG_I(TAG, "Imported USD '%s' to native layered world '%s' (%zu warnings)", inputUsdPath.c_str(),
-              outputWorldPath.c_str(), result.warnings.size());
-
-        if (openInEditor) {
-            const auto services = editor::EditorHostServiceRegistry::Get()->GetServices();
-            if (services.openScene) {
-                std::string openError;
-                if (!services.openScene(outputWorldPath, openError)) {
-                    result.warnings.push_back("Imported world could not be opened automatically: " + openError);
-                    LOG_W(TAG, "Imported world could not be opened automatically: %s", openError.c_str());
-                }
-            }
+            LOG_E(TAG, "USD export failed: %s", result.error.c_str());
         }
         return result;
     }
 
-    bool RegisterUsdEditorActions()
+    bool IsUsdExportReady()
     {
-        if (!CheckSdkReady()) {
-            return false;
-        }
-        auto *registry = editor::EditorActionRegistry::Get();
-
-        editor::EditorAction exportLayered;
-        exportLayered.id      = ACTION_EXPORT_USD_LAYERED;
-        exportLayered.label   = "Export Scene as USD (Layered)";
-        exportLayered.menu    = editor::EditorMenu::File;
-        exportLayered.submenu = "Export";
-        exportLayered.order   = 100;
-        exportLayered.enabled = []() { return HasActiveScene() && scene::SceneInterchangeRegistry::Get()->FindExporter("usd") != nullptr; };
-        exportLayered.invoke  = []() { (void)ExportActiveSceneToUsd(scene::SceneExportMode::LAYERED); };
-        registry->Add(std::move(exportLayered));
-
-        editor::EditorAction exportFlattened;
-        exportFlattened.id      = ACTION_EXPORT_USD_FLATTENED;
-        exportFlattened.label   = "Export Scene as USD (Flattened)";
-        exportFlattened.menu    = editor::EditorMenu::File;
-        exportFlattened.submenu = "Export";
-        exportFlattened.order   = 110;
-        exportFlattened.enabled = []() { return HasActiveScene() && scene::SceneInterchangeRegistry::Get()->FindExporter("usd") != nullptr; };
-        exportFlattened.invoke  = []() { (void)ExportActiveSceneToUsd(scene::SceneExportMode::FLATTENED); };
-        registry->Add(std::move(exportFlattened));
-
-        editor::EditorAction importUsd;
-        importUsd.id      = ACTION_IMPORT_USD;
-        importUsd.label   = "Import USD Scene...";
-        importUsd.menu    = editor::EditorMenu::File;
-        importUsd.submenu = "Import";
-        importUsd.order   = 100;
-        importUsd.enabled = []() { return scene::SceneInterchangeRegistry::Get()->FindImporter("usd") != nullptr; };
-        importUsd.invoke  = []() {
-            LOG_I(TAG, "Use AssetTool --import-scene <file.usda> --output <scene.world> or ImportUsdSceneToWorld() to import a USD file");
-        };
-        registry->Add(std::move(importUsd));
-        return true;
+        return static_cast<bool>(CheckSdkReady());
     }
 
     void UnregisterUsdEditorActions()
@@ -170,7 +127,11 @@ namespace sky::usd::editor_ext {
         auto *registry = editor::EditorActionRegistry::Get();
         registry->Remove("global", ACTION_EXPORT_USD_LAYERED);
         registry->Remove("global", ACTION_EXPORT_USD_FLATTENED);
-        registry->Remove("global", ACTION_IMPORT_USD);
+    }
+
+    editor::EditorExtensionPtr CreateUsdEditorExtension()
+    {
+        return std::make_unique<UsdEditorExtension>();
     }
 
 } // namespace sky::usd::editor_ext

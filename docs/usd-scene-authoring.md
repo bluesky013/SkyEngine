@@ -1,22 +1,22 @@
-# SkyEngine Layered Scene Authoring, Prefabs & OpenUSD Interchange
+# SkyEngine Layered Scene Authoring, Prefabs & OpenUSD Export
 
 ## Architecture
 
-SkyEngine decouples edit-time scene authoring and offline asset cooking from the OpenUSD SDK while adopting OpenUSD's composition concepts (LIVRPS Sublayers + Prefab References + sparse overrides):
+SkyEngine decouples edit-time scene authoring and offline asset cooking from the OpenUSD SDK while adopting OpenUSD's composition architecture (SessionLayer + Assembly Root + Sublayers + ListOp Prefab References + sparse overrides):
 
 - **Native Layered Scene Core (`engine/content/assets`, zero OpenUSD dependency)**:
-  - `SceneStage` / `SceneLayer`: Pure C++20 JSON-backed (`skySceneVersion: 1`, RapidJSON) layered stage supporting Assembly Roots (`*.world`), Sublayers (`layers/<stem>/*.layer.world`), and Prefabs (`*.prefab.world`), with `L` (Local Sublayers) + `R` (References/Prefabs) composition, sparse per-channel overrides, `ClearOpinion`, deterministic multi-instance UUIDs, atomic saves, and `SceneChangeList` incremental diff emission.
+  - `SceneStage` / `SceneLayer`: Pure C++20 JSON-backed (`skySceneVersion: 1`, RapidJSON) layered stage supporting Assembly Roots (`*.world`), Sublayers (`layers/<stem>/*.layer.world`), and Prefabs (`*.prefab.world`), with transient in-memory `SessionLayer` (muting & preview overrides without dirtying disk files), `L` (Local Sublayers) + `R` (ListOp References/Prefabs with memoized composition and strict anchor-layer path resolution), sparse per-channel overrides, `ClearOpinion`, deterministic multi-instance UUIDs, atomic saves, and `SceneChangeList` incremental diff emission.
   - `SceneReflection` & `SceneWorldCompiler`: Generic `SerializationContext` reflection bridge (scalars, math types, enums, asset refs, sequences, fixed arrays, optionals, maps/sets, nested structs) and strict compiler from `SceneStage` to runtime binary `WorldAssetData`.
-  - `SceneInterchangeRegistry`: Cross-DLL `Singleton` plugin interface (`ISceneExporter` / `ISceneImporter`) consumed by `AssetTool` and `SandboxEditor` with zero engine-to-plugin dependency.
+  - `SceneInterchangeRegistry`: Cross-DLL `Singleton` plugin interface (`ISceneExporter`) consumed by `AssetTool` and `SandboxEditor` with zero engine-to-plugin dependency.
 - **Zero-USD Offline Cook (`engine/content/builder`, works on Windows, macOS, Linux with `SKY_BUILD_USD=OFF`)**:
   - `WorldBuilder` cooks native layered `.world` assemblies (and legacy flat `.world` files) directly into binary `WorldAssetData`, automatically skipping auxiliary sublayers/prefabs as primary sources while hashing every local sublayer and transitively referenced Prefab into the root scene's input fingerprint.
 - **Editor & MCP Integration (`engine/content/editor`, `engine/sandbox`, `plugins/mcp`)**:
-  - `LayeredSceneDocument` registers for `.world` in `SceneDocumentBackendRegistry`, provides incremental `World` projection sync without full world rebuilds, layer-bound sparse Undo/Redo, Prefab instantiation/saving, sublayer mute/reorder/remove, and read-only handling + upgrade flow for legacy flat `.world` files.
+  - `LayeredSceneDocument` registers for `.world` in `SceneDocumentBackendRegistry`, provides incremental `World` projection sync without full world rebuilds, live in-memory `ExportScene(...)` dispatch, layer-bound sparse Undo/Redo, Prefab instantiation/saving, session-level sublayer mute, reorder/remove, and read-only handling + upgrade flow for legacy flat `.world` files.
   - `McpEditorProvider` routes actor/component mutations through `EditorHostServices::activeSceneDocument` so AI agent edits land in the active edit layer with full Undo/Redo and atomic save safety.
-- **Optional OpenUSD Interchange Plugin (`plugins/usd`, `SKY_BUILD_USD=ON` on Windows/macOS Develop)**:
-  - `SkyUsd.Core`: Pure OpenUSD stage wrapper (Assembly Root + Sublayers, `UsdGeomMesh`/`UsdGeomSubset`, `UsdShadeMaterial`/`UsdPreviewSurface`/`UsdUVTexture`, `UsdSkel`, `UsdGeomCamera`, `UsdLuxDistantLight`/`UsdLuxSphereLight` + `UsdLuxShapingAPI`, references, atomic saves).
-  - `SkyUsd.Interchange`: Registers `UsdSceneExporter` (`LAYERED` preserving sublayers + Prefab references + deduplicated `assets/meshes/*.usda` / `assets/materials/*.usda` / `assets/textures/*`, and `FLATTENED` single-file export) and `UsdSceneImporter` (one-shot import from external `.usda`/`.usd` into a native layered `.world`) in `SceneInterchangeRegistry`.
-  - `SkyUsd.Editor`: Registers `File -> Export -> Export Scene as USD (Layered/Flattened)` and `File -> Import -> Import USD Scene...` in `EditorActionRegistry`. Does **not** register `.usda` as a live editable scene document.
+- **Optional Export-Only OpenUSD Plugin (`plugins/usd`, `SKY_BUILD_USD=ON` on Windows/macOS Develop)**:
+  - `SkyUsd.Core`: Lean export-only OpenUSD writer (Assembly Root, Sublayers, pure Asset Layers without stray `/World`, `UsdGeomMesh`/`UsdGeomSubset`, `UsdShadeMaterial`/`UsdPreviewSurface`/`UsdUVTexture`, `UsdSkel`, `UsdGeomCamera`, `UsdLuxDistantLight`/`UsdLuxSphereLight` + `UsdLuxShapingAPI`, references, atomic saves).
+  - `SkyUsd.Exporter`: Registers `UsdSceneExporter` (`LAYERED` preserving sublayers + Prefab references + deduplicated `assets/meshes/*.usda` / `assets/materials/*.usda` / `assets/textures/*`, and `FLATTENED` single-file export) in `SceneInterchangeRegistry`. Export-only; does not import USD.
+  - `SkyUsd.Editor`: Registers a standard `EditorExtension` contributing `File -> Export -> Export Scene as USD (Layered/Flattened)` in `EditorActionRegistry`, exporting the active live in-memory `SceneDocument`. Does **not** register `.usda` as a live editable scene document or provide USD import.
 - **Runtime**: 100% zero-USD binary `WorldAssetData` cooked offline by `AssetTool --cook-all` and loaded in `ProductsOnly` mode (`configs/modules_game.json` and `configs/modules_asset_audit.json` never load `SkyUsd.*`).
 
 ## Assembly Root, Sublayers & Prefab Layout (LIVRPS)
@@ -62,15 +62,7 @@ AssetTool --project <project_dir> --engine <engine_dir> \
           --format usd --output exports/town_flat.usda --flatten
 ```
 
-Optional flags: `--no-meshes`, `--no-materials`, `--no-custom-components`.
-
-### One-Shot Import from OpenUSD to Native Layered `.world` (requires `SKY_BUILD_USD=ON`)
-
-```bash
-AssetTool --project <project_dir> --engine <engine_dir> \
-          --import-scene incoming/scene.usda \
-          --output assets/levels/imported.world
-```
+Optional flags: `--no-meshes`, `--no-materials`, `--include-custom-components`.
 
 ## Multi-User & Multi-Agent Workflow
 

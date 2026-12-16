@@ -353,9 +353,8 @@ namespace sky::usd {
                     cache.warnings.push_back("Could not load material asset " + matUuid.ToString() + "; exporting default PreviewSurface");
                 }
                 std::unique_ptr<UsdSceneStage> matStage;
-                if (UsdSceneStage::Create(matAbs.string(), matStage, false)) {
+                if (UsdSceneStage::CreateAssetLayer(matAbs.string(), "/Material", matStage)) {
                     if (matStage->WritePreviewMaterial("/Material", preview)) {
-                        (void)matStage->SetDefaultPrim("/Material");
                         if (matStage->Save()) {
                             cache.exportedMaterialRefs.emplace(matUuid, relFromOut);
                             cache.writtenFiles.push_back(matAbs.string());
@@ -637,7 +636,7 @@ namespace sky::usd {
                 const std::string meshDir  = meshAbs.parent_path().string();
 
                 std::unique_ptr<UsdSceneStage> meshStage;
-                if (const auto s = UsdSceneStage::Create(meshAbs.string(), meshStage, false); !s) {
+                if (const auto s = UsdSceneStage::CreateAssetLayer(meshAbs.string(), "/Mesh", meshStage); !s) {
                     error = s.message;
                     return false;
                 }

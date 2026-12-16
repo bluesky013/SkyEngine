@@ -143,16 +143,16 @@ endforeach()
 ''')
                 self.assertEqual(result.returncode, 0, result.stdout)
                 selected = set((build / "selected").read_text().split(";"))
-                self.assertEqual("SkyUsd.Interchange" in selected, enabled)
+                self.assertEqual("SkyUsd.Exporter" in selected, enabled)
                 self.assertEqual("SkyUsd.Metadata" in selected, enabled)
                 self.assertNotIn("SkyUsd.Editor", selected)
                 self.assertNotIn("SkyUsd", (build / "Launcher-dependencies").read_text())
                 asset_tool_deps = (build / "AssetTool-dependencies").read_text().split(";")
-                for module in ("SkyUsd.Interchange", "SkyUsd.Metadata"):
+                for module in ("SkyUsd.Exporter", "SkyUsd.Metadata"):
                     self.assertIn(module, asset_tool_deps)
                 self.assertNotIn("SkyUsd.Editor", asset_tool_deps)
                 dependencies = (build / "SandboxEditor-dependencies").read_text().split(";")
-                for module in ("SkyUsd.Interchange", "SkyUsd.Metadata", "SkyUsd.Editor"):
+                for module in ("SkyUsd.Exporter", "SkyUsd.Metadata", "SkyUsd.Editor"):
                     self.assertIn(module, dependencies)
 
     def test_usd_editor_is_gated_and_initialized_before_sandbox(self):
@@ -162,7 +162,7 @@ endforeach()
         modules = sorted({entry["name"] for entry in entries} |
                          {dependency for entry in entries for field in ("dependencies", "optionalDependencies")
                           for dependency in entry.get(field, [])})
-        usd_modules = {"SkyUsd.Editor", "SkyUsd.Metadata", "SkyUsd.Interchange"}
+        usd_modules = {"SkyUsd.Editor", "SkyUsd.Metadata", "SkyUsd.Exporter"}
         for enabled in (False, True):
             with self.subTest(enabled=enabled):
                 available = modules if enabled else [module for module in modules if module not in usd_modules]
@@ -182,8 +182,8 @@ file(WRITE "${{CMAKE_BINARY_DIR}}/sandbox-dependencies" "${{dependencies}}")
 if(TARGET SkyUsd.Editor)
     get_target_property(dependencies SkyUsd.Editor MANUALLY_ADDED_DEPENDENCIES)
     file(WRITE "${{CMAKE_BINARY_DIR}}/editor-dependencies" "${{dependencies}}")
-    get_target_property(dependencies SkyUsd.Interchange MANUALLY_ADDED_DEPENDENCIES)
-    file(WRITE "${{CMAKE_BINARY_DIR}}/interchange-dependencies" "${{dependencies}}")
+    get_target_property(dependencies SkyUsd.Exporter MANUALLY_ADDED_DEPENDENCIES)
+    file(WRITE "${{CMAKE_BINARY_DIR}}/exporter-dependencies" "${{dependencies}}")
 endif()
 ''')
                 self.assertEqual(result.returncode, 0, result.stdout)
@@ -193,9 +193,9 @@ endif()
                 self.assertEqual("SkyUsd.Editor" in sandbox, enabled)
                 if enabled:
                     dependencies = set((build / "editor-dependencies").read_text().split(";"))
-                    self.assertEqual(dependencies, {"SkyUsd.Metadata", "SkyUsd.Interchange"})
-                    interchange = set((build / "interchange-dependencies").read_text().split(";"))
-                    self.assertEqual(interchange, {"SkyUsd.Metadata", "Content.Metadata", "Aurora.Metadata"})
+                    self.assertEqual(dependencies, {"SkyUsd.Metadata", "SkyUsd.Exporter"})
+                    exporter = set((build / "exporter-dependencies").read_text().split(";"))
+                    self.assertEqual(exporter, {"SkyUsd.Metadata", "Content.Metadata", "Aurora.Metadata"})
                 else:
                     self.assertFalse((build / "editor-dependencies").exists())
 
@@ -210,7 +210,7 @@ endif()
         targets = json.loads((ROOT / "plugins/usd/plugin.json").read_text())["targets"]
         consumers = {entry["name"]: set(entry.get("dependencies", [])) for entry in targets}
         self.assertEqual(consumers["SkyUsd.Editor"], {"SandboxEditor"})
-        for name in ("SkyUsd.Metadata", "SkyUsd.Interchange"):
+        for name in ("SkyUsd.Metadata", "SkyUsd.Exporter"):
             self.assertEqual(consumers[name], {"SandboxEditor", "AssetTool"})
 
     def test_usd_plugin_requires_editor_targets(self):
