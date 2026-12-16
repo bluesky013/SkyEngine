@@ -21,6 +21,13 @@ TEST(ParticleSpritePacking, PacksPositionColorRotationAndUv)
     EXPECT_FLOAT_EQ(packed.positionSize.w, 4.f);
     EXPECT_FLOAT_EQ(packed.color.a, 0.4f);
     EXPECT_FLOAT_EQ(packed.rotationSubUv.x, 0.5f);
+    EXPECT_FLOAT_EQ(packed.rotationSubUv.y, 0.f);
     EXPECT_FLOAT_EQ(packed.uvRect.x, 0.25f);
     EXPECT_FLOAT_EQ(packed.uvRect.w, 0.25f);
+
+    source.stretch       = {1.5f, -2.5f, 0.75f};
+    const auto stretched = PackParticleSpriteInstance(source);
+    EXPECT_FLOAT_EQ(stretched.rotationSubUv.y, 1.5f);
+    EXPECT_FLOAT_EQ(stretched.rotationSubUv.z, -2.5f);
+    EXPECT_FLOAT_EQ(stretched.rotationSubUv.w, 0.75f);
 }
