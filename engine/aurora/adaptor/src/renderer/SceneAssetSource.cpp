@@ -602,9 +602,19 @@ namespace sky::aurora {
                 bounds[id]                                              = meshAsset->Data().bounds.ToAABB();
                 const auto                                   payloadKey = std::tuple{id, info.backend, info.deviceEpoch, skeletal};
                 std::shared_ptr<const RenderResourcePayload> meshPayload;
-                if (const auto found = meshPayloads.find(payloadKey); found != meshPayloads.end()) {
-                    meshPayload = found->second;
+                const auto                                   foundPayload = meshPayloads.find(payloadKey);
+                // Guard against a concurrent cook reloading meshAsset between Refresh() and Load(id).
+                const bool payloadMatches = foundPayload != meshPayloads.end() && foundPayload->second &&
+                                            foundPayload->second->resource.revision == meshAsset->GetRevision() && foundPayload->second->mesh &&
+                                            !foundPayload->second->mesh->lods.empty() &&
+                                            foundPayload->second->mesh->lods.front().sections.size() == meshAsset->Data().subMeshes.size();
+                if (payloadMatches) {
+                    meshPayload = foundPayload->second;
                 } else {
+                    if (foundPayload != meshPayloads.end()) {
+                        meshPayloads.erase(foundPayload);
+                        RecountPayloads();
+                    }
                     if (meshPayloads.size() >= MAX_RESOURCE_ENTRIES) {
                         PruneUnusedMeshPayloads();
                         RecountPayloads();
