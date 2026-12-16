@@ -163,6 +163,7 @@ namespace sky::editor {
         // Status-bar values resolved by the host (project/engine/RHI/mode/fps).
         void SetStatusInfo(const std::string &project, const std::string &rhi, const std::string &mode);
         void SetFrameStats(float fps);
+        void SetStreamingStatus(const std::string &status) { statusTextureStreaming = status; }
         void SetInteractionStatus(std::string message)
         {
             interactionStatus = std::move(message);
@@ -435,6 +436,7 @@ namespace sky::editor {
         std::string statusRhi     = "-";
         std::string statusMode    = "Edit";
         float       statusFps     = 0.0f;
+        std::string statusTextureStreaming;
 
         std::string                              documentName;
         bool                                     documentDirty = false;

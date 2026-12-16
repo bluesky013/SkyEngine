@@ -154,6 +154,49 @@ namespace sky::aurora {
         return gpuProperties.properties.deviceName;
     }
 
+    DeviceMemoryInfo VulkanDevice::QueryMemoryInfo() const
+    {
+        DeviceMemoryInfo info{};
+        info.isUnifiedMemory = gpuProperties.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+        if (allocator == VK_NULL_HANDLE) {
+            return info;
+        }
+
+        VmaBudget budgets[VK_MAX_MEMORY_HEAPS] = {};
+        vmaGetHeapBudgets(allocator, budgets);
+
+        uint64_t budget = 0;
+        uint64_t usage  = 0;
+        bool     native = false;
+        for (uint32_t i = 0; i < memoryProperties.memoryHeapCount; ++i) {
+            if ((memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0) {
+                continue;
+            }
+            budget += static_cast<uint64_t>(budgets[i].budget);
+            usage += static_cast<uint64_t>(budgets[i].usage);
+        }
+        if (budget == 0) {
+            for (uint32_t i = 0; i < memoryProperties.memoryHeapCount; ++i) {
+                if ((memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0) {
+                    continue;
+                }
+                budget += static_cast<uint64_t>(memoryProperties.memoryHeaps[i].size);
+            }
+        } else {
+            native = true;
+        }
+        if (budget == 0) {
+            return info;
+        }
+
+        info.valid          = true;
+        info.budgetBytes    = budget;
+        info.usageBytes     = std::min(usage, budget);
+        info.availableBytes = budget - info.usageBytes;
+        info.source         = native ? MemoryBudgetSource::NATIVE_BUDGET : MemoryBudgetSource::HEAP_SIZE;
+        return info;
+    }
+
     void VulkanDevice::WaitIdle() const
     {
         if (device != VK_NULL_HANDLE) {

@@ -8,6 +8,7 @@
 #include "EditorViewportState.h"
 
 #include <array>
+#include <aurora/adaptor/renderer/AssetExecutorStreamingScheduler.h>
 #include <aurora/adaptor/renderer/ISceneLightInputProvider.h>
 #include <aurora/adaptor/renderer/ISceneRenderExtensionSource.h>
 #include <aurora/adaptor/renderer/SceneAssetSource.h>
@@ -115,6 +116,7 @@ namespace sky::editor {
             init.gpuProfiling     = true;
             init.enableValidation = gpuProfile.enableValidation;
         }
+        ConfigureAuroraStreamingHost(init);
         if (auto error = host.Init(*provider, init)) {
             Fail(*error);
             Shutdown();
@@ -693,4 +695,9 @@ namespace sky::editor {
                 }
             }
     }
+    aurora::TextureStreamingStats EditorRenderer::GetTextureStreamingStats() const
+    {
+        return host.Get() ? host.Get()->GetTextureStreamingStats() : aurora::TextureStreamingStats{};
+    }
+
 } // namespace sky::editor

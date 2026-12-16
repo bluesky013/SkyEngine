@@ -5,6 +5,7 @@
 #pragma once
 
 #include <aurora/adaptor/ShaderCacheHost.h>
+#include <aurora/renderer/streaming/TextureStreamingTypes.h>
 #include <aurora/adaptor/renderer/RenderSceneProxy.h>
 #include <aurora/adaptor/renderer/RendererHost.h>
 #include <aurora/renderer/RenderCommands.h>
@@ -119,6 +120,8 @@ namespace sky::editor {
         {
             inputLost = std::move(callback);
         }
+        aurora::TextureStreamingStats GetTextureStreamingStats() const;
+
         void SetEditorCamera(std::optional<EditorCamera> camera)
         {
             editorCamera = std::move(camera);

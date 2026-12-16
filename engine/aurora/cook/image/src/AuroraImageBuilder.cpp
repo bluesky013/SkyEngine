@@ -17,9 +17,11 @@
 #include <framework/serialization/JsonArchive.h>
 
 #include <core/logger/Logger.h>
+#include <aurora/renderer/RenderResourceTypes.h>
 #include <core/platform/Platform.h>
 #include <core/type/TypeInfo.h>
 
+#include <algorithm>
 #include <string>
 #include <utility>
 #include <vector>
@@ -36,6 +38,9 @@ namespace sky::aurora {
         {
             auto &data    = asset.Data();
             data.dataSize = data.rawData.size();
+            const auto fallback = ComputeImageFallback(data);
+            data.fallbackMip   = fallback.mipLevel;
+            data.fallbackBytes = fallback.bytes;
             if (!data.rawData.empty()) {
                 asset.AddBulk(data.rawData.data(), data.rawData.size());
                 data.rawData.clear();

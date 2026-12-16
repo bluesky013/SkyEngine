@@ -758,18 +758,18 @@ namespace sky::aurora {
                     ImageWriteBarrier(im, D3D12_RESOURCE_STATE_COPY_DEST, task, range, partial);
                 else
                     ImageBarrier(im, D3D12_RESOURCE_STATE_COPY_SOURCE, task.before, range, &task.beforeAliasing);
-                const auto &region     = copy.region;
-                const auto  texelBytes = GetImageFormatInfo(data.images[im].descriptor.format).blockSize;
-                step.bufferRowPitch    = uint64_t(region.bufferRowLength ? region.bufferRowLength : region.imageExtent.width) * texelBytes;
-                step.imageBox          = {static_cast<UINT>(region.imageOffset.x),
-                                          static_cast<UINT>(region.imageOffset.y),
-                                          0,
-                                          static_cast<UINT>(region.imageOffset.x) + region.imageExtent.width,
-                                          static_cast<UINT>(region.imageOffset.y) + region.imageExtent.height,
-                                          1};
-                auto desc              = step.image->GetDesc();
-                desc.Width             = region.imageExtent.width;
-                desc.Height            = region.imageExtent.height;
+                const auto    &region    = copy.region;
+                const uint32_t rowLength = region.bufferRowLength ? region.bufferRowLength : region.imageExtent.width;
+                step.bufferRowPitch      = GetImageRowPitch(data.images[im].descriptor.format, rowLength);
+                step.imageBox            = {static_cast<UINT>(region.imageOffset.x),
+                                            static_cast<UINT>(region.imageOffset.y),
+                                            0,
+                                            static_cast<UINT>(region.imageOffset.x) + region.imageExtent.width,
+                                            static_cast<UINT>(region.imageOffset.y) + region.imageExtent.height,
+                                            1};
+                auto desc                = step.image->GetDesc();
+                desc.Width               = region.imageExtent.width;
+                desc.Height              = region.imageExtent.height;
                 desc.MipLevels = desc.DepthOrArraySize = 1;
                 uint64_t bytes                         = 0;
                 device.GetNativeHandle()->GetCopyableFootprints(&desc, 0, 1, 0, &step.footprint, &step.rows, &step.rowBytes, &bytes);

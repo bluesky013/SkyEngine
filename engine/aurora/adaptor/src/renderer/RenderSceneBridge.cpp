@@ -10,6 +10,7 @@
 #include <aurora/adaptor/components/SpotLightComponent.h>
 #include <aurora/adaptor/components/StaticMeshComponent.h>
 #include <aurora/adaptor/renderer/ISceneLightInputProvider.h>
+#include <aurora/renderer/streaming/TextureStreamingCvars.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
 #include <cmath>
 #include <framework/interface/Interface.h>
@@ -25,7 +26,7 @@ namespace sky::aurora {
         using Key = std::tuple<Uuid, Uuid, uint32_t>;
         auto ResourceKey(const RenderResourceKey &key)
         {
-            return std::tuple{key.product, key.revision, key.usageVariant, key.deviceEpoch};
+            return std::tuple{key.product, key.revision, key.usageVariant, key.deviceEpoch, key.residency};
         }
         bool SameMeshSemantics(const std::optional<RenderMeshDesc> &a, const std::optional<RenderMeshDesc> &b)
         {
@@ -373,6 +374,38 @@ namespace sky::aurora {
             state.skinning = instance.skinning;
             return instance.resources->geometry;
         }
+        void CollectStreamingSources(FramePacket &packet, const SceneMeshResources &resource)
+        {
+            if (!TextureStreamingEnabled()) {
+                return;
+            }
+            const uint64_t revision = resources->LoadedRevision();
+            if (revision != streamingRevision) {
+                sentStreamingSources.clear();
+                streamingRevision = revision;
+            }
+            for (const auto &part : resource.parts) {
+                const auto material = std::find_if(resource.payloads.begin(), resource.payloads.end(),
+                                                   [&](const auto &payload) { return payload && payload->resource == part.material.resource; });
+                if (material == resource.payloads.end() || !(*material)->material) {
+                    continue;
+                }
+                for (const auto &technique : (*material)->material->techniques) {
+                    for (const auto &image : technique.parameters.images) {
+                        const Uuid id = image.resource.product;
+                        if (!id || sentStreamingSources.contains(id)) {
+                            continue;
+                        }
+                        const auto described = resources->DescribeTexture(id, info);
+                        if (!described) {
+                            continue;
+                        }
+                        sentStreamingSources.insert(id);
+                        packet.streamingSources.push_back(*described);
+                    }
+                }
+            }
+        }
         std::optional<RendererError> Append(FramePacket &packet, SceneId scene, ViewportId output, std::span<Actor *const> extraActors)
         {
             issues.clear();
@@ -502,6 +535,9 @@ namespace sky::aurora {
                                 } else {
                                     instance->message = "Skeletal geometry supports bounds only; exact picking and highlight are unsupported";
                                 }
+                            }
+                            if (!(*ready)->parts.empty()) {
+                                CollectStreamingSources(packet, **ready);
                             }
                             for (const auto &payload : (*ready)->payloads) {
                                 if (!payload)
@@ -764,6 +800,8 @@ namespace sky::aurora {
         std::vector<Slot>                                      slots;
         std::map<decltype(ResourceKey({})), RenderResourceKey> published;
         std::vector<RendererError>                             issues;
+        std::set<Uuid>                                         sentStreamingSources;
+        uint64_t                                               streamingRevision = 0;
     };
 
     RenderSceneBridge::RenderSceneBridge(RendererInfo info, std::shared_ptr<ISceneResourceSource> resources)
@@ -831,7 +869,9 @@ namespace sky::aurora {
             impl->Bind(nullptr);
             impl->slots.clear();
             impl->published.clear();
-            impl->boundScene = {};
+            impl->sentStreamingSources.clear();
+            impl->streamingRevision = 0;
+            impl->boundScene        = {};
             return;
         }
         if (const auto *destroyed = std::get_if<EntityDestroyed>(&event)) {
@@ -845,7 +885,9 @@ namespace sky::aurora {
             impl->Bind(nullptr);
             impl->slots.clear();
             impl->published.clear();
-            impl->boundScene = {};
+            impl->sentStreamingSources.clear();
+            impl->streamingRevision = 0;
+            impl->boundScene        = {};
         }
         if (const auto *failure = std::get_if<ResourceStateChanged>(&event); (failure != nullptr) && failure->state == RenderResourceState::FAILED) {
             impl->issues.push_back(failure->error);

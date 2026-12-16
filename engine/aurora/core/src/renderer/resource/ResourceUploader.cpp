@@ -42,29 +42,56 @@ namespace sky::aurora {
         {
             FrameGraphImage image{backing.image, backing.descriptor, initial, ImageLayout::GENERAL, false};
             const auto     &desc       = backing.descriptor;
-            const uint32_t  texelBytes = desc.format == PixelFormat::RGBA16_SFLOAT ? 8 : 4;
+            const auto     &format     = GetImageFormatInfo(desc.format);
             uint64_t        layerBytes = 0;
-            for (uint32_t mip = 0; mip < desc.mipLevels; ++mip)
-                layerBytes += uint64_t(std::max(1u, desc.extent.width >> mip)) * std::max(1u, desc.extent.height >> mip) * texelBytes;
+            if (format.isCompressed) {
+                for (uint32_t mip = 0; mip < desc.mipLevels; ++mip)
+                    layerBytes += GetImageSlicePitch(desc.format, std::max(1u, desc.extent.width >> mip), std::max(1u, desc.extent.height >> mip));
+            } else {
+                const uint32_t texelBytes = std::max(1u, format.blockSize);
+                for (uint32_t mip = 0; mip < desc.mipLevels; ++mip)
+                    layerBytes += uint64_t(std::max(1u, desc.extent.width >> mip)) * std::max(1u, desc.extent.height >> mip) * texelBytes;
+            }
+            if (layerBytes == 0)
+                return image;
             const auto layers = static_cast<uint32_t>(bytes / layerBytes);
             if (layers)
                 image.initializedRanges.push_back({0, desc.mipLevels, 0, layers, AspectFlagBit::COLOR_BIT});
             bytes %= layerBytes;
             uint32_t mip = 0;
             for (; mip < desc.mipLevels && bytes; ++mip) {
-                const auto width  = std::max(1u, desc.extent.width >> mip);
-                const auto height = std::max(1u, desc.extent.height >> mip);
-                const auto size   = uint64_t(width) * height * texelBytes;
-                if (bytes < size) {
-                    const auto rows = static_cast<uint32_t>(bytes / texelBytes / width);
-                    const auto tail = static_cast<uint32_t>(bytes / texelBytes % width);
-                    if (rows)
-                        image.initializedRegions.push_back({mip, layers, {{0, 0}, {width, rows}}});
-                    if (tail)
-                        image.initializedRegions.push_back({mip, layers, {{0, static_cast<int32_t>(rows)}, {tail, 1}}});
+                const auto     width  = std::max(1u, desc.extent.width >> mip);
+                const auto     height = std::max(1u, desc.extent.height >> mip);
+                const uint64_t slicePitch =
+                    format.isCompressed ? GetImageSlicePitch(desc.format, width, height) : uint64_t(width) * height * std::max(1u, format.blockSize);
+                if (bytes < slicePitch) {
+                    if (format.isCompressed) {
+                        const uint64_t rowPitch    = GetImageRowPitch(desc.format, width);
+                        const uint32_t blockWidth  = std::max(1u, format.blockWidth);
+                        const uint32_t blockHeight = std::max(1u, format.blockHeight);
+                        const uint32_t rows        = static_cast<uint32_t>(bytes / rowPitch);
+                        const uint32_t tail        = static_cast<uint32_t>(bytes % rowPitch);
+                        if (rows)
+                            image.initializedRegions.push_back({mip, layers, {{0, 0}, {width, std::min(rows * blockHeight, height)}}});
+                        if (tail) {
+                            const uint32_t y         = std::min(rows * blockHeight, height);
+                            const uint32_t h         = std::min(blockHeight, height - y);
+                            const uint32_t tailWidth = std::min(width, (tail / std::max(1u, format.blockSize)) * blockWidth);
+                            if (h && tailWidth)
+                                image.initializedRegions.push_back({mip, layers, {{0, static_cast<int32_t>(y)}, {tailWidth, h}}});
+                        }
+                    } else {
+                        const uint32_t texelBytes = std::max(1u, format.blockSize);
+                        const uint32_t rows       = static_cast<uint32_t>(bytes / texelBytes / width);
+                        const uint32_t tail       = static_cast<uint32_t>(bytes / texelBytes % width);
+                        if (rows)
+                            image.initializedRegions.push_back({mip, layers, {{0, 0}, {width, rows}}});
+                        if (tail)
+                            image.initializedRegions.push_back({mip, layers, {{0, static_cast<int32_t>(rows)}, {tail, 1}}});
+                    }
                     break;
                 }
-                bytes -= size;
+                bytes -= slicePitch;
             }
             if (mip)
                 image.initializedRanges.push_back({0, mip, layers, 1, AspectFlagBit::COLOR_BIT});
@@ -73,35 +100,78 @@ namespace sky::aurora {
         std::vector<BufferImageCopyPass> PlanImageChunk(const RenderImageLayout &layout, uint64_t first, uint64_t &bytes, uint32_t passBudget)
         {
             std::vector<BufferImageCopyPass> copies;
-            uint64_t                         offset     = 0;
-            const auto                       texelBytes = RenderImageTexelBytes(layout.format);
+            uint64_t                         offset = 0;
+            const auto                      &format = GetImageFormatInfo(layout.format);
+            if (!format.isCompressed) {
+                const uint32_t texelBytes = std::max(1u, format.blockSize);
+                for (uint32_t layer = 0; layer < layout.arrayLayers && offset < bytes && copies.size() < passBudget; ++layer) {
+                    for (uint32_t mip = 0; mip < layout.mipLevels && offset < bytes && copies.size() < passBudget; ++mip) {
+                        const auto width  = std::max(1u, layout.width >> mip);
+                        const auto height = std::max(1u, layout.height >> mip);
+                        const auto size   = uint64_t(width) * height * texelBytes;
+                        if (first >= size) {
+                            first -= size;
+                            continue;
+                        }
+                        auto pixel = first / texelBytes;
+                        first      = 0;
+                        while (pixel < size / texelBytes && offset < bytes && copies.size() < passBudget) {
+                            const auto          x         = static_cast<uint32_t>(pixel % width);
+                            const auto          y         = static_cast<uint32_t>(pixel / width);
+                            const auto          available = (bytes - offset) / texelBytes;
+                            const auto          rows      = !x ? static_cast<uint32_t>(std::min<uint64_t>(height - y, available / width)) : 0;
+                            const auto          columns   = rows ? width : static_cast<uint32_t>(std::min<uint64_t>(width - x, available));
+                            BufferImageCopyPass copy;
+                            copy.region.bufferOffset = offset;
+                            copy.region.subRange     = {mip, layer, 1, AspectFlagBit::COLOR_BIT};
+                            copy.region.imageOffset  = {static_cast<int32_t>(x), static_cast<int32_t>(y), 0};
+                            copy.region.imageExtent  = {columns, rows ? rows : 1, 1};
+                            copy.sideEffect          = true;
+                            copies.push_back(copy);
+                            const auto count = uint64_t(columns) * copy.region.imageExtent.height;
+                            pixel += count;
+                            offset += count * texelBytes;
+                        }
+                    }
+                }
+                bytes = offset;
+                return copies;
+            }
+
+            const uint32_t blockHeight = std::max(1u, format.blockHeight);
             for (uint32_t layer = 0; layer < layout.arrayLayers && offset < bytes && copies.size() < passBudget; ++layer) {
                 for (uint32_t mip = 0; mip < layout.mipLevels && offset < bytes && copies.size() < passBudget; ++mip) {
-                    const auto width  = std::max(1u, layout.width >> mip);
-                    const auto height = std::max(1u, layout.height >> mip);
-                    const auto size   = uint64_t(width) * height * texelBytes;
-                    if (first >= size) {
-                        first -= size;
+                    const auto     width      = std::max(1u, layout.width >> mip);
+                    const auto     height     = std::max(1u, layout.height >> mip);
+                    const uint64_t rowPitch   = GetImageRowPitch(layout.format, width);
+                    const uint64_t slicePitch = GetImageSlicePitch(layout.format, width, height);
+                    if (!rowPitch || !slicePitch) {
+                        bytes = offset;
+                        return copies;
+                    }
+                    if (first >= slicePitch) {
+                        first -= slicePitch;
                         continue;
                     }
-                    auto pixel = first / texelBytes;
-                    first      = 0;
-                    while (pixel < size / texelBytes && offset < bytes && copies.size() < passBudget) {
-                        const auto          x         = static_cast<uint32_t>(pixel % width);
-                        const auto          y         = static_cast<uint32_t>(pixel / width);
-                        const auto          available = (bytes - offset) / texelBytes;
-                        const auto          rows      = !x ? static_cast<uint32_t>(std::min<uint64_t>(height - y, available / width)) : 0;
-                        const auto          columns   = rows ? width : static_cast<uint32_t>(std::min<uint64_t>(width - x, available));
+                    const uint32_t blockRows = (height + blockHeight - 1) / blockHeight;
+                    uint32_t       startRow  = static_cast<uint32_t>(first / rowPitch);
+                    first                    = 0;
+                    while (startRow < blockRows && offset < bytes && copies.size() < passBudget) {
+                        const uint32_t availableRows = static_cast<uint32_t>((bytes - offset) / rowPitch);
+                        if (!availableRows)
+                            break;
+                        const uint32_t      rows = std::min(availableRows, blockRows - startRow);
+                        const uint32_t      y    = startRow * blockHeight;
+                        const uint32_t      h    = std::min(rows * blockHeight, height - y);
                         BufferImageCopyPass copy;
                         copy.region.bufferOffset = offset;
                         copy.region.subRange     = {mip, layer, 1, AspectFlagBit::COLOR_BIT};
-                        copy.region.imageOffset  = {static_cast<int32_t>(x), static_cast<int32_t>(y), 0};
-                        copy.region.imageExtent  = {columns, rows ? rows : 1, 1};
+                        copy.region.imageOffset  = {0, static_cast<int32_t>(y), 0};
+                        copy.region.imageExtent  = {width, h, 1};
                         copy.sideEffect          = true;
                         copies.push_back(copy);
-                        const auto count = uint64_t(columns) * copy.region.imageExtent.height;
-                        pixel += count;
-                        offset += count * texelBytes;
+                        offset += uint64_t(rows) * rowPitch;
+                        startRow += rows;
                     }
                 }
             }
@@ -328,10 +398,10 @@ namespace sky::aurora {
                 return FrameError{FrameErrorCode::UNSUPPORTED, "Upload requires complete four-byte-aligned content"};
             if (payload && payload->metadata.image) {
                 const auto &image = *payload->metadata.image;
-                if (RenderImageByteSize(image) != payload->bytes.size() || image.arrayLayers > UINT16_MAX ||
-                    uint64_t(image.mipLevels) * image.arrayLayers > 1024 || image.width > INT32_MAX / RenderImageTexelBytes(image.format) ||
-                    image.height > INT32_MAX) {
-                    return FrameError{FrameErrorCode::UNSUPPORTED, "Image upload exceeds the supported complete subresource layout"};
+                if (!state->device->GetFormatFeatureFlags(image.format).TestBit(PixelFormatFeatureFlagBit::SAMPLE) ||
+                    RenderImageByteSize(image) != payload->bytes.size() || image.arrayLayers > UINT16_MAX ||
+                    uint64_t(image.mipLevels) * image.arrayLayers > 1024 || image.width > INT32_MAX || image.height > INT32_MAX) {
+                    return FrameError{FrameErrorCode::UNSUPPORTED, "Image upload exceeds the supported complete subresource layout or format"};
                 }
             }
         }
@@ -356,11 +426,11 @@ namespace sky::aurora {
                 rollback();
                 return Invalid("Upload progress has no matching resource backing");
             }
-            const auto                       spent             = state->budgetLease == lease ? state->frameBytes : 0;
-            const auto                       creates           = state->budgetLease == lease ? state->frameCreates : 0;
-            const auto                       frameRemaining    = state->limits.bytesPerFrame - spent;
-            const auto                       inflightRemaining = state->limits.inflightBytes - state->reserved - batch.bytes;
-            const uint64_t                   minimum           = image ? RenderImageTexelBytes(payload->metadata.image->format) : 4;
+            const auto     spent             = state->budgetLease == lease ? state->frameBytes : 0;
+            const auto     creates           = state->budgetLease == lease ? state->frameCreates : 0;
+            const auto     frameRemaining    = state->limits.bytesPerFrame - spent;
+            const auto     inflightRemaining = state->limits.inflightBytes - state->reserved - batch.bytes;
+            const uint64_t minimum           = image ? std::max<uint64_t>(4, GetImageFormatInfo(payload->metadata.image->format).blockSize) : 4;
             std::optional<UploadDeferReason> deferred;
             if (minimum > frameRemaining)
                 deferred = UploadDeferReason::FRAME_BYTES;
@@ -434,9 +504,7 @@ namespace sky::aurora {
                 desc.extent      = {layout.width, layout.height, 1};
                 desc.mipLevels   = layout.mipLevels;
                 desc.arrayLayers = layout.arrayLayers;
-                desc.format      = layout.format == RenderImageFormat::RGBA16_FLOAT ? PixelFormat::RGBA16_SFLOAT
-                                   : layout.format == RenderImageFormat::RGBA8_SRGB ? PixelFormat::RGBA8_SRGB
-                                                                                    : PixelFormat::RGBA8_UNORM;
+                desc.format      = layout.format;
                 desc.usage       = ImageUsageFlagBit::TRANSFER_SRC | ImageUsageFlagBit::TRANSFER_DST | ImageUsageFlagBit::SAMPLED;
                 ImagePtr target(state->device->CreateImage(desc));
                 if (!target) {

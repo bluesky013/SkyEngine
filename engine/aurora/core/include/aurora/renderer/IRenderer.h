@@ -19,6 +19,8 @@ namespace sky::aurora {
         virtual RendererState GetState() const                                 = 0;
         // Device loss is terminal; replacement renderers receive a new epoch.
         virtual RendererInfo GetInfo() const = 0;
+        // Thread-safe snapshot; may lag the render thread by one frame.
+        virtual TextureStreamingStats GetTextureStreamingStats() const { return {}; }
 
         // Nonblocking/idempotent, including FAILED; accepted packets must drain or report failure.
         // Pump platform events until RendererStopped; destroy renderer/unload provider only after STOPPED.

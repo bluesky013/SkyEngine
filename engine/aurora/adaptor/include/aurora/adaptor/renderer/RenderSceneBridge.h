@@ -1,8 +1,10 @@
 #pragma once
 
+#include <aurora/renderer/streaming/TextureStreamingTypes.h>
 #include <aurora/renderer/ISkeletalPoseSource.h>
 #include <aurora/renderer/RenderCommands.h>
 #include <aurora/resource/Skin.h>
+#include <functional>
 #include <memory>
 #include <span>
 
@@ -33,6 +35,9 @@ namespace sky::aurora {
         uint32_t              part = 0;
         RenderResourceBinding mesh, material;
         SceneSurfaceFacts     surface;
+        float                 uvArea           = 0.0F;
+        float                 localSurfaceArea = 0.0F;
+        bool                  densityValid     = false;
     };
     struct SceneMeshResources {
         std::vector<SceneResourcePart>     parts;
@@ -130,6 +135,14 @@ namespace sky::aurora {
         virtual SceneImageResult ResolveImage(const Uuid &, RendererInfo, SceneImageUsage = SceneImageUsage::ENVIRONMENT)
         {
             return RendererError{RendererErrorCode::UNSUPPORTED, "Scene source does not provide environment images"};
+        }
+        virtual std::optional<StreamingTextureSource> DescribeTexture(const Uuid &, RendererInfo)
+        {
+            return {};
+        }
+        virtual uint64_t LoadedRevision() const
+        {
+            return 0;
         }
     };
 

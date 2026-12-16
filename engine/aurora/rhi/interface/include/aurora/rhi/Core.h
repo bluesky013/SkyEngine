@@ -678,6 +678,25 @@ namespace sky::aurora {
         bool depthStencilResolve        = false;
     };
 
+    enum class MemoryBudgetSource : uint8_t {
+        UNAVAILABLE = 0,
+        NATIVE_BUDGET,
+        HEAP_SIZE,
+        ADAPTER_MEMORY,
+        SYSTEM_AVAILABLE,
+        CONFIG_FALLBACK,
+        END
+    };
+
+    struct DeviceMemoryInfo {
+        bool               valid           = false;
+        uint64_t           budgetBytes     = 0;
+        uint64_t           usageBytes      = 0;
+        uint64_t           availableBytes  = 0;
+        bool               isUnifiedMemory = false;
+        MemoryBudgetSource source          = MemoryBudgetSource::UNAVAILABLE;
+    };
+
     struct MeshShaderProperties {
         uint32_t maxTaskPayloadSize;      // [16384
         uint32_t maxMeshOutputVertices;   // [256
@@ -726,8 +745,8 @@ namespace sky::aurora {
     static constexpr uint32_t MAX_COLOR_ATTACHMENTS = 8;
     static constexpr uint32_t MAX_VERTEX_BINDINGS   = 16;
     // Global/Pass/Batch/Material. Vulkan guarantees at least four bound sets.
-    static constexpr uint32_t MAX_SHADER_SETS       = 4;
-    static constexpr uint32_t MAX_VIEWPORTS         = 16;
+    static constexpr uint32_t MAX_SHADER_SETS = 4;
+    static constexpr uint32_t MAX_VIEWPORTS   = 16;
 
     // rendering attachment
     struct ColorAttachment {

@@ -8,6 +8,7 @@
 #include <aurora/rhi/VertexSemantic.h>
 #include <core/logger/Logger.h>
 
+#include <cmath>
 #include <cstring>
 #include <limits>
 
@@ -228,6 +229,35 @@ namespace sky::aurora::cook {
             sub.indexOffset   = indexOffset;
             sub.indexCount    = static_cast<uint32_t>(prim.indices.size());
             sub.materialIndex = prim.materialIndex;
+
+            const bool uvValid   = !prim.uvs.empty() && prim.uvs.size() == prim.positions.size();
+            double     uvArea    = 0.0;
+            double     localArea = 0.0;
+            for (size_t t = 0; t + 2 < prim.indices.size(); t += 3) {
+                const uint32_t i0 = prim.indices[t];
+                const uint32_t i1 = prim.indices[t + 1];
+                const uint32_t i2 = prim.indices[t + 2];
+                if (i0 >= prim.positions.size() || i1 >= prim.positions.size() || i2 >= prim.positions.size()) {
+                    uvArea = localArea = 0.0;
+                    break;
+                }
+                const Vector4 p0 = prim.transform * Vector4{prim.positions[i0].x, prim.positions[i0].y, prim.positions[i0].z, 1.0F};
+                const Vector4 p1 = prim.transform * Vector4{prim.positions[i1].x, prim.positions[i1].y, prim.positions[i1].z, 1.0F};
+                const Vector4 p2 = prim.transform * Vector4{prim.positions[i2].x, prim.positions[i2].y, prim.positions[i2].z, 1.0F};
+                const Vector3 e1{p1.x - p0.x, p1.y - p0.y, p1.z - p0.z};
+                const Vector3 e2{p2.x - p0.x, p2.y - p0.y, p2.z - p0.z};
+                localArea += 0.5 * double(e1.Cross(e2).Length());
+                if (uvValid) {
+                    const Vector2 &uv0 = prim.uvs[i0];
+                    const Vector2 &uv1 = prim.uvs[i1];
+                    const Vector2 &uv2 = prim.uvs[i2];
+                    uvArea += 0.5 * std::abs(double(uv1.x - uv0.x) * double(uv2.y - uv0.y) - double(uv2.x - uv0.x) * double(uv1.y - uv0.y));
+                }
+            }
+            sub.uvArea           = static_cast<float>(uvArea);
+            sub.localSurfaceArea = static_cast<float>(localArea);
+            sub.densityValid =
+                uvValid && std::isfinite(sub.uvArea) && std::isfinite(sub.localSurfaceArea) && sub.uvArea > 0.0F && sub.localSurfaceArea > 0.0F;
             out.subMeshes.emplace_back(sub);
 
             indexOffset += static_cast<uint32_t>(prim.indices.size());

@@ -1,4 +1,5 @@
 #include <aurora/adaptor/renderer/SceneAssetSource.h>
+#include <aurora/renderer/streaming/TextureStreamingCvars.h>
 
 #include <algorithm>
 #include <atomic>
@@ -37,6 +38,48 @@ namespace sky::aurora {
         constexpr size_t   MAX_PROGRAM_ENTRIES      = 4096;
         constexpr uint64_t MAX_CACHED_PAYLOAD_BYTES = 256ull * 1024 * 1024;
         constexpr uint64_t MAX_MESH_BYTES           = 64ull * 1024 * 1024;
+        constexpr uint64_t MIN_STREAMING_BYTES      = 256ull * 1024;
+
+        std::optional<std::pair<uint32_t, uint64_t>> ChooseFallbackMip(const ImageAssetData &data, uint64_t fullBytes)
+        {
+            constexpr uint32_t MIN_EXTENT = 64;
+            if (data.mipLevels <= 1 || fullBytes < 16) {
+                return {};
+            }
+            for (uint32_t k = 1; k < data.mipLevels; ++k) {
+                const uint32_t width  = std::max(1u, data.width >> k);
+                const uint32_t height = std::max(1u, data.height >> k);
+                if (width < MIN_EXTENT || height < MIN_EXTENT) {
+                    break;
+                }
+                const RenderImageLayout layout{
+                    .width = width, .height = height, .mipLevels = data.mipLevels - k, .arrayLayers = data.arrayLayers, .format = data.format};
+                const auto bytes = RenderImageByteSize(layout);
+                if (bytes && *bytes <= fullBytes / 16) {
+                    return std::pair{k, *bytes};
+                }
+            }
+            return {};
+        }
+        bool StreamableMaterialImage(const ImageAssetData &data, uint64_t &fullBytes)
+        {
+            if (!TextureStreamingEnabled() || data.alwaysResident) {
+                return false;
+            }
+            const auto &format = GetImageFormatInfo(data.format);
+            if (data.type != ImageAssetType::TEXTURE_2D || data.depth != 1 || data.arrayLayers != 1 || !format.blockSize || format.hasDepth ||
+                format.hasStencil) {
+                return false;
+            }
+            const RenderImageLayout layout{
+                .width = data.width, .height = data.height, .mipLevels = data.mipLevels, .arrayLayers = data.arrayLayers, .format = data.format};
+            const auto bytes = RenderImageByteSize(layout);
+            if (!bytes || *bytes < MIN_STREAMING_BYTES) {
+                return false;
+            }
+            fullBytes = *bytes;
+            return true;
+        }
     } // namespace
     std::variant<RendererError, RenderResourcePayload> ConvertSceneMesh(const Asset<Mesh> &asset, RendererInfo info)
     {
@@ -183,11 +226,16 @@ namespace sky::aurora {
         // Buffer uploads require four-byte size alignment, including odd U16 index counts.
         result.bytes.resize((result.bytes.size() + 3ull) & ~3ull);
         RenderMeshLod lod{.offset = indexOffset, .size = data.indexSize, .type = indexType, .command = {.indexCount = data.indexCount}};
+        result.metadata.subMeshDensities.reserve(data.subMeshes.size());
         for (const auto &section : data.subMeshes) {
             if ((section.indexCount == 0u) || section.indexOffset > data.indexCount || section.indexCount > data.indexCount - section.indexOffset) {
                 return Invalid("Scene mesh section exceeds its index range");
             }
             lod.sections.push_back({.indexCount = section.indexCount, .instanceCount = 1, .firstIndex = section.indexOffset});
+            const bool validDensity = section.densityValid && std::isfinite(section.uvArea) && section.uvArea > 0.0F &&
+                                      std::isfinite(section.localSurfaceArea) && section.localSurfaceArea > 0.0F;
+            result.metadata.subMeshDensities.push_back(
+                {.uvArea = validDensity ? section.uvArea : 0.0F, .localSurfaceArea = validDensity ? section.localSurfaceArea : 0.0F, .valid = validDensity});
         }
         mesh.lods.push_back(std::move(lod));
         return result;
@@ -664,10 +712,20 @@ namespace sky::aurora {
                                 result->payloads.push_back(dependency);
                         result->payloads.emplace_back(*ready, &(*ready)->material);
                     }
-                    result->parts.push_back({.part     = part,
-                                             .mesh     = {.resource = meshKey, .bindingRevision = 1},
-                                             .material = {.resource = materials.at(materialId), .bindingRevision = 1},
-                                             .surface  = surfaces.at(materialId)});
+                    float uvArea = 0.0F, localSurfaceArea = 0.0F;
+                    bool  densityValid = false;
+                    if (part < data.subMeshes.size()) {
+                        uvArea           = data.subMeshes[part].uvArea;
+                        localSurfaceArea = data.subMeshes[part].localSurfaceArea;
+                        densityValid     = data.subMeshes[part].densityValid;
+                    }
+                    result->parts.push_back({.part             = part,
+                                             .mesh             = {.resource = meshKey, .bindingRevision = 1},
+                                             .material         = {.resource = materials.at(materialId), .bindingRevision = 1},
+                                             .surface          = surfaces.at(materialId),
+                                             .uvArea           = uvArea,
+                                             .localSurfaceArea = localSurfaceArea,
+                                             .densityValid     = densityValid});
                 }
                 uint64_t                                        retainedBytes = 0;
                 std::unordered_set<const ShaderStageArtifact *> retainedArtifacts;
@@ -718,6 +776,78 @@ namespace sky::aurora {
                 chargedArtifacts = std::move(artifacts);
                 imageCache.emplace(key, result);
                 return result;
+            }
+            std::optional<StreamingTextureSource> DescribeTexture(const Uuid &id, RendererInfo info) override
+            {
+                if (!TextureStreamingEnabled()) {
+                    return {};
+                }
+                Refresh();
+                const auto asset = Load(id);
+                if (!asset || !(asset->GetType() == AssetTraits<Texture>::ASSET_TYPE) || asset->GetStatus() == AssetBase::Status::FAILED ||
+                    !asset->IsLoaded()) {
+                    return {};
+                }
+                const auto texture   = std::static_pointer_cast<Asset<Texture>>(asset);
+                uint64_t   fullBytes = 0;
+                if (!StreamableMaterialImage(texture->Data(), fullBytes)) {
+                    return {};
+                }
+                uint32_t fallbackMip   = texture->Data().fallbackMip;
+                uint64_t fallbackBytes = texture->Data().fallbackBytes;
+                if (fallbackMip >= texture->Data().mipLevels) {
+                    fallbackMip   = 0;
+                    fallbackBytes = 0;
+                }
+                if (!fallbackMip || !fallbackBytes) {
+                    const auto derived = ChooseFallbackMip(texture->Data(), fullBytes);
+                    fallbackMip        = derived ? derived->first : 0;
+                    fallbackBytes      = derived ? derived->second : 0;
+                }
+                StreamingTextureSource result;
+                result.texture        = id;
+                result.key            = {
+                               .product = id, .revision = loadedRevision, .usageVariant = 3, .deviceEpoch = info.deviceEpoch, .residency = ResidencyLevel::FULL};
+                result.width          = texture->Data().width;
+                result.height         = texture->Data().height;
+                result.mipLevels      = texture->Data().mipLevels;
+                result.fallbackMip    = fallbackMip;
+                result.fullBytes      = fullBytes;
+                result.fallbackBytes  = fallbackBytes;
+                result.priorityWeight = std::max(0.01F, static_cast<float>(texture->Data().streamingPriority) / 128.0F);
+                result.mipBias        = std::isfinite(texture->Data().mipBias) ? texture->Data().mipBias : 0.0F;
+                result.alwaysResident = texture->Data().alwaysResident;
+                std::weak_ptr<Asset<Texture>> weakTexture = texture;
+                result.read = [weakTexture = std::move(weakTexture), info, revision = loadedRevision, fallbackMip = result.fallbackMip](
+                                  ResidencyLevel level,
+                                  uint64_t expectedRevision) -> std::variant<RendererError, RenderResourcePayload> {
+                    if (expectedRevision != revision) {
+                        return RendererError{.code = RendererErrorCode::STALE_HANDLE, .message = "Texture streaming source revision changed"};
+                    }
+                    const auto pinned = weakTexture.lock();
+                    if (!pinned) {
+                        return RendererError{.code = RendererErrorCode::STALE_HANDLE, .message = "Texture streaming source asset was unloaded"};
+                    }
+                    if (level == ResidencyLevel::FALLBACK && !fallbackMip) {
+                        return RendererError{.code = RendererErrorCode::UNSUPPORTED, .message = "Texture has no fallback residency"};
+                    }
+                    if (level != ResidencyLevel::FULL && level != ResidencyLevel::FALLBACK) {
+                        return RendererError{.code = RendererErrorCode::UNSUPPORTED, .message = "Unsupported texture residency request"};
+                    }
+                    auto converted = ConvertSceneImage(*pinned, info, SceneImageUsage::MATERIAL, SceneImageResidency{level, fallbackMip});
+                    if (const auto *error = std::get_if<RendererError>(&converted)) {
+                        return *error;
+                    }
+                    auto payload               = std::move(std::get<RenderResourcePayload>(converted));
+                    payload.resource.revision  = revision;
+                    payload.resource.residency = level;
+                    return payload;
+                };
+                return result;
+            }
+            uint64_t LoadedRevision() const override
+            {
+                return loadedRevision;
             }
 
         private:
@@ -846,7 +976,16 @@ namespace sky::aurora {
                     if (assets.contains(id) && retained.insert(id).second)
                         pending.push_back(id);
                 };
-                VisitPayloads([&](const auto &payload) { keep(payload.resource.product); });
+                VisitPayloads([&](const auto &payload) {
+                    keep(payload.resource.product);
+                    if (payload.material) {
+                        for (const auto &technique : payload.material->techniques) {
+                            for (const auto &image : technique.parameters.images) {
+                                keep(image.resource.product);
+                            }
+                        }
+                    }
+                });
                 for (const auto &[key, entry] : skeletalCache) {
                     keep(std::get<2>(key));
                     keep(std::get<3>(key));
@@ -1063,6 +1202,29 @@ namespace sky::aurora {
                             continue;
                         if (!*id)
                             return Invalid("Active material texture asset is missing");
+                        const auto imageAsset = Load(*id);
+                        if (!imageAsset)
+                            return LoadFailure(*id, "Active material texture asset is unavailable");
+                        if (imageAsset->GetType() != AssetTraits<Texture>::ASSET_TYPE)
+                            return Invalid("Active material texture asset has the wrong type");
+                        if (imageAsset->GetStatus() == AssetBase::Status::FAILED)
+                            return Invalid("Active material texture asset failed to load");
+                        if (!imageAsset->IsLoaded()) {
+                            pending = true;
+                            return {};
+                        }
+                        if (imageAsset->GetUuid() != *id)
+                            return Invalid("Material image loader returned a different asset identity");
+                        const auto texture   = std::static_pointer_cast<Asset<Texture>>(imageAsset);
+                        uint64_t   fullBytes = 0;
+                        if (StreamableMaterialImage(texture->Data(), fullBytes)) {
+                            technique.parameters.images.push_back({name, RenderResourceKey{.product      = *id,
+                                                                                           .revision     = loadedRevision,
+                                                                                           .usageVariant = 3,
+                                                                                           .deviceEpoch  = info.deviceEpoch,
+                                                                                           .residency    = ResidencyLevel::FULL}});
+                            continue;
+                        }
                         const auto resolved = ResolveImage(*id, info, SceneImageUsage::MATERIAL);
                         if (const auto *error = std::get_if<RendererError>(&resolved))
                             return *error;

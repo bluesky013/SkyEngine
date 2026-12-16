@@ -3,6 +3,7 @@
 //
 
 #include <aurora/adaptor/AuroraModule.h>
+#include <aurora/adaptor/renderer/AssetExecutorStreamingScheduler.h>
 #include <aurora/adaptor/renderer/ISceneLightInputProvider.h>
 #include <aurora/adaptor/renderer/ISceneRenderExtensionSource.h>
 #include <aurora/adaptor/renderer/SceneExtensionRetirementQueue.h>
@@ -14,6 +15,7 @@
 #include <aurora/adaptor/renderer/SceneAssetSource.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
 #include <aurora/renderer/RendererProvider.h>
+#include <aurora/renderer/streaming/TextureStreamingCvars.h>
 #include <aurora/shader/ShaderCacheService.h>
 #include <aurora/shader/ShaderFileSystem.h>
 #include <aurora/shader/ShaderUsage.h>
@@ -22,6 +24,7 @@
 #include <core/logger/Logger.h>
 #include <core/name/Name.h>
 #include <framework/asset/AssetManager.h>
+#include <framework/budget/BudgetCoordinator.h>
 #include <framework/interface/IModule.h>
 #include <framework/interface/ISystem.h>
 #include <framework/interface/Interface.h>
@@ -288,6 +291,10 @@ namespace sky::aurora {
             ShaderUsageStore::SetEnabled(true);
         }
 
+        if (!streamingCvarsActive) {
+            InitTextureStreamingCvars();
+            streamingCvarsActive = true;
+        }
         if (!provider)
             provider = CreateRendererProvider();
         if (providerOnly) {
@@ -302,6 +309,7 @@ namespace sky::aurora {
         RendererInitInfo info = rendererConfig;
         info.backend          = mApi;
         info.vulkan           = vulkanConfig;
+        ConfigureAuroraStreamingHost(info);
 #if SKY_ENABLE_GPU_VALIDATION
         info.enableValidation = true;
 #endif
@@ -683,6 +691,10 @@ namespace sky::aurora {
             LogShaderCacheSummary(TAG, "shutdown");
             ShaderCacheService::Get().ShutdownLocalCache();
             ownsLocalShaderCache = false;
+        }
+        if (streamingCvarsActive) {
+            ShutdownTextureStreamingCvars();
+            streamingCvarsActive = false;
         }
         if (active)
             LOG_I(TAG, "Renderer host stopped");

@@ -19,9 +19,12 @@
 namespace sky::aurora {
 
     struct MeshSubMeshData {
-        uint32_t indexOffset   = 0;
-        uint32_t indexCount    = 0;
-        uint32_t materialIndex = 0; // index into MeshAssetData::materials
+        uint32_t indexOffset      = 0;
+        uint32_t indexCount       = 0;
+        uint32_t materialIndex    = 0; // index into MeshAssetData::materials
+        float    uvArea           = 0.0F;
+        float    localSurfaceArea = 0.0F;
+        bool     densityValid     = false;
     };
 
     // one entry of the interleaved vertex stream; semantics/format map to
@@ -38,7 +41,7 @@ namespace sky::aurora {
     using MeshSkinSlotBounds = SkinSlotBounds;
 
     struct MeshAssetData {
-        static constexpr uint32_t CURRENT_VERSION = 6;
+        static constexpr uint32_t CURRENT_VERSION = 7;
 
         uint32_t version = CURRENT_VERSION;
 

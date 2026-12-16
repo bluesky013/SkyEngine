@@ -40,7 +40,8 @@ namespace sky::editor {
                                 const std::string &mode,
                                 const std::string &rhi,
                                 std::size_t        selectionCount,
-                                float              fps)
+                                float              fps,
+                                const std::string &streaming)
     {
         const std::string doc  = document.empty() ? std::string("Untitled") : document;
         const std::string mark = dirty ? "*" : "";
@@ -49,6 +50,8 @@ namespace sky::editor {
         char frame[48] = {0};
         std::snprintf(frame, sizeof(frame), "    %.0f fps", static_cast<double>(fps));
         text += frame;
+        if (!streaming.empty())
+            text += "    " + streaming;
         return text;
     }
 

@@ -34,7 +34,7 @@ namespace sky::aurora {
     SkinStatus MeshAssetData::Validate() const
     {
         if (version != CURRENT_VERSION) {
-            return {SkinError::UnsupportedVersion, "Mesh v5 or older requires recook for independent Skin products"};
+            return {SkinError::UnsupportedVersion, "Mesh v6 or older requires recook for local texel-density inputs"};
         }
         if (!vertexCount || vertexCount > 16U * 1024U * 1024U || !vertexStride || vertexStride > 256 ||
             vertexSize != uint64_t(vertexCount) * vertexStride || vertexOffset > UINT64_MAX - vertexSize || !indexCount || indexCount % 3 ||
@@ -74,8 +74,10 @@ namespace sky::aurora {
         uint64_t end = 0;
         for (const auto &sub : subMeshes) {
             if (sub.indexOffset != end || !sub.indexCount || sub.indexCount % 3 || sub.indexCount > indexCount - end ||
-                (!materials.empty() && sub.materialIndex >= materials.size())) {
-                return {SkinError::InvalidData, "Mesh submesh ranges are invalid"};
+                (!materials.empty() && sub.materialIndex >= materials.size()) ||
+                (sub.densityValid &&
+                 (!std::isfinite(sub.uvArea) || sub.uvArea < 0.0F || !std::isfinite(sub.localSurfaceArea) || sub.localSurfaceArea <= 0.0F))) {
+                return {SkinError::InvalidData, "Mesh submesh ranges or density inputs are invalid"};
             }
             end += sub.indexCount;
         }
@@ -116,6 +118,9 @@ namespace sky::aurora {
             ar.SaveValue(value.indexOffset);
             ar.SaveValue(value.indexCount);
             ar.SaveValue(value.materialIndex);
+            ar.SaveValue(value.uvArea);
+            ar.SaveValue(value.localSurfaceArea);
+            ar.SaveValue(uint8_t(value.densityValid));
         }
         ar.SaveValue(uint32_t(materials.size()));
         for (const auto &value : materials) {
@@ -128,10 +133,10 @@ namespace sky::aurora {
     void MeshAssetData::Load(BinaryInputArchive &ar)
     {
         clear();
-        validation = {SkinError::InvalidData, "truncated or invalid Mesh v6 header"};
+        validation = {SkinError::InvalidData, "truncated or invalid Mesh v7 header"};
         ar.LoadValue(version);
         if (!ar.IsValid() || version != CURRENT_VERSION) {
-            validation = {SkinError::UnsupportedVersion, "Mesh product requires recook: expected v6 with independent Skin assets"};
+            validation = {SkinError::UnsupportedVersion, "Mesh product requires recook: expected v7 with local texel-density inputs"};
             LOG_E("AuroraMeshAsset", "%s", validation.message.c_str());
             return;
         }
@@ -184,6 +189,14 @@ namespace sky::aurora {
             ar.LoadValue(value.indexOffset);
             ar.LoadValue(value.indexCount);
             ar.LoadValue(value.materialIndex);
+            ar.LoadValue(value.uvArea);
+            ar.LoadValue(value.localSurfaceArea);
+            uint8_t densityValid = 0;
+            ar.LoadValue(densityValid);
+            if (densityValid > 1) {
+                return;
+            }
+            value.densityValid = densityValid != 0;
         }
         ar.LoadValue(count);
         if (!ar.IsValid() || count > 8192) {

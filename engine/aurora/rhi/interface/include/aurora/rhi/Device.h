@@ -110,6 +110,11 @@ namespace sky::aurora {
             return "";
         }
 
+        virtual DeviceMemoryInfo QueryMemoryInfo() const
+        {
+            return {};
+        }
+
         // Active RHI backend of this device.
         virtual API GetAPI() const = 0;
 
@@ -120,12 +125,12 @@ namespace sky::aurora {
         virtual Semaphore *CreateSema(const Semaphore::Descriptor &desc) = 0;
 
         // hardware resource
-        virtual Buffer              *CreateBuffer(const Buffer::Descriptor &desc)                           = 0;
-        virtual Image               *CreateImage(const Image::Descriptor &desc)                             = 0;
-        virtual Sampler             *CreateSampler(const Sampler::Descriptor &desc)                         = 0;
-        virtual ResourceGroup       *CreateResourceGroup(const ResourceGroup::Descriptor &desc)              = 0;
-        virtual DescriptorHeap      *CreateDescriptorHeap(const DescriptorHeap::Descriptor &desc)            = 0;
-        virtual SwapChain           *CreateSwapChain(const SwapChain::Descriptor &desc)                     = 0;
+        virtual Buffer         *CreateBuffer(const Buffer::Descriptor &desc)                 = 0;
+        virtual Image          *CreateImage(const Image::Descriptor &desc)                   = 0;
+        virtual Sampler        *CreateSampler(const Sampler::Descriptor &desc)               = 0;
+        virtual ResourceGroup  *CreateResourceGroup(const ResourceGroup::Descriptor &desc)   = 0;
+        virtual DescriptorHeap *CreateDescriptorHeap(const DescriptorHeap::Descriptor &desc) = 0;
+        virtual SwapChain      *CreateSwapChain(const SwapChain::Descriptor &desc)           = 0;
 
         // layout object
         virtual ShaderFunction   *CreateShaderFunction(const ShaderFunction::Descriptor &desc)  = 0;
@@ -135,7 +140,7 @@ namespace sky::aurora {
 
         virtual PixelFormatFeatureFlags GetFormatFeatureFlags(PixelFormat format) const = 0;
 
-        virtual DeviceFrameContext *CreateFrameContext(const DeviceFrameContextInitInfo &info) = 0;
+        virtual DeviceFrameContext *CreateFrameContext(const DeviceFrameContextInitInfo &info)       = 0;
         virtual DirectFrameContext *CreateDirectFrameContext(const DeviceFrameContextInitInfo &info) = 0;
 
         // Optional placement heap hooks for cross-descriptor transient memory aliasing.

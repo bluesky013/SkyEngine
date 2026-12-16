@@ -262,10 +262,10 @@ namespace sky::aurora {
                 result.ranges.push_back({offsets[first], offsets[first + range.levels]});
             }
         }
+        const bool sampledColor = ColorFormat(desc.format) || GetImageFormatInfo(desc.format).isCompressed;
         if (!image.initializedRegions.empty() &&
-            (desc.imageType != ImageType::IMAGE_2D || !ColorFormat(desc.format) || desc.extent.depth != 1 || desc.samples != SampleCount::X1))
-            return FrameError{FrameErrorCode::UNSUPPORTED,
-                              "Partial image contents require single-sample RGBA8/BGRA8/RGBA16_FLOAT/RGBA32_FLOAT/R32_FLOAT 2D images"};
+            (desc.imageType != ImageType::IMAGE_2D || !sampledColor || desc.extent.depth != 1 || desc.samples != SampleCount::X1))
+            return FrameError{FrameErrorCode::UNSUPPORTED, "Partial image contents require single-sample sampled-color 2D images"};
         for (const auto &region : image.initializedRegions) {
             if (region.mip >= desc.mipLevels || region.layer >= desc.arrayLayers)
                 return Invalid("Invalid initialized image region subresource");
@@ -720,6 +720,7 @@ namespace sky::aurora {
                         if (desc.memory != MemoryType::GPU_ONLY || desc.usage.TestBit(ImageUsageFlagBit::TRANSIENT))
                             return WithImage(FrameError{FrameErrorCode::UNSUPPORTED}, {graph.GetId(), static_cast<uint32_t>(i)});
                     }
+                    const bool sampledColor = ColorFormat(desc.format) || GetImageFormatInfo(desc.format).isCompressed;
                     if (desc.arrayLayers > UINT16_MAX)
                         return WithImage(FrameError{FrameErrorCode::UNSUPPORTED}, {graph.GetId(), static_cast<uint32_t>(i)});
                     if (desc.viewUsage.TestBit(ImageViewUsageFlagBit::CUBE_MAP_COMPATIBLE) &&
@@ -727,15 +728,13 @@ namespace sky::aurora {
                         return WithImage(Invalid("Invalid cube image declaration"), {graph.GetId(), static_cast<uint32_t>(i)});
                     if ((desc.format == PixelFormat::D32 &&
                          (desc.usage.TestBit(ImageUsageFlagBit::RENDER_TARGET) || desc.usage.TestBit(ImageUsageFlagBit::STORAGE))) ||
-                        (ColorFormat(desc.format) && desc.usage.TestBit(ImageUsageFlagBit::DEPTH_STENCIL)))
+                        (sampledColor && desc.usage.TestBit(ImageUsageFlagBit::DEPTH_STENCIL)))
                         return WithImage(Invalid("Image format/usage mismatch"), {graph.GetId(), static_cast<uint32_t>(i)});
                     if (desc.imageType != ImageType::IMAGE_2D ||
-                        (image.image.IsBorrowed() ? !ColorFormat(desc.format)
-                                                  : (!ColorFormat(desc.format) && desc.format != PixelFormat::D32)) ||
+                        (image.image.IsBorrowed() ? !sampledColor : (!sampledColor && desc.format != PixelFormat::D32)) ||
                         desc.extent.depth != 1)
-                        return WithImage(
-                            FrameError{FrameErrorCode::UNSUPPORTED, "Only RGBA8/BGRA8/RGBA16_FLOAT/RGBA32_FLOAT/R32_FLOAT/D32 2D images are supported"},
-                            {graph.GetId(), static_cast<uint32_t>(i)});
+                        return WithImage(FrameError{FrameErrorCode::UNSUPPORTED, "Only sampled color/D32 2D images are supported"},
+                                         {graph.GetId(), static_cast<uint32_t>(i)});
                     if (desc.samples != SampleCount::X1 &&
                         ((desc.samples != SampleCount::X2 && desc.samples != SampleCount::X4 && desc.samples != SampleCount::X8) ||
                          (desc.format == PixelFormat::RGBA32_SFLOAT || desc.format == PixelFormat::RG32_SFLOAT ||
@@ -1088,24 +1087,25 @@ namespace sky::aurora {
                     uint32_t(region.imageOffset.y) >= height || region.imageExtent.width > width - region.imageOffset.x ||
                     region.imageExtent.height > height - region.imageOffset.y)
                     return WithImage(Invalid("Invalid image copy extent/offset"), copy.image, view);
-                if (desc.samples != SampleCount::X1 || !ColorFormat(desc.format) ||
-                    subresource.layers != 1 || (subresource.aspectMask && subresource.aspectMask != AspectFlagBit::COLOR_BIT))
-                    return FrameError{FrameErrorCode::UNSUPPORTED,
-                                      "Image copies require one RGBA8/BGRA8/RGBA16_FLOAT/RGBA32_FLOAT/R32_FLOAT color mip/layer"};
+                const auto &formatInfo = GetImageFormatInfo(desc.format);
+                if (desc.samples != SampleCount::X1 || (!ColorFormat(desc.format) && !formatInfo.isCompressed) || subresource.layers != 1 ||
+                    (subresource.aspectMask && subresource.aspectMask != AspectFlagBit::COLOR_BIT))
+                    return FrameError{FrameErrorCode::UNSUPPORTED, "Image copies require one sampled color mip/layer"};
                 if ((region.bufferRowLength && region.bufferRowLength < region.imageExtent.width) ||
                     (region.bufferImageHeight && region.bufferImageHeight < region.imageExtent.height))
                     return WithImage(Invalid("Image copy buffer pitch is smaller than the rectangle"), copy.image, view);
-                const uint32_t texelBytes = GetImageFormatInfo(desc.format).blockSize;
-                const uint64_t rowBytes   = uint64_t(region.imageExtent.width) * texelBytes;
-                const uint64_t rowPitch   = uint64_t(region.bufferRowLength ? region.bufferRowLength : region.imageExtent.width) * texelBytes;
-                if (rowPitch > INT32_MAX)
+                const uint64_t rowBytes = GetImageRowPitch(desc.format, region.imageExtent.width);
+                const uint64_t rowPitch = GetImageRowPitch(desc.format, region.bufferRowLength ? region.bufferRowLength : region.imageExtent.width);
+                if (!rowPitch || rowPitch > INT32_MAX || rowBytes > rowPitch)
                     return WithImage(Invalid("Image copy row pitch exceeds the supported byte range"), copy.image, view);
-                const uint64_t bytes = uint64_t(region.imageExtent.height - 1) * rowPitch + rowBytes;
-                if (region.bufferOffset % texelBytes || !ValidBuffer(copy.buffer, region.bufferOffset, bytes))
+                const uint32_t blockHeight = std::max(1u, formatInfo.blockHeight);
+                const uint32_t blockRows   = (region.imageExtent.height + blockHeight - 1) / blockHeight;
+                const uint64_t bytes       = uint64_t(blockRows - 1) * rowPitch + rowBytes;
+                if (region.bufferOffset % std::max<uint32_t>(1, formatInfo.blockSize) || !ValidBuffer(copy.buffer, region.bufferOffset, bytes))
                     return WithBuffer(Invalid("Invalid image copy buffer range/alignment"), copy.buffer, region.bufferOffset, bytes);
                 const auto unit        = subresource.baseLayer * desc.mipLevels + subresource.level;
                 const auto imageOffset = imageOffsets[copy.image.index][unit] + uint64_t(region.imageOffset.y) * width + region.imageOffset.x;
-                const auto bufferRows  = rowPitch == rowBytes ? 1u : region.imageExtent.height;
+                const auto bufferRows  = rowPitch == rowBytes ? 1u : blockRows;
                 const auto imageRows   = region.imageExtent.width == width ? 1u : region.imageExtent.height;
                 if (const auto error = ChargeAccessWork(uint64_t(bufferRows) + imageRows))
                     return WithImage(*error, copy.image, view);

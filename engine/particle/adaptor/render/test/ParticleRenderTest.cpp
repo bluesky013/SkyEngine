@@ -28,7 +28,7 @@ namespace {
             auto payload            = std::make_shared<RenderResourcePayload>();
             payload->resource       = {id, revision, 3, info.deviceEpoch};
             payload->format         = Name("material-image");
-            payload->metadata.image = {1, 1, 1, 1, RenderImageFormat::RGBA8_UNORM};
+            payload->metadata.image = {1, 1, 1, 1, PixelFormat::RGBA8_UNORM};
             payload->bytes          = {255, 255, 255, 255};
             return std::shared_ptr<const RenderResourcePayload>(std::move(payload));
         }

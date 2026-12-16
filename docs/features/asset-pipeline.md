@@ -2,7 +2,7 @@
 title: "Asset Pipeline"
 description: "Source identities, the mounted source namespace, product bundles, loading, cook configuration and the dependency graph."
 module: "framework"
-updated: "2026-10-26"
+updated: "2026-10-27"
 ---
 
 ## Overview
@@ -207,6 +207,14 @@ uuid = Uuid::CreateWithSeed(hash);
   **idempotent**; only directories containing assets get a manifest.
 - Entry point: `AssetTool --project <dir> --engine <dir> --migrate` (one-shot, then exits).
 - **Rollback**: delete the manifests; path-derived identity (`CalculateUuidByPath`) resumes.
+
+## Streaming product fields
+
+Image products are schema v3. `ImageAssetData` carries `fallbackMip` and `fallbackBytes`, chosen by the cook from the
+block-aware mip tail (1/16 byte fraction, 64-texel minimum extent); v2 products require a recook. Mesh products are
+schema v7 and carry per-submesh `uvArea`, `localSurfaceArea` and `densityValid` for projected texel-density selection;
+v6 products require a recook. Runtime prefers the cooked fallback metadata and derives it only when the fields are
+zero.
 
 ## Key types
 

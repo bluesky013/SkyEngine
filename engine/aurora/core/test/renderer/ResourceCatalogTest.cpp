@@ -141,7 +141,7 @@ TEST_F(ResourceCatalogTest, ImageLayoutRejectsMalformedOrIncompletePayloadWithou
         if (invalid == 4)
             layout = {UINT32_MAX, UINT32_MAX, 1, 1};
         if (invalid == 5)
-            layout.format = static_cast<RenderImageFormat>(255);
+            layout.format = static_cast<PixelFormat>(255);
         if (invalid == 6)
             broken.bytes.pop_back();
         if (invalid == 7)
@@ -605,4 +605,70 @@ TEST_F(ResourceCatalogTest, ReleasedExternalImageDependencyKeepsOnlyItsExactVers
     EXPECT_TRUE(std::holds_alternative<RendererError>(catalog->GetStatus(tickets[1])));
     EXPECT_EQ(catalog->Prune(store), 1u);
     EXPECT_TRUE(std::holds_alternative<RendererError>(catalog->GetStatus(tickets[0])));
+}
+
+TEST_F(ResourceCatalogTest, SelectPrefersFullOverFallbackWhenBothResident)
+{
+    Ready();
+    auto fallback        = Key();
+    fallback.residency   = ResidencyLevel::FALLBACK;
+    const auto requested = catalog->Request(fallback);
+    ASSERT_TRUE(std::holds_alternative<ResourceRequest>(requested));
+    const auto ticket  = std::get<ResourceRequest>(requested).ticket;
+    auto       payload = Payload(fallback);
+    ASSERT_FALSE(catalog->Supply(ticket, payload));
+    ASSERT_FALSE(catalog->AdoptResident(ticket, fallback, std::make_shared<ResourceBacking>()));
+
+    const auto frozen = catalog->Freeze(store);
+    ASSERT_TRUE(frozen.cpu->front().selected);
+    EXPECT_EQ(frozen.cpu->front().selected->resource, Key());
+}
+
+TEST_F(ResourceCatalogTest, ExternalFreezeAndPruneSelectFallbackWhenFullMissing)
+{
+    const auto desired   = Request(Subscriber());
+    auto       fallback  = Key();
+    fallback.residency   = ResidencyLevel::FALLBACK;
+    const auto requested = catalog->Request(fallback);
+    ASSERT_TRUE(std::holds_alternative<ResourceRequest>(requested));
+    const auto ticket  = std::get<ResourceRequest>(requested).ticket;
+    auto       payload = Payload(fallback);
+    ASSERT_FALSE(catalog->Supply(ticket, payload));
+    ASSERT_FALSE(catalog->AdoptResident(ticket, fallback, std::make_shared<ResourceBacking>()));
+
+    const std::array external{Key()};
+    const auto       frozen = catalog->Freeze(store, false, external);
+    ASSERT_TRUE(frozen.cpu->front().selected);
+    EXPECT_EQ(frozen.cpu->front().selected->resource, fallback);
+    ASSERT_EQ(frozen.externals.size(), 1u);
+    EXPECT_EQ(frozen.externals.front(), fallback);
+    ASSERT_EQ(frozen.pins.size(), 1u);
+    EXPECT_EQ(frozen.pins.front()->cpu->resource, fallback);
+    EXPECT_EQ(catalog->Prune(store, external), 0u);
+    EXPECT_EQ(Status(desired.ticket).state, RenderResourceState::REQUESTED);
+}
+
+TEST_F(ResourceCatalogTest, ExternalFreezeHonorsFallbackResidencyOverResidentFull)
+{
+    Ready();
+    auto fallback        = Key();
+    fallback.residency   = ResidencyLevel::FALLBACK;
+    const auto requested = catalog->Request(fallback);
+    ASSERT_TRUE(std::holds_alternative<ResourceRequest>(requested));
+    const auto ticket  = std::get<ResourceRequest>(requested).ticket;
+    auto       payload = Payload(fallback);
+    ASSERT_FALSE(catalog->Supply(ticket, payload));
+    ASSERT_FALSE(catalog->AdoptResident(ticket, fallback, std::make_shared<ResourceBacking>()));
+
+    // Requesting FALLBACK specifically skips FULL (e.g. while FULL is retiring on GPU).
+    const std::array wantFallback{fallback};
+    const auto       frozenFallback = catalog->Freeze(store, false, wantFallback);
+    ASSERT_EQ(frozenFallback.externals.size(), 1u);
+    EXPECT_EQ(frozenFallback.externals.front(), fallback);
+
+    // Requesting FULL still selects FULL when resident.
+    const std::array wantFull{Key()};
+    const auto       frozenFull = catalog->Freeze(store, false, wantFull);
+    ASSERT_EQ(frozenFull.externals.size(), 1u);
+    EXPECT_EQ(frozenFull.externals.front(), Key());
 }

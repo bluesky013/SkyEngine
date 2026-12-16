@@ -818,3 +818,26 @@ TEST(CookSourceTest, KtxParserRejectsMalformedHeadersAndOverflowingOffsets)
     EXPECT_FALSE(LoadKtx(badKtx2, existing));
     EXPECT_EQ(existing.asset.width, 42u);
 }
+
+TEST(CookAssetWriterTest, FallbackMetadataSelectsRebasedTail)
+{
+    auto image = MakeRGBA8(1024, 1024);
+    for (uint32_t mip = 1; mip < 11; ++mip) {
+        const uint32_t size = std::max(1u, 1024u >> mip);
+        image->mips.push_back(ImageMipData::Create(size, size, 1, 4));
+    }
+    ImageAssetData data;
+    WriteImageAsset(*image, ImageAssetType::TEXTURE_2D, data);
+    data.dataSize = data.rawData.size();
+
+    const auto fallback = ComputeImageFallback(data);
+    ASSERT_GT(fallback.mipLevel, 0u);
+    ASSERT_GT(fallback.bytes, 0u);
+    EXPECT_LE(fallback.bytes, data.dataSize / 16);
+    const RenderImageLayout layout{.width       = std::max(1u, data.width >> fallback.mipLevel),
+                                   .height      = std::max(1u, data.height >> fallback.mipLevel),
+                                   .mipLevels   = data.mipLevels - fallback.mipLevel,
+                                   .arrayLayers = 1,
+                                   .format      = data.format};
+    EXPECT_EQ(RenderImageByteSize(layout), fallback.bytes);
+}

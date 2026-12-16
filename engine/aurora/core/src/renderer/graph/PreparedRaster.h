@@ -22,6 +22,7 @@ namespace sky::aurora {
         std::vector<PreparedMeshStream>    streams;
         std::vector<RasterVertexAttribute> attributes;
         std::vector<PreparedMeshLod>       lods;
+        std::vector<RenderSubMeshDensity>  subMeshDensities;
     };
     struct PreparedMaterialLayout {
         RenderResourceKey        resource;

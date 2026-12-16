@@ -21,42 +21,44 @@ namespace sky::aurora {
         uint64_t          bindingRevision = 0;
     };
 
-    enum class RenderImageFormat : uint8_t { RGBA8_UNORM, RGBA16_FLOAT, RGBA8_SRGB };
-    inline uint32_t RenderImageTexelBytes(RenderImageFormat format)
-    {
-        switch (format) {
-        case RenderImageFormat::RGBA8_UNORM:
-        case RenderImageFormat::RGBA8_SRGB: return 4;
-        case RenderImageFormat::RGBA16_FLOAT: return 8;
-        default: return 0;
-        }
-    }
     struct RenderImageLayout {
-        uint32_t          width = 0, height = 0, mipLevels = 1, arrayLayers = 1;
-        RenderImageFormat format = RenderImageFormat::RGBA8_UNORM;
+        uint32_t    width = 0, height = 0, mipLevels = 1, arrayLayers = 1;
+        PixelFormat format = PixelFormat::RGBA8_UNORM;
     };
-    // Complete 2D payloads are tightly packed, layer-major then mip-major, with no row padding.
+    // Complete 2D payloads are tightly packed, layer-major then mip-major, with block-aligned rows and no extra padding.
     inline std::optional<uint64_t> RenderImageByteSize(const RenderImageLayout &image)
     {
-        const auto texelBytes = RenderImageTexelBytes(image.format);
         if (!image.width || !image.height || !image.arrayLayers || !image.mipLevels ||
-            image.mipLevels > std::bit_width(std::max(image.width, image.height)) || !texelBytes)
+            image.mipLevels > std::bit_width(std::max(image.width, image.height))) {
             return {};
+        }
+        const auto &formatInfo = GetImageFormatInfo(image.format);
+        if (!formatInfo.blockSize || formatInfo.hasDepth || formatInfo.hasStencil) {
+            return {};
+        }
         uint64_t bytes = 0;
         for (uint32_t mip = 0; mip < image.mipLevels; ++mip) {
-            const uint64_t pixels = uint64_t(std::max(1u, image.width >> mip)) * std::max(1u, image.height >> mip);
-            if (pixels > (UINT64_MAX - bytes) / texelBytes)
+            const uint64_t slice = GetImageSlicePitch(image.format, std::max(1u, image.width >> mip), std::max(1u, image.height >> mip));
+            if (!slice || slice > UINT64_MAX - bytes) {
                 return {};
-            bytes += pixels * texelBytes;
+            }
+            bytes += slice;
         }
-        if (bytes > UINT64_MAX / image.arrayLayers)
+        if (bytes > UINT64_MAX / image.arrayLayers) {
             return {};
+        }
         return bytes * image.arrayLayers;
     }
+    struct RenderSubMeshDensity {
+        float uvArea           = 0.0F;
+        float localSurfaceArea = 0.0F;
+        bool  valid            = false;
+    };
     struct RenderResourceMetadata {
-        std::optional<AABB>              bounds;
-        std::vector<float>               lodDistances;
-        std::optional<RenderImageLayout> image;
+        std::optional<AABB>               bounds;
+        std::vector<float>                lodDistances;
+        std::vector<RenderSubMeshDensity> subMeshDensities;
+        std::optional<RenderImageLayout>  image;
     };
 
     inline bool IsValidRenderResourceMetadata(const RenderResourceMetadata &metadata)
@@ -68,6 +70,13 @@ namespace sky::aurora {
             if (!std::isfinite(distance) || distance <= previous)
                 return false;
             previous = distance;
+        }
+        for (const auto &density : metadata.subMeshDensities) {
+            if (!std::isfinite(density.uvArea) || !std::isfinite(density.localSurfaceArea) || density.uvArea < 0.0F ||
+                density.localSurfaceArea < 0.0F)
+                return false;
+            if (density.valid && (density.uvArea <= 0.0F || density.localSurfaceArea <= 0.0F))
+                return false;
         }
         if (!metadata.bounds)
             return true;
@@ -113,6 +122,7 @@ namespace sky::aurora {
         uint64_t   size = payload.bytes.size();
         const auto add  = [&](uint64_t count) { size = count > UINT64_MAX - size ? UINT64_MAX : size + count; };
         add(payload.metadata.lodDistances.size() * sizeof(float));
+        add(payload.metadata.subMeshDensities.size() * sizeof(RenderSubMeshDensity));
         if (payload.mesh) {
             add(payload.mesh->streams.size() * sizeof(RenderMeshStream));
             add(payload.mesh->lods.size() * sizeof(RenderMeshLod));

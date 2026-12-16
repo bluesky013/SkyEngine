@@ -13,6 +13,7 @@
 #include <aurora/adaptor/assets/SkeletonAsset.h>
 #include <aurora/adaptor/assets/SkinAsset.h>
 #include <aurora/adaptor/components/AuroraComponentData.h>
+#include <aurora/renderer/streaming/TextureStreamingTypes.h>
 #include <core/shapes/Bounds.h>
 #include <framework/asset/AssetManager.h>
 #include <framework/serialization/PropertyCommon.h>
@@ -238,6 +239,81 @@ namespace sky::aurora {
             .Member<&SpotLightData::innerConeAngle>("innerConeAngle")
             .Member<&SpotLightData::outerConeAngle>("outerConeAngle");
 
+        {
+            const auto catBudget = Any(std::string("Streaming Budget"));
+            const auto catHyst   = Any(std::string("Streaming Hysteresis"));
+            const auto catQual   = Any(std::string("Streaming Quality"));
+            context->Register<TextureStreamingConfig>("TextureStreamingConfig")
+                .Member<&TextureStreamingConfig::residentCapOverrideBytes>("residentCapOverrideBytes")
+                .Property(CommonPropertyKey::CATEGORY, catBudget)
+                .Property(CommonPropertyKey::LABEL, Any(std::string("Resident Cap Override (Bytes)")))
+                .Property(CommonPropertyKey::ORDER, Any(0))
+                .Member<&TextureStreamingConfig::fallbackResidentCapBytes>("fallbackResidentCapBytes")
+                .Property(CommonPropertyKey::CATEGORY, catBudget)
+                .Property(CommonPropertyKey::LABEL, Any(std::string("Fallback Cap (Bytes)")))
+                .Property(CommonPropertyKey::ORDER, Any(1))
+                .Member<&TextureStreamingConfig::minResidentCapBytes>("minResidentCapBytes")
+                .Property(CommonPropertyKey::CATEGORY, catBudget)
+                .Property(CommonPropertyKey::LABEL, Any(std::string("Min Resident Cap (Bytes)")))
+                .Property(CommonPropertyKey::ORDER, Any(2))
+                .Member<&TextureStreamingConfig::maxResidentCapBytes>("maxResidentCapBytes")
+                .Property(CommonPropertyKey::CATEGORY, catBudget)
+                .Property(CommonPropertyKey::LABEL, Any(std::string("Max Resident Cap (Bytes)")))
+                .Property(CommonPropertyKey::ORDER, Any(3))
+                .Member<&TextureStreamingConfig::readBytesPerFrame>("readBytesPerFrame")
+                .Property(CommonPropertyKey::CATEGORY, catBudget)
+                .Property(CommonPropertyKey::LABEL, Any(std::string("Read Bytes / Frame")))
+                .Property(CommonPropertyKey::ORDER, Any(4))
+                .Member<&TextureStreamingConfig::residentFractionDiscrete>("residentFractionDiscrete")
+                .Property(CommonPropertyKey::CATEGORY, catBudget)
+                .Property(CommonPropertyKey::LABEL, Any(std::string("Discrete VRAM Fraction")))
+                .Property(CommonPropertyKey::RANGE_MIN, Any(0.05F))
+                .Property(CommonPropertyKey::RANGE_MAX, Any(0.90F))
+                .Property(CommonPropertyKey::ORDER, Any(5))
+                .Member<&TextureStreamingConfig::residentFractionUma>("residentFractionUma")
+                .Property(CommonPropertyKey::CATEGORY, catBudget)
+                .Property(CommonPropertyKey::LABEL, Any(std::string("UMA VRAM Fraction")))
+                .Property(CommonPropertyKey::RANGE_MIN, Any(0.05F))
+                .Property(CommonPropertyKey::RANGE_MAX, Any(0.75F))
+                .Property(CommonPropertyKey::ORDER, Any(6))
+                .Member<&TextureStreamingConfig::maxConcurrentReads>("maxConcurrentReads")
+                .Property(CommonPropertyKey::CATEGORY, catBudget)
+                .Property(CommonPropertyKey::LABEL, Any(std::string("Max Concurrent Reads")))
+                .Property(CommonPropertyKey::ORDER, Any(7))
+                .Member<&TextureStreamingConfig::createsPerFrame>("createsPerFrame")
+                .Property(CommonPropertyKey::CATEGORY, catBudget)
+                .Property(CommonPropertyKey::LABEL, Any(std::string("Creates / Frame")))
+                .Property(CommonPropertyKey::ORDER, Any(8))
+                .Member<&TextureStreamingConfig::minResidentFrames>("minResidentFrames")
+                .Property(CommonPropertyKey::CATEGORY, catHyst)
+                .Property(CommonPropertyKey::LABEL, Any(std::string("Min Resident Frames")))
+                .Property(CommonPropertyKey::ORDER, Any(20))
+                .Member<&TextureStreamingConfig::downgradeFrames>("downgradeFrames")
+                .Property(CommonPropertyKey::CATEGORY, catHyst)
+                .Property(CommonPropertyKey::LABEL, Any(std::string("Downgrade Frames")))
+                .Property(CommonPropertyKey::ORDER, Any(21))
+                .Member<&TextureStreamingConfig::unloadFrames>("unloadFrames")
+                .Property(CommonPropertyKey::CATEGORY, catHyst)
+                .Property(CommonPropertyKey::LABEL, Any(std::string("Unload Frames")))
+                .Property(CommonPropertyKey::ORDER, Any(22))
+                .Member<&TextureStreamingConfig::memoryQueryIntervalFrames>("memoryQueryIntervalFrames")
+                .Property(CommonPropertyKey::CATEGORY, catHyst)
+                .Property(CommonPropertyKey::LABEL, Any(std::string("Memory Query Interval (Frames)")))
+                .Property(CommonPropertyKey::ORDER, Any(23))
+                .Member<&TextureStreamingConfig::targetTexelsPerPixel>("targetTexelsPerPixel")
+                .Property(CommonPropertyKey::CATEGORY, catQual)
+                .Property(CommonPropertyKey::LABEL, Any(std::string("Target Texels / Pixel")))
+                .Property(CommonPropertyKey::RANGE_MIN, Any(0.25F))
+                .Property(CommonPropertyKey::RANGE_MAX, Any(4.0F))
+                .Property(CommonPropertyKey::ORDER, Any(30))
+                .Member<&TextureStreamingConfig::mipBias>("mipBias")
+                .Property(CommonPropertyKey::CATEGORY, catQual)
+                .Property(CommonPropertyKey::LABEL, Any(std::string("Global Mip Bias")))
+                .Property(CommonPropertyKey::RANGE_MIN, Any(-2.0F))
+                .Property(CommonPropertyKey::RANGE_MAX, Any(4.0F))
+                .Property(CommonPropertyKey::ORDER, Any(31));
+        }
+
         RegisterPersistentComponent<SkeletalMeshComponentData>("SkeletalMeshComponent");
         RegisterPersistentComponent<LodGroupComponentData>("LodGroupComponent");
         RegisterPersistentComponent<PointLightData>("PointLightComponent");
@@ -299,7 +375,8 @@ namespace sky {
             uint32_t(data.format) >= uint32_t(PixelFormat::MAX) || uint32_t(data.type) >= uint32_t(ImageAssetType::END) || !data.width ||
             data.width > 65536 || !data.height || data.height > 65536 || !data.depth || data.depth > 65536 || !data.arrayLayers ||
             data.arrayLayers > 65536 || !data.mipLevels || data.mipLevels > std::bit_width(std::max({data.width, data.height, data.depth})) ||
-            !data.rawData.empty() || !bulkSize || bulkSize > 512ULL * 1024 * 1024 || data.dataSize != bulkSize || data.slices.size() > 65536)
+            !data.rawData.empty() || !bulkSize || bulkSize > 512ULL * 1024 * 1024 || data.dataSize != bulkSize || data.slices.size() > 65536 ||
+            !std::isfinite(data.mipBias))
             return {ProductError::InvalidData, "Texture metadata or bulk size is invalid"};
         const auto &format = GetImageFormatInfo(data.format);
         if (format.hasDepth || format.hasStencil || !format.blockSize || !format.blockWidth || !format.blockHeight)

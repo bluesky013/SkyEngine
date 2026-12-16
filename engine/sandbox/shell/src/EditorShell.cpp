@@ -1304,7 +1304,7 @@ namespace sky::editor {
             if (auto *statusBar = static_cast<StatusBar *>(statusBarElement)) {
                 const std::size_t selectionCount = selection != nullptr ? selection->GetSelection().size() : 0;
                 statusBar->SetText(interactionStatus.empty()
-                                       ? FormatStatusBar(documentName, documentDirty, statusProject, statusMode, statusRhi, selectionCount, statusFps)
+                                       ? FormatStatusBar(documentName, documentDirty, statusProject, statusMode, statusRhi, selectionCount, statusFps, statusTextureStreaming)
                                        : interactionStatus);
             }
         }

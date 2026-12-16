@@ -92,7 +92,7 @@ namespace sky::particle {
                         auto white            = std::make_shared<aurora::RenderResourcePayload>();
                         white->resource       = {whiteId, 1, 3, context.renderer.deviceEpoch};
                         white->format         = Name("material-image");
-                        white->metadata.image = {1, 1, 1, 1, aurora::RenderImageFormat::RGBA8_UNORM};
+                        white->metadata.image = {1, 1, 1, 1, aurora::PixelFormat::RGBA8_UNORM};
                         white->bytes          = {255, 255, 255, 255};
                         whitePayload          = std::move(white);
                         whiteDeviceEpoch      = context.renderer.deviceEpoch;

@@ -16,17 +16,21 @@
 #include <cmath>
 #include <core/name/Name.h>
 #include <core/util/Uuid.h>
+#include <cstdint>
 #include <map>
 #include <set>
 #include <tuple>
 
 namespace sky::aurora {
+    enum class ResidencyLevel : uint8_t { UNLOADED = 0, FALLBACK = 1, FULL = 2, END };
+
     struct RenderResourceKey {
-        Uuid     product;
-        uint64_t revision                                    = 0;
-        uint64_t usageVariant                                = 0;
-        uint64_t deviceEpoch                                 = 0;
-        bool     operator==(const RenderResourceKey &) const = default;
+        Uuid           product;
+        uint64_t       revision                                    = 0;
+        uint64_t       usageVariant                                = 0;
+        uint64_t       deviceEpoch                                 = 0;
+        ResidencyLevel residency                                   = ResidencyLevel::FULL;
+        bool           operator==(const RenderResourceKey &) const = default;
     };
 
     struct RenderMeshStream {
@@ -70,11 +74,11 @@ namespace sky::aurora {
         std::vector<ShaderParameterAlias> parameterAliases;
         ShaderSpecialization              specialization;
         // Identity of the composed P|V|S variant; zero for legacy direct compiles.
-        uint64_t         variantHash = 0;
+        uint64_t                        variantHash = 0;
         std::vector<ShaderVariantValue> selection;
-        ShaderVariantSchema variantSchema;
-        BlendState       blend;
-        RasterDepthState depth;
+        ShaderVariantSchema             variantSchema;
+        BlendState                      blend;
+        RasterDepthState                depth;
     };
     struct RenderMaterialValue {
         Name            name;
@@ -100,7 +104,7 @@ namespace sky::aurora {
     struct RenderTechniqueVariantData {
         RenderTechniqueData program;
         ShaderVariant       pipeline;
-        bool                skinned = false;
+        bool                skinned    = false;
         uint16_t            vertexMask = 0;
     };
     struct RenderMaterialTechnique {
@@ -206,7 +210,7 @@ namespace sky::aurora {
     }
 
     struct RenderMaterialData {
-        MaterialSchema schema;
+        MaterialSchema                       schema;
         std::vector<RenderMaterialTechnique> techniques;
     };
 } // namespace sky::aurora

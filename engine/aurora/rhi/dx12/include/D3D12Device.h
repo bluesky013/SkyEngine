@@ -65,6 +65,7 @@ namespace sky::aurora {
         ComputePipeline  *CreatePipelineState(const ComputePipeline::Descriptor &desc) override;
 
         PixelFormatFeatureFlags GetFormatFeatureFlags(PixelFormat format) const override;
+        DeviceMemoryInfo        QueryMemoryInfo() const override;
 
         DeviceFrameContext *CreateFrameContext(const DeviceFrameContextInitInfo &info) override;
         DirectFrameContext *CreateDirectFrameContext(const DeviceFrameContextInitInfo &info) override;

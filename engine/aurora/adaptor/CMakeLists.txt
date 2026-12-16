@@ -54,6 +54,7 @@ if (SKY_BUILD_TEST)
             Content.Assets.Static
             Aurora.RHI.Static
             Aurora.ShaderCompiler.Static
+            AuroraCook.Static
             Core
             3rdParty::googletest
     )

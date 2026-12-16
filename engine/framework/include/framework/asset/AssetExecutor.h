@@ -4,13 +4,20 @@
 
 #pragma once
 
+#include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <core/async/ThreadPool.h>
 #include <core/environment/Singleton.h>
+#include <cstdint>
 #include <framework/asset/Asset.h>
+#include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
+#include <queue>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -107,6 +114,10 @@ namespace sky {
             PushTask(key, EnsureCookPool(), std::forward<Func>(func), true);
         }
 
+        // Prioritized streaming IO lane with reserved capacity; never shares ioPool/loaderPool/cookPool workers.
+        void SubmitStreaming(uint32_t priority, std::function<void()> task);
+        void WaitForStreaming();
+
         // Cook workers may drain I/O and loader work; ioPool/loaderPool workers must never wait on their own pool.
         void WaitForLoads();
         void WaitForAll();
@@ -124,6 +135,36 @@ namespace sky {
         }
 
     private:
+        class StreamingLane {
+        public:
+            explicit StreamingLane(uint32_t threadCount);
+            ~StreamingLane();
+
+            void Submit(uint32_t priority, std::function<void()> task);
+            void WaitIdle();
+
+        private:
+            struct Job {
+                uint32_t              priority = 0;
+                uint64_t              sequence = 0;
+                std::function<void()> task;
+            };
+            struct Compare {
+                bool operator()(const Job &a, const Job &b) const;
+            };
+
+            void Loop();
+
+            std::mutex                                          mutex;
+            std::condition_variable                             wake;
+            std::condition_variable                             idle;
+            std::priority_queue<Job, std::vector<Job>, Compare> queue;
+            std::vector<std::thread>                            threads;
+            uint64_t                                            sequence = 0;
+            uint32_t                                            active   = 0;
+            bool                                                stopping = false;
+        };
+
         ThreadPool &EnsureCookPool();
 
         // Sync primitives are declared BEFORE thread pools so pools always join before mutex/state destruction.
@@ -136,6 +177,7 @@ namespace sky {
         ThreadPool                  ioPool;
         ThreadPool                  loaderPool;
         std::unique_ptr<ThreadPool> cookPool;
+        StreamingLane               streamingLane;
     };
 
 } // namespace sky
