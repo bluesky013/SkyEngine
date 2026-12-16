@@ -5,6 +5,7 @@
 #include <aurora/cook/procedural/ProceduralMeshRecipe.h>
 
 #include <aurora/cook/procedural/ProceduralGeometry.h>
+#include <aurora/cook/procedural/ProceduralSdf.h>
 #include <core/math/Quaternion.h>
 #include <rapidjson/document.h>
 #include <rapidjson/stringbuffer.h>
@@ -198,9 +199,9 @@ namespace {
             }
         }
 
-        constexpr float kDegToRad = PI / 180.0f;
-        Quaternion      q;
-        q.FromEulerYZX({rotationDeg.x * kDegToRad, rotationDeg.y * kDegToRad, rotationDeg.z * kDegToRad});
+        // Quaternion::FromEulerYZX expects degrees.
+        Quaternion q;
+        q.FromEulerYZX(rotationDeg);
 
         Matrix4 sMat = Matrix4::Identity();
         sMat[0][0]   = scale.x;
@@ -332,18 +333,18 @@ namespace {
                 if (const auto bSt = budget.CheckAdditional(curVerts * extra, curTris * extra); !bSt) {
                     return bSt;
                 }
-                const float           arcRad = ReadFloat(m, "arcDeg", 360.0f) * (PI / 180.0f);
+                const float           arcDeg = ReadFloat(m, "arcDeg", 360.0f);
                 const auto            axis   = ParseAxis(m, "axis", GeometryAxis::Y);
                 const GeometryStreams base   = streams;
                 for (uint32_t k = 1; k < count; ++k) {
-                    const float angle = arcRad * static_cast<float>(k) / static_cast<float>(count);
+                    const float angleDeg = arcDeg * static_cast<float>(k) / static_cast<float>(count);
                     Quaternion  q;
                     if (axis == GeometryAxis::X) {
-                        q.FromEulerYZX({angle, 0.0f, 0.0f});
+                        q.FromEulerYZX({angleDeg, 0.0f, 0.0f});
                     } else if (axis == GeometryAxis::Z) {
-                        q.FromEulerYZX({0.0f, 0.0f, angle});
+                        q.FromEulerYZX({0.0f, 0.0f, angleDeg});
                     } else {
-                        q.FromEulerYZX({0.0f, angle, 0.0f});
+                        q.FromEulerYZX({0.0f, angleDeg, 0.0f});
                     }
                     GeometryStreams copy = base;
                     TransformGeometry(copy, q.ToMatrix());
@@ -413,6 +414,271 @@ namespace {
         return ProceduralRecipeStatus::Success();
     }
 
+    bool ParseSdfPrimitiveKind(std::string_view text, SdfPrimitiveKind &outKind)
+    {
+        if (text == "sphere") {
+            outKind = SdfPrimitiveKind::SPHERE;
+            return true;
+        }
+        if (text == "ellipsoid") {
+            outKind = SdfPrimitiveKind::ELLIPSOID;
+            return true;
+        }
+        if (text == "capsule") {
+            outKind = SdfPrimitiveKind::CAPSULE;
+            return true;
+        }
+        if (text == "round_cone") {
+            outKind = SdfPrimitiveKind::ROUND_CONE;
+            return true;
+        }
+        if (text == "box") {
+            outKind = SdfPrimitiveKind::BOX;
+            return true;
+        }
+        if (text == "torus") {
+            outKind = SdfPrimitiveKind::TORUS;
+            return true;
+        }
+        return false;
+    }
+
+    bool ParseSdfBooleanOp(std::string_view text, SdfBooleanOp &outOp)
+    {
+        if (text == "union") {
+            outOp = SdfBooleanOp::UNION;
+            return true;
+        }
+        if (text == "smooth_union") {
+            outOp = SdfBooleanOp::SMOOTH_UNION;
+            return true;
+        }
+        if (text == "subtract") {
+            outOp = SdfBooleanOp::SUBTRACT;
+            return true;
+        }
+        if (text == "smooth_subtract") {
+            outOp = SdfBooleanOp::SMOOTH_SUBTRACT;
+            return true;
+        }
+        if (text == "intersect") {
+            outOp = SdfBooleanOp::INTERSECT;
+            return true;
+        }
+        if (text == "smooth_intersect") {
+            outOp = SdfBooleanOp::SMOOTH_INTERSECT;
+            return true;
+        }
+        if (text == "paint") {
+            outOp = SdfBooleanOp::PAINT;
+            return true;
+        }
+        return false;
+    }
+
+    bool ParseSdfDetailKind(std::string_view text, SdfDetailKind &outKind)
+    {
+        if (text == "fbm") {
+            outKind = SdfDetailKind::FBM;
+            return true;
+        }
+        if (text == "fur") {
+            outKind = SdfDetailKind::FUR;
+            return true;
+        }
+        if (text == "ridged") {
+            outKind = SdfDetailKind::RIDGED;
+            return true;
+        }
+        return false;
+    }
+
+    ProceduralRecipeStatus EvaluateSdfSculptNode(const JsonValue      &node,
+                                                 const JsonValue      &params,
+                                                 const Matrix4        &worldXform,
+                                                 uint32_t              defaultMatSlot,
+                                                 RecipeBudget         &budget,
+                                                 ProceduralMeshResult &out)
+    {
+        if (!params.HasMember("primitives") || !params["primitives"].IsArray() || params["primitives"].Empty()) {
+            return ProceduralRecipeStatus::Error(ProceduralRecipeError::INVALID_NODE,
+                                                 "sdf_sculpt requires non-empty 'params.primitives' array");
+        }
+
+        SdfSculptDesc desc;
+        desc.resolution       = ReadUint(params, "resolution", 96u);
+        desc.smoothIterations = ReadUint(params, "smoothIterations", 6u);
+        desc.projectToSurface = ReadBool(params, "projectToSurface", true);
+        desc.maxVertices      = budget.vertices < kMaxProceduralVertices ? (kMaxProceduralVertices - budget.vertices) : 0u;
+        desc.maxTriangles     = budget.triangles < kMaxProceduralTriangles ? (kMaxProceduralTriangles - budget.triangles) : 0u;
+
+        const bool hasBoundsMin = params.HasMember("boundsMin");
+        const bool hasBoundsMax = params.HasMember("boundsMax");
+        if (hasBoundsMin != hasBoundsMax) {
+            return ProceduralRecipeStatus::Error(ProceduralRecipeError::INVALID_NODE,
+                                                 "sdf_sculpt requires both 'boundsMin' and 'boundsMax' when specifying manual bounds");
+        }
+        if (hasBoundsMin) {
+            if (!ReadVec3Array(params["boundsMin"], desc.boundsMin) || !ReadVec3Array(params["boundsMax"], desc.boundsMax)) {
+                return ProceduralRecipeStatus::Error(ProceduralRecipeError::INVALID_NODE,
+                                                     "sdf_sculpt 'boundsMin'/'boundsMax' must be 3-number arrays");
+            }
+            desc.autoBounds = false;
+        }
+
+        const auto &primsJson = params["primitives"];
+        if (primsJson.Size() > kMaxSdfPrimitives) {
+            return ProceduralRecipeStatus::Error(ProceduralRecipeError::INVALID_NODE, "sdf_sculpt primitive count exceeds limit");
+        }
+        desc.primitives.reserve(primsJson.Size());
+        for (rapidjson::SizeType i = 0; i < primsJson.Size(); ++i) {
+            const auto &p = primsJson[i];
+            if (!p.IsObject() || !p.HasMember("shape") || !p["shape"].IsString()) {
+                return ProceduralRecipeStatus::Error(ProceduralRecipeError::INVALID_NODE,
+                                                     "sdf_sculpt primitive requires string 'shape'");
+            }
+            SdfPrimitive sp;
+            const std::string_view shapeStr(p["shape"].GetString(), p["shape"].GetStringLength());
+            if (!ParseSdfPrimitiveKind(shapeStr, sp.kind)) {
+                return ProceduralRecipeStatus::Error(ProceduralRecipeError::INVALID_NODE,
+                                                     "unsupported sdf_sculpt shape: " + std::string(shapeStr));
+            }
+            if (p.HasMember("op")) {
+                if (!p["op"].IsString()) {
+                    return ProceduralRecipeStatus::Error(ProceduralRecipeError::INVALID_NODE, "sdf_sculpt primitive 'op' must be string");
+                }
+                const std::string_view opStr(p["op"].GetString(), p["op"].GetStringLength());
+                if (!ParseSdfBooleanOp(opStr, sp.op)) {
+                    return ProceduralRecipeStatus::Error(ProceduralRecipeError::INVALID_NODE,
+                                                         "unsupported sdf_sculpt op: " + std::string(opStr));
+                }
+            }
+            if (p.HasMember("center") && !ReadVec3Array(p["center"], sp.center)) {
+                return ProceduralRecipeStatus::Error(ProceduralRecipeError::INVALID_NODE, "invalid sdf_sculpt primitive 'center'");
+            }
+            if (p.HasMember("rotationDeg") && !ReadVec3Array(p["rotationDeg"], sp.rotationDeg)) {
+                return ProceduralRecipeStatus::Error(ProceduralRecipeError::INVALID_NODE, "invalid sdf_sculpt primitive 'rotationDeg'");
+            }
+            if (p.HasMember("radii")) {
+                if (!ReadVec3Array(p["radii"], sp.radii)) {
+                    return ProceduralRecipeStatus::Error(ProceduralRecipeError::INVALID_NODE, "invalid sdf_sculpt primitive 'radii'");
+                }
+            } else if (p.HasMember("size")) {
+                Vector3 sz = VEC3_ONE;
+                if (!ReadVec3Array(p["size"], sz)) {
+                    return ProceduralRecipeStatus::Error(ProceduralRecipeError::INVALID_NODE, "invalid sdf_sculpt primitive 'size'");
+                }
+                sp.radii = sz * 0.5f;
+            } else if (sp.kind == SdfPrimitiveKind::TORUS && (p.HasMember("majorRadius") || p.HasMember("minorRadius"))) {
+                sp.radii = {ReadFloat(p, "majorRadius", 0.4f), ReadFloat(p, "minorRadius", 0.1f), 0.1f};
+            } else if (p.HasMember("radius")) {
+                const float r = ReadFloat(p, "radius", 0.5f);
+                sp.radii      = {r, r, r};
+            } else if (sp.kind == SdfPrimitiveKind::TORUS) {
+                sp.radii = {0.4f, 0.1f, 0.1f};
+            }
+            if (p.HasMember("a") && !ReadVec3Array(p["a"], sp.pointA)) {
+                return ProceduralRecipeStatus::Error(ProceduralRecipeError::INVALID_NODE, "invalid sdf_sculpt primitive 'a'");
+            }
+            if (p.HasMember("b") && !ReadVec3Array(p["b"], sp.pointB)) {
+                return ProceduralRecipeStatus::Error(ProceduralRecipeError::INVALID_NODE, "invalid sdf_sculpt primitive 'b'");
+            }
+            const float defaultCapR = ReadFloat(p, "radius", 0.15f);
+            sp.radiusA              = ReadFloat(p, "radiusA", defaultCapR);
+            sp.radiusB              = ReadFloat(p, "radiusB", sp.radiusA);
+            sp.roundness            = ReadFloat(p, "roundness", 0.0f);
+            sp.smoothness           = ReadFloat(p, "k", ReadFloat(p, "smoothness", 0.04f));
+            sp.mirrorX              = ReadBool(p, "mirrorX", false);
+            sp.assignMaterial       = ReadBool(p, "assignMaterial", true);
+            if (const auto mSt = ResolveNodeMaterialSlot(p, defaultMatSlot, out, sp.materialSlot); !mSt) {
+                return mSt;
+            }
+            desc.primitives.push_back(sp);
+        }
+
+        if (params.HasMember("details")) {
+            if (!params["details"].IsArray()) {
+                return ProceduralRecipeStatus::Error(ProceduralRecipeError::INVALID_NODE, "sdf_sculpt 'details' must be an array");
+            }
+            const auto &detJson = params["details"];
+            if (detJson.Size() > kMaxSdfDetails) {
+                return ProceduralRecipeStatus::Error(ProceduralRecipeError::INVALID_NODE, "sdf_sculpt detail layer count exceeds limit");
+            }
+            desc.details.reserve(detJson.Size());
+            for (rapidjson::SizeType i = 0; i < detJson.Size(); ++i) {
+                const auto &d = detJson[i];
+                if (!d.IsObject()) {
+                    return ProceduralRecipeStatus::Error(ProceduralRecipeError::INVALID_NODE, "sdf_sculpt detail entry must be an object");
+                }
+                SdfDetailLayer dl;
+                if (d.HasMember("type")) {
+                    if (!d["type"].IsString()) {
+                        return ProceduralRecipeStatus::Error(ProceduralRecipeError::INVALID_NODE, "sdf_sculpt detail 'type' must be string");
+                    }
+                    const std::string_view dt(d["type"].GetString(), d["type"].GetStringLength());
+                    if (!ParseSdfDetailKind(dt, dl.kind)) {
+                        return ProceduralRecipeStatus::Error(ProceduralRecipeError::INVALID_NODE,
+                                                             "unsupported sdf_sculpt detail type: " + std::string(dt));
+                    }
+                }
+                dl.amplitude   = ReadFloat(d, "amplitude", 0.005f);
+                dl.frequency   = ReadFloat(d, "frequency", 24.0f);
+                dl.octaves     = ReadUint(d, "octaves", 3u);
+                dl.seed        = ReadUint(d, "seed", 1337u);
+                dl.flowStretch = ReadFloat(d, "flowStretch", 4.5f);
+                if (d.HasMember("flowDirection") && !ReadVec3Array(d["flowDirection"], dl.flowDirection)) {
+                    return ProceduralRecipeStatus::Error(ProceduralRecipeError::INVALID_NODE, "invalid sdf_sculpt detail 'flowDirection'");
+                }
+                if (d.HasMember("material") || d.HasMember("materialSlot")) {
+                    dl.filterMaterial = true;
+                    if (const auto mSt = ResolveNodeMaterialSlot(d, defaultMatSlot, out, dl.materialSlot); !mSt) {
+                        return mSt;
+                    }
+                }
+                if (d.HasMember("regionCenter")) {
+                    if (!ReadVec3Array(d["regionCenter"], dl.regionCenter)) {
+                        return ProceduralRecipeStatus::Error(ProceduralRecipeError::INVALID_NODE, "invalid sdf_sculpt detail 'regionCenter'");
+                    }
+                    dl.useRegion     = true;
+                    dl.regionRadius  = ReadFloat(d, "regionRadius", 0.5f);
+                    dl.regionFalloff = ReadFloat(d, "regionFalloff", 0.1f);
+                }
+                desc.details.push_back(dl);
+            }
+        }
+
+        std::vector<SdfSculptPart> sculptParts;
+        std::string                sculptError;
+        if (!GenerateSdfSculpt(desc, sculptParts, sculptError)) {
+            return ProceduralRecipeStatus::Error(ProceduralRecipeError::INVALID_NODE, sculptError);
+        }
+
+        for (auto &sp : sculptParts) {
+            const uint64_t pVerts = static_cast<uint64_t>(sp.streams.positions.size());
+            const uint64_t pTris  = static_cast<uint64_t>(sp.streams.indices.size() / 3u);
+            if (const auto bSt = budget.CheckAdditional(pVerts, pTris); !bSt) {
+                return bSt;
+            }
+            budget.vertices += pVerts;
+            budget.triangles += pTris;
+
+            if (const auto localModSt = ApplyModifiers(node, sp.streams, ModifierPhase::LOCAL_ONLY, budget); !localModSt) {
+                return localModSt;
+            }
+            TransformGeometry(sp.streams, worldXform);
+            if (const auto worldModSt = ApplyModifiers(node, sp.streams, ModifierPhase::WORLD_ONLY, budget); !worldModSt) {
+                return worldModSt;
+            }
+
+            ProceduralMeshPart part;
+            part.streams       = std::move(sp.streams);
+            part.materialIndex = sp.materialSlot;
+            part.transform     = Matrix4::Identity();
+            out.parts.push_back(std::move(part));
+        }
+        return ProceduralRecipeStatus::Success();
+    }
+
     ProceduralRecipeStatus EvaluateNode(const JsonValue      &node,
                                         const Matrix4        &parentTransform,
                                         uint32_t              defaultMatSlot,
@@ -469,6 +735,10 @@ namespace {
         }
 
         const JsonValue &params = (node.HasMember("params") && node["params"].IsObject()) ? node["params"] : node;
+
+        if (op == "sdf_sculpt") {
+            return EvaluateSdfSculptNode(node, params, worldXform, matSlot, budget, out);
+        }
 
         GeometryStreams streams;
         if (op == "cube") {

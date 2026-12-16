@@ -4,10 +4,13 @@
 
 #include <aurora/cook/procedural/ProceduralGeometry.h>
 #include <aurora/cook/procedural/ProceduralMeshRecipe.h>
+#include <aurora/cook/procedural/ProceduralSdf.h>
 
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -319,4 +322,249 @@ TEST(ProceduralMeshRecipeTest, RejectsInvalidSchemaAndEmptyNodes)
                      R"({"version":1,"nodes":[{"op":"box","modifiers":[{"type":"linear_array","count":128},{"type":"linear_array","count":128},{"type":"mirror","axis":"x"}]}]})",
                      res)
                      .Ok());
+}
+
+TEST(ProceduralGeometryTest, SdfSculptProducesOutwardMultiMaterialOrganicMesh)
+{
+    SdfSculptDesc desc;
+    desc.resolution       = 36u;
+    desc.smoothIterations = 4u;
+    desc.projectToSurface = true;
+
+    SdfPrimitive head;
+    head.kind         = SdfPrimitiveKind::ELLIPSOID;
+    head.op           = SdfBooleanOp::UNION;
+    head.center       = {0.0f, 0.0f, 0.0f};
+    head.radii        = {0.42f, 0.45f, 0.40f};
+    head.materialSlot = 0u;
+    desc.primitives.push_back(head);
+
+    SdfPrimitive ear;
+    ear.kind         = SdfPrimitiveKind::SPHERE;
+    ear.op           = SdfBooleanOp::SMOOTH_UNION;
+    ear.center       = {0.42f, 0.05f, -0.05f};
+    ear.radii        = {0.16f, 0.16f, 0.16f};
+    ear.smoothness   = 0.06f;
+    ear.mirrorX      = true;
+    ear.materialSlot = 0u;
+    desc.primitives.push_back(ear);
+
+    SdfPrimitive socket;
+    socket.kind           = SdfPrimitiveKind::SPHERE;
+    socket.op             = SdfBooleanOp::SMOOTH_SUBTRACT;
+    socket.center         = {0.15f, 0.08f, 0.34f};
+    socket.radii          = {0.10f, 0.10f, 0.10f};
+    socket.smoothness     = 0.03f;
+    socket.mirrorX        = true;
+    socket.assignMaterial = false;
+    desc.primitives.push_back(socket);
+
+    SdfPrimitive facePaint;
+    facePaint.kind         = SdfPrimitiveKind::SPHERE;
+    facePaint.op           = SdfBooleanOp::PAINT;
+    facePaint.center       = {0.0f, -0.04f, 0.34f};
+    facePaint.radii        = {0.26f, 0.26f, 0.26f};
+    facePaint.materialSlot = 1u;
+    desc.primitives.push_back(facePaint);
+
+    SdfDetailLayer fur;
+    fur.kind           = SdfDetailKind::FUR;
+    fur.amplitude      = 0.008f;
+    fur.frequency      = 18.0f;
+    fur.octaves        = 3u;
+    fur.filterMaterial = true;
+    fur.materialSlot   = 0u;
+    desc.details.push_back(fur);
+
+    std::vector<SdfSculptPart> parts;
+    std::string                err;
+    ASSERT_TRUE(GenerateSdfSculpt(desc, parts, err)) << err;
+    ASSERT_EQ(parts.size(), 2u);
+
+    double totalSignedVol = 0.0;
+    for (const auto &part : parts) {
+        ExpectValidGeometry(part.streams);
+        for (size_t i = 0; i + 2u < part.streams.indices.size(); i += 3u) {
+            const Vector3 &a = part.streams.positions[part.streams.indices[i]];
+            const Vector3 &b = part.streams.positions[part.streams.indices[i + 1u]];
+            const Vector3 &c = part.streams.positions[part.streams.indices[i + 2u]];
+            totalSignedVol += static_cast<double>(a.Dot(b.Cross(c))) / 6.0;
+        }
+    }
+    EXPECT_GT(totalSignedVol, 0.15);
+
+    // Also verify end-to-end .skymesh recipe evaluation for sdf_sculpt with named materials.
+    const char *kSculptRecipe = R"({
+      "version": 1,
+      "pivot": "bottom_center",
+      "materials": [{ "name": "fur" }, { "name": "skin" }],
+      "nodes": [
+        {
+          "id": "sculpt_head",
+          "op": "sdf_sculpt",
+          "params": {
+            "resolution": 28,
+            "smoothIterations": 3,
+            "primitives": [
+              { "shape": "sphere", "op": "union", "center": [0, 0, 0], "radius": 0.4, "material": "fur" },
+              { "shape": "round_cone", "op": "smooth_union", "a": [0, 0, 0.2], "b": [0, -0.08, 0.52], "radiusA": 0.18, "radiusB": 0.12, "k": 0.05, "material": "skin" },
+              { "shape": "torus", "op": "smooth_union", "center": [0.38, 0.02, 0.0], "rotationDeg": [0, 0, 90], "majorRadius": 0.12, "minorRadius": 0.035, "k": 0.03, "mirrorX": true, "material": "skin" }
+            ],
+            "details": [
+              { "type": "fur", "amplitude": 0.006, "frequency": 20.0, "material": "fur" }
+            ]
+          }
+        }
+      ]
+    })";
+    ProceduralMeshResult recipeRes;
+    const auto           st = EvaluateProceduralMeshRecipe(kSculptRecipe, recipeRes);
+    ASSERT_TRUE(st.Ok()) << st.message;
+    EXPECT_EQ(recipeRes.parts.size(), 2u);
+    EXPECT_NEAR(recipeRes.boundsMin.y, 0.0f, 1e-4f);
+    EXPECT_GT(recipeRes.triangleCount, 500u);
+}
+
+TEST(ProceduralGeometryTest, SdfSculptRejectsInvalidInputsAndValidatesEnumBounds)
+{
+    // Exclusive END sentinel boundary checks per SkyEngine enum rules.
+    EXPECT_TRUE(IsValidSdfPrimitiveKind(static_cast<uint32_t>(SdfPrimitiveKind::SPHERE)));
+    EXPECT_TRUE(IsValidSdfPrimitiveKind(static_cast<uint32_t>(SdfPrimitiveKind::TORUS)));
+    EXPECT_FALSE(IsValidSdfPrimitiveKind(static_cast<uint32_t>(SdfPrimitiveKind::END)));
+    EXPECT_FALSE(IsValidSdfPrimitiveKind(static_cast<uint32_t>(SdfPrimitiveKind::END) + 1u));
+    EXPECT_FALSE(IsValidSdfPrimitiveKind(std::numeric_limits<uint32_t>::max()));
+
+    EXPECT_TRUE(IsValidSdfBooleanOp(static_cast<uint32_t>(SdfBooleanOp::UNION)));
+    EXPECT_TRUE(IsValidSdfBooleanOp(static_cast<uint32_t>(SdfBooleanOp::PAINT)));
+    EXPECT_FALSE(IsValidSdfBooleanOp(static_cast<uint32_t>(SdfBooleanOp::END)));
+    EXPECT_FALSE(IsValidSdfBooleanOp(static_cast<uint32_t>(SdfBooleanOp::END) + 1u));
+
+    EXPECT_TRUE(IsValidSdfDetailKind(static_cast<uint32_t>(SdfDetailKind::FBM)));
+    EXPECT_TRUE(IsValidSdfDetailKind(static_cast<uint32_t>(SdfDetailKind::RIDGED)));
+    EXPECT_FALSE(IsValidSdfDetailKind(static_cast<uint32_t>(SdfDetailKind::END)));
+    EXPECT_FALSE(IsValidSdfDetailKind(static_cast<uint32_t>(SdfDetailKind::END) + 1u));
+
+    std::vector<SdfSculptPart> parts;
+    std::string                err;
+
+    // Empty primitives list.
+    {
+        SdfSculptDesc desc;
+        EXPECT_FALSE(GenerateSdfSculpt(desc, parts, err));
+        EXPECT_FALSE(err.empty());
+    }
+
+    // Subtract-only without any positive union/smooth_union primitive.
+    {
+        SdfSculptDesc desc;
+        SdfPrimitive  sub;
+        sub.op = SdfBooleanOp::SUBTRACT;
+        desc.primitives.push_back(sub);
+        EXPECT_FALSE(GenerateSdfSculpt(desc, parts, err));
+    }
+
+    // Invalid enum sentinel passed directly.
+    {
+        SdfSculptDesc desc;
+        SdfPrimitive  bad;
+        bad.kind = SdfPrimitiveKind::END;
+        desc.primitives.push_back(bad);
+        EXPECT_FALSE(GenerateSdfSculpt(desc, parts, err));
+    }
+
+    // Non-finite primitive center, detail amplitude, and manual bounds.
+    const float kNan = std::numeric_limits<float>::quiet_NaN();
+    const float kInf = std::numeric_limits<float>::infinity();
+    {
+        SdfSculptDesc desc;
+        SdfPrimitive  p;
+        p.center = {kNan, 0.0f, 0.0f};
+        desc.primitives.push_back(p);
+        EXPECT_FALSE(GenerateSdfSculpt(desc, parts, err));
+    }
+    {
+        SdfSculptDesc desc;
+        desc.primitives.push_back(SdfPrimitive{});
+        SdfDetailLayer d;
+        d.amplitude = kInf;
+        desc.details.push_back(d);
+        EXPECT_FALSE(GenerateSdfSculpt(desc, parts, err));
+    }
+    {
+        SdfSculptDesc desc;
+        desc.primitives.push_back(SdfPrimitive{});
+        desc.autoBounds = false;
+        desc.boundsMin  = {-kInf, -1.0f, -1.0f};
+        desc.boundsMax  = {1.0f, 1.0f, 1.0f};
+        EXPECT_FALSE(GenerateSdfSculpt(desc, parts, err));
+    }
+
+    // Exceeding primitive or detail caps fails fast.
+    {
+        SdfSculptDesc desc;
+        desc.primitives.assign(kMaxSdfPrimitives + 1u, SdfPrimitive{});
+        EXPECT_FALSE(GenerateSdfSculpt(desc, parts, err));
+    }
+    {
+        SdfSculptDesc desc;
+        desc.primitives.push_back(SdfPrimitive{});
+        desc.details.assign(kMaxSdfDetails + 1u, SdfDetailLayer{});
+        EXPECT_FALSE(GenerateSdfSculpt(desc, parts, err));
+    }
+
+    // Recipe JSON rejection: partial boundsMin without boundsMax, unknown shape/op/detail.
+    {
+        ProceduralMeshResult res;
+        const auto           st = EvaluateProceduralMeshRecipe(
+            R"({"version":1,"nodes":[{"op":"sdf_sculpt","params":{"boundsMin":[-1,-1,-1],"primitives":[{"shape":"sphere"}]}}]})",
+            res);
+        EXPECT_FALSE(st.Ok());
+        EXPECT_EQ(st.error, ProceduralRecipeError::INVALID_NODE);
+    }
+    {
+        ProceduralMeshResult res;
+        const auto           st = EvaluateProceduralMeshRecipe(
+            R"({"version":1,"nodes":[{"op":"sdf_sculpt","params":{"primitives":[{"shape":"pyramid"}]}}]})",
+            res);
+        EXPECT_FALSE(st.Ok());
+        EXPECT_EQ(st.error, ProceduralRecipeError::INVALID_NODE);
+    }
+    {
+        ProceduralMeshResult res;
+        const auto           st = EvaluateProceduralMeshRecipe(
+            R"({"version":1,"nodes":[{"op":"sdf_sculpt","params":{"primitives":[{"shape":"sphere","op":"xor"}]}}]})",
+            res);
+        EXPECT_FALSE(st.Ok());
+        EXPECT_EQ(st.error, ProceduralRecipeError::INVALID_NODE);
+    }
+    {
+        ProceduralMeshResult res;
+        const auto           st = EvaluateProceduralMeshRecipe(
+            R"({"version":1,"nodes":[{"op":"sdf_sculpt","params":{"primitives":[{"shape":"sphere"}],"details":[{"type":"voronoi"}]}}]})",
+            res);
+        EXPECT_FALSE(st.Ok());
+        EXPECT_EQ(st.error, ProceduralRecipeError::INVALID_NODE);
+    }
+
+    // Verify rotationDeg (90 deg around Y) actually rotates node geometry and SDF primitives in degrees (not double-converted).
+    {
+        ProceduralMeshResult rotRes;
+        const auto           st = EvaluateProceduralMeshRecipe(
+            R"({"version":1,"nodes":[{"op":"box","transform":{"rotationDeg":[0,90,0]},"params":{"size":[4,1,1]}}]})",
+            rotRes);
+        ASSERT_TRUE(st.Ok()) << st.message;
+        const Vector3 ext = rotRes.boundsMax - rotRes.boundsMin;
+        EXPECT_NEAR(ext.x, 1.0f, 1e-3f);
+        EXPECT_NEAR(ext.z, 4.0f, 1e-3f);
+    }
+    {
+        ProceduralMeshResult sdfRotRes;
+        const auto           st = EvaluateProceduralMeshRecipe(
+            R"({"version":1,"nodes":[{"op":"sdf_sculpt","params":{"resolution":32,"smoothIterations":0,"primitives":[{"shape":"ellipsoid","op":"union","center":[0,0,0],"radii":[0.8,0.2,0.2],"rotationDeg":[0,90,0]}]}}]})",
+            sdfRotRes);
+        ASSERT_TRUE(st.Ok()) << st.message;
+        const Vector3 ext = sdfRotRes.boundsMax - sdfRotRes.boundsMin;
+        EXPECT_LT(ext.x, 0.6f);
+        EXPECT_GT(ext.z, 1.4f);
+    }
 }
