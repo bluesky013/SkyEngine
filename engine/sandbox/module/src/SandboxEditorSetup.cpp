@@ -428,11 +428,20 @@ namespace sky::editor {
                 outError = "no active scene document";
                 return false;
             }
-            if (!worldDocument->SaveActiveLayer()) {
+            if (!worldDocument->Save()) {
                 outError = worldDocument->GetLastError();
                 return false;
             }
             RefreshDocumentInfo();
+            return true;
+        };
+        hostServices.activeSceneDocument = [this]() -> SceneDocument * { return worldDocument.get(); };
+        hostServices.openScene           = [this](const std::string &path, std::string &outError) -> bool {
+            if (path.empty()) {
+                outError = "scene path is empty";
+                return false;
+            }
+            QueueSceneAction(SceneActionKind::OPEN, path);
             return true;
         };
         hostServices.captureViewport = [this](std::string_view, uint32_t maxWidth, EditorViewportCaptureDone done) -> bool {

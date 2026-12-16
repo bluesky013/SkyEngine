@@ -143,26 +143,51 @@ class NativePackageArtifactTest(unittest.TestCase):
                 self.assertFalse(PACKAGE.run_cook(Path('/engine'), project, 'macos', {'platform': 'macos'}))
             self.assertEqual(marker.read_bytes(), b'previous')
 
-    def test_usda_scenes_are_selected_and_cooked_through_unified_asset_tool(self):
+    def test_layered_world_scenes_are_selected_and_cooked_through_unified_asset_tool(self):
         with tempfile.TemporaryDirectory() as temporary:
             project = Path(temporary).resolve()
-            source = project / 'assets/scenes/main.usda'
+            source = project / 'assets/scenes/main.world'
             source.parent.mkdir(parents=True)
-            source.write_text('#usda 1.0\n')
-            base_sublayer = project / 'assets/scenes/layers/main/base.usda'
+            source.write_text(json.dumps({
+                'skySceneVersion': 1,
+                'role': 'assembly',
+                'defaultPrim': '/World',
+                'subLayers': ['layers/main/base.layer.world'],
+            }), encoding='utf-8')
+            base_sublayer = project / 'assets/scenes/layers/main/base.layer.world'
             base_sublayer.parent.mkdir(parents=True)
-            base_sublayer.write_text('#usda 1.0\n(\n    customLayerData = {\n        string skyRole = "sublayer"\n    }\n)\n')
-            custom_sublayer = project / 'assets/scenes/lighting_override.usda'
-            custom_sublayer.write_text('#usda 1.0\n(\n    customLayerData = {\n        string skyRole = "sublayer"\n    }\n)\n')
+            base_sublayer.write_text(json.dumps({
+                'skySceneVersion': 1,
+                'role': 'sublayer',
+                'prims': {},
+            }), encoding='utf-8')
+            custom_sublayer = project / 'assets/scenes/lighting_override.world'
+            custom_sublayer.write_text(json.dumps({
+                'skySceneVersion': 1,
+                'role': 'sublayer',
+                'prims': {},
+            }), encoding='utf-8')
+            prefab = project / 'assets/prefabs/crate.prefab.world'
+            prefab.parent.mkdir(parents=True)
+            prefab.write_text(json.dumps({
+                'skySceneVersion': 1,
+                'role': 'prefab',
+                'defaultPrim': '/Crate',
+                'prims': {},
+            }), encoding='utf-8')
             worlds, _, error = PACKAGE.collect_world_documents(project, {})
             self.assertIsNone(error)
             self.assertEqual(worlds, [source])
-            _, _, explicit_sublayer_error = PACKAGE.collect_world_documents(project, {'worlds': ['scenes/layers/main/base.usda']})
+            _, _, explicit_sublayer_error = PACKAGE.collect_world_documents(
+                project, {'worlds': ['scenes/layers/main/base.layer.world']})
             self.assertIsNotNone(explicit_sublayer_error)
+            _, _, explicit_prefab_error = PACKAGE.collect_world_documents(
+                project, {'worlds': ['prefabs/crate.prefab.world']})
+            self.assertIsNotNone(explicit_prefab_error)
             with mock.patch.object(PACKAGE, 'find_asset_tool', return_value=Path('/engine/AssetTool')), \
                     mock.patch.object(PACKAGE, 'prepare_shader_products', return_value=True), \
                     mock.patch.object(PACKAGE.subprocess, 'run', return_value=SimpleNamespace(returncode=0)) as processes:
-                self.assertTrue(PACKAGE.run_cook(Path('/engine'), project, 'macos', {'worlds': ['scenes/main.usda']}))
+                self.assertTrue(PACKAGE.run_cook(Path('/engine'), project, 'macos', {'worlds': ['scenes/main.world']}))
                 self.assertEqual(processes.call_count, 1)
                 self.assertIn('--cook-all', processes.call_args.args[0])
                 self.assertNotIn('--exclude-extension', processes.call_args.args[0])

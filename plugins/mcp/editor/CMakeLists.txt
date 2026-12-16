@@ -40,6 +40,7 @@ if (SKY_BUILD_TEST)
             McpEditor.Static
             McpServer.Static
             Mcp
+            Content.Editor.Documents
             Script.World.Static
             Script
             EditorCore

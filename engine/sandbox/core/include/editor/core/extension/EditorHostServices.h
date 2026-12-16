@@ -19,24 +19,29 @@ namespace sky::editor {
     class FrameProfilerModel;
     class LogService;
     class PlaySession;
+    class SceneDocument;
     class ViewportManager;
 
     using EditorViewportCaptureDone =
         std::function<void(bool ok, std::string pngBase64OrError, uint32_t width, uint32_t height)>;
     using EditorViewportCaptureFn =
         std::function<bool(std::string_view viewportId, uint32_t maxWidth, EditorViewportCaptureDone done)>;
-    using EditorCameraResolverFn = std::function<EditorCamera *(std::string_view viewportId)>;
-    using EditorWorldSaveFn      = std::function<bool(std::string &outError)>;
+    using EditorCameraResolverFn        = std::function<EditorCamera *(std::string_view viewportId)>;
+    using EditorWorldSaveFn             = std::function<bool(std::string &outError)>;
+    using EditorSceneDocumentResolverFn = std::function<SceneDocument *()>;
+    using EditorOpenSceneFn             = std::function<bool(const std::string &path, std::string &outError)>;
 
     // Non-singleton editor host services bound by SandboxModule (or test harnesses) on the main thread.
     struct EditorHostServices {
-        PlaySession            *playSession     = nullptr;
-        LogService             *logService      = nullptr;
-        FrameProfilerModel     *profilerModel   = nullptr;
-        ViewportManager        *viewportManager = nullptr;
-        EditorCameraResolverFn  cameraResolver;
-        EditorWorldSaveFn       saveWorld;
-        EditorViewportCaptureFn captureViewport;
+        PlaySession                  *playSession     = nullptr;
+        LogService                   *logService      = nullptr;
+        FrameProfilerModel           *profilerModel   = nullptr;
+        ViewportManager              *viewportManager = nullptr;
+        EditorCameraResolverFn        cameraResolver;
+        EditorWorldSaveFn             saveWorld;
+        EditorViewportCaptureFn       captureViewport;
+        EditorSceneDocumentResolverFn activeSceneDocument;
+        EditorOpenSceneFn             openScene;
     };
 
     // Process-wide cross-DLL registry inside EditorCore so plugins (e.g. McpEditorModule) consume host services

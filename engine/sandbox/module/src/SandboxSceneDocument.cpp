@@ -23,9 +23,18 @@
 namespace {
     constexpr const char *TAG = "SandboxModule";
 
-    bool IsUsdSceneExtension(const std::string &ext)
+    std::string DefaultCreatableSceneExtension()
     {
-        return ext == ".usda" || ext == ".usd";
+        auto *registry = sky::editor::SceneDocumentBackendRegistry::Get();
+        if (registry->CanCreate(".world")) {
+            return ".world";
+        }
+        for (const auto &ext : registry->GetExtensions()) {
+            if (registry->CanCreate(ext)) {
+                return ext;
+            }
+        }
+        return {};
     }
 } // namespace
 
@@ -47,8 +56,8 @@ namespace sky::editor {
 
     void SandboxModule::ChooseSceneDestination(const std::string &legacyPath)
     {
-        if (!SceneDocumentBackendRegistry::Get()->CanCreate(".usda")) {
-            SceneFailure("USD scene authoring is unavailable; enable the USD editor and builder modules");
+        if (DefaultCreatableSceneExtension().empty()) {
+            SceneFailure("Scene authoring backend is unavailable; enable Content.Editor");
             return;
         }
         const auto name             = legacyPath.empty() ? std::string("main") : std::filesystem::path(legacyPath).stem().string();
@@ -65,8 +74,8 @@ namespace sky::editor {
 
     void SandboxModule::ImportWorld()
     {
-        if (!SceneDocumentBackendRegistry::Get()->CanCreate(".usda")) {
-            SceneFailure("USD scene authoring is unavailable; enable the USD editor and builder modules");
+        if (DefaultCreatableSceneExtension().empty()) {
+            SceneFailure("Scene authoring backend is unavailable; enable Content.Editor");
             return;
         }
         if (worldDocument && worldDocument->IsReadOnly() && std::filesystem::path(worldDocument->GetPath()).extension() == ".world") {
@@ -75,7 +84,7 @@ namespace sky::editor {
         }
         FileBrowserRequest request;
         request.mode                = FileBrowserMode::OPEN_FILE;
-        request.title               = "Import World to USD";
+        request.title               = "Upgrade Legacy World";
         request.directory           = WorldBasePath();
         request.filters             = {{"Legacy World (*.world)", {"world"}}};
         const auto expectedProject  = project.Dir();
@@ -91,25 +100,25 @@ namespace sky::editor {
         std::error_code error;
         const auto      absolute = std::filesystem::weakly_canonical(path, error);
         const auto      ext      = absolute.extension().string();
-        if (error || project.Dir().empty() || !IsUsdSceneExtension(ext)) {
-            SceneFailure("A new USD scene needs a .usda or .usd destination in the active project's assets directory");
+        if (error || project.Dir().empty() || !SceneDocumentBackendRegistry::Get()->CanCreate(ext)) {
+            SceneFailure("A new scene needs a supported destination (e.g. .world) in the active project's assets directory");
             return;
         }
         const auto root     = std::filesystem::weakly_canonical(std::filesystem::path(project.Dir()) / "assets", error);
         const auto relative = absolute.lexically_relative(root);
         if (error || relative.empty() || relative.is_absolute() || *relative.begin() == "..") {
-            SceneFailure("USD scene destination must belong to this project's assets directory");
+            SceneFailure("Scene destination must belong to this project's assets directory");
             return;
         }
         const bool exists = std::filesystem::exists(absolute, error);
         if (error || exists) {
-            SceneFailure("USD scene creation does not overwrite an existing file: " + absolute.string());
+            SceneFailure("Scene creation does not overwrite an existing file: " + absolute.string());
             return;
         }
         SceneDocumentCreateRequest request{project.Dir(), absolute.string(), {}};
         if (!legacyPath.empty()) {
             if (std::filesystem::path(legacyPath).extension() != ".world") {
-                SceneFailure("Only legacy .world sources can be imported");
+                SceneFailure("Only legacy .world sources can be upgraded");
                 return;
             }
             constexpr uintmax_t maxSourceBytes = 64u * 1024u * 1024u;
@@ -130,9 +139,9 @@ namespace sky::editor {
         std::string              failure;
         auto                     prepared = SceneDocumentBackendRegistry::Get()->Prepare(ext, request, report, failure);
         for (const auto &entry : report)
-            LOG_I(TAG, "USD migration: %s", entry.c_str());
+            LOG_I(TAG, "Scene preparation: %s", entry.c_str());
         if (!prepared) {
-            SceneFailure("Cannot prepare USD scene: " + failure);
+            SceneFailure("Cannot prepare scene: " + failure);
             return;
         }
         const auto &initialSource = prepared->GetInitialSourceBytes();
@@ -150,21 +159,21 @@ namespace sky::editor {
         auto                      *database = AssetDataBase::Get();
         const auto                 created  = database->CreateAsset("workspace", FilePath(relative), sourceBytes);
         if (!created || !created.source) {
-            SceneFailure("Cannot create USD scene '" + absolute.string() + "': " + created.Describe());
+            SceneFailure("Cannot create scene '" + absolute.string() + "': " + created.Describe());
             return;
         }
         SceneDocumentOpenContext       context{created.source->uuid, project.Dir(), absolute.string(), {}, prepared->GetDefaultProfile()};
         std::shared_ptr<SceneDocument> candidate;
         if (!prepared->Commit(context, candidate, failure) || !candidate) {
-            SceneFailure("USD scene creation failed: " + failure);
+            SceneFailure("Scene creation failed: " + failure);
             return;
         }
         if (!sceneDocuments.AdoptScene(context, ext, candidate, failure)) {
-            SceneFailure("USD scene was saved but could not be activated: " + failure);
+            SceneFailure("Scene was saved but could not be activated: " + failure);
             return;
         }
         ActivateScene(std::move(candidate), std::move(context), ext);
-        LOG_I(TAG, "%s USD scene '%s'", legacyPath.empty() ? "created" : "imported", absolute.string().c_str());
+        LOG_I(TAG, "%s scene '%s'", legacyPath.empty() ? "created" : "upgraded", absolute.string().c_str());
     }
 
     void SandboxModule::OpenWorld()
@@ -173,14 +182,18 @@ namespace sky::editor {
         request.mode      = FileBrowserMode::OPEN_FILE;
         request.title     = "Open Scene";
         request.directory = WorldBasePath();
-        request.filters   = {{"Legacy World (read-only)", {"world"}}};
         auto extensions   = SceneDocumentBackendRegistry::Get()->GetExtensions();
+        std::vector<std::string> filterExts;
         for (auto &extension : extensions) {
             if (extension.starts_with('.'))
                 extension.erase(extension.begin());
+            if (!extension.empty())
+                filterExts.push_back(extension);
         }
-        if (!extensions.empty())
-            request.filters.push_back({"USD Scenes", extensions});
+        if (std::find(filterExts.begin(), filterExts.end(), "world") == filterExts.end()) {
+            filterExts.insert(filterExts.begin(), "world");
+        }
+        request.filters = {{"Scenes", filterExts}};
 
         const auto expectedProject  = project.Dir();
         const auto expectedDocument = worldDocument;
@@ -218,7 +231,7 @@ namespace sky::editor {
             if (const auto *builder = AssetBuilderManager::Get()->QueryBuilder(type); builder != nullptr) {
                 const FileSystemPtr assetsFs = new NativeFileSystem(FilePath(assetRoot.string()));
                 if (!builder->IsPrimarySource(assetsFs, FilePath(relative))) {
-                    SceneFailure("Selected file is a USD sublayer; open its root assembly .usda scene instead");
+                    SceneFailure("Selected file is an auxiliary scene layer or Prefab; open its root assembly .world scene instead");
                     return;
                 }
             }
@@ -250,8 +263,7 @@ namespace sky::editor {
                 return;
             }
         } else {
-            SceneFailure(IsUsdSceneExtension(type) ? "USD scene authoring is unavailable; enable the USD editor and builder modules"
-                                                   : "No scene document backend for '" + type + "'");
+            SceneFailure("No scene document backend for '" + type + "'");
             return;
         }
         ActivateScene(std::move(document), std::move(nextContext), std::move(nextType));
@@ -283,7 +295,7 @@ namespace sky::editor {
     void SandboxModule::OpenAssetById(const sky::Uuid &id)
     {
         const auto source = AssetDataBase::Get()->FindAsset(id);
-        if (source && (IsUsdSceneExtension(source->ext) || source->ext == ".world" || SceneDocumentBackendRegistry::Get()->Has(source->ext))) {
+        if (source && (source->ext == ".world" || SceneDocumentBackendRegistry::Get()->Has(source->ext))) {
             std::string path;
             if (AssetDataBase::Get()->GetAbsoluteSourcePath(id, path))
                 OpenWorldPath(path);
@@ -338,7 +350,7 @@ namespace sky::editor {
         }
         if (worldDocument->SaveActiveLayer()) {
             sceneStatus.clear();
-            LOG_I(TAG, "saved active USD layer '%s'", worldDocument->GetActiveEditLayer().c_str());
+            LOG_I(TAG, "saved active scene layer '%s'", worldDocument->GetActiveEditLayer().c_str());
             RefreshDocumentInfo();
         } else {
             SceneFailure("Failed to save active layer: " + worldDocument->GetLastError());

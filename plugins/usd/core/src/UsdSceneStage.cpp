@@ -10,8 +10,10 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <span>
 #include <pxr/base/gf/matrix4d.h>
 #include <pxr/base/gf/quatd.h>
+#include <pxr/base/gf/rotation.h>
 #include <pxr/base/gf/transform.h>
 #include <pxr/base/gf/vec2f.h>
 #include <pxr/base/gf/vec3d.h>
@@ -19,24 +21,39 @@
 #include <pxr/base/tf/errorMark.h>
 #include <pxr/base/tf/notice.h>
 #include <pxr/base/tf/weakBase.h>
+#include <pxr/base/vt/array.h>
 #include <pxr/base/vt/dictionary.h>
+#include <pxr/usd/sdf/assetPath.h>
 #include <pxr/usd/sdf/attributeSpec.h>
 #include <pxr/usd/sdf/changeBlock.h>
 #include <pxr/usd/sdf/copyUtils.h>
 #include <pxr/usd/sdf/layer.h>
+#include <pxr/usd/sdf/listOp.h>
 #include <pxr/usd/sdf/namespaceEdit.h>
 #include <pxr/usd/sdf/primSpec.h>
+#include <pxr/usd/sdf/reference.h>
 #include <pxr/usd/usd/attribute.h>
 #include <pxr/usd/usd/editContext.h>
 #include <pxr/usd/usd/notice.h>
 #include <pxr/usd/usd/primRange.h>
+#include <pxr/usd/usd/references.h>
 #include <pxr/usd/usd/stage.h>
 #include <pxr/usd/usdGeom/camera.h>
+#include <pxr/usd/usdGeom/mesh.h>
 #include <pxr/usd/usdGeom/metrics.h>
+#include <pxr/usd/usdGeom/primvarsAPI.h>
+#include <pxr/usd/usdGeom/subset.h>
 #include <pxr/usd/usdGeom/tokens.h>
 #include <pxr/usd/usdGeom/xform.h>
 #include <pxr/usd/usdGeom/xformable.h>
 #include <pxr/usd/usdLux/distantLight.h>
+#include <pxr/usd/usdLux/shapingAPI.h>
+#include <pxr/usd/usdLux/sphereLight.h>
+#include <pxr/usd/usdShade/material.h>
+#include <pxr/usd/usdShade/materialBindingAPI.h>
+#include <pxr/usd/usdShade/shader.h>
+#include <pxr/usd/usdSkel/bindingAPI.h>
+#include <pxr/usd/usdSkel/skeleton.h>
 
 namespace sky::usd {
     namespace fs = std::filesystem;
@@ -239,6 +256,43 @@ namespace sky::usd {
                 out.distantLight.color     = {color[0], color[1], color[2]};
                 out.distantLight.intensity = intensity;
             }
+
+            if (const UsdLuxSphereLight light(prim); light) {
+                out.hasSphereLight = true;
+                GfVec3f color(1.0F, 1.0F, 1.0F);
+                float   intensity = 1.0F;
+                float   radius    = 0.1F;
+                light.GetColorAttr().Get(&color);
+                light.GetIntensityAttr().Get(&intensity);
+                light.GetRadiusAttr().Get(&radius);
+                out.sphereLight.color     = {color[0], color[1], color[2]};
+                out.sphereLight.intensity = intensity;
+                out.sphereLight.radius    = radius;
+
+                if (const UsdLuxShapingAPI shaping(prim); shaping) {
+                    const auto coneAttr = shaping.GetShapingConeAngleAttr();
+                    if (coneAttr && coneAttr.HasAuthoredValue()) {
+                        float coneAngle = 45.0F;
+                        float softness  = 0.0F;
+                        coneAttr.Get(&coneAngle);
+                        shaping.GetShapingConeSoftnessAttr().Get(&softness);
+                        out.sphereLight.hasShaping   = true;
+                        out.sphereLight.coneAngleDeg = coneAngle;
+                        out.sphereLight.coneSoftness = softness;
+                    }
+                }
+            }
+
+            SdfReferenceListOp refsOp;
+            if (prim.GetMetadata(SdfFieldKeys->References, &refsOp)) {
+                SdfReferenceVector refs;
+                refsOp.ApplyOperations(&refs);
+                for (const auto &ref : refs) {
+                    if (!ref.GetAssetPath().empty() || !ref.GetPrimPath().IsEmpty()) {
+                        out.references.push_back({ref.GetAssetPath(), ref.GetPrimPath().GetString()});
+                    }
+                }
+            }
         }
 
         void EnsureOrderHasOp(const UsdPrim &prim, const TfToken &opToken)
@@ -415,6 +469,49 @@ namespace sky::usd {
             outPrim = stage->GetPrimAtPath(path);
             if (!outPrim || !outPrim.IsValid())
                 return {Error::NOT_FOUND, primPath, "USD prim not found"};
+            return {};
+        }
+
+        GfMatrix4d ComposeTransformMatrix(const Transform &t)
+        {
+            GfTransform gf;
+            gf.SetTranslation(GfVec3d(t.translation.x, t.translation.y, t.translation.z));
+            gf.SetRotation(GfRotation(GfQuatd(t.rotation.w, t.rotation.x, t.rotation.y, t.rotation.z)));
+            gf.SetScale(GfVec3d(t.scale.x, t.scale.y, t.scale.z));
+            return gf.GetMatrix();
+        }
+
+        // Creates or truncates a file-backed USD stage even if the SdfLayer registry already caches that path.
+        Status CreateFreshStageFile(const std::string &filePath, UsdStageRefPtr &outStage)
+        {
+            if (filePath.empty())
+                return {Error::INVALID_INPUT, {}, "USD file path is empty"};
+            std::error_code ec;
+            const fs::path  path(filePath);
+            if (!path.parent_path().empty()) {
+                fs::create_directories(path.parent_path(), ec);
+                if (ec)
+                    return {Error::IO_ERROR, filePath, ec.message()};
+            }
+
+            TfErrorMark mark;
+            if (const auto existing = SdfLayer::Find(filePath)) {
+                existing->Clear();
+                outStage = UsdStage::Open(existing);
+            } else {
+                if (fs::exists(path, ec)) {
+                    fs::remove(path, ec);
+                    if (ec)
+                        return {Error::IO_ERROR, filePath, ec.message()};
+                }
+                outStage = UsdStage::CreateNew(filePath);
+            }
+            if (!outStage || !mark.IsClean()) {
+                mark.Clear();
+                return {Error::IO_ERROR, filePath, "Could not create USD stage"};
+            }
+            UsdGeomSetStageUpAxis(outStage, UsdGeomTokens->y);
+            UsdGeomSetStageMetersPerUnit(outStage, 1.0);
             return {};
         }
     } // namespace
@@ -658,6 +755,59 @@ namespace sky::usd {
                 return s;
         }
 
+        state->AttachNotices();
+        out = std::unique_ptr<UsdSceneStage>(new UsdSceneStage(std::move(state)));
+        return {};
+    }
+
+    Status UsdSceneStage::CreateAssemblyRoot(const std::string              &filePath,
+                                             const std::string              &defaultPrimPath,
+                                             const std::vector<std::string> &subLayerRelPaths,
+                                             std::unique_ptr<UsdSceneStage> &out)
+    {
+        if (const auto ready = CheckSdkReady(); !ready)
+            return ready;
+        UsdStageRefPtr stage;
+        if (const auto s = CreateFreshStageFile(filePath, stage); !s)
+            return s;
+
+        auto state       = std::make_unique<Impl>();
+        state->stage     = stage;
+        state->editLayer = stage->GetRootLayer();
+
+        const auto root = stage->GetRootLayer();
+        for (const auto &relPath : subLayerRelPaths) {
+            if (!relPath.empty()) {
+                root->InsertSubLayerPath(relPath, -1);
+            }
+        }
+        if (!defaultPrimPath.empty()) {
+            const SdfPath dp(defaultPrimPath);
+            if (!dp.IsEmpty()) {
+                root->SetDefaultPrim(dp.GetNameToken());
+            }
+        }
+        if (const auto s = AtomicSaveLayer(root, state->suppressNotices); !s)
+            return s;
+        state->AttachNotices();
+        out = std::unique_ptr<UsdSceneStage>(new UsdSceneStage(std::move(state)));
+        return {};
+    }
+
+    Status UsdSceneStage::CreateSubLayerFile(const std::string &filePath, std::unique_ptr<UsdSceneStage> &out)
+    {
+        if (const auto ready = CheckSdkReady(); !ready)
+            return ready;
+        UsdStageRefPtr stage;
+        if (const auto s = CreateFreshStageFile(filePath, stage); !s)
+            return s;
+
+        auto state       = std::make_unique<Impl>();
+        state->stage     = stage;
+        state->editLayer = stage->GetRootLayer();
+        StampSubLayerMetadata(stage->GetRootLayer());
+        if (const auto s = AtomicSaveLayer(stage->GetRootLayer(), state->suppressNotices); !s)
+            return s;
         state->AttachNotices();
         out = std::unique_ptr<UsdSceneStage>(new UsdSceneStage(std::move(state)));
         return {};
@@ -1437,6 +1587,343 @@ namespace sky::usd {
         dst.CreateColorAttr().Set(GfVec3f(light.color.x, light.color.y, light.color.z));
         dst.CreateIntensityAttr().Set(light.intensity);
         return impl->CheckErrorMark(mark, primPath);
+    }
+
+    Status UsdSceneStage::SetSphereLight(const std::string &primPath, const UsdSphereLightData &light)
+    {
+        if (!std::isfinite(light.color.x) || !std::isfinite(light.color.y) || !std::isfinite(light.color.z) ||
+            !std::isfinite(light.intensity) || light.intensity < 0.0F || !std::isfinite(light.radius) || light.radius < 0.0F)
+            return {Error::INVALID_INPUT, primPath, "Invalid sphere light parameters"};
+        UsdPrim prim;
+        if (const auto status = ResolveExistingPrim(impl->stage, primPath, prim); !status)
+            return status;
+
+        TfErrorMark             mark;
+        UsdEditContext          editContext(impl->stage, impl->editLayer);
+        const UsdLuxSphereLight dst(prim);
+        dst.CreateColorAttr().Set(GfVec3f(light.color.x, light.color.y, light.color.z));
+        dst.CreateIntensityAttr().Set(light.intensity);
+        dst.CreateRadiusAttr().Set(light.radius);
+        if (light.hasShaping) {
+            const auto shaping = UsdLuxShapingAPI::Apply(prim);
+            shaping.CreateShapingConeAngleAttr().Set(light.coneAngleDeg);
+            shaping.CreateShapingConeSoftnessAttr().Set(light.coneSoftness);
+        }
+        return impl->CheckErrorMark(mark, primPath);
+    }
+
+    Status UsdSceneStage::DefinePrimAtPath(const std::string &primPath, const std::string &typeName, bool isOver)
+    {
+        const SdfPath path(primPath);
+        if (path.IsEmpty() || !path.IsPrimPath())
+            return {Error::INVALID_INPUT, primPath, "Invalid USD prim path"};
+        TfErrorMark    mark;
+        UsdEditContext editContext(impl->stage, impl->editLayer);
+        UsdPrim        prim;
+        if (isOver) {
+            prim = impl->stage->OverridePrim(path);
+            if (prim && !typeName.empty()) {
+                prim.SetTypeName(TfToken(typeName));
+            }
+        } else {
+            prim = impl->stage->DefinePrim(path, TfToken(typeName.empty() ? "Xform" : typeName));
+        }
+        if (!prim) {
+            const auto diag = impl->CheckErrorMark(mark, primPath);
+            return diag ? Status{Error::COMPOSITION_FAILED, primPath, "Could not author USD prim at path"} : diag;
+        }
+        return impl->CheckErrorMark(mark, primPath);
+    }
+
+    Status UsdSceneStage::SetDefaultPrim(const std::string &primPath)
+    {
+        const SdfPath path(primPath);
+        if (path.IsEmpty() || !path.IsPrimPath())
+            return {Error::INVALID_INPUT, primPath, "Invalid default prim path"};
+        impl->stage->GetRootLayer()->SetDefaultPrim(path.GetNameToken());
+        return {};
+    }
+
+    Status UsdSceneStage::SetDisplayName(const std::string &primPath, const std::string &displayName)
+    {
+        UsdPrim prim;
+        if (const auto status = ResolveExistingPrim(impl->stage, primPath, prim); !status)
+            return status;
+        TfErrorMark    mark;
+        UsdEditContext editContext(impl->stage, impl->editLayer);
+        prim.CreateAttribute(TfToken(ATTR_DISPLAY_NAME), SdfValueTypeNames->String, true).Set(displayName);
+        return impl->CheckErrorMark(mark, primPath);
+    }
+
+    Status UsdSceneStage::SetPrimUuid(const std::string &primPath, const Uuid &uuid)
+    {
+        if (!uuid)
+            return {Error::INVALID_INPUT, primPath, "Empty UUID"};
+        UsdPrim prim;
+        if (const auto status = ResolveExistingPrim(impl->stage, primPath, prim); !status)
+            return status;
+        TfErrorMark    mark;
+        UsdEditContext editContext(impl->stage, impl->editLayer);
+        prim.CreateAttribute(TfToken(ATTR_UUID), SdfValueTypeNames->String, true).Set(uuid.ToString());
+        return impl->CheckErrorMark(mark, primPath);
+    }
+
+    Status UsdSceneStage::AddReference(const std::string &primPath, const std::string &assetPath, const std::string &targetPrimPath)
+    {
+        if (assetPath.empty() && targetPrimPath.empty())
+            return {Error::INVALID_INPUT, primPath, "Reference requires an asset path or target prim path"};
+        UsdPrim prim;
+        if (const auto status = ResolveExistingPrim(impl->stage, primPath, prim); !status)
+            return status;
+        TfErrorMark    mark;
+        UsdEditContext editContext(impl->stage, impl->editLayer);
+        const SdfPath  targetPath = targetPrimPath.empty() ? SdfPath() : SdfPath(targetPrimPath);
+        if (!prim.GetReferences().AddReference(assetPath, targetPath)) {
+            const auto diag = impl->CheckErrorMark(mark, primPath);
+            return diag ? Status{Error::COMPOSITION_FAILED, primPath, "Failed to add USD reference"} : diag;
+        }
+        return impl->CheckErrorMark(mark, primPath);
+    }
+
+    Status UsdSceneStage::WriteMesh(const std::string &primPath, const UsdMeshGeometryData &mesh)
+    {
+        const SdfPath path(primPath);
+        if (path.IsEmpty() || !path.IsPrimPath())
+            return {Error::INVALID_INPUT, primPath, "Invalid USD mesh prim path"};
+        if (mesh.points.empty() || mesh.faceVertexCounts.empty() || mesh.faceVertexIndices.empty())
+            return {Error::INVALID_INPUT, primPath, "USD mesh requires non-empty points and topology"};
+
+        TfErrorMark    mark;
+        UsdEditContext editContext(impl->stage, impl->editLayer);
+        const auto     geom = UsdGeomMesh::Define(impl->stage, path);
+        if (!geom) {
+            const auto diag = impl->CheckErrorMark(mark, primPath);
+            return diag ? Status{Error::COMPOSITION_FAILED, primPath, "Could not define UsdGeomMesh"} : diag;
+        }
+
+        geom.CreateSubdivisionSchemeAttr().Set(UsdGeomTokens->none);
+
+        VtVec3fArray points;
+        points.reserve(mesh.points.size());
+        GfVec3f autoMin(mesh.points[0].x, mesh.points[0].y, mesh.points[0].z);
+        GfVec3f autoMax = autoMin;
+        for (const auto &p : mesh.points) {
+            const GfVec3f v(p.x, p.y, p.z);
+            points.push_back(v);
+            autoMin[0] = std::min(autoMin[0], v[0]);
+            autoMin[1] = std::min(autoMin[1], v[1]);
+            autoMin[2] = std::min(autoMin[2], v[2]);
+            autoMax[0] = std::max(autoMax[0], v[0]);
+            autoMax[1] = std::max(autoMax[1], v[1]);
+            autoMax[2] = std::max(autoMax[2], v[2]);
+        }
+        geom.CreatePointsAttr().Set(points);
+
+        VtIntArray counts(mesh.faceVertexCounts.begin(), mesh.faceVertexCounts.end());
+        VtIntArray indices(mesh.faceVertexIndices.begin(), mesh.faceVertexIndices.end());
+        geom.CreateFaceVertexCountsAttr().Set(counts);
+        geom.CreateFaceVertexIndicesAttr().Set(indices);
+
+        const VtVec3fArray extent = mesh.hasExtent
+                                        ? VtVec3fArray{GfVec3f(mesh.extentMin.x, mesh.extentMin.y, mesh.extentMin.z),
+                                                       GfVec3f(mesh.extentMax.x, mesh.extentMax.y, mesh.extentMax.z)}
+                                        : VtVec3fArray{autoMin, autoMax};
+        geom.CreateExtentAttr().Set(extent);
+
+        if (!mesh.normals.empty()) {
+            VtVec3fArray normals;
+            normals.reserve(mesh.normals.size());
+            for (const auto &n : mesh.normals) {
+                normals.emplace_back(n.x, n.y, n.z);
+            }
+            geom.CreateNormalsAttr().Set(normals);
+            const TfToken interp =
+                mesh.normals.size() == mesh.faceVertexIndices.size() ? UsdGeomTokens->faceVarying : UsdGeomTokens->vertex;
+            geom.SetNormalsInterpolation(interp);
+        }
+
+        if (!mesh.uvs.empty()) {
+            VtVec2fArray uvs;
+            uvs.reserve(mesh.uvs.size());
+            for (const auto &uv : mesh.uvs) {
+                uvs.emplace_back(uv.x, uv.y);
+            }
+            const TfToken interp = mesh.uvs.size() == mesh.faceVertexIndices.size() ? UsdGeomTokens->faceVarying : UsdGeomTokens->vertex;
+            const auto    primvar = UsdGeomPrimvarsAPI(geom.GetPrim()).CreatePrimvar(TfToken("st"), SdfValueTypeNames->TexCoord2fArray, interp);
+            primvar.Set(uvs);
+        }
+
+        if (!mesh.displayColors.empty()) {
+            VtVec3fArray colors;
+            colors.reserve(mesh.displayColors.size());
+            for (const auto &c : mesh.displayColors) {
+                colors.emplace_back(c.x, c.y, c.z);
+            }
+            const TfToken interp =
+                mesh.displayColors.size() == mesh.faceVertexIndices.size() ? UsdGeomTokens->faceVarying : UsdGeomTokens->vertex;
+            geom.CreateDisplayColorPrimvar(interp).Set(colors);
+        }
+
+        if (!mesh.defaultMaterialPath.empty()) {
+            UsdShadeMaterialBindingAPI::Apply(geom.GetPrim());
+            geom.GetPrim().CreateRelationship(TfToken("material:binding"), false).SetTargets({SdfPath(mesh.defaultMaterialPath)});
+        }
+
+        for (size_t i = 0; i < mesh.subsets.size(); ++i) {
+            const auto       &sub       = mesh.subsets[i];
+            const std::string cleanName = SanitizePrimName(sub.name.empty() ? ("subset_" + std::to_string(i)) : sub.name);
+            VtIntArray        faces(sub.faceIndices.begin(), sub.faceIndices.end());
+            const auto        subset =
+                UsdGeomSubset::CreateGeomSubset(geom, TfToken(cleanName), UsdGeomTokens->face, faces, TfToken("materialBind"));
+            if (subset && !sub.materialPath.empty()) {
+                UsdShadeMaterialBindingAPI::Apply(subset.GetPrim());
+                subset.GetPrim().CreateRelationship(TfToken("material:binding"), false).SetTargets({SdfPath(sub.materialPath)});
+            }
+        }
+
+        if (!mesh.jointIndices.empty() && mesh.jointIndices.size() == mesh.jointWeights.size() && !mesh.points.empty()) {
+            const int elementSize = static_cast<int>(mesh.jointIndices.size() / mesh.points.size());
+            if (elementSize > 0) {
+                const auto skelBinding = UsdSkelBindingAPI::Apply(geom.GetPrim());
+                const auto idxPrimvar  = skelBinding.CreateJointIndicesPrimvar(false, elementSize);
+                const auto wgtPrimvar  = skelBinding.CreateJointWeightsPrimvar(false, elementSize);
+                idxPrimvar.Set(VtIntArray(mesh.jointIndices.begin(), mesh.jointIndices.end()));
+                wgtPrimvar.Set(VtFloatArray(mesh.jointWeights.begin(), mesh.jointWeights.end()));
+                if (!mesh.skeletonPath.empty()) {
+                    skelBinding.CreateSkeletonRel().SetTargets({SdfPath(mesh.skeletonPath)});
+                }
+            }
+        }
+
+        return impl->CheckErrorMark(mark, primPath);
+    }
+
+    Status UsdSceneStage::WritePreviewMaterial(const std::string &materialPath, const UsdPreviewMaterialData &material)
+    {
+        const SdfPath matPath(materialPath);
+        if (matPath.IsEmpty() || !matPath.IsPrimPath())
+            return {Error::INVALID_INPUT, materialPath, "Invalid USD material path"};
+
+        TfErrorMark    mark;
+        UsdEditContext editContext(impl->stage, impl->editLayer);
+        const auto     usdMat = UsdShadeMaterial::Define(impl->stage, matPath);
+        if (!usdMat) {
+            const auto diag = impl->CheckErrorMark(mark, materialPath);
+            return diag ? Status{Error::COMPOSITION_FAILED, materialPath, "Could not define UsdShadeMaterial"} : diag;
+        }
+
+        const auto surface = UsdShadeShader::Define(impl->stage, matPath.AppendChild(TfToken("PreviewSurface")));
+        surface.CreateIdAttr(VtValue(TfToken("UsdPreviewSurface")));
+        usdMat.CreateSurfaceOutput().ConnectToSource(surface.ConnectableAPI(), TfToken("surface"));
+
+        surface.CreateInput(TfToken("diffuseColor"), SdfValueTypeNames->Color3f)
+            .Set(GfVec3f(material.diffuseColor.x, material.diffuseColor.y, material.diffuseColor.z));
+        surface.CreateInput(TfToken("opacity"), SdfValueTypeNames->Float).Set(material.opacity);
+        surface.CreateInput(TfToken("roughness"), SdfValueTypeNames->Float).Set(material.roughness);
+        surface.CreateInput(TfToken("metallic"), SdfValueTypeNames->Float).Set(material.metallic);
+        if (material.emissiveColor.x != 0.0F || material.emissiveColor.y != 0.0F || material.emissiveColor.z != 0.0F) {
+            surface.CreateInput(TfToken("emissiveColor"), SdfValueTypeNames->Color3f)
+                .Set(GfVec3f(material.emissiveColor.x, material.emissiveColor.y, material.emissiveColor.z));
+        }
+
+        const bool anyTexture = !material.diffuseTexturePath.empty() || !material.normalTexturePath.empty() ||
+                                !material.roughnessTexturePath.empty() || !material.metallicTexturePath.empty() ||
+                                !material.emissiveTexturePath.empty();
+        if (anyTexture) {
+            const auto stReader = UsdShadeShader::Define(impl->stage, matPath.AppendChild(TfToken("STReader")));
+            stReader.CreateIdAttr(VtValue(TfToken("UsdPrimvarReader_float2")));
+            stReader.CreateInput(TfToken("varname"), SdfValueTypeNames->Token).Set(TfToken("st"));
+            const auto stOut = stReader.CreateOutput(TfToken("result"), SdfValueTypeNames->Float2);
+
+            const auto bindTex = [&](const char *nodeName,
+                                     const std::string &filePath,
+                                     const char *surfaceInput,
+                                     const SdfValueTypeName &inputType,
+                                     const char *channelName,
+                                     const SdfValueTypeName &outputType,
+                                     const char *colorSpace) {
+                if (filePath.empty())
+                    return;
+                const auto tex = UsdShadeShader::Define(impl->stage, matPath.AppendChild(TfToken(nodeName)));
+                tex.CreateIdAttr(VtValue(TfToken("UsdUVTexture")));
+                tex.CreateInput(TfToken("file"), SdfValueTypeNames->Asset).Set(SdfAssetPath(filePath));
+                tex.CreateInput(TfToken("sourceColorSpace"), SdfValueTypeNames->Token).Set(TfToken(colorSpace));
+                tex.CreateInput(TfToken("st"), SdfValueTypeNames->Float2).ConnectToSource(stOut);
+                const auto texOut = tex.CreateOutput(TfToken(channelName), outputType);
+                surface.CreateInput(TfToken(surfaceInput), inputType).ConnectToSource(texOut);
+            };
+
+            bindTex("DiffuseTexture", material.diffuseTexturePath, "diffuseColor", SdfValueTypeNames->Color3f, "rgb",
+                    SdfValueTypeNames->Float3, "sRGB");
+            bindTex("NormalTexture", material.normalTexturePath, "normal", SdfValueTypeNames->Normal3f, "rgb",
+                    SdfValueTypeNames->Float3, "raw");
+            bindTex("RoughnessTexture", material.roughnessTexturePath, "roughness", SdfValueTypeNames->Float, "r",
+                    SdfValueTypeNames->Float, "raw");
+            bindTex("MetallicTexture", material.metallicTexturePath, "metallic", SdfValueTypeNames->Float, "r",
+                    SdfValueTypeNames->Float, "raw");
+            bindTex("EmissiveTexture", material.emissiveTexturePath, "emissiveColor", SdfValueTypeNames->Color3f, "rgb",
+                    SdfValueTypeNames->Float3, "sRGB");
+        }
+
+        return impl->CheckErrorMark(mark, materialPath);
+    }
+
+    Status UsdSceneStage::BindMaterial(const std::string &primPath, const std::string &materialPath)
+    {
+        if (materialPath.empty())
+            return {Error::INVALID_INPUT, primPath, "Material path is empty"};
+        UsdPrim prim;
+        if (const auto status = ResolveExistingPrim(impl->stage, primPath, prim); !status)
+            return status;
+        const SdfPath matPath(materialPath);
+        if (matPath.IsEmpty() || !matPath.IsPrimPath())
+            return {Error::INVALID_INPUT, materialPath, "Invalid USD material path"};
+
+        TfErrorMark    mark;
+        UsdEditContext editContext(impl->stage, impl->editLayer);
+        UsdShadeMaterialBindingAPI::Apply(prim);
+        prim.CreateRelationship(TfToken("material:binding"), false).SetTargets({matPath});
+        return impl->CheckErrorMark(mark, primPath);
+    }
+
+    Status UsdSceneStage::WriteSkeleton(const std::string              &skeletonPath,
+                                        const std::vector<std::string> &jointNames,
+                                        const std::vector<Transform>   &bindTransforms,
+                                        const std::vector<Transform>   &restTransforms)
+    {
+        const SdfPath path(skeletonPath);
+        if (path.IsEmpty() || !path.IsPrimPath())
+            return {Error::INVALID_INPUT, skeletonPath, "Invalid USD skeleton path"};
+        if (jointNames.empty() || bindTransforms.size() != jointNames.size() || restTransforms.size() != jointNames.size())
+            return {Error::INVALID_INPUT, skeletonPath, "Skeleton joint and transform array sizes must match and be non-empty"};
+
+        TfErrorMark    mark;
+        UsdEditContext editContext(impl->stage, impl->editLayer);
+        const auto     skel = UsdSkelSkeleton::Define(impl->stage, path);
+        if (!skel) {
+            const auto diag = impl->CheckErrorMark(mark, skeletonPath);
+            return diag ? Status{Error::COMPOSITION_FAILED, skeletonPath, "Could not define UsdSkelSkeleton"} : diag;
+        }
+
+        VtTokenArray joints;
+        joints.reserve(jointNames.size());
+        for (const auto &j : jointNames) {
+            joints.emplace_back(j);
+        }
+        VtMatrix4dArray binds;
+        binds.reserve(bindTransforms.size());
+        for (const auto &t : bindTransforms) {
+            binds.push_back(ComposeTransformMatrix(t));
+        }
+        VtMatrix4dArray rests;
+        rests.reserve(restTransforms.size());
+        for (const auto &t : restTransforms) {
+            rests.push_back(ComposeTransformMatrix(t));
+        }
+        skel.CreateJointsAttr().Set(joints);
+        skel.CreateBindTransformsAttr().Set(binds);
+        skel.CreateRestTransformsAttr().Set(rests);
+        return impl->CheckErrorMark(mark, skeletonPath);
     }
 
     Status UsdSceneStage::EnsureScope(const std::string &scopePath)

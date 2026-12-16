@@ -128,6 +128,10 @@ namespace sky::editor {
             SAVE_ACTIVE_LAYER,
             ADD_SUBLAYER,
             SET_EDIT_LAYER,
+            TOGGLE_MUTE_LAYER,
+            REMOVE_SUBLAYER,
+            SAVE_PREFAB,
+            INSTANTIATE_PREFAB,
             END
         };
         struct PendingSceneAction {

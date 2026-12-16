@@ -127,7 +127,7 @@
       "buildOption": "SKY_BUILD_USD"
     },
     {
-      "name": "SkyUsd.Builder",
+      "name": "SkyUsd.Interchange",
       "dependencies": [
         "SkyUsd.Metadata",
         "Content.Metadata",

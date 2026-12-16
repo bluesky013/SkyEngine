@@ -107,17 +107,72 @@ namespace sky::usd {
         float   intensity = 1.0F;
     };
 
+    struct UsdSphereLightData {
+        Vector3 color{1.0F, 1.0F, 1.0F};
+        float   intensity    = 1.0F;
+        float   radius       = 0.1F;
+        bool    hasShaping   = false;
+        float   coneAngleDeg = 45.0F;
+        float   coneSoftness = 0.0F;
+    };
+
+    struct UsdReferenceSpec {
+        std::string assetPath;
+        std::string primPath;
+        bool        operator==(const UsdReferenceSpec &) const = default;
+    };
+
+    struct UsdMeshSubsetData {
+        std::string          name;
+        std::vector<int32_t> faceIndices;
+        std::string          materialPath;
+    };
+
+    struct UsdMeshGeometryData {
+        std::vector<Vector3>           points;
+        std::vector<int32_t>           faceVertexCounts;
+        std::vector<int32_t>           faceVertexIndices;
+        std::vector<Vector3>           normals;
+        std::vector<Vector2>           uvs;
+        std::vector<Vector3>           displayColors;
+        Vector3                        extentMin{0.0F, 0.0F, 0.0F};
+        Vector3                        extentMax{0.0F, 0.0F, 0.0F};
+        bool                           hasExtent = false;
+        std::string                    defaultMaterialPath;
+        std::vector<UsdMeshSubsetData> subsets;
+        // Optional skinning payload (UsdSkelBindingAPI).
+        std::vector<int32_t>           jointIndices;
+        std::vector<float>             jointWeights;
+        std::string                    skeletonPath;
+    };
+
+    struct UsdPreviewMaterialData {
+        Vector3     diffuseColor{0.8F, 0.8F, 0.8F};
+        float       opacity   = 1.0F;
+        float       roughness = 0.5F;
+        float       metallic  = 0.0F;
+        Vector3     emissiveColor{0.0F, 0.0F, 0.0F};
+        std::string diffuseTexturePath;
+        std::string normalTexturePath;
+        std::string roughnessTexturePath;
+        std::string metallicTexturePath;
+        std::string emissiveTexturePath;
+    };
+
     struct UsdPrimInfo {
-        std::string         path;
-        std::string         parentPath;
-        std::string         name;
-        std::string         typeName;
-        Uuid                uuid;
-        Transform           local;
-        bool                hasCamera       = false;
-        UsdCameraData       camera;
-        bool                hasDistantLight = false;
-        UsdDistantLightData distantLight;
+        std::string                   path;
+        std::string                   parentPath;
+        std::string                   name;
+        std::string                   typeName;
+        Uuid                          uuid;
+        Transform                     local;
+        bool                          hasCamera       = false;
+        UsdCameraData                 camera;
+        bool                          hasDistantLight = false;
+        UsdDistantLightData           distantLight;
+        bool                          hasSphereLight  = false;
+        UsdSphereLightData            sphereLight;
+        std::vector<UsdReferenceSpec> references;
     };
 
     struct UsdReloadResult {

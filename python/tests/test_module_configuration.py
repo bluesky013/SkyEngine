@@ -143,16 +143,16 @@ endforeach()
 ''')
                 self.assertEqual(result.returncode, 0, result.stdout)
                 selected = set((build / "selected").read_text().split(";"))
-                self.assertEqual("SkyUsd.Builder" in selected, enabled)
+                self.assertEqual("SkyUsd.Interchange" in selected, enabled)
                 self.assertEqual("SkyUsd.Metadata" in selected, enabled)
                 self.assertNotIn("SkyUsd.Editor", selected)
                 self.assertNotIn("SkyUsd", (build / "Launcher-dependencies").read_text())
                 asset_tool_deps = (build / "AssetTool-dependencies").read_text().split(";")
-                for module in ("SkyUsd.Builder", "SkyUsd.Metadata"):
+                for module in ("SkyUsd.Interchange", "SkyUsd.Metadata"):
                     self.assertIn(module, asset_tool_deps)
                 self.assertNotIn("SkyUsd.Editor", asset_tool_deps)
                 dependencies = (build / "SandboxEditor-dependencies").read_text().split(";")
-                for module in ("SkyUsd.Builder", "SkyUsd.Metadata", "SkyUsd.Editor"):
+                for module in ("SkyUsd.Interchange", "SkyUsd.Metadata", "SkyUsd.Editor"):
                     self.assertIn(module, dependencies)
 
     def test_usd_editor_is_gated_and_initialized_before_sandbox(self):
@@ -162,7 +162,7 @@ endforeach()
         modules = sorted({entry["name"] for entry in entries} |
                          {dependency for entry in entries for field in ("dependencies", "optionalDependencies")
                           for dependency in entry.get(field, [])})
-        usd_modules = {"SkyUsd.Editor", "SkyUsd.Metadata", "SkyUsd.Builder"}
+        usd_modules = {"SkyUsd.Editor", "SkyUsd.Metadata", "SkyUsd.Interchange"}
         for enabled in (False, True):
             with self.subTest(enabled=enabled):
                 available = modules if enabled else [module for module in modules if module not in usd_modules]
@@ -182,8 +182,8 @@ file(WRITE "${{CMAKE_BINARY_DIR}}/sandbox-dependencies" "${{dependencies}}")
 if(TARGET SkyUsd.Editor)
     get_target_property(dependencies SkyUsd.Editor MANUALLY_ADDED_DEPENDENCIES)
     file(WRITE "${{CMAKE_BINARY_DIR}}/editor-dependencies" "${{dependencies}}")
-    get_target_property(dependencies SkyUsd.Builder MANUALLY_ADDED_DEPENDENCIES)
-    file(WRITE "${{CMAKE_BINARY_DIR}}/builder-dependencies" "${{dependencies}}")
+    get_target_property(dependencies SkyUsd.Interchange MANUALLY_ADDED_DEPENDENCIES)
+    file(WRITE "${{CMAKE_BINARY_DIR}}/interchange-dependencies" "${{dependencies}}")
 endif()
 ''')
                 self.assertEqual(result.returncode, 0, result.stdout)
@@ -193,9 +193,9 @@ endif()
                 self.assertEqual("SkyUsd.Editor" in sandbox, enabled)
                 if enabled:
                     dependencies = set((build / "editor-dependencies").read_text().split(";"))
-                    self.assertEqual(dependencies, {"SkyUsd.Metadata", "SkyUsd.Builder"})
-                    builder = set((build / "builder-dependencies").read_text().split(";"))
-                    self.assertEqual(builder, {"SkyUsd.Metadata", "Content.Metadata", "Aurora.Metadata"})
+                    self.assertEqual(dependencies, {"SkyUsd.Metadata", "SkyUsd.Interchange"})
+                    interchange = set((build / "interchange-dependencies").read_text().split(";"))
+                    self.assertEqual(interchange, {"SkyUsd.Metadata", "Content.Metadata", "Aurora.Metadata"})
                 else:
                     self.assertFalse((build / "editor-dependencies").exists())
 
@@ -210,7 +210,7 @@ endif()
         targets = json.loads((ROOT / "plugins/usd/plugin.json").read_text())["targets"]
         consumers = {entry["name"]: set(entry.get("dependencies", [])) for entry in targets}
         self.assertEqual(consumers["SkyUsd.Editor"], {"SandboxEditor"})
-        for name in ("SkyUsd.Metadata", "SkyUsd.Builder"):
+        for name in ("SkyUsd.Metadata", "SkyUsd.Interchange"):
             self.assertEqual(consumers[name], {"SandboxEditor", "AssetTool"})
 
     def test_usd_plugin_requires_editor_targets(self):
@@ -234,7 +234,7 @@ set(SKY_BUILD_SOFTBODY {"ON" if softbody else "OFF"})
 set(SKY_BUILD_WEATHER {"ON" if weather else "OFF"})
 set(SKY_BUILD_PARTICLE {"ON" if particle else "OFF"})
 set(SKY_BUILD_WEATHER_PARTICLE {"ON" if weather and particle else "OFF"})
-foreach(module Framework Aurora.Cook Aurora.Metadata Content.Builder.Module Animation.GraphAssets Animation.Builder Audio.Metadata Content.Metadata Content.World Content.Editor SoftBody.Builder SoftBody.Assets Weather.Metadata Weather.World Weather.Render Weather.Particle Particle.World Particle.Assets Particle.Builder)
+foreach(module Framework Content.Assets.Static Aurora.Cook Aurora.Metadata Content.Builder.Module Animation.GraphAssets Animation.Builder Audio.Metadata Script.Metadata Content.Metadata Content.World Content.Editor SoftBody.Builder SoftBody.Assets Weather.Metadata Weather.World Weather.Render Weather.Particle Particle.World Particle.Assets Particle.Builder)
     add_library(${{module}} INTERFACE)
 endforeach()
 set_property(GLOBAL PROPERTY SKY_STATIC_MODULE_TARGETS Content.Builder.Module Content.Metadata Content.World Content.Editor SoftBody.Builder SoftBody.Assets Weather.Metadata Weather.World Weather.Render Weather.Particle)

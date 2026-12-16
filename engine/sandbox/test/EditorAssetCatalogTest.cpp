@@ -703,7 +703,7 @@ TEST_F(GeneratedSourceSave, GenericCookRejectsSceneBackendsWithoutExportingAnImp
             EditorAssetItem item;
             EXPECT_TRUE(EditorAssetCatalog::Get()->Find(created.source->uuid, item));
             EXPECT_EQ(item.state, AssetCookState::Failed);
-            EXPECT_NE(item.error.find("Export Current World"), std::string::npos);
+            EXPECT_NE(item.error.find("Scene source has no registered AssetBuilder"), std::string::npos);
             EXPECT_EQ(Read(path.c_str()), "{}");
         }
     }

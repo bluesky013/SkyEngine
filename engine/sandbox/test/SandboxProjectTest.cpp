@@ -538,15 +538,13 @@ namespace {
         EXPECT_FALSE(document->AllowsWorldConfiguration());
         EXPECT_FALSE(document->Save());
         EXPECT_EQ(Read(legacy), bytes);
-        const auto target = assets / "new.usda";
+        const auto target = assets / "new.unknownscene";
         SandboxProjectTestAccess::CreateScene(*module, target.string());
         EXPECT_FALSE(fs::exists(target));
         std::ofstream(target) << "source scene probe";
-        const auto source = sky::AssetDataBase::Get()->RegisterAsset("workspace", sky::FilePath("new.usda"), false);
-        ASSERT_TRUE(source);
-        SandboxProjectTestAccess::OpenAsset(*module, source->uuid);
+        SandboxProjectTestAccess::OpenScene(*module, target.string());
         EXPECT_EQ(SandboxProjectTestAccess::Document(*module), document);
-        EXPECT_NE(SandboxProjectTestAccess::Error(*module).find("USD scene authoring is unavailable"), std::string::npos);
+        EXPECT_NE(SandboxProjectTestAccess::Error(*module).find("No scene document backend"), std::string::npos);
     }
 
 #if defined(_WIN32)

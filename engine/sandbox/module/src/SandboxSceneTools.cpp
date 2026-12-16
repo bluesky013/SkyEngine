@@ -443,11 +443,14 @@ namespace sky::editor {
             } else if (i == layers.size() - 1 && layers.size() > 1) {
                 label += " (Base)";
             }
+            if (worldDocument->IsLayerMuted(layerPath)) {
+                label += " [Muted]";
+            }
             const std::string actionId = "file.layer.select." + std::to_string(i);
             actions->Add({.id        = actionId,
                           .label     = label,
                           .menu      = EditorMenu::File,
-                          .submenu   = "USD Layers",
+                          .submenu   = "Scene Layers",
                           .order     = 10 + static_cast<int>(i),
                           .enabled   = [this, expected = std::weak_ptr<SceneDocument>(worldDocument)]() {
                               return expected.lock() == worldDocument && worldDocument && !worldDocument->IsReadOnly() &&

@@ -1,7 +1,7 @@
 set(CURRENT_FOLDER Engine/Content)
 
 sky_add_library(TARGET Content.Editor.Documents STATIC
-    SOURCES document/WorldDocument.cpp document/WorldEditorState.cpp
+    SOURCES document/LayeredSceneDocument.cpp document/WorldDocument.cpp document/WorldEditorState.cpp
     PUBLIC_INC include
     LINK_LIBS Content.Assets.Static EditorCore
 )

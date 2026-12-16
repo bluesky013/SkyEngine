@@ -23,6 +23,11 @@ namespace sky::usd {
 
         // When createBaseLayer is true, creates an assembly root referencing layers/<stem>/base.usda as the initial edit layer.
         static Status Create(const std::string &filePath, std::unique_ptr<UsdSceneStage> &out, bool createBaseLayer = true);
+        static Status CreateAssemblyRoot(const std::string              &filePath,
+                                         const std::string              &defaultPrimPath,
+                                         const std::vector<std::string> &subLayerRelPaths,
+                                         std::unique_ptr<UsdSceneStage> &out);
+        static Status CreateSubLayerFile(const std::string &filePath, std::unique_ptr<UsdSceneStage> &out);
         static Status Open(const std::string &filePath, std::unique_ptr<UsdSceneStage> &out);
         static Status CreateInMemory(const std::string &identifier, std::unique_ptr<UsdSceneStage> &out);
 
@@ -90,6 +95,21 @@ namespace sky::usd {
 
         Status SetCamera(const std::string &primPath, const UsdCameraData &camera);
         Status SetDistantLight(const std::string &primPath, const UsdDistantLightData &light);
+        Status SetSphereLight(const std::string &primPath, const UsdSphereLightData &light);
+
+        // Interchange authoring helpers for layered/flattened USD export.
+        Status DefinePrimAtPath(const std::string &primPath, const std::string &typeName, bool isOver = false);
+        Status SetDefaultPrim(const std::string &primPath);
+        Status SetDisplayName(const std::string &primPath, const std::string &displayName);
+        Status SetPrimUuid(const std::string &primPath, const Uuid &uuid);
+        Status AddReference(const std::string &primPath, const std::string &assetPath, const std::string &targetPrimPath = {});
+        Status WriteMesh(const std::string &primPath, const UsdMeshGeometryData &mesh);
+        Status WritePreviewMaterial(const std::string &materialPath, const UsdPreviewMaterialData &material);
+        Status BindMaterial(const std::string &primPath, const std::string &materialPath);
+        Status WriteSkeleton(const std::string              &skeletonPath,
+                             const std::vector<std::string> &jointNames,
+                             const std::vector<Transform>   &bindTransforms,
+                             const std::vector<Transform>   &restTransforms);
 
         Status EnsureScope(const std::string &scopePath);
         Status ReadAttribute(const std::string &primPath, const std::string &attrName, UsdAttributeInfo &out) const;

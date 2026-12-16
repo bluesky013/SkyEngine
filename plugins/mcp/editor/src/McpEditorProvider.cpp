@@ -15,10 +15,14 @@
 #include <editor/core/command/CommandService.h>
 #include <editor/core/command/UndoCommand.h>
 #include <editor/core/document/EditorWorldContext.h>
+#include <editor/core/document/SceneDocument.h>
 #include <editor/core/log/LogService.h>
 #include <editor/core/play/PlaySession.h>
 #include <editor/core/profiler/FrameProfilerModel.h>
+#include <editor/core/property/EditorPropertySource.h>
 #include <editor/core/property/PropertyChangeNotifier.h>
+#include <editor/core/property/PropertyDescriptor.h>
+#include <editor/core/property/PropertyModel.h>
 #include <editor/core/viewport/EditorCamera.h>
 #include <editor/core/viewport/ViewportManager.h>
 #include <framework/asset/AssetDataBase.h>
@@ -138,11 +142,24 @@ namespace {
         return McpStatus::Success();
     }
 
+    editor::SceneDocument *ResolveEditableSceneDocument(const editor::EditorHostServices &services)
+    {
+        if (!services.activeSceneDocument) {
+            return nullptr;
+        }
+        auto *doc = services.activeSceneDocument();
+        return (doc != nullptr && !doc->IsReadOnly() && doc->SupportsStructureCommands()) ? doc : nullptr;
+    }
+
     McpStatus RequireEditableWorld(const editor::EditorHostServices &services, World *&outWorld)
     {
         outWorld = nullptr;
         if (IsPieActive(services)) {
             return McpStatus::Error(McpErrorCode::CONFLICT_STATE, "cannot mutate edit world while Play-In-Editor is active");
+        }
+        if (auto *doc = ResolveEditableSceneDocument(services); doc != nullptr && doc->GetWorld() != nullptr) {
+            outWorld = doc->GetWorld();
+            return McpStatus::Success();
         }
         auto *ctx = editor::EditorWorldContext::Get();
         if (ctx == nullptr || ctx->GetWorld() == nullptr) {
@@ -697,8 +714,9 @@ namespace {
                 rapidjson::Document doc(rapidjson::kObjectType);
                 auto               &alloc = doc.GetAllocator();
 
+                const bool hasEditableDoc = ResolveEditableSceneDocument(services) != nullptr;
                 doc.AddMember("hasWorld", worldCtx != nullptr && worldCtx->GetWorld() != nullptr, alloc);
-                doc.AddMember("editable", worldCtx != nullptr && worldCtx->IsEditable() && !IsPieActive(services), alloc);
+                doc.AddMember("editable", ((worldCtx != nullptr && worldCtx->IsEditable()) || hasEditableDoc) && !IsPieActive(services), alloc);
                 doc.AddMember("canUndo", cmdSvc.CanUndo(), alloc);
                 doc.AddMember("canRedo", cmdSvc.CanRedo(), alloc);
                 doc.AddMember("undoCount", cmdSvc.GetUndoCount(), alloc);
@@ -833,6 +851,94 @@ namespace {
                     }
                 }
 
+                if (auto *sceneDoc = ResolveEditableSceneDocument(services); sceneDoc != nullptr) {
+                    const Uuid                   createdId = Uuid::Create();
+                    editor::SceneStructureRequest req;
+                    req.operation     = editor::SceneStructureOperation::CREATE;
+                    req.parent        = parentUuid;
+                    req.createdEntity = createdId;
+                    req.name          = actorName;
+                    req.creatorId     = "Actor";
+
+                    auto &cmdSvc = editor::EditorCore::GetCommandService();
+                    cmdSvc.BeginTransaction("MCP: actor_create");
+                    bool okExec = cmdSvc.Execute(sceneDoc->MakeStructureCommand(req));
+
+                    if (okExec && args.HasMember("translation")) {
+                        if (!args["translation"].IsArray() || args["translation"].Size() != 3 || !args["translation"][0].IsNumber() ||
+                            !args["translation"][1].IsNumber() || !args["translation"][2].IsNumber()) {
+                            cmdSvc.EndTransaction();
+                            cmdSvc.Undo();
+                            done(McpToolResult::FromError(
+                                McpStatus::Error(McpErrorCode::INVALID_REQUEST, "'translation' must be a 3-number array")));
+                            return;
+                        }
+                        editor::SceneTransformState trState;
+                        if (sceneDoc->ReadTransform(createdId, trState)) {
+                            Transform after   = trState.local;
+                            const auto &t     = args["translation"];
+                            after.translation = Vector3(static_cast<float>(t[0].GetDouble()), static_cast<float>(t[1].GetDouble()),
+                                                        static_cast<float>(t[2].GetDouble()));
+                            okExec            = cmdSvc.Execute(sceneDoc->MakeTransformCommand(trState, after));
+                        }
+                    }
+
+                    if (okExec && args.HasMember("components")) {
+                        if (!args["components"].IsArray()) {
+                            cmdSvc.EndTransaction();
+                            cmdSvc.Undo();
+                            done(McpToolResult::FromError(
+                                McpStatus::Error(McpErrorCode::INVALID_REQUEST, "'components' must be an array of component type names")));
+                            return;
+                        }
+                        auto *ctx = SerializationContext::Get();
+                        for (rapidjson::SizeType i = 0; i < args["components"].Size() && okExec; ++i) {
+                            if (!args["components"][i].IsString()) {
+                                okExec = false;
+                                break;
+                            }
+                            const std::string compName = args["components"][i].GetString();
+                            if (compName == "TransformComponent") {
+                                continue;
+                            }
+                            const auto *node = ctx != nullptr ? ctx->FindType(compName) : nullptr;
+                            if (node == nullptr || node->info == nullptr) {
+                                cmdSvc.EndTransaction();
+                                cmdSvc.Undo();
+                                done(McpToolResult::FromError(
+                                    McpStatus::Error(McpErrorCode::NOT_FOUND, "unknown component type: " + compName)));
+                                return;
+                            }
+                            editor::SceneComponentRequest cReq;
+                            cReq.operation     = editor::SceneComponentOperation::ADD;
+                            cReq.entity        = createdId;
+                            cReq.componentType = node->info->registeredId;
+                            cReq.revision      = sceneDoc->GetEditRevision();
+                            okExec             = cmdSvc.Execute(sceneDoc->MakeComponentCommand(cReq));
+                        }
+                    }
+                    cmdSvc.EndTransaction();
+                    if (!okExec) {
+                        done(McpToolResult::FromError(
+                            McpStatus::Error(McpErrorCode::INTERNAL_ERROR,
+                                             sceneDoc->GetLastError().empty() ? "failed to create actor in scene layer" : sceneDoc->GetLastError())));
+                        return;
+                    }
+                    LOG_I(AUDIT_TAG, "tool=actor_create uuid=%s name=%s", createdId.ToString().c_str(), actorName.c_str());
+                    NotifyAfterEdit(services, "sky://world/hierarchy");
+                    rapidjson::Document doc(rapidjson::kObjectType);
+                    auto               &alloc = doc.GetAllocator();
+                    if (const auto *created = sceneDoc->GetWorld() ? sceneDoc->GetWorld()->GetActorByUuid(createdId) : nullptr; created != nullptr) {
+                        JsonValue summary;
+                        SerializeActorSummary(*created, summary, alloc);
+                        static_cast<JsonValue &>(doc) = std::move(summary);
+                    } else {
+                        AddStr(doc, "uuid", createdId.ToString(), alloc);
+                    }
+                    done(McpToolResult::OkJson(ToJson(doc)));
+                    return;
+                }
+
                 auto newActor = std::make_unique<Actor>(Uuid::Create());
                 newActor->SetName(actorName);
                 auto *trans = newActor->AddComponent<TransformComponent>();
@@ -946,9 +1052,22 @@ namespace {
                 }
 
                 auto &cmdSvc = editor::EditorCore::GetCommandService();
-                cmdSvc.BeginTransaction("MCP: actor_delete");
-                const bool executed = cmdSvc.Execute(std::make_unique<McpActorDeleteCommand>(world->GetRuntimeId(), id));
-                cmdSvc.EndTransaction();
+                bool  executed = false;
+                if (auto *sceneDoc = ResolveEditableSceneDocument(services); sceneDoc != nullptr) {
+                    editor::SceneStructureRequest req;
+                    req.operation = editor::SceneStructureOperation::DELETE_SUBTREE;
+                    if (!sceneDoc->ReadTransform(id, req.expected)) {
+                        done(McpToolResult::FromError(McpStatus::Error(McpErrorCode::NOT_FOUND, "actor not found in scene document")));
+                        return;
+                    }
+                    cmdSvc.BeginTransaction("MCP: actor_delete");
+                    executed = cmdSvc.Execute(sceneDoc->MakeStructureCommand(req));
+                    cmdSvc.EndTransaction();
+                } else {
+                    cmdSvc.BeginTransaction("MCP: actor_delete");
+                    executed = cmdSvc.Execute(std::make_unique<McpActorDeleteCommand>(world->GetRuntimeId(), id));
+                    cmdSvc.EndTransaction();
+                }
                 if (!executed) {
                     done(McpToolResult::FromError(
                         McpStatus::Error(McpErrorCode::INTERNAL_ERROR, "failed to delete actor")));
@@ -1117,6 +1236,78 @@ namespace {
                     newTopAny = copyObj.ToAny();
                 }
 
+                auto &cmdSvc = editor::EditorCore::GetCommandService();
+                if (auto *sceneDoc = ResolveEditableSceneDocument(services); sceneDoc != nullptr) {
+                    bool        executed = false;
+                    std::string errMsg;
+                    if (auto *propSource = sceneDoc->GetPropertySource(); propSource != nullptr) {
+                        for (const auto &obj : propSource->Resolve(id)) {
+                            if (!obj.type || !obj.type->info) {
+                                continue;
+                            }
+                            for (const auto &desc : editor::PropertyModel::BuildDescriptors(obj)) {
+                                if ((desc.GetCategory() == compTypeName || obj.category == compTypeName) && desc.GetName() == target.topField) {
+                                    cmdSvc.BeginTransaction("MCP: component_set_property");
+                                    executed = cmdSvc.Execute(propSource->MakeEditCommand(id, desc, newTopAny));
+                                    cmdSvc.EndTransaction();
+                                    if (!executed) {
+                                        errMsg = sceneDoc->GetLastError();
+                                    }
+                                    goto mcp_prop_done;
+                                }
+                            }
+                        }
+                    }
+                    // Fallback for TransformComponent local transform edits via MakeTransformCommand.
+                    if (compTypeName == "TransformComponent") {
+                        editor::SceneTransformState trState;
+                        if (sceneDoc->ReadTransform(id, trState)) {
+                            Transform after = trState.local;
+                            if (target.topField == "local") {
+                                if (const auto *tVal = newTopAny.GetAsConst<Transform>()) {
+                                    after = *tVal;
+                                }
+                            } else if (target.topField == "translation") {
+                                if (const auto *v = newTopAny.GetAsConst<Vector3>()) {
+                                    after.translation = *v;
+                                }
+                            } else if (target.topField == "scale") {
+                                if (const auto *v = newTopAny.GetAsConst<Vector3>()) {
+                                    after.scale = *v;
+                                }
+                            }
+                            cmdSvc.BeginTransaction("MCP: component_set_property");
+                            executed = cmdSvc.Execute(sceneDoc->MakeTransformCommand(trState, after));
+                            cmdSvc.EndTransaction();
+                            if (!executed) {
+                                errMsg = sceneDoc->GetLastError();
+                            }
+                        }
+                    }
+                mcp_prop_done:
+                    if (!executed) {
+                        done(McpToolResult::FromError(McpStatus::Error(
+                            McpErrorCode::INVALID_REQUEST, errMsg.empty() ? "property assignment rejected by scene document" : errMsg)));
+                        return;
+                    }
+                    LOG_I(AUDIT_TAG, "tool=component_set_property actor=%s component=%s property=%s", id.ToString().c_str(),
+                          compTypeName.c_str(), args["property"].GetString());
+                    NotifyAfterEdit(services, "sky://world/actor/" + id.ToString());
+                    rapidjson::Document doc(rapidjson::kObjectType);
+                    auto               &alloc = doc.GetAllocator();
+                    doc.AddMember("ok", true, alloc);
+                    if (auto *liveActor = sceneDoc->GetWorld() ? sceneDoc->GetWorld()->GetActorByUuid(id) : nullptr) {
+                        if (auto *liveComp = FindComponentByTypeName(*liveActor, compTypeName)) {
+                            JsonValue updatedVal;
+                            if (ReadComponentPropertyJson(*liveComp, args["property"].GetString(), updatedVal, alloc)) {
+                                doc.AddMember("value", updatedVal, alloc);
+                            }
+                        }
+                    }
+                    done(McpToolResult::OkJson(ToJson(doc)));
+                    return;
+                }
+
                 auto  cmd    = std::make_unique<McpComponentPropertyCommand>(world->GetRuntimeId(),
                                                                          id,
                                                                          compTypeName,
@@ -1125,7 +1316,6 @@ namespace {
                                                                          std::move(oldTopAny),
                                                                          std::move(newTopAny));
                 auto *rawCmd = cmd.get();
-                auto &cmdSvc = editor::EditorCore::GetCommandService();
                 cmdSvc.BeginTransaction("MCP: component_set_property");
                 const bool executed = cmdSvc.Execute(std::move(cmd));
                 cmdSvc.EndTransaction();

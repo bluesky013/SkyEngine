@@ -46,12 +46,12 @@ foreach(configuration Debug Release)
         CONTENT "#pragma once\nnamespace sky::usd::detail {\ninline constexpr unsigned char SDK_MANIFEST[] = {${manifest_bytes}};\n}\n")
 endforeach()
 target_include_directories(SkyUsd.Metadata PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated/$<IF:$<CONFIG:Debug>,Debug,Release>")
-add_subdirectory(builder)
+add_subdirectory(interchange)
 if(SKY_BUILD_SANDBOX)
     add_subdirectory(editor)
 endif()
 
-foreach(consumer SkyUsd.Core SkyUsd.Metadata SkyUsd.Builder SkyUsd.Editor SkyUsd.CoreTest SkyUsd.BuilderTest SkyUsd.EditorTest)
+foreach(consumer SkyUsd.Core SkyUsd.Metadata SkyUsd.Interchange SkyUsd.Editor SkyUsd.CoreTest SkyUsd.InterchangeTest SkyUsd.EditorTest)
     if(TARGET ${consumer})
         add_dependencies(${consumer} SkyUsd.Resources.Stage)
         if(APPLE)
@@ -60,13 +60,13 @@ foreach(consumer SkyUsd.Core SkyUsd.Metadata SkyUsd.Builder SkyUsd.Editor SkyUsd
         endif()
     endif()
 endforeach()
-foreach(test_target SkyUsd.CoreTest SkyUsd.BuilderTest SkyUsd.EditorTest)
+foreach(test_target SkyUsd.CoreTest SkyUsd.InterchangeTest SkyUsd.EditorTest)
     if(TARGET ${test_target})
         target_compile_definitions(${test_target} PRIVATE SKY_USD_TEST_PLUGIN_DIRECTORY="${usd_staged_directory}/lib/usd")
     endif()
 endforeach()
 
-install(TARGETS SkyUsd.Core SkyUsd.Metadata SkyUsd.Builder
+install(TARGETS SkyUsd.Core SkyUsd.Metadata SkyUsd.Interchange
     LIBRARY DESTINATION bin COMPONENT UsdTools
     RUNTIME DESTINATION bin COMPONENT UsdTools)
 if(TARGET SkyUsd.Editor)

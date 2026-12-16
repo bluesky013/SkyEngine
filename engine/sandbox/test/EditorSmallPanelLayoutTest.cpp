@@ -168,7 +168,7 @@ namespace sky::editor::small_panel_layout_test {
         dialog.OnTextInput({"Scene"});
         dialog.OnPointerEvent(Down(dialog.ButtonRect(0)));
         EXPECT_FALSE(dialog.IsOpen());
-        EXPECT_EQ(std::filesystem::path(created), path.parent_path() / "Scene.usda");
+        EXPECT_EQ(std::filesystem::path(created), path.parent_path() / "Scene.world");
         EXPECT_EQ(closes, 1);
         dialog.Open("/project", "Discard");
         dialog.OnPointerEvent(Down(dialog.ButtonRect(1)));
