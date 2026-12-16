@@ -108,8 +108,8 @@ namespace sky::editor {
     }
     void EditorCamera::Look(float dx, float dy, float sensitivity, bool orbit)
     {
-        yaw   = std::remainder(yaw + dx * sensitivity, 6.283185307f);
-        pitch = std::clamp(pitch - dy * sensitivity, -1.553343f, 1.553343f);
+        yaw = std::remainder(yaw + dx * sensitivity, 6.283185307f);
+        SetPitch(pitch - dy * sensitivity);
         if (orbit)
             position = pivot - Forward() * orbitDistance;
         else
@@ -144,6 +144,22 @@ namespace sky::editor {
         pivot         = target;
         orbitDistance = std::max(nearPlane * 2.f, orbitDistance);
         position      = pivot - Forward() * orbitDistance;
+    }
+    void EditorCamera::SetPitch(float radians)
+    {
+        pitch = std::clamp(radians, -kMaxPitch, kMaxPitch);
+    }
+    void EditorCamera::LookAt(const Vector3 &eye, const Vector3 &target)
+    {
+        const Vector3 delta = target - eye;
+        const float   dist  = delta.Length();
+        if (dist > 1.e-4f) {
+            const Vector3 dir = delta / dist;
+            SetPitch(std::asin(std::clamp(dir.y, -1.f, 1.f)));
+            yaw           = std::atan2(dir.x, -dir.z);
+            orbitDistance = dist;
+        }
+        Focus(target);
     }
 
     EditorCamera MakeAssetPreviewCamera()

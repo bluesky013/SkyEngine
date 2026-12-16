@@ -246,8 +246,15 @@ namespace sky::aurora {
             return Full();
         auto owned = std::make_shared<const RenderResourcePayload>(std::move(payload));
         state->cpuBytes += RenderResourceCpuBytes(*owned);
-        entry->format    = owned->format;
-        entry->candidate = std::make_shared<const ResourceVersionData>(ResourceVersionData{ticket.resource, owned->format, owned->metadata});
+        entry->format               = owned->format;
+        RenderResourceMetadata meta = owned->metadata;
+        if (owned->mesh && meta.lodSectionCounts.empty()) {
+            meta.lodSectionCounts.reserve(owned->mesh->lods.size());
+            for (const auto &lod : owned->mesh->lods) {
+                meta.lodSectionCounts.push_back(std::max<uint32_t>(1u, static_cast<uint32_t>(lod.sections.size())));
+            }
+        }
+        entry->candidate                = std::make_shared<const ResourceVersionData>(ResourceVersionData{ticket.resource, owned->format, std::move(meta)});
         entry->status.upload.totalBytes = owned->bytes.size();
         entry->payload                  = std::move(owned);
         entry->status.state             = RenderResourceState::CPU_READY;

@@ -17,10 +17,10 @@ namespace sky::usd::editor_ext {
         bool HasActiveScene()
         {
             const auto services = editor::EditorHostServiceRegistry::Get()->GetServices();
-            if (!services.activeSceneDocument) {
+            if (!services.getSceneDocument) {
                 return false;
             }
-            const auto *doc = services.activeSceneDocument();
+            const auto *doc = services.getSceneDocument();
             return doc != nullptr && !doc->GetPath().empty();
         }
 
@@ -89,7 +89,7 @@ namespace sky::usd::editor_ext {
     {
         scene::SceneExportResult result;
         const auto               services = editor::EditorHostServiceRegistry::Get()->GetServices();
-        auto                    *doc      = services.activeSceneDocument ? services.activeSceneDocument() : nullptr;
+        auto                    *doc      = services.getSceneDocument ? services.getSceneDocument() : nullptr;
         if (!doc || doc->GetPath().empty()) {
             result.error = "No active scene document to export";
             LOG_E(TAG, "%s", result.error.c_str());

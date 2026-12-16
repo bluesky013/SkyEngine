@@ -165,6 +165,12 @@ namespace sky::aurora {
                                         {object.selectedMesh->resource, object.mesh.bindingRevision},
                                         {object.selectedMaterial->resource, object.material.bindingRevision}};
                 draw.lod           = static_cast<uint32_t>(std::upper_bound(lods.begin(), lods.end(), distance) - lods.begin());
+                const auto &sectionCounts = object.selectedMesh->metadata.lodSectionCounts;
+                if (object.selectedMesh->resource != object.mesh.resource && draw.lod < sectionCounts.size() &&
+                    object.subMesh >= sectionCounts[draw.lod]) {
+                    // Fallback revision lacks this newly added subMesh; defer until desired mesh uploads.
+                    return;
+                }
                 draw.tags          = object.tags;
                 draw.subMesh       = object.subMesh;
                 draw.worldBounds   = object.worldBounds;

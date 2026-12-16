@@ -57,11 +57,13 @@ namespace sky::aurora {
         std::optional<AABB>              bounds;
         std::vector<float>               lodDistances;
         std::optional<RenderImageLayout> image;
+        std::vector<uint32_t>            lodSectionCounts;
     };
 
     inline bool IsValidRenderResourceMetadata(const RenderResourceMetadata &metadata)
     {
-        if (metadata.lodDistances.size() > 7 || (metadata.image && !RenderImageByteSize(*metadata.image)))
+        if (metadata.lodDistances.size() > 7 || metadata.lodSectionCounts.size() > 8 ||
+            (metadata.image && !RenderImageByteSize(*metadata.image)))
             return false;
         float previous = 0;
         for (float distance : metadata.lodDistances) {
@@ -113,6 +115,7 @@ namespace sky::aurora {
         uint64_t   size = payload.bytes.size();
         const auto add  = [&](uint64_t count) { size = count > UINT64_MAX - size ? UINT64_MAX : size + count; };
         add(payload.metadata.lodDistances.size() * sizeof(float));
+        add(payload.metadata.lodSectionCounts.size() * sizeof(uint32_t));
         if (payload.mesh) {
             add(payload.mesh->streams.size() * sizeof(RenderMeshStream));
             add(payload.mesh->lods.size() * sizeof(RenderMeshLod));

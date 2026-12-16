@@ -86,7 +86,7 @@ namespace sky::usd {
         EXPECT_TRUE(doc.IsDirty());
 
         editor::EditorHostServices services;
-        services.activeSceneDocument = [&]() -> editor::SceneDocument * { return &doc; };
+        services.getSceneDocument = [&]() -> editor::SceneDocument * { return &doc; };
         editor::EditorHostServiceRegistry::Get()->SetProjectRoot(tmp.path.string());
         editor::EditorHostServiceRegistry::Get()->BindServices(services);
 

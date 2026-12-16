@@ -16,6 +16,7 @@
 #include <editor/core/preferences/PreferencesPersistence.h>
 #include <editor/core/profiler/FrameProfilerModel.h>
 #include <editor/core/viewport/ViewportController.h>
+#include <editor/core/viewport/ViewportManager.h>
 #include <editor/render/EditorRenderer.h>
 #include <editor/sandbox/UiTarget.h>
 #include <editor/shell/EditorShell.h>
@@ -33,6 +34,7 @@
 #include <chrono>
 #include <memory>
 #include <mutex>
+#include <string_view>
 #include <thread>
 
 namespace sky::editor {
@@ -93,9 +95,9 @@ namespace sky::editor {
         void NewWorld();
         void ImportWorld();
         void ChooseSceneDestination(const std::string &legacyPath = {});
-        void CreateScene(const std::string &path, const std::string &legacyPath = {});
+        bool CreateScene(const std::string &path, const std::string &legacyPath = {}, std::string *outError = nullptr);
         void OpenWorld();
-        void OpenWorldPath(const std::string &path);
+        bool OpenWorldPath(const std::string &path, std::string *outError = nullptr);
         void OpenAssetById(const sky::Uuid &id);
         void SaveWorld();
         void SaveActiveLayer();
@@ -163,6 +165,12 @@ namespace sky::editor {
         void RefreshViewportSpeedAction();
         void BindWorldEditor(SceneDocument *document);
         void RefreshDocumentInfo();
+        struct ProjectScenePath {
+            std::string assetRoot;
+            std::string absolute;
+            std::string relative;
+        };
+        bool ResolveProjectScenePath(std::string_view input, ProjectScenePath &out, std::string &outError) const;
         // Directory new/open world dialogs start in (project assets, else user config).
         std::string WorldBasePath() const;
         // Effective UI scale = system DPI scale * the `editor.uiScale` preference.
@@ -204,6 +212,7 @@ namespace sky::editor {
         LayoutModel                                 layoutModel;
         SelectionService                            selection;
         std::unique_ptr<WorldEditorState>           worldEditor;
+        ViewportManager                             viewportManager;
         std::shared_ptr<ViewportController>         viewportController;
         std::shared_ptr<const IGizmoVisualProvider> gizmoVisualProvider;
         CommandService                              viewportSettingsCommands;

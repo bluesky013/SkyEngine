@@ -83,6 +83,25 @@ TEST(ViewportControls, CameraProjectionRayAndNormalizedFlight)
     EXPECT_LT((split.position - camera.position).Length(), 1.e-4f);
 }
 
+TEST(ViewportControls, CameraLookAtAndPitchClampPreserveBasisConvention)
+{
+    EditorCamera camera;
+    camera.SetPitch(10.f);
+    EXPECT_FLOAT_EQ(camera.pitch, EditorCamera::kMaxPitch);
+    camera.SetPitch(-10.f);
+    EXPECT_FLOAT_EQ(camera.pitch, -EditorCamera::kMaxPitch);
+
+    const Vector3 eye{6.f, 4.f, 8.f};
+    const Vector3 target{1.f, 1.f, -2.f};
+    camera.LookAt(eye, target);
+    EXPECT_LT((camera.position - eye).Length(), 1.e-4f);
+    EXPECT_LT((camera.pivot - target).Length(), 1.e-4f);
+    EXPECT_NEAR(camera.orbitDistance, (target - eye).Length(), 1.e-4f);
+    Vector3 expectedDir = target - eye;
+    expectedDir.Normalize();
+    EXPECT_LT((camera.Forward() - expectedDir).Length(), 1.e-4f);
+}
+
 TEST(ViewportControls, ProviderGeometryControlsPickingAndRejectsInvalidOutput)
 {
     DefaultGizmoVisualProvider provider;
