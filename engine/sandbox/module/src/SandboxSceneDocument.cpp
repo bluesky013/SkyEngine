@@ -419,6 +419,13 @@ namespace sky::editor {
 
     void SandboxModule::StopPlay()
     {
+        if (pendingHostPlayStep.has_value()) {
+            auto done = std::move(pendingHostPlayStep->done);
+            pendingHostPlayStep.reset();
+            if (done) {
+                done(false, "PIE stopped before step completed");
+            }
+        }
         const auto stoppedWorld = playSession.GetWorld();
         if (playSession.Stop()) {
             auto *editWorld = worldDocument ? worldDocument->GetWorld() : nullptr;

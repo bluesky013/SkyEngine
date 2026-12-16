@@ -35,6 +35,9 @@ namespace sky::mcp {
         // Cancels all in-flight async asset_cook(wait: true) requests with McpErrorCode::CANCELLED.
         void CancelPendingCooks();
 
+        // Cancels all in-flight async pie_control(action: "step") requests with McpErrorCode::CANCELLED.
+        void CancelPendingPlaySteps();
+
     private:
         struct PendingCapture {
             uint64_t          token = 0;
@@ -63,8 +66,21 @@ namespace sky::mcp {
             std::unordered_map<uint64_t, std::shared_ptr<PendingCook>> pending;
         };
 
-        std::shared_ptr<CaptureRegistry> captureState;
-        std::shared_ptr<CookRegistry>    cookState;
+        struct PendingPlayStep {
+            uint64_t          token = 0;
+            std::atomic<bool> completed{false};
+            McpContinuation   done;
+        };
+
+        struct PlayStepRegistry {
+            std::atomic<uint64_t>                                          nextToken{1};
+            std::mutex                                                     mutex;
+            std::unordered_map<uint64_t, std::shared_ptr<PendingPlayStep>> pending;
+        };
+
+        std::shared_ptr<CaptureRegistry>  captureState;
+        std::shared_ptr<CookRegistry>     cookState;
+        std::shared_ptr<PlayStepRegistry> playStepState;
     };
 
 } // namespace sky::mcp

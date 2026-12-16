@@ -1194,7 +1194,42 @@ namespace sky::editor {
             }
             // Play-In-Editor: advances the runtime world only while playing; the
             // edit world is never ticked.
-            playSession.Tick(delta);
+            EditorPlayStepDone completedStepDone;
+            bool               completedStepOk = true;
+            std::string        completedStepErr;
+            if (pendingHostPlayStep.has_value()) {
+                if (playSession.GetState() == PlayState::Editing) {
+                    completedStepDone = std::move(pendingHostPlayStep->done);
+                    completedStepOk   = false;
+                    completedStepErr  = "PIE stopped before step completed";
+                    pendingHostPlayStep.reset();
+                } else if (pendingHostPlayStep->warmupFrames > 0u) {
+                    --pendingHostPlayStep->warmupFrames;
+                    // Zero-dt tick reconciles systems (e.g. async ParticleEffectAsset load) without advancing time.
+                    if (const auto &runtimeWorld = playSession.GetWorld()) {
+                        runtimeWorld->Tick(0.0f);
+                    }
+                } else if (pendingHostPlayStep->remainingSeconds > 1e-6f) {
+                    const float chunk = std::min(pendingHostPlayStep->remainingSeconds, pendingHostPlayStep->fixedDt * 4.0f);
+                    if (!playSession.Step(chunk, pendingHostPlayStep->fixedDt)) {
+                        completedStepDone = std::move(pendingHostPlayStep->done);
+                        completedStepOk   = false;
+                        completedStepErr  = "PlaySession step failed";
+                        pendingHostPlayStep.reset();
+                    } else {
+                        pendingHostPlayStep->remainingSeconds = std::max(0.0f, pendingHostPlayStep->remainingSeconds - chunk);
+                    }
+                } else if (pendingHostPlayStep->settleFrames > 0u) {
+                    // Let renderer finish async texture/shader uploads on the frozen Paused frame before returning.
+                    --pendingHostPlayStep->settleFrames;
+                } else {
+                    completedStepDone = std::move(pendingHostPlayStep->done);
+                    pendingHostPlayStep.reset();
+                }
+                shell.SetPlayState(playSession.GetState());
+            } else {
+                playSession.Tick(delta);
+            }
             if (viewportController) {
                 viewportController->SetEditing(playSession.GetState() == PlayState::Editing);
                 if (!shell.IsPanelInputActive("viewport"))
@@ -1206,6 +1241,7 @@ namespace sky::editor {
                 renderer.SetSelection(viewportController->SelectedActors(), {theme.colors.selectionOutline, theme.colors.selectionOccluded,
                                                                              theme.metrics.selectionWidth, theme.metrics.selectionMarkerRadius});
                 renderer.SetEditorCamera(viewportController->IsEditing() ? std::optional{viewportController->camera} : std::nullopt);
+                renderer.SetFallbackCamera(viewportController->camera);
                 if (!viewportController->Error().empty() && viewportController->Error() != viewportError) {
                     viewportError = viewportController->Error();
                     LOG_W(TAG, "%s", viewportError.c_str());
@@ -1213,12 +1249,20 @@ namespace sky::editor {
             }
             // Reflect document edits (-> title/status dirty marker).
             RefreshDocumentInfo();
+            auto *displayWorld = playSession.GetWorld() ? playSession.GetWorld().Get() : worldDocument ? worldDocument->GetWorld() : nullptr;
+            EditorWorldContext::Get()->SetWorld(displayWorld, !hubMode && playSession.GetState() == PlayState::Editing && worldDocument &&
+                                                                  worldDocument->AllowsDirectWorldEditing());
+            renderer.SetWorld(displayWorld);
+            renderer.Tick(delta);
+            if (completedStepDone) {
+                completedStepDone(completedStepOk, std::move(completedStepErr));
+            }
+        } else {
+            auto *displayWorld = playSession.GetWorld() ? playSession.GetWorld().Get() : worldDocument ? worldDocument->GetWorld() : nullptr;
+            EditorWorldContext::Get()->SetWorld(displayWorld, false);
+            renderer.SetWorld(displayWorld);
+            renderer.Tick(delta);
         }
-        auto *displayWorld = playSession.GetWorld() ? playSession.GetWorld().Get() : worldDocument ? worldDocument->GetWorld() : nullptr;
-        EditorWorldContext::Get()->SetWorld(displayWorld, !hubMode && playSession.GetState() == PlayState::Editing && worldDocument &&
-                                                              worldDocument->AllowsDirectWorldEditing());
-        renderer.SetWorld(displayWorld);
-        renderer.Tick(delta);
         if (viewportController) {
             viewportController->ProcessPicking();
             const auto preparation = renderer.GetScenePreparationStatus();
@@ -1249,6 +1293,13 @@ namespace sky::editor {
                 }
             }
         }
+        if (pendingHostPlayStep.has_value()) {
+            auto done = std::move(pendingHostPlayStep->done);
+            pendingHostPlayStep.reset();
+            if (done) {
+                done(false, "editor shutting down");
+            }
+        }
         EditorHostServiceRegistry::Get()->ClearServices();
         EditorHostServiceRegistry::Get()->SetProjectRoot({});
         if (worldEditor)
@@ -1260,6 +1311,7 @@ namespace sky::editor {
         renderer.SetInputLostCallback({});
         renderer.SetSurfaceCloseGuard({});
         renderer.SetEditorCamera(std::nullopt);
+        renderer.SetFallbackCamera(std::nullopt);
         CancelProjectCreation();
         // Flush any pending layout edit before teardown.
         if (!hubMode && shell.IsBuilt() && shell.ConsumeLayoutDirty() && !layoutPath.empty()) {

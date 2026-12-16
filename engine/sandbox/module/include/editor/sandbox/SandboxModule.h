@@ -34,6 +34,7 @@
 #include <chrono>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string_view>
 #include <thread>
 
@@ -265,9 +266,17 @@ namespace sky::editor {
             uint32_t                  maxWidth = 1280;
             EditorViewportCaptureDone done;
         };
+        struct PendingHostPlayStep {
+            float              remainingSeconds = 0.0f;
+            float              fixedDt          = 1.0f / 60.0f;
+            uint32_t           warmupFrames     = 6u;
+            uint32_t           settleFrames     = 4u;
+            EditorPlayStepDone done;
+        };
 
         std::string                             screenshotPath;
         std::vector<PendingHostCapture>         pendingHostCaptures;
+        std::optional<PendingHostPlayStep>      pendingHostPlayStep;
         uint32_t                                screenshotFrame       = 60;
         uint32_t                                tickCount             = 0;
         uint64_t                                completedRenderFrames = 0;

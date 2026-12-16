@@ -4,6 +4,9 @@
 
 #include <editor/core/play/PlaySession.h>
 
+#include <algorithm>
+#include <cmath>
+
 namespace sky::editor {
 
     PlaySession::~PlaySession()
@@ -52,6 +55,32 @@ namespace sky::editor {
         world = nullptr;
         time  = 0.0f;
         state = PlayState::Editing;
+        return true;
+    }
+
+    bool PlaySession::Step(float seconds, float fixedDt)
+    {
+        if (!std::isfinite(seconds) || seconds <= 0.0f || seconds > kMaxStepSeconds || !std::isfinite(fixedDt) ||
+            fixedDt < kMinStepFixedDt || fixedDt > kMaxStepFixedDt ||
+            seconds > fixedDt * static_cast<float>(kMaxStepIterations) + 1e-4f) {
+            return false;
+        }
+        if (state == PlayState::Editing && !Play()) {
+            return false;
+        }
+        if (world == nullptr) {
+            return false;
+        }
+        float    remaining = seconds;
+        uint32_t steps     = 0;
+        while (remaining > 1e-6f && steps < kMaxStepIterations) {
+            const float dt = std::min(fixedDt, remaining);
+            time += dt;
+            world->Tick(dt);
+            remaining -= dt;
+            ++steps;
+        }
+        state = PlayState::Paused;
         return true;
     }
 

@@ -461,6 +461,26 @@ namespace sky::editor {
             renderer.RequestSceneReadback();
             return true;
         };
+        hostServices.stepPlaySession = [this](float seconds, float fixedDt, EditorPlayStepDone done) -> bool {
+            if (!initialized || !done || pendingHostPlayStep.has_value()) {
+                return false;
+            }
+            if (!std::isfinite(seconds) || seconds <= 0.0f || seconds > PlaySession::kMaxStepSeconds || !std::isfinite(fixedDt) ||
+                fixedDt < PlaySession::kMinStepFixedDt || fixedDt > PlaySession::kMaxStepFixedDt ||
+                seconds > fixedDt * static_cast<float>(PlaySession::kMaxStepIterations) + 1e-4f) {
+                return false;
+            }
+            const bool startingFresh = playSession.GetState() == PlayState::Editing;
+            if (startingFresh && !playSession.Play()) {
+                return false;
+            }
+            if (playSession.GetState() == PlayState::Playing) {
+                playSession.Pause();
+            }
+            shell.SetPlayState(playSession.GetState());
+            pendingHostPlayStep = PendingHostPlayStep{seconds, fixedDt, startingFresh ? 6u : 2u, 4u, std::move(done)};
+            return true;
+        };
         hostServices.getSceneDocument = [this]() -> SceneDocument * {
             return worldDocument.get();
         };
