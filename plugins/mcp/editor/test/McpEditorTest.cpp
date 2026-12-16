@@ -1076,15 +1076,38 @@ TEST(McpEditorTest, AssetsProfilerCameraAndAsyncViewportCaptureCancellation)
     ASSERT_EQ(profDoc["gpuPasses"].Size(), 1u);
     EXPECT_STREQ(profDoc["gpuPasses"][0]["label"].GetString(), "ShadowPass");
 
-    // 3. Camera update mutates bound EditorCamera.
+    // 3. Camera update mutates bound EditorCamera and enforces radian FOV / look-at semantics.
+    const auto badFovRes = CallToolSync("viewport_set_camera",
+                                        R"({"viewportId":"viewport","verticalFov":45.0})");
+    EXPECT_EQ(badFovRes.status.code, McpErrorCode::INVALID_REQUEST);
+
+    const auto bothFovRes = CallToolSync("viewport_set_camera",
+                                         R"({"viewportId":"viewport","verticalFov":1.0,"verticalFovDeg":60.0})");
+    EXPECT_EQ(bothFovRes.status.code, McpErrorCode::INVALID_REQUEST);
+
+    const auto badOrbitRes = CallToolSync("viewport_set_camera",
+                                          R"({"viewportId":"viewport","orbitDistance":0.0})");
+    EXPECT_EQ(badOrbitRes.status.code, McpErrorCode::INVALID_REQUEST);
+
     const auto camRes = CallToolSync("viewport_set_camera",
-                                     R"({"viewportId":"viewport","position":[5.0,6.0,7.0],"yaw":1.25,"pitch":-0.5})");
-    ASSERT_TRUE(camRes.status.Ok());
+                                     R"({"viewportId":"viewport","position":[5.0,6.0,7.0],"yaw":1.25,"pitch":-0.5,"verticalFovDeg":60.0})");
+    ASSERT_TRUE(camRes.status.Ok()) << camRes.status.message;
     EXPECT_FLOAT_EQ(camera.position.x, 5.0f);
     EXPECT_FLOAT_EQ(camera.position.y, 6.0f);
     EXPECT_FLOAT_EQ(camera.position.z, 7.0f);
     EXPECT_FLOAT_EQ(camera.yaw, 1.25f);
     EXPECT_FLOAT_EQ(camera.pitch, -0.5f);
+    EXPECT_NEAR(camera.verticalFov, 1.0471976f, 1e-4f);
+
+    const auto lookAtRes = CallToolSync("viewport_set_camera",
+                                        R"({"viewportId":"viewport","position":[0.0,1.0,4.0],"focusTarget":[0.0,1.0,0.0]})");
+    ASSERT_TRUE(lookAtRes.status.Ok()) << lookAtRes.status.message;
+    EXPECT_NEAR(camera.position.x, 0.0f, 1e-4f);
+    EXPECT_NEAR(camera.position.y, 1.0f, 1e-4f);
+    EXPECT_NEAR(camera.position.z, 4.0f, 1e-4f);
+    EXPECT_NEAR(camera.yaw, 0.0f, 1e-4f);
+    EXPECT_NEAR(camera.pitch, 0.0f, 1e-4f);
+    EXPECT_NEAR(camera.orbitDistance, 4.0f, 1e-4f);
 
     // 4. Async viewport_capture succeeds with a standard MCP image content block + metadata block.
     const auto capRes = CallToolSync("viewport_capture", R"({"viewportId":"viewport","maxWidth":640})");
@@ -1368,6 +1391,10 @@ TEST(McpEditorTest, SceneDocumentLayeredAuthoringUndoAndReadOnlyGuard)
     }
 
     // 4. actor_create + actor_rename + component_set_property + clearOpinion route through SceneDocument & IEditorPropertySource.
+    const auto badCreatorRes = CallToolSync("actor_create", R"({"name":"BadCreator","creatorId":"unknown.creator"})");
+    EXPECT_EQ(badCreatorRes.status.code, McpErrorCode::NOT_FOUND);
+    EXPECT_NE(badCreatorRes.status.message.find("usd.scripted"), std::string::npos);
+
     const auto createRes = CallToolSync(
         "actor_create",
         R"({"name":"UsdHero","creatorId":"usd.scripted","translation":[3.0,4.0,5.0]})");
@@ -1435,12 +1462,14 @@ TEST(McpEditorTest, SceneDocumentLayeredAuthoringUndoAndReadOnlyGuard)
         EXPECT_EQ(sceneDoc.GetWorld()->GetActorByUuid(dupId), nullptr);
     }
 
-    // 6. scene_batch_edit atomic $ref + single-step Undo/Redo through SceneDocument.
+    // 6. scene_batch_edit atomic $ref + single-step Undo/Redo through SceneDocument (including actor_delete with canonical actorUuid).
     const auto batchRes = CallToolSync("scene_batch_edit", R"({
       "ops": [
         { "op": "actor_create", "alias": "root", "name": "UsdRoom" },
         { "op": "actor_create", "alias": "child", "name": "UsdProp", "parentUuid": "$ref:root", "components": ["ContainerTestComponent"] },
-        { "op": "actor_rename", "actorUuid": "$ref:child", "name": "UsdPropFinal" }
+        { "op": "actor_rename", "actorUuid": "$ref:child", "name": "UsdPropFinal" },
+        { "op": "actor_create", "alias": "temp", "name": "UsdTemp" },
+        { "op": "actor_delete", "actorUuid": "$ref:temp" }
       ]
     })");
     ASSERT_TRUE(batchRes.status.Ok()) << batchRes.status.message;
@@ -1450,6 +1479,20 @@ TEST(McpEditorTest, SceneDocumentLayeredAuthoringUndoAndReadOnlyGuard)
     EXPECT_EQ(sceneDoc.GetWorld()->GetActors().size(), afterBatchCount - 2u);
     ASSERT_TRUE(CallToolSync("editor_redo").status.Ok());
     EXPECT_EQ(sceneDoc.GetWorld()->GetActors().size(), afterBatchCount);
+
+    // Standalone actor_delete accepts canonical actorUuid and rejects mismatched actorUuid/uuid.
+    {
+        const auto tmpCreate = CallToolSync("actor_create", R"({"name":"DeleteByActorUuid"})");
+        ASSERT_TRUE(tmpCreate.status.Ok()) << tmpCreate.status.message;
+        rapidjson::Document tmpDoc;
+        ASSERT_TRUE(ParseJson(tmpCreate.contentJson, tmpDoc));
+        const std::string tmpId = tmpDoc["uuid"].GetString();
+        const auto        mismatchDel =
+            CallToolSync("actor_delete", std::string(R"({"actorUuid":")") + tmpId + R"(","uuid":")" + Uuid::Create().ToString() + R"("})");
+        EXPECT_EQ(mismatchDel.status.code, McpErrorCode::INVALID_REQUEST);
+        const auto okDel = CallToolSync("actor_delete", std::string(R"({"actorUuid":")") + tmpId + R"("})");
+        ASSERT_TRUE(okDel.status.Ok()) << okDel.status.message;
+    }
 
     // 7. world_save falls back cleanly to SceneDocument::SaveActiveLayer() when saveWorld callback is unbound.
     ASSERT_TRUE(CallToolSync("world_save").status.Ok());
@@ -1499,6 +1542,18 @@ TEST(McpEditorTest, AssetCookWaitResolvesAndCancelsAndDomainDecouplingHolds)
     McpToolDesc    cookDesc;
     McpToolHandler cookHandler;
     ASSERT_TRUE(reg->FindTool("asset_cook", cookDesc, cookHandler));
+    EXPECT_EQ(cookDesc.requiredTier, McpPermissionTier::EDITOR_SAFE);
+
+    // asset_cook(all: true) remains gated at ASSET_AND_CONSOLE even though single-asset cook wait is EDITOR_SAFE.
+    {
+        McpToolInvocation allInv;
+        allInv.toolName      = "asset_cook";
+        allInv.argumentsJson = R"({"all":true})";
+        allInv.activeTier    = McpPermissionTier::EDITOR_SAFE;
+        McpToolResult allRes;
+        cookHandler(allInv, [&](McpToolResult res) { allRes = std::move(res); });
+        EXPECT_EQ(allRes.status.code, McpErrorCode::FORBIDDEN_TIER);
+    }
 
     const Uuid cookId = Uuid::Create();
     EditorAssetCatalog::Get()->BeginCook(cookId, {"common"});
@@ -1506,7 +1561,7 @@ TEST(McpEditorTest, AssetCookWaitResolvesAndCancelsAndDomainDecouplingHolds)
     McpToolInvocation inv;
     inv.toolName      = "asset_cook";
     inv.argumentsJson = std::string(R"({"uuid":")") + cookId.ToString() + R"(","wait":true})";
-    inv.activeTier    = McpPermissionTier::ASSET_AND_CONSOLE;
+    inv.activeTier    = McpPermissionTier::EDITOR_SAFE;
 
     McpToolResult    waitedRes;
     std::atomic<int> doneCount{0};
@@ -1567,6 +1622,13 @@ TEST(McpEditorTest, AssetCookWaitResolvesAndCancelsAndDomainDecouplingHolds)
         ASSERT_TRUE(ParseJson(reRes.contentJson, reDoc));
         EXPECT_STREQ(reDoc["cookState"].GetString(), "Failed");
 
+        // asset_search with empty type must query IEditorAssetCatalog::Gather("") and find registered assets.
+        const auto allSearchRes = CallToolSync("asset_search", R"({"query":"item.txt"})");
+        ASSERT_TRUE(allSearchRes.status.Ok()) << allSearchRes.status.message;
+        rapidjson::Document searchDoc;
+        ASSERT_TRUE(ParseJson(allSearchRes.contentJson, searchDoc));
+        EXPECT_GE(searchDoc["count"].GetUint64(), 1u);
+
         db->SetWorkSpaceFs(prevWorkspace);
         EditorAssetCatalog::Get()->Refresh();
         std::error_code ec;
@@ -1588,6 +1650,66 @@ TEST(McpEditorTest, AssetCookWaitResolvesAndCancelsAndDomainDecouplingHolds)
     provider.Unregister(*reg);
     EXPECT_EQ(cancelCount.load(std::memory_order_acquire), 1);
     EXPECT_EQ(cancelCode, McpErrorCode::CANCELLED);
+}
+
+TEST(McpEditorTest, WorldOpenAndCreateDelegateToHostAndEnforcePieGuard)
+{
+    auto *reg = McpRegistry::Get();
+    ASSERT_NE(reg, nullptr);
+    reg->Clear();
+
+    EditorHostServiceRegistry::Get()->ClearServices();
+
+    McpEditorProvider provider;
+    ASSERT_TRUE(provider.Register(*reg));
+
+    // Unbound host callbacks return UNSUPPORTED cleanly.
+    EXPECT_EQ(CallToolSync("world_open", R"({"path":"scenes/main.usda"})").status.code, McpErrorCode::UNSUPPORTED);
+    EXPECT_EQ(CallToolSync("world_create", R"({"path":"scenes/seed42.usda"})").status.code, McpErrorCode::UNSUPPORTED);
+
+    PlaySession        play;
+    std::string        openedPath;
+    std::string        createdPath;
+    EditorHostServices services;
+    services.playSession = &play;
+    services.openWorld   = [&](std::string_view p, std::string &err) -> bool {
+        if (p == "scenes/missing.usda") {
+            err = "scene not found";
+            return false;
+        }
+        openedPath = std::string(p);
+        return true;
+    };
+    services.createWorld = [&](std::string_view p, std::string &err) -> bool {
+        if (p == "scenes/existing.usda") {
+            err = "does not overwrite";
+            return false;
+        }
+        createdPath = std::string(p);
+        return true;
+    };
+    EditorHostServiceRegistry::Get()->BindServices(services);
+
+    EXPECT_EQ(CallToolSync("world_open", R"({"path":""})").status.code, McpErrorCode::INVALID_REQUEST);
+    EXPECT_EQ(CallToolSync("world_open", R"({"path":"scenes/missing.usda"})").status.code, McpErrorCode::INVALID_REQUEST);
+    const auto openRes = CallToolSync("world_open", R"({"path":"scenes/street.usda"})");
+    ASSERT_TRUE(openRes.status.Ok()) << openRes.status.message;
+    EXPECT_EQ(openedPath, "scenes/street.usda");
+
+    EXPECT_EQ(CallToolSync("world_create", R"({"path":"scenes/existing.usda"})").status.code, McpErrorCode::INVALID_REQUEST);
+    const auto createRes = CallToolSync("world_create", R"({"path":"scenes/street_seed42.usda"})");
+    ASSERT_TRUE(createRes.status.Ok()) << createRes.status.message;
+    EXPECT_EQ(createdPath, "scenes/street_seed42.usda");
+
+    // PIE active blocks scene switching and creation with CONFLICT_STATE.
+    play.SetWorldFactory([]() -> WorldPtr { return World::CreateWorld(); });
+    ASSERT_TRUE(play.Play());
+    EXPECT_EQ(CallToolSync("world_open", R"({"path":"scenes/street.usda"})").status.code, McpErrorCode::CONFLICT_STATE);
+    EXPECT_EQ(CallToolSync("world_create", R"({"path":"scenes/street_seed99.usda"})").status.code, McpErrorCode::CONFLICT_STATE);
+    play.Stop();
+
+    provider.Unregister(*reg);
+    EditorHostServiceRegistry::Get()->ClearServices();
 }
 
 int main(int argc, char *argv[])

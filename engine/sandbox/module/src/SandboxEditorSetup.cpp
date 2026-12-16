@@ -386,11 +386,14 @@ namespace sky::editor {
             });
             return form;
         });
+        viewportManager.DestroyAll();
+        viewportManager.Create(ViewportPresets::EditorViewport("viewport"));
         shell.RegisterPanelView("viewport", [this, texture = renderer.GetSceneTextureId()]() {
             auto image           = std::make_unique<SceneViewport>(viewportController);
             image->extentChanged = [this](Vector2 extent) {
                 const uint32_t width  = static_cast<uint32_t>(std::clamp(extent.x, 1.f, 4096.f));
                 const uint32_t height = static_cast<uint32_t>(std::clamp(extent.y, 1.f, 4096.f));
+                viewportManager.SetSize("viewport", width, height);
                 viewportController->SetPickImageExtent(width, height);
                 renderer.SetSceneExtent({width, height});
             };
@@ -417,9 +420,10 @@ namespace sky::editor {
         logService.Install();
 
         EditorHostServices hostServices;
-        hostServices.playSession   = &playSession;
-        hostServices.logService    = &logService;
-        hostServices.profilerModel = &profilerModel;
+        hostServices.playSession     = &playSession;
+        hostServices.logService      = &logService;
+        hostServices.profilerModel   = &profilerModel;
+        hostServices.viewportManager = &viewportManager;
         hostServices.cameraResolver = [this](std::string_view) -> EditorCamera * {
             return viewportController ? &viewportController->camera : nullptr;
         };
@@ -434,6 +438,20 @@ namespace sky::editor {
             }
             RefreshDocumentInfo();
             return true;
+        };
+        hostServices.openWorld = [this](std::string_view path, std::string &outError) -> bool {
+            ProjectScenePath resolved;
+            if (!ResolveProjectScenePath(path, resolved, outError)) {
+                return false;
+            }
+            return OpenWorldPath(resolved.absolute, &outError);
+        };
+        hostServices.createWorld = [this](std::string_view path, std::string &outError) -> bool {
+            ProjectScenePath resolved;
+            if (!ResolveProjectScenePath(path, resolved, outError)) {
+                return false;
+            }
+            return CreateScene(resolved.absolute, {}, &outError);
         };
         hostServices.captureViewport = [this](std::string_view, uint32_t maxWidth, EditorViewportCaptureDone done) -> bool {
             if (!initialized || !done) {

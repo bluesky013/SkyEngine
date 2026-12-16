@@ -267,8 +267,12 @@ namespace sky::editor {
 
     std::vector<EditorAssetItem> EditorAssetCatalog::Gather(const std::string &type) const
     {
+        auto items = CollectItems();
+        if (type.empty()) {
+            return items;
+        }
         std::vector<EditorAssetItem> out;
-        for (auto &item : CollectItems()) {
+        for (auto &item : items) {
             if (item.type == type) {
                 out.push_back(std::move(item));
             }

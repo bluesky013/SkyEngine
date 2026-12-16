@@ -1515,9 +1515,9 @@ namespace {
             McpToolDesc desc;
             desc.name = "model_create_procedural";
             desc.description =
-                "Validate and save a declarative .skymesh procedural mesh recipe, optionally cook it, and optionally spawn/attach an actor via SceneDocument.";
+                "Validate and save a declarative .skymesh procedural mesh recipe (primitives, organic sdf_sculpt, and modifiers), optionally cook it, and optionally spawn/attach an actor via SceneDocument.";
             desc.inputSchemaJson =
-                R"({"type":"object","properties":{"path":{"type":"string","description":"Writable mount path, e.g. Project/Models/chair.skymesh"},"recipe":{"type":"object"},"recipeJson":{"type":"string"},"overwrite":{"type":"boolean","default":true},"cook":{"type":"boolean","default":true},"spawnActor":{"type":"boolean","default":false},"attachToActorUuid":{"type":"string","default":""},"actorName":{"type":"string","default":""},"parentUuid":{"type":"string","default":""},"materialUuid":{"type":"string","default":""},"translation":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"rotationEuler":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"scale":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}},"required":["path"]})";
+                R"json({"type":"object","properties":{"path":{"type":"string","description":"Writable mount path, e.g. Project/Models/chair.skymesh"},"recipe":{"type":"object"},"recipeJson":{"type":"string"},"overwrite":{"type":"boolean","default":true},"cook":{"type":"boolean","default":true},"spawnActor":{"type":"boolean","default":false},"attachToActorUuid":{"type":"string","default":""},"actorName":{"type":"string","default":""},"parentUuid":{"type":"string","default":""},"materialUuid":{"type":"string","default":""},"translation":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"rotationEuler":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3,"description":"Euler rotation in degrees (YZX order)"},"scale":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}},"required":["path"]})json";
             desc.requiredTier    = McpPermissionTier::EDITOR_SAFE;
             desc.readOnlyHint    = false;
             desc.destructiveHint = false;

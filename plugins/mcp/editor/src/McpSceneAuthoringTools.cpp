@@ -694,7 +694,17 @@ namespace {
                         return t.id == creatorId;
                     });
                     if (!known) {
-                        return McpStatus::Error(McpErrorCode::NOT_FOUND, "unknown SceneDocument creatorId: " + creatorId);
+                        std::string validList;
+                        for (size_t i = 0; i < allowed.size(); ++i) {
+                            if (i > 0) {
+                                validList += ", ";
+                            }
+                            validList += allowed[i].id;
+                        }
+                        return McpStatus::Error(McpErrorCode::NOT_FOUND,
+                                                "unknown SceneDocument creatorId: " + creatorId +
+                                                    " (valid: " + (validList.empty() ? std::string("<none>") : validList) +
+                                                    "; or omit creatorId and pass 'components')");
                     }
                 }
             }
@@ -1998,7 +2008,7 @@ namespace {
             desc.description =
                 "Execute an ordered batch of SceneDocument operations inside one atomic undoable transaction with $ref:<alias> references.";
             desc.inputSchemaJson =
-                R"({"type":"object","properties":{"label":{"type":"string","default":"MCP: scene_batch_edit"},"ops":{"type":"array","minItems":1,"maxItems":256,"items":{"type":"object","properties":{"op":{"type":"string","enum":["actor_create","actor_delete","actor_rename","actor_add_component","actor_remove_component","actor_set_parent","component_set_property"]}},"required":["op"]}}},"required":["ops"]})";
+                R"({"type":"object","properties":{"label":{"type":"string","default":"MCP: scene_batch_edit"},"ops":{"type":"array","minItems":1,"maxItems":512,"items":{"type":"object","properties":{"op":{"type":"string","enum":["actor_create","actor_delete","actor_rename","actor_add_component","actor_remove_component","actor_set_parent","component_set_property"]}},"required":["op"]}}},"required":["ops"]})";
             desc.requiredTier    = McpPermissionTier::EDITOR_SAFE;
             desc.readOnlyHint    = false;
             desc.destructiveHint = true;
@@ -2017,9 +2027,9 @@ namespace {
                     return;
                 }
                 const auto &ops = args["ops"];
-                if (ops.Empty() || ops.Size() > 256) {
+                if (ops.Empty() || ops.Size() > 512) {
                     done(McpToolResult::FromError(
-                        McpStatus::Error(McpErrorCode::INVALID_REQUEST, "'ops' must contain between 1 and 256 operations")));
+                        McpStatus::Error(McpErrorCode::INVALID_REQUEST, "'ops' must contain between 1 and 512 operations")));
                     return;
                 }
                 std::string label = "MCP: scene_batch_edit";
@@ -2083,12 +2093,19 @@ namespace {
                     }
 
                     if (opName == "actor_delete") {
-                        if (!step.HasMember("uuid") || !step["uuid"].IsString()) {
-                            failAt(idx, opName, McpStatus::Error(McpErrorCode::INVALID_REQUEST, "actor_delete requires 'uuid'"));
+                        const bool hasActorUuid = step.HasMember("actorUuid") && step["actorUuid"].IsString();
+                        const bool hasUuid      = step.HasMember("uuid") && step["uuid"].IsString();
+                        if (!hasActorUuid && !hasUuid) {
+                            failAt(idx, opName, McpStatus::Error(McpErrorCode::INVALID_REQUEST, "actor_delete requires 'actorUuid' (or 'uuid')"));
+                            return;
+                        }
+                        const std::string idStr = hasActorUuid ? step["actorUuid"].GetString() : step["uuid"].GetString();
+                        if (hasActorUuid && hasUuid && idStr != step["uuid"].GetString()) {
+                            failAt(idx, opName, McpStatus::Error(McpErrorCode::INVALID_REQUEST, "'actorUuid' and 'uuid' must match"));
                             return;
                         }
                         Uuid       targetId;
-                        const auto idSt = ResolveActorUuidOrRef(step["uuid"].GetString(), aliases, targetId);
+                        const auto idSt = ResolveActorUuidOrRef(idStr, aliases, targetId);
                         if (!idSt) {
                             failAt(idx, opName, idSt);
                             return;
@@ -2099,6 +2116,7 @@ namespace {
                         }
                         JsonValue res(rapidjson::kObjectType);
                         AddStr(res, "op", opName, alloc);
+                        AddStr(res, "actorUuid", targetId.ToString(), alloc);
                         AddStr(res, "uuid", targetId.ToString(), alloc);
                         resultsArr.PushBack(res, alloc);
                         continue;

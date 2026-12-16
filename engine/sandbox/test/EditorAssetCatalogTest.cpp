@@ -261,6 +261,7 @@ TEST(EditorAssetCatalog, VpathTreeFromRegisteredSources)
     EXPECT_TRUE(catalog->Find(id, byId));
     EXPECT_EQ(byId.path, "Project/a.txt");
     EXPECT_EQ(catalog->Gather("Text").size(), 2u);
+    EXPECT_EQ(catalog->Gather("").size(), 2u);
 
     manager->UnRegisterBuilder(builder);
     db->Reset();

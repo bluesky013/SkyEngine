@@ -8,6 +8,7 @@
 #include "McpJsonReflection.h"
 
 #include <core/logger/Logger.h>
+#include <core/math/MathUtil.h>
 #include <core/util/Uuid.h>
 #include <editor/core/EditorCore.h>
 #include <editor/core/asset/AssetCookService.h>
@@ -31,6 +32,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -98,6 +100,59 @@ namespace {
         default:
             return "Unknown";
         }
+    }
+
+    void NotifySceneSwitched()
+    {
+        if (auto *r = McpRegistry::Get(); r != nullptr) {
+            r->NotifyResourceUpdated("sky://editor/state");
+            r->NotifyResourceUpdated("sky://world/hierarchy");
+            r->NotifyResourceUpdated("sky://scene/layers");
+        }
+    }
+
+    void HandleWorldLifecycleTool(const McpToolInvocation &inv,
+                                  McpContinuation          done,
+                                  const char              *toolName,
+                                  const char              *actionVerb,
+                                  const char              *resultField,
+                                  const std::function<bool(std::string_view, std::string &)> &callback,
+                                  const editor::EditorHostServices                           &services)
+    {
+        if (detail::IsPieActive(services)) {
+            done(McpToolResult::FromError(McpStatus::Error(
+                McpErrorCode::CONFLICT_STATE, std::string("cannot ") + actionVerb + " scenes while Play-In-Editor is active")));
+            return;
+        }
+        if (!callback) {
+            done(McpToolResult::FromError(McpStatus::Error(
+                McpErrorCode::UNSUPPORTED, std::string("world ") + actionVerb + " callback is not bound by host")));
+            return;
+        }
+        rapidjson::Document args;
+        if (!ParseObjectArgs(inv.argumentsJson, args) || !args.HasMember("path") || !args["path"].IsString() ||
+            args["path"].GetStringLength() == 0) {
+            done(McpToolResult::FromError(
+                McpStatus::Error(McpErrorCode::INVALID_REQUEST, "expected non-empty string argument 'path'")));
+            return;
+        }
+        const std::string reqPath = args["path"].GetString();
+        std::string       err;
+        if (!callback(reqPath, err)) {
+            done(McpToolResult::FromError(McpStatus::Error(
+                McpErrorCode::INVALID_REQUEST, err.empty() ? std::string("failed to ") + actionVerb + " scene" : err)));
+            return;
+        }
+        LOG_I(AUDIT_TAG, "tool=%s path=%s", toolName, reqPath.c_str());
+        NotifySceneSwitched();
+        rapidjson::Document doc(rapidjson::kObjectType);
+        auto               &alloc = doc.GetAllocator();
+        doc.AddMember(rapidjson::StringRef(resultField), true, alloc);
+        AddStr(doc, "path", reqPath, alloc);
+        if (auto *sceneDoc = services.getSceneDocument ? services.getSceneDocument() : nullptr; sceneDoc != nullptr) {
+            AddStr(doc, "activeEditLayer", sceneDoc->GetActiveEditLayer(), alloc);
+        }
+        done(McpToolResult::OkJson(ToJson(doc)));
     }
 
     std::string_view CookStateToString(editor::AssetCookState state)
@@ -392,7 +447,7 @@ namespace {
             desc.name        = "actor_create";
             desc.description = "Create an actor through SceneDocument (or direct world) inside an undoable CommandService transaction.";
             desc.inputSchemaJson =
-                R"({"type":"object","properties":{"name":{"type":"string","default":"Actor"},"creatorId":{"type":"string","default":""},"parentUuid":{"type":["string","null"],"default":""},"translation":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"rotationEuler":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"scale":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"components":{"type":"array","items":{"type":"string"}}}})";
+                R"json({"type":"object","properties":{"name":{"type":"string","default":"Actor"},"creatorId":{"type":"string","default":""},"parentUuid":{"type":["string","null"],"default":""},"translation":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"rotationEuler":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3,"description":"Euler rotation in degrees (YZX order)"},"scale":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"components":{"type":"array","items":{"type":"string"}}}})json";
             desc.requiredTier    = McpPermissionTier::EDITOR_SAFE;
             desc.readOnlyHint    = false;
             desc.destructiveHint = false;
@@ -471,7 +526,7 @@ namespace {
             desc.name        = "actor_delete";
             desc.description = "Delete an actor (or subtree) through SceneDocument (or direct world) inside an undoable CommandService transaction.";
             desc.inputSchemaJson =
-                R"({"type":"object","properties":{"uuid":{"type":"string"}},"required":["uuid"]})";
+                R"({"type":"object","properties":{"actorUuid":{"type":"string","description":"Actor UUID to delete"},"uuid":{"type":"string","description":"Backward-compatible alias for actorUuid"}}})";
             desc.requiredTier    = McpPermissionTier::EDITOR_SAFE;
             desc.readOnlyHint    = false;
             desc.destructiveHint = true;
@@ -484,12 +539,25 @@ namespace {
                     return;
                 }
                 rapidjson::Document args;
-                if (!ParseObjectArgs(inv.argumentsJson, args) || !args.HasMember("uuid") || !args["uuid"].IsString()) {
+                if (!ParseObjectArgs(inv.argumentsJson, args)) {
                     done(McpToolResult::FromError(
-                        McpStatus::Error(McpErrorCode::INVALID_REQUEST, "expected string argument 'uuid'")));
+                        McpStatus::Error(McpErrorCode::INVALID_REQUEST, "invalid JSON arguments")));
                     return;
                 }
-                const Uuid id = Uuid::CreateFromString(args["uuid"].GetString());
+                const bool hasActorUuid = args.HasMember("actorUuid") && args["actorUuid"].IsString();
+                const bool hasUuid      = args.HasMember("uuid") && args["uuid"].IsString();
+                if (!hasActorUuid && !hasUuid) {
+                    done(McpToolResult::FromError(
+                        McpStatus::Error(McpErrorCode::INVALID_REQUEST, "expected string argument 'actorUuid' (or 'uuid')")));
+                    return;
+                }
+                const std::string idStr = hasActorUuid ? args["actorUuid"].GetString() : args["uuid"].GetString();
+                if (hasActorUuid && hasUuid && idStr != args["uuid"].GetString()) {
+                    done(McpToolResult::FromError(
+                        McpStatus::Error(McpErrorCode::INVALID_REQUEST, "'actorUuid' and 'uuid' must match when both are provided")));
+                    return;
+                }
+                const Uuid id = Uuid::CreateFromString(idStr);
                 if (!static_cast<bool>(id)) {
                     done(McpToolResult::FromError(McpStatus::Error(McpErrorCode::INVALID_REQUEST, "invalid actor uuid")));
                     return;
@@ -785,6 +853,42 @@ namespace {
             }) && ok;
         }
 
+        // Tool: world_open (Tier 1)
+        {
+            McpToolDesc desc;
+            desc.name        = "world_open";
+            desc.description = "Open an existing scene document inside the active project's assets directory (e.g. scenes/street.usda).";
+            desc.inputSchemaJson =
+                R"({"type":"object","properties":{"path":{"type":"string","description":"Project-relative scene path under assets/, e.g. scenes/street.usda or Project/scenes/street.usda"}},"required":["path"]})";
+            desc.requiredTier    = McpPermissionTier::EDITOR_SAFE;
+            desc.readOnlyHint    = false;
+            desc.destructiveHint = false;
+            desc.idempotentHint  = true;
+
+            ok = reg.RegisterTool(owner, std::move(desc), [](const McpToolInvocation &inv, McpContinuation done) {
+                const auto services = editor::EditorHostServiceRegistry::Get()->GetServices();
+                HandleWorldLifecycleTool(inv, std::move(done), "world_open", "open", "opened", services.openWorld, services);
+            }) && ok;
+        }
+
+        // Tool: world_create (Tier 1)
+        {
+            McpToolDesc desc;
+            desc.name        = "world_create";
+            desc.description = "Create and activate a new empty scene document inside the active project's assets directory (does not overwrite existing files).";
+            desc.inputSchemaJson =
+                R"({"type":"object","properties":{"path":{"type":"string","description":"Destination scene path under assets/, e.g. scenes/street_seed42.usda or Project/scenes/street_seed42.usda"}},"required":["path"]})";
+            desc.requiredTier    = McpPermissionTier::EDITOR_SAFE;
+            desc.readOnlyHint    = false;
+            desc.destructiveHint = false;
+            desc.idempotentHint  = false;
+
+            ok = reg.RegisterTool(owner, std::move(desc), [](const McpToolInvocation &inv, McpContinuation done) {
+                const auto services = editor::EditorHostServiceRegistry::Get()->GetServices();
+                HandleWorldLifecycleTool(inv, std::move(done), "world_create", "create", "created", services.createWorld, services);
+            }) && ok;
+        }
+
         // Tool: asset_search (Tier 0)
         {
             McpToolDesc desc;
@@ -828,7 +932,7 @@ namespace {
                     return;
                 }
 
-                const auto          items = catalog->Gather(typeFilter);
+                const auto items = catalog->Gather(typeFilter);
                 rapidjson::Document doc(rapidjson::kObjectType);
                 auto               &alloc = doc.GetAllocator();
                 JsonValue           arr(rapidjson::kArrayType);
@@ -863,14 +967,14 @@ namespace {
             }) && ok;
         }
 
-        // Tool: asset_cook (Tier 2, optionally async when wait: true)
+        // Tool: asset_cook (Tier 1 for single-asset uuid/wait; Tier 2 for full-project all:true)
         {
             McpToolDesc desc;
             desc.name        = "asset_cook";
-            desc.description = "Enqueue an asset cook request (or cook-all) through AssetCookService, optionally awaiting Ready/Failed without blocking.";
+            desc.description = "Enqueue a single-asset cook (Tier 1 EDITOR_SAFE, supports async wait:true) or full-project cook-all (Tier 2 ASSET_AND_CONSOLE).";
             desc.inputSchemaJson =
                 R"({"type":"object","properties":{"uuid":{"type":"string","default":""},"all":{"type":"boolean","default":false},"wait":{"type":"boolean","default":false}}})";
-            desc.requiredTier    = McpPermissionTier::ASSET_AND_CONSOLE;
+            desc.requiredTier    = McpPermissionTier::EDITOR_SAFE;
             desc.readOnlyHint    = false;
             desc.destructiveHint = false;
             desc.idempotentHint  = true;
@@ -895,6 +999,12 @@ namespace {
                 rapidjson::Document doc(rapidjson::kObjectType);
                 auto               &alloc = doc.GetAllocator();
                 if (cookAll) {
+                    if (static_cast<uint8_t>(inv.activeTier) < static_cast<uint8_t>(McpPermissionTier::ASSET_AND_CONSOLE)) {
+                        done(McpToolResult::FromError(McpStatus::Error(
+                            McpErrorCode::FORBIDDEN_TIER,
+                            "asset_cook with 'all': true requires tier ASSET_AND_CONSOLE")));
+                        return;
+                    }
                     if (wait) {
                         done(McpToolResult::FromError(
                             McpStatus::Error(McpErrorCode::INVALID_REQUEST, "'wait': true is only supported for single-asset 'uuid' cook")));
@@ -1334,9 +1444,9 @@ namespace {
         {
             McpToolDesc desc;
             desc.name        = "viewport_set_camera";
-            desc.description = "Update EditorCamera position, pivot, orientation, FOV, or focus point for a viewport.";
+            desc.description = "Update EditorCamera position, pivot, orientation (radians), FOV (radians or degrees), or focus point for a viewport.";
             desc.inputSchemaJson =
-                R"({"type":"object","properties":{"viewportId":{"type":"string","default":"viewport"},"position":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"focusTarget":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"yaw":{"type":"number"},"pitch":{"type":"number"},"orbitDistance":{"type":"number"},"verticalFov":{"type":"number"}}})";
+                R"json({"type":"object","properties":{"viewportId":{"type":"string","default":"viewport"},"position":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"focusTarget":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"yaw":{"type":"number","description":"Camera yaw in radians"},"pitch":{"type":"number","description":"Camera pitch in radians, clamped to (-pi/2, pi/2)"},"orbitDistance":{"type":"number","description":"Positive orbit distance from focusTarget"},"verticalFov":{"type":"number","description":"Vertical FOV in radians, must be in (0, pi)"},"verticalFovDeg":{"type":"number","description":"Vertical FOV in degrees, must be in (0, 180)"}}})json";
             desc.requiredTier    = McpPermissionTier::EDITOR_SAFE;
             desc.readOnlyHint    = false;
             desc.destructiveHint = false;
@@ -1366,33 +1476,139 @@ namespace {
                     return;
                 }
 
-                if (args.HasMember("position") && args["position"].IsArray() && args["position"].Size() == 3) {
-                    const auto &p = args["position"];
-                    if (p[0].IsNumber() && p[1].IsNumber() && p[2].IsNumber()) {
-                        camera->position = Vector3(static_cast<float>(p[0].GetDouble()),
-                                                   static_cast<float>(p[1].GetDouble()),
-                                                   static_cast<float>(p[2].GetDouble()));
+                bool    hasPosition      = false;
+                bool    hasFocusTarget   = false;
+                bool    hasYaw           = false;
+                bool    hasPitch         = false;
+                bool    hasOrbitDistance = false;
+                bool    hasVerticalFov   = false;
+                Vector3 reqPosition      = camera->position;
+                Vector3 reqFocusTarget   = camera->pivot;
+                float   reqYaw           = camera->yaw;
+                float   reqPitch         = camera->pitch;
+                float   reqOrbitDistance = camera->orbitDistance;
+                float   reqVerticalFov   = camera->verticalFov;
+
+                auto ParseFiniteVec3 = [](const JsonValue &val, Vector3 &out) -> bool {
+                    if (!val.IsArray() || val.Size() != 3 || !val[0].IsNumber() || !val[1].IsNumber() || !val[2].IsNumber()) {
+                        return false;
+                    }
+                    const float x = static_cast<float>(val[0].GetDouble());
+                    const float y = static_cast<float>(val[1].GetDouble());
+                    const float z = static_cast<float>(val[2].GetDouble());
+                    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+                        return false;
+                    }
+                    out = Vector3(x, y, z);
+                    return true;
+                };
+
+                if (args.HasMember("position")) {
+                    if (!ParseFiniteVec3(args["position"], reqPosition)) {
+                        done(McpToolResult::FromError(
+                            McpStatus::Error(McpErrorCode::INVALID_REQUEST, "'position' must be a finite 3-number array")));
+                        return;
+                    }
+                    hasPosition = true;
+                }
+                if (args.HasMember("focusTarget")) {
+                    if (!ParseFiniteVec3(args["focusTarget"], reqFocusTarget)) {
+                        done(McpToolResult::FromError(
+                            McpStatus::Error(McpErrorCode::INVALID_REQUEST, "'focusTarget' must be a finite 3-number array")));
+                        return;
+                    }
+                    hasFocusTarget = true;
+                }
+                if (args.HasMember("yaw")) {
+                    if (!args["yaw"].IsNumber() || !std::isfinite(args["yaw"].GetDouble())) {
+                        done(McpToolResult::FromError(
+                            McpStatus::Error(McpErrorCode::INVALID_REQUEST, "'yaw' must be a finite number (radians)")));
+                        return;
+                    }
+                    reqYaw = static_cast<float>(args["yaw"].GetDouble());
+                    hasYaw = true;
+                }
+                if (args.HasMember("pitch")) {
+                    if (!args["pitch"].IsNumber() || !std::isfinite(args["pitch"].GetDouble())) {
+                        done(McpToolResult::FromError(
+                            McpStatus::Error(McpErrorCode::INVALID_REQUEST, "'pitch' must be a finite number (radians)")));
+                        return;
+                    }
+                    reqPitch = static_cast<float>(args["pitch"].GetDouble());
+                    hasPitch = true;
+                }
+                if (args.HasMember("orbitDistance")) {
+                    if (!args["orbitDistance"].IsNumber() || !std::isfinite(args["orbitDistance"].GetDouble()) ||
+                        args["orbitDistance"].GetDouble() <= 0.0) {
+                        done(McpToolResult::FromError(
+                            McpStatus::Error(McpErrorCode::INVALID_REQUEST, "'orbitDistance' must be a positive finite number")));
+                        return;
+                    }
+                    reqOrbitDistance = static_cast<float>(args["orbitDistance"].GetDouble());
+                    hasOrbitDistance = true;
+                }
+                if (args.HasMember("verticalFov") && args.HasMember("verticalFovDeg")) {
+                    done(McpToolResult::FromError(
+                        McpStatus::Error(McpErrorCode::INVALID_REQUEST, "specify either 'verticalFov' (radians) or 'verticalFovDeg' (degrees), not both")));
+                    return;
+                }
+                if (args.HasMember("verticalFov")) {
+                    if (!args["verticalFov"].IsNumber() || !std::isfinite(args["verticalFov"].GetDouble())) {
+                        done(McpToolResult::FromError(
+                            McpStatus::Error(McpErrorCode::INVALID_REQUEST, "'verticalFov' must be a finite number in radians")));
+                        return;
+                    }
+                    const double fov = args["verticalFov"].GetDouble();
+                    if (fov <= 0.0 || fov >= static_cast<double>(PI)) {
+                        done(McpToolResult::FromError(McpStatus::Error(
+                            McpErrorCode::INVALID_REQUEST,
+                            "'verticalFov' must be in radians within (0, pi); use 'verticalFovDeg' for degrees")));
+                        return;
+                    }
+                    reqVerticalFov = static_cast<float>(fov);
+                    hasVerticalFov = true;
+                }
+                if (args.HasMember("verticalFovDeg")) {
+                    if (!args["verticalFovDeg"].IsNumber() || !std::isfinite(args["verticalFovDeg"].GetDouble())) {
+                        done(McpToolResult::FromError(
+                            McpStatus::Error(McpErrorCode::INVALID_REQUEST, "'verticalFovDeg' must be a finite number in degrees")));
+                        return;
+                    }
+                    const double deg = args["verticalFovDeg"].GetDouble();
+                    if (deg <= 0.0 || deg >= 180.0) {
+                        done(McpToolResult::FromError(
+                            McpStatus::Error(McpErrorCode::INVALID_REQUEST, "'verticalFovDeg' must be within (0, 180) degrees")));
+                        return;
+                    }
+                    reqVerticalFov = static_cast<float>(deg * (static_cast<double>(PI) / 180.0));
+                    hasVerticalFov = true;
+                }
+
+                if (hasPosition && hasFocusTarget && !hasYaw && !hasPitch) {
+                    camera->LookAt(reqPosition, reqFocusTarget);
+                    if (hasOrbitDistance) {
+                        camera->orbitDistance = reqOrbitDistance;
+                        camera->Focus(reqFocusTarget);
+                    }
+                } else {
+                    if (hasPosition) {
+                        camera->position = reqPosition;
+                    }
+                    if (hasYaw) {
+                        camera->yaw = reqYaw;
+                    }
+                    if (hasPitch) {
+                        camera->SetPitch(reqPitch);
+                    }
+                    if (hasOrbitDistance) {
+                        camera->orbitDistance = reqOrbitDistance;
+                    }
+                    if (hasFocusTarget) {
+                        camera->Focus(reqFocusTarget);
                     }
                 }
-                if (args.HasMember("yaw") && args["yaw"].IsNumber()) {
-                    camera->yaw = static_cast<float>(args["yaw"].GetDouble());
-                }
-                if (args.HasMember("pitch") && args["pitch"].IsNumber()) {
-                    camera->pitch = static_cast<float>(args["pitch"].GetDouble());
-                }
-                if (args.HasMember("orbitDistance") && args["orbitDistance"].IsNumber()) {
-                    camera->orbitDistance = static_cast<float>(args["orbitDistance"].GetDouble());
-                }
-                if (args.HasMember("verticalFov") && args["verticalFov"].IsNumber()) {
-                    camera->verticalFov = static_cast<float>(args["verticalFov"].GetDouble());
-                }
-                if (args.HasMember("focusTarget") && args["focusTarget"].IsArray() && args["focusTarget"].Size() == 3) {
-                    const auto &f = args["focusTarget"];
-                    if (f[0].IsNumber() && f[1].IsNumber() && f[2].IsNumber()) {
-                        camera->Focus(Vector3(static_cast<float>(f[0].GetDouble()),
-                                              static_cast<float>(f[1].GetDouble()),
-                                              static_cast<float>(f[2].GetDouble())));
-                    }
+                if (hasVerticalFov) {
+                    camera->verticalFov = reqVerticalFov;
                 }
 
                 LOG_I(AUDIT_TAG, "tool=viewport_set_camera viewport=%s", viewportId.c_str());
@@ -1408,6 +1624,7 @@ namespace {
                 doc.AddMember("yaw", static_cast<double>(camera->yaw), alloc);
                 doc.AddMember("pitch", static_cast<double>(camera->pitch), alloc);
                 doc.AddMember("orbitDistance", static_cast<double>(camera->orbitDistance), alloc);
+                doc.AddMember("verticalFov", static_cast<double>(camera->verticalFov), alloc);
                 done(McpToolResult::OkJson(ToJson(doc)));
             }) && ok;
         }

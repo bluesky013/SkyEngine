@@ -23,8 +23,8 @@ The editor MCP provider (`plugins/mcp/editor`) SHALL route scene reads, mutation
 - **WHEN** `actor_set_parent` attempts to parent an actor under itself or one of its descendants
 - **THEN** the tool returns `McpErrorCode::INVALID_REQUEST` without mutating the hierarchy
 
-### Requirement: MCP Non-Blocking Async Cook Wait
-`asset_cook` SHALL support an optional `wait: true` parameter for single-asset cooks that completes asynchronously when `EditorAssetCatalog` reports `Ready` or `Failed` and cancels cleanly with `McpErrorCode::CANCELLED` upon provider teardown.
+### Requirement: MCP Non-Blocking Async Cook Wait & Scene Lifecycle Tools
+`asset_cook` SHALL allow single-asset cooks with optional `wait: true` at `EDITOR_SAFE` tier (keeping `all: true` gated at `ASSET_AND_CONSOLE`), completing asynchronously when `EditorAssetCatalog` reports `Ready` or `Failed` and cancelling cleanly with `McpErrorCode::CANCELLED` upon provider teardown. `world_open` and `world_create` SHALL open or create project-scoped scene documents via `EditorHostServices` while rejecting requests during Play-In-Editor.
 
 ### Requirement: Aurora-Owned Procedural Model, Typed Material, and Import MCP Tools
 Aurora's editor extension (`engine/aurora/editor/mcp` -> `Aurora.Editor.Mcp.Static`, registered symmetrically by `AuroraEditorModule` into `McpRegistry`) SHALL expose `material_inspect`, `material_create_instance`, `model_create_procedural`, `model_edit_procedural`, and `model_import`, gated through `AssetMutationService` writable-mount checks.

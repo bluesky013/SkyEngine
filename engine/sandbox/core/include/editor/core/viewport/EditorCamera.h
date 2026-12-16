@@ -25,6 +25,8 @@ namespace sky::editor {
     };
 
     struct EditorCamera {
+        static constexpr float kMaxPitch = 1.553343f; // ~89 deg; avoids polar gimbal lock
+
         Vector3 position{0, 0, 5};
         Vector3 pivot{0, 0, 0};
         float   yaw = 0, pitch = 0, orbitDistance = 5;
@@ -43,6 +45,8 @@ namespace sky::editor {
         void    Dolly(float distance);
         void    Fly(Vector3 input, float seconds, float speed);
         void    Focus(const Vector3 &target);
+        void    SetPitch(float radians);
+        void    LookAt(const Vector3 &eye, const Vector3 &target);
     };
 
     EditorCamera MakeAssetPreviewCamera();
