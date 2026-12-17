@@ -34,17 +34,22 @@ namespace sky::particle {
         ParticleCurve        curve;
         ParticleGradient     gradient;
         uint32_t             randomMask = 0;
-        std::array<float, 3> randomMaximum{};
+        std::array<float, 4> randomMaximum{};
         Vector3              position{};
         Vector3              velocity{};
+        Vector3              positionSpread{};
+        Vector3              velocitySpread{};
+        ParticleRange        radialRadius{};
+        ParticleRange        radialSpeed{};
     };
 
     struct ParticleCompiledRenderer {
-        ParticleRendererType type  = ParticleRendererType::SPRITE;
-        ParticleBlendMode    blend = ParticleBlendMode::ALPHA;
-        bool                 lit   = false;
-        bool                 soft  = false;
+        ParticleRendererType type            = ParticleRendererType::SPRITE;
+        ParticleBlendMode    blend           = ParticleBlendMode::ALPHA;
+        bool                 lit             = false;
+        bool                 soft            = false;
         Uuid                 texture;
+        float                velocityStretch = 0.f;
     };
 
     inline uint32_t RendererVariantKey(const ParticleCompiledRenderer &renderer) noexcept

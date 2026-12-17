@@ -123,6 +123,11 @@ namespace sky::editor {
         {
             editorCamera = std::move(camera);
         }
+        // Used in PIE only when the scene contains no active CameraComponent.
+        void SetFallbackCamera(std::optional<EditorCamera> camera)
+        {
+            fallbackCamera = std::move(camera);
+        }
 
         std::shared_ptr<IViewportPicker> GetViewportPicker() const
         {
@@ -228,6 +233,7 @@ namespace sky::editor {
         std::vector<Uuid>                                  selectedActors;
         ViewportSelectionStyle                             selectionStyle;
         std::optional<EditorCamera>                        editorCamera;
+        std::optional<EditorCamera>                        fallbackCamera;
         std::shared_ptr<CpuViewportPicker>                 viewportPicker = std::make_shared<CpuViewportPicker>();
         ViewportPickContext                                pickContext;
         std::function<void(const aurora::RendererEvent &)> rendererEventObserver;

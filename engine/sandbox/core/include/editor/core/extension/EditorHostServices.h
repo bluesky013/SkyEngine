@@ -26,6 +26,8 @@ namespace sky::editor {
         std::function<void(bool ok, std::string pngBase64OrError, uint32_t width, uint32_t height)>;
     using EditorViewportCaptureFn =
         std::function<bool(std::string_view viewportId, uint32_t maxWidth, EditorViewportCaptureDone done)>;
+    using EditorPlayStepDone      = std::function<void(bool ok, std::string error)>;
+    using EditorPlayStepFn        = std::function<bool(float seconds, float fixedDt, EditorPlayStepDone done)>;
     using EditorCameraResolverFn  = std::function<EditorCamera *(std::string_view viewportId)>;
     using EditorWorldSaveFn       = std::function<bool(std::string &outError)>;
     using EditorWorldOpenFn       = std::function<bool(std::string_view path, std::string &outError)>;
@@ -45,6 +47,7 @@ namespace sky::editor {
         EditorWorldOpenFn       openWorld;
         EditorWorldCreateFn     createWorld;
         EditorViewportCaptureFn captureViewport;
+        EditorPlayStepFn        stepPlaySession;
         EditorSceneDocumentFn   getSceneDocument;
         EditorBeforeSceneEditFn beforeSceneEdit;
         EditorAfterSceneEditFn  afterSceneEdit;

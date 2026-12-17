@@ -35,6 +35,11 @@ namespace sky::editor {
             this->factory = std::move(factory);
         }
 
+        static constexpr float    kMaxStepSeconds    = 10.0f;
+        static constexpr float    kMinStepFixedDt    = 1.0f / 240.0f;
+        static constexpr float    kMaxStepFixedDt    = 0.25f;
+        static constexpr uint32_t kMaxStepIterations = 600u;
+
         // Starts (or resumes) play. Returns false when the session cannot start
         // (no source world).
         bool Play();
@@ -42,6 +47,9 @@ namespace sky::editor {
         bool Pause();
         // Ends the session and discards the runtime world.
         bool Stop();
+        // Deterministically advances the runtime world by `seconds` in fixed `fixedDt`
+        // sub-steps (starting play from Editing if needed) and leaves it Paused.
+        bool Step(float seconds, float fixedDt = 1.0f / 60.0f);
 
         // Advances the runtime world while Playing.
         void Tick(float delta);

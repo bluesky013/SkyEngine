@@ -17,6 +17,7 @@ namespace sky::particle {
         Vector3 position{};
         float   size     = 1.f;
         float   rotation = 0.f;
+        Vector3 stretch{};
         Color   color{1.f, 1.f, 1.f, 1.f};
         float   subU      = 0.f;
         float   subV      = 0.f;

@@ -178,7 +178,9 @@ namespace {
 } // namespace
 
     McpEditorProvider::McpEditorProvider()
-        : captureState(std::make_shared<CaptureRegistry>()), cookState(std::make_shared<CookRegistry>())
+        : captureState(std::make_shared<CaptureRegistry>()),
+          cookState(std::make_shared<CookRegistry>()),
+          playStepState(std::make_shared<PlayStepRegistry>())
     {
     }
 
@@ -186,6 +188,7 @@ namespace {
     {
         CancelPendingCaptures();
         CancelPendingCooks();
+        CancelPendingPlaySteps();
     }
 
     std::string_view McpEditorProvider::GetProviderId() const
@@ -235,6 +238,28 @@ namespace {
             if (catalog != nullptr && entry->observerId != 0) {
                 catalog->RemoveObserver(entry->observerId);
             }
+            if (!entry->completed.exchange(true, std::memory_order_acq_rel) && entry->done) {
+                entry->done(McpToolResult::FromError(cancelled));
+            }
+        }
+    }
+
+    void McpEditorProvider::CancelPendingPlaySteps()
+    {
+        if (playStepState == nullptr) {
+            return;
+        }
+        std::vector<std::shared_ptr<PendingPlayStep>> snapshot;
+        {
+            std::lock_guard<std::mutex> lock(playStepState->mutex);
+            snapshot.reserve(playStepState->pending.size());
+            for (const auto &kv : playStepState->pending) {
+                snapshot.push_back(kv.second);
+            }
+            playStepState->pending.clear();
+        }
+        const auto cancelled = McpStatus::Error(McpErrorCode::CANCELLED, "PIE step cancelled on teardown");
+        for (const auto &entry : snapshot) {
             if (!entry->completed.exchange(true, std::memory_order_acq_rel) && entry->done) {
                 entry->done(McpToolResult::FromError(cancelled));
             }
@@ -1380,19 +1405,20 @@ namespace {
             }) && ok;
         }
 
-        // Tool: pie_control (Tier 1)
+        // Tool: pie_control (Tier 1; async when stepping with host frame-paced stepPlaySession)
         {
             McpToolDesc desc;
             desc.name        = "pie_control";
-            desc.description = "Control Play-In-Editor session state (play, pause, stop, status).";
+            desc.description = "Control Play-In-Editor session state (play, pause, stop, step, status). 'step' advances deterministically by 'seconds' and pauses for viewport inspection.";
             desc.inputSchemaJson =
-                R"({"type":"object","properties":{"action":{"type":"string","enum":["play","pause","stop","status"]}},"required":["action"]})";
+                R"({"type":"object","properties":{"action":{"type":"string","enum":["play","pause","stop","step","status"]},"seconds":{"type":"number","minimum":0.004,"maximum":10.0,"default":1.0},"fixedDt":{"type":"number","minimum":0.0041667,"maximum":0.25,"default":0.0166667}},"required":["action"]})";
             desc.requiredTier    = McpPermissionTier::EDITOR_SAFE;
             desc.readOnlyHint    = false;
             desc.destructiveHint = false;
             desc.idempotentHint  = false;
+            desc.isAsync         = true;
 
-            ok = reg.RegisterTool(owner, std::move(desc), [](const McpToolInvocation &inv, McpContinuation done) {
+            ok = reg.RegisterTool(owner, std::move(desc), [stepWeak = std::weak_ptr<PlayStepRegistry>(playStepState)](const McpToolInvocation &inv, McpContinuation done) {
                 const auto services = editor::EditorHostServiceRegistry::Get()->GetServices();
                 if (services.playSession == nullptr) {
                     done(McpToolResult::FromError(
@@ -1408,7 +1434,99 @@ namespace {
                 }
 
                 const std::string_view action(args["action"].GetString(), args["action"].GetStringLength());
-                bool                   actionOk = true;
+                if (action == "step") {
+                    float seconds = 1.0f;
+                    float fixedDt = 1.0f / 60.0f;
+                    if (args.HasMember("seconds")) {
+                        if (!args["seconds"].IsNumber() || !std::isfinite(args["seconds"].GetDouble())) {
+                            done(McpToolResult::FromError(
+                                McpStatus::Error(McpErrorCode::INVALID_REQUEST, "'seconds' must be a finite number")));
+                            return;
+                        }
+                        seconds = static_cast<float>(args["seconds"].GetDouble());
+                    }
+                    if (args.HasMember("fixedDt")) {
+                        if (!args["fixedDt"].IsNumber() || !std::isfinite(args["fixedDt"].GetDouble())) {
+                            done(McpToolResult::FromError(
+                                McpStatus::Error(McpErrorCode::INVALID_REQUEST, "'fixedDt' must be a finite number")));
+                            return;
+                        }
+                        fixedDt = static_cast<float>(args["fixedDt"].GetDouble());
+                    }
+                    if (seconds <= 0.0f || seconds > editor::PlaySession::kMaxStepSeconds ||
+                        fixedDt < editor::PlaySession::kMinStepFixedDt || fixedDt > editor::PlaySession::kMaxStepFixedDt ||
+                        seconds > fixedDt * static_cast<float>(editor::PlaySession::kMaxStepIterations) + 1e-4f) {
+                        done(McpToolResult::FromError(McpStatus::Error(
+                            McpErrorCode::INVALID_REQUEST,
+                            "'seconds' must be in (0, 10], 'fixedDt' in [1/240, 0.25], and total steps <= 600")));
+                        return;
+                    }
+                    auto makeStepReply = [](editor::PlaySession *session) {
+                        LOG_I(AUDIT_TAG, "tool=pie_control action=step state=%.*s time=%.3f",
+                              static_cast<int>(PlayStateToString(session->GetState()).size()),
+                              PlayStateToString(session->GetState()).data(),
+                              static_cast<double>(session->GetTime()));
+                        if (auto *r = McpRegistry::Get(); r != nullptr) {
+                            r->NotifyResourceUpdated("sky://editor/state");
+                        }
+                        rapidjson::Document doc(rapidjson::kObjectType);
+                        auto               &alloc = doc.GetAllocator();
+                        AddStr(doc, "state", PlayStateToString(session->GetState()), alloc);
+                        doc.AddMember("time", static_cast<double>(session->GetTime()), alloc);
+                        return McpToolResult::OkJson(ToJson(doc));
+                    };
+                    if (services.stepPlaySession) {
+                        const auto state = stepWeak.lock();
+                        if (state == nullptr) {
+                            done(McpToolResult::FromError(
+                                McpStatus::Error(McpErrorCode::CANCELLED, "editor MCP provider is shutting down")));
+                            return;
+                        }
+                        auto entry   = std::make_shared<PendingPlayStep>();
+                        entry->token = state->nextToken.fetch_add(1, std::memory_order_acq_rel);
+                        entry->done  = std::move(done);
+                        {
+                            std::lock_guard<std::mutex> lock(state->mutex);
+                            state->pending.emplace(entry->token, entry);
+                        }
+                        auto *sessionPtr = services.playSession;
+                        auto  onStepDone = [stepWeak, entry, sessionPtr, makeStepReply](bool stepOk, std::string err) {
+                            if (entry->completed.exchange(true, std::memory_order_acq_rel)) {
+                                return;
+                            }
+                            if (const auto locked = stepWeak.lock(); locked != nullptr) {
+                                std::lock_guard<std::mutex> lock(locked->mutex);
+                                locked->pending.erase(entry->token);
+                            }
+                            if (!stepOk) {
+                                entry->done(McpToolResult::FromError(McpStatus::Error(
+                                    McpErrorCode::CONFLICT_STATE, err.empty() ? "PIE step failed" : err)));
+                                return;
+                            }
+                            entry->done(makeStepReply(sessionPtr));
+                        };
+                        if (!services.stepPlaySession(seconds, fixedDt, std::move(onStepDone))) {
+                            if (!entry->completed.exchange(true, std::memory_order_acq_rel)) {
+                                {
+                                    std::lock_guard<std::mutex> lock(state->mutex);
+                                    state->pending.erase(entry->token);
+                                }
+                                entry->done(McpToolResult::FromError(McpStatus::Error(
+                                    McpErrorCode::CONFLICT_STATE, "PIE step rejected (another step in progress or no world)")));
+                            }
+                        }
+                        return;
+                    }
+                    if (!services.playSession->Step(seconds, fixedDt)) {
+                        done(McpToolResult::FromError(
+                            McpStatus::Error(McpErrorCode::CONFLICT_STATE, "PIE transition rejected: step")));
+                        return;
+                    }
+                    done(makeStepReply(services.playSession));
+                    return;
+                }
+
+                bool actionOk = true;
                 if (action == "play") {
                     actionOk = services.playSession->Play();
                 } else if (action == "pause") {
@@ -1730,6 +1848,7 @@ namespace {
     {
         CancelPendingCaptures();
         CancelPendingCooks();
+        CancelPendingPlaySteps();
         reg.UnregisterByOwner(GetProviderId());
     }
 

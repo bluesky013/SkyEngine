@@ -91,6 +91,62 @@ TEST(ParticleCompiler, RejectsInvalidCapacityAndRenderers)
     effect.emitters.front().modules.push_back(std::move(bound));
     result = CompileParticleEffect(effect);
     EXPECT_FALSE(result.succeeded);
+
+    effect = MakeEffect();
+    effect.emitters.front().modules.front().parameters.push_back(
+        {Name("velocitySpread"), ParticleValue{.kind = ParticleValueKind::CONSTANT, .vector = {-0.5f, 0.f, 0.f}}});
+    EXPECT_FALSE(CompileParticleEffect(effect).succeeded);
+}
+
+TEST(ParticleSolver, InitializeSpreadAndAngularVelocityAreDeterministic)
+{
+    auto  effect = MakeEffect();
+    auto &init   = effect.emitters.front().modules.front();
+    init.parameters.push_back({Name("angularVelocity"), ParticleValue{.kind = ParticleValueKind::RANDOM, .range = {-2.f, 2.f}}});
+    init.parameters.push_back({Name("positionSpread"), ParticleValue{.kind = ParticleValueKind::CONSTANT, .vector = {0.5f, 0.25f, 0.5f}}});
+    init.parameters.push_back({Name("velocity"), ParticleValue{.kind = ParticleValueKind::CONSTANT, .vector = {0.f, 3.f, 0.f}}});
+    init.parameters.push_back({Name("velocitySpread"), ParticleValue{.kind = ParticleValueKind::CONSTANT, .vector = {1.f, 0.5f, 1.f}}});
+    effect.emitters.front().modules.erase(effect.emitters.front().modules.begin() + 1, effect.emitters.front().modules.end());
+    effect.emitters.front().spawn.rate = 0.f;
+
+    const auto compiled = CompileParticleEffect(effect);
+    ASSERT_TRUE(compiled.succeeded);
+
+    ParticleSolver     a, b;
+    ParticleSolverDesc desc;
+    desc.randomSeed = 77;
+    desc.gravity    = 0.f;
+    ASSERT_TRUE(a.Init(compiled.programs.front(), desc));
+    ASSERT_TRUE(b.Init(compiled.programs.front(), desc));
+    a.Step(0.25f, 16);
+    b.Step(0.25f, 16);
+    ASSERT_EQ(a.GetStorage().aliveCount, 16u);
+    ASSERT_EQ(b.GetStorage().aliveCount, 16u);
+
+    bool anySpreadPos = false;
+    bool anySpreadVel = false;
+    bool anySpin      = false;
+    for (uint32_t idx = 0; idx < 16u; ++idx) {
+        const auto slot = a.GetStorage().alive[idx];
+        EXPECT_FLOAT_EQ(a.GetStorage().positions[slot].x, b.GetStorage().positions[slot].x);
+        EXPECT_FLOAT_EQ(a.GetStorage().velocities[slot].x, b.GetStorage().velocities[slot].x);
+        EXPECT_FLOAT_EQ(a.GetStorage().rotations[slot], b.GetStorage().rotations[slot]);
+        EXPECT_GE(a.GetStorage().velocities[slot].x, -1.f);
+        EXPECT_LE(a.GetStorage().velocities[slot].x, 1.f);
+        EXPECT_GE(a.GetStorage().velocities[slot].y, 2.5f);
+        EXPECT_LE(a.GetStorage().velocities[slot].y, 3.5f);
+        EXPECT_GE(a.GetStorage().angularVelocities[slot], -2.f);
+        EXPECT_LE(a.GetStorage().angularVelocities[slot], 2.f);
+        if (std::abs(a.GetStorage().positions[slot].x) > 1e-4f)
+            anySpreadPos = true;
+        if (std::abs(a.GetStorage().velocities[slot].x) > 1e-4f)
+            anySpreadVel = true;
+        if (std::abs(a.GetStorage().rotations[slot]) > 1e-4f)
+            anySpin = true;
+    }
+    EXPECT_TRUE(anySpreadPos);
+    EXPECT_TRUE(anySpreadVel);
+    EXPECT_TRUE(anySpin);
 }
 
 TEST(ParticleSolver, SpawnsAgesAndKillsDeterministically)
@@ -427,4 +483,43 @@ TEST(ParticleSolver, InvalidProgramDoesNotReplaceAnInitializedSolver)
     invalid.layout.stride = 0;
     EXPECT_FALSE(solver.Init(invalid));
     EXPECT_EQ(solver.GetStorage().aliveCount, count);
+}
+
+TEST(ParticleSolver, RadialShellInitializesUniformSphereAndValidatesVelocityStretch)
+{
+    auto effect                               = MakeEffect();
+    effect.emitters.front().capacity          = 128;
+    effect.emitters.front().spawn.rate        = 0.f;
+    effect.emitters.front().modules.resize(1);
+    effect.emitters.front().modules.front().parameters.push_back({Name("radialRadius"), ParticleValue{.constant = 2.5f}});
+    effect.emitters.front().modules.front().parameters.push_back({Name("radialSpeed"), ParticleValue{.constant = 6.f}});
+    effect.emitters.front().renderers.front().velocityStretch = 0.12f;
+
+    const auto compiled = CompileParticleEffect(effect);
+    ASSERT_TRUE(compiled.succeeded);
+    EXPECT_FLOAT_EQ(compiled.programs.front().renderers.front().velocityStretch, 0.12f);
+
+    ParticleSolver solver;
+    ASSERT_TRUE(solver.Init(compiled.programs.front(), ParticleSolverDesc{.gravity = 0.f, .drag = 0.f}));
+    solver.Step(1.f / 60.f, 64);
+    const auto &storage = solver.GetStorage();
+    ASSERT_EQ(storage.aliveCount, 64u);
+    for (const auto slot : storage.alive) {
+        const auto &v     = storage.velocities[slot];
+        const float speed = std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+        EXPECT_NEAR(speed, 6.f, 1e-3f);
+        const auto &p      = storage.positions[slot];
+        const float radius = std::sqrt(p.x * p.x + p.y * p.y + p.z * p.z);
+        EXPECT_NEAR(radius, 2.5f + 6.f / 60.f, 1e-3f);
+    }
+
+    auto badStretch                                           = effect;
+    badStretch.emitters.front().renderers.front().velocityStretch = -0.1f;
+    EXPECT_FALSE(CompileParticleEffect(badStretch).succeeded);
+    badStretch.emitters.front().renderers.front().velocityStretch = 11.f;
+    EXPECT_FALSE(CompileParticleEffect(badStretch).succeeded);
+
+    auto badRadial = effect;
+    badRadial.emitters.front().modules.front().parameters.back().value.constant = -1.f;
+    EXPECT_FALSE(CompileParticleEffect(badRadial).succeeded);
 }

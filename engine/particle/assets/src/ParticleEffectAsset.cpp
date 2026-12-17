@@ -8,7 +8,7 @@
 namespace sky::particle {
     namespace {
         constexpr uint32_t MAGIC        = 0x50454350;
-        constexpr uint32_t VERSION      = 3;
+        constexpr uint32_t VERSION      = 4;
         constexpr uint32_t MAX_PROGRAMS = MAX_PARTICLE_EMITTERS;
         constexpr uint32_t MAX_MODULES  = MAX_PARTICLE_MODULES;
         constexpr uint32_t MAX_KEYS     = MAX_PARTICLE_KEYS;
@@ -66,6 +66,12 @@ namespace sky::particle {
                     archive.SaveValue(value);
                 SaveValue(archive, module.position);
                 SaveValue(archive, module.velocity);
+                SaveValue(archive, module.positionSpread);
+                SaveValue(archive, module.velocitySpread);
+                archive.SaveValue(module.radialRadius.min);
+                archive.SaveValue(module.radialRadius.max);
+                archive.SaveValue(module.radialSpeed.min);
+                archive.SaveValue(module.radialSpeed.max);
             }
         }
 
@@ -94,6 +100,7 @@ namespace sky::particle {
                 archive.SaveValue(static_cast<uint32_t>(renderer.blend));
                 archive.SaveValue(renderer.lit);
                 archive.SaveValue(renderer.soft);
+                archive.SaveValue(renderer.velocityStretch);
                 archive.SaveValue(renderer.texture);
             }
         }
@@ -168,6 +175,12 @@ namespace sky::particle {
                         archive.LoadValue(value);
                     LoadValue(archive, module.position);
                     LoadValue(archive, module.velocity);
+                    LoadValue(archive, module.positionSpread);
+                    LoadValue(archive, module.velocitySpread);
+                    archive.LoadValue(module.radialRadius.min);
+                    archive.LoadValue(module.radialRadius.max);
+                    archive.LoadValue(module.radialSpeed.min);
+                    archive.LoadValue(module.radialSpeed.max);
                 }
                 return archive.IsValid();
             };
@@ -184,6 +197,7 @@ namespace sky::particle {
                 archive.LoadValue(blend);
                 archive.LoadValue(renderer.lit);
                 archive.LoadValue(renderer.soft);
+                archive.LoadValue(renderer.velocityStretch);
                 archive.LoadValue(renderer.texture);
                 if (type >= static_cast<uint32_t>(ParticleRendererType::END) || blend >= static_cast<uint32_t>(ParticleBlendMode::END))
                     return false;

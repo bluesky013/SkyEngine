@@ -71,6 +71,42 @@ TEST(PlaySessionTest, TickOnlyAdvancesWhilePlaying)
     EXPECT_FLOAT_EQ(session.GetTime(), 0.5f);
 }
 
+TEST(PlaySessionTest, StepAdvancesDeterministicallyAndLeavesPaused)
+{
+    int         ticks = 0;
+    PlaySession session;
+    class TickCounter final : public sky::IWorldSubSystem {
+    public:
+        explicit TickCounter(int &c) : count(c) {}
+        void Tick(float) override { ++count; }
+        int &count;
+    };
+    session.SetWorldFactory([&ticks]() {
+        sky::WorldPtr world = sky::World::CreateWorld();
+        world->Init();
+        world->AddSubSystem(sky::Name("TickCounter"), new TickCounter(ticks));
+        return world;
+    });
+
+    EXPECT_FALSE(session.Step(0.0f));
+    EXPECT_FALSE(session.Step(-0.1f));
+    EXPECT_FALSE(session.Step(PlaySession::kMaxStepSeconds + 1.0f));
+    EXPECT_FALSE(session.Step(0.5f, 0.0001f));
+    EXPECT_FALSE(session.Step(5.0f, PlaySession::kMinStepFixedDt));
+    EXPECT_EQ(session.GetState(), PlayState::Editing);
+
+    ASSERT_TRUE(session.Step(0.5f, 0.1f));
+    EXPECT_EQ(session.GetState(), PlayState::Paused);
+    EXPECT_NEAR(session.GetTime(), 0.5f, 1e-4f);
+    EXPECT_EQ(ticks, 5);
+
+    // Stepping again from Paused accumulates simulation time without re-duplicating the world.
+    ASSERT_TRUE(session.Step(0.25f, 0.05f));
+    EXPECT_EQ(session.GetState(), PlayState::Paused);
+    EXPECT_NEAR(session.GetTime(), 0.75f, 1e-4f);
+    EXPECT_EQ(ticks, 10);
+}
+
 TEST(PlaySessionTest, StopAndDestructionStopOnlyTheIndependentRuntimeWorld)
 {
     struct SimulationCounts {

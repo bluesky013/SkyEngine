@@ -67,28 +67,64 @@ namespace sky::particle {
 
     void ParticleSolver::SpawnOne(uint32_t seed)
     {
-        float    lifetime = 1.f, size = 1.f, rotation = 0.f;
-        Vector3  position{}, velocity{};
-        uint64_t sampleState = seed;
+        float         lifetime = 1.f, size = 1.f, rotation = 0.f, angularVelocity = 0.f;
+        Vector3       position{}, velocity{}, positionSpread{}, velocitySpread{};
+        ParticleRange radialRadius{}, radialSpeed{};
+        uint64_t      sampleState = seed;
         for (const auto &module : program.spawnModules) {
             if (module.type != ParticleModuleType::INITIALIZE)
                 continue;
-            float values[3];
-            for (uint32_t i = 0; i < 3; ++i) {
+            float values[4];
+            for (uint32_t i = 0; i < 4; ++i) {
                 values[i] = module.values[i];
                 if (module.randomMask & (1u << i))
                     values[i] =
                         static_cast<float>(double(values[i]) + (double(module.randomMaximum[i]) - values[i]) * UnitFloat(NextRandom(sampleState)));
             }
-            lifetime = values[0];
-            size     = values[1];
-            rotation = values[2];
-            position = module.position;
-            velocity = module.velocity;
+            lifetime        = values[0];
+            size            = values[1];
+            rotation        = values[2];
+            angularVelocity = values[3];
+            position        = module.position;
+            velocity        = module.velocity;
+            positionSpread  = module.positionSpread;
+            velocitySpread  = module.velocitySpread;
+            radialRadius    = module.radialRadius;
+            radialSpeed     = module.radialSpeed;
         }
         position += Vector3{(UnitFloat(NextRandom(sampleState)) * 2.f - 1.f) * desc.spawnHalfExtent.x,
                             (UnitFloat(NextRandom(sampleState)) * 2.f - 1.f) * desc.spawnHalfExtent.y,
                             (UnitFloat(NextRandom(sampleState)) * 2.f - 1.f) * desc.spawnHalfExtent.z};
+        if (positionSpread.x > 0.f || positionSpread.y > 0.f || positionSpread.z > 0.f) {
+            position += Vector3{(UnitFloat(NextRandom(sampleState)) * 2.f - 1.f) * positionSpread.x,
+                                (UnitFloat(NextRandom(sampleState)) * 2.f - 1.f) * positionSpread.y,
+                                (UnitFloat(NextRandom(sampleState)) * 2.f - 1.f) * positionSpread.z};
+        }
+        if (velocitySpread.x > 0.f || velocitySpread.y > 0.f || velocitySpread.z > 0.f) {
+            velocity += Vector3{(UnitFloat(NextRandom(sampleState)) * 2.f - 1.f) * velocitySpread.x,
+                                (UnitFloat(NextRandom(sampleState)) * 2.f - 1.f) * velocitySpread.y,
+                                (UnitFloat(NextRandom(sampleState)) * 2.f - 1.f) * velocitySpread.z};
+        }
+        if (radialRadius.max > 0.f || radialSpeed.max > 0.f) {
+            const float   z   = UnitFloat(NextRandom(sampleState)) * 2.f - 1.f;
+            const float   phi = UnitFloat(NextRandom(sampleState)) * 6.28318530718f;
+            const float   rxy = std::sqrt(std::max(0.f, 1.f - z * z));
+            const Vector3 dir{rxy * std::cos(phi), z, rxy * std::sin(phi)};
+            if (radialRadius.max > 0.f) {
+                const float r = radialRadius.max > radialRadius.min
+                                    ? static_cast<float>(double(radialRadius.min) +
+                                                         (double(radialRadius.max) - radialRadius.min) * UnitFloat(NextRandom(sampleState)))
+                                    : radialRadius.min;
+                position += dir * r;
+            }
+            if (radialSpeed.max > 0.f) {
+                const float speed = radialSpeed.max > radialSpeed.min
+                                        ? static_cast<float>(double(radialSpeed.min) +
+                                                             (double(radialSpeed.max) - radialSpeed.min) * UnitFloat(NextRandom(sampleState)))
+                                        : radialSpeed.min;
+                velocity += dir * speed;
+            }
+        }
         if (!storage.Spawn(lifetime > 0.f ? lifetime : 1.f, seed))
             return;
         const auto slot = storage.alive.back();
@@ -102,8 +138,9 @@ namespace sky::particle {
         storage.velocities[slot] = velocity;
         if (events.size() < 8192)
             events.push_back({ParticleEventType::SPAWN, position, seed});
-        storage.sizes[slot]     = size;
-        storage.rotations[slot] = rotation;
+        storage.sizes[slot]             = size;
+        storage.rotations[slot]         = rotation;
+        storage.angularVelocities[slot] = angularVelocity;
         if (const auto *color = FindModule(program.updateModules, ParticleModuleType::COLOR_OVER_LIFE))
             storage.colors[slot] = color->gradient.Evaluate(0.f);
     }

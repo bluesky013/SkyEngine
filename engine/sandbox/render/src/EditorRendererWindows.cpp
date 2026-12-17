@@ -470,14 +470,20 @@ namespace sky::editor {
             view.projection.v[10] = -1.0001f;
             view.projection.v[11] = -1;
             view.projection.v[14] = -.10001f;
-            if (editorCamera) {
-                view.cameraPosition   = editorCamera->position;
-                const auto matrix     = editorCamera->View();
-                const auto projection = editorCamera->Projection(float(sceneExtent.width) / float(sceneExtent.height));
+            const auto applyCamera = [&](const EditorCamera &cam) {
+                view.cameraPosition   = cam.position;
+                const auto matrix     = cam.View();
+                const auto projection = cam.Projection(float(sceneExtent.width) / float(sceneExtent.height));
                 std::copy(std::begin(matrix.v), std::end(matrix.v), view.view.v);
                 std::copy(std::begin(projection.v), std::end(projection.v), view.projection.v);
-            } else if (auto camera = sceneBridge->Camera(SCENE, CONTENT, sceneExtent))
+            };
+            if (editorCamera) {
+                applyCamera(*editorCamera);
+            } else if (auto camera = sceneBridge->Camera(SCENE, CONTENT, sceneExtent)) {
                 view = *camera;
+            } else if (fallbackCamera) {
+                applyCamera(*fallbackCamera);
+            }
             pending->commands.push_back(UpdateView{{0, 1}, view, ++viewRevision});
         }
         if (sceneSource)
