@@ -4,7 +4,6 @@
 
 #pragma once
 
-#include <content/editor/WorldDocument.h>
 #include <editor/core/document/DocumentService.h>
 #include <editor/core/document/SceneDocument.h>
 #include <editor/core/extension/EditorExtensionHost.h>
@@ -93,9 +92,8 @@ namespace sky::editor {
         void AddProject();
         void NewProject();
         void NewWorld();
-        void ImportWorld();
-        void ChooseSceneDestination(const std::string &legacyPath = {});
-        bool CreateScene(const std::string &path, const std::string &legacyPath = {}, std::string *outError = nullptr);
+        void ChooseSceneDestination();
+        bool CreateScene(const std::string &path, std::string *outError = nullptr);
         void OpenWorld();
         bool OpenWorldPath(const std::string &path, std::string *outError = nullptr);
         void OpenAssetById(const sky::Uuid &id);
@@ -108,12 +106,9 @@ namespace sky::editor {
         enum class SceneActionKind {
             NEW_DIALOG,
             OPEN_DIALOG,
-            IMPORT_DIALOG,
-            IMPORT_DESTINATION,
             OPEN,
             OPEN_ASSET,
             CREATE,
-            IMPORT,
             SAVE,
             CLOSE,
             PLAY,
@@ -138,7 +133,7 @@ namespace sky::editor {
         };
         struct PendingSceneAction {
             SceneActionKind                    kind;
-            std::string                        path, legacyPath, projectDirectory;
+            std::string                        path, projectDirectory;
             Uuid                               assetId;
             std::shared_ptr<SceneDocument>     document;
             SceneStructureRequest              structure;
@@ -149,7 +144,7 @@ namespace sky::editor {
             uint64_t                           commandRevision  = 0;
             uint64_t                           documentRevision = 0;
         };
-        void QueueSceneAction(SceneActionKind kind, std::string path = {}, std::string legacyPath = {}, Uuid assetId = {});
+        void QueueSceneAction(SceneActionKind kind, std::string path = {}, Uuid assetId = {});
         bool QueueDocumentAction(PendingSceneAction request);
         bool QueueHistory(SceneActionKind kind);
         bool QueuePropertyCommand(UndoCommandPtr command, CommandService::CompletionCallback completion);

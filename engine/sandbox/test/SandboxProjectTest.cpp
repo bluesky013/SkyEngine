@@ -132,9 +132,9 @@ namespace sky::editor {
         {
             module.CloseWorld();
         }
-        static void CreateScene(SandboxModule &module, const std::string &path, const std::string &legacy = {})
+        static void CreateScene(SandboxModule &module, const std::string &path)
         {
-            module.CreateScene(path, legacy);
+            module.CreateScene(path);
         }
         static void QueueOpen(SandboxModule &module, const std::string &path)
         {
@@ -404,43 +404,35 @@ namespace {
         fs::path assets;
     };
 
-    TEST_F(SceneHostMigrationTest, PreflightFailureDoesNotCreateDestinationOrTouchLegacy)
+    TEST_F(SceneHostMigrationTest, PreflightFailureDoesNotCreateDestination)
     {
-        const auto        legacy = assets / "old.world";
-        const auto        target = assets / "converted.skyscene";
-        const std::string bytes  = "unsupported legacy source";
-        std::ofstream(legacy) << bytes;
+        const auto target = assets / "created.skyscene";
         ASSERT_TRUE(SceneDocumentBackendRegistry::Get()->Register(
             ".skyscene", "host-test", [](const auto &context) { return std::make_shared<HostSceneDocument>(context); },
             [&](const SceneDocumentCreateRequest &request, std::vector<std::string> &report, std::string &error) {
-                EXPECT_TRUE(request.legacy.has_value());
-                EXPECT_EQ(request.legacy->sourceBytes, bytes);
+                EXPECT_EQ(request.path, fs::weakly_canonical(target).string());
                 EXPECT_FALSE(fs::exists(target));
                 report.push_back("actors[0].components[1]: unsupported component");
                 error = report.front();
                 return std::shared_ptr<PreparedSceneDocument>{};
             }));
-        SandboxProjectTestAccess::CreateScene(*module, target.string(), legacy.string());
+        SandboxProjectTestAccess::CreateScene(*module, target.string());
         EXPECT_FALSE(fs::exists(target));
-        EXPECT_FALSE(sky::AssetDataBase::Get()->FindAsset("workspace", sky::FilePath("converted.skyscene")));
-        EXPECT_EQ(Read(legacy), bytes);
+        EXPECT_FALSE(sky::AssetDataBase::Get()->FindAsset("workspace", sky::FilePath("created.skyscene")));
         EXPECT_NE(SandboxProjectTestAccess::Error(*module).find("unsupported component"), std::string::npos);
     }
 
-    TEST_F(SceneHostMigrationTest, PreparedImportReceivesRegisteredIdentityAndActivatesCompleteCandidate)
+    TEST_F(SceneHostMigrationTest, PreparedCreateReceivesRegisteredIdentityAndActivatesCompleteCandidate)
     {
-        const auto        legacy = assets / "old.world";
-        const auto        target = assets / "converted.skyscene";
-        const std::string bytes  = "captured legacy fixture";
-        std::ofstream(legacy) << bytes;
+        const auto                         target = assets / "created.skyscene";
         std::shared_ptr<HostSceneDocument> candidate;
         bool                               prepared = false;
         ASSERT_TRUE(SceneDocumentBackendRegistry::Get()->Register(
             ".skyscene", "host-test", [](const auto &context) { return std::make_shared<HostSceneDocument>(context); },
             [&](const SceneDocumentCreateRequest &request, std::vector<std::string> &, std::string &) {
                 prepared = true;
+                EXPECT_EQ(request.path, fs::weakly_canonical(target).string());
                 EXPECT_FALSE(fs::exists(target));
-                EXPECT_EQ(request.legacy->sourceBytes, bytes);
                 return std::make_shared<PreparedHostScene>(
                     [&](const SceneDocumentOpenContext &context, std::shared_ptr<SceneDocument> &out, std::string &) {
                         EXPECT_TRUE(prepared);
@@ -458,14 +450,13 @@ namespace {
                     "host-create-profile");
             },
             "host-create-profile"));
-        SandboxProjectTestAccess::CreateScene(*module, target.string(), legacy.string());
+        SandboxProjectTestAccess::CreateScene(*module, target.string());
         ASSERT_TRUE(candidate);
         EXPECT_EQ(SandboxProjectTestAccess::Document(*module), candidate);
-        EXPECT_EQ(Read(legacy), bytes);
         EXPECT_EQ(Read(target), "host-owned initial source bytes");
         // Existing destinations are never handed to the provider for overwrite.
         prepared = false;
-        SandboxProjectTestAccess::CreateScene(*module, target.string(), legacy.string());
+        SandboxProjectTestAccess::CreateScene(*module, target.string());
         EXPECT_FALSE(prepared);
         EXPECT_EQ(SandboxProjectTestAccess::Document(*module), candidate);
     }
@@ -478,8 +469,7 @@ namespace {
         ASSERT_TRUE(SceneDocumentBackendRegistry::Get()->Register(
             ".skyscene", "host-test",
             [&](const auto &context) { return std::make_shared<HostSceneDocument>(context); },
-            [](const SceneDocumentCreateRequest &request, std::vector<std::string> &, std::string &) {
-                EXPECT_FALSE(request.legacy);
+            [](const SceneDocumentCreateRequest &, std::vector<std::string> &, std::string &) {
                 return std::make_shared<PreparedHostScene>([](const auto &, auto &, std::string &error) {
                     error = "injected preview build failure";
                     return false;
@@ -521,29 +511,14 @@ namespace {
         EXPECT_TRUE(next->IsDirty());
     }
 
-    TEST_F(SceneHostMigrationTest, LegacyOpensReadOnlyAndMissingSceneProviderNeverCreatesLegacyFallback)
+    TEST_F(SceneHostMigrationTest, MissingSceneProviderNeverCreatesFallback)
     {
-        const auto legacy = assets / "old.world";
-        {
-            WorldDocument document(legacy.string(), WorldDocument::Access::LEGACY_EDITABLE);
-            ASSERT_TRUE(document.Save());
-        }
-        const auto bytes = Read(legacy);
-        SandboxProjectTestAccess::OpenScene(*module, legacy.string());
-        const auto document = SandboxProjectTestAccess::Document(*module);
-        ASSERT_TRUE(document);
-        EXPECT_TRUE(document->IsReadOnly());
-        EXPECT_FALSE(document->AllowsStructuralEditing());
-        EXPECT_FALSE(document->AllowsDirectWorldEditing());
-        EXPECT_FALSE(document->AllowsWorldConfiguration());
-        EXPECT_FALSE(document->Save());
-        EXPECT_EQ(Read(legacy), bytes);
         const auto target = assets / "new.unknownscene";
         SandboxProjectTestAccess::CreateScene(*module, target.string());
         EXPECT_FALSE(fs::exists(target));
         std::ofstream(target) << "source scene probe";
         SandboxProjectTestAccess::OpenScene(*module, target.string());
-        EXPECT_EQ(SandboxProjectTestAccess::Document(*module), document);
+        EXPECT_FALSE(SandboxProjectTestAccess::Document(*module));
         EXPECT_NE(SandboxProjectTestAccess::Error(*module).find("No scene document backend"), std::string::npos);
     }
 

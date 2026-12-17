@@ -13,13 +13,11 @@
 #include <editor/core/document/EditorWorldContext.h>
 #include <editor/core/document/SceneDocumentBackendRegistry.h>
 #include <algorithm>
-#include <content/editor/WorldDocument.h>
 #include <filesystem>
 #include <framework/asset/AssetBuilderManager.h>
 #include <framework/asset/AssetDataBase.h>
 #include <framework/asset/AssetManager.h>
 #include <framework/platform/PlatformBase.h>
-#include <fstream>
 
 namespace {
     constexpr const char *TAG = "SandboxModule";
@@ -97,48 +95,24 @@ namespace sky::editor {
         ChooseSceneDestination();
     }
 
-    void SandboxModule::ChooseSceneDestination(const std::string &legacyPath)
+    void SandboxModule::ChooseSceneDestination()
     {
         if (DefaultCreatableSceneExtension().empty()) {
             SceneFailure("Scene authoring backend is unavailable; enable Content.Editor");
             return;
         }
-        const auto name             = legacyPath.empty() ? std::string("main") : std::filesystem::path(legacyPath).stem().string();
         const auto expectedProject  = project.Dir();
         const auto expectedDocument = worldDocument;
-        shell.OpenNewWorldDialog(WorldBasePath(), name, [this, legacyPath, expectedProject, expectedDocument](const std::string &path) {
+        shell.OpenNewWorldDialog(WorldBasePath(), "main", [this, expectedProject, expectedDocument](const std::string &path) {
             if (project.Dir() != expectedProject || worldDocument != expectedDocument) {
                 SceneFailure("Scene creation was cancelled because its project or document changed");
                 return;
             }
-            QueueSceneAction(legacyPath.empty() ? SceneActionKind::CREATE : SceneActionKind::IMPORT, path, legacyPath);
+            QueueSceneAction(SceneActionKind::CREATE, path);
         });
     }
 
-    void SandboxModule::ImportWorld()
-    {
-        if (DefaultCreatableSceneExtension().empty()) {
-            SceneFailure("Scene authoring backend is unavailable; enable Content.Editor");
-            return;
-        }
-        if (worldDocument && worldDocument->IsReadOnly() && std::filesystem::path(worldDocument->GetPath()).extension() == ".world") {
-            ChooseSceneDestination(worldDocument->GetPath());
-            return;
-        }
-        FileBrowserRequest request;
-        request.mode                = FileBrowserMode::OPEN_FILE;
-        request.title               = "Upgrade Legacy World";
-        request.directory           = WorldBasePath();
-        request.filters             = {{"Legacy World (*.world)", {"world"}}};
-        const auto expectedProject  = project.Dir();
-        const auto expectedDocument = worldDocument;
-        shell.OpenFileBrowser(request, [this, expectedProject, expectedDocument](const FileBrowserResult &result) {
-            if (result.accepted && project.Dir() == expectedProject && worldDocument == expectedDocument)
-                QueueSceneAction(SceneActionKind::IMPORT_DESTINATION, result.path);
-        });
-    }
-
-    bool SandboxModule::CreateScene(const std::string &path, const std::string &legacyPath, std::string *outError)
+    bool SandboxModule::CreateScene(const std::string &path, std::string *outError)
     {
         auto fail = [&](std::string msg) -> bool {
             if (outError != nullptr) {
@@ -162,26 +136,10 @@ namespace sky::editor {
         if (error || exists) {
             return fail("Scene creation does not overwrite an existing file: " + absolute.string());
         }
-        SceneDocumentCreateRequest request{project.Dir(), absolute.string(), {}};
-        if (!legacyPath.empty()) {
-            if (std::filesystem::path(legacyPath).extension() != ".world") {
-                return fail("Only legacy .world sources can be upgraded");
-            }
-            constexpr uintmax_t maxSourceBytes = 64u * 1024u * 1024u;
-            const auto          size           = std::filesystem::file_size(legacyPath, error);
-            if (error || size == 0 || size > maxSourceBytes) {
-                return fail("Cannot read legacy source, or it exceeds the 64 MiB import limit: " + legacyPath);
-            }
-            std::ifstream stream(legacyPath, std::ios::binary);
-            std::string   bytes(static_cast<size_t>(size), '\0');
-            if (!stream.read(bytes.data(), static_cast<std::streamsize>(size)) || stream.peek() != std::char_traits<char>::eof()) {
-                return fail("Legacy source could not be captured completely: " + legacyPath);
-            }
-            request.legacy = SceneDocumentImportSource{legacyPath, std::move(bytes)};
-        }
-        std::vector<std::string> report;
-        std::string              failure;
-        auto                     prepared = SceneDocumentBackendRegistry::Get()->Prepare(ext, request, report, failure);
+        SceneDocumentCreateRequest request{project.Dir(), absolute.string()};
+        std::vector<std::string>   report;
+        std::string                failure;
+        auto                       prepared = SceneDocumentBackendRegistry::Get()->Prepare(ext, request, report, failure);
         for (const auto &entry : report)
             LOG_I(TAG, "Scene preparation: %s", entry.c_str());
         if (!prepared) {
@@ -211,7 +169,7 @@ namespace sky::editor {
             return fail("Scene was saved but could not be activated: " + failure);
         }
         ActivateScene(std::move(candidate), std::move(context), ext);
-        LOG_I(TAG, "%s scene '%s'", legacyPath.empty() ? "created" : "upgraded", absolute.string().c_str());
+        LOG_I(TAG, "created scene '%s'", absolute.string().c_str());
         return true;
     }
 
@@ -301,11 +259,6 @@ namespace sky::editor {
             document = sceneDocuments.OpenScene(nextContext, type, failure);
             if (!document) {
                 return failScene("Cannot open scene '" + path + "': " + failure);
-            }
-        } else if (type == ".world") {
-            document = std::make_shared<WorldDocument>(path);
-            if (!document->Load()) {
-                return failLog("Cannot open world '" + path + "': " + document->GetLastError());
             }
         } else {
             return failScene("No scene document backend for '" + type + "'");

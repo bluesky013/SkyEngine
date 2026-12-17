@@ -259,7 +259,7 @@ TEST(LayeredSceneStageTest, SaveSubtreeAsPrefabAndDetectWorldKinds)
     EXPECT_EQ(DetectWorldFileKind(R"({"skySceneVersion":1,"role":"assembly"})", "main.world"), WorldFileKind::LAYERED_ASSEMBLY);
     EXPECT_EQ(DetectWorldFileKind(R"({"skySceneVersion":1,"role":"sublayer"})", "layers/main/base.layer.world"), WorldFileKind::LAYERED_SUBLAYER);
     EXPECT_EQ(DetectWorldFileKind(R"({"skySceneVersion":1,"role":"prefab"})", "prefabs/bench.prefab.world"), WorldFileKind::LAYERED_PREFAB);
-    EXPECT_EQ(DetectWorldFileKind(R"({"actors":[],"subSystems":[]})", "legacy.world"), WorldFileKind::LEGACY_FLAT);
+    EXPECT_EQ(DetectWorldFileKind(R"({"actors":[],"subSystems":[]})", "flat.world"), WorldFileKind::UNKNOWN);
     EXPECT_TRUE(IsAuxiliarySceneLayerPath("layers/main/base.layer.world"));
     EXPECT_TRUE(IsAuxiliarySceneLayerPath("prefabs/bench.prefab.world"));
     EXPECT_FALSE(IsAuxiliarySceneLayerPath("levels/main.world"));

@@ -269,7 +269,7 @@ namespace sky::editor {
     {
         if (!IsReadOnly())
             return true;
-        lastError = "Legacy flat World documents are read-only; upgrade to a layered scene to edit or save";
+        lastError = "World document is read-only";
         return false;
     }
 

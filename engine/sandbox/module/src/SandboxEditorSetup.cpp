@@ -291,7 +291,7 @@ namespace sky::editor {
                 AssetMutationService::Get()->Move(from, to); // same API backs both rename and move
             }
         });
-        shell.SetAssetOpenHandler([this](const sky::Uuid &id) { QueueSceneAction(SceneActionKind::OPEN_ASSET, {}, {}, id); });
+        shell.SetAssetOpenHandler([this](const sky::Uuid &id) { QueueSceneAction(SceneActionKind::OPEN_ASSET, {}, id); });
         shell.SetStatusInfo(project.name, rhiName, "Edit");
         // A closed floating window re-docks its panel into the main window.
         renderer.SetSurfaceClosedCallback([this](const std::string &panelId) { shell.DockFloatingPanel(panelId, "viewport", DockPosition::CENTER); });
@@ -451,7 +451,7 @@ namespace sky::editor {
             if (!ResolveProjectScenePath(path, resolved, outError)) {
                 return false;
             }
-            return CreateScene(resolved.absolute, {}, &outError);
+            return CreateScene(resolved.absolute, &outError);
         };
         hostServices.captureViewport = [this](std::string_view, uint32_t maxWidth, EditorViewportCaptureDone done) -> bool {
             if (!initialized || !done) {

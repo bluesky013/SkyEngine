@@ -36,13 +36,13 @@ namespace sky::editor {
         LOG_E(TAG, "%s", sceneStatus.c_str());
     }
 
-    void SandboxModule::QueueSceneAction(SceneActionKind kind, std::string path, std::string legacyPath, Uuid assetId)
+    void SandboxModule::QueueSceneAction(SceneActionKind kind, std::string path, Uuid assetId)
     {
         if (pendingSceneActions.size() >= 32) {
             SceneFailure("Too many pending scene actions; wait for the current operation to finish");
             return;
         }
-        pendingSceneActions.push_back({kind, std::move(path), std::move(legacyPath), project.Dir(), assetId, worldDocument});
+        pendingSceneActions.push_back({kind, std::move(path), project.Dir(), assetId, worldDocument});
     }
 
     bool SandboxModule::QueueDocumentAction(PendingSceneAction request)
@@ -117,12 +117,9 @@ namespace sky::editor {
             switch (request.kind) {
             case SceneActionKind::NEW_DIALOG: NewWorld(); break;
             case SceneActionKind::OPEN_DIALOG: OpenWorld(); break;
-            case SceneActionKind::IMPORT_DIALOG: ImportWorld(); break;
-            case SceneActionKind::IMPORT_DESTINATION: ChooseSceneDestination(request.path); break;
             case SceneActionKind::OPEN: OpenWorldPath(request.path); break;
             case SceneActionKind::OPEN_ASSET: OpenAssetById(request.assetId); break;
             case SceneActionKind::CREATE: CreateScene(request.path); break;
-            case SceneActionKind::IMPORT: CreateScene(request.path, request.legacyPath); break;
             case SceneActionKind::SAVE: SaveWorld(); break;
             case SceneActionKind::SAVE_ACTIVE_LAYER: SaveActiveLayer(); break;
             case SceneActionKind::ADD_SUBLAYER:

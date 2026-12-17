@@ -1,7 +1,6 @@
 #include <content/editor/LayeredSceneDocument.h>
 
 #include <content/assets/WorldAsset.h>
-#include <content/assets/WorldSource.h>
 #include <content/scene/SceneInterchange.h>
 #include <content/scene/SceneLayer.h>
 #include <content/scene/SceneReflection.h>
@@ -12,7 +11,6 @@
 #include <editor/core/command/UndoCommand.h>
 #include <editor/core/document/SceneDocumentBackendRegistry.h>
 #include <editor/core/extension/ComponentEditorRegistry.h>
-#include <framework/serialization/JsonArchive.h>
 #include <framework/serialization/SerializationContext.h>
 #include <framework/world/ComponentFactory.h>
 #include <framework/world/TransformComponent.h>
@@ -146,7 +144,6 @@ namespace sky::editor {
         SceneDocumentOpenContext              context;
         std::unique_ptr<scene::SceneStage>    stage;
         WorldPtr                              world;
-        bool                                  legacyReadOnly       = false;
         std::unordered_map<Uuid, std::string> uuidToPath;
         std::unordered_map<std::string, Any>  configCache;
         std::string                           lastError;
@@ -491,12 +488,6 @@ namespace sky::editor {
             error = s.message;
             return {};
         }
-        if (request.legacy) {
-            if (!scene::UpgradeLegacyWorldJsonToStage(request.legacy->sourceBytes, *stage, error)) {
-                return {};
-            }
-            report.push_back("Upgraded legacy flat .world into native layered .world scene");
-        }
         scene::SceneLayerData baseData;
         if (const auto s = stage->SnapshotEditLayerData(baseData); !s) {
             error = s.message;
@@ -522,37 +513,15 @@ namespace sky::editor {
             return impl->Fail("Cannot read scene file: " + impl->context.path);
         }
         const auto kind = scene::DetectWorldFileKind(content, impl->context.path);
-        if (kind == scene::WorldFileKind::LEGACY_FLAT) {
-            // Legacy flat .world remains readable in read-only mode with explicit upgrade to layered .world.
-            NativeFile file(FilePath(impl->context.path));
-            auto       archive = file.ReadAsArchive();
-            if (!archive || !archive->IsOpen()) {
-                return impl->Fail("Cannot open legacy World file: " + impl->context.path);
-            }
-            WorldPtr        candidate = World::CreateWorld();
-            JsonInputArchive json(*archive);
-            std::string     error;
-            if (!LoadWorldJson(json, candidate, error)) {
-                return impl->Fail(std::move(error));
-            }
-            if (!candidate->Build(*candidate->GetMutableWorldDesc())) {
-                return impl->Fail(candidate->GetLastError());
-            }
-            impl->stage.reset();
-            impl->world          = std::move(candidate);
-            impl->legacyReadOnly = true;
-            ++impl->editRevision;
-            ++impl->projectionGeneration;
-            ClearDirty();
-            return true;
+        if (kind != scene::WorldFileKind::LAYERED_ASSEMBLY) {
+            return impl->Fail("Scene file is not a valid layered .world assembly: " + impl->context.path);
         }
 
         std::unique_ptr<scene::SceneStage> opened;
         if (!impl->Check(scene::SceneStage::Open(impl->context.path, opened))) {
             return false;
         }
-        impl->stage          = std::move(opened);
-        impl->legacyReadOnly = false;
+        impl->stage = std::move(opened);
         impl->AttachChangeCapture();
         if (!impl->RebuildWorldProjection()) {
             impl->stage.reset();
@@ -591,14 +560,11 @@ namespace sky::editor {
 
     bool LayeredSceneDocument::IsReadOnly() const
     {
-        return impl->legacyReadOnly || !impl->stage;
+        return !impl->stage;
     }
 
     std::string LayeredSceneDocument::GetReadOnlyReason() const
     {
-        if (impl->legacyReadOnly) {
-            return "Legacy flat .world is read-only. Use File > Upgrade Legacy World... before editing.";
-        }
         return impl->stage ? std::string{} : "Scene is not open";
     }
 

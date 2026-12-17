@@ -46,12 +46,6 @@ namespace sky::editor {
                       .order   = 0,
                       .enabled = hasCreatableScene,
                       .invoke  = [this]() { QueueSceneAction(SceneActionKind::NEW_DIALOG); }});
-        actions->Add({.id      = "file.importWorld",
-                      .label   = "Upgrade Legacy World...",
-                      .menu    = EditorMenu::File,
-                      .order   = 4,
-                      .enabled = hasCreatableScene,
-                      .invoke  = [this]() { QueueSceneAction(SceneActionKind::IMPORT_DIALOG); }});
         actions->Add({.id    = "file.reloadLayers",
                       .label = "Reload External Layers",
                       .menu  = EditorMenu::File,
@@ -415,7 +409,7 @@ namespace sky::editor {
             actions->Add({.id      = "asset.open",
                           .label   = "Open",
                           .enabled = [selectedAsset]() { return static_cast<bool>(selectedAsset()); },
-                          .invoke  = [this, selectedAsset]() { QueueSceneAction(SceneActionKind::OPEN_ASSET, {}, {}, selectedAsset()); }});
+                          .invoke  = [this, selectedAsset]() { QueueSceneAction(SceneActionKind::OPEN_ASSET, {}, selectedAsset()); }});
             actions->Add({.id      = "asset.cook",
                           .label   = "Cook",
                           .enabled = [selectedAsset]() { return static_cast<bool>(selectedAsset()); },

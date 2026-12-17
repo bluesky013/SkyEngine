@@ -49,7 +49,6 @@ namespace sky::scene {
 
     enum class WorldFileKind : uint32_t {
         UNKNOWN,
-        LEGACY_FLAT,
         LAYERED_ASSEMBLY,
         LAYERED_SUBLAYER,
         LAYERED_PREFAB,

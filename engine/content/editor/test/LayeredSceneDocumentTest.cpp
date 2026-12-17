@@ -130,15 +130,14 @@ TEST(LayeredSceneDocumentTest, IncrementalSyncSparseTransformUndoAndPrefabOverri
     ASSERT_TRUE(clearSpeed->TryUndo()) << doc.GetLastError();
     EXPECT_FLOAT_EQ(doc.GetWorld()->GetActorByUuid(actorId)->GetComponent<SimpleRotateComponent>()->GetSpeed(), 11.0F);
 
-    // 4. Legacy flat .world opens read-only with neutral message (no USD wording).
-    const fs::path legacyPath = tmp.path / "assets/levels/legacy.world";
+    // 4. Unversioned non-layered .world file is rejected (no legacy flat .world authoring fallback).
+    const fs::path flatPath = tmp.path / "assets/levels/flat.world";
     {
-        std::ofstream os(legacyPath);
+        std::ofstream os(flatPath);
         os << R"({"actors":[],"subSystems":[]})";
     }
-    SceneDocumentOpenContext legacyCtx{Uuid::Create(), tmp.path.string(), legacyPath.string(), {}, {}};
-    LayeredSceneDocument     legacyDoc(legacyCtx);
-    ASSERT_TRUE(legacyDoc.Load()) << legacyDoc.GetLastError();
-    EXPECT_TRUE(legacyDoc.IsReadOnly());
-    EXPECT_EQ(legacyDoc.GetReadOnlyReason().find("USD"), std::string::npos);
+    SceneDocumentOpenContext flatCtx{Uuid::Create(), tmp.path.string(), flatPath.string(), {}, {}};
+    LayeredSceneDocument     flatDoc(flatCtx);
+    EXPECT_FALSE(flatDoc.Load());
+    EXPECT_FALSE(flatDoc.GetLastError().empty());
 }

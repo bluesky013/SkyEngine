@@ -648,12 +648,12 @@ The property form SHALL own a default-constructed reflected baseline through its
 
 ### Requirement: SceneDocument backend abstraction with lightweight multi-layer collaboration hooks
 
-`EditorCore` SHALL expose a toolkit- and format-neutral `SceneDocument` and cross-DLL `SceneDocumentBackendRegistry` without hardcoding `.usda` or `"USD"` in `EditorCore`, `Content.Editor`, or `SandboxModule`. `SceneDocument` SHALL provide multi-layer and Prefab collaboration hooks (`GetLayerPaths`, `GetActiveEditLayer`, `SetActiveEditLayer`, `AddSubLayer`, `RemoveSubLayer`, `ReorderSubLayer`, `SetLayerMuted`, `IsLayerMuted`, `SaveActiveLayer`, `ReloadExternalChanges`, `InstantiatePrefab`, `SaveSelectionAsPrefab`). `Content.Editor` SHALL register native `LayeredSceneDocument` for `.world` as the default creatable and editable scene backend across all desktop platforms regardless of `SKY_BUILD_USD`, while legacy flat `.world` documents SHALL open read-only with explicit one-click upgrade to layered `.world`.
+`EditorCore` SHALL expose a toolkit- and format-neutral `SceneDocument` and cross-DLL `SceneDocumentBackendRegistry` without hardcoding `.usda` or `"USD"` in `EditorCore`, `Content.Editor`, or `SandboxModule`. `SceneDocument` SHALL provide multi-layer and Prefab collaboration hooks (`GetLayerPaths`, `GetActiveEditLayer`, `SetActiveEditLayer`, `AddSubLayer`, `RemoveSubLayer`, `ReorderSubLayer`, `SetLayerMuted`, `IsLayerMuted`, `SaveActiveLayer`, `ReloadExternalChanges`, `InstantiatePrefab`, `SaveSelectionAsPrefab`). `Content.Editor` SHALL register native `LayeredSceneDocument` for `.world` as the default creatable and editable scene backend across all desktop platforms regardless of `SKY_BUILD_USD`, rejecting unversioned non-layered `.world` source files cleanly without maintaining a legacy flat-world authoring or upgrade path.
 
 #### Scenario: Editor creates and edits layered scenes without OpenUSD enabled
 - **WHEN** `SandboxEditor` runs with `SKY_BUILD_USD=OFF` (including on Linux) and the user invokes `File -> New Scene...`
 - **THEN** the editor SHALL create a valid layered `<scene>.world` Assembly Root plus `layers/<stem>/base.layer.world` and open it for full editing
-- **AND** opening a legacy flat `.world` SHALL remain read-only with an explicit upgrade action to layered `.world`
+- **AND** unversioned non-layered `.world` source files SHALL fail to open in `LayeredSceneDocument` with an explicit diagnostic error
 
 ### Requirement: Atomic layer saves, conflict-aware external reload, isolated PIE, and unified layer chrome
 

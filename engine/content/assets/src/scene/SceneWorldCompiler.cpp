@@ -3,13 +3,11 @@
 #include <content/assets/WorldAsset.h>
 #include <content/scene/SceneReflection.h>
 #include <content/scene/SceneStage.h>
-#include <core/archive/MemoryStreamArchive.h>
 #include <core/hash/Fnv1a.h>
 #include <framework/world/ComponentFactory.h>
 #include <framework/world/TransformComponent.h>
 #include <framework/world/WorldSubSystemRegistry.h>
 
-#include <functional>
 #include <map>
 #include <unordered_map>
 #include <unordered_set>
@@ -185,129 +183,6 @@ namespace sky::scene {
         }
 
         return CookWorldData(cookInput, out, error);
-    }
-
-    bool ExportWorldAssetToSceneStage(const WorldAssetData &data, SceneStage &stage, std::string &error)
-    {
-        error.clear();
-        WorldCookInput decoded;
-        if (!DecodeWorldData(data, decoded, error)) {
-            return false;
-        }
-
-        const Uuid transformType = ResolveComponentTypeByName("TransformComponent");
-
-        std::unordered_map<Uuid, const WorldCookActor *> actorById;
-        std::unordered_map<Uuid, TransformData>          transforms;
-        for (const auto &actor : decoded.actors) {
-            actorById.emplace(actor.uuid, &actor);
-            for (const auto &comp : actor.components) {
-                if (comp.componentType == transformType) {
-                    if (const auto *t = comp.persistentData.GetAsConst<TransformData>()) {
-                        transforms.emplace(actor.uuid, *t);
-                    }
-                }
-            }
-        }
-
-        std::unordered_map<Uuid, std::string> createdPaths;
-        std::unordered_set<Uuid>              visiting;
-        std::function<bool(const Uuid &)>     emitActor = [&](const Uuid &id) -> bool {
-            if (createdPaths.contains(id)) {
-                return true;
-            }
-            if (!visiting.insert(id).second) {
-                error = "Cyclic parent Transform reference detected while exporting World to SceneStage: " + id.ToString();
-                return false;
-            }
-            const auto found = actorById.find(id);
-            if (found == actorById.end()) {
-                visiting.erase(id);
-                return true;
-            }
-            const auto &actor = *found->second;
-
-            std::string parentPath;
-            if (const auto tIt = transforms.find(id); tIt != transforms.end() && tIt->second.parent) {
-                if (!emitActor(tIt->second.parent)) {
-                    return false;
-                }
-                if (const auto pIt = createdPaths.find(tIt->second.parent); pIt != createdPaths.end()) {
-                    parentPath = pIt->second;
-                }
-            }
-
-            std::string primPath;
-            if (const auto s = stage.CreatePrim(parentPath, actor.name, "Actor", actor.uuid, primPath); !s) {
-                error = s.message;
-                return false;
-            }
-            createdPaths.emplace(id, primPath);
-            visiting.erase(id);
-
-            if (const auto tIt = transforms.find(id); tIt != transforms.end()) {
-                const Transform &tr = tIt->second.local;
-                const Transform  idTr = Transform::GetIdentity();
-                if (const auto s = stage.SetTransformSparse(primPath, idTr, tr); !s) {
-                    error = s.message;
-                    return false;
-                }
-            }
-
-            for (const auto &comp : actor.components) {
-                if (comp.componentType == transformType) {
-                    continue;
-                }
-                const std::string compName = ResolveComponentNameByType(comp.componentType);
-                SceneValueObject  fields;
-                if (const auto s = WriteReflectedObjectToFields(comp.persistentData, fields, MakeProjectReflectionOptions(true)); !s) {
-                    error = "Failed to export component '" + compName + "': " + s.message;
-                    return false;
-                }
-                if (const auto s = stage.SetComponentFields(primPath, compName, fields); !s) {
-                    error = s.message;
-                    return false;
-                }
-            }
-            return true;
-        };
-
-        for (const auto &actor : decoded.actors) {
-            if (!emitActor(actor.uuid)) {
-                return false;
-            }
-        }
-
-        for (const auto &cfg : decoded.subSystems) {
-            if (const auto s = stage.SetWorldConfigEnabled(cfg.name, cfg.enabled); !s) {
-                error = s.message;
-                return false;
-            }
-            if (cfg.config) {
-                SceneValueObject fields;
-                if (const auto s = WriteReflectedObjectToFields(cfg.config, fields, MakeProjectReflectionOptions(true)); !s) {
-                    error = "Failed to export World subsystem config '" + cfg.name + "': " + s.message;
-                    return false;
-                }
-                if (!fields.empty()) {
-                    if (const auto s = stage.SetWorldConfigFields(cfg.name, fields); !s) {
-                        error = s.message;
-                        return false;
-                    }
-                }
-            }
-        }
-        return true;
-    }
-
-    bool UpgradeLegacyWorldJsonToStage(const std::string &legacyWorldJson, SceneStage &stage, std::string &error)
-    {
-        IMemoryArchive input(legacyWorldJson.data(), legacyWorldJson.size());
-        WorldAssetData cooked;
-        if (!CookWorldJson(input, cooked, error)) {
-            return false;
-        }
-        return ExportWorldAssetToSceneStage(cooked, stage, error);
     }
 
 } // namespace sky::scene

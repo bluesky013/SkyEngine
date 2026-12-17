@@ -466,9 +466,6 @@ namespace sky::scene {
             return WorldFileKind::LAYERED_ASSEMBLY;
         }
 
-        if (headerOrJson.find("\"actors\"") != std::string_view::npos || headerOrJson.find("\"subSystems\"") != std::string_view::npos) {
-            return WorldFileKind::LEGACY_FLAT;
-        }
         return WorldFileKind::UNKNOWN;
     }
 

@@ -263,7 +263,7 @@ namespace sky::editor {
         EXPECT_TRUE(registry->CanCreate(".preparedscene"));
         std::vector<std::string> report;
         std::string              error;
-        auto                     pending = registry->Prepare(".preparedscene", {"project", "new.preparedscene", {}}, report, error);
+        auto                     pending = registry->Prepare(".preparedscene", {"project", "new.preparedscene"}, report, error);
         ASSERT_NE(pending, nullptr);
         EXPECT_EQ(report, std::vector<std::string>{"validated source"});
         EXPECT_EQ(pending->GetInitialSourceBytes(), "initial source bytes");

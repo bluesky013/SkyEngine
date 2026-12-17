@@ -25,7 +25,7 @@ namespace sky::editor {
         if (!worldDocument || !worldDocument->SupportsStructureCommands() || pendingSceneActions.size() >= 32 ||
             selection.GetSelection().size() != 1 || selection.GetSelection().front().type != SelectionType::ENTITY)
             return;
-        PendingSceneAction request{SceneActionKind::STRUCTURE_SETTINGS, {}, {}, project.Dir(), {}, worldDocument};
+        PendingSceneAction request{SceneActionKind::STRUCTURE_SETTINGS, {}, project.Dir(), {}, worldDocument};
         if (!worldDocument->ReadTransform(selection.GetSelection().front().id, request.structure.expected))
             return;
         pendingSceneActions.push_back(std::move(request));
