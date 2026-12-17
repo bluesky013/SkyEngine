@@ -27,9 +27,8 @@ namespace sky::particle {
     struct alignas(16) GpuEmitterFrameHeader {
         Matrix4  emitterToWorld = Matrix4::Identity();
         Matrix4  worldToEmitter = Matrix4::Identity();
-        Vector4  emitterVelocityDt{0.f, 0.f, 0.f, 0.f};     // xyz=emitterVel, w=dt
-        Vector4  advectionEmitterAge{0.f, 0.f, 0.f, 0.f};   // xyz=advectionVel, w=emitterNormAge
-        Vector4  spawnHalfExtentPad{0.f, 0.f, 0.f, 0.f};    // xyz=cameraRelativeHalfExtent, w=emitterElapsedTime
+        Vector4  emitterVelocityDt{0.f, 0.f, 0.f, 0.f}; // xyz=emitterVel, w=dt
+        Vector4  timing{0.f, 0.f, 0.f, 0.f};            // x=emitterNormAge, y=emitterElapsedTime
         uint32_t spawnOpOffset  = 0u;
         uint32_t spawnOpCount   = 0u;
         uint32_t solverOpOffset = 0u;
@@ -43,7 +42,7 @@ namespace sky::particle {
         uint32_t subUvCols      = 1u;
         uint32_t subUvRows      = 1u;
     };
-    static_assert(sizeof(GpuEmitterFrameHeader) == 224 && alignof(GpuEmitterFrameHeader) == 16);
+    static_assert(sizeof(GpuEmitterFrameHeader) == 208 && alignof(GpuEmitterFrameHeader) == 16);
     static_assert(std::is_standard_layout_v<GpuEmitterFrameHeader> && std::is_trivially_copyable_v<GpuEmitterFrameHeader>);
 
     // Matches Aurora CmdDispatch (offset 16) and CmdDrawLinear (offset 32).
@@ -82,7 +81,6 @@ namespace sky::particle {
     inline constexpr uint32_t GPU_OP_FLAG_INVERT_VOLUME    = 1u << 3u;
     inline constexpr uint32_t GPU_OP_FLAG_KILL_ON_COLLIDE  = 1u << 4u;
     inline constexpr uint32_t GPU_OP_FLAG_RANDOM_SUB_UV    = 1u << 5u;
-    inline constexpr uint32_t GPU_OP_FLAG_APPLY_ADVECTION  = 1u << 6u;
     // Bits [8..11]: modifier/sub-mode enum value.
     inline constexpr uint32_t GPU_OP_MODE_SHIFT            = 8u;
     inline constexpr uint32_t GPU_OP_MODE_MASK             = 0xfu << GPU_OP_MODE_SHIFT;
@@ -214,16 +212,12 @@ namespace sky::particle {
     // ---- Pluggable Renderer 16B GPU Parameter Blocks ----
 
     struct alignas(16) GpuSpriteRenderParams {
-        Vector4 pivotStretch{0.f, 0.f, 0.f, 0.f};         // x=pivotX, y=pivotY, z=velocityStretch, w=alignment
-        Vector4 stretchLimitsSoft{0.f, 0.f, 0.5f, 0.f};   // x=minLen, y=maxLen, z=softFadeDistance, w=pad
-    };
-
-    struct alignas(16) GpuMeshRenderParams {
-        Vector4 scaleCastShadow{1.f, 1.f, 1.f, 0.f};      // xyz=meshScale, w=castShadow
+        Vector4 pivotStretch{0.f, 0.f, 0.f, 0.f};  // x=pivotX, y=pivotY, z=velocityStretch, w=alignment
+        Vector4 stretchLimits{0.f, 0.f, 0.f, 0.f}; // x=minLen, y=maxLen
     };
 
     struct alignas(16) GpuRibbonRenderParams {
-        Vector4 widthTessFace{0.1f, 1.f, 1.f, 0.f};       // x=width, y=tessellation, z=faceCamera
+        Vector4 widthTessFace{0.1f, 1.f, 1.f, 0.f}; // x=width, y=tessellation, z=faceCamera
     };
 
     template <typename T>
@@ -233,7 +227,6 @@ namespace sky::particle {
     }
 
     static_assert(IsValidGpuParamBlock<GpuSpriteRenderParams>());
-    static_assert(IsValidGpuParamBlock<GpuMeshRenderParams>());
     static_assert(IsValidGpuParamBlock<GpuRibbonRenderParams>());
 
     static_assert(IsValidGpuParamBlock<GpuInitAttributesParams>());

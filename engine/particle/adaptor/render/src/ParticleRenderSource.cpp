@@ -74,7 +74,7 @@ namespace sky::particle {
     ParticleGpuCapabilities ParticleRenderSource::GetCapabilities() const noexcept
     {
         const bool ready = gpuCapsReady.load(std::memory_order_relaxed);
-        return ParticleGpuCapabilities{ready, ready, ready, ready, false};
+        return ParticleGpuCapabilities{ready, ready, ready, ready};
     }
 
     std::optional<aurora::RendererError> ParticleRenderSource::BuildAdditions(const aurora::SceneExtensionSourceContext          &context,

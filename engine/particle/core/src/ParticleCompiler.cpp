@@ -176,7 +176,6 @@ namespace sky::particle {
 
         str(program.name.GetStr());
         u64(program.enabled ? 1u : 0u);
-        u64(program.solo ? 1u : 0u);
         u64(static_cast<uint32_t>(program.simTarget));
         u64(static_cast<uint32_t>(program.simSpace));
         u64(program.capacity);
@@ -214,7 +213,6 @@ namespace sky::particle {
         u64(c.spawnPerUnitUserParamIndex);
         f32(c.spawnPerUnitScale);
         f32(c.spawnPerUnitBias);
-        u64(static_cast<uint32_t>(c.externalInputMode));
         u64(c.bursts.size());
         for (const auto &b : c.bursts) {
             f32(b.time);
@@ -253,12 +251,7 @@ namespace sky::particle {
             str(r.name.GetStr());
             u64(static_cast<uint32_t>(r.type));
             u64(static_cast<uint32_t>(r.blend));
-            u64(static_cast<uint32_t>(r.sortMode));
-            u64(r.lit ? 1u : 0u);
-            u64(r.soft ? 1u : 0u);
             str(r.texture.ToString());
-            str(r.mesh.ToString());
-            str(r.material.ToString());
             u64(r.variantKey);
             u64(r.paramBlock.size());
             for (const auto &slot : r.paramBlock)
@@ -333,7 +326,7 @@ namespace sky::particle {
         if (!Finite(c.duration) || c.duration <= 0.f || !Finite(c.startDelay) || c.startDelay < 0.f ||
             !IsValidParticleEnum(c.loopMode) || !IsValidParticleEnum(c.completionMode) || !Finite(c.warmupSeconds) ||
             c.warmupSeconds < 0.f || c.warmupSeconds > MAX_PARTICLE_WARMUP_SECONDS || !IsValidParticleEnum(c.seedMode) ||
-            !c.localBounds.Valid() || !IsValidParticleEnum(c.externalInputMode))
+            !c.localBounds.Valid())
             return error = "Compiled emitter control parameters are invalid", false;
         if (c.spawnRateLutRow != INVALID_PARTICLE_SLOT && c.spawnRateLutRow >= program.lutAtlas.rowCount)
             return error = "Compiled spawnRate LUT row is out of bounds", false;
@@ -351,7 +344,7 @@ namespace sky::particle {
                 return error = "Compiled op dynamicSlot exceeds dynamicFloat4Count", false;
         }
         for (const auto &r : program.renderers) {
-            if (!IsValidParticleEnum(r.type) || !IsValidParticleEnum(r.blend) || !IsValidParticleEnum(r.sortMode))
+            if (!IsValidParticleEnum(r.type) || !IsValidParticleEnum(r.blend))
                 return error = "Compiled renderer enum is invalid", false;
             for (const auto &slot : r.paramBlock)
                 if (!Finite(slot))
@@ -458,7 +451,6 @@ namespace sky::particle {
             CompiledEmitterProgram program;
             program.name                = em.name;
             program.enabled             = em.enabled;
-            program.solo                = em.solo;
             program.simTarget           = em.simTarget;
             program.simSpace            = em.simSpace;
             program.capacity            = em.capacity;
@@ -650,12 +642,6 @@ namespace sky::particle {
                             } else {
                                 addDiag(emIdx, ParticleStage::EMITTER_UPDATE, opIdx, "SpawnPerUnitOp supports CONSTANT or USER_PARAM only");
                             }
-                        } else if constexpr (std::is_same_v<T, ExternalInputOp>) {
-                            if (!IsValidParticleEnum(cfg.mode)) {
-                                addDiag(emIdx, ParticleStage::EMITTER_UPDATE, opIdx, "ExternalInputOp mode invalid");
-                                return;
-                            }
-                            program.control.externalInputMode = cfg.mode;
                         } else if constexpr (std::is_same_v<T, EmitterRateScaleOp>) {
                             std::string err;
                             if (!ValidateFloatParam(cfg.rateScale, err)) {
@@ -1025,8 +1011,6 @@ namespace sky::particle {
                                 return;
                             }
                             GpuSolveForcesParams p{{dMin, cfg.angularDrag, cfg.maxSpeed, 0.f}};
-                            if (cfg.applyExternalAdvection)
-                                gpuOp.flags |= GPU_OP_FLAG_APPLY_ADVECTION;
                             if (dynMask != 0u) {
                                 gpuOp.dynamicSlot = candSlot;
                                 gpuOp.flags |= (dynMask << GPU_OP_DYN_MASK_SHIFT);
@@ -1152,35 +1136,24 @@ namespace sky::particle {
                     [&](const auto &r) {
                         using T = std::decay_t<decltype(r)>;
                         if constexpr (std::is_same_v<T, SpriteRendererConfig>) {
-                            if (!IsValidParticleEnum(r.alignment) || !IsValidParticleEnum(r.blend) || !IsValidParticleEnum(r.sortMode) ||
-                                !Finite(r.pivotOffset) || !Finite(r.velocityStretch) || r.velocityStretch < 0.f || r.velocityStretch > 10.f ||
-                                !Finite(r.stretchMinLength) || r.stretchMinLength < 0.f || !Finite(r.stretchMaxLength) ||
-                                r.stretchMaxLength < 0.f || !Finite(r.softFadeDistance) || r.softFadeDistance < 0.f) {
+                            if (!IsValidParticleEnum(r.alignment) || !IsValidParticleEnum(r.blend) || !Finite(r.pivotOffset) ||
+                                !Finite(r.velocityStretch) || r.velocityStretch < 0.f || r.velocityStretch > 10.f || !Finite(r.stretchMinLength) ||
+                                r.stretchMinLength < 0.f || !Finite(r.stretchMaxLength) || r.stretchMaxLength < 0.f) {
                                 addDiag(emIdx, ParticleStage::RENDER, rIdx, "SpriteRendererConfig is invalid");
                                 return;
                             }
-                            if (r.lit || r.soft) {
-                                addDiag(emIdx, ParticleStage::RENDER, rIdx, "Lit and soft sprite rendering are not yet implemented");
-                                return;
-                            }
                             CompiledRenderer cr;
-                            cr.name     = node.name;
-                            cr.type     = ParticleRendererType::SPRITE;
-                            cr.blend    = r.blend;
-                            cr.sortMode = r.sortMode;
-                            cr.lit      = r.lit;
-                            cr.soft     = r.soft;
-                            cr.texture  = r.texture;
-                            cr.material = r.material;
+                            cr.name    = node.name;
+                            cr.type    = ParticleRendererType::SPRITE;
+                            cr.blend   = r.blend;
+                            cr.texture = r.texture;
                             GpuSpriteRenderParams gp;
-                            gp.pivotStretch      = {r.pivotOffset.x, r.pivotOffset.y, r.velocityStretch,
-                                                    static_cast<float>(static_cast<uint32_t>(r.alignment))};
-                            gp.stretchLimitsSoft = {r.stretchMinLength, r.stretchMaxLength, r.softFadeDistance, 0.f};
+                            gp.pivotStretch  = {r.pivotOffset.x, r.pivotOffset.y, r.velocityStretch,
+                                                static_cast<float>(static_cast<uint32_t>(r.alignment))};
+                            gp.stretchLimits = {r.stretchMinLength, r.stretchMaxLength, 0.f, 0.f};
                             AppendGpuParamBlock(cr.paramBlock, gp);
                             cr.variantKey = ComputeRendererVariantKey(cr);
                             program.renderers.push_back(std::move(cr));
-                        } else if constexpr (std::is_same_v<T, MeshRendererConfig>) {
-                            addDiag(emIdx, ParticleStage::RENDER, rIdx, "MeshRendererBackend is not yet implemented");
                         } else if constexpr (std::is_same_v<T, RibbonRendererConfig>) {
                             if (!IsValidParticleEnum(r.blend) || !Finite(r.width) || r.width <= 0.f || r.tessellation == 0u ||
                                 r.tessellation > 32u) {
@@ -1188,11 +1161,10 @@ namespace sky::particle {
                                 return;
                             }
                             CompiledRenderer cr;
-                            cr.name     = node.name;
-                            cr.type     = ParticleRendererType::RIBBON;
-                            cr.blend    = r.blend;
-                            cr.texture  = r.texture;
-                            cr.material = r.material;
+                            cr.name    = node.name;
+                            cr.type    = ParticleRendererType::RIBBON;
+                            cr.blend   = r.blend;
+                            cr.texture = r.texture;
                             GpuRibbonRenderParams gp;
                             gp.widthTessFace = {r.width, static_cast<float>(r.tessellation), r.faceCamera ? 1.f : 0.f, 0.f};
                             AppendGpuParamBlock(cr.paramBlock, gp);

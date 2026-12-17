@@ -165,16 +165,7 @@ namespace sky::particle {
             }
         }
         Reconcile(*world, views);
-        if (!ResolveInputs()) {
-            if (sinkAttached) {
-                if (auto *sink = Interface<IParticleRenderSink>::Get()->GetApi())
-                    sink->RemoveWorld(publishedWorld);
-                sinkAttached = false;
-            }
-            return;
-        }
         Simulate(views, time);
-        SubmitEvents();
         Publish(*world);
     }
 
@@ -199,36 +190,8 @@ namespace sky::particle {
         }
     }
 
-    void ParticleSystem::UpdateEnableSoloFlags(Instance &instance) const
-    {
-        const bool hasComponentSolo = !instance.config.soloEmitter.GetStr().empty();
-        bool       hasAssetSolo     = false;
-        if (!hasComponentSolo) {
-            for (const auto &slot : instance.emitters) {
-                if (slot.program && slot.program->solo) {
-                    hasAssetSolo = true;
-                    break;
-                }
-            }
-        }
-        for (auto &slot : instance.emitters) {
-            if (!slot.program) {
-                slot.activeByEnableSolo = false;
-                continue;
-            }
-            if (hasComponentSolo)
-                slot.activeByEnableSolo = (slot.program->name == instance.config.soloEmitter);
-            else if (hasAssetSolo)
-                slot.activeByEnableSolo = slot.program->solo;
-            else
-                slot.activeByEnableSolo = slot.program->enabled;
-        }
-    }
-
     void ParticleSystem::Simulate(std::span<const ParticleViewInfo> views, float time)
     {
-        eventScratch.clear();
-        auto    *eventSink = Interface<IParticleEventSink>::Get()->GetApi();
         uint32_t remaining = config.maxParticles;
 
         for (const auto &id : activeInstances) {
@@ -242,16 +205,19 @@ namespace sky::particle {
                     if (!instance.view || instance.view == view.id)
                         distance = std::min(distance, (position - view.position).Length());
                 }
-                instance.culled = distance >= config.cullDistance;
-                if (!instance.culled && distance > config.lodStart) {
-                    const auto range   = std::max(1.f, config.lodEnd - config.lodStart);
-                    const auto t       = std::min(1.f, (distance - config.lodStart) / range);
-                    instance.rateScale = config.lodMinRate + (1.f - config.lodMinRate) * (1.f - t);
+                const float cullDistance = std::min(instance.lod.cullDistance, config.cullDistance);
+                const float lodStart     = std::min(instance.lod.startDistance, config.lodStart);
+                const float lodEnd       = std::max(lodStart, std::min(instance.lod.endDistance, config.lodEnd));
+                const float lodMinRate   = std::min(instance.lod.minRateScale, config.lodMinRate);
+                instance.culled          = distance >= cullDistance;
+                if (!instance.culled && distance > lodStart) {
+                    const auto range   = std::max(1.f, lodEnd - lodStart);
+                    const auto t       = std::min(1.f, (distance - lodStart) / range);
+                    instance.rateScale = lodMinRate + (1.f - lodMinRate) * (1.f - t);
                 }
             }
 
             ResolveUserParams(instance);
-            UpdateEnableSoloFlags(instance);
 
             const Matrix4 invTransform = instance.transform.Inverse();
             const Matrix4 worldToEm    = IsFiniteMatrix(invTransform) ? invTransform : Matrix4::Identity();
@@ -260,7 +226,7 @@ namespace sky::particle {
             for (auto &emitter : instance.emitters) {
                 if (!emitter.program)
                     continue;
-                if (!emitter.activeByEnableSolo) {
+                if (!emitter.program->enabled) {
                     emitter.lastStep     = {};
                     emitter.lastCpuSimMs = 0.f;
                     if (emitter.actualSimTarget == ParticleSimTarget::CPU && emitter.pool.aliveCount > 0u)
@@ -269,31 +235,22 @@ namespace sky::particle {
                 }
 
                 EmitterFrameInput frameIn;
-                frameIn.deltaSeconds         = (!instance.culled && instance.config.autoplay) ? time : 0.f;
-                frameIn.emitterToWorld       = instance.transform;
-                frameIn.worldToEmitter       = worldToEm;
-                frameIn.spawnHalfExtent      = instance.config.cameraRelative ? instance.config.spawnHalfExtent : Vector3{};
-                frameIn.componentRateScale   = instance.config.rateScale;
-                frameIn.lodRateScale         = instance.rateScale;
-                frameIn.externalRateScale    = instance.input.rateScale;
-                frameIn.externalExposure     = instance.input.exposure;
-                frameIn.externalAdvection    = emitter.advectionVelocity;
-                frameIn.externalInputsActive = instance.config.externalInputs;
-                frameIn.externalPaused       = instance.input.paused;
-                frameIn.allowSpawn           = !instance.culled && instance.config.autoplay;
-                frameIn.culled               = instance.culled;
-                frameIn.maxSpawnBudget       = allowed;
-                frameIn.resolvedUserParams   = instance.resolvedUserParams;
+                frameIn.deltaSeconds       = (!instance.culled && instance.config.autoplay) ? time : 0.f;
+                frameIn.emitterToWorld     = instance.transform;
+                frameIn.worldToEmitter     = worldToEm;
+                frameIn.componentRateScale = instance.config.rateScale;
+                frameIn.lodRateScale       = instance.rateScale;
+                frameIn.allowSpawn         = !instance.culled && instance.config.autoplay;
+                frameIn.culled             = instance.culled;
+                frameIn.maxSpawnBudget     = allowed;
+                frameIn.resolvedUserParams = instance.resolvedUserParams;
 
                 if (emitter.actualSimTarget == ParticleSimTarget::CPU) {
                     const auto t0 = std::chrono::steady_clock::now();
                     ParticleKernels::ExecuteEmitterUpdate(*emitter.program, frameIn, emitter.pool.aliveCount, emitter.state, emitter.lastStep);
                     if (emitter.lastStep.shouldSimulate) {
-                        auto *evPtr = eventSink ? &eventScratch : nullptr;
-                        ParticleKernels::ExecuteParticleSpawn(*emitter.program, emitter.lastStep.header, emitter.lastStep.dynamicArena, emitter.pool,
-                                                              evPtr);
-                        ParticleKernels::ExecuteSolverUpdate(*emitter.program, emitter.lastStep.header, emitter.lastStep.dynamicArena, emitter.pool,
-                                                             evPtr);
+                        ParticleKernels::ExecuteParticleSpawn(*emitter.program, emitter.lastStep.header, emitter.lastStep.dynamicArena, emitter.pool);
+                        ParticleKernels::ExecuteSolverUpdate(*emitter.program, emitter.lastStep.header, emitter.lastStep.dynamicArena, emitter.pool);
                     }
                     TrimPoolExcess(emitter.pool, allowed);
                     const auto t1        = std::chrono::steady_clock::now();
@@ -304,24 +261,12 @@ namespace sky::particle {
                 } else {
                     emitter.lastCpuSimMs = 0.f;
                     ParticleKernels::ExecuteEmitterUpdate(*emitter.program, frameIn, 0u, emitter.state, emitter.lastStep);
-                    if (instance.config.externalInputs) {
-                        emitter.lastStep.warmupSubsteps = 0u;
-                        emitter.lastStep.warmupSubDt    = 0.f;
-                    }
                     const uint32_t reserved = std::min(allowed, emitter.program->capacity);
                     allowed -= reserved;
                     remaining -= reserved;
                 }
             }
         }
-    }
-
-    void ParticleSystem::SubmitEvents()
-    {
-        auto *sink = Interface<IParticleEventSink>::Get()->GetApi();
-        if (!sink || eventScratch.empty())
-            return;
-        sink->Submit(eventScratch);
     }
 
     uint32_t ParticleSystem::GetActiveParticleCount() const
@@ -355,14 +300,14 @@ namespace sky::particle {
                     continue;
                 ParticleRuntimeEmitterTelemetry emTel;
                 emTel.name               = em.program->name;
-                emTel.lifecycleState     = em.activeByEnableSolo ? em.state.lifecycleState : ParticleEmitterLifecycleState::INACTIVE;
+                emTel.lifecycleState     = em.program->enabled ? em.state.lifecycleState : ParticleEmitterLifecycleState::INACTIVE;
                 emTel.requestedSimTarget = em.program->simTarget;
                 emTel.actualSimTarget    = em.actualSimTarget;
                 emTel.aliveCount         = em.actualSimTarget == ParticleSimTarget::CPU ? em.pool.aliveCount : 0u;
                 emTel.capacity           = em.program->capacity;
                 emTel.emitterAge         = em.state.emitterAge;
                 emTel.loopIndex          = em.state.loopIndex;
-                emTel.enabled            = em.activeByEnableSolo;
+                emTel.enabled            = em.program->enabled;
                 emTel.culled             = inst.culled;
                 emTel.lodRateScale       = inst.rateScale;
                 emTel.cpuSimMs           = em.lastCpuSimMs;
@@ -453,6 +398,7 @@ namespace sky::particle {
         slots.reserve(compiled.emitters.size());
         uint32_t index = 0u;
 
+        instance.lod           = compiled.settings.lod;
         instance.userParamDefs = compiled.userParameters;
         ResolveUserParams(instance);
 
@@ -488,11 +434,10 @@ namespace sky::particle {
 
             if (slot.actualSimTarget == ParticleSimTarget::CPU) {
                 slot.pool.Init(slot.program->capacity);
-                if (slot.program->control.warmupSeconds > 0.f && !instance.config.externalInputs) {
+                if (slot.program->control.warmupSeconds > 0.f) {
                     EmitterFrameInput warmIn;
                     warmIn.emitterToWorld     = instance.transform;
                     warmIn.worldToEmitter     = worldToEm;
-                    warmIn.spawnHalfExtent    = instance.config.cameraRelative ? instance.config.spawnHalfExtent : Vector3{};
                     warmIn.componentRateScale = instance.config.rateScale;
                     warmIn.allowSpawn         = instance.config.autoplay;
                     warmIn.resolvedUserParams = instance.resolvedUserParams;
@@ -505,7 +450,6 @@ namespace sky::particle {
 
         instance.emitters   = std::move(slots);
         instance.systemHash = compiled.hash;
-        UpdateEnableSoloFlags(instance);
         return true;
     }
 
@@ -525,11 +469,8 @@ namespace sky::particle {
                 continue;
             const auto &data         = component->GetData();
             const auto  finiteVector = [](const Vector3 &v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); };
-            if (!std::isfinite(data.rateScale) || data.rateScale < 0.f || !finiteVector(data.cameraOffset) || !finiteVector(data.spawnHalfExtent) ||
-                data.spawnHalfExtent.x < 0.f || data.spawnHalfExtent.y < 0.f || data.spawnHalfExtent.z < 0.f ||
-                data.spawnHalfExtent.x > MAX_PARTICLE_SPAWN_HALF_EXTENT || data.spawnHalfExtent.y > MAX_PARTICLE_SPAWN_HALF_EXTENT ||
-                data.spawnHalfExtent.z > MAX_PARTICLE_SPAWN_HALF_EXTENT) {
-                lastError = "Particle component rate or spawn region is invalid";
+            if (!std::isfinite(data.rateScale) || data.rateScale < 0.f || !finiteVector(data.cameraOffset)) {
+                lastError = "Particle component rate or camera offset is invalid";
                 continue;
             }
 
@@ -537,8 +478,7 @@ namespace sky::particle {
                 const InstanceKey key{actor->GetUuid(), view ? view->id : Uuid{}};
                 auto             &instance = instances[key];
                 const bool        changed  = instance.attachment != component->GetAttachment() || instance.config.effect != data.effect ||
-                                      instance.config.externalInputs != data.externalInputs || instance.config.cameraRelative != data.cameraRelative ||
-                                      instance.config.spawnHalfExtent != data.spawnHalfExtent;
+                                      instance.config.cameraRelative != data.cameraRelative;
                 if (changed) {
                     instance            = {};
                     instance.actorUuid  = actor->GetUuid();
@@ -593,14 +533,13 @@ namespace sky::particle {
             if (!instance.config.visible || instance.culled)
                 continue;
             for (const auto &emitter : instance.emitters) {
-                if (!emitter.program || !emitter.activeByEnableSolo || emitter.program->renderers.empty())
+                if (!emitter.program || !emitter.program->enabled || emitter.program->renderers.empty())
                     continue;
                 if (emitter.actualSimTarget == ParticleSimTarget::CPU) {
                     CpuParticleSimFrame cpuFrame;
                     cpuFrame.instanceId     = emitter.runtimeInstanceId;
                     cpuFrame.programHash    = emitter.program->hash;
                     cpuFrame.view           = instance.view;
-                    cpuFrame.inputSource    = instance.input.source;
                     cpuFrame.emitterToWorld = instance.transform;
                     cpuFrame.simSpace       = emitter.program->simSpace;
                     cpuFrame.subUvColumns   = emitter.program->subUvColumns;

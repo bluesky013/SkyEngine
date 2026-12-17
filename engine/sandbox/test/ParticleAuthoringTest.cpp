@@ -1,11 +1,8 @@
-//
-// Created on 2026/11/13.
-//
 #include "ReflectionTestEnvironment.h"
 
+#include <content/editor/WorldDocument.h>
 #include <core/file/FileSystem.h>
 #include <editor/core/asset/AssetCookService.h>
-#include <content/editor/WorldDocument.h>
 #include <editor/core/extension/ComponentEditorRegistry.h>
 #include <editor/core/property/PropertyUiMetaRegistry.h>
 #include <editor/widgets/ReflectedFormView.h>
@@ -20,9 +17,6 @@
 #include <particle/editor/ParticleEditor.h>
 #include <particle/world/ParticleComponent.h>
 #include <particle/world/ParticleSystem.h>
-#include <weather/particle/PrecipitationComponent.h>
-#include <weather/particle/WeatherParticleInputs.h>
-#include <weather/world/WeatherSystem.h>
 
 #include <cmath>
 #include <filesystem>
@@ -31,7 +25,6 @@
 using namespace sky;
 using namespace sky::editor;
 using namespace sky::particle;
-using namespace sky::weather;
 
 namespace {
     const auto *metadata = test::AddReflectionEnvironment([] {
@@ -39,7 +32,6 @@ namespace {
         RegisterParticleAssets(context);
         ParticleComponent::Reflect(context);
         RegisterParticleWorldConfig(context);
-        PrecipitationComponent::Reflect(context);
         RegisterParticleBuilder();
     });
 
@@ -87,7 +79,7 @@ namespace {
         }
     };
 
-    class WeatherPrecipitationAuthoring : public testing::TestWithParam<bool> {
+    class ParticleAuthoring : public testing::Test {
     protected:
         void SetUp() override
         {
@@ -95,7 +87,7 @@ namespace {
             std::error_code error;
             temp = std::filesystem::temp_directory_path(error);
             ASSERT_FALSE(error);
-            root = temp / ("weather-precipitation-" + Uuid::Create().ToString());
+            root = temp / ("particle-authoring-" + Uuid::Create().ToString());
             std::filesystem::create_directories(root / "assets", error);
             ASSERT_FALSE(error);
             CookConfig config;
@@ -106,12 +98,9 @@ namespace {
             source   = new NativeFileSystem(FilePath(root / "assets"));
             products = new NativeFileSystem(FilePath(root / "products"));
             AssetDataBase::Get()->SetWorkSpaceFs(source);
-            ASSERT_NO_FATAL_FAILURE(WritePrecipitationSource());
+            ASSERT_NO_FATAL_FAILURE(WriteParticleSource());
             ASSERT_NO_FATAL_FAILURE(ReopenProducts());
 
-            std::string reason;
-            weatherRegistered = RegisterWeatherWorld(reason);
-            ASSERT_TRUE(weatherRegistered) << reason;
             WorldSubSystemRegistration registration;
             registration.factory = [](World &, const Any &config) -> std::unique_ptr<IWorldSubSystem> {
                 auto system = std::make_unique<ParticleSystem>();
@@ -123,10 +112,8 @@ namespace {
             registration.makeDefaultConfig = [] { return Any(std::in_place_type<ParticleWorldConfig>); };
             particleRegistered             = WorldSubSystemRegistry::Get().Register(Name("Particle"), std::move(registration));
             ASSERT_TRUE(particleRegistered);
-            ASSERT_EQ(Interface<IParticleInputProvider>::Get()->GetApi(), nullptr);
             ASSERT_EQ(Interface<IParticleViewProvider>::Get()->GetApi(), nullptr);
             ASSERT_EQ(Interface<IParticleRenderSink>::Get()->GetApi(), nullptr);
-            Interface<IParticleInputProvider>::Get()->Register(inputs);
             Interface<IParticleViewProvider>::Get()->Register(views);
             Interface<IParticleRenderSink>::Get()->Register(sink);
             interfacesRegistered = true;
@@ -137,21 +124,18 @@ namespace {
             AssetCookService::Get()->Drain();
             AssetExecutor::Get()->WaitForAll();
             if (interfacesRegistered) {
-                Interface<IParticleInputProvider>::Get()->UnRegister();
                 Interface<IParticleViewProvider>::Get()->UnRegister();
                 Interface<IParticleRenderSink>::Get()->UnRegister();
             }
             if (particleRegistered)
                 WorldSubSystemRegistry::Get().Unregister(Name("Particle"));
-            if (weatherRegistered)
-                UnregisterWeatherWorld();
             EXPECT_TRUE(AssetManager::Get()->ResetRuntimeState());
             AssetDataBase::Get()->Reset();
             AssetDataBase::Get()->SetWorkSpaceFs({});
             AssetBuilderManager::Get()->SetCookConfig(savedConfig);
             source.Reset(nullptr);
             products.Reset(nullptr);
-            if (!root.empty() && root.parent_path() == temp && root.filename().string().starts_with("weather-precipitation-")) {
+            if (!root.empty() && root.parent_path() == temp && root.filename().string().starts_with("particle-authoring-")) {
                 std::error_code error;
                 std::filesystem::remove_all(root, error);
                 EXPECT_FALSE(error);
@@ -166,34 +150,32 @@ namespace {
             AssetManager::Get()->AddAssetProductBundle(new HashedAssetBundle(products, "common"));
         }
 
-        void WritePrecipitationSource()
+        void WriteParticleSource()
         {
-            const bool         snow = GetParam();
-            const std::string  name = snow ? "snow" : "rain";
             ParticleSystemDesc effect;
             auto              &emitter = effect.emitters.emplace_back();
-            emitter.name               = Name(name.c_str());
+            emitter.name               = Name("ambient_rain");
             emitter.capacity           = 1024u;
             emitter.simSpace           = ParticleSimSpace::WORLD;
-            emitter.emitterUpdate      = {
-                ParticleStageOpNode{Name("rate"), true, SpawnRateOp{MakeFloatConst(32.f)}},
-                ParticleStageOpNode{Name("ext"), true, ExternalInputOp{ParticleExternalInputMode::WORLD_PROVIDER}},
-            };
+            emitter.emitterUpdate      = {ParticleStageOpNode{Name("rate"), true, SpawnRateOp{MakeFloatConst(32.f)}}};
             InitAttributesOp init;
             init.lifetime = MakeFloatConst(2.f);
             init.size     = MakeFloatConst(0.1f);
+            SpawnShapeBoxOp box;
+            box.halfExtent = {8.f, 5.f, 8.f};
             InitVelocityLinearOp vel;
-            vel.velocity          = MakeVec3Const(Vector3{0.f, snow ? -1.2f : -12.f, 0.f});
+            vel.velocity          = MakeVec3Const(Vector3{0.f, -12.f, 0.f});
             emitter.particleSpawn = {
                 ParticleStageOpNode{Name("init"), true, init},
+                ParticleStageOpNode{Name("box"), true, box},
                 ParticleStageOpNode{Name("vel"), true, vel},
             };
             emitter.solverUpdate = {ParticleStageOpNode{Name("solve"), true, SolveForcesOp{}}};
             emitter.renderers    = {ParticleRendererNode{Name("sprite"), true, SpriteRendererConfig{}}};
             std::string text, serErr;
             ASSERT_TRUE(WriteParticleSystemJson(effect, text, serErr)) << serErr;
-            const auto path = name + ".particle";
-            const auto file = source->CreateOrOpenFile(path);
+            const std::string path = "ambient_rain.particle";
+            const auto        file = source->CreateOrOpenFile(path);
             ASSERT_TRUE(file);
             {
                 const auto output = file->WriteAsArchive();
@@ -228,20 +210,16 @@ namespace {
         NativeFileSystemPtr   products;
         CookConfig            savedConfig;
         Uuid                  effectId;
-        WeatherParticleInputs inputs;
         Views                 views;
         Sink                  sink;
-        bool                  weatherRegistered    = false;
         bool                  particleRegistered   = false;
         bool                  interfacesRegistered = false;
     };
 } // namespace
 
-TEST_P(WeatherPrecipitationAuthoring, SaveCookReloadAndRestartFromDisk)
+TEST_F(ParticleAuthoring, SaveCookReloadAndCameraRelativePlayWorldFromDisk)
 {
-    const bool        snow       = GetParam();
-    const std::string name       = snow ? "snow" : "rain";
-    const auto        sourceInfo = AssetDataBase::Get()->RegisterAsset(name + ".particle", false);
+    const auto sourceInfo = AssetDataBase::Get()->RegisterAsset("ambient_rain.particle", false);
     ASSERT_TRUE(sourceInfo);
     const auto id = sourceInfo->uuid;
     EXPECT_EQ(id, effectId);
@@ -250,71 +228,48 @@ TEST_P(WeatherPrecipitationAuthoring, SaveCookReloadAndRestartFromDisk)
         ASSERT_TRUE(effect.Load()) << effect.LastError();
         ASSERT_EQ(effect.Effect().emitters.size(), 1u);
         auto edited                      = effect.Effect();
-        edited.emitters.front().capacity = 512;
-        ASSERT_TRUE(effect.Apply("Adjust precipitation capacity", edited));
+        edited.emitters.front().capacity = 512u;
+        ASSERT_TRUE(effect.Apply("Adjust particle capacity", edited));
         ASSERT_TRUE(effect.Commands().Undo());
         EXPECT_EQ(effect.Effect().emitters.front().capacity, 1024u);
         ASSERT_TRUE(effect.Commands().Redo());
         ASSERT_TRUE(effect.Save()) << effect.LastError();
-        ASSERT_NO_FATAL_FAILURE(CookAndInspect(id, 512, name));
+        ASSERT_NO_FATAL_FAILURE(CookAndInspect(id, 512u, "ambient_rain"));
         ASSERT_TRUE(effect.Commands().Undo());
         ASSERT_TRUE(effect.Save()) << effect.LastError();
-        ASSERT_NO_FATAL_FAILURE(CookAndInspect(id, 1024, name));
+        ASSERT_NO_FATAL_FAILURE(CookAndInspect(id, 1024u, "ambient_rain"));
     }
-    sky::particle::editor::ParticleDocument reopened(id);
-    ASSERT_TRUE(reopened.Load()) << reopened.LastError();
-    EXPECT_EQ(reopened.Effect().emitters.front().capacity, 1024u);
 
-    const auto    worldPath = root / "assets" / (name + ".world");
+    const auto    worldPath = root / "assets" / "ambient_rain.world";
     WorldDocument document(worldPath.string(), WorldDocument::Access::LEGACY_EDITABLE);
     ASSERT_TRUE(document.Save()) << document.GetLastError();
     ASSERT_TRUE(document.Load()) << document.GetLastError();
-    ASSERT_TRUE(document.SetSubSystemEnabled("Weather", true));
     ASSERT_TRUE(document.SetSubSystemEnabled("Particle", true));
-    auto *config = document.EnsureSubSystemConfig("Weather");
-    ASSERT_TRUE(config);
-    ReflectedFormView form(nullptr, "Precipitation");
-    form.Commands().Clear();
-    form.Bind({config->Data(), GetTypeNode(*config)});
-    form.Form().SetEditCommandFactory(
-        [&](const PropertyDescriptor &property, Any value) { return document.MakeConfigEditCommand("Weather", property, std::move(value)); });
-    ASSERT_NO_FATAL_FAILURE(Edit(form, snow ? "initial.snowRate" : "initial.rainRate", Any(0.003f)));
-    ASSERT_NO_FATAL_FAILURE(Edit(form, "initial.wind", Any(Vector3{1.5f, 0, 0})));
-    form.Unbind();
-    form.Commands().Clear();
-    form.Form().SetEditCommandFactory({});
-    auto *actor = document.GetWorld()->CreateActor(snow ? "Snow" : "Rain");
+    auto *actor = document.GetWorld()->CreateActor("AmbientRain");
     ASSERT_TRUE(actor);
     auto *particle = actor->AddComponent<ParticleComponent>();
     ASSERT_TRUE(particle);
+
+    ReflectedFormView form(nullptr, "Particle");
+    form.Commands().Clear();
     form.Bind({particle->GetPersistentData(), GetTypeNode(particle->GetPersistentDataType()->registeredId)});
     form.Form().SetEditCommandFactory(
         [particle](const PropertyDescriptor &property, Any value) { return MakePersistentDataEditCommand(*particle, property, value); });
     form.SetOnEdited([&] { document.MarkDirty(); });
     ASSERT_NO_FATAL_FAILURE(Edit(form, "effect", Any(id)));
-    ASSERT_NO_FATAL_FAILURE(Edit(form, "externalInputs", Any(true)));
     ASSERT_NO_FATAL_FAILURE(Edit(form, "cameraRelative", Any(true)));
-    ASSERT_NO_FATAL_FAILURE(Edit(form, "cameraOffset", Any(Vector3{0, 5, 0})));
-    ASSERT_NO_FATAL_FAILURE(Edit(form, "spawnHalfExtent", Any(Vector3{8, 5, 8})));
-    form.Unbind();
-    form.Commands().Clear();
-    auto *precipitation = actor->AddComponent<PrecipitationComponent>();
-    ASSERT_TRUE(precipitation);
-    form.Bind({precipitation->GetPersistentData(), GetTypeNode(precipitation->GetPersistentDataType()->registeredId)});
-    form.Form().SetEditCommandFactory(
-        [precipitation](const PropertyDescriptor &property, Any value) { return MakePersistentDataEditCommand(*precipitation, property, value); });
-    ASSERT_NO_FATAL_FAILURE(Edit(form, "snow", Any(snow)));
-    ASSERT_NO_FATAL_FAILURE(Edit(form, "referenceRate", Any(0.003f)));
+    ASSERT_NO_FATAL_FAILURE(Edit(form, "cameraOffset", Any(Vector3{0.f, 5.f, 0.f})));
     ASSERT_TRUE(document.Save());
     form.Unbind();
     form.Commands().Clear();
     ASSERT_TRUE(document.Load()) << document.GetLastError();
-    for (uint32_t restart = 0; restart < 2; ++restart) {
+
+    for (uint32_t restart = 0u; restart < 2u; ++restart) {
         ASSERT_NO_FATAL_FAILURE(ReopenProducts());
         auto play = document.CreatePlayWorld();
         ASSERT_TRUE(play) << document.GetLastError();
         play->StartSimulation();
-        for (uint32_t frame = 0; frame < 8; ++frame) {
+        for (uint32_t frame = 0u; frame < 8u; ++frame) {
             play->Tick(0.125f);
             AssetExecutor::Get()->WaitForAll();
         }
@@ -323,12 +278,11 @@ TEST_P(WeatherPrecipitationAuthoring, SaveCookReloadAndRestartFromDisk)
         ASSERT_EQ(sink.frame->cpuFrames.size(), 1u);
         const auto &emitter = sink.frame->cpuFrames.front();
         EXPECT_EQ(emitter.view, views.view.id);
-        ASSERT_TRUE(emitter.inputSource.has_value());
         ASSERT_FALSE(emitter.states.empty());
         for (const auto &instance : emitter.states) {
             EXPECT_TRUE(std::isfinite(instance.position.y));
-            EXPECT_GT(instance.position.x, 85.f);
-            EXPECT_LT(instance.position.x, 120.f);
+            EXPECT_GT(instance.position.x, 90.f);
+            EXPECT_LT(instance.position.x, 110.f);
             EXPECT_GT(instance.position.z, 190.f);
             EXPECT_LT(instance.position.z, 210.f);
         }
@@ -338,55 +292,13 @@ TEST_P(WeatherPrecipitationAuthoring, SaveCookReloadAndRestartFromDisk)
     }
 }
 
-TEST(WeatherPrecipitationEditing, InvalidParametersPreserveInspectorValuesAndHistory)
-{
-    PrecipitationComponent component;
-    ReflectedFormView      view(nullptr, "Precipitation");
-    view.Commands().Clear();
-    view.Bind({component.GetPersistentData(), GetTypeNode(component.GetPersistentDataType()->registeredId)});
-    view.Form().SetEditCommandFactory(
-        [&component](const PropertyDescriptor &property, Any value) { return MakePersistentDataEditCommand(component, property, value); });
-    uint32_t edits = 0;
-    view.SetOnEdited([&] { ++edits; });
-    const auto reject = [&](const char *path, float value) {
-        view.Refresh();
-        auto *field = FindField(view.Form().GetSections().front().fields, path);
-        ASSERT_NE(field, nullptr);
-        EXPECT_FALSE(view.Form().Edit(*field, Any(value), view.Commands()));
-    };
-    const auto initial = component.GetSettings();
-    ASSERT_NO_FATAL_FAILURE(reject("exposure", -1.f));
-    ASSERT_NO_FATAL_FAILURE(reject("referenceRate", 0.f));
-    ASSERT_NO_FATAL_FAILURE(reject("windInfluence", -1.f));
-    EXPECT_FLOAT_EQ(component.GetSettings().exposure, initial.exposure);
-    EXPECT_FLOAT_EQ(component.GetSettings().referenceRate, initial.referenceRate);
-    EXPECT_FLOAT_EQ(component.GetSettings().windInfluence, initial.windInfluence);
-    EXPECT_EQ(edits, 0u);
-    EXPECT_EQ(view.Commands().GetUndoCount(), 0u);
-    EXPECT_EQ(view.Commands().GetRedoCount(), 0u);
-
-    ASSERT_NO_FATAL_FAILURE(Edit(view, "exposure", Any(0.5f)));
-    EXPECT_FLOAT_EQ(component.GetSettings().exposure, 0.5f);
-    ASSERT_TRUE(view.Commands().Undo());
-    EXPECT_FLOAT_EQ(component.GetSettings().exposure, initial.exposure);
-    const auto undoCount = view.Commands().GetUndoCount();
-    ASSERT_NO_FATAL_FAILURE(reject("referenceRate", 0.f));
-    EXPECT_EQ(view.Commands().GetUndoCount(), undoCount);
-    EXPECT_EQ(view.Commands().GetRedoCount(), 1u);
-    EXPECT_EQ(edits, 1u);
-    ASSERT_TRUE(view.Commands().Redo());
-    EXPECT_FLOAT_EQ(component.GetSettings().exposure, 0.5f);
-}
-
-TEST(WeatherPrecipitationEditing, ParticleRateScaleTextPreservesValuesAboveOneAndHistory)
+TEST(ParticleAuthoringEditing, ParticleRateScaleTextPreservesValuesAboveOneAndHistory)
 {
     ParticleComponent component;
     component.SetRateScale(2.5f);
     ReflectedFormView view(nullptr, "Particle");
     view.Commands().Clear();
-    PropertyUiMetaRegistry::Get()
-        ->ForType<ParticleComponentData>()
-        .Member("rateScale", PropertyUiMeta{.rangeMin = 0.0});
+    PropertyUiMetaRegistry::Get()->ForType<ParticleComponentData>().Member("rateScale", PropertyUiMeta{.rangeMin = 0.0});
     struct UiMetaScope {
         ~UiMetaScope()
         {
@@ -396,7 +308,7 @@ TEST(WeatherPrecipitationEditing, ParticleRateScaleTextPreservesValuesAboveOneAn
     view.Bind({component.GetPersistentData(), GetTypeNode(component.GetPersistentDataType()->registeredId)});
     view.Form().SetEditCommandFactory(
         [&component](const PropertyDescriptor &property, Any value) { return MakePersistentDataEditCommand(component, property, value); });
-    uint32_t edits = 0;
+    uint32_t edits = 0u;
     view.SetOnEdited([&] { ++edits; });
 
     const auto commit = [&](const char *replacement) {
@@ -422,7 +334,7 @@ TEST(WeatherPrecipitationEditing, ParticleRateScaleTextPreservesValuesAboveOneAn
             key.keyCode = 0x24;
             view.OnKeyEvent(key);
             key.keyCode = 0x2E;
-            for (uint32_t index = 0; index < 64; ++index)
+            for (uint32_t index = 0u; index < 64u; ++index)
                 view.OnKeyEvent(key);
             ui::UITextInputEvent text;
             text.text = replacement;
@@ -462,5 +374,3 @@ TEST(WeatherPrecipitationEditing, ParticleRateScaleTextPreservesValuesAboveOneAn
     EXPECT_FLOAT_EQ(component.GetRateScale(), 0.f);
     view.Commands().Clear();
 }
-
-INSTANTIATE_TEST_SUITE_P(PrecipitationKinds, WeatherPrecipitationAuthoring, testing::Bool());

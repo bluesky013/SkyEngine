@@ -64,12 +64,6 @@ namespace sky::particle {
                  .EnumRange(ParticleSeedMode::AUTO, ParticleSeedMode::END)
                  .GetStatus() && ok;
 
-        ok = ctx->Register<ParticleExternalInputMode>("ParticleExternalInputMode")
-                 SKY_PE(ParticleExternalInputMode, NONE)
-                 SKY_PE(ParticleExternalInputMode, WORLD_PROVIDER)
-                 .EnumRange(ParticleExternalInputMode::NONE, ParticleExternalInputMode::END)
-                 .GetStatus() && ok;
-
         ok = ctx->Register<ParticleParamMode>("ParticleParamMode")
                  SKY_PE(ParticleParamMode, CONSTANT)
                  SKY_PE(ParticleParamMode, RANGE)
@@ -111,7 +105,6 @@ namespace sky::particle {
 
         ok = ctx->Register<ParticleRendererType>("ParticleRendererType")
                  SKY_PE(ParticleRendererType, SPRITE)
-                 SKY_PE(ParticleRendererType, MESH)
                  SKY_PE(ParticleRendererType, RIBBON)
                  .EnumRange(ParticleRendererType::SPRITE, ParticleRendererType::END)
                  .GetStatus() && ok;
@@ -128,12 +121,6 @@ namespace sky::particle {
                  SKY_PE(ParticleBlendMode, ADDITIVE)
                  SKY_PE(ParticleBlendMode, PREMULTIPLIED)
                  .EnumRange(ParticleBlendMode::ALPHA, ParticleBlendMode::END)
-                 .GetStatus() && ok;
-
-        ok = ctx->Register<ParticleSortMode>("ParticleSortMode")
-                 SKY_PE(ParticleSortMode, NONE)
-                 SKY_PE(ParticleSortMode, BACK_TO_FRONT)
-                 .EnumRange(ParticleSortMode::NONE, ParticleSortMode::END)
                  .GetStatus() && ok;
 
         ok = ctx->Register<ParticleEmitterLifecycleState>("ParticleEmitterLifecycleState")
@@ -153,6 +140,46 @@ namespace sky::particle {
                  SKY_PE(ParticlePresetKind, PRECIPITATION)
                  SKY_PE(ParticlePresetKind, VORTEX_SWIRL)
                  .EnumRange(ParticlePresetKind::SPARKS, ParticlePresetKind::END)
+                 .GetStatus() && ok;
+
+        ok = ctx->Register<ParticleOpCode>("ParticleOpCode")
+                 SKY_PE(ParticleOpCode, EMITTER_LIFECYCLE)
+                 SKY_PE(ParticleOpCode, EMITTER_WARMUP)
+                 SKY_PE(ParticleOpCode, EMITTER_SEED)
+                 SKY_PE(ParticleOpCode, EMITTER_BOUNDS)
+                 SKY_PE(ParticleOpCode, SPAWN_RATE)
+                 SKY_PE(ParticleOpCode, SPAWN_BURST)
+                 SKY_PE(ParticleOpCode, SPAWN_PER_UNIT)
+                 SKY_PE(ParticleOpCode, EMITTER_RATE_SCALE)
+                 SKY_PE(ParticleOpCode, INIT_ATTRIBUTES)
+                 SKY_PE(ParticleOpCode, SPAWN_SHAPE_POINT)
+                 SKY_PE(ParticleOpCode, SPAWN_SHAPE_BOX)
+                 SKY_PE(ParticleOpCode, SPAWN_SHAPE_SPHERE)
+                 SKY_PE(ParticleOpCode, SPAWN_SHAPE_CONE)
+                 SKY_PE(ParticleOpCode, SPAWN_SHAPE_CYLINDER)
+                 SKY_PE(ParticleOpCode, SPAWN_SHAPE_RING)
+                 SKY_PE(ParticleOpCode, SPAWN_SHAPE_LINE)
+                 SKY_PE(ParticleOpCode, INIT_VELOCITY_LINEAR)
+                 SKY_PE(ParticleOpCode, INIT_VELOCITY_RADIAL)
+                 SKY_PE(ParticleOpCode, INIT_VELOCITY_CONE)
+                 SKY_PE(ParticleOpCode, INHERIT_EMITTER_VELOCITY)
+                 SKY_PE(ParticleOpCode, FORCE_GRAVITY)
+                 SKY_PE(ParticleOpCode, FORCE_WIND)
+                 SKY_PE(ParticleOpCode, FORCE_POINT_ATTRACTOR)
+                 SKY_PE(ParticleOpCode, FORCE_VORTEX)
+                 SKY_PE(ParticleOpCode, FORCE_CURL_NOISE)
+                 SKY_PE(ParticleOpCode, FORCE_ACCELERATION)
+                 SKY_PE(ParticleOpCode, SOLVE_FORCES_AND_VELOCITY)
+                 SKY_PE(ParticleOpCode, MOD_SIZE_OVER_LIFE)
+                 SKY_PE(ParticleOpCode, MOD_COLOR_OVER_LIFE)
+                 SKY_PE(ParticleOpCode, MOD_ROTATION_OVER_LIFE)
+                 SKY_PE(ParticleOpCode, MOD_VELOCITY_SCALE_OVER_LIFE)
+                 SKY_PE(ParticleOpCode, MOD_COLOR_BY_SPEED)
+                 SKY_PE(ParticleOpCode, MOD_SUB_UV)
+                 SKY_PE(ParticleOpCode, CONSTRAINT_KILL_BOX)
+                 SKY_PE(ParticleOpCode, CONSTRAINT_KILL_SPHERE)
+                 SKY_PE(ParticleOpCode, CONSTRAINT_PLANAR_COLLISION)
+                 .EnumRange(ParticleOpCode::EMITTER_LIFECYCLE, ParticleOpCode::END)
                  .GetStatus() && ok;
 
         // ---- Canonical Per-Particle Private Attributes (ParticleState, 96B GPU-aligned) ----
@@ -336,12 +363,6 @@ namespace sky::particle {
                  .GetStatus() && ok;
         cat.BindOp<SpawnPerUnitOp>(ctx, ParticleOpCode::SPAWN_PER_UNIT, ParticleStage::EMITTER_UPDATE, true);
 
-        ok = ctx->Register<ExternalInputOp>("ExternalInputOp")
-                 SKY_PF(ExternalInputOp, mode)
-                 .VerifyAllMembersRegistered()
-                 .GetStatus() && ok;
-        cat.BindOp<ExternalInputOp>(ctx, ParticleOpCode::EXTERNAL_INPUT, ParticleStage::EMITTER_UPDATE, true);
-
         ok = ctx->Register<EmitterRateScaleOp>("EmitterRateScaleOp")
                  SKY_PF(EmitterRateScaleOp, rateScale)
                  .VerifyAllMembersRegistered()
@@ -513,7 +534,6 @@ namespace sky::particle {
                  SKY_PF(SolveForcesOp, linearDrag)
                  SKY_PF(SolveForcesOp, angularDrag).Property(kMin, Any(0.f))
                  SKY_PF(SolveForcesOp, maxSpeed).Property(kMin, Any(0.f))
-                 SKY_PF(SolveForcesOp, applyExternalAdvection)
                  .VerifyAllMembersRegistered()
                  .GetStatus() && ok;
         cat.BindOp<SolveForcesOp>(ctx, ParticleOpCode::SOLVE_FORCES_AND_VELOCITY, ParticleStage::SOLVER_UPDATE, true);
@@ -599,33 +619,17 @@ namespace sky::particle {
                  SKY_PF(SpriteRendererConfig, alignment)
                  SKY_PF(SpriteRendererConfig, blend)
                  SKY_PF(SpriteRendererConfig, texture).Property(kAsset, Any(std::string("AuroraTexture")))
-                 SKY_PF(SpriteRendererConfig, material).Property(kAsset, Any(std::string("AuroraMaterialInstance")))
                  SKY_PF(SpriteRendererConfig, pivotOffset)
                  SKY_PF(SpriteRendererConfig, velocityStretch).Property(kMin, Any(0.f)).Property(kMax, Any(10.f))
                  SKY_PF(SpriteRendererConfig, stretchMinLength).Property(kMin, Any(0.f))
                  SKY_PF(SpriteRendererConfig, stretchMaxLength).Property(kMin, Any(0.f))
-                 SKY_PF(SpriteRendererConfig, sortMode)
-                 SKY_PF(SpriteRendererConfig, lit)
-                 SKY_PF(SpriteRendererConfig, soft)
-                 SKY_PF(SpriteRendererConfig, softFadeDistance).Property(kMin, Any(0.f))
                  .VerifyAllMembersRegistered()
                  .GetStatus() && ok;
         cat.BindRenderer<SpriteRendererConfig>(ctx, ParticleRendererType::SPRITE);
 
-        ok = ctx->Register<MeshRendererConfig>("MeshRendererConfig")
-                 SKY_PF(MeshRendererConfig, mesh).Property(kAsset, Any(std::string("AuroraMesh")))
-                 SKY_PF(MeshRendererConfig, material).Property(kAsset, Any(std::string("AuroraMaterialInstance")))
-                 SKY_PF(MeshRendererConfig, meshScale)
-                 SKY_PF(MeshRendererConfig, sortMode)
-                 SKY_PF(MeshRendererConfig, castShadow)
-                 .VerifyAllMembersRegistered()
-                 .GetStatus() && ok;
-        cat.BindRenderer<MeshRendererConfig>(ctx, ParticleRendererType::MESH);
-
         ok = ctx->Register<RibbonRendererConfig>("RibbonRendererConfig")
                  SKY_PF(RibbonRendererConfig, blend)
                  SKY_PF(RibbonRendererConfig, texture).Property(kAsset, Any(std::string("AuroraTexture")))
-                 SKY_PF(RibbonRendererConfig, material).Property(kAsset, Any(std::string("AuroraMaterialInstance")))
                  SKY_PF(RibbonRendererConfig, width).Property(kMin, Any(0.001f))
                  SKY_PF(RibbonRendererConfig, tessellation).Property(kMin, Any(1u)).Property(kMax, Any(32u))
                  SKY_PF(RibbonRendererConfig, faceCamera)
@@ -649,7 +653,6 @@ namespace sky::particle {
         ok = ctx->Register<ParticleEmitterDesc>("ParticleEmitterDesc")
                  SKY_PF(ParticleEmitterDesc, name)
                  SKY_PF(ParticleEmitterDesc, enabled)
-                 SKY_PF(ParticleEmitterDesc, solo)
                  SKY_PF(ParticleEmitterDesc, simTarget)
                  SKY_PF(ParticleEmitterDesc, simSpace)
                  SKY_PF(ParticleEmitterDesc, capacity).Property(kMin, Any(1u)).Property(kMax, Any(MAX_PARTICLE_CAPACITY))

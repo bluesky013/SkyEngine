@@ -109,8 +109,7 @@ void CSMain(uint3 id : SV_DispatchThreadID)
     uint slot = gAliveIn[tid];
     ParticleStateGpu p = LoadParticleState(gStates, slot);
     float dt = gFrame.emitterVelocityDt.w;
-    float elapsed = gFrame.spawnHalfExtentPad.w;
-    float3 advection = gFrame.advectionEmitterAge.xyz;
+    float elapsed = gFrame.timing.y;
 
     p.age += dt;
     bool killed = (p.age >= p.lifetime);
@@ -208,8 +207,7 @@ void CSMain(uint3 id : SV_DispatchThreadID)
                     if (spd2 > dl.z * dl.z)
                         p.velocity *= (dl.z * rsqrt(spd2));
                 }
-                float3 moveVel = p.velocity + (((flags & GPU_OP_FLAG_APPLY_ADVECTION) != 0u) ? advection : float3(0, 0, 0));
-                p.position += moveVel * dt;
+                p.position += p.velocity * dt;
                 if (dl.y > 0.0)
                     p.angularVelocity *= exp(-dl.y * dt);
                 p.rotation += p.angularVelocity * dt;

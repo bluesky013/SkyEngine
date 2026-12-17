@@ -29,7 +29,7 @@ TEST(ParticleCoreTest, StateAndGpuLayoutsAreCrossPlatform16ByteAligned)
     EXPECT_EQ(sizeof(ParticleState), 96u);
     EXPECT_EQ(alignof(ParticleState), 16u);
     EXPECT_EQ(sizeof(GpuStageOp), 16u);
-    EXPECT_EQ(sizeof(GpuEmitterFrameHeader), 224u);
+    EXPECT_EQ(sizeof(GpuEmitterFrameHeader), 208u);
     EXPECT_EQ(sizeof(GpuEmitterCounterBlock), 64u);
 
     const Color    c{0.25f, 0.5f, 0.75f, 1.f};
@@ -109,7 +109,7 @@ TEST(ParticleCoreTest, PreservesInitialSizeAndColorWithOverLifeModifiersAndSimul
     em.solverUpdate.push_back({Name("grav"), true, GravityForceOp{MakeVec3Const({0.f, -9.81f, 0.f}), MakeFloatConst(1.f), ParticleSimSpace::WORLD}});
     em.solverUpdate.push_back({Name("wind"), true, WindForceOp{MakeVec3UserParam("windVec"), MakeFloatConst(1.f), ParticleSimSpace::WORLD}});
     em.solverUpdate.push_back({Name("curl"), true, CurlNoiseForceOp{1.2f, MakeFloatConst(0.5f), {0.f, 0.f, 0.f}, 1u, ParticleSimSpace::WORLD}});
-    em.solverUpdate.push_back({Name("solve"), true, SolveForcesOp{MakeFloatConst(0.2f), 0.f, 20.f, true}});
+    em.solverUpdate.push_back({Name("solve"), true, SolveForcesOp{MakeFloatConst(0.2f), 0.f, 20.f}});
     em.solverUpdate.push_back({Name("size_life"), true, SizeOverLifeOp{ParticleModifierMode::MULTIPLY_INITIAL, {{{0.f, 2.f}, {1.f, 2.f}}}}});
     em.solverUpdate.push_back({Name("color_life"), true,
                                ColorOverLifeOp{ParticleModifierMode::MULTIPLY_INITIAL, {{{0.f, {0.5f, 0.5f, 1.f, 1.f}}, {1.f, {0.5f, 0.5f, 1.f, 1.f}}}}}});

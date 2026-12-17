@@ -68,7 +68,6 @@ namespace sky::particle {
         float                     spawnPerUnitScale          = 1.f;
         float                     spawnPerUnitBias           = 0.f;
 
-        ParticleExternalInputMode       externalInputMode = ParticleExternalInputMode::NONE;
         std::vector<CompiledBurstEntry> bursts;
     };
 
@@ -77,12 +76,7 @@ namespace sky::particle {
         Name                 name;
         ParticleRendererType type       = ParticleRendererType::SPRITE;
         ParticleBlendMode    blend      = ParticleBlendMode::ALPHA;
-        ParticleSortMode     sortMode   = ParticleSortMode::NONE;
-        bool                 lit        = false;
-        bool                 soft       = false;
         Uuid                 texture;
-        Uuid                 mesh;
-        Uuid                 material;
         uint32_t             variantKey = 0u;
         std::vector<Vector4> paramBlock; // Variable-length 16B GPU render parameters.
     };
@@ -93,12 +87,7 @@ namespace sky::particle {
         const auto mix = [&](uint32_t v) { key = (key ^ v) * 16777619u; };
         mix(static_cast<uint32_t>(r.type));
         mix(static_cast<uint32_t>(r.blend));
-        mix(static_cast<uint32_t>(r.sortMode));
-        mix(r.lit ? 1u : 0u);
-        mix(r.soft ? 2u : 0u);
-        mix(r.texture ? 4u : 0u);
-        mix(r.mesh ? 8u : 0u);
-        mix(r.material ? 16u : 0u);
+        mix(r.texture ? 1u : 0u);
         return key;
     }
 
@@ -106,7 +95,6 @@ namespace sky::particle {
         uint64_t                         hash      = 0u;
         Name                             name;
         bool                             enabled   = true;
-        bool                             solo      = false;
         ParticleSimTarget                simTarget = ParticleSimTarget::CPU;
         ParticleSimSpace                 simSpace  = ParticleSimSpace::WORLD;
         uint32_t                         capacity  = 0u;

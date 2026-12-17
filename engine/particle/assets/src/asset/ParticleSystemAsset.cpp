@@ -6,7 +6,7 @@
 namespace sky::particle {
     namespace {
         constexpr uint32_t MAGIC   = 0x50454350u; // 'PECP'
-        constexpr uint32_t VERSION = 5u;
+        constexpr uint32_t VERSION = 6u;
 
         void SaveVec3(BinaryOutputArchive &ar, const Vector3 &v)
         {
@@ -43,7 +43,6 @@ namespace sky::particle {
             ar.SaveValue(e.hash);
             ar.SaveValue(e.name.GetStr());
             ar.SaveValue(e.enabled);
-            ar.SaveValue(e.solo);
             ar.SaveValue(static_cast<uint32_t>(e.simTarget));
             ar.SaveValue(static_cast<uint32_t>(e.simSpace));
             ar.SaveValue(e.capacity);
@@ -82,7 +81,6 @@ namespace sky::particle {
             ar.SaveValue(c.spawnPerUnitUserParamIndex);
             ar.SaveValue(c.spawnPerUnitScale);
             ar.SaveValue(c.spawnPerUnitBias);
-            ar.SaveValue(static_cast<uint32_t>(c.externalInputMode));
             ar.SaveValue(static_cast<uint32_t>(c.bursts.size()));
             for (const auto &b : c.bursts) {
                 ar.SaveValue(b.time);
@@ -122,12 +120,7 @@ namespace sky::particle {
                 ar.SaveValue(r.name.GetStr());
                 ar.SaveValue(static_cast<uint32_t>(r.type));
                 ar.SaveValue(static_cast<uint32_t>(r.blend));
-                ar.SaveValue(static_cast<uint32_t>(r.sortMode));
-                ar.SaveValue(r.lit);
-                ar.SaveValue(r.soft);
                 ar.SaveValue(r.texture);
-                ar.SaveValue(r.mesh);
-                ar.SaveValue(r.material);
                 ar.SaveValue(r.variantKey);
                 ar.SaveValue(static_cast<uint32_t>(r.paramBlock.size()));
                 for (const auto &slot : r.paramBlock)
@@ -144,7 +137,6 @@ namespace sky::particle {
                 return false;
             e.name = Name(name.c_str());
             ar.LoadValue(e.enabled);
-            ar.LoadValue(e.solo);
             uint32_t simTarget = 0u, simSpace = 0u;
             ar.LoadValue(simTarget);
             ar.LoadValue(simSpace);
@@ -166,7 +158,6 @@ namespace sky::particle {
             uint32_t loopMode   = 0u;
             uint32_t compMode   = 0u;
             uint32_t seedMode   = 0u;
-            uint32_t extMode    = 0u;
             uint32_t burstCount = 0u;
             ar.LoadValue(c.duration);
             ar.LoadValue(c.startDelay);
@@ -193,16 +184,14 @@ namespace sky::particle {
             ar.LoadValue(c.spawnPerUnitUserParamIndex);
             ar.LoadValue(c.spawnPerUnitScale);
             ar.LoadValue(c.spawnPerUnitBias);
-            ar.LoadValue(extMode);
             ar.LoadValue(burstCount);
             if (!ar.IsValid() || loopMode >= static_cast<uint32_t>(ParticleLoopMode::END) ||
                 compMode >= static_cast<uint32_t>(ParticleCompletionMode::END) || seedMode >= static_cast<uint32_t>(ParticleSeedMode::END) ||
-                extMode >= static_cast<uint32_t>(ParticleExternalInputMode::END) || burstCount > MAX_PARTICLE_OPS_PER_STAGE)
+                burstCount > MAX_PARTICLE_OPS_PER_STAGE)
                 return false;
-            c.loopMode          = static_cast<ParticleLoopMode>(loopMode);
-            c.completionMode    = static_cast<ParticleCompletionMode>(compMode);
-            c.seedMode          = static_cast<ParticleSeedMode>(seedMode);
-            c.externalInputMode = static_cast<ParticleExternalInputMode>(extMode);
+            c.loopMode       = static_cast<ParticleLoopMode>(loopMode);
+            c.completionMode = static_cast<ParticleCompletionMode>(compMode);
+            c.seedMode       = static_cast<ParticleSeedMode>(seedMode);
             c.bursts.resize(burstCount);
             for (auto &b : c.bursts) {
                 ar.LoadValue(b.time);
@@ -263,25 +252,19 @@ namespace sky::particle {
             e.renderers.resize(rendererCount);
             for (auto &r : e.renderers) {
                 std::string rName;
-                uint32_t    rType = 0u, rBlend = 0u, rSort = 0u, pCount = 0u;
+                uint32_t    rType = 0u, rBlend = 0u, pCount = 0u;
                 ar.LoadValue(rName);
                 ar.LoadValue(rType);
                 ar.LoadValue(rBlend);
-                ar.LoadValue(rSort);
-                ar.LoadValue(r.lit);
-                ar.LoadValue(r.soft);
                 ar.LoadValue(r.texture);
-                ar.LoadValue(r.mesh);
-                ar.LoadValue(r.material);
                 ar.LoadValue(r.variantKey);
                 ar.LoadValue(pCount);
                 if (!ar.IsValid() || rName.size() > 256u || rType >= static_cast<uint32_t>(ParticleRendererType::END) ||
-                    rBlend >= static_cast<uint32_t>(ParticleBlendMode::END) || rSort >= static_cast<uint32_t>(ParticleSortMode::END) || pCount > 64u)
+                    rBlend >= static_cast<uint32_t>(ParticleBlendMode::END) || pCount > 64u)
                     return false;
-                r.name     = Name(rName.c_str());
-                r.type     = static_cast<ParticleRendererType>(rType);
-                r.blend    = static_cast<ParticleBlendMode>(rBlend);
-                r.sortMode = static_cast<ParticleSortMode>(rSort);
+                r.name  = Name(rName.c_str());
+                r.type  = static_cast<ParticleRendererType>(rType);
+                r.blend = static_cast<ParticleBlendMode>(rBlend);
                 r.paramBlock.resize(pCount);
                 for (auto &slot : r.paramBlock)
                     LoadVec4(ar, slot);

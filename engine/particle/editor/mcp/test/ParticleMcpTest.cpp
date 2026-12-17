@@ -174,10 +174,16 @@ TEST_F(ParticleMcpFixture, SchemaResourceIsGeneratedFromReflectionWithAllFiveSta
     ASSERT_TRUE(doc.HasMember("stages"));
     const auto &stages = doc["stages"];
     EXPECT_EQ(stages["emitterInit"].Size(), 4u);
-    EXPECT_EQ(stages["emitterUpdate"].Size(), 5u);
+    EXPECT_EQ(stages["emitterUpdate"].Size(), 4u);
     EXPECT_EQ(stages["particleSpawn"].Size(), 12u);
     EXPECT_EQ(stages["solverUpdate"].Size(), 16u);
-    EXPECT_EQ(stages["renderers"].Size(), 3u);
+    EXPECT_EQ(stages["renderers"].Size(), 2u);
+    for (const char *stageKey : {"emitterInit", "emitterUpdate", "particleSpawn", "solverUpdate"}) {
+        for (const auto &op : stages[stageKey].GetArray()) {
+            ASSERT_TRUE(op.HasMember("opCode") && op["opCode"].IsString());
+            EXPECT_GT(op["opCode"].GetStringLength(), 0u);
+        }
+    }
     EXPECT_EQ(doc["presets"].Size(), static_cast<rapidjson::SizeType>(ParticlePresetKind::END));
     EXPECT_TRUE(doc.HasMember("gpuCapabilities"));
     EXPECT_TRUE(doc.HasMember("limits"));
@@ -228,7 +234,7 @@ TEST_F(ParticleMcpFixture, MultiEmitterCreateInspectSystemEditStageEditAndInstan
     ASSERT_TRUE(ParseJson(emRes.content, emDoc));
     EXPECT_STREQ(emDoc["emitter"]["name"].GetString(), "sparks");
 
-    // 3. System-level atomic edit: duplicate emitter, toggle enabled/solo, reorder.
+    // 3. System-level atomic edit: duplicate emitter, toggle state, reorder.
     const auto sysEditRes = CallToolSync("particle_system_edit", R"({
         "assetUuid": ")" + assetUuid + R"(",
         "cook": false,
@@ -269,11 +275,12 @@ TEST_F(ParticleMcpFixture, MultiEmitterCreateInspectSystemEditStageEditAndInstan
     ASSERT_TRUE(ParseJson(inspectRes.contentJson, inspected));
     EXPECT_GE(inspected["summary"]["dynamicFloat4Count"].GetUint(), 1u);
 
-    // 6. Edit scene actor instance via particle_instance_edit (soloEmitter + userParamOverrides) with Undo.
+    // 6. Edit scene actor instance via particle_instance_edit (rateScale + budget + cameraOffset + userParamOverrides) with Undo.
     const auto instEditRes = CallToolSync("particle_instance_edit", R"({
         "actorUuid": ")" + actorUuid + R"(",
         "rateScale": 2.0,
-        "soloEmitter": "sparks",
+        "budget": 64,
+        "cameraOffset": [0.0, 8.0, 0.0],
         "userParamOverrides": [
             {"name": "wind", "type": "VEC3", "vec3Value": [3.0, 0.0, 0.0]}
         ]
@@ -284,7 +291,8 @@ TEST_F(ParticleMcpFixture, MultiEmitterCreateInspectSystemEditStageEditAndInstan
     auto *pc = actor->GetComponent<ParticleComponent>();
     ASSERT_NE(pc, nullptr);
     EXPECT_FLOAT_EQ(pc->GetRateScale(), 2.f);
-    EXPECT_EQ(pc->GetSoloEmitter().GetStr(), "sparks");
+    EXPECT_EQ(pc->GetBudget(), 64u);
+    EXPECT_FLOAT_EQ(pc->GetCameraOffset().y, 8.f);
     ASSERT_EQ(pc->GetUserParamOverrides().size(), 1u);
     EXPECT_FLOAT_EQ(pc->GetUserParamOverrides()[0].vec3Value.x, 3.f);
 
@@ -300,7 +308,8 @@ TEST_F(ParticleMcpFixture, MultiEmitterCreateInspectSystemEditStageEditAndInstan
     // Undo instance edit restores previous values.
     ASSERT_TRUE(EditorCore::GetCommandService().Undo());
     EXPECT_FLOAT_EQ(pc->GetRateScale(), 1.f);
-    EXPECT_TRUE(pc->GetSoloEmitter().GetStr().empty());
+    EXPECT_EQ(pc->GetBudget(), 0u);
+    EXPECT_FLOAT_EQ(pc->GetCameraOffset().y, 10.f);
 }
 
 TEST_F(ParticleMcpFixture, ProceduralTextureToolGeneratesValidPng)

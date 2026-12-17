@@ -22,7 +22,6 @@ namespace sky::particle {
         bool indirectDraw     = false;
         bool indirectDispatch = false;
         bool storageBuffers   = false;
-        bool sort             = false;
 
         bool SupportsGpuParticles() const noexcept
         {

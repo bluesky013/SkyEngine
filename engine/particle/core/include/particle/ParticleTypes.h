@@ -20,7 +20,6 @@ namespace sky::particle {
     inline constexpr uint32_t MAX_PARTICLE_KEYS             = 4096u;
     inline constexpr uint32_t MAX_PARTICLE_SUB_UV_DIMENSION = 65535u;
     inline constexpr float    MAX_PARTICLE_WARMUP_SECONDS   = 60.f;
-    inline constexpr float    MAX_PARTICLE_SPAWN_HALF_EXTENT = 10000.f;
     inline constexpr uint32_t PARTICLE_LUT_WIDTH            = 64u;
     inline constexpr uint32_t INVALID_PARTICLE_SLOT         = 0xffffffffu;
 
@@ -30,16 +29,14 @@ namespace sky::particle {
     enum class ParticleLoopMode : uint8_t { INFINITE, ONCE, COUNT, END };
     enum class ParticleCompletionMode : uint8_t { COMPLETE_WHEN_EMPTY, KILL_IMMEDIATELY, END };
     enum class ParticleSeedMode : uint8_t { AUTO, FIXED, END };
-    enum class ParticleExternalInputMode : uint8_t { NONE, WORLD_PROVIDER, END };
     enum class ParticleParamMode : uint8_t { CONSTANT, RANGE, CURVE, USER_PARAM, END };
     enum class ParticleColorParamMode : uint8_t { CONSTANT, RANDOM_BETWEEN, GRADIENT, USER_PARAM, END };
     enum class ParticleUserParamType : uint8_t { FLOAT, VEC3, COLOR, BOOL, END };
     enum class ParticleModifierMode : uint8_t { MULTIPLY_INITIAL, OVERRIDE, ADD, END };
     enum class ParticleSubUvMode : uint8_t { LINEAR_OVER_LIFE, CURVE, FPS_LOOP, RANDOM_STATIC, END };
-    enum class ParticleRendererType : uint8_t { SPRITE, MESH, RIBBON, END };
+    enum class ParticleRendererType : uint8_t { SPRITE, RIBBON, END };
     enum class ParticleSpriteAlignment : uint8_t { CAMERA_FACING, VELOCITY_STRETCHED, AXIS_LOCKED, END };
     enum class ParticleBlendMode : uint8_t { ALPHA, ADDITIVE, PREMULTIPLIED, END };
-    enum class ParticleSortMode : uint8_t { NONE, BACK_TO_FRONT, END };
     enum class ParticleEmitterLifecycleState : uint8_t { DELAYED, ACTIVE, COMPLETING, COMPLETE, INACTIVE, END };
     enum class ParticlePresetKind : uint8_t { SPARKS, CAMPFIRE_FLAME, SOFT_SMOKE, RADIAL_BURST, PRECIPITATION, VORTEX_SWIRL, END };
 

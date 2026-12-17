@@ -9,7 +9,7 @@
 
 namespace sky::particle {
     namespace {
-        constexpr uint32_t PAYLOAD_VERSION   = 2u;
+        constexpr uint32_t PAYLOAD_VERSION   = 3u;
         constexpr size_t   MAX_PAYLOAD_BYTES = 32u * 1024u * 1024u;
         constexpr uint32_t MAX_RECORD_COUNT  = 16384u;
 
@@ -24,8 +24,6 @@ namespace sky::particle {
         struct RendererRecordHeader {
             uint32_t type           = 0u;
             uint32_t blend          = 0u;
-            uint32_t sortMode       = 0u;
-            uint32_t flags          = 0u; // bit0=lit, bit1=soft
             uint32_t textureIdx     = UINT32_MAX;
             uint32_t paramVec4Count = 0u;
         };
@@ -114,9 +112,7 @@ namespace sky::particle {
                 if (!ReadPod(bytes, offset, rh))
                     return false;
                 if (rh.type >= static_cast<uint32_t>(ParticleRendererType::END) ||
-                    rh.blend >= static_cast<uint32_t>(ParticleBlendMode::END) ||
-                    rh.sortMode >= static_cast<uint32_t>(ParticleSortMode::END) ||
-                    rh.paramVec4Count > 64u)
+                    rh.blend >= static_cast<uint32_t>(ParticleBlendMode::END) || rh.paramVec4Count > 64u)
                     return false;
                 if (rh.textureIdx != UINT32_MAX && rh.textureIdx >= resourceCount)
                     return false;
@@ -146,8 +142,7 @@ namespace sky::particle {
                 if (!ReadPod(bytes, offset, rh))
                     return false;
                 if (rh.type >= static_cast<uint32_t>(ParticleRendererType::END) ||
-                    rh.blend >= static_cast<uint32_t>(ParticleBlendMode::END) ||
-                    rh.sortMode >= static_cast<uint32_t>(ParticleSortMode::END))
+                    rh.blend >= static_cast<uint32_t>(ParticleBlendMode::END))
                     return false;
                 std::span<const std::byte> pBytes;
                 if (!ReadSpan(bytes, offset, static_cast<size_t>(rh.paramVec4Count) * sizeof(Vector4), pBytes))
@@ -155,9 +150,6 @@ namespace sky::particle {
                 ParticleDecodedRenderer r;
                 r.type                 = static_cast<ParticleRendererType>(rh.type);
                 r.blend                = static_cast<ParticleBlendMode>(rh.blend);
-                r.sortMode             = static_cast<ParticleSortMode>(rh.sortMode);
-                r.lit                  = (rh.flags & 1u) != 0u;
-                r.soft                 = (rh.flags & 2u) != 0u;
                 r.textureResourceIndex = rh.textureIdx;
                 r.paramBlock           = std::span<const Vector4>(reinterpret_cast<const Vector4 *>(pBytes.data()), rh.paramVec4Count);
                 out.push_back(r);
@@ -320,7 +312,7 @@ namespace sky::particle {
                                                                                                  const Uuid                            &view)
     {
         aurora::FrameExtensionPayload payload;
-        payload.feature = Name("particle.sprite");
+        payload.feature = Name("particle");
         payload.outputs.push_back(output);
 
         const auto resolveTextureIndex = [&](const Uuid &texId, uint32_t &outIdx) -> bool {
@@ -380,8 +372,6 @@ namespace sky::particle {
                 RendererRecordHeader rh;
                 rh.type           = static_cast<uint32_t>(r->type);
                 rh.blend          = static_cast<uint32_t>(r->blend);
-                rh.sortMode       = static_cast<uint32_t>(r->sortMode);
-                rh.flags          = (r->lit ? 1u : 0u) | (r->soft ? 2u : 0u);
                 rh.textureIdx     = texIdx;
                 rh.paramVec4Count = static_cast<uint32_t>(r->paramBlock.size());
                 AppendPod(payload.bytes, rh);
@@ -440,8 +430,6 @@ namespace sky::particle {
                 RendererRecordHeader rh;
                 rh.type           = static_cast<uint32_t>(r->type);
                 rh.blend          = static_cast<uint32_t>(r->blend);
-                rh.sortMode       = static_cast<uint32_t>(r->sortMode);
-                rh.flags          = (r->lit ? 1u : 0u) | (r->soft ? 2u : 0u);
                 rh.textureIdx     = texIdx;
                 rh.paramVec4Count = static_cast<uint32_t>(r->paramBlock.size());
                 AppendPod(payload.bytes, rh);

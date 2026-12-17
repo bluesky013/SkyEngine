@@ -13,35 +13,35 @@ static const float PARTICLE_PI          = 3.14159265358979323846;
 static const float PARTICLE_TWO_PI      = 6.28318530717958647692;
 
 // Op codes (exact parity with sky::particle::ParticleOpCode).
-static const uint OP_INIT_ATTRIBUTES             = 9u;
-static const uint OP_SPAWN_SHAPE_POINT           = 10u;
-static const uint OP_SPAWN_SHAPE_BOX             = 11u;
-static const uint OP_SPAWN_SHAPE_SPHERE          = 12u;
-static const uint OP_SPAWN_SHAPE_CONE            = 13u;
-static const uint OP_SPAWN_SHAPE_CYLINDER        = 14u;
-static const uint OP_SPAWN_SHAPE_RING            = 15u;
-static const uint OP_SPAWN_SHAPE_LINE            = 16u;
-static const uint OP_INIT_VELOCITY_LINEAR        = 17u;
-static const uint OP_INIT_VELOCITY_RADIAL        = 18u;
-static const uint OP_INIT_VELOCITY_CONE          = 19u;
-static const uint OP_INHERIT_EMITTER_VELOCITY    = 20u;
+static const uint OP_INIT_ATTRIBUTES             = 8u;
+static const uint OP_SPAWN_SHAPE_POINT           = 9u;
+static const uint OP_SPAWN_SHAPE_BOX             = 10u;
+static const uint OP_SPAWN_SHAPE_SPHERE          = 11u;
+static const uint OP_SPAWN_SHAPE_CONE            = 12u;
+static const uint OP_SPAWN_SHAPE_CYLINDER        = 13u;
+static const uint OP_SPAWN_SHAPE_RING            = 14u;
+static const uint OP_SPAWN_SHAPE_LINE            = 15u;
+static const uint OP_INIT_VELOCITY_LINEAR        = 16u;
+static const uint OP_INIT_VELOCITY_RADIAL        = 17u;
+static const uint OP_INIT_VELOCITY_CONE          = 18u;
+static const uint OP_INHERIT_EMITTER_VELOCITY    = 19u;
 
-static const uint OP_FORCE_GRAVITY               = 21u;
-static const uint OP_FORCE_WIND                  = 22u;
-static const uint OP_FORCE_POINT_ATTRACTOR       = 23u;
-static const uint OP_FORCE_VORTEX                = 24u;
-static const uint OP_FORCE_CURL_NOISE            = 25u;
-static const uint OP_FORCE_ACCELERATION          = 26u;
-static const uint OP_SOLVE_FORCES_AND_VELOCITY   = 27u;
-static const uint OP_MOD_SIZE_OVER_LIFE          = 28u;
-static const uint OP_MOD_COLOR_OVER_LIFE         = 29u;
-static const uint OP_MOD_ROTATION_OVER_LIFE      = 30u;
-static const uint OP_MOD_VELOCITY_SCALE_OVER_LIFE = 31u;
-static const uint OP_MOD_COLOR_BY_SPEED          = 32u;
-static const uint OP_MOD_SUB_UV                  = 33u;
-static const uint OP_CONSTRAINT_KILL_BOX         = 34u;
-static const uint OP_CONSTRAINT_KILL_SPHERE      = 35u;
-static const uint OP_CONSTRAINT_PLANAR_COLLISION = 36u;
+static const uint OP_FORCE_GRAVITY               = 20u;
+static const uint OP_FORCE_WIND                  = 21u;
+static const uint OP_FORCE_POINT_ATTRACTOR       = 22u;
+static const uint OP_FORCE_VORTEX                = 23u;
+static const uint OP_FORCE_CURL_NOISE            = 24u;
+static const uint OP_FORCE_ACCELERATION          = 25u;
+static const uint OP_SOLVE_FORCES_AND_VELOCITY   = 26u;
+static const uint OP_MOD_SIZE_OVER_LIFE          = 27u;
+static const uint OP_MOD_COLOR_OVER_LIFE         = 28u;
+static const uint OP_MOD_ROTATION_OVER_LIFE      = 29u;
+static const uint OP_MOD_VELOCITY_SCALE_OVER_LIFE = 30u;
+static const uint OP_MOD_COLOR_BY_SPEED          = 31u;
+static const uint OP_MOD_SUB_UV                  = 32u;
+static const uint OP_CONSTRAINT_KILL_BOX         = 33u;
+static const uint OP_CONSTRAINT_KILL_SPHERE      = 34u;
+static const uint OP_CONSTRAINT_PLANAR_COLLISION = 35u;
 
 // Op flags (exact parity with ParticleGpuLayout.h).
 static const uint GPU_OP_FLAG_WORLD_SPACE      = 1u << 0u;
@@ -50,28 +50,26 @@ static const uint GPU_OP_FLAG_HEMISPHERE       = 1u << 2u;
 static const uint GPU_OP_FLAG_INVERT_VOLUME    = 1u << 3u;
 static const uint GPU_OP_FLAG_KILL_ON_COLLIDE  = 1u << 4u;
 static const uint GPU_OP_FLAG_RANDOM_SUB_UV    = 1u << 5u;
-static const uint GPU_OP_FLAG_APPLY_ADVECTION  = 1u << 6u;
 static const uint GPU_OP_DYN_MASK_SHIFT        = 12u;
 
-// Matches GpuEmitterFrameHeader (224B, 16B aligned).
+// Matches GpuEmitterFrameHeader (208B, 16B aligned).
 struct ParticleFrameHeader {
-    [AuroraField("emitterToWorld")]      column_major float4x4 emitterToWorld;
-    [AuroraField("worldToEmitter")]      column_major float4x4 worldToEmitter;
-    [AuroraField("emitterVelocityDt")]   float4 emitterVelocityDt;
-    [AuroraField("advectionEmitterAge")] float4 advectionEmitterAge;
-    [AuroraField("spawnHalfExtentPad")]  float4 spawnHalfExtentPad;
-    [AuroraField("spawnOpOffset")]       uint   spawnOpOffset;
-    [AuroraField("spawnOpCount")]        uint   spawnOpCount;
-    [AuroraField("solverOpOffset")]      uint   solverOpOffset;
-    [AuroraField("solverOpCount")]       uint   solverOpCount;
-    [AuroraField("spawnCount")]          uint   spawnCount;
-    [AuroraField("frameSeed")]           uint   frameSeed;
-    [AuroraField("capacity")]            uint   capacity;
-    [AuroraField("simSpace")]            uint   simSpace;
-    [AuroraField("lutWidth")]            uint   lutWidth;
-    [AuroraField("lutRows")]             uint   lutRows;
-    [AuroraField("subUvCols")]           uint   subUvCols;
-    [AuroraField("subUvRows")]           uint   subUvRows;
+    [AuroraField("emitterToWorld")]    column_major float4x4 emitterToWorld;
+    [AuroraField("worldToEmitter")]    column_major float4x4 worldToEmitter;
+    [AuroraField("emitterVelocityDt")] float4 emitterVelocityDt;
+    [AuroraField("timing")]            float4 timing;
+    [AuroraField("spawnOpOffset")]     uint   spawnOpOffset;
+    [AuroraField("spawnOpCount")]      uint   spawnOpCount;
+    [AuroraField("solverOpOffset")]    uint   solverOpOffset;
+    [AuroraField("solverOpCount")]     uint   solverOpCount;
+    [AuroraField("spawnCount")]        uint   spawnCount;
+    [AuroraField("frameSeed")]         uint   frameSeed;
+    [AuroraField("capacity")]          uint   capacity;
+    [AuroraField("simSpace")]          uint   simSpace;
+    [AuroraField("lutWidth")]          uint   lutWidth;
+    [AuroraField("lutRows")]           uint   lutRows;
+    [AuroraField("subUvCols")]         uint   subUvCols;
+    [AuroraField("subUvRows")]         uint   subUvRows;
 };
 
 struct ParticleStateGpu {

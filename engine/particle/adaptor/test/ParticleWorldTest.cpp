@@ -56,7 +56,6 @@ namespace {
         {
             const std::pair<std::string_view, std::string> fields[] = {{"effect", "\"" + effectId.ToString() + "\""},
                                                                        {"autoplay", "false"},
-                                                                       {"loop", "false"},
                                                                        {"visible", "false"},
                                                                        {"rateScale", "2.5"},
                                                                        {"budget", "37"}};
@@ -139,7 +138,6 @@ TEST_F(ParticleWorldPersistence, LegacySourceDefaultsNewFieldsThroughWorldCookAn
     ParticleComponentData expected;
     expected.effect    = effectId;
     expected.autoplay  = false;
-    expected.loop      = false;
     expected.visible   = false;
     expected.rateScale = 2.5f;
     expected.budget    = 37u;
@@ -153,7 +151,7 @@ TEST_F(ParticleWorldPersistence, MissingOriginalFieldsRejectCookAndPreserveValid
     std::string    error;
     ASSERT_TRUE(Cook(LegacySource(), cooked, error)) << error;
     const auto retained = Encode(cooked);
-    for (const auto *field : {"effect", "autoplay", "loop", "visible", "rateScale", "budget"}) {
+    for (const auto *field : {"effect", "autoplay", "visible", "rateScale", "budget"}) {
         SCOPED_TRACE(field);
         EXPECT_FALSE(Cook(LegacySource(field), cooked, error));
         EXPECT_NE(error.find("Missing required World field"), std::string::npos);
@@ -201,22 +199,34 @@ TEST(ParticleWorld, InMemoryPreviewEffectDrivesSimulationWithoutACookedProduct)
     world.Reset(nullptr);
 }
 
-TEST(ParticleWorld, MultiEmitterSoloUserParamOverridesAndExplicitGpuFallbackTelemetry)
+TEST(ParticleWorld, MultiEmitterUserParamOverridesAssetLodAndExplicitGpuFallbackTelemetry)
 {
     ParticleSystemDesc desc;
+    desc.settings.lod = {10.f, 20.f, 0.25f, 30.f};
     desc.userParameters.push_back(ParticleUserParamDesc{Name("rate"), ParticleUserParamType::FLOAT, 10.f});
 
-    auto a              = MakeParticleEmitterPreset(ParticlePresetKind::SPARKS, Name("sparks"));
-    a.simTarget         = ParticleSimTarget::GPU;
-    a.capacity          = 64u;
-    a.emitterUpdate     = {ParticleStageOpNode{Name("rate"), true, SpawnRateOp{MakeFloatUserParam("rate")}}};
-    auto b              = MakeParticleEmitterPreset(ParticlePresetKind::SOFT_SMOKE, Name("smoke"));
-    b.simTarget         = ParticleSimTarget::CPU;
-    b.capacity          = 64u;
-    b.emitterUpdate     = {ParticleStageOpNode{Name("rate"), true, SpawnRateOp{MakeFloatConst(20.f)}}};
+    auto a          = MakeParticleEmitterPreset(ParticlePresetKind::SPARKS, Name("sparks"));
+    a.simTarget     = ParticleSimTarget::GPU;
+    a.capacity      = 64u;
+    a.emitterUpdate = {ParticleStageOpNode{Name("rate"), true, SpawnRateOp{MakeFloatUserParam("rate")}}};
+    auto b          = MakeParticleEmitterPreset(ParticlePresetKind::SOFT_SMOKE, Name("smoke"));
+    b.simTarget     = ParticleSimTarget::CPU;
+    b.capacity      = 64u;
+    b.emitterUpdate = {ParticleStageOpNode{Name("rate"), true, SpawnRateOp{MakeFloatConst(20.f)}}};
     desc.emitters.push_back(std::move(a));
     desc.emitters.push_back(std::move(b));
     const auto data = CompilePreview(desc);
+
+    class SingleView final : public IParticleViewProvider {
+    public:
+        ParticleViewInfo view{{0.f, 0.f, 0.f}, true, Uuid::Create()};
+        bool             GetView(const Uuid &, ParticleViewInfo &out) const override
+        {
+            out = view;
+            return view.valid;
+        }
+    } viewProvider;
+    Interface<IParticleViewProvider>::Get()->Register(viewProvider);
 
     CounterPtr<World> world(World::CreateWorld());
     ASSERT_TRUE(world);
@@ -243,20 +253,29 @@ TEST(ParticleWorld, MultiEmitterSoloUserParamOverridesAndExplicitGpuFallbackTele
     EXPECT_EQ(telemetry[0].emitters[0].aliveCount, 10u); // 40/s * 0.25s = 10 from UserParam override
     EXPECT_EQ(telemetry[0].emitters[1].aliveCount, 5u);  // 20/s * 0.25s = 5
 
-    // Solo emitter "smoke" disables "sparks" cleanly.
-    component->SetSoloEmitter(Name("smoke"));
+    // Asset-level settings.lod culls at distance >= 30 even when world cullDistance is 250.
+    viewProvider.view.position = {35.f, 0.f, 0.f};
+    world->Tick(0.1f);
+    telemetry = system->CollectRuntimeTelemetry();
+    ASSERT_EQ(telemetry.size(), 1u);
+    EXPECT_TRUE(telemetry[0].culled);
+    viewProvider.view.position = {0.f, 0.f, 0.f};
+
+    // Disabling an emitter in the asset stops only that emitter.
+    desc.emitters[0].enabled = false;
+    const auto disabledData  = CompilePreview(desc);
+    ParticlePreviewEffectRegistry::Get()->Set(world->GetRuntimeId(), effectId, disabledData);
     world->Tick(0.25f);
     telemetry = system->CollectRuntimeTelemetry();
     EXPECT_FALSE(telemetry[0].emitters[0].enabled);
     EXPECT_EQ(telemetry[0].emitters[0].aliveCount, 0u);
     EXPECT_TRUE(telemetry[0].emitters[1].enabled);
-    EXPECT_GT(telemetry[0].emitters[1].aliveCount, 5u);
+    EXPECT_GT(telemetry[0].emitters[1].aliveCount, 0u);
 
     // Register GPU capability provider and verify GPU emitter takes GPU path on reload.
     MockGpuCaps gpuCaps;
-    gpuCaps.caps = {true, true, true, true, false};
+    gpuCaps.caps = {true, true, true, true};
     Interface<IParticleGpuCapabilityProvider>::Get()->Register(gpuCaps);
-    component->SetSoloEmitter(Name{});
     ParticlePreviewEffectRegistry::Get()->Set(world->GetRuntimeId(), effectId, data);
     world->Tick(0.1f);
     telemetry = system->CollectRuntimeTelemetry();
@@ -265,6 +284,7 @@ TEST(ParticleWorld, MultiEmitterSoloUserParamOverridesAndExplicitGpuFallbackTele
     EXPECT_EQ(telemetry[0].emitters[1].actualSimTarget, ParticleSimTarget::CPU);
 
     Interface<IParticleGpuCapabilityProvider>::Get()->UnRegister();
+    Interface<IParticleViewProvider>::Get()->UnRegister();
     ParticlePreviewEffectRegistry::Get()->Clear(world->GetRuntimeId(), effectId);
     world.Reset(nullptr);
 }
@@ -296,7 +316,7 @@ TEST(ParticleWorld, GpuRibbonEmitterFallsBackExplicitlyToCpu)
     component->SetEffect(effectId);
 
     MockGpuCaps gpuCaps;
-    gpuCaps.caps = {true, true, true, true, false};
+    gpuCaps.caps = {true, true, true, true};
     Interface<IParticleGpuCapabilityProvider>::Get()->Register(gpuCaps);
     ParticlePreviewEffectRegistry::Get()->Set(world->GetRuntimeId(), effectId, data);
 

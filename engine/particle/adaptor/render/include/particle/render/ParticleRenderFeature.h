@@ -28,7 +28,7 @@ namespace sky::particle {
 
         Name GetName() const override
         {
-            return Name("particle.sprite");
+            return Name("particle");
         }
         uint32_t GetOrder() const override
         {

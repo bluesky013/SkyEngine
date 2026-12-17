@@ -17,10 +17,10 @@ Define the reflection-driven MCP authoring, inspection, procedural texture gener
 
 #### Scenario: Multi-emitter system orchestration and stage-level reflective patching preserve UUID
 
-- **WHEN** a client invokes `particle_system_edit` (`add`/`duplicate`/`remove`/`rename`/`reorder`/`set_state` for `enabled`/`solo`/`simTarget`/`simSpace`/`capacity`, and `userParameters`) or `particle_emitter_edit_stage` (`add`/`patch`/`duplicate`/`remove`/`reorder`/`replaceStage` on any emitter stage)
+- **WHEN** a client invokes `particle_system_edit` (`add`/`duplicate`/`remove`/`rename`/`reorder`/`set_state` for `enabled`/`simTarget`/`simSpace`/`capacity`, and `userParameters`) or `particle_emitter_edit_stage` (`add`/`patch`/`duplicate`/`remove`/`reorder`/`replaceStage` on any emitter stage)
 - **THEN** updates are applied via generic reflection JSON patching, validated and compiled BEFORE writing to disk, saved preserving the existing asset UUID, and optionally queued for cook
 
 #### Scenario: Scene instance overrides and live per-emitter telemetry are exposed
 
 - **WHEN** a client invokes `particle_instance_edit` on an actor's `ParticleComponent` or reads `sky://particle/runtime/world`
-- **THEN** reflected component fields (`userParamOverrides`, `soloEmitter`, `rateScale`, `budget`, etc.) commit through `SceneDocument` / `CommandService` as one undoable transaction, and runtime telemetry reports per-emitter `aliveCount`, `capacity`, `lifecycleState`, `requestedSimTarget`, `actualSimTarget`, `fallbackReason`, and `cpuSimMs`
+- **THEN** reflected component fields (`userParamOverrides`, `rateScale`, `budget`, `cameraRelative`, `cameraOffset`, etc.) commit through `SceneDocument` / `CommandService` as one undoable transaction, and runtime telemetry reports per-emitter `aliveCount`, `capacity`, `lifecycleState`, `requestedSimTarget`, `actualSimTarget`, `fallbackReason`, and `cpuSimMs`

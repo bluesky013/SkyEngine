@@ -6,7 +6,7 @@
 #include <gtest/gtest.h>
 #include <limits>
 
-#if __has_include(<particle/ParticleInputs.h>) || __has_include(<framework/world/World.h>) || __has_include(<weather/WeatherSession.h>)
+#if __has_include(<particle/ParticleTypes.h>) || __has_include(<framework/world/World.h>) || __has_include(<weather/WeatherSession.h>)
     #error Weather mapping must remain independent of consumer and host implementations.
 #endif
 

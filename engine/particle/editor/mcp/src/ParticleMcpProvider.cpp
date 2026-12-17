@@ -84,15 +84,22 @@ namespace {
         return std::string(buf.GetString(), buf.GetSize());
     }
 
+    const char *NonNullData(std::string_view sv) noexcept
+    {
+        return sv.empty() ? "" : sv.data();
+    }
+
     void AddStr(JsonValue &obj, const char *key, std::string_view val, JsonAlloc &alloc)
     {
-        JsonValue k(key, alloc);
-        JsonValue v(val.data(), static_cast<rapidjson::SizeType>(val.size()), alloc);
+        JsonValue k(key ? key : "", alloc);
+        JsonValue v(NonNullData(val), static_cast<rapidjson::SizeType>(val.size()), alloc);
         obj.AddMember(k, v, alloc);
     }
 
     bool ParseJsonInto(std::string_view text, JsonValue &outVal, JsonAlloc &alloc)
     {
+        if (text.empty())
+            return false;
         rapidjson::Document tmp;
         tmp.Parse(text.data(), text.size());
         if (tmp.HasParseError())
@@ -240,7 +247,6 @@ namespace {
         JsonValue obj(rapidjson::kObjectType);
         AddStr(obj, "name", em.name.GetStr(), alloc);
         obj.AddMember("enabled", em.enabled, alloc);
-        obj.AddMember("solo", em.solo, alloc);
         AddStr(obj, "simTarget", ParticleEnumToString(em.simTarget), alloc);
         AddStr(obj, "simSpace", ParticleEnumToString(em.simSpace), alloc);
         obj.AddMember("capacity", em.capacity, alloc);
@@ -647,7 +653,7 @@ namespace {
             outFields.emplace_back(key, Any(args[key].GetBool()));
             return McpStatus::Success();
         };
-        for (const char *k : {"autoplay", "loop", "visible", "externalInputs", "cameraRelative"}) {
+        for (const char *k : {"autoplay", "visible", "cameraRelative"}) {
             if (const auto st = parseBool(k); !st)
                 return st;
         }
@@ -666,17 +672,6 @@ namespace {
             if (!TryParseVec3Array(args["cameraOffset"], v))
                 return McpStatus::Error(McpErrorCode::INVALID_REQUEST, "'cameraOffset' must be a finite 3-number array");
             outFields.emplace_back("cameraOffset", Any(v));
-        }
-        if (args.HasMember("spawnHalfExtent")) {
-            Vector3 v;
-            if (!TryParseVec3Array(args["spawnHalfExtent"], v) || v.x < 0.f || v.y < 0.f || v.z < 0.f)
-                return McpStatus::Error(McpErrorCode::INVALID_REQUEST, "'spawnHalfExtent' must be a non-negative 3-number array");
-            outFields.emplace_back("spawnHalfExtent", Any(v));
-        }
-        if (args.HasMember("soloEmitter")) {
-            if (!args["soloEmitter"].IsString())
-                return McpStatus::Error(McpErrorCode::INVALID_REQUEST, "'soloEmitter' must be a string");
-            outFields.emplace_back("soloEmitter", Any(Name(args["soloEmitter"].GetString())));
         }
         if (args.HasMember("userParamOverrides")) {
             if (!args["userParamOverrides"].IsArray())
@@ -953,8 +948,6 @@ namespace {
                 outEmitter.capacity = entry["capacity"].GetUint();
             if (entry.HasMember("enabled") && entry["enabled"].IsBool())
                 outEmitter.enabled = entry["enabled"].GetBool();
-            if (entry.HasMember("solo") && entry["solo"].IsBool())
-                outEmitter.solo = entry["solo"].GetBool();
             return McpStatus::Success();
         }
         std::string err;
@@ -1318,7 +1311,7 @@ namespace {
                 JsonValue presets(rapidjson::kArrayType);
                 for (uint32_t i = 0u; i < static_cast<uint32_t>(ParticlePresetKind::END); ++i) {
                     const auto label = ParticleEnumToString(static_cast<ParticlePresetKind>(i));
-                    presets.PushBack(JsonValue(label.data(), static_cast<rapidjson::SizeType>(label.size()), alloc), alloc);
+                    presets.PushBack(JsonValue(NonNullData(label), static_cast<rapidjson::SizeType>(label.size()), alloc), alloc);
                 }
                 doc.AddMember("presets", presets, alloc);
 
@@ -1330,7 +1323,6 @@ namespace {
                 capObj.AddMember("indirectDraw", caps.indirectDraw, alloc);
                 capObj.AddMember("indirectDispatch", caps.indirectDispatch, alloc);
                 capObj.AddMember("storageBuffers", caps.storageBuffers, alloc);
-                capObj.AddMember("sort", caps.sort, alloc);
                 capObj.AddMember("supportsGpuParticles", caps.SupportsGpuParticles(), alloc);
                 doc.AddMember("gpuCapabilities", capObj, alloc);
 
@@ -1854,8 +1846,6 @@ namespace {
                             }
                             if (opVal.HasMember("enabled") && opVal["enabled"].IsBool())
                                 it->enabled = opVal["enabled"].GetBool();
-                            if (opVal.HasMember("solo") && opVal["solo"].IsBool())
-                                it->solo = opVal["solo"].GetBool();
                             if (opVal.HasMember("capacity") && opVal["capacity"].IsUint())
                                 it->capacity = opVal["capacity"].GetUint();
                             if (opVal.HasMember("simTarget") && opVal["simTarget"].IsString()) {
@@ -2011,9 +2001,9 @@ namespace {
             McpToolDesc desc;
             desc.name = "particle_instance_edit";
             desc.description =
-                "Edit a scene actor's ParticleComponent (effect, rateScale, soloEmitter, userParamOverrides, playback, transform) or spawn a new particle actor with undo support.";
+                "Edit a scene actor's ParticleComponent (effect, rateScale, userParamOverrides, playback, cameraRelative, transform) or spawn a new particle actor with undo support.";
             desc.inputSchemaJson =
-                R"({"type":"object","properties":{"actorUuid":{"type":"string"},"spawnActor":{"type":"boolean","default":false},"actorName":{"type":"string"},"parentUuid":{"type":"string"},"effectUuid":{"type":"string"},"effectPath":{"type":"string"},"autoplay":{"type":"boolean"},"loop":{"type":"boolean"},"visible":{"type":"boolean"},"rateScale":{"type":"number","minimum":0},"budget":{"type":"integer","minimum":0},"soloEmitter":{"type":"string"},"userParamOverrides":{"type":"array"},"externalInputs":{"type":"boolean"},"cameraRelative":{"type":"boolean"},"cameraOffset":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"spawnHalfExtent":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"translation":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"rotationEuler":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"scale":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}}})";
+                R"({"type":"object","properties":{"actorUuid":{"type":"string"},"spawnActor":{"type":"boolean","default":false},"actorName":{"type":"string"},"parentUuid":{"type":"string"},"effectUuid":{"type":"string"},"effectPath":{"type":"string"},"autoplay":{"type":"boolean"},"visible":{"type":"boolean"},"rateScale":{"type":"number","minimum":0},"budget":{"type":"integer","minimum":0},"userParamOverrides":{"type":"array"},"cameraRelative":{"type":"boolean"},"cameraOffset":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"translation":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"rotationEuler":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"scale":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}}})";
             desc.requiredTier   = McpPermissionTier::EDITOR_SAFE;
             desc.readOnlyHint   = false;
             desc.idempotentHint = false;

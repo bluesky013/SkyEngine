@@ -222,7 +222,7 @@ namespace sky::particle {
             pushOp(e.particleSpawn, "rise_vel", InitVelocityLinearOp{MakeVec3Range({-0.25f, 1.4f, -0.25f}, {0.25f, 2.2f, 0.25f})});
             pushOp(e.solverUpdate, "buoyancy", GravityForceOp{MakeVec3Const({0.f, 1.2f, 0.f}), MakeFloatConst(1.f), ParticleSimSpace::LOCAL});
             pushOp(e.solverUpdate, "turbulence", CurlNoiseForceOp{1.8f, MakeFloatConst(0.5f), {0.f, 0.8f, 0.f}, 1u, ParticleSimSpace::LOCAL});
-            pushOp(e.solverUpdate, "solve_motion", SolveForcesOp{MakeFloatConst(0.4f), 0.1f, 6.f, true});
+            pushOp(e.solverUpdate, "solve_motion", SolveForcesOp{MakeFloatConst(0.4f), 0.1f, 6.f});
             pushOp(e.solverUpdate, "size_life",
                    SizeOverLifeOp{ParticleModifierMode::MULTIPLY_INITIAL, {{{0.f, 0.6f}, {0.3f, 1.15f}, {1.f, 0.15f}}}});
             pushOp(e.solverUpdate, "color_life",
@@ -251,7 +251,7 @@ namespace sky::particle {
             pushOp(e.particleSpawn, "rise_vel", InitVelocityLinearOp{MakeVec3Range({-0.2f, 0.7f, -0.2f}, {0.2f, 1.3f, 0.2f})});
             pushOp(e.solverUpdate, "buoyancy", GravityForceOp{MakeVec3Const({0.f, 0.25f, 0.f}), MakeFloatConst(1.f), ParticleSimSpace::WORLD});
             pushOp(e.solverUpdate, "curl", CurlNoiseForceOp{0.9f, MakeFloatConst(0.45f), {0.f, 0.35f, 0.f}, 1u, ParticleSimSpace::WORLD});
-            pushOp(e.solverUpdate, "solve_motion", SolveForcesOp{MakeFloatConst(0.6f), 0.2f, 4.f, true});
+            pushOp(e.solverUpdate, "solve_motion", SolveForcesOp{MakeFloatConst(0.6f), 0.2f, 4.f});
             pushOp(e.solverUpdate, "size_life",
                    SizeOverLifeOp{ParticleModifierMode::MULTIPLY_INITIAL, {{{0.f, 0.6f}, {0.5f, 1.6f}, {1.f, 2.5f}}}});
             pushOp(e.solverUpdate, "color_life",
@@ -276,7 +276,7 @@ namespace sky::particle {
             pushOp(e.particleSpawn, "sphere_shell", SpawnShapeSphereOp{{0.f, 0.f, 0.f}, 0.15f, 0.1f, true, false});
             pushOp(e.particleSpawn, "radial_vel", InitVelocityRadialOp{MakeFloatRange(3.f, 7.f), {0.f, 0.f, 0.f}});
             pushOp(e.solverUpdate, "gravity", GravityForceOp{MakeVec3Const({0.f, -9.81f, 0.f}), MakeFloatConst(1.f), ParticleSimSpace::WORLD});
-            pushOp(e.solverUpdate, "solve_motion", SolveForcesOp{MakeFloatConst(1.8f), 0.f, 20.f, true});
+            pushOp(e.solverUpdate, "solve_motion", SolveForcesOp{MakeFloatConst(1.8f), 0.f, 20.f});
             pushOp(e.solverUpdate, "size_life", SizeOverLifeOp{ParticleModifierMode::MULTIPLY_INITIAL, {{{0.f, 1.f}, {1.f, 0.1f}}}});
             pushOp(e.solverUpdate, "color_life",
                    ColorOverLifeOp{ParticleModifierMode::OVERRIDE,
@@ -293,13 +293,13 @@ namespace sky::particle {
             e.capacity = 2048u;
             pushOp(e.emitterInit, "lifecycle", EmitterLifecycleOp{2.f, 0.f, ParticleLoopMode::INFINITE, 1u});
             pushOp(e.emitterUpdate, "spawn_rate", SpawnRateOp{MakeFloatConst(256.f)});
-            pushOp(e.emitterUpdate, "weather_input", ExternalInputOp{ParticleExternalInputMode::WORLD_PROVIDER});
             InitAttributesOp init;
             init.lifetime = MakeFloatRange(1.5f, 2.2f);
             init.size     = MakeFloatConst(0.06f);
             pushOp(e.particleSpawn, "init_attributes", init);
+            pushOp(e.particleSpawn, "box_volume", SpawnShapeBoxOp{{0.f, 0.f, 0.f}, {0.f, 0.f, 0.f}, {10.f, 5.f, 10.f}, false});
             pushOp(e.particleSpawn, "fall_vel", InitVelocityLinearOp{MakeVec3Const({0.f, -12.f, 0.f})});
-            pushOp(e.solverUpdate, "solve_motion", SolveForcesOp{MakeFloatConst(0.f), 0.f, 0.f, true});
+            pushOp(e.solverUpdate, "solve_motion", SolveForcesOp{MakeFloatConst(0.f), 0.f, 0.f});
             SpriteRendererConfig r;
             r.alignment       = ParticleSpriteAlignment::VELOCITY_STRETCHED;
             r.blend           = ParticleBlendMode::ALPHA;
@@ -320,7 +320,7 @@ namespace sky::particle {
             pushOp(e.particleSpawn, "up_vel", InitVelocityLinearOp{MakeVec3Range({-0.1f, 0.4f, -0.1f}, {0.1f, 0.9f, 0.1f})});
             pushOp(e.solverUpdate, "vortex",
                    VortexForceOp{{0.f, 0.f, 0.f}, {0.f, 1.f, 0.f}, 4.f, MakeFloatConst(5.f), MakeFloatConst(1.2f), ParticleSimSpace::LOCAL});
-            pushOp(e.solverUpdate, "solve_motion", SolveForcesOp{MakeFloatConst(0.45f), 0.f, 10.f, true});
+            pushOp(e.solverUpdate, "solve_motion", SolveForcesOp{MakeFloatConst(0.45f), 0.f, 10.f});
             pushOp(e.solverUpdate, "color_life",
                    ColorOverLifeOp{ParticleModifierMode::OVERRIDE,
                                    {{{0.f, {0.3f, 0.8f, 1.f, 0.f}}, {0.2f, {0.4f, 0.9f, 1.f, 1.f}}, {1.f, {0.1f, 0.3f, 0.9f, 0.f}}}}});
@@ -342,7 +342,7 @@ namespace sky::particle {
             pushOp(e.particleSpawn, "sphere_shape", SpawnShapeSphereOp{{0.f, 0.f, 0.f}, 0.2f, 1.f, false, false});
             pushOp(e.particleSpawn, "init_vel", InitVelocityLinearOp{MakeVec3Range({-0.8f, 1.2f, -0.8f}, {0.8f, 2.6f, 0.8f})});
             pushOp(e.solverUpdate, "gravity", GravityForceOp{MakeVec3Const({0.f, -2.5f, 0.f}), MakeFloatConst(1.f), ParticleSimSpace::WORLD});
-            pushOp(e.solverUpdate, "solve_motion", SolveForcesOp{MakeFloatConst(0.15f), 0.f, 15.f, true});
+            pushOp(e.solverUpdate, "solve_motion", SolveForcesOp{MakeFloatConst(0.15f), 0.f, 15.f});
             pushOp(e.solverUpdate, "size_life",
                    SizeOverLifeOp{ParticleModifierMode::MULTIPLY_INITIAL, {{{0.f, 0.8f}, {0.4f, 1.1f}, {1.f, 0.15f}}}});
             pushOp(e.solverUpdate, "color_life",

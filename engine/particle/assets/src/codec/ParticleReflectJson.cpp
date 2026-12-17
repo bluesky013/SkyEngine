@@ -68,10 +68,15 @@ namespace sky::particle {
             return true;
         }
 
+        const char *NonNullData(std::string_view sv) noexcept
+        {
+            return sv.empty() ? "" : sv.data();
+        }
+
         void AddStr(JsonVal &obj, std::string_view key, std::string_view val, JsonAlloc &alloc)
         {
-            JsonVal k(key.data(), static_cast<rapidjson::SizeType>(key.size()), alloc);
-            JsonVal v(val.data(), static_cast<rapidjson::SizeType>(val.size()), alloc);
+            JsonVal k(NonNullData(key), static_cast<rapidjson::SizeType>(key.size()), alloc);
+            JsonVal v(NonNullData(val), static_cast<rapidjson::SizeType>(val.size()), alloc);
             obj.AddMember(k, v, alloc);
         }
 
@@ -419,12 +424,12 @@ namespace sky::particle {
             // Special compact value types.
             if (SameType(info, TypeInfo<std::string>::RtInfo())) {
                 const auto &s = *static_cast<const std::string *>(ptr);
-                out.SetString(s.data(), static_cast<rapidjson::SizeType>(s.size()), alloc);
+                out.SetString(NonNullData(s), static_cast<rapidjson::SizeType>(s.size()), alloc);
                 return true;
             }
             if (SameType(info, TypeInfo<Name>::RtInfo())) {
                 const auto s = static_cast<const Name *>(ptr)->GetStr();
-                out.SetString(s.data(), static_cast<rapidjson::SizeType>(s.size()), alloc);
+                out.SetString(NonNullData(s), static_cast<rapidjson::SizeType>(s.size()), alloc);
                 return true;
             }
             if (SameType(info, TypeInfo<Uuid>::RtInfo())) {
@@ -433,7 +438,7 @@ namespace sky::particle {
                     out.SetString("", 0, alloc);
                 } else {
                     const std::string s = id.ToString();
-                    out.SetString(s.data(), static_cast<rapidjson::SizeType>(s.size()), alloc);
+                    out.SetString(NonNullData(s), static_cast<rapidjson::SizeType>(s.size()), alloc);
                 }
                 return true;
             }
@@ -540,7 +545,7 @@ namespace sky::particle {
                 const auto label = ReflectedEnumToString(info, raw);
                 if (label.empty())
                     return Fail(error, "Invalid enum value in " + std::string(info->name));
-                out.SetString(label.data(), static_cast<rapidjson::SizeType>(label.size()), alloc);
+                out.SetString(NonNullData(label), static_cast<rapidjson::SizeType>(label.size()), alloc);
                 return true;
             }
             switch (si->primitiveKind) {
@@ -610,7 +615,7 @@ namespace sky::particle {
                 JsonVal mVal;
                 if (!WriteValue(mPtr, member.info, mVal, alloc, depth + 1u, error))
                     return false;
-                JsonVal k(mName.data(), static_cast<rapidjson::SizeType>(mName.size()), alloc);
+                JsonVal k(NonNullData(mName), static_cast<rapidjson::SizeType>(mName.size()), alloc);
                 out.AddMember(k, mVal, alloc);
             }
             return true;

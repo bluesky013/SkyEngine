@@ -91,7 +91,7 @@ TEST(ParticleEffectSource, RejectsMalformedAndWrongTypesWithoutOverwritingOutput
              R"({"emitters":[{"name":"a","simTarget":"CPU","capacity":8,"emitterUpdate":[{"type":"UnknownOp"}]}]})",
              R"({"emitters":[{"name":"a","simTarget":"CPU","capacity":8,"emitterUpdate":[{"type":"GravityForceOp"}]}]})",
              R"({"emitters":[{"name":"a","simTarget":"CPU","capacity":8,"renderers":[{"type":"SpriteRendererConfig","params":{"blend":"TYPO"}}]}]})",
-             R"({"emitters":[{"name":"a","simTarget":"CPU","capacity":8,"renderers":[{"type":"SpriteRendererConfig","params":{"lit":1}}]}]})",
+             R"({"emitters":[{"name":"a","simTarget":"CPU","capacity":8,"renderers":[{"type":"SpriteRendererConfig","params":{"velocityStretch":"bad"}}]}]})",
          }) {
         EXPECT_FALSE(ParseParticleSystemJson(invalid, desc, error)) << invalid;
         ASSERT_EQ(desc.emitters.size(), 1u);

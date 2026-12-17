@@ -48,7 +48,6 @@ namespace {
 
         auto smoke    = MakeParticleEmitterPreset(ParticlePresetKind::SOFT_SMOKE, Name("smoke"));
         smoke.enabled = false;
-        smoke.solo    = false;
         system.emitters.push_back(std::move(smoke));
         return system;
     }
@@ -87,6 +86,7 @@ TEST(ParticleReflection, RegistersParticleStateAllOpsRenderersAndEnums)
         const auto  code  = static_cast<ParticleOpCode>(i);
         const auto *entry = catalog->FindOpByCode(code);
         ASSERT_NE(entry, nullptr) << "Missing op catalog entry for code " << i;
+        EXPECT_FALSE(ParticleEnumToString(code).empty()) << "Missing ParticleOpCode enum label for code " << i;
         const auto *node = ctx->FindTypeById(entry->typeId);
         ASSERT_NE(node, nullptr);
         EXPECT_TRUE(node->registrationStatus);
@@ -94,6 +94,12 @@ TEST(ParticleReflection, RegistersParticleStateAllOpsRenderersAndEnums)
         EXPECT_TRUE(node->properties.contains(static_cast<uint32_t>(ParticleMetaKey::OP_CODE)));
         EXPECT_TRUE(node->properties.contains(static_cast<uint32_t>(ParticleMetaKey::GPU_SUPPORTED)));
     }
+    EXPECT_TRUE(ParticleEnumToString(ParticleOpCode::END).empty());
+    EXPECT_EQ(ParticleEnumToString(ParticleOpCode::FORCE_GRAVITY), "FORCE_GRAVITY");
+    ParticleOpCode parsedOp = ParticleOpCode::EMITTER_LIFECYCLE;
+    EXPECT_TRUE(ParticleStringToEnum("CONSTRAINT_PLANAR_COLLISION", parsedOp));
+    EXPECT_EQ(parsedOp, ParticleOpCode::CONSTRAINT_PLANAR_COLLISION);
+    EXPECT_FALSE(ParticleStringToEnum("END", parsedOp));
 
     for (uint32_t i = 0u; i < static_cast<uint32_t>(ParticleRendererType::END); ++i) {
         const auto  type  = static_cast<ParticleRendererType>(i);

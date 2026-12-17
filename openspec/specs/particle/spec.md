@@ -8,7 +8,7 @@ Define SkyEngine's multi-emitter 5-stage particle subsystem architecture, 96-byt
 
 ### Requirement: Clean-Slate 5-Stage Multi-Emitter Particle Model & Reflected Private Particle Attributes
 
-`engine/particle/core` SHALL define a 96-byte 16-byte-aligned `ParticleState` struct as the sole built-in particle attribute layout and strongly-typed 5-stage authoring descriptors (`emitterInit`, `emitterUpdate`, `particleSpawn`, `solverUpdate`, `renderers`) with system-level `userParameters`, per-emitter `enabled`/`solo`/`simTarget`/`simSpace`/`capacity`, and `std::variant`-based stage op nodes with zero field-name string tables or `Framework` dependencies.
+`engine/particle/core` SHALL define a 96-byte 16-byte-aligned `ParticleState` struct as the sole built-in particle attribute layout and strongly-typed 5-stage authoring descriptors (`emitterInit`, `emitterUpdate`, `particleSpawn`, `solverUpdate`, `renderers`) with system-level `userParameters`, per-emitter `enabled`/`simTarget`/`simSpace`/`capacity`, and `std::variant`-based stage op nodes with zero field-name string tables, zero cross-subsystem Weather coupling, and zero `Framework` dependencies.
 
 #### Scenario: Sole reflection registration validates all particle fields and drives JSON and Editor
 
@@ -22,7 +22,7 @@ Define SkyEngine's multi-emitter 5-stage particle subsystem architecture, 96-byt
 #### Scenario: Multi-force, integrator, over-life LUT, and 3D constraints simulate deterministically
 
 - **WHEN** an emitter combines arbitrary `emitterInit`, `emitterUpdate` (rate + multiple bursts + `SpawnPerUnit`), `particleSpawn` (shape + attributes + velocity + inherit emitter velocity), and `solverUpdate` (multiple forces + `SolveForcesOp` + `SizeOverLife`/`ColorOverLife` preserving `initialSize`/`initialColor` + `KillBox`/`KillSphere`/`PlanarCollision`)
-- **THEN** compilation produces valid 16B-aligned `opStream`, `paramArena`, and `lutAtlas`, `ParticleKernels` simulates deterministically with `PcgHash`, and `UserParameters` / component overrides / Weather `IParticleInputProvider` resolve into `DynamicArena` without recompiling
+- **THEN** compilation produces valid 16B-aligned `opStream`, `paramArena`, and `lutAtlas`, `ParticleKernels` simulates deterministically with `PcgHash`, and `UserParameters` / component overrides resolve into `DynamicArena` without recompiling while asset `settings.lod` and world `ParticleWorldConfig` bounds govern distance LOD and culling
 
 ### Requirement: Decoupled Rendering & Aurora RDG GPU Compute Simulation with Explicit Fallback
 

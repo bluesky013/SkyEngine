@@ -310,18 +310,11 @@ namespace sky::particle::editor {
             for (const auto &def : compiled.system.userParameters)
                 defaultParams.push_back(
                     ParticleUserParamValue{def.name, def.type, def.floatDefault, def.vec3Default, def.colorDefault, def.boolDefault});
-            bool hasSolo = false;
-            for (const auto &prog : compiled.system.emitters) {
-                if (prog.solo) {
-                    hasSolo = true;
-                    break;
-                }
-            }
             uint32_t seed = 1337u;
             for (const auto &prog : compiled.system.emitters) {
                 SimEmitter em;
                 em.program = prog;
-                em.active  = hasSolo ? prog.solo : prog.enabled;
+                em.active  = prog.enabled;
                 ParticleKernels::ExecuteEmitterInit(em.program, seed++, em.state);
                 em.pool.Init(em.program.capacity);
                 if (em.active && em.program.control.warmupSeconds > 0.f) {
@@ -345,8 +338,8 @@ namespace sky::particle::editor {
                 EmitterStepOutput out;
                 ParticleKernels::ExecuteEmitterUpdate(em.program, in, em.pool.aliveCount, em.state, out);
                 if (out.shouldSimulate) {
-                    ParticleKernels::ExecuteParticleSpawn(em.program, out.header, out.dynamicArena, em.pool, nullptr);
-                    ParticleKernels::ExecuteSolverUpdate(em.program, out.header, out.dynamicArena, em.pool, nullptr);
+                    ParticleKernels::ExecuteParticleSpawn(em.program, out.header, out.dynamicArena, em.pool);
+                    ParticleKernels::ExecuteSolverUpdate(em.program, out.header, out.dynamicArena, em.pool);
                 }
             }
             simMilliseconds = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - start).count();
@@ -440,7 +433,7 @@ namespace sky::particle::editor {
             const auto *type      = ParticleComponentType();
             auto       *component = type ? character->AddComponent(type->info->registeredId) : nullptr;
             if (!component || !SetParticleField(component, *type, "effect", Any(effect)) ||
-                !SetParticleField(component, *type, "autoplay", Any(true)) || !SetParticleField(component, *type, "loop", Any(true))) {
+                !SetParticleField(component, *type, "autoplay", Any(true))) {
                 diagnostic = "Registered Particle component does not provide the preview property contract";
                 return false;
             }
@@ -701,9 +694,7 @@ namespace sky::particle::editor {
                 const auto &em    = emitters[e];
                 std::string label = std::string(em.name.GetStr());
                 label += (em.simTarget == ParticleSimTarget::GPU) ? " [GPU]" : " [CPU]";
-                if (em.solo)
-                    label += " [S]";
-                else if (!em.enabled)
+                if (!em.enabled)
                     label += " [OFF]";
                 row(Selection{e, ParticleStage::END, -1}, 1, label, selectedEmitter == e && selectedStage == ParticleStage::END);
                 if (selectedEmitter != e)

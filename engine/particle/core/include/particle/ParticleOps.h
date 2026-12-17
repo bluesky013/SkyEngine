@@ -19,7 +19,6 @@ namespace sky::particle {
         SPAWN_RATE,
         SPAWN_BURST,
         SPAWN_PER_UNIT,
-        EXTERNAL_INPUT,
         EMITTER_RATE_SCALE,
 
         // Stage 3: PARTICLE_SPAWN (CPU / GPU)
@@ -98,10 +97,6 @@ namespace sky::particle {
     struct SpawnPerUnitOp {
         FloatParam ratePerMeter = MakeFloatConst(5.f);
         float      minSpeed     = 0.01f;
-    };
-
-    struct ExternalInputOp {
-        ParticleExternalInputMode mode = ParticleExternalInputMode::WORLD_PROVIDER;
     };
 
     struct EmitterRateScaleOp {
@@ -236,10 +231,9 @@ namespace sky::particle {
     };
 
     struct SolveForcesOp {
-        FloatParam linearDrag             = MakeFloatConst(0.f);
-        float      angularDrag            = 0.f;
-        float      maxSpeed               = 0.f;
-        bool       applyExternalAdvection = true;
+        FloatParam linearDrag  = MakeFloatConst(0.f);
+        float      angularDrag = 0.f;
+        float      maxSpeed    = 0.f;
     };
 
     struct SizeOverLifeOp {
@@ -308,7 +302,6 @@ namespace sky::particle {
         SpawnRateOp,
         SpawnBurstOp,
         SpawnPerUnitOp,
-        ExternalInputOp,
         EmitterRateScaleOp,
         InitAttributesOp,
         SpawnShapePointOp,

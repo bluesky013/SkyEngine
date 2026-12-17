@@ -1,7 +1,6 @@
 #pragma once
 
 #include <particle/ParticleCompiled.h>
-#include <particle/ParticleEvents.h>
 #include <particle/ParticlePool.h>
 
 #include <cstdint>
@@ -37,14 +36,8 @@ namespace sky::particle {
         float                                   deltaSeconds       = 0.f;
         Matrix4                                 emitterToWorld     = Matrix4::Identity();
         Matrix4                                 worldToEmitter     = Matrix4::Identity();
-        Vector3                                 spawnHalfExtent{0.f, 0.f, 0.f};
         float                                   componentRateScale = 1.f;
         float                                   lodRateScale       = 1.f;
-        float                                   externalRateScale  = 1.f;
-        float                                   externalExposure   = 1.f;
-        Vector3                                 externalAdvection{0.f, 0.f, 0.f};
-        bool                                    externalInputsActive = false;
-        bool                                    externalPaused       = false;
         bool                                    allowSpawn         = true;
         bool                                    culled             = false;
         uint32_t                                maxSpawnBudget     = UINT32_MAX;
@@ -72,17 +65,15 @@ namespace sky::particle {
                                          EmitterRuntimeState          &state,
                                          EmitterStepOutput            &output);
 
-        static void ExecuteParticleSpawn(const CompiledEmitterProgram  &program,
-                                         const GpuEmitterFrameHeader   &header,
-                                         std::span<const Vector4>       dynamicArena,
-                                         CpuParticlePool               &pool,
-                                         std::vector<ParticleEvent>    *events = nullptr);
+        static void ExecuteParticleSpawn(const CompiledEmitterProgram &program,
+                                         const GpuEmitterFrameHeader  &header,
+                                         std::span<const Vector4>      dynamicArena,
+                                         CpuParticlePool              &pool);
 
-        static void ExecuteSolverUpdate(const CompiledEmitterProgram  &program,
-                                        const GpuEmitterFrameHeader   &header,
-                                        std::span<const Vector4>       dynamicArena,
-                                        CpuParticlePool               &pool,
-                                        std::vector<ParticleEvent>    *events = nullptr);
+        static void ExecuteSolverUpdate(const CompiledEmitterProgram &program,
+                                        const GpuEmitterFrameHeader  &header,
+                                        std::span<const Vector4>      dynamicArena,
+                                        CpuParticlePool              &pool);
 
         // Executes warmup steps directly on CPU pool (for CPU emitters during initialization).
         static void ExecuteCpuWarmup(const CompiledEmitterProgram &program,

@@ -142,11 +142,11 @@ namespace sky::particle {
                               : renderer.blend == ParticleBlendMode::PREMULTIPLIED ? 1.f
                                                                                    : 2.f};
         params.spriteParams0 = {spriteCfg.pivotStretch.w, binding.simSpace == ParticleSimSpace::LOCAL ? 1.f : 0.f, spriteCfg.pivotStretch.z,
-                                spriteCfg.stretchLimitsSoft.x};
-        params.spriteParams1 = {spriteCfg.stretchLimitsSoft.y, spriteCfg.pivotStretch.x, spriteCfg.pivotStretch.y,
+                                spriteCfg.stretchLimits.x};
+        params.spriteParams1 = {spriteCfg.stretchLimits.y, spriteCfg.pivotStretch.x, spriteCfg.pivotStretch.y,
                                 binding.useIndirection ? 1.f : 0.f};
         params.subUvParams   = {static_cast<float>(std::max(1u, binding.subUvColumns)), static_cast<float>(std::max(1u, binding.subUvRows)),
-                                spriteCfg.stretchLimitsSoft.z, renderer.lit ? 1.f : 0.f};
+                                0.f, 0.f};
         const auto volume    = aurora::PackSceneMedium(fog);
         std::copy(volume.begin(), volume.end(), params.volume);
 

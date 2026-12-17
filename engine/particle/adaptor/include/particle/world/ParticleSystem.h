@@ -3,9 +3,7 @@
 #include <framework/asset/Asset.h>
 #include <framework/world/World.h>
 #include <particle/ParticleCompiled.h>
-#include <particle/ParticleEvents.h>
 #include <particle/ParticleGpuContract.h>
-#include <particle/ParticleInputs.h>
 #include <particle/ParticleKernels.h>
 #include <particle/ParticlePool.h>
 #include <particle/ParticleRenderTypes.h>
@@ -61,9 +59,7 @@ namespace sky::particle {
             EmitterRuntimeState                           state;
             CpuParticlePool                               pool;
             EmitterStepOutput                             lastStep;
-            Vector3                                       advectionVelocity{0.f, 0.f, 0.f};
-            bool                                          activeByEnableSolo = true;
-            float                                         lastCpuSimMs       = 0.f;
+            float                                         lastCpuSimMs = 0.f;
         };
         struct Instance {
             Uuid                                        actorUuid;
@@ -71,7 +67,7 @@ namespace sky::particle {
             Uuid                                        attachment;
             Uuid                                        view;
             ParticleComponentData                       config;
-            ParticleInstanceInput                       input;
+            ParticleLodPolicy                           lod;
             std::shared_ptr<Asset<ParticleEffectAsset>> asset;
             uint64_t                                    systemHash = 0u;
             std::vector<ParticleUserParamDesc>          userParamDefs;
@@ -89,14 +85,11 @@ namespace sky::particle {
         };
 
         void                                 Reconcile(World &world, std::span<const ParticleViewInfo> views);
-        bool                                 ResolveInputs();
         void                                 RequestInstance(Instance &instance);
         void                                 PollInstance(Instance &instance);
         bool                                 ApplySystem(Instance &instance, const CompiledParticleSystem &compiled);
         void                                 ResolveUserParams(Instance &instance) const;
-        void                                 UpdateEnableSoloFlags(Instance &instance) const;
         void                                 Simulate(std::span<const ParticleViewInfo> views, float time);
-        void                                 SubmitEvents();
         std::shared_ptr<ParticleRenderFrame> BuildFrame(const World &world, uint64_t frameRevision) const;
         void                                 Publish(World &world);
 
@@ -109,7 +102,6 @@ namespace sky::particle {
         uint64_t                                                assetSerial = 0u;
         std::string                                             lastError;
         std::vector<InstanceKey>                                activeInstances;
-        std::vector<ParticleEvent>                              eventScratch;
         std::unordered_map<InstanceKey, Instance, InstanceHash> instances;
     };
 

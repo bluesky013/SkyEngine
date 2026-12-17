@@ -266,14 +266,6 @@ void CSMain(uint3 id : SV_DispatchThreadID)
         }
     }
 
-    float3 halfExt = gFrame.spawnHalfExtentPad.xyz;
-    if (halfExt.x > 0.0 || halfExt.y > 0.0 || halfExt.z > 0.0) {
-        p.position += float3(
-            (PcgUnitFloat(NextRand(p.seed, stream)) * 2.0 - 1.0) * halfExt.x,
-            (PcgUnitFloat(NextRand(p.seed, stream)) * 2.0 - 1.0) * halfExt.y,
-            (PcgUnitFloat(NextRand(p.seed, stream)) * 2.0 - 1.0) * halfExt.z);
-    }
-
     if (simWorld) {
         p.position = mul(gFrame.emitterToWorld, float4(p.position, 1.0)).xyz;
         p.velocity = mul(gFrame.emitterToWorld, float4(p.velocity, 0.0)).xyz;

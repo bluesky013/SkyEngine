@@ -13,35 +13,21 @@ namespace sky::particle {
         ParticleSpriteAlignment alignment        = ParticleSpriteAlignment::CAMERA_FACING;
         ParticleBlendMode       blend            = ParticleBlendMode::ALPHA;
         Uuid                    texture;
-        Uuid                    material;
         Vector2                 pivotOffset{0.f, 0.f};
         float                   velocityStretch  = 0.f;
         float                   stretchMinLength = 0.f;
         float                   stretchMaxLength = 0.f;
-        ParticleSortMode        sortMode         = ParticleSortMode::NONE;
-        bool                    lit              = false;
-        bool                    soft             = false;
-        float                   softFadeDistance = 0.5f;
-    };
-
-    struct MeshRendererConfig {
-        Uuid             mesh;
-        Uuid             material;
-        Vector3          meshScale{1.f, 1.f, 1.f};
-        ParticleSortMode sortMode   = ParticleSortMode::NONE;
-        bool             castShadow = false;
     };
 
     struct RibbonRendererConfig {
         ParticleBlendMode blend        = ParticleBlendMode::ALPHA;
         Uuid              texture;
-        Uuid              material;
         float             width        = 0.1f;
         uint32_t          tessellation = 1u;
         bool              faceCamera   = true;
     };
 
-    using ParticleRendererPayload = std::variant<SpriteRendererConfig, MeshRendererConfig, RibbonRendererConfig>;
+    using ParticleRendererPayload = std::variant<SpriteRendererConfig, RibbonRendererConfig>;
 
     static_assert(std::variant_size_v<ParticleRendererPayload> == static_cast<size_t>(ParticleRendererType::END));
 
@@ -57,16 +43,15 @@ namespace sky::particle {
     };
 
     struct ParticleEmitterDesc {
-        Name                             name;
-        bool                             enabled   = true;
-        bool                             solo      = false;
-        ParticleSimTarget                simTarget = ParticleSimTarget::CPU;
-        ParticleSimSpace                 simSpace  = ParticleSimSpace::WORLD;
-        uint32_t                         capacity  = 256u;
-        std::vector<ParticleStageOpNode> emitterInit;
-        std::vector<ParticleStageOpNode> emitterUpdate;
-        std::vector<ParticleStageOpNode> particleSpawn;
-        std::vector<ParticleStageOpNode> solverUpdate;
+        Name                              name;
+        bool                              enabled   = true;
+        ParticleSimTarget                 simTarget = ParticleSimTarget::CPU;
+        ParticleSimSpace                  simSpace  = ParticleSimSpace::WORLD;
+        uint32_t                          capacity  = 256u;
+        std::vector<ParticleStageOpNode>  emitterInit;
+        std::vector<ParticleStageOpNode>  emitterUpdate;
+        std::vector<ParticleStageOpNode>  particleSpawn;
+        std::vector<ParticleStageOpNode>  solverUpdate;
         std::vector<ParticleRendererNode> renderers;
     };
 

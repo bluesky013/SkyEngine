@@ -32,13 +32,10 @@ namespace sky::particle {
     };
 
     struct ParticleDecodedRenderer {
-        ParticleRendererType       type                 = ParticleRendererType::SPRITE;
-        ParticleBlendMode          blend                = ParticleBlendMode::ALPHA;
-        ParticleSortMode           sortMode             = ParticleSortMode::NONE;
-        bool                       lit                  = false;
-        bool                       soft                 = false;
-        uint32_t                   textureResourceIndex = UINT32_MAX;
-        std::span<const Vector4>   paramBlock;
+        ParticleRendererType     type                 = ParticleRendererType::SPRITE;
+        ParticleBlendMode        blend                = ParticleBlendMode::ALPHA;
+        uint32_t                 textureResourceIndex = UINT32_MAX;
+        std::span<const Vector4> paramBlock;
     };
 
     // Pluggable per-renderer-type backend (Sprite / Mesh / Ribbon) completely decoupled from CPU/GPU simulation.
