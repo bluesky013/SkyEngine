@@ -63,6 +63,24 @@ namespace sky::editor {
         static void Reflect();
     };
 
+    struct SceneExportDocumentRequest {
+        std::string formatId;
+        std::string outputPath;
+        std::string projectDirectory;
+        bool        flattened              = false;
+        bool        exportMeshes           = true;
+        bool        exportMaterials        = true;
+        bool        exportCustomComponents = false;
+        bool        copyTextures           = true;
+    };
+
+    struct SceneExportDocumentResult {
+        bool                     ok = false;
+        std::vector<std::string> writtenFiles;
+        std::vector<std::string> warnings;
+        std::string              error;
+    };
+
     class SceneDocument : public IWorldDocument {
     public:
         explicit SceneDocument(std::string path);
@@ -76,13 +94,26 @@ namespace sky::editor {
         virtual bool                IsReadOnly() const;
         virtual std::string         GetReadOnlyReason() const;
 
-        // Multi-layer collaboration hooks (e.g. OpenUSD sublayers).
+        // Multi-layer and Prefab collaboration hooks (format-agnostic).
         virtual std::vector<std::string> GetLayerPaths() const;
         virtual std::string              GetActiveEditLayer() const;
         virtual bool                     SetActiveEditLayer(const std::string &layerPath);
         virtual bool                     AddSubLayer(const std::string &relativePath);
+        virtual bool                     RemoveSubLayer(const std::string &relativePath);
+        virtual bool                     ReorderSubLayer(const std::string &relativePath, size_t newIndex);
+        virtual bool                     SetLayerMuted(const std::string &layerPathOrRel, bool muted);
+        virtual bool                     IsLayerMuted(const std::string &layerPathOrRel) const;
+        virtual std::string              GetDefaultSubLayerExtension() const;
         virtual bool                     SaveActiveLayer();
         virtual bool                     ReloadExternalChanges();
+        virtual bool                     InstantiatePrefab(const std::string &relativePrefabPath,
+                                                           const Uuid        &parentEntity = {},
+                                                           const std::string &name         = {});
+        virtual bool                     SaveSelectionAsPrefab(const Uuid        &entity,
+                                                               const std::string &prefabAbsolutePath,
+                                                               bool               replaceWithReference = false);
+        // Exports the live in-memory scene via SceneInterchangeRegistry without coupling EditorCore to any format plugin.
+        virtual SceneExportDocumentResult ExportScene(const SceneExportDocumentRequest &request) const;
 
         virtual IEditorPropertySource *GetPropertySource();
         virtual bool                   AllowsStructuralEditing() const;

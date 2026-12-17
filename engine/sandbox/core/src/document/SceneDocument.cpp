@@ -55,6 +55,26 @@ namespace sky::editor {
     {
         return false;
     }
+    bool SceneDocument::RemoveSubLayer(const std::string &)
+    {
+        return false;
+    }
+    bool SceneDocument::ReorderSubLayer(const std::string &, size_t)
+    {
+        return false;
+    }
+    bool SceneDocument::SetLayerMuted(const std::string &, bool)
+    {
+        return false;
+    }
+    bool SceneDocument::IsLayerMuted(const std::string &) const
+    {
+        return false;
+    }
+    std::string SceneDocument::GetDefaultSubLayerExtension() const
+    {
+        return ".layer.world";
+    }
     bool SceneDocument::SaveActiveLayer()
     {
         return Save();
@@ -62,6 +82,20 @@ namespace sky::editor {
     bool SceneDocument::ReloadExternalChanges()
     {
         return false;
+    }
+    bool SceneDocument::InstantiatePrefab(const std::string &, const Uuid &, const std::string &)
+    {
+        return false;
+    }
+    bool SceneDocument::SaveSelectionAsPrefab(const Uuid &, const std::string &, bool)
+    {
+        return false;
+    }
+    SceneExportDocumentResult SceneDocument::ExportScene(const SceneExportDocumentRequest &) const
+    {
+        SceneExportDocumentResult result;
+        result.error = "Active scene document does not support scene export";
+        return result;
     }
     SceneDocument *SceneDocument::AsSceneDocument()
     {

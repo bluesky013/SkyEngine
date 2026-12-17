@@ -3,6 +3,7 @@ sky_add_exe(TARGET AssetTool
         main.cpp
         ProductAudit.cpp
     LIBS
+        Content.Assets.Static
         Framework
 )
 

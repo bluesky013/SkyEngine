@@ -28,20 +28,26 @@ namespace sky::editor {
     void SandboxModule::RegisterEditorActions()
     {
         EditorActionRegistry *actions = EditorActionRegistry::Get();
+        const auto hasCreatableScene = []() {
+            auto *reg = SceneDocumentBackendRegistry::Get();
+            if (reg->CanCreate(".world")) {
+                return true;
+            }
+            for (const auto &ext : reg->GetExtensions()) {
+                if (reg->CanCreate(ext)) {
+                    return true;
+                }
+            }
+            return false;
+        };
         actions->Add({.id      = "file.new",
-                      .label   = "New USD Scene...",
+                      .label   = "New Scene...",
                       .menu    = EditorMenu::File,
                       .order   = 0,
-                      .enabled = [] { return SceneDocumentBackendRegistry::Get()->CanCreate(".usda"); },
+                      .enabled = hasCreatableScene,
                       .invoke  = [this]() { QueueSceneAction(SceneActionKind::NEW_DIALOG); }});
-        actions->Add({.id      = "file.importWorld",
-                      .label   = "Import World to USD...",
-                      .menu    = EditorMenu::File,
-                      .order   = 4,
-                      .enabled = [] { return SceneDocumentBackendRegistry::Get()->CanCreate(".usda"); },
-                      .invoke  = [this]() { QueueSceneAction(SceneActionKind::IMPORT_DIALOG); }});
         actions->Add({.id    = "file.reloadLayers",
-                      .label = "Reload External USD Layers",
+                      .label = "Reload External Layers",
                       .menu  = EditorMenu::File,
                       .order = 5,
                       .enabled =
@@ -69,7 +75,7 @@ namespace sky::editor {
         actions->Add({.id      = "file.saveActiveLayer",
                       .label   = "Save Active Layer",
                       .menu    = EditorMenu::File,
-                      .submenu = "USD Layers",
+                      .submenu = "Scene Layers",
                       .order   = 0,
                       .enabled =
                           [this]() {
@@ -79,7 +85,7 @@ namespace sky::editor {
         actions->Add({.id      = "file.addSubLayer",
                       .label   = "New Work Sublayer",
                       .menu    = EditorMenu::File,
-                      .submenu = "USD Layers",
+                      .submenu = "Scene Layers",
                       .order   = 1,
                       .enabled =
                           [this]() {
@@ -87,6 +93,54 @@ namespace sky::editor {
                                      playSession.GetState() == PlayState::Editing && (!viewportController || !viewportController->HasGesture());
                           },
                       .invoke  = [this]() { QueueSceneAction(SceneActionKind::ADD_SUBLAYER); }});
+        actions->Add({.id      = "file.toggleMuteLayer",
+                      .label   = "Toggle Mute Active Sublayer",
+                      .menu    = EditorMenu::File,
+                      .submenu = "Scene Layers",
+                      .order   = 2,
+                      .enabled =
+                          [this]() {
+                              if (!worldDocument || worldDocument->IsReadOnly() || playSession.GetState() != PlayState::Editing) {
+                                  return false;
+                              }
+                              const auto layers = worldDocument->GetLayerPaths();
+                              return layers.size() > 1 && worldDocument->GetActiveEditLayer() != layers.front();
+                          },
+                      .invoke  = [this]() { QueueSceneAction(SceneActionKind::TOGGLE_MUTE_LAYER, worldDocument ? worldDocument->GetActiveEditLayer() : ""); }});
+        actions->Add({.id      = "file.savePrefab",
+                      .label   = "Save Selection as Prefab",
+                      .menu    = EditorMenu::File,
+                      .submenu = "Prefabs",
+                      .order   = 0,
+                      .enabled =
+                          [this]() {
+                              return worldDocument && !worldDocument->IsReadOnly() && playSession.GetState() == PlayState::Editing &&
+                                     selection.GetSelection().size() == 1 && selection.GetSelection().front().type == SelectionType::ENTITY;
+                          },
+                      .invoke  = [this]() { QueueSceneAction(SceneActionKind::SAVE_PREFAB); }});
+        actions->Add({.id      = "file.instantiatePrefab",
+                      .label   = "Instantiate Prefab...",
+                      .menu    = EditorMenu::File,
+                      .submenu = "Prefabs",
+                      .order   = 1,
+                      .enabled =
+                          [this]() {
+                              return worldDocument && !worldDocument->IsReadOnly() && playSession.GetState() == PlayState::Editing;
+                          },
+                      .invoke  = [this]() {
+                          FileBrowserRequest request;
+                          request.mode      = FileBrowserMode::OPEN_FILE;
+                          request.title     = "Instantiate Prefab";
+                          request.directory = WorldBasePath();
+                          request.filters   = {{"Prefab (*.prefab.world)", {"world"}}};
+                          const auto expectedProject  = project.Dir();
+                          const auto expectedDocument = worldDocument;
+                          shell.OpenFileBrowser(request, [this, expectedProject, expectedDocument](const FileBrowserResult &result) {
+                              if (result.accepted && project.Dir() == expectedProject && worldDocument == expectedDocument) {
+                                  QueueSceneAction(SceneActionKind::INSTANTIATE_PREFAB, result.path);
+                              }
+                          });
+                      }});
         actions->Add({.id          = "file.close",
                       .label       = "Close Scene",
                       .menu        = EditorMenu::File,
@@ -355,7 +409,7 @@ namespace sky::editor {
             actions->Add({.id      = "asset.open",
                           .label   = "Open",
                           .enabled = [selectedAsset]() { return static_cast<bool>(selectedAsset()); },
-                          .invoke  = [this, selectedAsset]() { QueueSceneAction(SceneActionKind::OPEN_ASSET, {}, {}, selectedAsset()); }});
+                          .invoke  = [this, selectedAsset]() { QueueSceneAction(SceneActionKind::OPEN_ASSET, {}, selectedAsset()); }});
             actions->Add({.id      = "asset.cook",
                           .label   = "Cook",
                           .enabled = [selectedAsset]() { return static_cast<bool>(selectedAsset()); },

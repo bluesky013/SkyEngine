@@ -16,7 +16,6 @@ correlation, post-cook index visibility, and worker lifecycle.
 
 aurora mesh cook 管线:assimp 源导入、交错顶点流组装、meshopt 优化/可选 meshlet、AuroraMesh(v6)+ 独立 AuroraSkin(v2) 资产产物、builder 注册与 presets 配置。
 ## Requirements
-
 ### Requirement: Builders self-describe effective settings
 
 An asset builder SHALL be able to describe, for a given product bundle, the effective settings it
@@ -454,29 +453,22 @@ Supplied-cage diagnostics SHALL distinguish scaled binding-space coverage and bi
 - **WHEN** a supplied body and explicit attachments use several saved material slots
 - **THEN** their Mesh, Skin, Skeleton and SoftBody products preserve the slot references, original display attributes, normal policy and recipe ownership without introducing another importer or build target
 
-### Requirement: AssetTool hosts unified offline USD-to-World cooking under SKY_BUILD_USD
-
-When `SKY_BUILD_USD` is enabled on a supported desktop Develop host, `AssetTool` SHALL load `SkyUsd.Metadata` and `SkyUsd.Builder` so `AssetTool --cook-all` and `python/package_project.py` cook `.usda`/`.usd` scenes directly into standard binary `WorldAssetData` products alongside all other project assets. Each process SHALL initialize OpenUSD SDK resources once via `SkyUsd.Metadata` from the staged SDK deployment matching the compiled manifest, and distribution packages SHALL preserve pinned third-party licenses.
-
-#### Scenario: Unified packaging cooks USD scenes without an Editor export path
-- **WHEN** `AssetTool --cook-all` runs on a project containing `.usda` scenes
-- **THEN** `UsdSceneBuilder` SHALL produce standard binary `World` products with resolved asset dependencies recorded in the product index
-- **AND** `SKY_BUILD_USD=OFF` builds and game runtime configurations SHALL exclude all `SkyUsd.*` modules
-
 ### Requirement: Multi-file sublayer filtering and incremental cook fingerprinting
-Builders with auxiliary disk inputs (including `UsdSceneBuilder`, `SoftBodyBuilder`, and `NaviMeshBuilder`) SHALL implement `CollectAdditionalInputFiles` so `CookCache` fingerprints all referenced source files and invalidates cached products when any auxiliary input changes or becomes unreadable.
 
-#### Scenario: Editing a referenced mesh or world invalidates dependent cook key
-- **WHEN** a `.softbodyrig` source mesh or `.navmesh` source world is modified on disk
-- **THEN** `CollectAdditionalInputFiles` supplies its path and `CookCache` computes a new `CookKey`
+Builders with auxiliary disk inputs (including `WorldBuilder`, `SoftBodyBuilder`, and `NaviMeshBuilder`) SHALL implement `IsPrimarySource` (where auxiliary files share an extension) and `CollectAdditionalInputFiles` so `AssetDataBase` skips auxiliary sublayers/prefabs as standalone products and `CookCache` fingerprints all transitively referenced source files (including every local sublayer and every referenced `.prefab.world`) to invalidate cached products whenever any auxiliary input changes or becomes unreadable.
+
+#### Scenario: Editing a sublayer or referenced Prefab invalidates the dependent World cook key
+- **WHEN** `assets/levels/town.world` references `layers/town/base.layer.world` and `prefabs/lamp.prefab.world`, and either auxiliary file is modified on disk
+- **THEN** `AssetDataBase::Load` SHALL register only `town.world` as a standalone `World` source asset
+- **AND** `WorldBuilder::CollectAdditionalInputFiles` SHALL report both auxiliary paths so `CookCache` computes a new `CookKey` and re-cooks `town.world`
 
 ### Requirement: Strict USD World compilation fails closed on missing schemas or unresolved references
 
-Compiling a composed USD stage to `WorldAssetData` SHALL fail explicitly with diagnostic messages when encountering unregistered `sky:comp:*` components, unregistered `sky:cfg:*` World subsystem configs, out-of-range narrow integers, unregistered enum tokens, cyclic parent references, or non-empty asset references that cannot be resolved.
+Compiling a composed native layered `SceneStage` to `WorldAssetData` (via `CompileSceneStageToWorld` and `WorldBuilder::Request`) SHALL fail explicitly with diagnostic messages when encountering unregistered components, unregistered World subsystem configs, cyclic sublayer or Prefab references, duplicate prim UUIDs, out-of-range narrow integers, unregistered enum tokens, cyclic parent references, or non-empty asset references that cannot be resolved.
 
-#### Scenario: Unknown component or missing asset reference aborts cook
-- **WHEN** a `.usda` scene declares an unregistered component or references a missing mesh/material path
-- **THEN** `CompileUsdStageToWorld` and `UsdSceneBuilder::Request` SHALL return a failure status without publishing a partial or silently stripped `World` product
+#### Scenario: Unknown component, cyclic Prefab, or missing asset reference aborts cook
+- **WHEN** a layered `.world` scene declares an unregistered component, introduces a cyclic Prefab reference, or references a missing mesh/material path
+- **THEN** `CompileSceneStageToWorld` and `WorldBuilder::Request` SHALL return an explicit failure without publishing a partial or silently stripped `World` product
 
 ### Requirement: Versioned SHA-256 CookCache and cross-target portable reuse
 `CookCache` SHALL compute deterministic length-prefixed SHA-256 `CookKey` fingerprints (incorporating `sourceUuid`, builder id/version, `IsPlatformDependent`, target, effective settings, source bytes, additional input hashes, and direct dependency cook keys), persist atomic per-`(target, bundle)` `.cookstate` files with collision-free filenames, skip unchanged cooks after fast 64B `SPRD v2` header validation, and reuse portable (`!IsPlatformDependent()`) products across targets via native hardlink (or atomic byte copy fallback) while refreshing `ProductIndexCache`.
@@ -509,3 +501,13 @@ Compiling a composed USD stage to `WorldAssetData` SHALL fail explicitly with di
 #### Scenario: Headless navigation cook skips registered metadata-only components
 - **WHEN** `AssetTool` cooks a `.navmesh` referencing a `.world` containing render components registered only as persistent metadata (`Aurora.Metadata` without `Aurora.Render`)
 - **THEN** `LoadWorldJson(..., skipMetadataOnlyComponents = true)` instantiates available physics/navigation components, skips registered metadata-only components, and still rejects unknown or duplicate component types
+
+### Requirement: AssetTool supports plugin-backed scene export without linking OpenUSD
+
+`AssetTool` SHALL expose `--export-scene <scene.world> --format <id> --output <path>` (with `--flatten`, `--no-meshes`, `--no-materials`, `--include-custom-components` flags) dispatched through `SceneInterchangeRegistry`. When `SKY_BUILD_USD=ON`, `AssetTool` SHALL load `SkyUsd.Metadata` and `SkyUsd.Exporter` (validating the compiled SDK manifest once per process and preserving third-party licenses in distribution packages) to provide `format=usd`; when `SKY_BUILD_USD=OFF`, `AssetTool` SHALL continue cooking all native `.world` scenes and SHALL return an explicit error only if a `usd` export command is invoked.
+
+#### Scenario: AssetTool cooks native scenes without USD and exports USD when SkyUsd.Exporter is enabled
+- **WHEN** `AssetTool --cook-all` runs with `SKY_BUILD_USD=OFF` on a project containing layered `.world` scenes and Prefabs
+- **THEN** all `World` products SHALL cook cleanly without loading any `SkyUsd.*` module
+- **AND** when `SKY_BUILD_USD=ON` and `AssetTool --export-scene` runs with `--format usd`, `SkyUsd.Exporter` SHALL write standard `.usda`/`.usd` output without `AssetTool` linking `3rdParty::usd`
+

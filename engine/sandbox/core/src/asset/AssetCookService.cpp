@@ -66,10 +66,10 @@ namespace sky::editor {
 
         if (SceneDocumentBackendRegistry::Get()->Has(source->ext) && !builders->HasBuilder(source->ext)) {
             if (targets.empty()) {
-                EditorAssetCatalog::Get()->OnBuildFinished(uuid, {}, false, "Scene sources require Export Current World from the editor");
+                EditorAssetCatalog::Get()->OnBuildFinished(uuid, {}, false, "Scene source has no registered AssetBuilder");
             }
             for (const auto &target : targets) {
-                EditorAssetCatalog::Get()->OnBuildFinished(uuid, target, false, "Scene sources require Export Current World from the editor");
+                EditorAssetCatalog::Get()->OnBuildFinished(uuid, target, false, "Scene source has no registered AssetBuilder");
             }
             return;
         }

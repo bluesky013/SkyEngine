@@ -25,7 +25,7 @@ namespace sky::editor {
         if (!worldDocument || !worldDocument->SupportsStructureCommands() || pendingSceneActions.size() >= 32 ||
             selection.GetSelection().size() != 1 || selection.GetSelection().front().type != SelectionType::ENTITY)
             return;
-        PendingSceneAction request{SceneActionKind::STRUCTURE_SETTINGS, {}, {}, project.Dir(), {}, worldDocument};
+        PendingSceneAction request{SceneActionKind::STRUCTURE_SETTINGS, {}, project.Dir(), {}, worldDocument};
         if (!worldDocument->ReadTransform(selection.GetSelection().front().id, request.structure.expected))
             return;
         pendingSceneActions.push_back(std::move(request));
@@ -443,11 +443,14 @@ namespace sky::editor {
             } else if (i == layers.size() - 1 && layers.size() > 1) {
                 label += " (Base)";
             }
+            if (worldDocument->IsLayerMuted(layerPath)) {
+                label += " [Muted]";
+            }
             const std::string actionId = "file.layer.select." + std::to_string(i);
             actions->Add({.id        = actionId,
                           .label     = label,
                           .menu      = EditorMenu::File,
-                          .submenu   = "USD Layers",
+                          .submenu   = "Scene Layers",
                           .order     = 10 + static_cast<int>(i),
                           .enabled   = [this, expected = std::weak_ptr<SceneDocument>(worldDocument)]() {
                               return expected.lock() == worldDocument && worldDocument && !worldDocument->IsReadOnly() &&

@@ -28,7 +28,7 @@
       "buildOption": "SKY_BUILD_USD"
     },
     {
-      "name": "SkyUsd.Builder",
+      "name": "SkyUsd.Exporter",
       "dependencies": [
         "SkyUsd.Metadata",
         "Content.Metadata",
@@ -40,7 +40,7 @@
       "name": "SkyUsd.Editor",
       "dependencies": [
         "SkyUsd.Metadata",
-        "SkyUsd.Builder"
+        "SkyUsd.Exporter"
       ],
       "buildOption": "SKY_BUILD_USD"
     },

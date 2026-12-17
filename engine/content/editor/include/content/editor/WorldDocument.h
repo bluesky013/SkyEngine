@@ -32,7 +32,7 @@ namespace sky::editor {
         bool        IsReadOnly() const override;
         std::string GetReadOnlyReason() const override
         {
-            return "Legacy .world is read-only. Use File > Import World to USD before editing.";
+            return "World document is read-only.";
         }
 
         sky::World *GetWorld() const override

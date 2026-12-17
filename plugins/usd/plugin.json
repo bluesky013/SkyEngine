@@ -1,7 +1,7 @@
 {
   "targets": [
     {"name": "SkyUsd.Metadata", "dependencies": ["SandboxEditor", "AssetTool"]},
-    {"name": "SkyUsd.Builder", "dependencies": ["SandboxEditor", "AssetTool"]},
+    {"name": "SkyUsd.Exporter", "dependencies": ["SandboxEditor", "AssetTool"]},
     {"name": "SkyUsd.Editor", "dependencies": ["SandboxEditor"]}
   ]
 }
