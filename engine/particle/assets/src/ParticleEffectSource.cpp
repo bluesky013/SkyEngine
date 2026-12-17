@@ -425,7 +425,8 @@ namespace sky::particle {
                         break;
                     }
                     if ((value.HasMember("lit") && !reader.Bool(value, "lit", renderer.lit)) ||
-                        (value.HasMember("soft") && !reader.Bool(value, "soft", renderer.soft)))
+                        (value.HasMember("soft") && !reader.Bool(value, "soft", renderer.soft)) ||
+                        (value.HasMember("velocityStretch") && !reader.Float(value, "velocityStretch", renderer.velocityStretch)))
                         break;
                     if (value.HasMember("texture") && !value["texture"].IsString()) {
                         reader.Fail("texture");
@@ -571,6 +572,10 @@ namespace sky::particle {
                 writer.Bool(renderer.lit);
                 writer.Key("soft");
                 writer.Bool(renderer.soft);
+                if (renderer.velocityStretch > 0.f) {
+                    writer.Key("velocityStretch");
+                    writer.Double(renderer.velocityStretch);
+                }
                 if (renderer.texture) {
                     writer.Key("texture");
                     const auto id = renderer.texture.ToString();

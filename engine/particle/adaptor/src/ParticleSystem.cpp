@@ -30,6 +30,12 @@ namespace sky::particle {
             const auto value = matrix * Vector4{position.x, position.y, position.z, 1.f};
             return {value.x, value.y, value.z};
         }
+
+        Vector3 TransformDirection(const Matrix4 &matrix, const Vector3 &vector)
+        {
+            const auto value = matrix * Vector4{vector.x, vector.y, vector.z, 0.f};
+            return {value.x, value.y, value.z};
+        }
     } // namespace
 
     void ParticleSystem::OnAttachToWorld(World &inWorld)
@@ -383,6 +389,12 @@ namespace sky::particle {
                                                                                       : storage.positions[slot];
                         particle.size      = storage.sizes[slot];
                         particle.rotation  = storage.rotations[slot];
+                        if (renderer.velocityStretch > 0.f) {
+                            const auto vel   = program.space == ParticleSimSpace::LOCAL
+                                                   ? TransformDirection(instance.transform, storage.velocities[slot])
+                                                   : storage.velocities[slot];
+                            particle.stretch = vel * renderer.velocityStretch;
+                        }
                         particle.color     = storage.colors[slot];
                         const auto cell    = static_cast<uint32_t>(std::clamp(double(storage.subUv[slot]), 0.0, double(columns) * rows - 1.0));
                         particle.subU      = float(cell % columns) / float(columns);

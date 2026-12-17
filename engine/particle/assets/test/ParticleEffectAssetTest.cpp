@@ -1,6 +1,7 @@
 #include <core/archive/MemoryStreamArchive.h>
 #include <gtest/gtest.h>
 #include <particle/assets/ParticleEffectAsset.h>
+#include <particle/assets/ParticleEffectSource.h>
 
 using namespace sky;
 using namespace sky::particle;
@@ -78,11 +79,15 @@ TEST(ParticleEffectAsset, RoundTripsRandomInitializationAndLocalSpace)
     auto &program               = source.programs.front();
     program.space               = ParticleSimSpace::LOCAL;
     auto &initialize            = program.spawnModules.front();
-    initialize.randomMask       = 2;
+    initialize.randomMask       = 2u | 8u;
     initialize.values[1]        = .2f;
     initialize.randomMaximum[1] = .5f;
+    initialize.values[3]        = -1.5f;
+    initialize.randomMaximum[3] = 1.5f;
     initialize.position         = {1.f, 2.f, 3.f};
     initialize.velocity         = {4.f, 5.f, 6.f};
+    initialize.positionSpread   = {.25f, .5f, .75f};
+    initialize.velocitySpread   = {1.f, .5f, 1.f};
     program.hash                = HashParticleProgram(program);
     OMemoryArchive      output;
     BinaryOutputArchive writer(output);
@@ -95,9 +100,13 @@ TEST(ParticleEffectAsset, RoundTripsRandomInitializationAndLocalSpace)
     const auto &result = decoded.programs.front();
     EXPECT_EQ(result.space, ParticleSimSpace::LOCAL);
     EXPECT_EQ(result.hash, program.hash);
-    EXPECT_EQ(result.spawnModules.front().randomMask, 2u);
+    EXPECT_EQ(result.spawnModules.front().randomMask, 10u);
     EXPECT_FLOAT_EQ(result.spawnModules.front().randomMaximum[1], .5f);
+    EXPECT_FLOAT_EQ(result.spawnModules.front().values[3], -1.5f);
+    EXPECT_FLOAT_EQ(result.spawnModules.front().randomMaximum[3], 1.5f);
     EXPECT_FLOAT_EQ(result.spawnModules.front().position.y, 2.f);
+    EXPECT_FLOAT_EQ(result.spawnModules.front().positionSpread.z, .75f);
+    EXPECT_FLOAT_EQ(result.spawnModules.front().velocitySpread.x, 1.f);
     EXPECT_FLOAT_EQ(result.spawnModules.front().velocity.z, 6.f);
 }
 
@@ -140,4 +149,62 @@ TEST(ParticleEffectAsset, RejectsVersionTwoProducts)
     decoded.Load(reader);
     EXPECT_FALSE(decoded.IsLoadValid());
     EXPECT_TRUE(decoded.programs.empty());
+}
+
+TEST(ParticleEffectAsset, RoundTripsRadialShellAndVelocityStretch)
+{
+    const char *json = R"({
+        "version": 1,
+        "fixedBounds": {"min": [-5, -5, -5], "max": [5, 5, 5]},
+        "emitters": [{
+            "name": "radial_streaks",
+            "simTarget": "CPU",
+            "space": "WORLD",
+            "capacity": 64,
+            "spawn": {"rate": 0, "burstInterval": 1.0, "burstCount": 16},
+            "modules": [{
+                "type": "INITIALIZE",
+                "params": {
+                    "lifetime": 1.2,
+                    "size": 0.1,
+                    "radialRadius": {"min": 0.5, "max": 1.5},
+                    "radialSpeed": {"min": 8.0, "max": 12.0}
+                }
+            }],
+            "renderers": [{
+                "type": "SPRITE",
+                "blend": "ADDITIVE",
+                "velocityStretch": 0.15
+            }]
+        }]
+    })";
+    ParticleEffectDesc parsed;
+    std::string        error;
+    ASSERT_TRUE(ParseParticleSource(json, parsed, error)) << error;
+    EXPECT_FLOAT_EQ(parsed.emitters.front().renderers.front().velocityStretch, 0.15f);
+
+    std::string written;
+    ASSERT_TRUE(WriteParticleSource(parsed, written));
+    ParticleEffectDesc reparsed;
+    ASSERT_TRUE(ParseParticleSource(written, reparsed, error)) << error;
+    EXPECT_FLOAT_EQ(reparsed.emitters.front().renderers.front().velocityStretch, 0.15f);
+
+    const auto compiled = CompileParticleEffect(reparsed);
+    ASSERT_TRUE(compiled.succeeded);
+    ParticleEffectAssetData source;
+    source.programs = compiled.programs;
+    OMemoryArchive      output;
+    BinaryOutputArchive writer(output);
+    source.Save(writer);
+    IMemoryArchive      input(output.Data(), output.Size());
+    BinaryInputArchive  reader(input);
+    ParticleEffectAssetData decoded;
+    decoded.Load(reader);
+    ASSERT_TRUE(decoded.IsLoadValid());
+    ASSERT_EQ(decoded.programs.size(), 1u);
+    EXPECT_FLOAT_EQ(decoded.programs.front().renderers.front().velocityStretch, 0.15f);
+    EXPECT_FLOAT_EQ(decoded.programs.front().spawnModules.front().radialRadius.min, 0.5f);
+    EXPECT_FLOAT_EQ(decoded.programs.front().spawnModules.front().radialRadius.max, 1.5f);
+    EXPECT_FLOAT_EQ(decoded.programs.front().spawnModules.front().radialSpeed.min, 8.0f);
+    EXPECT_FLOAT_EQ(decoded.programs.front().spawnModules.front().radialSpeed.max, 12.0f);
 }

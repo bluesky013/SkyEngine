@@ -18,8 +18,13 @@ namespace sky::particle {
         constexpr ParticleParameterSchema INITIALIZE[] = {{"lifetime", ParticleParameterShape::SCALAR, CONSTANT | RANDOM},
                                                           {"size", ParticleParameterShape::SCALAR, CONSTANT | RANDOM},
                                                           {"rotation", ParticleParameterShape::SCALAR, CONSTANT | RANDOM},
+                                                          {"angularVelocity", ParticleParameterShape::SCALAR, CONSTANT | RANDOM},
                                                           {"position", ParticleParameterShape::VECTOR, CONSTANT},
-                                                          {"velocity", ParticleParameterShape::VECTOR, CONSTANT}};
+                                                          {"positionSpread", ParticleParameterShape::VECTOR, CONSTANT},
+                                                          {"velocity", ParticleParameterShape::VECTOR, CONSTANT},
+                                                          {"velocitySpread", ParticleParameterShape::VECTOR, CONSTANT},
+                                                          {"radialRadius", ParticleParameterShape::SCALAR, CONSTANT | RANDOM},
+                                                          {"radialSpeed", ParticleParameterShape::SCALAR, CONSTANT | RANDOM}};
         constexpr ParticleParameterSchema GRAVITY[]    = {{"gravity", ParticleParameterShape::VECTOR, CONSTANT}};
         constexpr ParticleParameterSchema DRAG[]       = {{"drag", ParticleParameterShape::SCALAR, CONSTANT}};
         constexpr ParticleParameterSchema COLOR[]      = {{"color", ParticleParameterShape::GRADIENT, Kind(ParticleValueKind::GRADIENT)}};
@@ -112,7 +117,8 @@ namespace sky::particle {
                 emitter.spawn.warmupSeconds > MAX_PARTICLE_WARMUP_SECONDS)
                 return Fail(error, "Particle spawn settings are invalid");
             for (const auto &renderer : emitter.renderers)
-                if (!IsValidRendererType(renderer.type) || renderer.blend >= ParticleBlendMode::END)
+                if (!IsValidRendererType(renderer.type) || renderer.blend >= ParticleBlendMode::END ||
+                    !std::isfinite(renderer.velocityStretch) || renderer.velocityStretch < 0.f || renderer.velocityStretch > 10.f)
                     return Fail(error, "Particle renderer descriptor is invalid");
             uint32_t rateModules = 0, burstModules = 0;
             for (const auto &module : emitter.modules) {
@@ -138,10 +144,13 @@ namespace sky::particle {
                     for (size_t j = 0; j < i; ++j)
                         if (module.parameters[j].name == parameter.name)
                             return Fail(error, "Particle module parameter is duplicated");
+                    if ((parameterName == "positionSpread" || parameterName == "velocitySpread") &&
+                        (parameter.value.vector.x < 0.f || parameter.value.vector.y < 0.f || parameter.value.vector.z < 0.f))
+                        return Fail(error, "Particle spread parameters must be non-negative");
                     const auto scalar = parameter.value.kind == ParticleValueKind::RANDOM ? parameter.value.range.min : parameter.value.constant;
                     if ((parameterName == "lifetime" && scalar <= 0.f) ||
                         ((parameterName == "size" || parameterName == "rate" || parameterName == "interval" || parameterName == "count" ||
-                          parameterName == "drag") &&
+                          parameterName == "drag" || parameterName == "radialRadius" || parameterName == "radialSpeed") &&
                          scalar < 0.f))
                         return Fail(error, "Particle module parameter is outside its valid range");
                     if ((parameterName == "count" || parameterName == "columns" || parameterName == "rows") &&

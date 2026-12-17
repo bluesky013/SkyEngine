@@ -938,6 +938,46 @@ TEST(McpEditorTest, PieGuardsRejectEditMutationsAndWorldSaveWorksWhenEditing)
     ASSERT_TRUE(CallToolSync("world_save").status.Ok());
     EXPECT_EQ(saveCount, 1);
 
+    // Deterministic step from Editing advances time and pauses; invalid bounds are rejected.
+    EXPECT_EQ(CallToolSync("pie_control", R"({"action":"step","seconds":0.0})").status.code, McpErrorCode::INVALID_REQUEST);
+    EXPECT_EQ(CallToolSync("pie_control", R"({"action":"step","seconds":15.0})").status.code, McpErrorCode::INVALID_REQUEST);
+    EXPECT_EQ(CallToolSync("pie_control", R"({"action":"step","seconds":5.0,"fixedDt":0.004167})").status.code,
+              McpErrorCode::INVALID_REQUEST);
+    const auto stepRes = CallToolSync("pie_control", R"({"action":"step","seconds":0.5,"fixedDt":0.1})");
+    ASSERT_TRUE(stepRes.status.Ok()) << stepRes.status.message;
+    EXPECT_EQ(playSession.GetState(), PlayState::Paused);
+    EXPECT_NEAR(playSession.GetTime(), 0.5f, 1e-4f);
+    ASSERT_TRUE(CallToolSync("pie_control", R"({"action":"stop"})").status.Ok());
+
+    // Async host stepPlaySession callback completes and cancels safely on teardown.
+    EditorPlayStepDone capturedStepDone;
+    services.stepPlaySession = [&](float seconds, float fixedDt, EditorPlayStepDone cb) {
+        if (!playSession.Step(seconds, fixedDt)) {
+            return false;
+        }
+        capturedStepDone = std::move(cb);
+        return true;
+    };
+    EditorHostServiceRegistry::Get()->BindServices(services);
+    bool          asyncFinished = false;
+    McpToolResult asyncResult;
+    McpToolDesc    stepDesc;
+    McpToolHandler stepHandler;
+    ASSERT_TRUE(reg->FindTool("pie_control", stepDesc, stepHandler));
+    stepHandler(McpToolInvocation{77, "pie_control", R"({"action":"step","seconds":0.25,"fixedDt":0.05})", McpPermissionTier::EDITOR_SAFE},
+                [&](McpToolResult r) {
+                    asyncResult   = std::move(r);
+                    asyncFinished = true;
+                });
+    ASSERT_FALSE(asyncFinished);
+    ASSERT_TRUE(static_cast<bool>(capturedStepDone));
+    capturedStepDone(true, {});
+    ASSERT_TRUE(asyncFinished);
+    ASSERT_TRUE(asyncResult.status.Ok()) << asyncResult.status.message;
+    EXPECT_EQ(playSession.GetState(), PlayState::Paused);
+    EXPECT_NEAR(playSession.GetTime(), 0.25f, 1e-4f);
+    ASSERT_TRUE(CallToolSync("pie_control", R"({"action":"stop"})").status.Ok());
+
     provider.Unregister(*reg);
     reg->SetResourceNotifier({});
     EditorHostServiceRegistry::Get()->ClearServices();

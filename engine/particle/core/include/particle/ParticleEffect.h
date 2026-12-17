@@ -95,11 +95,12 @@ namespace sky::particle {
     };
 
     struct ParticleRendererDesc {
-        ParticleRendererType type  = ParticleRendererType::SPRITE;
-        ParticleBlendMode    blend = ParticleBlendMode::ALPHA;
-        bool                 lit   = false;
-        bool                 soft  = false;
+        ParticleRendererType type            = ParticleRendererType::SPRITE;
+        ParticleBlendMode    blend           = ParticleBlendMode::ALPHA;
+        bool                 lit             = false;
+        bool                 soft            = false;
         Uuid                 texture;
+        float                velocityStretch = 0.f;
     };
 
     struct ParticleEmitterDesc {

@@ -175,6 +175,12 @@ namespace sky::particle {
                     scalar(value);
                 vector(module.position);
                 vector(module.velocity);
+                vector(module.positionSpread);
+                vector(module.velocitySpread);
+                scalar(module.radialRadius.min);
+                scalar(module.radialRadius.max);
+                scalar(module.radialSpeed.min);
+                scalar(module.radialSpeed.max);
                 integer(module.curve.keys.size());
                 for (const auto &key : module.curve.keys) {
                     scalar(key.time);
@@ -196,6 +202,7 @@ namespace sky::particle {
             integer(static_cast<uint32_t>(renderer.blend));
             integer(renderer.lit);
             integer(renderer.soft);
+            scalar(renderer.velocityStretch);
             string(renderer.texture.ToString());
         }
         string(program.emitter.GetStr());
@@ -211,7 +218,8 @@ namespace sky::particle {
         emitter.spawn    = program.spawn;
         emitter.bounds   = program.bounds;
         for (const auto &renderer : program.renderers)
-            emitter.renderers.push_back({renderer.type, renderer.blend, renderer.lit, renderer.soft, renderer.texture});
+            emitter.renderers.push_back(
+                {renderer.type, renderer.blend, renderer.lit, renderer.soft, renderer.texture, renderer.velocityStretch});
         effect.emitters.push_back(emitter);
         if (!ValidateParticleEffect(effect, error) || program.space == ParticleSimSpace::CUSTOM ||
             program.spawnModules.size() > MAX_PARTICLE_MODULES || program.updateModules.size() > MAX_PARTICLE_MODULES ||
@@ -227,7 +235,7 @@ namespace sky::particle {
             return error = "Particle compiled stride is invalid", false;
         const auto validateModules = [&](const auto &modules, bool spawn) {
             for (const auto &module : modules) {
-                if (!IsValidModuleType(module.type) || !IsValidAttribute(module.attribute) || module.randomMask > 7u ||
+                if (!IsValidModuleType(module.type) || !IsValidAttribute(module.attribute) || module.randomMask > 15u ||
                     (spawn != (module.type == ParticleModuleType::INITIALIZE)) ||
                     !std::all_of(module.values.begin(), module.values.end(), [](float value) { return std::isfinite(value); }))
                     return false;
@@ -239,6 +247,18 @@ namespace sky::particle {
                     return false;
                 value.vector = module.velocity;
                 if (!ValidateParticleValue(value, error))
+                    return false;
+                value.vector = module.positionSpread;
+                if (!ValidateParticleValue(value, error) || module.positionSpread.x < 0.f || module.positionSpread.y < 0.f ||
+                    module.positionSpread.z < 0.f)
+                    return false;
+                value.vector = module.velocitySpread;
+                if (!ValidateParticleValue(value, error) || module.velocitySpread.x < 0.f || module.velocitySpread.y < 0.f ||
+                    module.velocitySpread.z < 0.f)
+                    return false;
+                if (!std::isfinite(module.radialRadius.min) || !std::isfinite(module.radialRadius.max) || module.radialRadius.min < 0.f ||
+                    module.radialRadius.max < module.radialRadius.min || !std::isfinite(module.radialSpeed.min) ||
+                    !std::isfinite(module.radialSpeed.max) || module.radialSpeed.min < 0.f || module.radialSpeed.max < module.radialSpeed.min)
                     return false;
                 for (size_t i = 0; i < module.randomMaximum.size(); ++i)
                     if (!std::isfinite(module.randomMaximum[i]) || ((module.randomMask & (1u << i)) && module.randomMaximum[i] < module.values[i]))
@@ -311,7 +331,8 @@ namespace sky::particle {
                 program.layout.stride += size;
             }
             for (const auto &renderer : emitter.renderers)
-                program.renderers.push_back({renderer.type, renderer.blend, renderer.lit, renderer.soft, renderer.texture});
+                program.renderers.push_back(
+                    {renderer.type, renderer.blend, renderer.lit, renderer.soft, renderer.texture, renderer.velocityStretch});
             CompileModules(emitter.modules, program.updateModules, program.flags, program.spawn);
             for (const auto &module : emitter.modules) {
                 if (module.type == ParticleModuleType::INITIALIZE) {
@@ -320,16 +341,27 @@ namespace sky::particle {
                     compiled.values[0]  = ScalarOr(module, "lifetime", 1.f);
                     compiled.values[1]  = ScalarOr(module, "size", 1.f);
                     compiled.values[2]  = ScalarOr(module, "rotation", 0.f);
-                    const char *names[] = {"lifetime", "size", "rotation"};
-                    for (uint32_t i = 0; i < 3; ++i) {
+                    compiled.values[3]  = ScalarOr(module, "angularVelocity", 0.f);
+                    const char *names[] = {"lifetime", "size", "rotation", "angularVelocity"};
+                    for (uint32_t i = 0; i < 4; ++i) {
                         const auto *value = FindParameter(module, names[i]);
                         if (value && value->kind == ParticleValueKind::RANDOM) {
                             compiled.randomMask |= 1u << i;
                             compiled.randomMaximum[i] = value->range.max;
                         }
                     }
-                    compiled.position = VectorOr(module, "position", {});
-                    compiled.velocity = VectorOr(module, "velocity", {});
+                    compiled.position       = VectorOr(module, "position", {});
+                    compiled.velocity       = VectorOr(module, "velocity", {});
+                    compiled.positionSpread = VectorOr(module, "positionSpread", {});
+                    compiled.velocitySpread = VectorOr(module, "velocitySpread", {});
+                    const auto readRange    = [&](const char *name) {
+                        const auto *val = FindParameter(module, name);
+                        if (!val)
+                            return ParticleRange{0.f, 0.f};
+                        return val->kind == ParticleValueKind::RANDOM ? val->range : ParticleRange{val->constant, val->constant};
+                    };
+                    compiled.radialRadius = readRange("radialRadius");
+                    compiled.radialSpeed  = readRange("radialSpeed");
                     program.spawnModules.push_back(compiled);
                 }
             }
