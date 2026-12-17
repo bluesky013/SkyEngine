@@ -2,6 +2,7 @@
 
 #include <aurora/renderer/IRenderFeature.h>
 #include <core/util/Uuid.h>
+#include <particle/render/ParticleRenderPayload.h>
 
 #include <array>
 #include <cstddef>
@@ -16,9 +17,6 @@ namespace sky::aurora {
 }
 
 namespace sky::particle {
-
-    struct DecodedGpuEmitterRecord;
-    struct ParticleRenderDataBinding;
 
     // Global GPU Pool & Wave-Batched Compute particle simulator.
     // All active GPU emitters share persistent global pool buffers and execute in O(waves) batched compute dispatches.

@@ -3,6 +3,7 @@
 #include <aurora/renderer/IRenderFeature.h>
 #include <core/math/Matrix4.h>
 #include <core/util/Uuid.h>
+#include <particle/ParticleState.h>
 #include <particle/ParticleTypes.h>
 
 #include <cstddef>
@@ -16,8 +17,6 @@ namespace sky::aurora {
 }
 
 namespace sky::particle {
-
-    struct ParticleState;
 
     struct ParticleGpuRibbonDraw {
         aurora::RasterBufferRange  segments;

@@ -7,6 +7,7 @@
 #include <particle/ParticleKernels.h>
 #include <particle/ParticlePool.h>
 #include <particle/ParticleRenderTypes.h>
+#include <particle/ParticleView.h>
 #include <particle/world/ParticleComponent.h>
 #include <particle/world/ParticleWorldConfig.h>
 
@@ -20,7 +21,6 @@
 namespace sky::particle {
 
     class ParticleEffectAsset;
-    struct ParticleViewInfo;
 
     class ParticleSystem final : public IWorldSubSystem {
     public:
