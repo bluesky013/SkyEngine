@@ -1,51 +1,72 @@
-# SkyEngine OpenUSD Scene Authoring & Multi-Agent Collaboration Contract
+# SkyEngine Layered Scene Authoring, Prefabs & OpenUSD Export
 
 ## Architecture
 
-- **Edit time**: Standard OpenUSD (`.usda` / `.usd`) files under `<project>/assets/` backed by `plugins/usd`:
-  - `SkyUsd.Core`: Pure OpenUSD stage wrapper (Assembly Root + Sublayers, atomic saves, cross-layer prim operations, `UsdNotice` observation, SHA-256 deterministic prim UUIDs). No Aurora or Framework dependencies.
-  - `SkyUsd.Builder`: Generic `SerializationContext` reflection bridge (`UsdReflectionBridge`), unified `UsdComponentAdapterRegistry`, strict `WorldAssetData` compiler (`UsdWorldCompiler`), and `UsdSceneBuilder` loaded by `AssetTool` and `SandboxEditor` (gated by `SKY_BUILD_USD`).
-  - `SkyUsd.Editor`: Thin `SceneDocument` implementation (`UsdSceneDocument`) with layer-bound Undo/Redo and PIE isolation.
-- **Runtime**: 100% zero-USD binary `WorldAssetData` cooked offline by `AssetTool --cook-all` and loaded in `ProductsOnly` mode by `GameApplication` (`configs/modules_game.json` never loads `SkyUsd.*`).
+SkyEngine decouples edit-time scene authoring and offline asset cooking from the OpenUSD SDK while adopting OpenUSD's composition architecture (SessionLayer + Assembly Root + Sublayers + ListOp Prefab References + sparse overrides):
 
-## Assembly Root + Sublayer Layout (LIVRPS)
+- **Native Layered Scene Core (`engine/content/assets`, zero OpenUSD dependency)**:
+  - `SceneStage` / `SceneLayer`: Pure C++20 JSON-backed (`skySceneVersion: 1`, RapidJSON) layered stage supporting Assembly Roots (`*.world`), Sublayers (`layers/<stem>/*.layer.world`), and Prefabs (`*.prefab.world`), with transient in-memory `SessionLayer` (muting & preview overrides without dirtying disk files), `L` (Local Sublayers) + `R` (ListOp References/Prefabs with memoized composition and strict anchor-layer path resolution), sparse per-channel overrides, `ClearOpinion`, deterministic multi-instance UUIDs, atomic saves, and `SceneChangeList` incremental diff emission.
+  - `SceneReflection` & `SceneWorldCompiler`: Generic `SerializationContext` reflection bridge (scalars, math types, enums, asset refs, sequences, fixed arrays, optionals, maps/sets, nested structs) and strict compiler from `SceneStage` to runtime binary `WorldAssetData`.
+  - `SceneInterchangeRegistry`: Cross-DLL `Singleton` plugin interface (`ISceneExporter`) consumed by `AssetTool` and `SandboxEditor` with zero engine-to-plugin dependency.
+- **Zero-USD Offline Cook (`engine/content/builder`, works on Windows, macOS, Linux with `SKY_BUILD_USD=OFF`)**:
+  - `WorldBuilder` cooks native layered `.world` assemblies directly into binary `WorldAssetData`, automatically skipping auxiliary sublayers/prefabs as primary sources while hashing every local sublayer and transitively referenced Prefab into the root scene's input fingerprint.
+- **Editor & MCP Integration (`engine/content/editor`, `engine/sandbox`, `plugins/mcp`)**:
+  - `LayeredSceneDocument` registers for `.world` in `SceneDocumentBackendRegistry`, provides incremental `World` projection sync without full world rebuilds, live in-memory `ExportScene(...)` dispatch, layer-bound sparse Undo/Redo, Prefab instantiation/saving, session-level sublayer mute, and reorder/remove.
+  - `McpEditorProvider` routes actor/component mutations through `EditorHostServices::getSceneDocument` so AI agent edits land in the active edit layer with full Undo/Redo and atomic save safety.
+- **Optional Export-Only OpenUSD Plugin (`plugins/usd`, `SKY_BUILD_USD=ON` on Windows/macOS Develop)**:
+  - `SkyUsd.Core`: Lean export-only OpenUSD writer (Assembly Root, Sublayers, pure Asset Layers without stray `/World`, `UsdGeomMesh`/`UsdGeomSubset`, `UsdShadeMaterial`/`UsdPreviewSurface`/`UsdUVTexture`, `UsdSkel`, `UsdGeomCamera`, `UsdLuxDistantLight`/`UsdLuxSphereLight` + `UsdLuxShapingAPI`, references, atomic saves).
+  - `SkyUsd.Exporter`: Registers `UsdSceneExporter` (`LAYERED` preserving sublayers + Prefab references + deduplicated `assets/meshes/*.usda` / `assets/materials/*.usda` / `assets/textures/*`, and `FLATTENED` single-file export) in `SceneInterchangeRegistry`. Export-only; does not import USD.
+  - `SkyUsd.Editor`: Registers a standard `EditorExtension` contributing `File -> Export -> Export Scene as USD (Layered/Flattened)` in `EditorActionRegistry`, exporting the active live in-memory `SceneDocument`. Does **not** register `.usda` as a live editable scene document or provide USD import.
+- **Runtime**: 100% zero-USD binary `WorldAssetData` cooked offline by `AssetTool --cook-all` and loaded in `ProductsOnly` mode (`configs/modules_game.json` and `configs/modules_asset_audit.json` never load `SkyUsd.*`).
 
-In OpenUSD, the root layer is strictly stronger than every sublayer. To prevent root opinions from shadowing collaborator or AI agent sublayers, every SkyEngine USD scene uses an **Assembly Root + Base Sublayer** layout:
+## Assembly Root, Sublayers & Prefab Layout (LIVRPS)
 
 ```text
 assets/levels/
-  town.usda                          # Assembly root (defaultPrim = "World", subLayers only — do not author prim opinions here)
+  town.world                              # Assembly root (role = "assembly", defaultPrim = "/World", subLayers only)
   layers/town/
-    base.usda                        # Base scene layer (weakest; default initial edit target)
-    alice.usda                       # Human user work sublayer (stronger than base)
-    agent_lighting.usda              # AI agent lighting sublayer (stronger; independent file, zero merge conflict)
-    agent_props.usda                 # AI agent prop dressing sublayer
+    base.layer.world                      # Base scene layer (weakest; default initial edit target)
+    alice.layer.world                     # Human collaborator work sublayer (stronger than base)
+    agent_lighting.layer.world            # AI agent lighting sublayer (stronger; independent file, zero merge conflict)
+assets/prefabs/
+  crate.prefab.world                      # Reusable Prefab (role = "prefab", defaultPrim = "/Crate")
 ```
 
-### Sublayer Rules
-1. Sublayer files live under a `layers/` directory, end with `.layer.usda`, or declare `customLayerData = { string skyRole = "sublayer" }`.
-2. `AssetDataBase` skips sublayers as standalone `World` assets, while `AssetBuilderManager` hashes every local sublayer in the root stage's `LayerStack` into the root scene's `inputFingerprint` so editing any sublayer triggers incremental re-cook.
-3. Root `subLayers` list order is **strongest first** (index `0` overrides later entries).
+### Composition & Authoring Rules
 
-## Readable Authoring Schema
+1. **Roles**: Every layered scene file declares `"skySceneVersion": 1` and `"role": "assembly" | "sublayer" | "prefab"`.
+2. **Primary Sources & Dependencies**: `WorldBuilder` and `package_project.py` skip sublayers (`role == "sublayer"`, `.layer.world`, or under `layers/`) and prefabs (`role == "prefab"` or `.prefab.world`) as primary cook outputs, while collecting every local sublayer and transitively referenced Prefab as input dependencies of the owning assembly `.world`.
+3. **Strongest-First Sublayers**: `subLayers[0]` overrides later entries (`L`), and local layer opinions override referenced Prefab opinions (`R`). Muted layers are excluded from composition without deleting files.
+4. **Multi-Instance Prefabs**: Each Prefab instance derives deterministic collision-free UUIDs (`DeriveDeterministicPrimUuid(canonicalPrimPath)`) for instanced prims; per-instance sparse overrides (`specifier: "over"`) modify only changed channels/fields and support `ClearOpinion`.
+5. **Reserved Schema Slots**: `payloads`, `variantSets`, and `variantSelections` are preserved losslessly on load/save for future `P` / `V` composition arcs.
 
-- **Hierarchy & Transform**: Standard `UsdGeomXform` with canonical `xformOpOrder = ["xformOp:translate", "xformOp:orient", "xformOp:scale"]`.
-- **Stable Identity**: Prim paths are cross-layer addresses; renaming authors `custom string sky:displayName` without changing the Sdf path so collaborator `over` specs never break. Prims without `custom string sky:uuid` receive deterministic SHA-256 derived UUIDs.
-- **Standard USD Schemas**:
-  - `CameraComponent` ↔ `UsdGeomCamera` (`focalLength`, `horizontalAperture`, `verticalAperture`, `clippingRange`).
-  - `DirectLightComponent` ↔ `UsdLuxDistantLight` (`inputs:color`, `inputs:intensity`) + `custom bool sky:comp:DirectLightComponent:castShadow`.
-- **Generic Reflected Components** (including `StaticMeshComponent`, `SkeletalMeshComponent`, `PointLightComponent`, `SpotLightComponent`, `SimpleRotateComponent`, Particle, Physics, etc.):
-  - Authored sparsely as `custom <type> sky:comp:<ComponentName>:<FieldName> = <value>` with `custom bool sky:comp:<ComponentName>:present = true` (set `false` in a stronger sublayer to suppress a weaker layer's component).
-  - Asset references (`Uuid` and `std::vector<Uuid>`) use uniform readable `asset` / `asset[]` paths (`@meshes/crate.gltf@`); enums and enum arrays serialize by whitelist-checked symbolic enumerator names; scalar/math/narrow-int/Color/Name arrays map to native OpenUSD `VtArray` attributes; nested reflected structs expand recursively (`sky:comp:<Comp>:<Struct>:<Field>`); composite/struct sequences expand with `:count` and indexed prefixes (`sky:comp:<Comp>:<Seq>:count`, `:i0:<Field>`, ...) and are editable with full Undo/Redo and Clear Authored Opinion in the editor Inspector.
-- **World Subsystem Configs**: Authored under `def Scope "__SkyWorldConfig"` as `sky:cfg:<SubSystemName>:present`, `:enabled`, and `:<FieldName>`.
+## CLI Usage (`AssetTool`)
+
+### Offline Cook (Zero OpenUSD Dependency)
+
+```bash
+AssetTool --project <project_dir> --engine <engine_dir> --cook-all --platform <platform>
+```
+
+### Export Native Scene to OpenUSD (requires `SKY_BUILD_USD=ON`)
+
+```bash
+# Layered USD export (Assembly Root + Sublayers + Prefabs + deduplicated meshes/materials/textures)
+AssetTool --project <project_dir> --engine <engine_dir> \
+          --export-scene assets/levels/town.world \
+          --format usd --output exports/town/town.usda
+
+# Flattened single-file USD export
+AssetTool --project <project_dir> --engine <engine_dir> \
+          --export-scene assets/levels/town.world \
+          --format usd --output exports/town_flat.usda --flatten
+```
+
+Optional flags: `--no-meshes`, `--no-materials`, `--include-custom-components`.
 
 ## Multi-User & Multi-Agent Workflow
 
-1. **Assign one sublayer per user or agent** (`layers/<scene>/<agent_id>.usda`) and register it in the root `subLayers` list.
-2. **Author sparse overrides only**: use `over "World" { over "Target" { ... } }` to touch only the fields you own (e.g., an agent adjusting lighting writes only `inputs:intensity` or `inputs:color`, leaving transforms untouched).
-3. **Use atomic writes** (write temp file in the same directory + rename) when modifying `.usda` files outside the editor; in the editor, use `File -> USD Layers -> Save Active Layer` and `File -> Reload External USD Layers`.
-4. **Validate & Cook** after agent edits:
-   ```bash
-   AssetTool --project <project_dir> --engine <engine_dir> --cook-all --platform <platform>
-   ```
-   Unknown component/subsystem schemas or unresolved asset paths fail cook explicitly rather than silently stripping scene data.
+1. **Assign one sublayer per collaborator or agent** (`layers/<scene>/<agent_id>.layer.world`) and register it in the assembly root's `subLayers` list.
+2. **Author sparse overrides only** (`"specifier": "over"`), touching only the channels/fields owned by that role so concurrent edits merge cleanly.
+3. **Use atomic writes** when editing `.world`/`.layer.world` externally, and use `File -> Reload External Layers` (or MCP tools routed through `LayeredSceneDocument`) inside the editor.
+4. **Export to OpenUSD on demand** for Blender / Houdini / Maya / `usdview` review without coupling editor or CI cooking to OpenUSD.

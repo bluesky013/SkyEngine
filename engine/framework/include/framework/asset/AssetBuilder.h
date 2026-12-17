@@ -50,13 +50,13 @@ namespace sky {
             return "";
         }
 
-        // Returns false for auxiliary files that share an extension (e.g. USD sublayers) and are not standalone assets.
+        // Returns false for auxiliary files that share an extension (e.g. scene sublayers/prefabs) and are not standalone assets.
         virtual bool IsPrimarySource(const FileSystemPtr &fs, const FilePath &path) const
         {
             return true;
         }
 
-        // Populates additional disk input paths (e.g. USD sublayers) whose content participates in build fingerprinting.
+        // Populates additional disk input paths (e.g. scene sublayers/prefabs) whose content participates in build fingerprinting.
         virtual bool CollectAdditionalInputFiles(const FileSystemPtr &fs, const FilePath &path, std::vector<std::string> &outAbsolutePaths) const
         {
             return true;

@@ -4,10 +4,13 @@
 
 #include <gtest/gtest.h>
 
+#include <content/editor/LayeredSceneDocument.h>
+#include <content/scene/SceneStage.h>
 #include <core/file/FileSystem.h>
 #include <editor/core/EditorCore.h>
 #include <editor/core/actor/EditorActorCreation.h>
 #include <editor/core/asset/AssetCookService.h>
+#include <editor/core/document/SceneDocumentBackendRegistry.h>
 #include <editor/core/asset/EditorAssetCatalog.h>
 #include <editor/core/document/EditorWorldContext.h>
 #include <editor/core/document/SceneDocument.h>
@@ -1377,8 +1380,8 @@ TEST(McpEditorTest, SceneDocumentLayeredAuthoringUndoAndReadOnlyGuard)
     ASSERT_NE(reg, nullptr);
     reg->Clear();
 
-    TestLayeredSceneDocument sceneDoc("scene.usda");
-    // Mirrors real SandboxModule OpenUSD binding: AllowsDirectWorldEditing() == false, so EditorWorldContext::IsEditable() is false!
+    TestLayeredSceneDocument sceneDoc("scene.world");
+    // Mirrors real SandboxModule layered scene binding: AllowsDirectWorldEditing() == false, so EditorWorldContext::IsEditable() is false.
     EditorWorldContext::Get()->SetWorld(sceneDoc.GetWorld(), false);
     EditorCore::GetCommandService().Clear();
 
@@ -1402,7 +1405,7 @@ TEST(McpEditorTest, SceneDocumentLayeredAuthoringUndoAndReadOnlyGuard)
         EXPECT_TRUE(stDoc["hasSceneDocument"].GetBool());
         EXPECT_STREQ(stDoc["sceneMode"].GetString(), "SceneDocument");
         EXPECT_TRUE(stDoc["editable"].GetBool());
-        EXPECT_STREQ(stDoc["activeEditLayer"].GetString(), "scene.usda");
+        EXPECT_STREQ(stDoc["activeEditLayer"].GetString(), "scene.world");
     }
 
     // 2. sky://scene/layers + scene_layer_manage (add_sublayer, set_active, save_active, reload_external).
@@ -1750,6 +1753,116 @@ TEST(McpEditorTest, WorldOpenAndCreateDelegateToHostAndEnforcePieGuard)
 
     provider.Unregister(*reg);
     EditorHostServiceRegistry::Get()->ClearServices();
+}
+
+TEST(McpEditorTest, LayeredSceneDocumentRoutingUndoAndSave)
+{
+    auto *reg = McpRegistry::Get();
+    ASSERT_NE(reg, nullptr);
+    reg->Clear();
+
+    namespace fs           = std::filesystem;
+    const fs::path tempDir = fs::temp_directory_path() / ("sky_mcp_layered_" + Uuid::Create().ToString());
+    std::error_code ec;
+    fs::remove_all(tempDir, ec);
+    fs::create_directories(tempDir, ec);
+    const fs::path scenePath = tempDir / "Demo.world";
+
+    std::unique_ptr<sky::scene::SceneStage> createdStage;
+    ASSERT_TRUE(sky::scene::SceneStage::Create(scenePath.string(), createdStage, true))
+        << "Failed to create layered scene";
+    createdStage.reset();
+
+    SceneDocumentOpenContext openCtx{};
+    openCtx.projectDirectory = tempDir.string();
+    openCtx.path             = scenePath.string();
+    auto doc                 = std::make_shared<LayeredSceneDocument>(openCtx);
+    ASSERT_TRUE(doc->Load()) << doc->GetLastError();
+    ASSERT_NE(doc->GetWorld(), nullptr);
+
+    EditorWorldContext::Get()->SetWorld(doc->GetWorld(), false);
+    EditorCore::GetCommandService().Clear();
+
+    EditorHostServices services;
+    services.getSceneDocument = [&]() -> SceneDocument * { return doc.get(); };
+    EditorHostServiceRegistry::Get()->BindServices(services);
+
+    McpEditorProvider provider;
+    ASSERT_TRUE(provider.Register(*reg));
+
+    // 1. sky://editor/state reports editable=true via getSceneDocument even when EditorWorldContext is projection-only.
+    const auto stateRes = ReadResourceSync("sky://editor/state");
+    ASSERT_TRUE(stateRes.status.Ok()) << stateRes.status.message;
+    rapidjson::Document stateDoc;
+    ASSERT_TRUE(ParseJson(stateRes.content, stateDoc));
+    EXPECT_TRUE(stateDoc["hasWorld"].GetBool());
+    EXPECT_TRUE(stateDoc["editable"].GetBool());
+
+    // 2. actor_create routes through LayeredSceneDocument (incremental sync, no full rebuild).
+    const uint64_t genBefore = doc->GetProjectionGeneration();
+    const auto     createRes = CallToolSync(
+        "actor_create",
+        R"({"name":"McpLayeredHero","translation":[3.0,4.0,5.0],"components":["ContainerTestComponent"]})");
+    ASSERT_TRUE(createRes.status.Ok()) << createRes.status.message;
+    EXPECT_EQ(doc->GetProjectionGeneration(), genBefore);
+    EXPECT_TRUE(doc->IsDirty());
+
+    rapidjson::Document createDoc;
+    ASSERT_TRUE(ParseJson(createRes.contentJson, createDoc));
+    const std::string actorUuidStr = createDoc["uuid"].GetString();
+    const Uuid        actorUuid    = Uuid::CreateFromString(actorUuidStr);
+    auto             *actor        = doc->GetWorld()->GetActorByUuid(actorUuid);
+    ASSERT_NE(actor, nullptr);
+    EXPECT_FLOAT_EQ(actor->GetComponent<TransformComponent>()->GetLocalTranslation().x, 3.0f);
+
+    // 3. component_set_property routes through LayeredSceneDocument for Transform and persistent data.
+    const auto setTransRes = CallToolSync(
+        "component_set_property",
+        std::string(R"({"actorUuid":")") + actorUuidStr +
+            R"(","componentType":"TransformComponent","property":"translation.x","value":12.5})");
+    ASSERT_TRUE(setTransRes.status.Ok()) << setTransRes.status.message;
+    EXPECT_FLOAT_EQ(actor->GetComponent<TransformComponent>()->GetLocalTranslation().x, 12.5f);
+
+    const auto setSubRes = CallToolSync(
+        "component_set_property",
+        std::string(R"({"actorUuid":")") + actorUuidStr +
+            R"(","componentType":"ContainerTestComponent","property":"subtitle","value":"LayeredBot"})");
+    ASSERT_TRUE(setSubRes.status.Ok()) << setSubRes.status.message;
+    ASSERT_TRUE(actor->GetComponent<ContainerTestComponent>()->GetData().subtitle.has_value());
+    EXPECT_EQ(*actor->GetComponent<ContainerTestComponent>()->GetData().subtitle, "LayeredBot");
+    EXPECT_EQ(doc->GetProjectionGeneration(), genBefore);
+
+    // 4. Undo reverts property edit and restores original value cleanly.
+    ASSERT_TRUE(CallToolSync("editor_undo").status.Ok());
+    EXPECT_FALSE(actor->GetComponent<ContainerTestComponent>()->GetData().subtitle.has_value());
+    ASSERT_TRUE(CallToolSync("editor_redo").status.Ok());
+    ASSERT_TRUE(actor->GetComponent<ContainerTestComponent>()->GetData().subtitle.has_value());
+    EXPECT_EQ(*actor->GetComponent<ContainerTestComponent>()->GetData().subtitle, "LayeredBot");
+
+    // 5. Save persists changes to the edit-target sublayer and reloads identically.
+    ASSERT_TRUE(doc->Save()) << doc->GetLastError();
+    EXPECT_FALSE(doc->IsDirty());
+    std::unique_ptr<sky::scene::SceneStage> reloaded;
+    ASSERT_TRUE(sky::scene::SceneStage::Open(scenePath.string(), reloaded));
+    const std::string reloadedPath = reloaded->FindPrimPathByUuid(actorUuid);
+    ASSERT_FALSE(reloadedPath.empty());
+    sky::scene::ComposedPrim reloadedPrim;
+    ASSERT_TRUE(reloaded->ReadPrim(reloadedPath, reloadedPrim));
+    EXPECT_EQ(reloadedPrim.name, "McpLayeredHero");
+    EXPECT_FLOAT_EQ(reloadedPrim.transform.local.translation.x, 12.5f);
+
+    // 6. actor_delete routes through LayeredSceneDocument and can be undone.
+    const auto delRes = CallToolSync("actor_delete", std::string(R"({"uuid":")") + actorUuidStr + R"("})");
+    ASSERT_TRUE(delRes.status.Ok()) << delRes.status.message;
+    EXPECT_EQ(doc->GetWorld()->GetActorByUuid(actorUuid), nullptr);
+    ASSERT_TRUE(CallToolSync("editor_undo").status.Ok());
+    EXPECT_NE(doc->GetWorld()->GetActorByUuid(actorUuid), nullptr);
+
+    provider.Unregister(*reg);
+    EditorHostServiceRegistry::Get()->ClearServices();
+    EditorWorldContext::Get()->SetWorld(nullptr, false);
+    doc.reset();
+    fs::remove_all(tempDir, ec);
 }
 
 int main(int argc, char *argv[])

@@ -1133,52 +1133,30 @@ def canonical_world_reference(value):
     return None if path in ('.', '..') or path.startswith(('/', '../')) else path
 
 
-def is_usd_sublayer(world, assets):
-    """Matches UsdSceneBuilder::IsPrimarySource so sublayers are never packaged as standalone Worlds."""
+def is_auxiliary_world_layer(world, assets):
+    """Matches WorldBuilder::IsPrimarySource so sublayers and prefabs are never packaged as standalone Worlds."""
     rel = world.relative_to(assets)
     rel_posix = rel.as_posix()
-    if rel_posix.endswith(('.layer.usda', '.layer.usd')) or 'layers' in rel.parts[:-1]:
+    if rel_posix.endswith(('.layer.world', '.prefab.world')) or 'layers' in rel.parts[:-1] or 'prefabs' in rel.parts[:-1]:
         return True
     try:
         with world.open('rb') as fp:
             header = fp.read(4096).decode('utf-8', errors='ignore')
     except OSError:
         return False
-    open_paren = header.find('(')
-    if open_paren == -1:
+    if '"skySceneVersion"' not in header:
         return False
-    depth = 0
-    in_quote = False
-    escaped = False
-    close_paren = -1
-    for idx in range(open_paren, len(header)):
-        ch = header[idx]
-        if in_quote:
-            if escaped:
-                escaped = False
-            elif ch == '\\':
-                escaped = True
-            elif ch == '"':
-                in_quote = False
-            continue
-        if ch == '"':
-            in_quote = True
-        elif ch == '(':
-            depth += 1
-        elif ch == ')':
-            depth -= 1
-            if depth == 0:
-                close_paren = idx
-                break
-    meta_block = header[open_paren:close_paren + 1] if close_paren != -1 else header[open_paren:]
-    custom_pos = meta_block.find('customLayerData')
-    if custom_pos == -1:
+    role_pos = header.find('"role"')
+    if role_pos == -1:
         return False
-    key_pos = meta_block.find('skyRole', custom_pos)
-    if key_pos == -1:
+    colon = header.find(':', role_pos + 6)
+    if colon == -1:
         return False
-    val_pos = meta_block.find('"sublayer"', key_pos)
-    return val_pos != -1 and (val_pos - key_pos) < 48
+    q1 = header.find('"', colon + 1)
+    q2 = header.find('"', q1 + 1) if q1 != -1 else -1
+    if q1 == -1 or q2 == -1:
+        return False
+    return header[q1 + 1:q2] in ('sublayer', 'prefab')
 
 
 def select_world_paths(project_dir, preset):
@@ -1192,17 +1170,17 @@ def select_world_paths(project_dir, preset):
             return None, 'World selection must contain relative project asset paths'
         selected = [assets / path for path in paths]
     else:
-        selected = sorted([*assets.rglob('*.world'), *assets.rglob('*.usda'), *assets.rglob('*.usd')])
+        selected = sorted(assets.rglob('*.world'))
     worlds = []
     for world in selected:
         world = Path(os.path.abspath(world))
         if not world.is_relative_to(assets) or not world.resolve().is_relative_to(assets) or not world.is_file():
             return None, 'World must be a project asset: {}'.format(world)
-        if world.suffix not in ('.world', '.usda', '.usd'):
-            return None, 'World selection must name .world, .usda, or .usd assets: {}'.format(world)
-        if world.suffix in ('.usda', '.usd') and is_usd_sublayer(world, assets):
+        if world.suffix != '.world':
+            return None, 'World selection must name .world assets: {}'.format(world)
+        if is_auxiliary_world_layer(world, assets):
             if explicit:
-                return None, 'USD sublayer cannot be packaged as a standalone World: {}'.format(world)
+                return None, 'Scene sublayer or Prefab cannot be packaged as a standalone World: {}'.format(world)
             continue
         if world in worlds:
             continue
@@ -1217,10 +1195,10 @@ def collect_world_documents(project_dir, preset):
     assets = (project_dir / 'assets').resolve()
     worlds, roots = [], []
     for world in selected:
-        if world.suffix in ('.usda', '.usd'):
+        document = load_json(world)
+        if isinstance(document, dict) and 'skySceneVersion' in document:
             worlds.append(world)
             continue
-        document = load_json(world)
         if not isinstance(document, dict) or not isinstance(document.get('assetRoots'), list):
             return None, None, 'Re-save World in the editor to collect explicit asset roots: {}'.format(world)
         for reference in document['assetRoots']:

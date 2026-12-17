@@ -36,13 +36,13 @@ namespace sky::editor {
         LOG_E(TAG, "%s", sceneStatus.c_str());
     }
 
-    void SandboxModule::QueueSceneAction(SceneActionKind kind, std::string path, std::string legacyPath, Uuid assetId)
+    void SandboxModule::QueueSceneAction(SceneActionKind kind, std::string path, Uuid assetId)
     {
         if (pendingSceneActions.size() >= 32) {
             SceneFailure("Too many pending scene actions; wait for the current operation to finish");
             return;
         }
-        pendingSceneActions.push_back({kind, std::move(path), std::move(legacyPath), project.Dir(), assetId, worldDocument});
+        pendingSceneActions.push_back({kind, std::move(path), project.Dir(), assetId, worldDocument});
     }
 
     bool SandboxModule::QueueDocumentAction(PendingSceneAction request)
@@ -117,21 +117,19 @@ namespace sky::editor {
             switch (request.kind) {
             case SceneActionKind::NEW_DIALOG: NewWorld(); break;
             case SceneActionKind::OPEN_DIALOG: OpenWorld(); break;
-            case SceneActionKind::IMPORT_DIALOG: ImportWorld(); break;
-            case SceneActionKind::IMPORT_DESTINATION: ChooseSceneDestination(request.path); break;
             case SceneActionKind::OPEN: OpenWorldPath(request.path); break;
             case SceneActionKind::OPEN_ASSET: OpenAssetById(request.assetId); break;
             case SceneActionKind::CREATE: CreateScene(request.path); break;
-            case SceneActionKind::IMPORT: CreateScene(request.path, request.legacyPath); break;
             case SceneActionKind::SAVE: SaveWorld(); break;
             case SceneActionKind::SAVE_ACTIVE_LAYER: SaveActiveLayer(); break;
             case SceneActionKind::ADD_SUBLAYER:
                 if (worldDocument && !worldDocument->IsReadOnly()) {
                     const std::filesystem::path rootPath(worldDocument->GetPath());
                     const std::string           stem = SanitizeLayerStem(rootPath.stem().string());
+                    const std::string           ext  = worldDocument->GetDefaultSubLayerExtension();
                     std::string                 relPath;
                     for (uint32_t idx = 1; idx < 10000; ++idx) {
-                        const std::string candidate = "layers/" + stem + "/work_" + std::to_string(idx) + ".usda";
+                        const std::string candidate = "layers/" + stem + "/work_" + std::to_string(idx) + ext;
                         std::error_code   ec;
                         if (!std::filesystem::exists(rootPath.parent_path() / candidate, ec)) {
                             relPath = candidate;
@@ -159,6 +157,73 @@ namespace sky::editor {
                         RefreshOpinionActions();
                         RefreshDocumentInfo();
                         EditorCore::GetPropertyChanges().Notify();
+                    }
+                }
+                break;
+            case SceneActionKind::TOGGLE_MUTE_LAYER:
+                if (worldDocument && !request.path.empty()) {
+                    const bool currentlyMuted = worldDocument->IsLayerMuted(request.path);
+                    if (!worldDocument->SetLayerMuted(request.path, !currentlyMuted)) {
+                        SceneFailure("Cannot toggle layer mute: " + worldDocument->GetLastError());
+                    } else {
+                        BindWorldEditor(worldDocument.get());
+                        opinionDocument.reset();
+                        RefreshLayerActions();
+                        RefreshOpinionActions();
+                        RefreshDocumentInfo();
+                        EditorCore::GetPropertyChanges().Notify();
+                    }
+                }
+                break;
+            case SceneActionKind::REMOVE_SUBLAYER:
+                if (worldDocument && !request.path.empty()) {
+                    if (!worldDocument->RemoveSubLayer(request.path)) {
+                        SceneFailure("Cannot remove sublayer: " + worldDocument->GetLastError());
+                    } else {
+                        BindWorldEditor(worldDocument.get());
+                        opinionDocument.reset();
+                        RefreshLayerActions();
+                        RefreshOpinionActions();
+                        RefreshDocumentInfo();
+                        EditorCore::GetPropertyChanges().Notify();
+                    }
+                }
+                break;
+            case SceneActionKind::SAVE_PREFAB:
+                if (worldDocument && !worldDocument->IsReadOnly() && selection.GetSelection().size() == 1 &&
+                    selection.GetSelection().front().type == SelectionType::ENTITY) {
+                    const Uuid  entity = selection.GetSelection().front().id;
+                    const auto *actor  = worldDocument->GetWorld() ? worldDocument->GetWorld()->GetActorByUuid(entity) : nullptr;
+                    const std::string stem = SanitizeLayerStem(actor && !actor->GetName().empty() ? actor->GetName() : "Prefab");
+                    const std::filesystem::path prefabsDir = std::filesystem::path(WorldBasePath()) / "prefabs";
+                    std::filesystem::path       dest       = prefabsDir / (stem + ".prefab.world");
+                    for (uint32_t idx = 1; idx < 1000 && std::filesystem::exists(dest); ++idx) {
+                        dest = prefabsDir / (stem + "_" + std::to_string(idx) + ".prefab.world");
+                    }
+                    if (!worldDocument->SaveSelectionAsPrefab(entity, dest.string(), true)) {
+                        SceneFailure("Cannot save Prefab: " + worldDocument->GetLastError());
+                    } else {
+                        BindWorldEditor(worldDocument.get());
+                        RefreshDocumentInfo();
+                        LOG_I(TAG, "saved Prefab '%s'", dest.string().c_str());
+                    }
+                }
+                break;
+            case SceneActionKind::INSTANTIATE_PREFAB:
+                if (worldDocument && !worldDocument->IsReadOnly() && !request.path.empty()) {
+                    std::error_code             ec;
+                    const std::filesystem::path editLayerDir = std::filesystem::path(worldDocument->GetActiveEditLayer()).parent_path();
+                    const std::filesystem::path rel          = std::filesystem::relative(request.path, editLayerDir, ec);
+                    const std::string           relPath      = (!ec && !rel.empty()) ? rel.generic_string() : request.path;
+                    const Uuid                  parent =
+                        (selection.GetSelection().size() == 1 && selection.GetSelection().front().type == SelectionType::ENTITY)
+                            ? selection.GetSelection().front().id
+                            : Uuid{};
+                    if (!worldDocument->InstantiatePrefab(relPath, parent)) {
+                        SceneFailure("Cannot instantiate Prefab: " + worldDocument->GetLastError());
+                    } else {
+                        BindWorldEditor(worldDocument.get());
+                        RefreshDocumentInfo();
                     }
                 }
                 break;

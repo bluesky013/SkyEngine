@@ -16,10 +16,14 @@
 #include <editor/core/asset/EditorAssetCatalog.h>
 #include <editor/core/command/CommandService.h>
 #include <editor/core/document/EditorWorldContext.h>
+#include <editor/core/document/SceneDocument.h>
 #include <editor/core/log/LogService.h>
 #include <editor/core/play/PlaySession.h>
 #include <editor/core/profiler/FrameProfilerModel.h>
+#include <editor/core/property/EditorPropertySource.h>
 #include <editor/core/property/PropertyChangeNotifier.h>
+#include <editor/core/property/PropertyDescriptor.h>
+#include <editor/core/property/PropertyModel.h>
 #include <editor/core/viewport/EditorCamera.h>
 #include <editor/core/viewport/ViewportManager.h>
 #include <framework/asset/AssetDataBase.h>

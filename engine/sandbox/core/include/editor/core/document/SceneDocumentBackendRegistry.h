@@ -8,7 +8,6 @@
 #include <core/util/Uuid.h>
 #include <functional>
 #include <memory>
-#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -25,15 +24,9 @@ namespace sky::editor {
         std::string profileId;
     };
 
-    struct SceneDocumentImportSource {
-        std::string sourcePath;
-        std::string sourceBytes;
-    };
-
     struct SceneDocumentCreateRequest {
-        std::string                              projectDirectory;
-        std::string                              path;
-        std::optional<SceneDocumentImportSource> legacy;
+        std::string projectDirectory;
+        std::string path;
     };
 
     class PreparedSceneDocument {

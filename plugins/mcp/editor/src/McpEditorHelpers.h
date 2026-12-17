@@ -98,7 +98,7 @@ namespace sky::mcp::detail {
         return services.playSession != nullptr && services.playSession->GetState() != editor::PlayState::Editing;
     }
 
-    // Active editor scene resolution: prefers SceneDocument (e.g. UsdSceneDocument) and falls back
+    // Active editor scene resolution: prefers SceneDocument (e.g. LayeredSceneDocument) and falls back
     // to EditorWorldContext only for headless direct-world hosts without a SceneDocument.
     struct EditableSceneContext {
         editor::EditorHostServices services;

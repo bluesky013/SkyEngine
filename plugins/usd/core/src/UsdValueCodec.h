@@ -9,6 +9,5 @@ namespace sky::usd::detail {
 
     pxr::SdfValueTypeName ValueTypeNameFor(const UsdValue &value);
     pxr::VtValue          ToVtValue(const UsdValue &value);
-    bool                  FromVtValue(const pxr::VtValue &value, UsdValue &out);
 
 } // namespace sky::usd::detail

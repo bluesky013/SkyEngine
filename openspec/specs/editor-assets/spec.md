@@ -4,7 +4,6 @@
 
 Define editor asset discovery, catalog, cooking, viewers and asset previews.
 ## Requirements
-
 ### Requirement: Asset browser panel
 
 The editor shell SHALL provide an asset browser panel registered as a built-in panel view (id
@@ -400,10 +399,11 @@ otherwise, and SHALL notify observers. The catalog SHALL NOT auto-trigger a cook
 - **THEN** the manifest is unchanged
 
 ### Requirement: Editor cook requests are deferred and deduplicated
-`AssetCookService::RequestCook` SHALL offload source snapshot preparation and build submission onto `AssetExecutor::PushCookTask(...)` off the UI thread, support direct tracking of generated child assets, allow cooking scene sources (including `.usda`/`.usd`) whenever a registered `AssetBuilder` handles their extension, and serve `AssetMutationService::Import(..., cook=true)`.
+
+`AssetCookService::RequestCook` SHALL offload source snapshot preparation and build submission onto `AssetExecutor::PushCookTask(...)` off the UI thread, support direct tracking of generated child assets, allow cooking scene sources (including native layered `.world` scenes) whenever a registered `AssetBuilder` handles their extension, and serve `AssetMutationService::Import(..., cook=true)`.
 
 #### Scenario: Import with cook=true routes through AssetCookService off the UI thread
-- **WHEN** a user imports an asset with `cook=true` or requests a cook on a generated child or `.usda` scene
+- **WHEN** a user imports an asset with `cook=true` or requests a cook on a generated child or layered `.world` scene
 - **THEN** the request is deduplicated and prepared/executed on `cookPool` without blocking the UI thread
 
 ### Requirement: Cooking never blocks the UI thread
@@ -734,3 +734,4 @@ The generator SHALL expose and persist a maximum control point budget through re
 #### Scenario: Change generation budget
 - **WHEN** the user changes the budget to another supported value and regenerates
 - **THEN** the generator honors that budget, retains authored controls, reports the actual count and quality diagnostics, and saves the selected value in the recipe
+
