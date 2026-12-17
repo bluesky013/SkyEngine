@@ -10,6 +10,9 @@ sky_add_library(TARGET Particle.Assets.Static STATIC
         Particle
         Framework
 )
+if (MSVC)
+    target_compile_options(Particle.Assets.Static PRIVATE /bigobj)
+endif ()
 
 sky_add_module(TARGET Particle.Assets
     SOURCES
