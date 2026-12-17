@@ -323,8 +323,11 @@ namespace {
                                                                [native orderFront:nil];
                                                                restored = true;
                                                            }];
+        const auto   deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         bool         exit     = false;
-        sky::Platform::Get()->PoolEvent(exit, sky::EventPollMode::WAIT_IF_INACTIVE);
+        do {
+            sky::Platform::Get()->PoolEvent(exit, sky::EventPollMode::WAIT_IF_INACTIVE);
+        } while (!restored && !exit && std::chrono::steady_clock::now() < deadline);
         [timer invalidate];
         EXPECT_TRUE(restored);
         EXPECT_TRUE(sky::Platform::Get()->IsFrameActive());

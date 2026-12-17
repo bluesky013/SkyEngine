@@ -43,15 +43,15 @@ endif()
 
 if (SKY_BUILD_TEST)
     sky_add_test(TARGET Aurora.Renderer.ResourceTest
-        SOURCES ResourceCatalogTest.cpp PreparedSceneTest.cpp RenderMeshGeometryTest.cpp SceneGeometryResolverTest.cpp
+        SOURCES ResourceCatalogTest.cpp PreparedSceneTest.cpp RenderMeshGeometryTest.cpp SceneGeometryResolverTest.cpp RendererCpuTest.cpp FrameGraphCpuTest.cpp ImageSubresourceCpuTest.cpp
         INCS ../../src/renderer
-        LIBS Aurora.Core.Static 3rdParty::googletest
+        LIBS Aurora.Core.Static Aurora.FrameBackend.Static 3rdParty::googletest
         WORKING_DIR $<TARGET_FILE_DIR:Aurora.Renderer.ResourceTest>)
 endif()
 
 if (SKY_BUILD_TEST AND WIN32)
     sky_add_test(TARGET Aurora.Renderer.GpuSubmissionTest
-        SOURCES GpuTestMain.cpp EditorHostNativeTest.cpp RendererHostNativeTest.cpp RendererRuntimeTest.cpp TsaaAcceptanceTest.cpp TsaaResolveNativeTest.cpp FrameSchedulerTest.cpp FrameResourceStateTest.cpp GpuSubmissionTest.cpp FrameContextTest.cpp FrameGraphTest.cpp VulkanFrameCompilerTest.cpp VulkanDeviceConfigTest.cpp D3D12FrameCompilerTest.cpp FrameAllocationTest.cpp ResourceUploadTest.cpp IndexedRasterTest.cpp ImageSubresourceTest.cpp FrameTransientTest.cpp
+        SOURCES GpuTestMain.cpp EditorHostNativeTest.cpp RendererHostNativeTest.cpp RendererRuntimeTest.cpp RendererRuntimeFeatureTest.cpp RendererRuntimeProtocolTest.cpp RendererRuntimeBenchmarkTest.cpp TsaaAcceptanceTest.cpp TsaaResolveNativeTest.cpp FrameSchedulerTest.cpp FrameResourceStateTest.cpp GpuSubmissionTest.cpp FrameContextTest.cpp FrameGraphTest.cpp VulkanFrameCompilerTest.cpp VulkanDeviceConfigTest.cpp D3D12FrameCompilerTest.cpp FrameAllocationTest.cpp ResourceUploadTest.cpp IndexedRasterTest.cpp ImageSubresourceTest.cpp FrameTransientTest.cpp
         INCS ../../src/renderer
         LIBS EditorRender EditorShell Content.Editor.Static Aurora.Core.Static Aurora.Adaptor.Static Aurora.RHI.Static Aurora.FrameBackend.Static Aurora.Vulkan Aurora.DX12 Aurora.ShaderCompiler.Static 3rdParty::googletest 3rdParty::vulkan_headers 3rdParty::vma 3rdParty::d3d12ma
         WORKING_DIR $<TARGET_FILE_DIR:Aurora.Renderer.GpuSubmissionTest>
