@@ -1,82 +1,126 @@
 #include <particle/ParticleCommon.slangh>
 
 [AuroraResource(0, 0, "particle/sim")]
-[[vk::binding(0, 0)]] ConstantBuffer<ParticleFrameHeader> gFrame
+[[vk::binding(0, 0)]] ConstantBuffer<BatchDispatchParams> gBatch
 #if !AURORA_TARGET_MSL
     : register(b0, space0)
 #endif
 ;
 
 [AuroraResource(0, 1, "particle/sim")]
-[[vk::binding(1, 0)]] RWStructuredBuffer<float4> gStates
+[[vk::binding(1, 0)]] StructuredBuffer<float4> gEmitters
 #if !AURORA_TARGET_MSL
-    : register(u1, space0)
+    : register(t1, space0)
 #endif
 ;
 
 [AuroraResource(0, 2, "particle/sim")]
-[[vk::binding(2, 0)]] RWStructuredBuffer<uint> gFreeList
+[[vk::binding(2, 0)]] StructuredBuffer<uint4> gGroupMap
 #if !AURORA_TARGET_MSL
-    : register(u2, space0)
+    : register(t2, space0)
 #endif
 ;
 
 [AuroraResource(0, 3, "particle/sim")]
-[[vk::binding(3, 0)]] RWStructuredBuffer<uint> gAliveIn
+[[vk::binding(3, 0)]] RWStructuredBuffer<float4> gStates
 #if !AURORA_TARGET_MSL
     : register(u3, space0)
 #endif
 ;
 
 [AuroraResource(0, 4, "particle/sim")]
-[[vk::binding(4, 0)]] RWStructuredBuffer<uint> gAliveOut
+[[vk::binding(4, 0)]] RWStructuredBuffer<uint> gFreeList
 #if !AURORA_TARGET_MSL
     : register(u4, space0)
 #endif
 ;
 
 [AuroraResource(0, 5, "particle/sim")]
-[[vk::binding(5, 0)]] RWStructuredBuffer<uint> gCounters
+[[vk::binding(5, 0)]] RWStructuredBuffer<uint> gAlive0
 #if !AURORA_TARGET_MSL
     : register(u5, space0)
 #endif
 ;
 
 [AuroraResource(0, 6, "particle/sim")]
-[[vk::binding(6, 0)]] RWStructuredBuffer<uint> gIndirectArgs
+[[vk::binding(6, 0)]] RWStructuredBuffer<uint> gAlive1
 #if !AURORA_TARGET_MSL
     : register(u6, space0)
 #endif
 ;
 
-[numthreads(64, 1, 1)]
-void CSMain(uint3 id : SV_DispatchThreadID)
+[AuroraResource(0, 7, "particle/sim")]
+[[vk::binding(7, 0)]] RWStructuredBuffer<uint> gCounters
+#if !AURORA_TARGET_MSL
+    : register(u7, space0)
+#endif
+;
+
+[AuroraResource(0, 8, "particle/sim")]
+[[vk::binding(8, 0)]] RWStructuredBuffer<uint> gIndirectArgs
+#if !AURORA_TARGET_MSL
+    : register(u8, space0)
+#endif
+;
+
+[AuroraResource(0, 9, "particle/sim")]
+[[vk::binding(9, 0)]] RWStructuredBuffer<uint> gZeroTarget
+#if !AURORA_TARGET_MSL
+    : register(u9, space0)
+#endif
+;
+
+[numthreads(1, 1, 1)]
+void CSZeroBuffer(uint3 id : SV_DispatchThreadID)
 {
-    uint idx = id.x;
-    if (idx < gFrame.capacity) {
-        gFreeList[idx] = gFrame.capacity - 1u - idx;
-        gAliveIn[idx]  = 0u;
-        gAliveOut[idx] = 0u;
-        uint b = idx * 6u;
-        gStates[b + 0u] = float4(0, 0, 0, 0);
-        gStates[b + 1u] = float4(0, 0, 0, 1);
-        gStates[b + 2u] = float4(0, 0, 0, 0);
-        gStates[b + 3u] = float4(0, 0, 0, 0);
-        gStates[b + 4u] = float4(1, 1, 1, 0);
-        gStates[b + 5u] = float4(0, 0, 0, 0);
+    gZeroTarget[0] = 0u;
+}
+
+[numthreads(64, 1, 1)]
+void CSMain(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID)
+{
+    if (groupId.x >= gBatch.count)
+        return;
+    uint4 task = gGroupMap[groupId.x];
+    if (task.x == PARTICLE_INVALID_SLOT)
+        return;
+
+    BatchEmitterDesc em = LoadBatchEmitter(gEmitters, task.x);
+    uint idx            = task.y + localId.x;
+    uint cap            = em.frame.capacity;
+    uint stateBase      = em.pool0.x;
+    uint indexBase      = em.pool0.y;
+    uint counterBase    = em.pool0.z;
+    uint indirectBase   = em.pool0.w;
+
+    if (idx < cap) {
+        gFreeList[indexBase + idx] = cap - 1u - idx;
+        gAlive0[indexBase + idx]   = 0u;
+        gAlive1[indexBase + idx]   = 0u;
+        uint b                     = (stateBase + idx) * 6u;
+        gStates[b + 0u]            = float4(0, 0, 0, 0);
+        gStates[b + 1u]            = float4(0, 0, 0, 1);
+        gStates[b + 2u]            = float4(0, 0, 0, 0);
+        gStates[b + 3u]            = float4(0, 0, 0, 0);
+        gStates[b + 4u]            = float4(1, 1, 1, 0);
+        gStates[b + 5u]            = float4(0, 0, 0, 0);
     }
     if (idx == 0u) {
-        gCounters[0]     = gFrame.capacity; // freeCount
-        gCounters[1]     = 0u;              // aliveCountIn
-        gCounters[2]     = 0u;              // aliveCountOut
-        gCounters[3]     = 0u;              // totalSpawned
-        gIndirectArgs[0] = 1u;              // dispatchX
-        gIndirectArgs[1] = 1u;              // dispatchY
-        gIndirectArgs[2] = 1u;              // dispatchZ
-        gIndirectArgs[3] = 0u;
-        gIndirectArgs[4] = 6u;              // vertexCount
-        gIndirectArgs[5] = 0u;              // instanceCount
-        gIndirectArgs[6] = 0u;              // firstVertex
-        gIndirectArgs[7] = 0u;              // firstInstance
+        gCounters[counterBase + 0u]      = cap;
+        gCounters[counterBase + 1u]      = 0u;
+        gCounters[counterBase + 2u]      = 0u;
+        gCounters[counterBase + 3u]      = 0u;
+        gIndirectArgs[indirectBase + 0u] = 1u;
+        gIndirectArgs[indirectBase + 1u] = 1u;
+        gIndirectArgs[indirectBase + 2u] = 1u;
+        gIndirectArgs[indirectBase + 3u] = 0u;
+        gIndirectArgs[indirectBase + 4u] = 6u;
+        gIndirectArgs[indirectBase + 5u] = 0u;
+        gIndirectArgs[indirectBase + 6u] = 0u;
+        gIndirectArgs[indirectBase + 7u] = 0u;
+        gIndirectArgs[indirectBase + 8u]  = 0u;
+        gIndirectArgs[indirectBase + 9u]  = 0u;
+        gIndirectArgs[indirectBase + 10u] = 0u;
+        gIndirectArgs[indirectBase + 11u] = 0u;
     }
 }

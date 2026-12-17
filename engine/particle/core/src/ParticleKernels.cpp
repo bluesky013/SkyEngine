@@ -1,6 +1,8 @@
 #include <particle/ParticleKernels.h>
 
 #include <core/async/Task.h>
+#include <particle/ParticleOps.h>
+#include <particle/ParticlePool.h>
 
 #include <algorithm>
 #include <cmath>
@@ -108,34 +110,51 @@ namespace sky::particle {
             return Vector3{cx, cy, cz} * amp;
         }
 
+        float SanitizeFinite(float v, float fallback = 0.f) noexcept
+        {
+            return std::isfinite(v) ? v : fallback;
+        }
+
         float ResolveUserFloat(std::span<const ParticleUserParamValue> params, uint32_t idx, float scale, float bias, float fallback) noexcept
         {
             if (idx == INVALID_PARTICLE_SLOT || idx >= params.size())
                 return fallback;
-            return params[idx].floatValue * scale + bias;
+            return SanitizeFinite(params[idx].floatValue * scale + bias, fallback);
         }
 
-        void ResolveDynamicArena(const CompiledEmitterProgram &program, const EmitterFrameInput &input, std::vector<Vector4> &outArena)
+        void ResolveDynamicArena(const CompiledEmitterProgram &program,
+                                 const EmitterFrameInput      &input,
+                                 float                         emitterNormAge,
+                                 std::vector<Vector4>         &outArena)
         {
             outArena.assign(program.dynamicFloat4Count, Vector4{0.f, 0.f, 0.f, 0.f});
             for (const auto &b : program.dynamicBindings) {
-                if (b.dynamicFloat4Index >= outArena.size() || b.userParamIndex >= input.resolvedUserParams.size())
+                if (b.dynamicFloat4Index >= outArena.size())
+                    continue;
+                if (b.kind == DynamicBindingKind::CURVE_SCALAR) {
+                    if (b.channel < 4u && b.lutRow != INVALID_PARTICLE_SLOT)
+                        outArena[b.dynamicFloat4Index].v[b.channel] =
+                            SanitizeFinite(program.lutAtlas.SampleChannel(b.lutRow, b.lutChannel, emitterNormAge));
+                    continue;
+                }
+                if (b.userParamIndex >= input.resolvedUserParams.size())
                     continue;
                 const auto &val = input.resolvedUserParams[b.userParamIndex];
                 switch (b.kind) {
                 case DynamicBindingKind::FLOAT_SCALAR:
                     if (b.channel < 4u)
-                        outArena[b.dynamicFloat4Index].v[b.channel] = val.floatValue * b.scale + b.bias.x;
+                        outArena[b.dynamicFloat4Index].v[b.channel] = SanitizeFinite(val.floatValue * b.scale + b.bias.x);
                     break;
                 case DynamicBindingKind::VEC3_XYZ: {
-                    const Vector3 v                     = val.vec3Value * b.scale + b.bias;
-                    outArena[b.dynamicFloat4Index].x    = v.x;
-                    outArena[b.dynamicFloat4Index].y    = v.y;
-                    outArena[b.dynamicFloat4Index].z    = v.z;
+                    const Vector3 v                  = val.vec3Value * b.scale + b.bias;
+                    outArena[b.dynamicFloat4Index].x = SanitizeFinite(v.x);
+                    outArena[b.dynamicFloat4Index].y = SanitizeFinite(v.y);
+                    outArena[b.dynamicFloat4Index].z = SanitizeFinite(v.z);
                     break;
                 }
                 case DynamicBindingKind::COLOR_RGBA:
-                    outArena[b.dynamicFloat4Index] = {val.colorValue.r, val.colorValue.g, val.colorValue.b, val.colorValue.a};
+                    outArena[b.dynamicFloat4Index] = {SanitizeFinite(val.colorValue.r, 1.f), SanitizeFinite(val.colorValue.g, 1.f),
+                                                      SanitizeFinite(val.colorValue.b, 1.f), SanitizeFinite(val.colorValue.a, 1.f)};
                     break;
                 default: break;
                 }
@@ -214,13 +233,12 @@ namespace sky::particle {
         state.prevWorldPos    = worldPos;
         state.hasPrevWorldPos = true;
 
-        ResolveDynamicArena(program, input, output.dynamicArena);
-
         const bool paused        = input.culled;
         const bool shouldAdvance = !paused && dt > 0.f && state.lifecycleState != ParticleEmitterLifecycleState::COMPLETE &&
                                    state.lifecycleState != ParticleEmitterLifecycleState::INACTIVE;
 
         uint32_t requestedSpawn = 0u;
+        float    simDt          = 0.f;
         if (shouldAdvance) {
             float effectiveDt = dt;
             if (state.lifecycleState == ParticleEmitterLifecycleState::DELAYED) {
@@ -233,11 +251,11 @@ namespace sky::particle {
                     state.lifecycleState = ParticleEmitterLifecycleState::ACTIVE;
                 }
             }
+            simDt = effectiveDt;
 
             if (effectiveDt > 0.f && state.lifecycleState == ParticleEmitterLifecycleState::ACTIVE) {
-                const float prevAge = state.emitterAge;
                 state.emitterAge += effectiveDt;
-                const float normAge = std::clamp(state.emitterAge / ctrl.duration, 0.f, 1.f);
+                const float normAge = ctrl.duration > 0.f ? std::clamp(state.emitterAge / ctrl.duration, 0.f, 1.f) : 0.f;
 
                 // Resolve combined rate scale.
                 float rateScale = ctrl.rateScaleConstant;
@@ -246,7 +264,9 @@ namespace sky::particle {
                         0.f, ResolveUserFloat(input.resolvedUserParams, ctrl.rateScaleUserParamIndex, ctrl.rateScaleScale, ctrl.rateScaleBias, 1.f));
                 rateScale *= std::max(0.f, input.componentRateScale) * std::max(0.f, input.lodRateScale);
 
-                if (input.allowSpawn && rateScale > 0.f) {
+                const bool canSpawn = input.allowSpawn && rateScale > 0.f;
+                double     totalReq = 0.0;
+                if (canSpawn) {
                     float rate = ctrl.spawnRateConstant;
                     if (ctrl.spawnRateLutRow != INVALID_PARTICLE_SLOT)
                         rate += std::max(0.f, program.lutAtlas.SampleChannel(ctrl.spawnRateLutRow, ctrl.spawnRateLutChannel, normAge));
@@ -257,44 +277,57 @@ namespace sky::particle {
                     const double acc   = static_cast<double>(state.spawnCarry) + static_cast<double>(rate) * rateScale * effectiveDt;
                     const double whole = std::floor(acc);
                     state.spawnCarry   = static_cast<float>(acc - whole);
-                    double totalReq    = whole;
+                    totalReq           = whole;
 
                     // SpawnPerUnit (distance-based trail emission).
                     float perUnitRate = ctrl.spawnPerUnitRate;
                     if (ctrl.spawnPerUnitUserParamIndex != INVALID_PARTICLE_SLOT)
                         perUnitRate += std::max(0.f, ResolveUserFloat(input.resolvedUserParams, ctrl.spawnPerUnitUserParamIndex,
                                                                       ctrl.spawnPerUnitScale, ctrl.spawnPerUnitBias, 0.f));
-                    if (perUnitRate > 0.f && (movedDistance / effectiveDt) >= ctrl.spawnPerUnitMinSpeed) {
-                        const double distAcc   = static_cast<double>(state.distanceCarry) + static_cast<double>(movedDistance) * perUnitRate * rateScale;
-                        const double distWhole = std::floor(distAcc);
-                        state.distanceCarry    = static_cast<float>(distAcc - distWhole);
+                    if (perUnitRate > 0.f && (movedDistance / dt) >= ctrl.spawnPerUnitMinSpeed) {
+                        const double activeDist = static_cast<double>(movedDistance) * (static_cast<double>(effectiveDt) / static_cast<double>(dt));
+                        const double distAcc    = static_cast<double>(state.distanceCarry) + activeDist * perUnitRate * rateScale;
+                        const double distWhole  = std::floor(distAcc);
+                        state.distanceCarry     = static_cast<float>(distAcc - distWhole);
                         totalReq += distWhole;
                     }
+                }
 
-                    // Multi-burst timeline schedule.
-                    for (size_t i = 0; i < ctrl.bursts.size(); ++i) {
-                        const auto &b = ctrl.bursts[i];
-                        while ((b.cycles == 0u || state.burstFiredCycles[i] < b.cycles) && state.burstNextTime[i] <= state.emitterAge &&
-                               state.burstNextTime[i] >= prevAge - 1e-6f) {
+                // Multi-burst timeline schedule: always advance missed windows so bursts never stall after pauses.
+                constexpr uint32_t kMaxBurstFiresPerStep = 256u;
+                for (size_t i = 0; i < ctrl.bursts.size(); ++i) {
+                    const auto &b = ctrl.bursts[i];
+                    uint32_t    stepFires = 0u;
+                    while (stepFires < kMaxBurstFiresPerStep && (b.cycles == 0u || state.burstFiredCycles[i] < b.cycles) &&
+                           state.burstNextTime[i] <= state.emitterAge) {
+                        if (canSpawn && b.countMax >= b.countMin) {
                             const uint32_t h = PcgCombine(state.rngState, state.frameCounter, static_cast<uint32_t>(i * 31u + state.burstFiredCycles[i]));
                             if (b.probability >= 1.f || PcgUnitFloat(h) <= b.probability) {
                                 const uint32_t hCount = PcgHash(h ^ 0x9e3779b9u);
                                 const uint32_t span   = b.countMax - b.countMin;
-                                const uint32_t cnt    = b.countMin + (span > 0u ? (hCount % (span + 1u)) : 0u);
+                                const uint32_t delta  = (span == 0u) ? 0u : (span == UINT32_MAX ? hCount : (hCount % (span + 1u)));
+                                const uint32_t cnt    = b.countMin + delta;
                                 totalReq += static_cast<double>(cnt) * rateScale;
                             }
-                            ++state.burstFiredCycles[i];
-                            if (b.interval > 0.f) {
-                                state.burstNextTime[i] += b.interval;
-                            } else {
-                                state.burstNextTime[i] = ctrl.duration + 1.f; // One-shot this cycle.
+                        }
+                        ++state.burstFiredCycles[i];
+                        ++stepFires;
+                        if (b.interval > 0.f) {
+                            const float nextTime = state.burstNextTime[i] + b.interval;
+                            if (!(nextTime > state.burstNextTime[i])) {
+                                state.burstNextTime[i] = ctrl.duration + 1.f;
                                 break;
                             }
+                            state.burstNextTime[i] = nextTime;
+                        } else {
+                            state.burstNextTime[i] = ctrl.duration + 1.f;
+                            break;
                         }
                     }
-
-                    requestedSpawn = static_cast<uint32_t>(std::min(totalReq, static_cast<double>(std::min(program.capacity, input.maxSpawnBudget))));
                 }
+
+                if (canSpawn)
+                    requestedSpawn = static_cast<uint32_t>(std::min(totalReq, static_cast<double>(std::min(program.capacity, input.maxSpawnBudget))));
 
                 // Loop cycle wrap or completion transition.
                 if (state.emitterAge >= ctrl.duration) {
@@ -309,10 +342,14 @@ namespace sky::particle {
                             state.burstFiredCycles[i] = 0u;
                         }
                     } else {
-                        state.emitterAge     = ctrl.duration;
-                        state.lifecycleState = (ctrl.completionMode == ParticleCompletionMode::KILL_IMMEDIATELY || currentAliveCount == 0u)
-                                                   ? ParticleEmitterLifecycleState::COMPLETE
-                                                   : ParticleEmitterLifecycleState::COMPLETING;
+                        state.emitterAge = ctrl.duration;
+                        if (ctrl.completionMode == ParticleCompletionMode::KILL_IMMEDIATELY) {
+                            requestedSpawn       = 0u;
+                            state.lifecycleState = ParticleEmitterLifecycleState::COMPLETE;
+                        } else {
+                            state.lifecycleState = (currentAliveCount == 0u && requestedSpawn == 0u) ? ParticleEmitterLifecycleState::COMPLETE
+                                                                                                     : ParticleEmitterLifecycleState::COMPLETING;
+                        }
                     }
                 }
             } else if (state.lifecycleState == ParticleEmitterLifecycleState::COMPLETING && currentAliveCount == 0u) {
@@ -320,12 +357,14 @@ namespace sky::particle {
             }
         }
 
+        const float finalNormAge = ctrl.duration > 0.f ? std::clamp(state.emitterAge / ctrl.duration, 0.f, 1.f) : 0.f;
+        ResolveDynamicArena(program, input, finalNormAge, output.dynamicArena);
+
         auto &h             = output.header;
         h.emitterToWorld    = input.emitterToWorld;
         h.worldToEmitter    = input.worldToEmitter;
-        h.emitterVelocityDt = {emitterVel.x, emitterVel.y, emitterVel.z, shouldAdvance ? dt : 0.f};
-        const float normAge = ctrl.duration > 0.f ? std::clamp(state.emitterAge / ctrl.duration, 0.f, 1.f) : 0.f;
-        h.timing            = {normAge, state.emitterAge + static_cast<float>(state.loopIndex) * ctrl.duration, 0.f, 0.f};
+        h.emitterVelocityDt = {emitterVel.x, emitterVel.y, emitterVel.z, shouldAdvance ? simDt : 0.f};
+        h.timing            = {finalNormAge, state.emitterAge + static_cast<float>(state.loopIndex) * ctrl.duration, 0.f, 0.f};
         h.spawnOpOffset       = program.spawnOpOffset;
         h.spawnOpCount        = program.spawnOpCount;
         h.solverOpOffset      = program.solverOpOffset;
@@ -338,6 +377,8 @@ namespace sky::particle {
         h.lutRows             = program.lutAtlas.rowCount;
         h.subUvCols           = program.subUvColumns;
         h.subUvRows           = program.subUvRows;
+        h.eventTriggerMask    = program.eventTriggerMask;
+        h.maxEventsOut        = program.eventTriggerMask != 0u ? MAX_PARTICLE_EVENTS_PER_FRAME : 0u;
 
         state.totalSpawned += requestedSpawn;
         output.shouldSimulate = shouldAdvance || requestedSpawn > 0u;
@@ -350,31 +391,26 @@ namespace sky::particle {
         state.resetRequested = false;
     }
 
-    void ParticleKernels::ExecuteParticleSpawn(const CompiledEmitterProgram &program,
-                                               const GpuEmitterFrameHeader  &header,
-                                               std::span<const Vector4>      dynamicArena,
-                                               CpuParticlePool              &pool)
-    {
-        if (header.spawnCount == 0u || pool.freeList.empty())
-            return;
-
-        const uint32_t toSpawn = std::min<uint32_t>(header.spawnCount, static_cast<uint32_t>(pool.freeList.size()));
-        const auto     arena   = std::span<const Vector4>{program.paramArena};
-        const bool     simWorld = (header.simSpace == static_cast<uint32_t>(ParticleSimSpace::WORLD));
-
-        for (uint32_t spawnIdx = 0u; spawnIdx < toSpawn; ++spawnIdx) {
-            uint32_t slot = 0u;
-            if (!pool.AllocateSlot(slot))
-                break;
-
-            ParticleState p;
-            p.seed = PcgCombine(header.frameSeed, spawnIdx, 0x517cc1b7u);
-            uint32_t stream = 1u;
+    namespace {
+        void RunSpawnOps(const CompiledEmitterProgram &program,
+                         const GpuEmitterFrameHeader  &header,
+                         std::span<const Vector4>      dynamicArena,
+                         uint32_t                      spawnIdx,
+                         uint32_t                      totalToSpawn,
+                         ParticleState                &p)
+        {
+            const auto arena    = std::span<const Vector4>{program.paramArena};
+            uint32_t   stream   = 1u;
             const auto nextRand = [&]() -> uint32_t { return PcgCombine(p.seed, stream++, 0x27d4eb2du); };
+            const bool simWorld = (header.simSpace == static_cast<uint32_t>(ParticleSimSpace::WORLD));
 
             Vector3 shapeNormal{0.f, 1.f, 0.f};
 
-            for (uint32_t i = 0u; i < header.spawnOpCount; ++i) {
+            if (header.spawnOpOffset > program.opStream.size())
+                return;
+            const size_t spawnOpCount = std::min<size_t>(header.spawnOpCount, program.opStream.size() - header.spawnOpOffset);
+
+            for (size_t i = 0u; i < spawnOpCount; ++i) {
                 const auto &op = program.opStream[header.spawnOpOffset + i];
                 if (op.opCode >= static_cast<uint32_t>(ParticleOpCode::END))
                     continue;
@@ -398,9 +434,9 @@ namespace sky::particle {
                         if (dynMask & 4u)
                             size = d0.z;
                     }
-                    p.lifetime        = std::max(life, 1e-4f);
-                    p.invMass         = mass > 1e-5f ? (1.f / mass) : 1.f;
-                    p.size            = std::max(size, 0.f);
+                    p.lifetime        = std::max(1e-4f, SanitizeFinite(life, 1.f));
+                    p.invMass         = (std::isfinite(mass) && mass > 1e-5f) ? (1.f / mass) : 1.f;
+                    p.size            = std::max(0.f, SanitizeFinite(size, 0.f));
                     p.initialSize     = {p.size * cfg.sizeScale2DAndColorLut.x, p.size * cfg.sizeScale2DAndColorLut.y};
                     p.rotation        = PcgRange(nextRand(), cfg.rotAngVelRange.x, cfg.rotAngVelRange.y);
                     p.angularVelocity = PcgRange(nextRand(), cfg.rotAngVelRange.z, cfg.rotAngVelRange.w);
@@ -422,9 +458,10 @@ namespace sky::particle {
                                          cfg.colorMin.z + (cfg.colorMax.z - cfg.colorMin.z) * u,
                                          cfg.colorMin.w + (cfg.colorMax.w - cfg.colorMin.w) * u};
                     } else if (colorMode == ParticleColorParamMode::GRADIENT) {
-                        const Vector4 c = program.lutAtlas.Sample(static_cast<uint32_t>(cfg.sizeScale2DAndColorLut.z), PcgUnitFloat(nextRand()));
-                        p.color         = {c.x, c.y, c.z, c.w};
-                    } else if ((dynMask & 8u) && op.dynamicSlot + 1u < dynamicArena.size()) {
+                        const uint32_t lutRow = static_cast<uint32_t>(std::max(0.f, cfg.sizeScale2DAndColorLut.z));
+                        const Vector4  c      = program.lutAtlas.Sample(lutRow, PcgUnitFloat(nextRand()));
+                        p.color               = {c.x, c.y, c.z, c.w};
+                    } else if ((dynMask & 8u) && op.dynamicSlot != INVALID_PARTICLE_SLOT && op.dynamicSlot + 1u < dynamicArena.size()) {
                         const Vector4 &dc = dynamicArena[op.dynamicSlot + 1u];
                         p.color           = {dc.x, dc.y, dc.z, dc.w};
                     } else {
@@ -484,10 +521,10 @@ namespace sky::particle {
                     GpuShapeConeParams cfg;
                     if (!ReadGpuParamBlock(arena, op.paramOffset, cfg))
                         break;
-                    const float angle  = PcgUnitFloat(nextRand()) * kTwoPi;
-                    const float radU   = (op.flags & GPU_OP_FLAG_SURFACE_ONLY) ? 1.f : std::sqrt(PcgUnitFloat(nextRand()));
-                    const float h      = PcgUnitFloat(nextRand()) * cfg.geom.z;
-                    const float rAtH   = (cfg.geom.x + h * std::tan(cfg.geom.y)) * radU;
+                    const float   angle = PcgUnitFloat(nextRand()) * kTwoPi;
+                    const float   radU  = (op.flags & GPU_OP_FLAG_SURFACE_ONLY) ? 1.f : std::sqrt(PcgUnitFloat(nextRand()));
+                    const float   h     = PcgUnitFloat(nextRand()) * cfg.geom.z;
+                    const float   rAtH  = (cfg.geom.x + h * std::tan(cfg.geom.y)) * radU;
                     const Vector3 loc{std::cos(angle) * rAtH, h, std::sin(angle) * rAtH};
                     const float   sAng = std::sin(cfg.geom.y * radU);
                     const float   cAng = std::cos(cfg.geom.y * radU);
@@ -512,10 +549,27 @@ namespace sky::particle {
                     GpuShapeRingParams cfg;
                     if (!ReadGpuParamBlock(arena, op.paramOffset, cfg))
                         break;
-                    const float angle = PcgUnitFloat(nextRand()) * kTwoPi;
-                    const float r0Sq  = cfg.geom.x * cfg.geom.x;
-                    const float r1Sq  = cfg.geom.y * cfg.geom.y;
-                    const float r     = std::sqrt(r0Sq + (r1Sq - r0Sq) * PcgUnitFloat(nextRand()));
+                    float rScale = cfg.extra.x;
+                    if ((dynMask & 1u) && op.dynamicSlot != INVALID_PARTICLE_SLOT && op.dynamicSlot < dynamicArena.size())
+                        rScale = std::max(0.f, dynamicArena[op.dynamicSlot].x);
+                    const uint32_t distMode = static_cast<uint32_t>(std::max(0.f, cfg.extra.y) + 0.5f);
+                    const float    startA   = cfg.geom.z;
+                    const float    arcA     = cfg.geom.w > 0.f ? cfg.geom.w : kTwoPi;
+                    float          angle    = 0.f;
+                    if (distMode == static_cast<uint32_t>(ParticleRingDistribution::UNIFORM)) {
+                        const float denom = static_cast<float>(std::max(1u, totalToSpawn));
+                        angle             = startA + ((static_cast<float>(spawnIdx) + PcgUnitFloat(nextRand())) / denom) * arcA;
+                    } else if (distMode == static_cast<uint32_t>(ParticleRingDistribution::SWEEP_OVER_LIFE)) {
+                        const float denom  = static_cast<float>(std::max(1u, totalToSpawn));
+                        const float jitter = (PcgUnitFloat(nextRand()) - 0.5f) * 0.04f;
+                        const float sweepU = std::fmod(header.timing.x + (static_cast<float>(spawnIdx) / denom) * 0.02f + jitter + 1.f, 1.f);
+                        angle              = startA + sweepU * arcA;
+                    } else {
+                        angle = startA + PcgUnitFloat(nextRand()) * arcA;
+                    }
+                    const float r0   = cfg.geom.x * rScale;
+                    const float r1   = cfg.geom.y * rScale;
+                    const float r    = std::sqrt(std::max(0.f, r0 * r0 + (r1 * r1 - r0 * r0) * PcgUnitFloat(nextRand())));
                     p.position += TransformPoint(cfg.localTransform, {std::cos(angle) * r, 0.f, std::sin(angle) * r});
                     shapeNormal = SafeNorm(TransformDir(cfg.localTransform, {std::cos(angle), 0.f, std::sin(angle)}), {0.f, 1.f, 0.f});
                     break;
@@ -528,6 +582,20 @@ namespace sky::particle {
                     const Vector3 a{cfg.startPad.x, cfg.startPad.y, cfg.startPad.z};
                     const Vector3 b{cfg.endPad.x, cfg.endPad.y, cfg.endPad.z};
                     p.position += a + (b - a) * u;
+                    break;
+                }
+                case ParticleOpCode::SPAWN_SHAPE_TORUS: {
+                    GpuShapeTorusParams cfg;
+                    if (!ReadGpuParamBlock(arena, op.paramOffset, cfg))
+                        break;
+                    const float   theta = PcgUnitFloat(nextRand()) * (cfg.geom.z > 0.f ? cfg.geom.z : kTwoPi);
+                    const float   phi   = PcgUnitFloat(nextRand()) * kTwoPi;
+                    const float   tubeR = cfg.geom.y * ((op.flags & GPU_OP_FLAG_SURFACE_ONLY) ? 1.f : std::sqrt(PcgUnitFloat(nextRand())));
+                    const float   ringR = cfg.geom.x + tubeR * std::cos(phi);
+                    const Vector3 loc{std::cos(theta) * ringR, std::sin(phi) * tubeR, std::sin(theta) * ringR};
+                    const Vector3 nLoc{std::cos(theta) * std::cos(phi), std::sin(phi), std::sin(theta) * std::cos(phi)};
+                    p.position += TransformPoint(cfg.localTransform, loc);
+                    shapeNormal = SafeNorm(TransformDir(cfg.localTransform, nLoc), {0.f, 1.f, 0.f});
                     break;
                 }
                 case ParticleOpCode::INIT_VELOCITY_LINEAR: {
@@ -568,11 +636,11 @@ namespace sky::particle {
                     const Vector3 axis{cfg.axisAndAngle.x, cfg.axisAndAngle.y, cfg.axisAndAngle.z};
                     Vector3       t{}, b{};
                     BuildOrthonormalBasis(axis, t, b);
-                    const float cosMax = std::cos(cfg.axisAndAngle.w);
-                    const float cosA   = cosMax + (1.f - cosMax) * PcgUnitFloat(nextRand());
-                    const float sinA   = std::sqrt(std::max(0.f, 1.f - cosA * cosA));
-                    const float phi    = PcgUnitFloat(nextRand()) * kTwoPi;
-                    const Vector3 dir  = axis * cosA + (t * std::cos(phi) + b * std::sin(phi)) * sinA;
+                    const float   cosMax = std::cos(cfg.axisAndAngle.w);
+                    const float   cosA   = cosMax + (1.f - cosMax) * PcgUnitFloat(nextRand());
+                    const float   sinA   = std::sqrt(std::max(0.f, 1.f - cosA * cosA));
+                    const float   phi    = PcgUnitFloat(nextRand()) * kTwoPi;
+                    const Vector3 dir    = axis * cosA + (t * std::cos(phi) + b * std::sin(phi)) * sinA;
                     p.velocity += dir * spd;
                     break;
                 }
@@ -581,13 +649,92 @@ namespace sky::particle {
                     if (!ReadGpuParamBlock(arena, op.paramOffset, cfg))
                         break;
                     const Vector3 emVel{header.emitterVelocityDt.x, header.emitterVelocityDt.y, header.emitterVelocityDt.z};
-                    const Vector3 localEmVel = simWorld ? TransformDir(header.worldToEmitter, emVel) : emVel;
+                    const Vector3 localEmVel = TransformDir(header.worldToEmitter, emVel);
                     p.velocity += localEmVel * cfg.ratioPad.x;
+                    break;
+                }
+                case ParticleOpCode::INIT_VELOCITY_TANGENTIAL: {
+                    GpuVelocityTangentialParams cfg;
+                    if (!ReadGpuParamBlock(arena, op.paramOffset, cfg))
+                        break;
+                    float tangSpd  = PcgRange(nextRand(), cfg.originAndTangMin.w, cfg.axisAndTangMax.w);
+                    float radSpd   = PcgRange(nextRand(), cfg.radAxialRange.x, cfg.radAxialRange.y);
+                    float axialSpd = PcgRange(nextRand(), cfg.radAxialRange.z, cfg.radAxialRange.w);
+                    if (op.dynamicSlot != INVALID_PARTICLE_SLOT && op.dynamicSlot < dynamicArena.size()) {
+                        const Vector4 &d = dynamicArena[op.dynamicSlot];
+                        if (dynMask & 1u)
+                            tangSpd = d.x;
+                        if (dynMask & 2u)
+                            radSpd = d.y;
+                        if (dynMask & 4u)
+                            axialSpd = d.z;
+                    }
+                    const Vector3 origin{cfg.originAndTangMin.x, cfg.originAndTangMin.y, cfg.originAndTangMin.z};
+                    const Vector3 axis{cfg.axisAndTangMax.x, cfg.axisAndTangMax.y, cfg.axisAndTangMax.z};
+                    Vector3       fbT{}, fbB{};
+                    BuildOrthonormalBasis(axis, fbT, fbB);
+                    const Vector3 rel       = p.position - origin;
+                    const Vector3 radial    = rel - axis * rel.Dot(axis);
+                    const Vector3 snProj    = shapeNormal - axis * shapeNormal.Dot(axis);
+                    const Vector3 fallbackR = SafeNorm(snProj, fbT);
+                    const Vector3 rDir      = SafeNorm(radial, fallbackR);
+                    const Vector3 tangDir   = SafeNorm(axis.Cross(rDir), fbB);
+                    p.velocity += tangDir * tangSpd + rDir * radSpd + axis * axialSpd;
                     break;
                 }
                 default: break;
                 }
             }
+        }
+
+        void PushEvent(std::vector<GpuParticleEvent> *eventsOut,
+                       const GpuEmitterFrameHeader   &header,
+                       const Vector3                 &pos,
+                       const Vector3                 &vel,
+                       const Color                   &col,
+                       float                          size,
+                       float                          age,
+                       uint32_t                       seed,
+                       ParticleEventTrigger           trigger)
+        {
+            if (!eventsOut || eventsOut->size() >= header.maxEventsOut)
+                return;
+            const bool    simWorld = (header.simSpace == static_cast<uint32_t>(ParticleSimSpace::WORLD));
+            const Vector3 wPos     = simWorld ? pos : TransformPoint(header.emitterToWorld, pos);
+            const Vector3 wVel     = simWorld ? vel : TransformDir(header.emitterToWorld, vel);
+            GpuParticleEvent evt;
+            evt.positionSize = {wPos.x, wPos.y, wPos.z, size};
+            evt.velocityAge  = {wVel.x, wVel.y, wVel.z, age};
+            evt.color        = {col.r, col.g, col.b, col.a};
+            evt.seed         = seed;
+            evt.trigger      = static_cast<uint32_t>(trigger);
+            eventsOut->push_back(evt);
+        }
+
+    } // namespace
+
+    void ParticleKernels::ExecuteParticleSpawn(const CompiledEmitterProgram  &program,
+                                               const GpuEmitterFrameHeader   &header,
+                                               std::span<const Vector4>       dynamicArena,
+                                               CpuParticlePool               &pool,
+                                               std::vector<GpuParticleEvent> *eventsOut)
+    {
+        if (header.spawnCount == 0u || pool.freeList.empty())
+            return;
+
+        const uint32_t toSpawn  = std::min<uint32_t>(header.spawnCount, static_cast<uint32_t>(pool.freeList.size()));
+        const bool     simWorld = (header.simSpace == static_cast<uint32_t>(ParticleSimSpace::WORLD));
+        const bool     emitBirth =
+            eventsOut != nullptr && (header.eventTriggerMask & (1u << static_cast<uint32_t>(ParticleEventTrigger::ON_BIRTH))) != 0u;
+
+        for (uint32_t spawnIdx = 0u; spawnIdx < toSpawn; ++spawnIdx) {
+            uint32_t slot = 0u;
+            if (!pool.AllocateSlot(slot))
+                break;
+
+            ParticleState p;
+            p.seed = PcgCombine(header.frameSeed, spawnIdx, 0x517cc1b7u);
+            RunSpawnOps(program, header, dynamicArena, spawnIdx, toSpawn, p);
 
             if (simWorld) {
                 p.position = TransformPoint(header.emitterToWorld, p.position);
@@ -595,27 +742,109 @@ namespace sky::particle {
             }
 
             pool.WriteSlot(slot, p);
+            if (emitBirth)
+                PushEvent(eventsOut, header, p.position, p.velocity, p.color, p.size, 0.f, p.seed, ParticleEventTrigger::ON_BIRTH);
         }
     }
 
-    void ParticleKernels::ExecuteSolverUpdate(const CompiledEmitterProgram &program,
-                                              const GpuEmitterFrameHeader  &header,
-                                              std::span<const Vector4>      dynamicArena,
-                                              CpuParticlePool              &pool)
+    void ParticleKernels::ExecuteParticleSpawnFromEvents(const CompiledEmitterProgram     &program,
+                                                         const GpuEmitterFrameHeader      &header,
+                                                         std::span<const Vector4>          dynamicArena,
+                                                         const GpuSubEmitterSpawnHeader   &rule,
+                                                         std::span<const GpuParticleEvent> events,
+                                                         CpuParticlePool                  &pool,
+                                                         std::vector<GpuParticleEvent>    *eventsOut,
+                                                         uint32_t                          maxSpawn)
+    {
+        if (events.empty() || rule.spawnPerEvent == 0u || maxSpawn == 0u || pool.freeList.empty())
+            return;
+
+        const bool simWorld = (header.simSpace == static_cast<uint32_t>(ParticleSimSpace::WORLD));
+        const bool emitBirth =
+            eventsOut != nullptr && (header.eventTriggerMask & (1u << static_cast<uint32_t>(ParticleEventTrigger::ON_BIRTH))) != 0u;
+        const size_t evLimit   = (rule.eventCount > 0u) ? std::min<size_t>(events.size(), rule.eventCount) : events.size();
+        uint32_t     globalIdx = 0u;
+
+        for (size_t eIdx = 0; eIdx < evLimit; ++eIdx) {
+            const auto &evt = events[eIdx];
+            if (evt.trigger != rule.triggerFilter)
+                continue;
+            const uint32_t probHash = PcgCombine(evt.seed, rule.ruleSeed, static_cast<uint32_t>(eIdx));
+            if (rule.probability < 1.f && PcgUnitFloat(probHash) > rule.probability)
+                continue;
+
+            const Vector3 parentWPos{evt.positionSize.x, evt.positionSize.y, evt.positionSize.z};
+            const Vector3 parentWVel{evt.velocityAge.x, evt.velocityAge.y, evt.velocityAge.z};
+            const Vector3 basePos = simWorld ? parentWPos : TransformPoint(header.worldToEmitter, parentWPos);
+            const Vector3 baseVel = simWorld ? parentWVel : TransformDir(header.worldToEmitter, parentWVel);
+
+            for (uint32_t k = 0u; k < rule.spawnPerEvent; ++k) {
+                if (globalIdx >= maxSpawn)
+                    return;
+                uint32_t slot = 0u;
+                if (!pool.AllocateSlot(slot))
+                    return;
+
+                ParticleState p;
+                p.seed = PcgCombine(evt.seed, header.frameSeed ^ rule.ruleSeed, globalIdx++);
+                RunSpawnOps(program, header, dynamicArena, k, rule.spawnPerEvent, p);
+
+                if (simWorld) {
+                    p.position = basePos + TransformDir(header.emitterToWorld, p.position);
+                    p.velocity = baseVel * rule.inheritVel + TransformDir(header.emitterToWorld, p.velocity);
+                } else {
+                    p.position = basePos + p.position;
+                    p.velocity = baseVel * rule.inheritVel + p.velocity;
+                }
+                if (rule.inheritColor != 0u) {
+                    p.color = {p.color.r * evt.color.x, p.color.g * evt.color.y, p.color.b * evt.color.z, p.color.a * evt.color.w};
+                    p.initialColorPacked = PackRgba8(p.color);
+                }
+                if (rule.inheritSize > 0.f) {
+                    const float s = std::max(0.f, evt.positionSize.w * rule.inheritSize);
+                    if (p.size > 1e-5f) {
+                        const float ratio = s / p.size;
+                        p.initialSize     = {p.initialSize.x * ratio, p.initialSize.y * ratio};
+                    } else {
+                        p.initialSize = {s, s};
+                    }
+                    p.size = s;
+                }
+
+                pool.WriteSlot(slot, p);
+                if (emitBirth)
+                    PushEvent(eventsOut, header, p.position, p.velocity, p.color, p.size, 0.f, p.seed, ParticleEventTrigger::ON_BIRTH);
+            }
+        }
+    }
+
+    void ParticleKernels::ExecuteSolverUpdate(const CompiledEmitterProgram  &program,
+                                              const GpuEmitterFrameHeader   &header,
+                                              std::span<const Vector4>       dynamicArena,
+                                              CpuParticlePool               &pool,
+                                              std::vector<GpuParticleEvent> *eventsOut)
     {
         const float dt = header.emitterVelocityDt.w;
         if (!(dt > 0.f) || pool.alive.empty())
             return;
 
-        const auto   arena   = std::span<const Vector4>{program.paramArena};
-        const float  elapsed = header.timing.y;
-        const size_t count   = pool.alive.size();
+        const auto   arena       = std::span<const Vector4>{program.paramArena};
+        const float  elapsed     = header.timing.y;
+        const size_t count       = pool.alive.size();
+        const bool   emitDeath   = eventsOut != nullptr &&
+                                   (header.eventTriggerMask & (1u << static_cast<uint32_t>(ParticleEventTrigger::ON_DEATH))) != 0u;
+        const bool   emitCollide = eventsOut != nullptr &&
+                                   (header.eventTriggerMask & (1u << static_cast<uint32_t>(ParticleEventTrigger::ON_COLLIDE))) != 0u;
+        const size_t solverOpCount =
+            header.solverOpOffset <= program.opStream.size() ? std::min<size_t>(header.solverOpCount, program.opStream.size() - header.solverOpOffset)
+                                                             : 0u;
 
         // Execute solver ops with op-loop outside chunk inner-loop for cache/SIMD efficiency.
-        const auto runRange = [&](size_t begin, size_t end) {
+        const auto runRange = [&](size_t begin, size_t end, std::vector<GpuParticleEvent> *localEvents) {
             constexpr size_t kChunk = 256u;
             Vector3          forceAccum[kChunk];
             uint8_t          killed[kChunk];
+            uint8_t          collided[kChunk];
 
             for (size_t base = begin; base < end; base += kChunk) {
                 const size_t n = std::min(kChunk, end - base);
@@ -624,9 +853,10 @@ namespace sky::particle {
                     pool.ages[slot] += dt;
                     forceAccum[k] = {0.f, 0.f, 0.f};
                     killed[k]     = (pool.ages[slot] >= pool.lifetimes[slot]) ? 1u : 0u;
+                    collided[k]   = 0u;
                 }
 
-                for (uint32_t opIdx = 0u; opIdx < header.solverOpCount; ++opIdx) {
+                for (size_t opIdx = 0u; opIdx < solverOpCount; ++opIdx) {
                     const auto &op = program.opStream[header.solverOpOffset + opIdx];
                     if (op.opCode >= static_cast<uint32_t>(ParticleOpCode::END))
                         continue;
@@ -763,6 +993,52 @@ namespace sky::particle {
                         }
                         break;
                     }
+                    case ParticleOpCode::FORCE_RADIAL_SPRING: {
+                        GpuRadialSpringParams cfg;
+                        if (!ReadGpuParamBlock(arena, op.paramOffset, cfg))
+                            break;
+                        float targetR = cfg.originAndTargetR.w;
+                        float stiff   = cfg.axisAndStiff.w;
+                        if (op.dynamicSlot != INVALID_PARTICLE_SLOT && op.dynamicSlot < dynamicArena.size()) {
+                            const Vector4 &d = dynamicArena[op.dynamicSlot];
+                            if (dynMask & 1u)
+                                targetR = std::max(0.f, d.x);
+                            if (dynMask & 2u)
+                                stiff = std::max(0.f, d.y);
+                        }
+                        const Vector3 origin{cfg.originAndTargetR.x, cfg.originAndTargetR.y, cfg.originAndTargetR.z};
+                        const Vector3 axis{cfg.axisAndStiff.x, cfg.axisAndStiff.y, cfg.axisAndStiff.z};
+                        Vector3       fbT{}, fbB{};
+                        BuildOrthonormalBasis(axis, fbT, fbB);
+                        const float   damping     = cfg.dampAxial.x;
+                        const float   axialStiff  = cfg.dampAxial.y;
+                        const bool    cylindrical = (op.flags & GPU_OP_FLAG_CYLINDRICAL) != 0u;
+                        for (size_t k = 0; k < n; ++k) {
+                            if (killed[k])
+                                continue;
+                            const uint32_t slot = pool.alive[base + k];
+                            const Vector3  pOp  = ToOpSpacePos(pool.positions[slot], header, opIsWorld);
+                            const Vector3  vOp  = ToOpSpaceDir(pool.velocities[slot], header, opIsWorld);
+                            const Vector3  rel  = pOp - origin;
+                            Vector3        fOp{0.f, 0.f, 0.f};
+                            if (cylindrical) {
+                                const float   axDist = rel.Dot(axis);
+                                const Vector3 radial = rel - axis * axDist;
+                                const float   rLen   = radial.Length();
+                                const Vector3 rDir   = SafeNorm(radial, fbT);
+                                const float   vRad   = vOp.Dot(rDir);
+                                const float   vAx    = vOp.Dot(axis);
+                                fOp = rDir * (-(rLen - targetR) * stiff - vRad * damping) + axis * (-axDist * axialStiff - vAx * damping);
+                            } else {
+                                const float   rLen = rel.Length();
+                                const Vector3 rDir = SafeNorm(rel, {0.f, 1.f, 0.f});
+                                const float   vRad = vOp.Dot(rDir);
+                                fOp                = rDir * (-(rLen - targetR) * stiff - vRad * damping);
+                            }
+                            forceAccum[k] += ToSimSpaceDir(fOp, header, opIsWorld);
+                        }
+                        break;
+                    }
                     case ParticleOpCode::SOLVE_FORCES_AND_VELOCITY: {
                         GpuSolveForcesParams cfg;
                         if (!ReadGpuParamBlock(arena, op.paramOffset, cfg))
@@ -772,6 +1048,7 @@ namespace sky::particle {
                             linDrag = std::max(0.f, dynamicArena[op.dynamicSlot].w);
                         const float angDrag  = cfg.dragAndLimits.y;
                         const float maxSpeed = cfg.dragAndLimits.z;
+                        const float quadDrag = cfg.dragAndLimits.w;
                         const float linDamp  = linDrag > 0.f ? std::exp(-linDrag * dt) : 1.f;
                         const float angDamp  = angDrag > 0.f ? std::exp(-angDrag * dt) : 1.f;
                         for (size_t k = 0; k < n; ++k) {
@@ -779,6 +1056,10 @@ namespace sky::particle {
                                 continue;
                             const uint32_t slot = pool.alive[base + k];
                             Vector3        v    = (pool.velocities[slot] + forceAccum[k] * (pool.invMasses[slot] * dt)) * linDamp;
+                            if (quadDrag > 0.f) {
+                                const float spd = v.Length();
+                                v *= (1.f / (1.f + quadDrag * spd * dt));
+                            }
                             if (maxSpeed > 0.f) {
                                 const float l2 = v.x * v.x + v.y * v.y + v.z * v.z;
                                 if (l2 > maxSpeed * maxSpeed)
@@ -807,6 +1088,8 @@ namespace sky::particle {
                             const float    val  = program.lutAtlas.SampleChannel(cfg.lutRow, cfg.lutChannel, t);
                             if (mode == ParticleModifierMode::MULTIPLY_INITIAL)
                                 pool.sizes[slot] = std::max(0.f, pool.initialSizes[slot].x * val);
+                            else if (mode == ParticleModifierMode::MULTIPLY_CURRENT)
+                                pool.sizes[slot] = std::max(0.f, pool.sizes[slot] * val);
                             else if (mode == ParticleModifierMode::ADD)
                                 pool.sizes[slot] = std::max(0.f, pool.sizes[slot] + val * dt);
                             else
@@ -828,11 +1111,14 @@ namespace sky::particle {
                             const float    t    = std::clamp(pool.ages[slot] / pool.lifetimes[slot], 0.f, 1.f);
                             const Vector4  c    = program.lutAtlas.Sample(cfg.lutRow, t);
                             if (mode == ParticleModifierMode::MULTIPLY_INITIAL) {
-                                const Color init = UnpackRgba8(pool.initialColorsPacked[slot]);
+                                const Color init  = UnpackRgba8(pool.initialColorsPacked[slot]);
                                 pool.colors[slot] = {init.r * c.x, init.g * c.y, init.b * c.z, init.a * c.w};
+                            } else if (mode == ParticleModifierMode::MULTIPLY_CURRENT) {
+                                pool.colors[slot] = {pool.colors[slot].r * c.x, pool.colors[slot].g * c.y, pool.colors[slot].b * c.z,
+                                                     pool.colors[slot].a * c.w};
                             } else if (mode == ParticleModifierMode::ADD) {
                                 pool.colors[slot] = {pool.colors[slot].r + c.x, pool.colors[slot].g + c.y, pool.colors[slot].b + c.z,
-                                                     pool.colors[slot].a + c.w};
+                                                     std::clamp(pool.colors[slot].a + c.w, 0.f, 1.f)};
                             } else {
                                 pool.colors[slot] = {c.x, c.y, c.z, c.w};
                             }
@@ -854,6 +1140,8 @@ namespace sky::particle {
                             const float    val  = program.lutAtlas.SampleChannel(cfg.lutRow, cfg.lutChannel, t);
                             if (mode == ParticleModifierMode::ADD)
                                 pool.rotations[slot] += val * dt;
+                            else if (mode == ParticleModifierMode::MULTIPLY_CURRENT)
+                                pool.rotations[slot] *= val;
                             else
                                 pool.rotations[slot] = val;
                         }
@@ -883,13 +1171,19 @@ namespace sky::particle {
                         for (size_t k = 0; k < n; ++k) {
                             if (killed[k])
                                 continue;
-                            const uint32_t slot  = pool.alive[base + k];
-                            const float    spd   = pool.velocities[slot].Length();
-                            const float    t     = std::clamp((spd - cfg.minSpeed) * cfg.invSpan, 0.f, 1.f);
-                            const Vector4  c     = program.lutAtlas.Sample(cfg.lutRow, t);
+                            const uint32_t slot = pool.alive[base + k];
+                            const float    spd  = pool.velocities[slot].Length();
+                            const float    t    = std::clamp((spd - cfg.minSpeed) * cfg.invSpan, 0.f, 1.f);
+                            const Vector4  c    = program.lutAtlas.Sample(cfg.lutRow, t);
                             if (mode == ParticleModifierMode::MULTIPLY_INITIAL) {
                                 const Color init  = UnpackRgba8(pool.initialColorsPacked[slot]);
                                 pool.colors[slot] = {init.r * c.x, init.g * c.y, init.b * c.z, init.a * c.w};
+                            } else if (mode == ParticleModifierMode::MULTIPLY_CURRENT) {
+                                pool.colors[slot] = {pool.colors[slot].r * c.x, pool.colors[slot].g * c.y, pool.colors[slot].b * c.z,
+                                                     pool.colors[slot].a * c.w};
+                            } else if (mode == ParticleModifierMode::ADD) {
+                                pool.colors[slot] = {pool.colors[slot].r + c.x, pool.colors[slot].g + c.y, pool.colors[slot].b + c.z,
+                                                     std::clamp(pool.colors[slot].a + c.w, 0.f, 1.f)};
                             } else {
                                 pool.colors[slot] = {c.x, c.y, c.z, c.w};
                             }
@@ -912,11 +1206,34 @@ namespace sky::particle {
                             const float    t    = std::clamp(pool.ages[slot] / pool.lifetimes[slot], 0.f, 1.f);
                             if (mode == ParticleSubUvMode::LINEAR_OVER_LIFE) {
                                 pool.subUvs[slot] = std::min(total - 1.f, t * total);
-                            } else if (mode == ParticleSubUvMode::CURVE && cfg.lutRow != INVALID_PARTICLE_SLOT) {
+                            } else if (mode == ParticleSubUvMode::CURVE) {
                                 pool.subUvs[slot] = std::max(0.f, program.lutAtlas.SampleChannel(cfg.lutRow, cfg.lutChannel, t));
                             } else if (mode == ParticleSubUvMode::FPS_LOOP) {
                                 pool.subUvs[slot] = std::fmod(pool.ages[slot] * cfg.gridAndFps.z, total);
                             }
+                        }
+                        break;
+                    }
+                    case ParticleOpCode::MOD_FLICKER: {
+                        GpuFlickerParams cfg;
+                        if (!ReadGpuParamBlock(arena, op.paramOffset, cfg))
+                            break;
+                        const bool     affectAlpha = (op.flags & GPU_OP_FLAG_AFFECT_ALPHA) != 0u;
+                        const bool     affectSize  = (op.flags & GPU_OP_FLAG_AFFECT_SIZE) != 0u;
+                        const uint32_t flickerMode = UnpackOpMode(op.flags);
+                        const bool     baseAlpha   = (flickerMode & 1u) != 0u;
+                        const bool     baseSize    = (flickerMode & 2u) != 0u;
+                        for (size_t k = 0; k < n; ++k) {
+                            if (killed[k])
+                                continue;
+                            const uint32_t slot  = pool.alive[base + k];
+                            const float    phase = PcgUnitFloat(PcgHash(pool.seeds[slot] ^ 0x6c8e9cf5u)) * cfg.freqAmpPhase.z * kTwoPi;
+                            const float    wave  = 0.5f + 0.5f * std::sin(kTwoPi * cfg.freqAmpPhase.x * pool.ages[slot] + phase);
+                            const float    mod   = std::max(0.f, 1.f - cfg.freqAmpPhase.y * wave);
+                            if (affectAlpha)
+                                pool.colors[slot].a = baseAlpha ? (UnpackRgba8(pool.initialColorsPacked[slot]).a * mod) : (pool.colors[slot].a * mod);
+                            if (affectSize)
+                                pool.sizes[slot] = baseSize ? (pool.initialSizes[slot].x * mod) : (pool.sizes[slot] * mod);
                         }
                         break;
                     }
@@ -972,18 +1289,61 @@ namespace sky::particle {
                             Vector3        pOp  = ToOpSpacePos(pool.positions[slot], header, opIsWorld);
                             const float    dist = pOp.Dot(normal) - planeD - pRad;
                             if (dist < 0.f) {
+                                collided[k] = 1u;
+                                pOp -= normal * dist;
+                                pool.positions[slot] = ToSimSpacePos(pOp, header, opIsWorld);
                                 if (killHit) {
                                     killed[k] = 1u;
                                     continue;
                                 }
-                                pOp -= normal * dist;
-                                pool.positions[slot] = ToSimSpacePos(pOp, header, opIsWorld);
                                 Vector3     vOp      = ToOpSpaceDir(pool.velocities[slot], header, opIsWorld);
                                 const float vn       = vOp.Dot(normal);
                                 if (vn < 0.f) {
-                                    const Vector3 vNorm = normal * vn;
-                                    const Vector3 vTang = vOp - vNorm;
-                                    vOp                 = vTang * (1.f - friction) - vNorm * bounce;
+                                    const Vector3 vNorm   = normal * vn;
+                                    const Vector3 vTang   = vOp - vNorm;
+                                    vOp                   = vTang * (1.f - friction) - vNorm * bounce;
+                                    pool.velocities[slot] = ToSimSpaceDir(vOp, header, opIsWorld);
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    case ParticleOpCode::CONSTRAINT_SPHERE_COLLISION: {
+                        GpuSphereCollisionParams cfg;
+                        if (!ReadGpuParamBlock(arena, op.paramOffset, cfg))
+                            break;
+                        const Vector3 center{cfg.centerRadius.x, cfg.centerRadius.y, cfg.centerRadius.z};
+                        const float   radius   = cfg.centerRadius.w;
+                        const float   bounce   = cfg.response.x;
+                        const float   friction = cfg.response.y;
+                        const float   pRad     = cfg.response.z;
+                        const bool    killHit  = (op.flags & GPU_OP_FLAG_KILL_ON_COLLIDE) != 0u;
+                        const bool    inside   = (op.flags & GPU_OP_FLAG_COLLIDE_INSIDE) != 0u;
+                        for (size_t k = 0; k < n; ++k) {
+                            if (killed[k])
+                                continue;
+                            const uint32_t slot = pool.alive[base + k];
+                            Vector3        pOp  = ToOpSpacePos(pool.positions[slot], header, opIsWorld);
+                            const Vector3  diff = pOp - center;
+                            const float    dist = diff.Length();
+                            const bool     hit  = inside ? (dist > std::max(0.f, radius - pRad)) : (dist < radius + pRad);
+                            if (hit) {
+                                collided[k] = 1u;
+                                const Vector3 outDir  = SafeNorm(diff, {0.f, 1.f, 0.f});
+                                const Vector3 normal  = inside ? (outDir * -1.f) : outDir;
+                                const float   targetR = inside ? std::max(0.f, radius - pRad) : (radius + pRad);
+                                pOp                   = center + outDir * targetR;
+                                pool.positions[slot]  = ToSimSpacePos(pOp, header, opIsWorld);
+                                if (killHit) {
+                                    killed[k] = 1u;
+                                    continue;
+                                }
+                                Vector3     vOp       = ToOpSpaceDir(pool.velocities[slot], header, opIsWorld);
+                                const float vn        = vOp.Dot(normal);
+                                if (vn < 0.f) {
+                                    const Vector3 vNorm   = normal * vn;
+                                    const Vector3 vTang   = vOp - vNorm;
+                                    vOp                   = vTang * (1.f - friction) - vNorm * bounce;
                                     pool.velocities[slot] = ToSimSpaceDir(vOp, header, opIsWorld);
                                 }
                             }
@@ -995,9 +1355,17 @@ namespace sky::particle {
                 }
 
                 for (size_t k = 0; k < n; ++k) {
+                    const uint32_t slot = pool.alive[base + k];
+                    if (emitCollide && collided[k]) {
+                        PushEvent(localEvents, header, pool.positions[slot], pool.velocities[slot], pool.colors[slot], pool.sizes[slot],
+                                  pool.ages[slot], pool.seeds[slot], ParticleEventTrigger::ON_COLLIDE);
+                    }
                     if (killed[k]) {
-                        const uint32_t slot = pool.alive[base + k];
-                        pool.ages[slot]     = pool.lifetimes[slot];
+                        if (emitDeath) {
+                            PushEvent(localEvents, header, pool.positions[slot], pool.velocities[slot], pool.colors[slot], pool.sizes[slot],
+                                      pool.ages[slot], pool.seeds[slot], ParticleEventTrigger::ON_DEATH);
+                        }
+                        pool.ages[slot] = pool.lifetimes[slot];
                     }
                 }
             }
@@ -1006,12 +1374,24 @@ namespace sky::particle {
         auto        &exec   = TaskExecutor::Get()->GetPool();
         const size_t chunks = count / 256u;
         if (chunks < 2u || exec.GetThreadCount() < 2u) {
-            runRange(0u, count);
+            runRange(0u, count, eventsOut);
         } else {
             const uint32_t taskCount = static_cast<uint32_t>(std::min<size_t>(chunks, exec.GetThreadCount()));
-            auto           future    = exec.Parallel(
-                taskCount, [&](uint32_t idx, uint32_t total, ThreadContext &) { runRange(count * idx / total, count * (idx + 1u) / total); });
+            std::vector<std::vector<GpuParticleEvent>> taskEvents;
+            if (eventsOut)
+                taskEvents.resize(taskCount);
+            const auto future = exec.Parallel(taskCount, [&](uint32_t idx, uint32_t total, ThreadContext &) {
+                runRange(count * idx / total, count * (idx + 1u) / total, eventsOut ? &taskEvents[idx] : nullptr);
+            });
             future.wait();
+            if (eventsOut) {
+                for (const auto &bucket : taskEvents) {
+                    const size_t avail = (eventsOut->size() < header.maxEventsOut) ? (header.maxEventsOut - eventsOut->size()) : 0u;
+                    const size_t take  = std::min(avail, bucket.size());
+                    if (take > 0u)
+                        eventsOut->insert(eventsOut->end(), bucket.begin(), bucket.begin() + static_cast<ptrdiff_t>(take));
+                }
+            }
         }
 
         // Compact expired/killed slots back to freeList.
@@ -1032,8 +1412,10 @@ namespace sky::particle {
             return;
         EmitterFrameInput stepIn = baseInput;
         EmitterStepOutput stepOut;
-        for (float t = 0.f; t < warmup; t += 1.f / 30.f) {
-            stepIn.deltaSeconds = std::min(1.f / 30.f, warmup - t);
+        const uint32_t    steps  = std::max(1u, static_cast<uint32_t>(std::ceil(warmup * 30.f)));
+        const float       stepDt = warmup / static_cast<float>(steps);
+        for (uint32_t i = 0u; i < steps; ++i) {
+            stepIn.deltaSeconds = stepDt;
             ExecuteEmitterUpdate(program, stepIn, pool.aliveCount, state, stepOut);
             if (stepOut.shouldSimulate) {
                 ExecuteParticleSpawn(program, stepOut.header, stepOut.dynamicArena, pool);

@@ -36,6 +36,13 @@ namespace sky::particle {
         virtual ParticleGpuCapabilities GetCapabilities() const noexcept = 0;
     };
 
+    // Sub-emitter link consumed on GPU (parent GPU emitter -> child GPU emitter, or CPU events -> child GPU emitter).
+    struct GpuSubEmitterLink {
+        Uuid                     sourceInstanceId; // Valid for GPU->GPU; null for CPU->GPU inline events
+        GpuSubEmitterSpawnHeader rule;
+        std::vector<GpuParticleEvent> cpuEvents;   // Populated when parent ran on CPU
+    };
+
     // Renderer-agnostic GPU simulation command; renderers attach via compiled `renderers[]`.
     struct GpuParticleSimFrame {
         Uuid                                          instanceId;
@@ -50,22 +57,25 @@ namespace sky::particle {
         uint32_t                                      warmupSubsteps    = 0u;
         float                                         warmupSubDt       = 0.f;
         std::vector<CompiledRenderer>                 renderers;
+        std::vector<GpuSubEmitterLink>                incomingSubEmitters;
     };
 
     // Reflected runtime telemetry per emitter (pure aggregate for reflection & MCP reporting).
     struct ParticleRuntimeEmitterTelemetry {
         Name                          name;
-        ParticleEmitterLifecycleState lifecycleState     = ParticleEmitterLifecycleState::INACTIVE;
-        ParticleSimTarget             requestedSimTarget = ParticleSimTarget::CPU;
-        ParticleSimTarget             actualSimTarget    = ParticleSimTarget::CPU;
-        uint32_t                      aliveCount         = 0u;
-        uint32_t                      capacity           = 0u;
-        float                         emitterAge         = 0.f;
-        uint32_t                      loopIndex          = 0u;
-        bool                          enabled            = true;
-        bool                          culled             = false;
-        float                         lodRateScale       = 1.f;
-        float                         cpuSimMs           = 0.f;
+        ParticleEmitterLifecycleState lifecycleState       = ParticleEmitterLifecycleState::INACTIVE;
+        ParticleSimTarget             requestedSimTarget   = ParticleSimTarget::CPU;
+        ParticleSimTarget             actualSimTarget      = ParticleSimTarget::CPU;
+        uint32_t                      aliveCount           = 0u;
+        uint32_t                      capacity             = 0u;
+        uint32_t                      effectiveSpawnBudget = 0u;
+        bool                          budgetStarved        = false;
+        float                         emitterAge           = 0.f;
+        uint32_t                      loopIndex            = 0u;
+        bool                          enabled              = true;
+        bool                          culled               = false;
+        float                         lodRateScale         = 1.f;
+        float                         cpuSimMs             = 0.f;
         std::string                   fallbackReason;
     };
 

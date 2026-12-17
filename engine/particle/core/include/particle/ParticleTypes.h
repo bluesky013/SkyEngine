@@ -1,7 +1,6 @@
 #pragma once
 
 #include <core/math/Color.h>
-#include <core/math/Vector2.h>
 #include <core/math/Vector3.h>
 #include <core/name/Name.h>
 
@@ -17,6 +16,8 @@ namespace sky::particle {
     inline constexpr uint32_t MAX_PARTICLE_OPS_PER_EMITTER  = 256u;
     inline constexpr uint32_t MAX_PARTICLE_RENDERERS        = 16u;
     inline constexpr uint32_t MAX_PARTICLE_USER_PARAMETERS  = 128u;
+    inline constexpr uint32_t MAX_PARTICLE_SUB_EMITTERS     = 8u;
+    inline constexpr uint32_t MAX_PARTICLE_EVENTS_PER_FRAME = 4096u;
     inline constexpr uint32_t MAX_PARTICLE_KEYS             = 4096u;
     inline constexpr uint32_t MAX_PARTICLE_SUB_UV_DIMENSION = 65535u;
     inline constexpr float    MAX_PARTICLE_WARMUP_SECONDS   = 60.f;
@@ -32,13 +33,17 @@ namespace sky::particle {
     enum class ParticleParamMode : uint8_t { CONSTANT, RANGE, CURVE, USER_PARAM, END };
     enum class ParticleColorParamMode : uint8_t { CONSTANT, RANDOM_BETWEEN, GRADIENT, USER_PARAM, END };
     enum class ParticleUserParamType : uint8_t { FLOAT, VEC3, COLOR, BOOL, END };
-    enum class ParticleModifierMode : uint8_t { MULTIPLY_INITIAL, OVERRIDE, ADD, END };
+    enum class ParticleModifierMode : uint8_t { MULTIPLY_INITIAL, OVERRIDE, ADD, MULTIPLY_CURRENT, END };
     enum class ParticleSubUvMode : uint8_t { LINEAR_OVER_LIFE, CURVE, FPS_LOOP, RANDOM_STATIC, END };
-    enum class ParticleRendererType : uint8_t { SPRITE, RIBBON, END };
-    enum class ParticleSpriteAlignment : uint8_t { CAMERA_FACING, VELOCITY_STRETCHED, AXIS_LOCKED, END };
+    enum class ParticleRendererType : uint8_t { SPRITE, RIBBON, MESH, END };
+    enum class ParticleSpriteAlignment : uint8_t { CAMERA_FACING, VELOCITY_STRETCHED, AXIS_LOCKED, CUSTOM_AXIS, END };
     enum class ParticleBlendMode : uint8_t { ALPHA, ADDITIVE, PREMULTIPLIED, END };
     enum class ParticleEmitterLifecycleState : uint8_t { DELAYED, ACTIVE, COMPLETING, COMPLETE, INACTIVE, END };
     enum class ParticlePresetKind : uint8_t { SPARKS, CAMPFIRE_FLAME, SOFT_SMOKE, RADIAL_BURST, PRECIPITATION, VORTEX_SWIRL, END };
+    enum class ParticleRingDistribution : uint8_t { RANDOM, UNIFORM, SWEEP_OVER_LIFE, END };
+    enum class ParticleEventTrigger : uint8_t { ON_BIRTH, ON_DEATH, ON_COLLIDE, END };
+    enum class ParticleRibbonUvMode : uint8_t { STRETCH, TILE_WORLD, TILE_SEGMENT, END };
+    enum class ParticleMeshPrimitive : uint8_t { CUBE, SPHERE, PYRAMID, RING_DISC, ASSET, END };
 
     template <typename E>
     constexpr bool IsValidParticleEnum(E value) noexcept

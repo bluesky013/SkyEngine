@@ -1,0 +1,251 @@
+#pragma once
+
+// Shared Stage 3 spawn op executor for batched global-pool GPU emitters.
+// Include after declaring gOpStream, gParamArena, gDynamicArena, gLutAtlas, gEventsOut, gCounters.
+uint NextSpawnRand(uint seed, inout uint stream)
+{
+    uint h = PcgCombine(seed, stream, 0x27d4eb2du);
+    stream += 1u;
+    return h;
+}
+
+void EmitSpawnEvent(BatchEmitterDesc em, float3 pos, float3 vel, float4 col, float size, float age, uint triggerType, uint seed)
+{
+    uint eventBase = em.pool2.x;
+    if (em.frame.maxEventsOut == 0u || eventBase == PARTICLE_INVALID_SLOT)
+        return;
+    uint cBase = em.pool0.z;
+    uint idx   = 0u;
+    InterlockedAdd(gCounters[cBase + 3u], 1u, idx);
+    if (idx < em.frame.maxEventsOut) {
+        uint b = (eventBase + idx) * 4u;
+        gEventsOut[b + 0u] = float4(pos, size);
+        gEventsOut[b + 1u] = float4(vel, age);
+        gEventsOut[b + 2u] = col;
+        gEventsOut[b + 3u] = float4(asfloat(seed), asfloat(triggerType), 0.0, 0.0);
+    }
+}
+
+void ExecuteSpawnOps(BatchEmitterDesc em, inout ParticleStateGpu p, inout uint stream, uint spawnIdx, uint spawnBatchCount, bool simWorld)
+{
+    uint opBase     = em.pool1.x;
+    uint paramBase  = em.pool1.y;
+    uint lutRowBase = em.pool1.z;
+    uint dynBase    = em.pool1.w;
+
+    float3 shapeNormal = float3(0, 1, 0);
+    for (uint i = 0u; i < em.frame.spawnOpCount; ++i) {
+        uint4 op      = gOpStream[opBase + em.frame.spawnOpOffset + i];
+        uint code     = op.x;
+        uint flags    = op.y;
+        uint pOff     = paramBase + op.z;
+        uint dynSlot  = op.w;
+        uint dynMask  = (flags >> GPU_OP_DYN_MASK_SHIFT) & 0xfu;
+
+        if (code == OP_INIT_ATTRIBUTES) {
+            float4 lifeSize = gParamArena[pOff + 0u];
+            float4 rotAng   = gParamArena[pOff + 1u];
+            float4 massSub  = gParamArena[pOff + 2u];
+            float4 scaleLut = gParamArena[pOff + 3u];
+            float4 colMin   = gParamArena[pOff + 4u];
+            float4 colMax   = gParamArena[pOff + 5u];
+
+            float life = PcgRange(NextSpawnRand(p.seed, stream), lifeSize.x, lifeSize.y);
+            float mass = PcgRange(NextSpawnRand(p.seed, stream), massSub.x, massSub.y);
+            float sz   = PcgRange(NextSpawnRand(p.seed, stream), lifeSize.z, lifeSize.w);
+            if (dynSlot != PARTICLE_INVALID_SLOT) {
+                float4 d0 = gDynamicArena[dynBase + dynSlot];
+                if ((dynMask & 1u) != 0u) life = d0.x;
+                if ((dynMask & 2u) != 0u) mass = d0.y;
+                if ((dynMask & 4u) != 0u) sz   = d0.z;
+            }
+            p.lifetime        = max(life, 1e-4);
+            p.invMass         = mass > 1e-5 ? (1.0 / mass) : 1.0;
+            p.size            = max(sz, 0.0);
+            p.initialSize     = float2(p.size * scaleLut.x, p.size * scaleLut.y);
+            p.rotation        = PcgRange(NextSpawnRand(p.seed, stream), rotAng.x, rotAng.y);
+            p.angularVelocity = PcgRange(NextSpawnRand(p.seed, stream), rotAng.z, rotAng.w);
+            if ((flags & GPU_OP_FLAG_RANDOM_SUB_UV) != 0u) {
+                uint totalCells = max(1u, em.frame.subUvCols * em.frame.subUvRows);
+                p.subUv = float(NextSpawnRand(p.seed, stream) % totalCells);
+            } else {
+                p.subUv = PcgRange(NextSpawnRand(p.seed, stream), massSub.z, massSub.w);
+            }
+            uint colMode = uint(scaleLut.w);
+            if (colMode == 1u) {
+                float u = PcgUnitFloat(NextSpawnRand(p.seed, stream));
+                p.color = lerp(colMin, colMax, u);
+            } else if (colMode == 2u) {
+                p.color = SampleLutRow(gLutAtlas, lutRowBase, em.frame.lutWidth, em.frame.lutRows, uint(scaleLut.z),
+                                       PcgUnitFloat(NextSpawnRand(p.seed, stream)));
+            } else if ((dynMask & 8u) != 0u && dynSlot != PARTICLE_INVALID_SLOT) {
+                p.color = gDynamicArena[dynBase + dynSlot + 1u];
+            } else {
+                p.color = colMin;
+            }
+            p.initialColorPacked = PackRgba8(p.color);
+        } else if (code == OP_SPAWN_SHAPE_POINT) {
+            p.position += gParamArena[pOff].xyz;
+        } else if (code == OP_SPAWN_SHAPE_BOX) {
+            float3 he = gParamArena[pOff + 4u].xyz;
+            float3 loc = float3(
+                (PcgUnitFloat(NextSpawnRand(p.seed, stream)) * 2.0 - 1.0) * he.x,
+                (PcgUnitFloat(NextSpawnRand(p.seed, stream)) * 2.0 - 1.0) * he.y,
+                (PcgUnitFloat(NextSpawnRand(p.seed, stream)) * 2.0 - 1.0) * he.z);
+            if ((flags & GPU_OP_FLAG_SURFACE_ONLY) != 0u) {
+                uint face  = NextSpawnRand(p.seed, stream) % 6u;
+                float sign = ((face & 1u) != 0u) ? 1.0 : -1.0;
+                uint axis  = face >> 1u;
+                float3 n   = float3(0, 0, 0);
+                if (axis == 0u) { loc.x = sign * he.x; n.x = sign; }
+                else if (axis == 1u) { loc.y = sign * he.y; n.y = sign; }
+                else { loc.z = sign * he.z; n.z = sign; }
+                shapeNormal = SafeNorm(MulArenaMatDir(gParamArena, pOff, n), float3(0, 1, 0));
+            }
+            p.position += MulArenaMatPoint(gParamArena, pOff, loc);
+        } else if (code == OP_SPAWN_SHAPE_SPHERE) {
+            float4 offRad = gParamArena[pOff + 0u];
+            float4 shellF = gParamArena[pOff + 1u];
+            float z = PcgUnitFloat(NextSpawnRand(p.seed, stream)) * 2.0 - 1.0;
+            if ((flags & GPU_OP_FLAG_HEMISPHERE) != 0u)
+                z = abs(z);
+            float phi = PcgUnitFloat(NextSpawnRand(p.seed, stream)) * PARTICLE_TWO_PI;
+            float rxy = sqrt(max(0.0, 1.0 - z * z));
+            float3 dir = float3(rxy * cos(phi), z, rxy * sin(phi));
+            float r = offRad.w;
+            if ((flags & GPU_OP_FLAG_SURFACE_ONLY) == 0u) {
+                float minR = r * (1.0 - clamp(shellF.x, 0.0, 1.0));
+                float u = PcgUnitFloat(NextSpawnRand(p.seed, stream));
+                float r3 = lerp(minR * minR * minR, r * r * r, u);
+                r = (r3 > 0.0) ? pow(r3, 1.0 / 3.0) : 0.0;
+            }
+            p.position += offRad.xyz + dir * r;
+            shapeNormal = dir;
+        } else if (code == OP_SPAWN_SHAPE_CONE) {
+            float4 geom = gParamArena[pOff + 4u];
+            float angle = PcgUnitFloat(NextSpawnRand(p.seed, stream)) * PARTICLE_TWO_PI;
+            float radU  = ((flags & GPU_OP_FLAG_SURFACE_ONLY) != 0u) ? 1.0 : sqrt(PcgUnitFloat(NextSpawnRand(p.seed, stream)));
+            float h     = PcgUnitFloat(NextSpawnRand(p.seed, stream)) * geom.z;
+            float rAtH  = (geom.x + h * tan(geom.y)) * radU;
+            float3 loc  = float3(cos(angle) * rAtH, h, sin(angle) * rAtH);
+            float sAng  = sin(geom.y * radU);
+            float cAng  = cos(geom.y * radU);
+            float3 nLoc = float3(cos(angle) * sAng, cAng, sin(angle) * sAng);
+            p.position += MulArenaMatPoint(gParamArena, pOff, loc);
+            shapeNormal = SafeNorm(MulArenaMatDir(gParamArena, pOff, nLoc), float3(0, 1, 0));
+        } else if (code == OP_SPAWN_SHAPE_CYLINDER) {
+            float4 geom = gParamArena[pOff + 4u];
+            float angle = PcgUnitFloat(NextSpawnRand(p.seed, stream)) * PARTICLE_TWO_PI;
+            float r     = geom.x * (((flags & GPU_OP_FLAG_SURFACE_ONLY) != 0u) ? 1.0 : sqrt(PcgUnitFloat(NextSpawnRand(p.seed, stream))));
+            float y     = (PcgUnitFloat(NextSpawnRand(p.seed, stream)) - 0.5) * geom.y;
+            float3 loc  = float3(cos(angle) * r, y, sin(angle) * r);
+            p.position += MulArenaMatPoint(gParamArena, pOff, loc);
+            shapeNormal = SafeNorm(MulArenaMatDir(gParamArena, pOff, float3(cos(angle), 0, sin(angle))), float3(0, 1, 0));
+        } else if (code == OP_SPAWN_SHAPE_RING) {
+            float4 geom  = gParamArena[pOff + 4u]; // innerR, outerR, startAngleRad, arcAngleRad
+            float4 extra = gParamArena[pOff + 5u]; // radiusScale, distribution, 0, 0
+            float radScale = extra.x;
+            if ((dynMask & 1u) != 0u && dynSlot != PARTICLE_INVALID_SLOT)
+                radScale = max(0.0, gDynamicArena[dynBase + dynSlot].x);
+            float rIn  = geom.x * radScale;
+            float rOut = geom.y * radScale;
+            uint dist  = uint(max(0.0, extra.y) + 0.5);
+            float arcA = (geom.w > 0.0) ? geom.w : PARTICLE_TWO_PI;
+            float angle = geom.z;
+            if (dist == 1u) {
+                float denom = float(max(1u, spawnBatchCount));
+                angle += ((float(spawnIdx) + PcgUnitFloat(NextSpawnRand(p.seed, stream))) / denom) * arcA;
+            } else if (dist == 2u) {
+                float denom  = float(max(1u, spawnBatchCount));
+                float jitter = (PcgUnitFloat(NextSpawnRand(p.seed, stream)) - 0.5) * 0.04;
+                float sweepU = frac(em.frame.timing.x + (float(spawnIdx) / denom) * 0.02 + jitter + 1.0);
+                angle += sweepU * arcA;
+            } else {
+                angle += PcgUnitFloat(NextSpawnRand(p.seed, stream)) * arcA;
+            }
+            float r = sqrt(max(0.0, lerp(rIn * rIn, rOut * rOut, PcgUnitFloat(NextSpawnRand(p.seed, stream)))));
+            p.position += MulArenaMatPoint(gParamArena, pOff, float3(cos(angle) * r, 0, sin(angle) * r));
+            shapeNormal = SafeNorm(MulArenaMatDir(gParamArena, pOff, float3(cos(angle), 0, sin(angle))), float3(0, 1, 0));
+        } else if (code == OP_SPAWN_SHAPE_LINE) {
+            float3 a = gParamArena[pOff + 0u].xyz;
+            float3 b = gParamArena[pOff + 1u].xyz;
+            p.position += lerp(a, b, PcgUnitFloat(NextSpawnRand(p.seed, stream)));
+        } else if (code == OP_SPAWN_SHAPE_TORUS) {
+            float4 geom  = gParamArena[pOff + 4u]; // majorR, minorR, arcAngleRad, 0
+            float majAng = PcgUnitFloat(NextSpawnRand(p.seed, stream)) * ((geom.z > 0.0) ? geom.z : PARTICLE_TWO_PI);
+            float minAng = PcgUnitFloat(NextSpawnRand(p.seed, stream)) * PARTICLE_TWO_PI;
+            float tubeR  = geom.y * (((flags & GPU_OP_FLAG_SURFACE_ONLY) != 0u) ? 1.0 : sqrt(PcgUnitFloat(NextSpawnRand(p.seed, stream))));
+            float cMaj = cos(majAng);
+            float sMaj = sin(majAng);
+            float cMin = cos(minAng);
+            float sMin = sin(minAng);
+            float rr   = geom.x + tubeR * cMin;
+            float3 loc = float3(cMaj * rr, tubeR * sMin, sMaj * rr);
+            float3 nLoc = float3(cMaj * cMin, sMin, sMaj * cMin);
+            p.position += MulArenaMatPoint(gParamArena, pOff, loc);
+            shapeNormal = SafeNorm(MulArenaMatDir(gParamArena, pOff, nLoc), float3(0, 1, 0));
+        } else if (code == OP_INIT_VELOCITY_LINEAR) {
+            float4 vMin = gParamArena[pOff + 0u];
+            float4 vMax = gParamArena[pOff + 1u];
+            if ((dynMask & 1u) != 0u && dynSlot != PARTICLE_INVALID_SLOT) {
+                p.velocity += gDynamicArena[dynBase + dynSlot].xyz;
+            } else if (vMin.w > 0.5) {
+                p.velocity += float3(
+                    PcgRange(NextSpawnRand(p.seed, stream), vMin.x, vMax.x),
+                    PcgRange(NextSpawnRand(p.seed, stream), vMin.y, vMax.y),
+                    PcgRange(NextSpawnRand(p.seed, stream), vMin.z, vMax.z));
+            } else {
+                p.velocity += vMin.xyz;
+            }
+        } else if (code == OP_INIT_VELOCITY_RADIAL) {
+            float4 oMin = gParamArena[pOff + 0u];
+            float4 sMax = gParamArena[pOff + 1u];
+            float spd = PcgRange(NextSpawnRand(p.seed, stream), oMin.w, sMax.x);
+            if ((dynMask & 2u) != 0u && dynSlot != PARTICLE_INVALID_SLOT)
+                spd = gDynamicArena[dynBase + dynSlot].w;
+            float3 dir = SafeNorm(p.position - oMin.xyz, shapeNormal);
+            p.velocity += dir * spd;
+        } else if (code == OP_INIT_VELOCITY_CONE) {
+            float4 axAng = gParamArena[pOff + 0u];
+            float4 spRng = gParamArena[pOff + 1u];
+            float spd = PcgRange(NextSpawnRand(p.seed, stream), spRng.x, spRng.y);
+            if ((dynMask & 2u) != 0u && dynSlot != PARTICLE_INVALID_SLOT)
+                spd = gDynamicArena[dynBase + dynSlot].w;
+            float3 t, b;
+            BuildOrthonormalBasis(axAng.xyz, t, b);
+            float cosMax = cos(axAng.w);
+            float cosA   = lerp(cosMax, 1.0, PcgUnitFloat(NextSpawnRand(p.seed, stream)));
+            float sinA   = sqrt(max(0.0, 1.0 - cosA * cosA));
+            float phi    = PcgUnitFloat(NextSpawnRand(p.seed, stream)) * PARTICLE_TWO_PI;
+            float3 dir   = axAng.xyz * cosA + (t * cos(phi) + b * sin(phi)) * sinA;
+            p.velocity += dir * spd;
+        } else if (code == OP_INHERIT_EMITTER_VELOCITY) {
+            float ratio     = gParamArena[pOff].x;
+            float3 emVel    = em.frame.emitterVelocityDt.xyz;
+            float3 localVel = mul(em.frame.worldToEmitter, float4(emVel, 0.0)).xyz;
+            p.velocity += localVel * ratio;
+        } else if (code == OP_INIT_VELOCITY_TANGENTIAL) {
+            float4 oMin = gParamArena[pOff + 0u]; // origin.xyz, tangMin
+            float4 aMax = gParamArena[pOff + 1u]; // axis.xyz, tangMax
+            float4 rAx  = gParamArena[pOff + 2u]; // radMin, radMax, axMin, axMax
+            float tangSpd = PcgRange(NextSpawnRand(p.seed, stream), oMin.w, aMax.w);
+            float radSpd  = PcgRange(NextSpawnRand(p.seed, stream), rAx.x, rAx.y);
+            float axSpd   = PcgRange(NextSpawnRand(p.seed, stream), rAx.z, rAx.w);
+            if (dynSlot != PARTICLE_INVALID_SLOT) {
+                float4 d = gDynamicArena[dynBase + dynSlot];
+                if ((dynMask & 1u) != 0u) tangSpd = d.x;
+                if ((dynMask & 2u) != 0u) radSpd  = d.y;
+                if ((dynMask & 4u) != 0u) axSpd   = d.z;
+            }
+            float3 ax = SafeNorm(aMax.xyz, float3(0, 1, 0));
+            float3 fbT, fbB;
+            BuildOrthonormalBasis(ax, fbT, fbB);
+            float3 rel         = p.position - oMin.xyz;
+            float3 radial      = rel - ax * dot(rel, ax);
+            float3 fallbackRad = SafeNorm(shapeNormal - ax * dot(shapeNormal, ax), fbT);
+            float3 rDir        = SafeNorm(radial, fallbackRad);
+            float3 tDir        = SafeNorm(cross(ax, rDir), fbB);
+            p.velocity += tDir * tangSpd + rDir * radSpd + ax * axSpd;
+        }
+    }
+}

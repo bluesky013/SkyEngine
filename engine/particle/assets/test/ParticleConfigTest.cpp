@@ -4,8 +4,9 @@
 
 #include <particle/world/ParticleWorldConfig.h>
 
-#include <framework/serialization/SerializationContext.h>
 #include <content/assets/WorldAsset.h>
+#include <core/archive/MemoryStreamArchive.h>
+#include <framework/serialization/SerializationContext.h>
 #include <framework/world/WorldSubSystemRegistry.h>
 #include <gtest/gtest.h>
 #include <particle/ParticleTypes.h>
@@ -36,6 +37,7 @@ TEST(ParticleConfigTest, MetadataOnlyDefaultsTypedFieldsAndClear)
     const auto *defaults = value.config.GetAsConst<ParticleWorldConfig>();
     ASSERT_NE(defaults, nullptr);
     EXPECT_EQ(defaults->maxParticles, 65536U);
+    EXPECT_EQ(defaults->maxGpuParticles, 1048576U);
     EXPECT_TRUE(defaults->simulate);
     EXPECT_FLOAT_EQ(defaults->lodStart, 30.F);
     EXPECT_FLOAT_EQ(defaults->lodEnd, 120.F);
@@ -65,7 +67,7 @@ TEST(ParticleConfigTest, ValidatorRejectsNonFiniteCapacityAndCrossFieldWithoutCh
     ParticleWorldConfig data;
     data.maxParticles = MAX_PARTICLE_CAPACITY;
     ASSERT_TRUE(ValidateParticleWorldConfig(data, error));
-    for (uint32_t i = 0; i < 7; ++i) {
+    for (uint32_t i = 0; i < 9; ++i) {
         SCOPED_TRACE(i);
         data = {};
         switch (i) {
@@ -76,9 +78,28 @@ TEST(ParticleConfigTest, ValidatorRejectsNonFiniteCapacityAndCrossFieldWithoutCh
         case 4: data.lodMinRate = -1.F; break;
         case 5: data.lodEnd = 10.F; break;
         case 6: data.cullDistance = 100.F; break;
+        case 7: data.maxGpuParticles = 0; break;
+        case 8: data.maxGpuParticles = MAX_PARTICLE_CAPACITY + 1; break;
         }
         EXPECT_FALSE(ValidateParticleWorldConfig(data, error));
         EXPECT_FALSE(ValidateWorldConfig({"Particle", false, Any(data)}));
+    }
+    // Legacy world JSON missing maxGpuParticles must cook using PERSISTENCE_DEFAULT.
+    {
+        const std::string legacyWorldJson =
+            R"({"assetRoots":[],"subSystems":[{"name":"Particle","enabled":true,"config":{"classId":")" +
+            TypeInfo<ParticleWorldConfig>::RegisteredId().ToString() +
+            R"(","elements":{"maxParticles":2048,"simulate":true,"lodStart":25.0,"lodEnd":90.0,"lodMinRate":0.2,"cullDistance":180.0}}}],"actors":[]})";
+        WorldAssetData cooked;
+        IMemoryArchive stream(legacyWorldJson.data(), legacyWorldJson.size());
+        ASSERT_TRUE(CookWorldJson(stream, cooked, error)) << error;
+        WorldCookInput decoded;
+        ASSERT_TRUE(DecodeWorldData(cooked, decoded, error)) << error;
+        ASSERT_EQ(decoded.subSystems.size(), 1u);
+        const auto *cfg = decoded.subSystems[0].config.GetAsConst<ParticleWorldConfig>();
+        ASSERT_NE(cfg, nullptr);
+        EXPECT_EQ(cfg->maxParticles, 2048u);
+        EXPECT_EQ(cfg->maxGpuParticles, ParticleWorldConfig{}.maxGpuParticles);
     }
     WorldCookSubSystem output{"Particle", false, Any(ParticleWorldConfig{})};
     WorldCookSubSystem valid{"Particle", false, Any(ParticleWorldConfig{})};

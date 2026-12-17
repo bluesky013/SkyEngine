@@ -2,9 +2,9 @@
 
 #include <core/math/Matrix4.h>
 #include <core/math/Vector4.h>
-#include <particle/ParticleOps.h>
-#include <particle/ParticleState.h>
+#include <particle/ParticleTypes.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <span>
@@ -37,13 +37,42 @@ namespace sky::particle {
         uint32_t frameSeed      = 1u;
         uint32_t capacity       = 0u;
         uint32_t simSpace       = 0u;
-        uint32_t lutWidth       = PARTICLE_LUT_WIDTH;
-        uint32_t lutRows        = 0u;
-        uint32_t subUvCols      = 1u;
-        uint32_t subUvRows      = 1u;
+        uint32_t lutWidth         = PARTICLE_LUT_WIDTH;
+        uint32_t lutRows          = 0u;
+        uint32_t subUvCols        = 1u;
+        uint32_t subUvRows        = 1u;
+        uint32_t eventTriggerMask = 0u; // bit0=ON_BIRTH, bit1=ON_DEATH, bit2=ON_COLLIDE
+        uint32_t maxEventsOut     = 0u;
+        uint32_t reserved0        = 0u;
+        uint32_t reserved1        = 0u;
     };
-    static_assert(sizeof(GpuEmitterFrameHeader) == 208 && alignof(GpuEmitterFrameHeader) == 16);
+    static_assert(sizeof(GpuEmitterFrameHeader) == 224 && alignof(GpuEmitterFrameHeader) == 16);
     static_assert(std::is_standard_layout_v<GpuEmitterFrameHeader> && std::is_trivially_copyable_v<GpuEmitterFrameHeader>);
+
+    struct alignas(16) GpuParticleEvent {
+        Vector4  positionSize{0.f, 0.f, 0.f, 0.25f}; // xyz=worldPos, w=size
+        Vector4  velocityAge{0.f, 0.f, 0.f, 0.f};    // xyz=worldVel, w=age
+        Vector4  color{1.f, 1.f, 1.f, 1.f};
+        uint32_t seed      = 1u;
+        uint32_t trigger   = 0u; // ParticleEventTrigger
+        uint32_t emitterId = 0u;
+        uint32_t pad       = 0u;
+    };
+    static_assert(sizeof(GpuParticleEvent) == 64 && alignof(GpuParticleEvent) == 16);
+    static_assert(std::is_standard_layout_v<GpuParticleEvent> && std::is_trivially_copyable_v<GpuParticleEvent>);
+
+    struct alignas(16) GpuSubEmitterSpawnHeader {
+        uint32_t eventCount    = 0u;
+        uint32_t spawnPerEvent = 1u;
+        uint32_t triggerFilter = 1u; // ParticleEventTrigger
+        uint32_t inheritColor  = 1u;
+        float    probability   = 1.f;
+        float    inheritVel    = 0.35f;
+        float    inheritSize   = 0.5f;
+        uint32_t ruleSeed      = 1u;
+    };
+    static_assert(sizeof(GpuSubEmitterSpawnHeader) == 32 && alignof(GpuSubEmitterSpawnHeader) == 16);
+    static_assert(std::is_standard_layout_v<GpuSubEmitterSpawnHeader> && std::is_trivially_copyable_v<GpuSubEmitterSpawnHeader>);
 
     // Matches Aurora CmdDispatch (offset 16) and CmdDrawLinear (offset 32).
     struct alignas(16) GpuEmitterCounterBlock {
@@ -81,10 +110,15 @@ namespace sky::particle {
     inline constexpr uint32_t GPU_OP_FLAG_INVERT_VOLUME    = 1u << 3u;
     inline constexpr uint32_t GPU_OP_FLAG_KILL_ON_COLLIDE  = 1u << 4u;
     inline constexpr uint32_t GPU_OP_FLAG_RANDOM_SUB_UV    = 1u << 5u;
+    // Bit 6 is reused across mutually exclusive op codes (radial spring, flicker, sphere collision).
+    inline constexpr uint32_t GPU_OP_FLAG_CYLINDRICAL      = 1u << 6u;
+    inline constexpr uint32_t GPU_OP_FLAG_AFFECT_ALPHA     = 1u << 6u;
+    inline constexpr uint32_t GPU_OP_FLAG_AFFECT_SIZE      = 1u << 7u;
+    inline constexpr uint32_t GPU_OP_FLAG_COLLIDE_INSIDE   = 1u << 6u;
     // Bits [8..11]: modifier/sub-mode enum value.
     inline constexpr uint32_t GPU_OP_MODE_SHIFT            = 8u;
     inline constexpr uint32_t GPU_OP_MODE_MASK             = 0xfu << GPU_OP_MODE_SHIFT;
-    // Bits [12..15]: color mode or dynamic field mask.
+    // Bits [12..15]: dynamic field mask.
     inline constexpr uint32_t GPU_OP_DYN_MASK_SHIFT        = 12u;
 
     struct alignas(16) GpuInitAttributesParams {
@@ -122,12 +156,18 @@ namespace sky::particle {
 
     struct alignas(16) GpuShapeRingParams {
         Matrix4 localTransform = Matrix4::Identity();
-        Vector4 geom{0.3f, 0.5f, 0.f, 0.f};             // x=innerRadius, y=outerRadius
+        Vector4 geom{0.3f, 0.5f, 0.f, 6.2831853f}; // x=innerRadius, y=outerRadius, z=startAngleRad, w=arcAngleRad
+        Vector4 extra{1.f, 0.f, 0.f, 0.f};         // x=radiusScale, y=distribution
     };
 
     struct alignas(16) GpuShapeLineParams {
         Vector4 startPad{0.f, 0.f, 0.f, 0.f};
         Vector4 endPad{1.f, 0.f, 0.f, 0.f};
+    };
+
+    struct alignas(16) GpuShapeTorusParams {
+        Matrix4 localTransform = Matrix4::Identity();
+        Vector4 geom{1.f, 0.25f, 6.2831853f, 0.f}; // x=majorRadius, y=minorRadius, z=arcAngleRad
     };
 
     struct alignas(16) GpuVelocityLinearParams {
@@ -147,6 +187,12 @@ namespace sky::particle {
 
     struct alignas(16) GpuInheritVelocityParams {
         Vector4 ratioPad{0.5f, 0.f, 0.f, 0.f};
+    };
+
+    struct alignas(16) GpuVelocityTangentialParams {
+        Vector4 originAndTangMin{0.f, 0.f, 0.f, 5.f}; // xyz=origin, w=tangMin
+        Vector4 axisAndTangMax{0.f, 1.f, 0.f, 5.f};   // xyz=unitAxis, w=tangMax
+        Vector4 radAxialRange{0.f, 0.f, 0.f, 0.f};    // x=radMin, y=radMax, z=axialMin, w=axialMax
     };
 
     struct alignas(16) GpuVectorForceParams {
@@ -169,8 +215,14 @@ namespace sky::particle {
         Vector4 scrollSpeedPad{0.f, 0.5f, 0.f, 0.f};
     };
 
+    struct alignas(16) GpuRadialSpringParams {
+        Vector4 originAndTargetR{0.f, 0.f, 0.f, 2.f}; // xyz=origin, w=targetRadius
+        Vector4 axisAndStiff{0.f, 1.f, 0.f, 25.f};    // xyz=unitAxis, w=stiffness
+        Vector4 dampAxial{3.f, 10.f, 0.f, 0.f};       // x=damping, y=axialStiffness
+    };
+
     struct alignas(16) GpuSolveForcesParams {
-        Vector4 dragAndLimits{0.f, 0.f, 0.f, 0.f};        // x=linearDrag, y=angularDrag, z=maxSpeed
+        Vector4 dragAndLimits{0.f, 0.f, 0.f, 0.f};        // x=linearDrag, y=angularDrag, z=maxSpeed, w=quadraticDrag
     };
 
     struct alignas(16) GpuLutModifierParams {
@@ -188,11 +240,15 @@ namespace sky::particle {
     };
 
     struct alignas(16) GpuSubUvParams {
-        Vector4 gridAndFps{1.f, 1.f, 12.f, 0.f}; // x=cols, y=rows, z=fps, w=subUvMode
-        uint32_t lutRow     = INVALID_PARTICLE_SLOT;
+        Vector4  gridAndFps{1.f, 1.f, 12.f, 0.f}; // x=cols, y=rows, z=fps, w=subUvMode
+        uint32_t lutRow     = 0u;
         uint32_t lutChannel = 0u;
         uint32_t pad0       = 0u;
         uint32_t pad1       = 0u;
+    };
+
+    struct alignas(16) GpuFlickerParams {
+        Vector4 freqAmpPhase{12.f, 0.5f, 1.f, 0.f}; // x=frequency, y=amplitude, z=phaseJitter
     };
 
     struct alignas(16) GpuKillBoxParams {
@@ -209,15 +265,28 @@ namespace sky::particle {
         Vector4 response{0.5f, 0.2f, 0.f, 0.f};  // x=bounce, y=friction, z=particleRadius
     };
 
+    struct alignas(16) GpuSphereCollisionParams {
+        Vector4 centerRadius{0.f, 0.f, 0.f, 1.f}; // xyz=center, w=radius
+        Vector4 response{0.5f, 0.2f, 0.f, 0.f};   // x=bounce, y=friction, z=particleRadius
+    };
+
     // ---- Pluggable Renderer 16B GPU Parameter Blocks ----
 
     struct alignas(16) GpuSpriteRenderParams {
-        Vector4 pivotStretch{0.f, 0.f, 0.f, 0.f};  // x=pivotX, y=pivotY, z=velocityStretch, w=alignment
-        Vector4 stretchLimits{0.f, 0.f, 0.f, 0.f}; // x=minLen, y=maxLen
+        Vector4 pivotStretch{0.f, 0.f, 0.f, 0.f};   // x=pivotX, y=pivotY, z=velocityStretch, w=alignment
+        Vector4 stretchLimits{0.f, 0.f, 1.f, 0.f};  // x=minLen, y=maxLen, z=emissiveScale, w=softInvFadeDist
+        Vector4 facingAxis{0.f, 1.f, 0.f, 0.f};     // xyz=unit facing/lock axis
     };
 
     struct alignas(16) GpuRibbonRenderParams {
-        Vector4 widthTessFace{0.1f, 1.f, 1.f, 0.f}; // x=width, y=tessellation, z=faceCamera
+        Vector4 widthTessFace{0.1f, 1.f, 1.f, 0.f};    // x=width, y=tessellation, z=faceCamera, w=uvMode
+        Vector4 uvAndTaper{1.f, 0.f, 0.85f, 1.45f};    // x=uvTileLength, y=uvScrollSpeed, z=widthTaper, w=alphaTaper
+        Vector4 motionEmissive{0.005f, 1.f, 0.f, 0.f}; // x=minSegmentDistance, y=emissiveScale
+    };
+
+    struct alignas(16) GpuMeshRenderParams {
+        Vector4 scaleEmissive{1.f, 1.f, 1.f, 1.f}; // xyz=meshScale, w=emissiveScale
+        Vector4 flags{0.f, 0.f, 0.f, 0.f};         // x=primitive, y=velocityAlign, z=doubleSided
     };
 
     template <typename T>
@@ -228,6 +297,7 @@ namespace sky::particle {
 
     static_assert(IsValidGpuParamBlock<GpuSpriteRenderParams>());
     static_assert(IsValidGpuParamBlock<GpuRibbonRenderParams>());
+    static_assert(IsValidGpuParamBlock<GpuMeshRenderParams>());
 
     static_assert(IsValidGpuParamBlock<GpuInitAttributesParams>());
     static_assert(IsValidGpuParamBlock<GpuShapePointParams>());
@@ -237,21 +307,26 @@ namespace sky::particle {
     static_assert(IsValidGpuParamBlock<GpuShapeCylinderParams>());
     static_assert(IsValidGpuParamBlock<GpuShapeRingParams>());
     static_assert(IsValidGpuParamBlock<GpuShapeLineParams>());
+    static_assert(IsValidGpuParamBlock<GpuShapeTorusParams>());
     static_assert(IsValidGpuParamBlock<GpuVelocityLinearParams>());
     static_assert(IsValidGpuParamBlock<GpuVelocityRadialParams>());
     static_assert(IsValidGpuParamBlock<GpuVelocityConeParams>());
     static_assert(IsValidGpuParamBlock<GpuInheritVelocityParams>());
+    static_assert(IsValidGpuParamBlock<GpuVelocityTangentialParams>());
     static_assert(IsValidGpuParamBlock<GpuVectorForceParams>());
     static_assert(IsValidGpuParamBlock<GpuPointAttractorParams>());
     static_assert(IsValidGpuParamBlock<GpuVortexParams>());
     static_assert(IsValidGpuParamBlock<GpuCurlNoiseParams>());
+    static_assert(IsValidGpuParamBlock<GpuRadialSpringParams>());
     static_assert(IsValidGpuParamBlock<GpuSolveForcesParams>());
     static_assert(IsValidGpuParamBlock<GpuLutModifierParams>());
     static_assert(IsValidGpuParamBlock<GpuColorBySpeedParams>());
     static_assert(IsValidGpuParamBlock<GpuSubUvParams>());
+    static_assert(IsValidGpuParamBlock<GpuFlickerParams>());
     static_assert(IsValidGpuParamBlock<GpuKillBoxParams>());
     static_assert(IsValidGpuParamBlock<GpuKillSphereParams>());
     static_assert(IsValidGpuParamBlock<GpuPlanarCollisionParams>());
+    static_assert(IsValidGpuParamBlock<GpuSphereCollisionParams>());
 
     template <typename T>
     uint32_t AppendGpuParamBlock(std::vector<Vector4> &arena, const T &block)
@@ -272,6 +347,20 @@ namespace sky::particle {
         if (offset > arena.size() || count > arena.size() - offset)
             return false;
         std::memcpy(&out, arena.data() + offset, sizeof(T));
+        return true;
+    }
+
+    // Alignment-safe overload for byte-serialized render payloads (avoids over-aligned Vector4* casts).
+    template <typename T>
+    bool ReadGpuParamBlock(std::span<const std::byte> arenaBytes, uint32_t offsetVec4, T &out) noexcept
+    {
+        static_assert(IsValidGpuParamBlock<T>());
+        if (offsetVec4 > arenaBytes.size() / sizeof(Vector4))
+            return false;
+        const size_t byteOffset = static_cast<size_t>(offsetVec4) * sizeof(Vector4);
+        if (sizeof(T) > arenaBytes.size() - byteOffset)
+            return false;
+        std::memcpy(&out, arenaBytes.data() + byteOffset, sizeof(T));
         return true;
     }
 

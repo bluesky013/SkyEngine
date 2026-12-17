@@ -1,9 +1,9 @@
 #pragma once
 
+#include <core/math/Vector2.h>
 #include <particle/ParticleTypes.h>
 
 #include <cstdint>
-#include <type_traits>
 #include <variant>
 
 namespace sky::particle {
@@ -30,10 +30,12 @@ namespace sky::particle {
         SPAWN_SHAPE_CYLINDER,
         SPAWN_SHAPE_RING,
         SPAWN_SHAPE_LINE,
+        SPAWN_SHAPE_TORUS,
         INIT_VELOCITY_LINEAR,
         INIT_VELOCITY_RADIAL,
         INIT_VELOCITY_CONE,
         INHERIT_EMITTER_VELOCITY,
+        INIT_VELOCITY_TANGENTIAL,
 
         // Stage 4: SOLVER_UPDATE (CPU / GPU)
         FORCE_GRAVITY,
@@ -42,6 +44,7 @@ namespace sky::particle {
         FORCE_VORTEX,
         FORCE_CURL_NOISE,
         FORCE_ACCELERATION,
+        FORCE_RADIAL_SPRING,
         SOLVE_FORCES_AND_VELOCITY,
         MOD_SIZE_OVER_LIFE,
         MOD_COLOR_OVER_LIFE,
@@ -49,9 +52,11 @@ namespace sky::particle {
         MOD_VELOCITY_SCALE_OVER_LIFE,
         MOD_COLOR_BY_SPEED,
         MOD_SUB_UV,
+        MOD_FLICKER,
         CONSTRAINT_KILL_BOX,
         CONSTRAINT_KILL_SPHERE,
         CONSTRAINT_PLANAR_COLLISION,
+        CONSTRAINT_SPHERE_COLLISION,
 
         END
     };
@@ -154,15 +159,28 @@ namespace sky::particle {
     };
 
     struct SpawnShapeRingOp {
-        Vector3 offset{0.f, 0.f, 0.f};
-        Vector3 rotationEuler{0.f, 0.f, 0.f};
-        float   innerRadius   = 0.3f;
-        float   outerRadius   = 0.5f;
+        Vector3                  offset{0.f, 0.f, 0.f};
+        Vector3                  rotationEuler{0.f, 0.f, 0.f};
+        float                    innerRadius   = 0.3f;
+        float                    outerRadius   = 0.5f;
+        float                    arcAngleDeg   = 360.f;
+        float                    startAngleDeg = 0.f;
+        ParticleRingDistribution distribution  = ParticleRingDistribution::RANDOM;
+        FloatParam               radiusScale   = MakeFloatConst(1.f);
     };
 
     struct SpawnShapeLineOp {
         Vector3 start{0.f, 0.f, 0.f};
         Vector3 end{1.f, 0.f, 0.f};
+    };
+
+    struct SpawnShapeTorusOp {
+        Vector3 offset{0.f, 0.f, 0.f};
+        Vector3 rotationEuler{0.f, 0.f, 0.f};
+        float   majorRadius = 1.f;
+        float   minorRadius = 0.25f;
+        float   arcAngleDeg = 360.f;
+        bool    surfaceOnly = false;
     };
 
     struct InitVelocityLinearOp {
@@ -182,6 +200,14 @@ namespace sky::particle {
 
     struct InheritEmitterVelocityOp {
         float ratio = 0.5f;
+    };
+
+    struct InitVelocityTangentialOp {
+        Vector3    origin{0.f, 0.f, 0.f};
+        Vector3    axis{0.f, 1.f, 0.f};
+        FloatParam tangentialSpeed = MakeFloatConst(5.f);
+        FloatParam radialSpeed     = MakeFloatConst(0.f);
+        FloatParam axialSpeed      = MakeFloatConst(0.f);
     };
 
     // ---- Stage 4: Solver Update Ops ----
@@ -230,10 +256,22 @@ namespace sky::particle {
         ParticleSimSpace space        = ParticleSimSpace::LOCAL;
     };
 
+    struct RadialSpringForceOp {
+        Vector3          origin{0.f, 0.f, 0.f};
+        Vector3          axis{0.f, 1.f, 0.f};
+        FloatParam       targetRadius   = MakeFloatConst(2.f);
+        FloatParam       stiffness      = MakeFloatConst(25.f);
+        float            damping        = 3.f;
+        float            axialStiffness = 10.f;
+        bool             cylindrical    = true;
+        ParticleSimSpace space          = ParticleSimSpace::LOCAL;
+    };
+
     struct SolveForcesOp {
-        FloatParam linearDrag  = MakeFloatConst(0.f);
-        float      angularDrag = 0.f;
-        float      maxSpeed    = 0.f;
+        FloatParam linearDrag    = MakeFloatConst(0.f);
+        float      angularDrag   = 0.f;
+        float      maxSpeed      = 0.f;
+        float      quadraticDrag = 0.f;
     };
 
     struct SizeOverLifeOp {
@@ -270,6 +308,14 @@ namespace sky::particle {
         FloatCurve        frameCurve;
     };
 
+    struct FlickerOverLifeOp {
+        float frequency   = 12.f;
+        float amplitude   = 0.5f;
+        float phaseJitter = 1.f;
+        bool  affectAlpha = true;
+        bool  affectSize  = false;
+    };
+
     struct KillBoxConstraintOp {
         Vector3          min{-10.f, -10.f, -10.f};
         Vector3          max{10.f, 10.f, 10.f};
@@ -294,6 +340,17 @@ namespace sky::particle {
         ParticleSimSpace space          = ParticleSimSpace::WORLD;
     };
 
+    struct SphereCollisionConstraintOp {
+        Vector3          center{0.f, 0.f, 0.f};
+        float            radius         = 1.f;
+        float            bounce         = 0.5f;
+        float            friction       = 0.2f;
+        float            particleRadius = 0.f;
+        bool             inside         = false;
+        bool             killOnCollide  = false;
+        ParticleSimSpace space          = ParticleSimSpace::WORLD;
+    };
+
     using ParticleOpPayload = std::variant<
         EmitterLifecycleOp,
         EmitterWarmupOp,
@@ -311,16 +368,19 @@ namespace sky::particle {
         SpawnShapeCylinderOp,
         SpawnShapeRingOp,
         SpawnShapeLineOp,
+        SpawnShapeTorusOp,
         InitVelocityLinearOp,
         InitVelocityRadialOp,
         InitVelocityConeOp,
         InheritEmitterVelocityOp,
+        InitVelocityTangentialOp,
         GravityForceOp,
         WindForceOp,
         PointAttractorForceOp,
         VortexForceOp,
         CurlNoiseForceOp,
         AccelerationForceOp,
+        RadialSpringForceOp,
         SolveForcesOp,
         SizeOverLifeOp,
         ColorOverLifeOp,
@@ -328,9 +388,11 @@ namespace sky::particle {
         VelocityScaleOverLifeOp,
         ColorBySpeedOp,
         SubUvAnimationOp,
+        FlickerOverLifeOp,
         KillBoxConstraintOp,
         KillSphereConstraintOp,
-        PlanarCollisionConstraintOp>;
+        PlanarCollisionConstraintOp,
+        SphereCollisionConstraintOp>;
 
     static_assert(std::variant_size_v<ParticleOpPayload> == static_cast<size_t>(ParticleOpCode::END));
 
@@ -348,11 +410,11 @@ namespace sky::particle {
     constexpr ParticleStage GetOpStage(ParticleOpCode code) noexcept
     {
         const auto raw = static_cast<uint32_t>(code);
-        if (raw <= static_cast<uint32_t>(ParticleOpCode::EMITTER_BOUNDS))
+        if (raw < static_cast<uint32_t>(ParticleOpCode::SPAWN_RATE))
             return ParticleStage::EMITTER_INIT;
-        if (raw <= static_cast<uint32_t>(ParticleOpCode::EMITTER_RATE_SCALE))
+        if (raw < static_cast<uint32_t>(ParticleOpCode::INIT_ATTRIBUTES))
             return ParticleStage::EMITTER_UPDATE;
-        if (raw <= static_cast<uint32_t>(ParticleOpCode::INHERIT_EMITTER_VELOCITY))
+        if (raw < static_cast<uint32_t>(ParticleOpCode::FORCE_GRAVITY))
             return ParticleStage::PARTICLE_SPAWN;
         if (raw < static_cast<uint32_t>(ParticleOpCode::END))
             return ParticleStage::SOLVER_UPDATE;

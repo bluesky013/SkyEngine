@@ -255,6 +255,7 @@ namespace {
         obj.AddMember("particleSpawnCount", static_cast<uint64_t>(em.particleSpawn.size()), alloc);
         obj.AddMember("solverUpdateCount", static_cast<uint64_t>(em.solverUpdate.size()), alloc);
         obj.AddMember("rendererCount", static_cast<uint64_t>(em.renderers.size()), alloc);
+        obj.AddMember("subEmitterCount", static_cast<uint64_t>(em.subEmitters.size()), alloc);
         if (compiled) {
             obj.AddMember("programHash", compiled->hash, alloc);
             obj.AddMember("gpuOpCount", static_cast<uint64_t>(compiled->opStream.size()), alloc);
@@ -585,6 +586,35 @@ namespace {
         Any         newVal;
     };
 
+    class DirectSetTransformCommand final : public sky::editor::UndoCommand {
+    public:
+        DirectSetTransformCommand(const Uuid &inWorldId, const Uuid &inActorUuid, const Transform &inBefore, const Transform &inAfter)
+            : UndoCommand("Set Particle Actor Transform"), worldRuntimeId(inWorldId), actorUuid(inActorUuid), before(inBefore), after(inAfter)
+        {
+        }
+        void Do() override { (void)TryDo(); }
+        void Undo() override { (void)TryUndo(); }
+        bool TryDo() override { return Apply(after); }
+        bool TryUndo() override { return Apply(before); }
+
+    private:
+        bool Apply(const Transform &tr)
+        {
+            auto *world = ResolveBoundEditableWorld(worldRuntimeId);
+            auto *actor = world != nullptr ? world->GetActorByUuid(actorUuid) : nullptr;
+            auto *trans = actor != nullptr ? actor->GetComponent<TransformComponent>() : nullptr;
+            if (trans == nullptr)
+                return false;
+            trans->SetLocalTransform(tr);
+            return true;
+        }
+
+        Uuid      worldRuntimeId;
+        Uuid      actorUuid;
+        Transform before;
+        Transform after;
+    };
+
     McpStatus RunAndPush(sky::editor::UndoCommandPtr cmd, std::vector<sky::editor::UndoCommandPtr> &executed, std::string_view errMsg)
     {
         if (!cmd || !cmd->TryDo())
@@ -645,7 +675,7 @@ namespace {
 
     McpStatus ParseParticleComponentFieldOverrides(const JsonValue &args, std::vector<std::pair<std::string, Any>> &outFields)
     {
-        auto parseBool = [&](const char *key) -> McpStatus {
+        const auto parseBool = [&](const char *key) -> McpStatus {
             if (!args.HasMember(key))
                 return McpStatus::Success();
             if (!args[key].IsBool())
@@ -746,7 +776,7 @@ namespace {
             ctx.services.beforeSceneEdit();
 
         std::vector<sky::editor::UndoCommandPtr> executed;
-        auto                                     fail = [&](const McpStatus &st) -> McpStatus {
+        const auto                               fail = [&](const McpStatus &st) -> McpStatus {
             RollbackCommands(executed);
             return st;
         };
@@ -855,6 +885,23 @@ namespace {
             auto *actor = world->GetActorByUuid(outActorUuid);
             if (actor == nullptr)
                 return fail(McpStatus::Error(McpErrorCode::NOT_FOUND, "target actor not found"));
+            if (!opts.spawnActor && (opts.hasTranslation || opts.hasRotation || opts.hasScale)) {
+                auto *trans = actor->GetComponent<TransformComponent>();
+                if (trans == nullptr)
+                    return fail(McpStatus::Error(McpErrorCode::CONFLICT_STATE, "target actor lacks TransformComponent"));
+                const Transform before = trans->GetLocalTransform();
+                Transform       after  = before;
+                if (opts.hasTranslation)
+                    after.translation = opts.translation;
+                if (opts.hasRotation)
+                    after.rotation.FromEulerYZX(opts.rotationEuler);
+                if (opts.hasScale)
+                    after.scale = opts.scale;
+                if (const auto st = RunAndPush(std::make_unique<DirectSetTransformCommand>(world->GetRuntimeId(), outActorUuid, before, after),
+                                               executed, "failed to set actor transform");
+                    !st)
+                    return fail(st);
+            }
             if (!actor->HasComponent(compId)) {
                 if (const auto st = RunAndPush(std::make_unique<DirectAttachComponentCommand>(world->GetRuntimeId(), outActorUuid, compId),
                                                executed, "failed to attach ParticleComponent");
@@ -928,26 +975,49 @@ namespace {
     {
         if (!entry.IsObject())
             return McpStatus::Error(McpErrorCode::INVALID_REQUEST, "emitter entry must be a JSON object");
-        if (entry.HasMember("preset") && entry["preset"].IsString()) {
+        if (entry.HasMember("preset")) {
+            if (!entry["preset"].IsString())
+                return McpStatus::Error(McpErrorCode::INVALID_REQUEST, "'preset' must be a string");
             ParticlePresetKind preset = ParticlePresetKind::SPARKS;
             if (!ParticleStringToEnum(entry["preset"].GetString(), preset))
                 return McpStatus::Error(McpErrorCode::INVALID_REQUEST, std::string("unknown preset: ") + entry["preset"].GetString());
             Name emName;
-            if (entry.HasMember("name") && entry["name"].IsString() && entry["name"].GetStringLength() > 0)
+            if (entry.HasMember("name")) {
+                if (!entry["name"].IsString() || entry["name"].GetStringLength() == 0)
+                    return McpStatus::Error(McpErrorCode::INVALID_REQUEST, "'name' must be a non-empty string");
                 emName = Name(entry["name"].GetString());
+            }
             outEmitter = MakeParticleEmitterPreset(preset, emName);
-            if (entry.HasMember("simTarget") && entry["simTarget"].IsString()) {
-                if (!ParticleStringToEnum(entry["simTarget"].GetString(), outEmitter.simTarget))
+            if (entry.HasMember("simTarget")) {
+                if (!entry["simTarget"].IsString() || !ParticleStringToEnum(entry["simTarget"].GetString(), outEmitter.simTarget))
                     return McpStatus::Error(McpErrorCode::INVALID_REQUEST, "invalid 'simTarget'");
             }
-            if (entry.HasMember("simSpace") && entry["simSpace"].IsString()) {
-                if (!ParticleStringToEnum(entry["simSpace"].GetString(), outEmitter.simSpace))
+            if (entry.HasMember("simSpace")) {
+                if (!entry["simSpace"].IsString() || !ParticleStringToEnum(entry["simSpace"].GetString(), outEmitter.simSpace))
                     return McpStatus::Error(McpErrorCode::INVALID_REQUEST, "invalid 'simSpace'");
             }
-            if (entry.HasMember("capacity") && entry["capacity"].IsUint())
+            if (entry.HasMember("capacity")) {
+                if (!entry["capacity"].IsUint())
+                    return McpStatus::Error(McpErrorCode::INVALID_REQUEST, "'capacity' must be an unsigned integer");
                 outEmitter.capacity = entry["capacity"].GetUint();
-            if (entry.HasMember("enabled") && entry["enabled"].IsBool())
+            }
+            if (entry.HasMember("enabled")) {
+                if (!entry["enabled"].IsBool())
+                    return McpStatus::Error(McpErrorCode::INVALID_REQUEST, "'enabled' must be a boolean");
                 outEmitter.enabled = entry["enabled"].GetBool();
+            }
+            if (entry.HasMember("subEmitters")) {
+                if (!entry["subEmitters"].IsArray())
+                    return McpStatus::Error(McpErrorCode::INVALID_REQUEST, "'subEmitters' must be an array");
+                std::string err;
+                outEmitter.subEmitters.clear();
+                for (const auto &rVal : entry["subEmitters"].GetArray()) {
+                    ParticleSubEmitterRule rule;
+                    if (!ReadReflectedJson(ToJson(rVal), rule, err))
+                        return McpStatus::Error(McpErrorCode::INVALID_REQUEST, "invalid subEmitter rule: " + err);
+                    outEmitter.subEmitters.push_back(std::move(rule));
+                }
+            }
             return McpStatus::Success();
         }
         std::string err;
@@ -961,7 +1031,7 @@ namespace {
         if (!actions.IsArray())
             return McpStatus::Error(McpErrorCode::INVALID_REQUEST, "stage 'ops' must be an array");
 
-        auto findOpIndex = [&](const std::vector<ParticleStageOpNode> &vec, const JsonValue &act) -> int {
+        const auto findOpIndex = [&](const std::vector<ParticleStageOpNode> &vec, const JsonValue &act) -> int {
             if (act.HasMember("index") && act["index"].IsInt())
                 return act["index"].GetInt();
             if (act.HasMember("name") && act["name"].IsString()) {
@@ -974,7 +1044,7 @@ namespace {
             return -1;
         };
 
-        auto findRendererIndex = [&](const std::vector<ParticleRendererNode> &vec, const JsonValue &act) -> int {
+        const auto findRendererIndex = [&](const std::vector<ParticleRendererNode> &vec, const JsonValue &act) -> int {
             if (act.HasMember("index") && act["index"].IsInt())
                 return act["index"].GetInt();
             if (act.HasMember("name") && act["name"].IsString()) {
@@ -1248,7 +1318,7 @@ namespace {
                 doc.AddMember("schemaVersion", 1u, alloc);
 
                 const McpSchemaOptions opts{};
-                auto addTypeSchema = [&](JsonValue &parent, const char *key, const TypeNode *node) {
+                const auto addTypeSchema = [&](JsonValue &parent, const char *key, const TypeNode *node) {
                     if (!node)
                         return;
                     std::string sJson;
@@ -1264,6 +1334,7 @@ namespace {
                 addTypeSchema(doc, "particleAttributes", GetTypeNode(TypeInfo<ParticleState>::RegisteredId()));
                 addTypeSchema(doc, "systemSettings", GetTypeNode(TypeInfo<ParticleSystemSettings>::RegisteredId()));
                 addTypeSchema(doc, "userParameter", GetTypeNode(TypeInfo<ParticleUserParamDesc>::RegisteredId()));
+                addTypeSchema(doc, "subEmitterRule", GetTypeNode(TypeInfo<ParticleSubEmitterRule>::RegisteredId()));
                 if (const auto *compNode = SerializationContext::Get()->FindType("ParticleComponentData"))
                     addTypeSchema(doc, "component", compNode);
 
@@ -1332,6 +1403,7 @@ namespace {
                 limits.AddMember("maxOpsPerStage", MAX_PARTICLE_OPS_PER_STAGE, alloc);
                 limits.AddMember("maxOpsPerEmitter", MAX_PARTICLE_OPS_PER_EMITTER, alloc);
                 limits.AddMember("maxRenderers", MAX_PARTICLE_RENDERERS, alloc);
+                limits.AddMember("maxSubEmitters", MAX_PARTICLE_SUB_EMITTERS, alloc);
                 limits.AddMember("maxUserParameters", MAX_PARTICLE_USER_PARAMETERS, alloc);
                 limits.AddMember("interactiveTotalCapacity", kMaxInteractiveTotalCapacity, alloc);
                 doc.AddMember("limits", limits, alloc);
@@ -1668,7 +1740,7 @@ namespace {
             McpToolDesc desc;
             desc.name = "particle_system_edit";
             desc.description =
-                "Edit a multi-emitter .particle system: patch settings, upsert/remove userParameters, and apply atomic emitterOps (add/duplicate/remove/rename/reorder/set_state).";
+                "Edit a multi-emitter .particle system: patch settings, upsert/remove userParameters, and apply atomic emitterOps (add/duplicate/remove/rename/reorder/set_state including enabled/capacity/simTarget/simSpace/subEmitters).";
             desc.inputSchemaJson =
                 R"({"type":"object","properties":{"assetUuid":{"type":"string"},"path":{"type":"string"},"settings":{"type":"object"},"userParameters":{"type":"object","properties":{"upsert":{"type":"array"},"remove":{"type":"array","items":{"type":"string"}}}},"emitterOps":{"type":"array"},"cook":{"type":"boolean","default":true}}})";
             desc.requiredTier   = McpPermissionTier::EDITOR_SAFE;
@@ -1714,17 +1786,32 @@ namespace {
                     }
                 }
 
-                if (args.HasMember("userParameters") && args["userParameters"].IsObject()) {
+                if (args.HasMember("userParameters")) {
+                    if (!args["userParameters"].IsObject()) {
+                        done(McpToolResult::FromError(McpStatus::Error(McpErrorCode::INVALID_REQUEST, "'userParameters' must be an object")));
+                        return;
+                    }
                     const auto &ups = args["userParameters"];
-                    if (ups.HasMember("remove") && ups["remove"].IsArray()) {
+                    if (ups.HasMember("remove")) {
+                        if (!ups["remove"].IsArray()) {
+                            done(McpToolResult::FromError(McpStatus::Error(McpErrorCode::INVALID_REQUEST, "'userParameters.remove' must be an array")));
+                            return;
+                        }
                         for (const auto &n : ups["remove"].GetArray()) {
-                            if (!n.IsString())
-                                continue;
+                            if (!n.IsString()) {
+                                done(McpToolResult::FromError(
+                                    McpStatus::Error(McpErrorCode::INVALID_REQUEST, "'userParameters.remove' entries must be strings")));
+                                return;
+                            }
                             const std::string_view target(n.GetString(), n.GetStringLength());
                             std::erase_if(sys.userParameters, [&](const ParticleUserParamDesc &p) { return p.name.GetStr() == target; });
                         }
                     }
-                    if (ups.HasMember("upsert") && ups["upsert"].IsArray()) {
+                    if (ups.HasMember("upsert")) {
+                        if (!ups["upsert"].IsArray()) {
+                            done(McpToolResult::FromError(McpStatus::Error(McpErrorCode::INVALID_REQUEST, "'userParameters.upsert' must be an array")));
+                            return;
+                        }
                         for (const auto &entry : ups["upsert"].GetArray()) {
                             ParticleUserParamDesc d;
                             if (!ReadReflectedJson(ToJson(entry), d, err)) {
@@ -1752,7 +1839,7 @@ namespace {
                             return;
                         }
                         const std::string_view kind(opVal["op"].GetString(), opVal["op"].GetStringLength());
-                        auto                   findEm = [&](std::string_view target) {
+                        const auto             findEm = [&](std::string_view target) {
                             return std::find_if(sys.emitters.begin(), sys.emitters.end(),
                                                 [&](const ParticleEmitterDesc &e) { return e.name.GetStr() == target; });
                         };
@@ -1844,21 +1931,48 @@ namespace {
                                 done(McpToolResult::FromError(McpStatus::Error(McpErrorCode::NOT_FOUND, "emitter not found")));
                                 return;
                             }
-                            if (opVal.HasMember("enabled") && opVal["enabled"].IsBool())
+                            if (opVal.HasMember("enabled")) {
+                                if (!opVal["enabled"].IsBool()) {
+                                    done(McpToolResult::FromError(McpStatus::Error(McpErrorCode::INVALID_REQUEST, "'enabled' must be a boolean")));
+                                    return;
+                                }
                                 it->enabled = opVal["enabled"].GetBool();
-                            if (opVal.HasMember("capacity") && opVal["capacity"].IsUint())
+                            }
+                            if (opVal.HasMember("capacity")) {
+                                if (!opVal["capacity"].IsUint()) {
+                                    done(McpToolResult::FromError(
+                                        McpStatus::Error(McpErrorCode::INVALID_REQUEST, "'capacity' must be an unsigned integer")));
+                                    return;
+                                }
                                 it->capacity = opVal["capacity"].GetUint();
-                            if (opVal.HasMember("simTarget") && opVal["simTarget"].IsString()) {
-                                if (!ParticleStringToEnum(opVal["simTarget"].GetString(), it->simTarget)) {
+                            }
+                            if (opVal.HasMember("simTarget")) {
+                                if (!opVal["simTarget"].IsString() || !ParticleStringToEnum(opVal["simTarget"].GetString(), it->simTarget)) {
                                     done(McpToolResult::FromError(McpStatus::Error(McpErrorCode::INVALID_REQUEST, "invalid 'simTarget'")));
                                     return;
                                 }
                             }
-                            if (opVal.HasMember("simSpace") && opVal["simSpace"].IsString()) {
-                                if (!ParticleStringToEnum(opVal["simSpace"].GetString(), it->simSpace)) {
+                            if (opVal.HasMember("simSpace")) {
+                                if (!opVal["simSpace"].IsString() || !ParticleStringToEnum(opVal["simSpace"].GetString(), it->simSpace)) {
                                     done(McpToolResult::FromError(McpStatus::Error(McpErrorCode::INVALID_REQUEST, "invalid 'simSpace'")));
                                     return;
                                 }
+                            }
+                            if (opVal.HasMember("subEmitters")) {
+                                if (!opVal["subEmitters"].IsArray()) {
+                                    done(McpToolResult::FromError(McpStatus::Error(McpErrorCode::INVALID_REQUEST, "'subEmitters' must be an array")));
+                                    return;
+                                }
+                                std::vector<ParticleSubEmitterRule> rules;
+                                for (const auto &rVal : opVal["subEmitters"].GetArray()) {
+                                    ParticleSubEmitterRule rule;
+                                    if (!ReadReflectedJson(ToJson(rVal), rule, err)) {
+                                        done(McpToolResult::FromError(McpStatus::Error(McpErrorCode::INVALID_REQUEST, err)));
+                                        return;
+                                    }
+                                    rules.push_back(std::move(rule));
+                                }
+                                it->subEmitters = std::move(rules);
                             }
                         } else {
                             done(McpToolResult::FromError(
@@ -2025,12 +2139,21 @@ namespace {
                     done(McpToolResult::FromError(pSt));
                     return;
                 }
-                if (args.HasMember("actorUuid") && args["actorUuid"].IsString() && args["actorUuid"].GetStringLength() > 0) {
+                if (args.HasMember("actorUuid")) {
+                    if (!args["actorUuid"].IsString() || args["actorUuid"].GetStringLength() == 0) {
+                        done(McpToolResult::FromError(McpStatus::Error(McpErrorCode::INVALID_REQUEST, "invalid 'actorUuid'")));
+                        return;
+                    }
                     opts.attachToActorUuid = Uuid::CreateFromString(args["actorUuid"].GetString());
                     if (!static_cast<bool>(opts.attachToActorUuid)) {
                         done(McpToolResult::FromError(McpStatus::Error(McpErrorCode::INVALID_REQUEST, "invalid 'actorUuid'")));
                         return;
                     }
+                }
+                if (opts.spawnActor && static_cast<bool>(opts.attachToActorUuid)) {
+                    done(McpToolResult::FromError(
+                        McpStatus::Error(McpErrorCode::INVALID_REQUEST, "cannot set both 'spawnActor': true and 'actorUuid'")));
+                    return;
                 }
                 if (!opts.spawnActor && !static_cast<bool>(opts.attachToActorUuid)) {
                     done(McpToolResult::FromError(

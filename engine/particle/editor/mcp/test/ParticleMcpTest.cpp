@@ -23,8 +23,6 @@
 #include <particle/assets/ParticleEffectAsset.h>
 #include <particle/assets/ParticleReflectJson.h>
 #include <particle/builder/ParticleEffectBuilder.h>
-#include <string_view>
-#include <unordered_map>
 #include <particle/editor/ParticleMcpProvider.h>
 #include <particle/world/ParticleComponent.h>
 #include <particle/world/ParticleSystem.h>
@@ -34,6 +32,8 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 using namespace sky;
@@ -175,9 +175,10 @@ TEST_F(ParticleMcpFixture, SchemaResourceIsGeneratedFromReflectionWithAllFiveSta
     const auto &stages = doc["stages"];
     EXPECT_EQ(stages["emitterInit"].Size(), 4u);
     EXPECT_EQ(stages["emitterUpdate"].Size(), 4u);
-    EXPECT_EQ(stages["particleSpawn"].Size(), 12u);
-    EXPECT_EQ(stages["solverUpdate"].Size(), 16u);
-    EXPECT_EQ(stages["renderers"].Size(), 2u);
+    EXPECT_EQ(stages["particleSpawn"].Size(), 14u);
+    EXPECT_EQ(stages["solverUpdate"].Size(), 19u);
+    EXPECT_EQ(stages["renderers"].Size(), 3u);
+    EXPECT_TRUE(doc.HasMember("subEmitterRule"));
     for (const char *stageKey : {"emitterInit", "emitterUpdate", "particleSpawn", "solverUpdate"}) {
         for (const auto &op : stages[stageKey].GetArray()) {
             ASSERT_TRUE(op.HasMember("opCode") && op["opCode"].IsString());
@@ -275,12 +276,20 @@ TEST_F(ParticleMcpFixture, MultiEmitterCreateInspectSystemEditStageEditAndInstan
     ASSERT_TRUE(ParseJson(inspectRes.contentJson, inspected));
     EXPECT_GE(inspected["summary"]["dynamicFloat4Count"].GetUint(), 1u);
 
-    // 6. Edit scene actor instance via particle_instance_edit (rateScale + budget + cameraOffset + userParamOverrides) with Undo.
+    // 6. Edit scene actor instance via particle_instance_edit (rateScale + budget + cameraOffset + translation + userParamOverrides) with Undo.
+    const auto badConflictRes = CallToolSync("particle_instance_edit", R"({"spawnActor": true, "actorUuid": ")" + actorUuid + R"("})");
+    EXPECT_FALSE(badConflictRes.status);
+
+    const auto badTypeRes = CallToolSync("particle_system_edit", R"({"assetUuid": ")" + assetUuid +
+                                                                     R"(", "emitterOps": [{"op":"set_state","name":"embers","capacity":"bad"}]})");
+    EXPECT_FALSE(badTypeRes.status);
+
     const auto instEditRes = CallToolSync("particle_instance_edit", R"({
         "actorUuid": ")" + actorUuid + R"(",
         "rateScale": 2.0,
         "budget": 64,
         "cameraOffset": [0.0, 8.0, 0.0],
+        "translation": [4.0, 5.0, 6.0],
         "userParamOverrides": [
             {"name": "wind", "type": "VEC3", "vec3Value": [3.0, 0.0, 0.0]}
         ]
@@ -290,6 +299,11 @@ TEST_F(ParticleMcpFixture, MultiEmitterCreateInspectSystemEditStageEditAndInstan
     ASSERT_NE(actor, nullptr);
     auto *pc = actor->GetComponent<ParticleComponent>();
     ASSERT_NE(pc, nullptr);
+    auto *tc = actor->GetComponent<TransformComponent>();
+    ASSERT_NE(tc, nullptr);
+    EXPECT_FLOAT_EQ(tc->GetLocalTransform().translation.x, 4.f);
+    EXPECT_FLOAT_EQ(tc->GetLocalTransform().translation.y, 5.f);
+    EXPECT_FLOAT_EQ(tc->GetLocalTransform().translation.z, 6.f);
     EXPECT_FLOAT_EQ(pc->GetRateScale(), 2.f);
     EXPECT_EQ(pc->GetBudget(), 64u);
     EXPECT_FLOAT_EQ(pc->GetCameraOffset().y, 8.f);
@@ -305,11 +319,12 @@ TEST_F(ParticleMcpFixture, MultiEmitterCreateInspectSystemEditStageEditAndInstan
     ASSERT_TRUE(ParseJson(rtRes.content, rtDoc));
     EXPECT_EQ(rtDoc["instanceCount"].GetUint(), 1u);
 
-    // Undo instance edit restores previous values.
+    // Undo instance edit restores previous values including transform.
     ASSERT_TRUE(EditorCore::GetCommandService().Undo());
     EXPECT_FLOAT_EQ(pc->GetRateScale(), 1.f);
     EXPECT_EQ(pc->GetBudget(), 0u);
     EXPECT_FLOAT_EQ(pc->GetCameraOffset().y, 10.f);
+    EXPECT_FLOAT_EQ(tc->GetLocalTransform().translation.x, 1.f);
 }
 
 TEST_F(ParticleMcpFixture, ProceduralTextureToolGeneratesValidPng)

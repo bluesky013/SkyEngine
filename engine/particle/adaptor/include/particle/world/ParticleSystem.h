@@ -7,7 +7,6 @@
 #include <particle/ParticleKernels.h>
 #include <particle/ParticlePool.h>
 #include <particle/ParticleRenderTypes.h>
-#include <particle/ParticleView.h>
 #include <particle/world/ParticleComponent.h>
 #include <particle/world/ParticleWorldConfig.h>
 
@@ -59,7 +58,13 @@ namespace sky::particle {
             EmitterRuntimeState                           state;
             CpuParticlePool                               pool;
             EmitterStepOutput                             lastStep;
-            float                                         lastCpuSimMs = 0.f;
+            std::vector<GpuParticleEvent>                 emittedEvents;
+            std::vector<GpuSubEmitterLink>                incomingSubEmitters;
+            uint32_t                                      lastEffectiveBudget    = 0u;
+            bool                                          lastBudgetStarved      = false;
+            float                                         lastCpuSimMs           = 0.f;
+            float                                         gpuMaxParticleLifetime = 1.f;
+            float                                         gpuDrainRemaining      = 0.f;
         };
         struct Instance {
             Uuid                                        actorUuid;
@@ -73,6 +78,7 @@ namespace sky::particle {
             std::vector<ParticleUserParamDesc>          userParamDefs;
             std::vector<ParticleUserParamValue>         resolvedUserParams;
             std::vector<EmitterSlot>                    emitters;
+            std::vector<uint32_t>                       emitterOrder; // Topological parent-before-child order for sub-emitters.
             Uuid                                        productInstance;
             uint64_t                                    previewRevision = 0u;
             Matrix4                                     transform       = Matrix4::Identity();
@@ -95,8 +101,9 @@ namespace sky::particle {
 
         World                                                  *world = nullptr;
         ParticleWorldConfig                                     config;
-        bool                                                    running      = false;
-        bool                                                    sinkAttached = false;
+        bool                                                    running              = false;
+        bool                                                    sinkAttached         = false;
+        bool                                                    lastGpuCapsSupported = false;
         Uuid                                                    publishedWorld;
         uint64_t                                                revision    = 0u;
         uint64_t                                                assetSerial = 0u;

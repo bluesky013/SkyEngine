@@ -53,8 +53,10 @@ namespace sky::particle {
                     deps.push_back(id);
             };
             for (const auto &emitter : compiled.system.emitters) {
-                for (const auto &renderer : emitter.renderers)
+                for (const auto &renderer : emitter.renderers) {
                     addDep(renderer.texture);
+                    addDep(renderer.mesh);
+                }
             }
             for (const auto &dep : deps)
                 AddAssetDependency(asset, request, dep);

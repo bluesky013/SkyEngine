@@ -3,6 +3,7 @@
 #include <framework/asset/AssetManager.h>
 #include <framework/interface/Interface.h>
 #include <framework/world/TransformComponent.h>
+#include <particle/ParticleOps.h>
 #include <particle/ParticleTypes.h>
 #include <particle/ParticleView.h>
 #include <particle/assets/ParticlePreviewEffectRegistry.h>
@@ -48,16 +49,74 @@ namespace sky::particle {
             return {};
         }
 
-        bool RequiresCpuTrajectory(const CompiledEmitterProgram &prog) noexcept
+        std::vector<uint32_t> BuildTopologicalOrder(const std::vector<CompiledEmitterProgram> &emitters)
         {
-            return std::any_of(prog.renderers.begin(), prog.renderers.end(),
-                               [](const CompiledRenderer &r) { return r.type == ParticleRendererType::RIBBON; });
+            const uint32_t        n = static_cast<uint32_t>(emitters.size());
+            std::vector<uint32_t> indegree(n, 0u);
+            for (const auto &e : emitters) {
+                for (const auto &s : e.subEmitters) {
+                    if (s.targetEmitterIndex < n)
+                        ++indegree[s.targetEmitterIndex];
+                }
+            }
+            std::vector<uint32_t> order;
+            order.reserve(n);
+            std::vector<uint8_t> emitted(n, 0u);
+            for (uint32_t iter = 0u; iter < n; ++iter) {
+                bool progressed = false;
+                for (uint32_t i = 0u; i < n; ++i) {
+                    if (!emitted[i] && indegree[i] == 0u) {
+                        emitted[i] = 1u;
+                        order.push_back(i);
+                        for (const auto &s : emitters[i].subEmitters) {
+                            if (s.targetEmitterIndex < n && indegree[s.targetEmitterIndex] > 0u)
+                                --indegree[s.targetEmitterIndex];
+                        }
+                        progressed = true;
+                        break;
+                    }
+                }
+                if (!progressed)
+                    break;
+            }
+            for (uint32_t i = 0u; i < n; ++i) {
+                if (!emitted[i])
+                    order.push_back(i);
+            }
+            return order;
         }
 
         void TrimPoolExcess(CpuParticlePool &pool, uint32_t maxAlive)
         {
             while (pool.aliveCount > maxAlive && !pool.alive.empty())
                 pool.KillAliveIndex(pool.alive.size() - 1u);
+        }
+
+        float ComputeEmitterMaxLifetime(const CompiledEmitterProgram &program, std::span<const Vector4> dynamicArena = {}) noexcept
+        {
+            float maxLife = 0.f;
+            bool  found   = false;
+            if (program.spawnOpOffset > program.opStream.size())
+                return 1.f;
+            const size_t opCount = std::min<size_t>(program.spawnOpCount, program.opStream.size() - program.spawnOpOffset);
+            const auto   arena   = std::span<const Vector4>{program.paramArena};
+            for (size_t i = 0u; i < opCount; ++i) {
+                const auto &op = program.opStream[program.spawnOpOffset + i];
+                if (op.opCode != static_cast<uint32_t>(ParticleOpCode::INIT_ATTRIBUTES))
+                    continue;
+                GpuInitAttributesParams cfg;
+                if (!ReadGpuParamBlock(arena, op.paramOffset, cfg))
+                    continue;
+                float          life    = std::max(cfg.lifetimeSizeRange.x, cfg.lifetimeSizeRange.y);
+                const uint32_t dynMask = (op.flags >> GPU_OP_DYN_MASK_SHIFT) & 0xfu;
+                if ((dynMask & 1u) != 0u && op.dynamicSlot != INVALID_PARTICLE_SLOT && op.dynamicSlot < dynamicArena.size())
+                    life = std::max(life, dynamicArena[op.dynamicSlot].x);
+                if (std::isfinite(life) && life > 0.f) {
+                    maxLife = std::max(maxLife, life);
+                    found   = true;
+                }
+            }
+            return found ? std::clamp(maxLife, 0.05f, 60.f) : 1.f;
         }
     } // namespace
 
@@ -192,7 +251,8 @@ namespace sky::particle {
 
     void ParticleSystem::Simulate(std::span<const ParticleViewInfo> views, float time)
     {
-        uint32_t remaining = config.maxParticles;
+        uint32_t remainingCpu = config.maxParticles;
+        uint32_t remainingGpu = config.maxGpuParticles;
 
         for (const auto &id : activeInstances) {
             auto &instance     = instances.at(id);
@@ -221,19 +281,35 @@ namespace sky::particle {
 
             const Matrix4 invTransform = instance.transform.Inverse();
             const Matrix4 worldToEm    = IsFiniteMatrix(invTransform) ? invTransform : Matrix4::Identity();
-            uint32_t      allowed      = instance.config.budget ? std::min(remaining, instance.config.budget) : remaining;
+            uint32_t      allowedCpu   = instance.config.budget ? std::min(remainingCpu, instance.config.budget) : remainingCpu;
+            uint32_t      allowedGpu   = instance.config.budget ? std::min(remainingGpu, instance.config.budget) : remainingGpu;
 
-            for (auto &emitter : instance.emitters) {
+            for (auto &em : instance.emitters) {
+                em.emittedEvents.clear();
+                em.incomingSubEmitters.clear();
+            }
+
+            for (const uint32_t emIdx : instance.emitterOrder) {
+                if (emIdx >= instance.emitters.size())
+                    continue;
+                auto &emitter = instance.emitters[emIdx];
                 if (!emitter.program)
                     continue;
                 if (!emitter.program->enabled) {
-                    emitter.lastStep     = {};
-                    emitter.lastCpuSimMs = 0.f;
+                    emitter.lastStep            = {};
+                    emitter.lastCpuSimMs        = 0.f;
+                    emitter.lastEffectiveBudget = 0u;
+                    emitter.lastBudgetStarved   = false;
                     if (emitter.actualSimTarget == ParticleSimTarget::CPU && emitter.pool.aliveCount > 0u)
                         emitter.pool.Reset();
                     continue;
                 }
 
+                const uint32_t    emBudget = (emitter.actualSimTarget == ParticleSimTarget::CPU) ? allowedCpu : allowedGpu;
+                const uint32_t    cpuHeadroom =
+                    (emitter.actualSimTarget == ParticleSimTarget::CPU)
+                        ? (allowedCpu > emitter.pool.aliveCount ? (allowedCpu - emitter.pool.aliveCount) : 0u)
+                        : allowedGpu;
                 EmitterFrameInput frameIn;
                 frameIn.deltaSeconds       = (!instance.culled && instance.config.autoplay) ? time : 0.f;
                 frameIn.emitterToWorld     = instance.transform;
@@ -242,28 +318,124 @@ namespace sky::particle {
                 frameIn.lodRateScale       = instance.rateScale;
                 frameIn.allowSpawn         = !instance.culled && instance.config.autoplay;
                 frameIn.culled             = instance.culled;
-                frameIn.maxSpawnBudget     = allowed;
+                frameIn.maxSpawnBudget     = cpuHeadroom;
                 frameIn.resolvedUserParams = instance.resolvedUserParams;
 
+                emitter.lastEffectiveBudget = emBudget;
+                emitter.lastBudgetStarved   = (emBudget == 0u && frameIn.allowSpawn);
+
                 if (emitter.actualSimTarget == ParticleSimTarget::CPU) {
-                    const auto t0 = std::chrono::steady_clock::now();
+                    const auto t0          = std::chrono::steady_clock::now();
+                    const bool hasIncoming = !emitter.incomingSubEmitters.empty();
+                    if (hasIncoming && frameIn.deltaSeconds > 0.f && emitter.state.lifecycleState == ParticleEmitterLifecycleState::COMPLETE)
+                        emitter.state.lifecycleState = ParticleEmitterLifecycleState::COMPLETING;
+
                     ParticleKernels::ExecuteEmitterUpdate(*emitter.program, frameIn, emitter.pool.aliveCount, emitter.state, emitter.lastStep);
-                    if (emitter.lastStep.shouldSimulate) {
-                        ParticleKernels::ExecuteParticleSpawn(*emitter.program, emitter.lastStep.header, emitter.lastStep.dynamicArena, emitter.pool);
-                        ParticleKernels::ExecuteSolverUpdate(*emitter.program, emitter.lastStep.header, emitter.lastStep.dynamicArena, emitter.pool);
+                    if (emitter.lastStep.shouldSimulate || hasIncoming) {
+                        std::vector<GpuParticleEvent> *evOut = emitter.program->eventTriggerMask != 0u ? &emitter.emittedEvents : nullptr;
+                        if (emitter.lastStep.shouldSimulate) {
+                            ParticleKernels::ExecuteParticleSpawn(*emitter.program, emitter.lastStep.header, emitter.lastStep.dynamicArena,
+                                                                  emitter.pool, evOut);
+                        }
+                        for (const auto &link : emitter.incomingSubEmitters) {
+                            const uint32_t subHeadroom = allowedCpu > emitter.pool.aliveCount ? (allowedCpu - emitter.pool.aliveCount) : 0u;
+                            if (subHeadroom == 0u)
+                                break;
+                            if (!link.cpuEvents.empty()) {
+                                ParticleKernels::ExecuteParticleSpawnFromEvents(*emitter.program, emitter.lastStep.header,
+                                                                                emitter.lastStep.dynamicArena, link.rule, link.cpuEvents,
+                                                                                emitter.pool, evOut, subHeadroom);
+                            }
+                        }
+                        if (emitter.lastStep.shouldSimulate) {
+                            ParticleKernels::ExecuteSolverUpdate(*emitter.program, emitter.lastStep.header, emitter.lastStep.dynamicArena,
+                                                                 emitter.pool, evOut);
+                        }
                     }
-                    TrimPoolExcess(emitter.pool, allowed);
+                    TrimPoolExcess(emitter.pool, allowedCpu);
                     const auto t1        = std::chrono::steady_clock::now();
                     emitter.lastCpuSimMs = std::chrono::duration<float, std::milli>(t1 - t0).count();
                     const uint32_t alive = emitter.pool.aliveCount;
-                    allowed -= std::min(allowed, alive);
-                    remaining -= std::min(remaining, alive);
+                    allowedCpu -= std::min(allowedCpu, alive);
+                    remainingCpu -= std::min(remainingCpu, alive);
+
+                    // Fan out filtered CPU parent events to downstream sub-emitters (CPU or GPU).
+                    if (!emitter.emittedEvents.empty()) {
+                        for (uint32_t rIdx = 0u; rIdx < emitter.program->subEmitters.size(); ++rIdx) {
+                            const auto &rule = emitter.program->subEmitters[rIdx];
+                            if (rule.targetEmitterIndex >= instance.emitters.size())
+                                continue;
+                            const uint32_t wantTrigger = static_cast<uint32_t>(rule.trigger);
+                            std::vector<GpuParticleEvent> filtered;
+                            for (const auto &evt : emitter.emittedEvents) {
+                                if (evt.trigger == wantTrigger)
+                                    filtered.push_back(evt);
+                            }
+                            if (filtered.empty())
+                                continue;
+                            GpuSubEmitterLink link;
+                            link.rule.eventCount    = static_cast<uint32_t>(filtered.size());
+                            link.rule.spawnPerEvent = rule.spawnCount;
+                            link.rule.triggerFilter = wantTrigger;
+                            link.rule.inheritColor  = rule.inheritColor ? 1u : 0u;
+                            link.rule.probability   = rule.probability;
+                            link.rule.inheritVel    = rule.inheritVelocity;
+                            link.rule.inheritSize   = rule.inheritSizeScale;
+                            link.rule.ruleSeed      = PcgCombine(emitter.lastStep.header.frameSeed, emIdx, rIdx);
+                            link.cpuEvents          = std::move(filtered);
+                            instance.emitters[rule.targetEmitterIndex].incomingSubEmitters.push_back(std::move(link));
+                        }
+                    }
                 } else {
-                    emitter.lastCpuSimMs = 0.f;
-                    ParticleKernels::ExecuteEmitterUpdate(*emitter.program, frameIn, 0u, emitter.state, emitter.lastStep);
-                    const uint32_t reserved = std::min(allowed, emitter.program->capacity);
-                    allowed -= reserved;
-                    remaining -= reserved;
+                    emitter.lastCpuSimMs   = 0.f;
+                    const bool hasIncoming = !emitter.incomingSubEmitters.empty();
+                    if (hasIncoming && frameIn.deltaSeconds > 0.f && emitter.state.lifecycleState == ParticleEmitterLifecycleState::COMPLETE)
+                        emitter.state.lifecycleState = ParticleEmitterLifecycleState::COMPLETING;
+
+                    const uint32_t gpuAliveProxy = (emitter.gpuDrainRemaining > 0.f) ? 1u : 0u;
+                    ParticleKernels::ExecuteEmitterUpdate(*emitter.program, frameIn, gpuAliveProxy, emitter.state, emitter.lastStep);
+
+                    const float maxLifeThisFrame =
+                        std::max(emitter.gpuMaxParticleLifetime, ComputeEmitterMaxLifetime(*emitter.program, emitter.lastStep.dynamicArena));
+                    if (emitter.lastStep.header.spawnCount > 0u || hasIncoming || emitter.lastStep.warmupSubsteps > 0u) {
+                        emitter.gpuDrainRemaining = std::max(emitter.gpuDrainRemaining, maxLifeThisFrame);
+                    } else if (frameIn.deltaSeconds > 0.f && emitter.gpuDrainRemaining > 0.f) {
+                        emitter.gpuDrainRemaining = std::max(0.f, emitter.gpuDrainRemaining - frameIn.deltaSeconds);
+                    }
+                    if (emitter.state.lifecycleState == ParticleEmitterLifecycleState::COMPLETING && emitter.gpuDrainRemaining <= 0.f)
+                        emitter.state.lifecycleState = ParticleEmitterLifecycleState::COMPLETE;
+                    if (emitter.state.lifecycleState == ParticleEmitterLifecycleState::COMPLETE &&
+                        emitter.program->control.completionMode == ParticleCompletionMode::KILL_IMMEDIATELY) {
+                        emitter.gpuDrainRemaining       = 0.f;
+                        emitter.lastStep.resetRequested = true;
+                    }
+
+                    if (!instance.culled && instance.config.visible && emitter.state.lifecycleState != ParticleEmitterLifecycleState::COMPLETE) {
+                        const uint32_t reserved = std::min(allowedGpu, emitter.program->capacity);
+                        allowedGpu -= reserved;
+                        remainingGpu -= reserved;
+                    }
+
+                    // Link GPU parent event buffer into downstream GPU sub-emitters only when parent actually simulates this frame.
+                    const bool parentWillSim = !instance.culled && instance.config.visible && (emitter.lastStep.shouldSimulate || hasIncoming);
+                    if (parentWillSim) {
+                        for (uint32_t rIdx = 0u; rIdx < emitter.program->subEmitters.size(); ++rIdx) {
+                            const auto &rule = emitter.program->subEmitters[rIdx];
+                            if (rule.targetEmitterIndex >= instance.emitters.size())
+                                continue;
+                            GpuSubEmitterLink link;
+                            link.sourceInstanceId   = emitter.runtimeInstanceId;
+                            link.rule.eventCount    = MAX_PARTICLE_EVENTS_PER_FRAME;
+                            link.rule.spawnPerEvent = rule.spawnCount;
+                            link.rule.triggerFilter = static_cast<uint32_t>(rule.trigger);
+                            link.rule.inheritColor  = rule.inheritColor ? 1u : 0u;
+                            link.rule.probability   = rule.probability;
+                            link.rule.inheritVel    = rule.inheritVelocity;
+                            link.rule.inheritSize   = rule.inheritSizeScale;
+                            link.rule.ruleSeed      = PcgCombine(emitter.lastStep.header.frameSeed, emIdx, rIdx);
+                            instance.emitters[rule.targetEmitterIndex].incomingSubEmitters.push_back(std::move(link));
+                        }
+                    }
                 }
             }
         }
@@ -303,9 +475,11 @@ namespace sky::particle {
                 emTel.lifecycleState     = em.program->enabled ? em.state.lifecycleState : ParticleEmitterLifecycleState::INACTIVE;
                 emTel.requestedSimTarget = em.program->simTarget;
                 emTel.actualSimTarget    = em.actualSimTarget;
-                emTel.aliveCount         = em.actualSimTarget == ParticleSimTarget::CPU ? em.pool.aliveCount : 0u;
-                emTel.capacity           = em.program->capacity;
-                emTel.emitterAge         = em.state.emitterAge;
+                emTel.aliveCount           = em.actualSimTarget == ParticleSimTarget::CPU ? em.pool.aliveCount : 0u;
+                emTel.capacity             = em.program->capacity;
+                emTel.effectiveSpawnBudget = em.lastEffectiveBudget;
+                emTel.budgetStarved        = em.lastBudgetStarved;
+                emTel.emitterAge           = em.state.emitterAge;
                 emTel.loopIndex          = em.state.loopIndex;
                 emTel.enabled            = em.program->enabled;
                 emTel.culled             = inst.culled;
@@ -378,21 +552,57 @@ namespace sky::particle {
 
     bool ParticleSystem::ApplySystem(Instance &instance, const CompiledParticleSystem &compiled)
     {
-        const auto caps      = QueryGpuCapabilities();
-        const bool unchanged = instance.systemHash == compiled.hash && instance.emitters.size() == compiled.emitters.size() &&
-                               std::equal(instance.emitters.begin(), instance.emitters.end(), compiled.emitters.begin(),
-                                          [&](const EmitterSlot &slot, const CompiledEmitterProgram &prog) {
-                                              if (!slot.program || slot.program->hash != prog.hash)
-                                                  return false;
-                                              const auto expectedTarget =
-                                                  (prog.simTarget == ParticleSimTarget::GPU && caps.SupportsGpuParticles() &&
-                                                   !RequiresCpuTrajectory(prog))
-                                                      ? ParticleSimTarget::GPU
-                                                      : ParticleSimTarget::CPU;
-                                              return slot.actualSimTarget == expectedTarget;
-                                          });
+        const auto caps = QueryGpuCapabilities();
+        const auto resolveTargets = [&]() {
+            std::vector<ParticleSimTarget> targets(compiled.emitters.size(), ParticleSimTarget::CPU);
+            std::vector<std::string>       reasons(compiled.emitters.size());
+            for (size_t i = 0; i < compiled.emitters.size(); ++i) {
+                const auto &prog = compiled.emitters[i];
+                if (prog.simTarget == ParticleSimTarget::GPU) {
+                    if (caps.SupportsGpuParticles()) {
+                        targets[i] = ParticleSimTarget::GPU;
+                    } else {
+                        targets[i] = ParticleSimTarget::CPU;
+                        reasons[i] = "GPU particle backend capabilities unavailable";
+                    }
+                }
+            }
+            // GPU parent cannot feed a CPU child without readback: transparently fall back parent to CPU.
+            bool changedTarget = true;
+            while (changedTarget) {
+                changedTarget = false;
+                for (size_t i = 0; i < compiled.emitters.size(); ++i) {
+                    if (targets[i] != ParticleSimTarget::GPU)
+                        continue;
+                    for (const auto &rule : compiled.emitters[i].subEmitters) {
+                        if (rule.targetEmitterIndex < targets.size() && targets[rule.targetEmitterIndex] == ParticleSimTarget::CPU) {
+                            targets[i]    = ParticleSimTarget::CPU;
+                            reasons[i]    = "Sub-emitter targets CPU emitter";
+                            changedTarget = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            return std::pair{std::move(targets), std::move(reasons)};
+        };
+        const auto [resolvedTargets, resolvedReasons] = resolveTargets();
+
+        bool unchanged = instance.systemHash == compiled.hash && instance.emitters.size() == compiled.emitters.size();
+        for (size_t i = 0; unchanged && i < compiled.emitters.size(); ++i) {
+            const auto &slot = instance.emitters[i];
+            if (!slot.program || slot.program->hash != compiled.emitters[i].hash || slot.actualSimTarget != resolvedTargets[i])
+                unchanged = false;
+        }
         if (unchanged)
             return true;
+
+        for (const auto &prog : compiled.emitters) {
+            if (instance.config.cameraRelative && prog.simSpace != ParticleSimSpace::WORLD) {
+                instance.error = "Camera-relative particles require WORLD simulation space";
+                return false;
+            }
+        }
 
         std::vector<EmitterSlot> slots;
         slots.reserve(compiled.emitters.size());
@@ -405,36 +615,23 @@ namespace sky::particle {
         const Matrix4 invTransform = instance.transform.Inverse();
         const Matrix4 worldToEm    = IsFiniteMatrix(invTransform) ? invTransform : Matrix4::Identity();
 
-        for (const auto &prog : compiled.emitters) {
-            if (instance.config.cameraRelative && prog.simSpace != ParticleSimSpace::WORLD) {
-                instance.error = "Camera-relative particles require WORLD simulation space";
-                return false;
-            }
+        for (size_t i = 0; i < compiled.emitters.size(); ++i) {
+            const auto &prog = compiled.emitters[i];
 
             EmitterSlot slot;
-            slot.program           = std::make_shared<CompiledEmitterProgram>(prog);
-            slot.runtimeInstanceId = Uuid::Create();
-
-            if (prog.simTarget == ParticleSimTarget::GPU) {
-                if (RequiresCpuTrajectory(prog)) {
-                    slot.actualSimTarget = ParticleSimTarget::CPU;
-                    slot.fallbackReason  = "Ribbon renderer requires CPU trajectory history";
-                } else if (caps.SupportsGpuParticles()) {
-                    slot.actualSimTarget = ParticleSimTarget::GPU;
-                } else {
-                    slot.actualSimTarget = ParticleSimTarget::CPU;
-                    slot.fallbackReason  = "GPU particle backend capabilities unavailable";
-                }
-            } else {
-                slot.actualSimTarget = ParticleSimTarget::CPU;
-            }
+            slot.program                = std::make_shared<CompiledEmitterProgram>(prog);
+            slot.runtimeInstanceId      = Uuid::Create();
+            slot.actualSimTarget        = resolvedTargets[i];
+            slot.fallbackReason         = resolvedReasons[i];
+            slot.gpuMaxParticleLifetime = ComputeEmitterMaxLifetime(*slot.program);
+            slot.gpuDrainRemaining      = (slot.program->control.warmupSeconds > 0.f && slot.program->enabled) ? slot.gpuMaxParticleLifetime : 0.f;
 
             const uint32_t seed = (SeedFrom(instance.attachment) ^ (instance.view ? SeedFrom(instance.view) : 0u)) + index++;
             ParticleKernels::ExecuteEmitterInit(*slot.program, seed, slot.state);
 
             if (slot.actualSimTarget == ParticleSimTarget::CPU) {
                 slot.pool.Init(slot.program->capacity);
-                if (slot.program->control.warmupSeconds > 0.f) {
+                if (slot.program->enabled && slot.program->control.warmupSeconds > 0.f) {
                     EmitterFrameInput warmIn;
                     warmIn.emitterToWorld     = instance.transform;
                     warmIn.worldToEmitter     = worldToEm;
@@ -448,16 +645,20 @@ namespace sky::particle {
             slots.push_back(std::move(slot));
         }
 
-        instance.emitters   = std::move(slots);
-        instance.systemHash = compiled.hash;
+        instance.emitters     = std::move(slots);
+        instance.emitterOrder = BuildTopologicalOrder(compiled.emitters);
+        instance.systemHash   = compiled.hash;
         return true;
     }
 
     void ParticleSystem::Reconcile(World &inWorld, std::span<const ParticleViewInfo> views)
     {
-        const auto nextSerial = AssetManager::Get()->GetProductChangeSerial();
-        const bool reload     = nextSerial != assetSerial;
-        assetSerial           = nextSerial;
+        const auto nextSerial      = AssetManager::Get()->GetProductChangeSerial();
+        const bool reload          = nextSerial != assetSerial;
+        assetSerial                = nextSerial;
+        const bool gpuCapsNow      = QueryGpuCapabilities().SupportsGpuParticles();
+        const bool gpuCapsChanged  = (gpuCapsNow != lastGpuCapsSupported);
+        lastGpuCapsSupported       = gpuCapsNow;
         lastError.clear();
         activeInstances.clear();
         for (auto &[key, instance] : instances)
@@ -501,6 +702,11 @@ namespace sky::particle {
                 if (changed || reload || instance.previewActive != preview) {
                     instance.previewActive = preview;
                     RequestInstance(instance);
+                } else if (gpuCapsChanged) {
+                    instance.previewRevision = 0u;
+                    instance.productInstance = {};
+                    if (instance.asset && instance.asset->IsLoaded())
+                        instance.pending = true;
                 }
                 PollInstance(instance);
                 if (!instance.error.empty())
@@ -532,10 +738,16 @@ namespace sky::particle {
             const auto &instance = instances.at(id);
             if (!instance.config.visible || instance.culled)
                 continue;
-            for (const auto &emitter : instance.emitters) {
-                if (!emitter.program || !emitter.program->enabled || emitter.program->renderers.empty())
+            for (const uint32_t emIdx : instance.emitterOrder) {
+                if (emIdx >= instance.emitters.size())
+                    continue;
+                const auto &emitter = instance.emitters[emIdx];
+                if (!emitter.program || !emitter.program->enabled ||
+                    (emitter.program->renderers.empty() && emitter.program->subEmitters.empty()))
                     continue;
                 if (emitter.actualSimTarget == ParticleSimTarget::CPU) {
+                    if (emitter.program->renderers.empty())
+                        continue;
                     CpuParticleSimFrame cpuFrame;
                     cpuFrame.instanceId     = emitter.runtimeInstanceId;
                     cpuFrame.programHash    = emitter.program->hash;
@@ -544,6 +756,7 @@ namespace sky::particle {
                     cpuFrame.simSpace       = emitter.program->simSpace;
                     cpuFrame.subUvColumns   = emitter.program->subUvColumns;
                     cpuFrame.subUvRows      = emitter.program->subUvRows;
+                    cpuFrame.elapsedTime    = emitter.lastStep.header.timing.y;
                     cpuFrame.renderers      = emitter.program->renderers;
                     cpuFrame.states.reserve(emitter.pool.alive.size());
                     for (const uint32_t slot : emitter.pool.alive)
@@ -551,18 +764,19 @@ namespace sky::particle {
                     frame->cpuFrames.push_back(std::move(cpuFrame));
                 } else {
                     GpuParticleSimFrame gpuFrame;
-                    gpuFrame.instanceId        = emitter.runtimeInstanceId;
-                    gpuFrame.view              = instance.view;
-                    gpuFrame.worldRevision     = frameRevision;
-                    gpuFrame.programHash       = emitter.program->hash;
-                    gpuFrame.program           = emitter.program;
-                    gpuFrame.frameHeader       = emitter.lastStep.header;
-                    gpuFrame.dynamicArena      = emitter.lastStep.dynamicArena;
-                    gpuFrame.resetRequested    = emitter.lastStep.resetRequested;
-                    gpuFrame.simulateThisFrame = emitter.lastStep.shouldSimulate;
-                    gpuFrame.warmupSubsteps    = emitter.lastStep.warmupSubsteps;
-                    gpuFrame.warmupSubDt       = emitter.lastStep.warmupSubDt;
-                    gpuFrame.renderers         = emitter.program->renderers;
+                    gpuFrame.instanceId          = emitter.runtimeInstanceId;
+                    gpuFrame.view                = instance.view;
+                    gpuFrame.worldRevision       = frameRevision;
+                    gpuFrame.programHash         = emitter.program->hash;
+                    gpuFrame.program             = emitter.program;
+                    gpuFrame.frameHeader         = emitter.lastStep.header;
+                    gpuFrame.dynamicArena        = emitter.lastStep.dynamicArena;
+                    gpuFrame.resetRequested      = emitter.lastStep.resetRequested;
+                    gpuFrame.simulateThisFrame   = emitter.lastStep.shouldSimulate || !emitter.incomingSubEmitters.empty();
+                    gpuFrame.warmupSubsteps      = emitter.lastStep.warmupSubsteps;
+                    gpuFrame.warmupSubDt         = emitter.lastStep.warmupSubDt;
+                    gpuFrame.renderers           = emitter.program->renderers;
+                    gpuFrame.incomingSubEmitters = emitter.incomingSubEmitters;
                     frame->gpuFrames.push_back(std::move(gpuFrame));
                 }
             }

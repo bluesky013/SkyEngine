@@ -13,14 +13,14 @@ Define the reflection-driven MCP authoring, inspection, procedural texture gener
 #### Scenario: Schema discovery is generated directly from SerializationContext via McpSchemaBuilder
 
 - **WHEN** an MCP client reads `sky://particle/schema`
-- **THEN** it receives JSON Schema Draft 2020-12 definitions for `ParticleState` and all registered 5-stage `*Op` types generated via `McpSchemaBuilder`, grouped by stage, along with built-in emitter presets, capacity budgets, and host GPU capability status
+- **THEN** it receives JSON Schema Draft 2020-12 definitions for `ParticleState`, `ParticleSubEmitterRule`, and all registered 5-stage `*Op` and `*RendererConfig` types generated via `McpSchemaBuilder`, grouped by stage, along with built-in emitter presets, capacity/sub-emitter budgets, and host GPU capability status
 
 #### Scenario: Multi-emitter system orchestration and stage-level reflective patching preserve UUID
 
-- **WHEN** a client invokes `particle_system_edit` (`add`/`duplicate`/`remove`/`rename`/`reorder`/`set_state` for `enabled`/`simTarget`/`simSpace`/`capacity`, and `userParameters`) or `particle_emitter_edit_stage` (`add`/`patch`/`duplicate`/`remove`/`reorder`/`replaceStage` on any emitter stage)
+- **WHEN** a client invokes `particle_system_edit` (`add`/`duplicate`/`remove`/`rename`/`reorder`/`set_state` for `enabled`/`simTarget`/`simSpace`/`capacity`/`subEmitters`, and `userParameters`) or `particle_emitter_edit_stage` (`add`/`patch`/`duplicate`/`remove`/`reorder`/`replaceStage` on any emitter stage)
 - **THEN** updates are applied via generic reflection JSON patching, validated and compiled BEFORE writing to disk, saved preserving the existing asset UUID, and optionally queued for cook
 
 #### Scenario: Scene instance overrides and live per-emitter telemetry are exposed
 
 - **WHEN** a client invokes `particle_instance_edit` on an actor's `ParticleComponent` or reads `sky://particle/runtime/world`
-- **THEN** reflected component fields (`userParamOverrides`, `rateScale`, `budget`, `cameraRelative`, `cameraOffset`, etc.) commit through `SceneDocument` / `CommandService` as one undoable transaction, and runtime telemetry reports per-emitter `aliveCount`, `capacity`, `lifecycleState`, `requestedSimTarget`, `actualSimTarget`, `fallbackReason`, and `cpuSimMs`
+- **THEN** reflected component fields (`userParamOverrides`, `rateScale`, `budget`, `cameraRelative`, `cameraOffset`, etc.) commit through `SceneDocument` / `CommandService` as one undoable transaction, and runtime telemetry reports per-emitter `aliveCount`, `capacity`, `lifecycleState`, `requestedSimTarget`, `actualSimTarget`, `effectiveSpawnBudget`, `budgetStarved`, `fallbackReason`, and `cpuSimMs`

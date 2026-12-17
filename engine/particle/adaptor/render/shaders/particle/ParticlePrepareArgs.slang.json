@@ -1,1 +1,1 @@
-{"entries":["CSPrepareSim","CSBuildDraw"],"sources":[],"variants":[],"vertex":[]}
+{"entries":["CSBeginStep","CSPrepareSim","CSBuildDraw","CSBuildMeshDraw","CSPrepareEventSpawn"],"sources":[],"variants":[],"vertex":[]}

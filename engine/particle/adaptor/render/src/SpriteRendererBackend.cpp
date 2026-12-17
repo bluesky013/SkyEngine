@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <aurora/renderer/PassResourceBindings.h>
 #include <aurora/shader/ShaderTechnique.h>
+#include <cmath>
 #include <particle/ParticleGpuLayout.h>
 
 namespace sky::particle {
@@ -58,10 +59,10 @@ namespace sky::particle {
 
         auto preparedShader = sameDevice ? spriteShader : aurora::ShaderPtr{};
         if (!preparedShader) {
-            auto compiled = aurora::CompileShaderTechnique(files, info.backend, technique);
+            const auto compiled = aurora::CompileShaderTechnique(files, info.backend, technique);
             if (const auto *error = std::get_if<aurora::RendererError>(&compiled))
                 return aurora::FrameError{aurora::FrameErrorCode::COMPILE_FAILED, error->message};
-            auto shader = context.CreateShader(std::get<aurora::RenderTechniqueData>(compiled));
+            const auto shader = context.CreateShader(std::get<aurora::RenderTechniqueData>(compiled));
             if (const auto *error = std::get_if<aurora::FrameError>(&shader))
                 return *error;
             preparedShader = std::get<aurora::ShaderPtr>(shader);
@@ -69,18 +70,20 @@ namespace sky::particle {
 
         auto nextReactive = sameDevice ? reactiveShader : aurora::ShaderPtr{};
         if (needReactive && !nextReactive) {
-            technique.fragment.entry = "FSReactive";
-            auto reactiveProgram     = aurora::CompileShaderTechnique(files, info.backend, technique);
+            technique.fragment.entry    = "FSReactive";
+            const auto reactiveProgram  = aurora::CompileShaderTechnique(files, info.backend, technique);
             if (const auto *error = std::get_if<aurora::RendererError>(&reactiveProgram))
                 return aurora::FrameError{aurora::FrameErrorCode::COMPILE_FAILED, error->message};
-            auto reactive = context.CreateShader(std::get<aurora::RenderTechniqueData>(reactiveProgram));
+            const auto reactive = context.CreateShader(std::get<aurora::RenderTechniqueData>(reactiveProgram));
             if (const auto *error = std::get_if<aurora::FrameError>(&reactive))
                 return *error;
             nextReactive = std::get<aurora::ShaderPtr>(reactive);
         }
 
-        if (!sameDevice)
+        if (!sameDevice) {
             spriteSampler = nullptr;
+            depthSampler  = nullptr;
+        }
         spriteShader   = std::move(preparedShader);
         reactiveShader = std::move(nextReactive);
         shaderBackend  = info.backend;
@@ -114,21 +117,59 @@ namespace sky::particle {
         if (!spriteSampler) {
             aurora::Sampler::Descriptor sampler;
             sampler.addressModeU = sampler.addressModeV = sampler.addressModeW = aurora::WrapMode::CLAMP_TO_EDGE;
-            auto created                                                       = context.CreateSampler(sampler);
+            const auto created                                                 = context.CreateSampler(sampler);
             if (const auto *error = std::get_if<aurora::FrameError>(&created))
                 return *error;
             spriteSampler = std::get<aurora::SamplerPtr>(created);
         }
+        if (!depthSampler) {
+            aurora::Sampler::Descriptor sampler;
+            sampler.minFilter    = sampler.magFilter = aurora::Filter::NEAREST;
+            sampler.mipmapMode   = aurora::MipFilter::NEAREST;
+            sampler.addressModeU = sampler.addressModeV = sampler.addressModeW = aurora::WrapMode::CLAMP_TO_EDGE;
+            const auto created                                                 = context.CreateSampler(sampler);
+            if (const auto *error = std::get_if<aurora::FrameError>(&created))
+                return *error;
+            depthSampler = std::get<aurora::SamplerPtr>(created);
+        }
 
         GpuSpriteRenderParams spriteCfg;
-        if (!renderer.paramBlock.empty())
-            (void)ReadGpuParamBlock(renderer.paramBlock, 0u, spriteCfg);
+        if (!renderer.paramBlockBytes.empty())
+            (void)ReadGpuParamBlock(renderer.paramBlockBytes, 0u, spriteCfg);
 
         auto sceneToLogical = aurora::RenderIdentityMatrix();
         sceneToLogical.v[5] = -1.f;
 
+        const Matrix4 clipProj = target->logicalToClip * sceneToLogical * stage.view.view.projection;
+        const Matrix4 invProj  = clipProj.Inverse();
+        const bool    invProjOk =
+            std::isfinite(invProj.v[10]) && std::isfinite(invProj.v[14]) && std::isfinite(invProj.v[11]) && std::isfinite(invProj.v[15]);
+
+        Vector3 facing{spriteCfg.facingAxis.x, spriteCfg.facingAxis.y, spriteCfg.facingAxis.z};
+        if (binding.simSpace == ParticleSimSpace::LOCAL) {
+            const uint32_t alignRaw = static_cast<uint32_t>(std::max(0.f, spriteCfg.pivotStretch.w) + 0.5f);
+            if (alignRaw == static_cast<uint32_t>(ParticleSpriteAlignment::CUSTOM_AXIS)) {
+                // Plane normal transforms by inverse-transpose of emitterToWorld upper 3x3 under non-uniform scale.
+                const Matrix4 invEm = binding.emitterToWorld.Inverse();
+                const Vector3 nT{invEm.v[0] * facing.x + invEm.v[1] * facing.y + invEm.v[2] * facing.z,
+                                 invEm.v[4] * facing.x + invEm.v[5] * facing.y + invEm.v[6] * facing.z,
+                                 invEm.v[8] * facing.x + invEm.v[9] * facing.y + invEm.v[10] * facing.z};
+                if (std::isfinite(nT.x) && std::isfinite(nT.y) && std::isfinite(nT.z))
+                    facing = nT;
+            } else {
+                const auto &m = binding.emitterToWorld;
+                facing        = {m.v[0] * facing.x + m.v[4] * facing.y + m.v[8] * facing.z,
+                                 m.v[1] * facing.x + m.v[5] * facing.y + m.v[9] * facing.z,
+                                 m.v[2] * facing.x + m.v[6] * facing.y + m.v[10] * facing.z};
+            }
+        }
+        const float fLen = std::sqrt(facing.x * facing.x + facing.y * facing.y + facing.z * facing.z);
+        facing           = (fLen > 1e-5f) ? Vector3{facing.x / fLen, facing.y / fLen, facing.z / fLen} : Vector3{0.f, 0.f, 1.f};
+
+        const float invFadeDist = (spriteCfg.stretchLimits.w > 0.f && invProjOk && stage.depth.graph != 0u) ? spriteCfg.stretchLimits.w : 0.f;
+
         shared::ParticleSpriteParams params{};
-        params.viewProjection = target->logicalToClip * sceneToLogical * stage.view.view.projection * stage.view.view.view;
+        params.viewProjection = clipProj * stage.view.view.view;
         params.emitterToWorld = binding.emitterToWorld;
         const auto viewInv    = stage.view.view.view.Inverse();
         params.cameraRight    = {viewInv.v[0], viewInv.v[1], viewInv.v[2], 0.f};
@@ -147,6 +188,11 @@ namespace sky::particle {
                                 binding.useIndirection ? 1.f : 0.f};
         params.subUvParams   = {static_cast<float>(std::max(1u, binding.subUvColumns)), static_cast<float>(std::max(1u, binding.subUvRows)),
                                 0.f, 0.f};
+        params.facingAxis    = {facing.x, facing.y, facing.z, std::max(0.f, spriteCfg.stretchLimits.z)};
+        params.softParams    = {invFadeDist, stage.view.view.depthMode == aurora::RenderDepthMode::REVERSE ? 1.f : 0.f,
+                                1.f / static_cast<float>(std::max(1u, stage.extent.width)),
+                                1.f / static_cast<float>(std::max(1u, stage.extent.height))};
+        params.projParams    = invProjOk ? Vector4{invProj.v[10], invProj.v[14], invProj.v[11], invProj.v[15]} : Vector4{0.f, 0.f, 0.f, 1.f};
         const auto volume    = aurora::PackSceneMedium(fog);
         std::copy(volume.begin(), volume.end(), params.volume);
 
@@ -175,6 +221,12 @@ namespace sky::particle {
             std::holds_alternative<aurora::FrameError>(r))
             return r;
         if (const auto r = bindings.Storage(shared::ParticleSpritePassBindings::gAliveIndices, binding.aliveIndexBuffer);
+            std::holds_alternative<aurora::FrameError>(r))
+            return r;
+        if (const auto r = bindings.Image(shared::ParticleSpritePassBindings::gSceneDepth, stage.depth);
+            std::holds_alternative<aurora::FrameError>(r))
+            return r;
+        if (const auto r = bindings.Sampler(shared::ParticleSpritePassBindings::gDepthSampler, depthSampler);
             std::holds_alternative<aurora::FrameError>(r))
             return r;
 
@@ -215,6 +267,7 @@ namespace sky::particle {
         spriteShader   = nullptr;
         reactiveShader = nullptr;
         spriteSampler  = nullptr;
+        depthSampler   = nullptr;
         shaderBackend  = aurora::API::DEFAULT;
         shaderEpoch    = 0u;
     }

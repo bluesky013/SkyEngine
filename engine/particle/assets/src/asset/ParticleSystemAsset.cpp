@@ -6,7 +6,7 @@
 namespace sky::particle {
     namespace {
         constexpr uint32_t MAGIC   = 0x50454350u; // 'PECP'
-        constexpr uint32_t VERSION = 6u;
+        constexpr uint32_t VERSION = 7u;
 
         void SaveVec3(BinaryOutputArchive &ar, const Vector3 &v)
         {
@@ -54,6 +54,7 @@ namespace sky::particle {
             ar.SaveValue(e.subUvRows);
             ar.SaveValue(e.dynamicFloat4Count);
             ar.SaveValue(e.estimatedGpuBytes);
+            ar.SaveValue(e.eventTriggerMask);
 
             const auto &c = e.control;
             ar.SaveValue(c.duration);
@@ -109,6 +110,8 @@ namespace sky::particle {
                 ar.SaveValue(static_cast<uint32_t>(b.kind));
                 ar.SaveValue(b.scale);
                 SaveVec3(ar, b.bias);
+                ar.SaveValue(b.lutRow);
+                ar.SaveValue(b.lutChannel);
             }
             ar.SaveValue(e.lutAtlas.width);
             ar.SaveValue(e.lutAtlas.rowCount);
@@ -121,10 +124,22 @@ namespace sky::particle {
                 ar.SaveValue(static_cast<uint32_t>(r.type));
                 ar.SaveValue(static_cast<uint32_t>(r.blend));
                 ar.SaveValue(r.texture);
+                ar.SaveValue(r.mesh);
                 ar.SaveValue(r.variantKey);
                 ar.SaveValue(static_cast<uint32_t>(r.paramBlock.size()));
                 for (const auto &slot : r.paramBlock)
                     SaveVec4(ar, slot);
+            }
+
+            ar.SaveValue(static_cast<uint32_t>(e.subEmitters.size()));
+            for (const auto &sub : e.subEmitters) {
+                ar.SaveValue(static_cast<uint32_t>(sub.trigger));
+                ar.SaveValue(sub.targetEmitterIndex);
+                ar.SaveValue(sub.spawnCount);
+                ar.SaveValue(sub.probability);
+                ar.SaveValue(sub.inheritVelocity);
+                ar.SaveValue(sub.inheritColor);
+                ar.SaveValue(sub.inheritSizeScale);
             }
         }
 
@@ -153,6 +168,7 @@ namespace sky::particle {
             ar.LoadValue(e.subUvRows);
             ar.LoadValue(e.dynamicFloat4Count);
             ar.LoadValue(e.estimatedGpuBytes);
+            ar.LoadValue(e.eventTriggerMask);
 
             auto    &c          = e.control;
             uint32_t loopMode   = 0u;
@@ -232,6 +248,8 @@ namespace sky::particle {
                 ar.LoadValue(kind);
                 ar.LoadValue(b.scale);
                 LoadVec3(ar, b.bias);
+                ar.LoadValue(b.lutRow);
+                ar.LoadValue(b.lutChannel);
                 if (kind >= static_cast<uint32_t>(DynamicBindingKind::END))
                     return false;
                 b.kind = static_cast<DynamicBindingKind>(kind);
@@ -257,6 +275,7 @@ namespace sky::particle {
                 ar.LoadValue(rType);
                 ar.LoadValue(rBlend);
                 ar.LoadValue(r.texture);
+                ar.LoadValue(r.mesh);
                 ar.LoadValue(r.variantKey);
                 ar.LoadValue(pCount);
                 if (!ar.IsValid() || rName.size() > 256u || rType >= static_cast<uint32_t>(ParticleRendererType::END) ||
@@ -268,6 +287,25 @@ namespace sky::particle {
                 r.paramBlock.resize(pCount);
                 for (auto &slot : r.paramBlock)
                     LoadVec4(ar, slot);
+            }
+
+            uint32_t subCount = 0u;
+            ar.LoadValue(subCount);
+            if (!ar.IsValid() || subCount > MAX_PARTICLE_SUB_EMITTERS)
+                return false;
+            e.subEmitters.resize(subCount);
+            for (auto &sub : e.subEmitters) {
+                uint32_t trig = 0u;
+                ar.LoadValue(trig);
+                ar.LoadValue(sub.targetEmitterIndex);
+                ar.LoadValue(sub.spawnCount);
+                ar.LoadValue(sub.probability);
+                ar.LoadValue(sub.inheritVelocity);
+                ar.LoadValue(sub.inheritColor);
+                ar.LoadValue(sub.inheritSizeScale);
+                if (!ar.IsValid() || trig >= static_cast<uint32_t>(ParticleEventTrigger::END))
+                    return false;
+                sub.trigger = static_cast<ParticleEventTrigger>(trig);
             }
 
             std::string err;
@@ -313,26 +351,35 @@ namespace sky::particle {
 
     void ParticleEffectAssetData::Load(BinaryInputArchive &ar)
     {
-        system = {};
-        valid  = false;
-        uint32_t magic = 0u, fileVer = 0u, upCount = 0u, emCount = 0u;
+        const auto fail = [&]() { ar.Invalidate(); };
+
+        uint32_t magic = 0u, fileVer = 0u;
         ar.LoadValue(magic);
         ar.LoadValue(fileVer);
-        ar.LoadValue(version);
-        ar.LoadValue(sourceHash);
-        ar.LoadValue(system.schemaVersion);
-        ar.LoadValue(system.hash);
-        LoadVec3(ar, system.settings.fixedBounds.min);
-        LoadVec3(ar, system.settings.fixedBounds.max);
-        ar.LoadValue(system.settings.lod.startDistance);
-        ar.LoadValue(system.settings.lod.endDistance);
-        ar.LoadValue(system.settings.lod.minRateScale);
-        ar.LoadValue(system.settings.lod.cullDistance);
-        ar.LoadValue(upCount);
-        if (!ar.IsValid() || magic != MAGIC || fileVer != VERSION || upCount > MAX_PARTICLE_USER_PARAMETERS)
+        if (!ar.IsValid() || magic != MAGIC || fileVer != VERSION) {
+            fail();
             return;
-        system.userParameters.resize(upCount);
-        for (auto &p : system.userParameters) {
+        }
+
+        ParticleEffectAssetData candidate;
+        uint32_t                upCount = 0u, emCount = 0u;
+        ar.LoadValue(candidate.version);
+        ar.LoadValue(candidate.sourceHash);
+        ar.LoadValue(candidate.system.schemaVersion);
+        ar.LoadValue(candidate.system.hash);
+        LoadVec3(ar, candidate.system.settings.fixedBounds.min);
+        LoadVec3(ar, candidate.system.settings.fixedBounds.max);
+        ar.LoadValue(candidate.system.settings.lod.startDistance);
+        ar.LoadValue(candidate.system.settings.lod.endDistance);
+        ar.LoadValue(candidate.system.settings.lod.minRateScale);
+        ar.LoadValue(candidate.system.settings.lod.cullDistance);
+        ar.LoadValue(upCount);
+        if (!ar.IsValid() || upCount > MAX_PARTICLE_USER_PARAMETERS) {
+            fail();
+            return;
+        }
+        candidate.system.userParameters.resize(upCount);
+        for (auto &p : candidate.system.userParameters) {
             std::string name;
             uint32_t    type = 0u;
             ar.LoadValue(name);
@@ -344,27 +391,32 @@ namespace sky::particle {
             ar.LoadValue(p.colorDefault.b);
             ar.LoadValue(p.colorDefault.a);
             ar.LoadValue(p.boolDefault);
-            if (!ar.IsValid() || name.empty() || name.size() > 256u || type >= static_cast<uint32_t>(ParticleUserParamType::END))
+            if (!ar.IsValid() || name.empty() || name.size() > 256u || type >= static_cast<uint32_t>(ParticleUserParamType::END)) {
+                fail();
                 return;
+            }
             p.name = Name(name.c_str());
             p.type = static_cast<ParticleUserParamType>(type);
         }
         ar.LoadValue(emCount);
-        if (!ar.IsValid() || emCount == 0u || emCount > MAX_PARTICLE_EMITTERS)
+        if (!ar.IsValid() || emCount == 0u || emCount > MAX_PARTICLE_EMITTERS) {
+            fail();
             return;
-        system.emitters.resize(emCount);
-        for (auto &e : system.emitters) {
+        }
+        candidate.system.emitters.resize(emCount);
+        for (auto &e : candidate.system.emitters) {
             if (!LoadEmitter(ar, e)) {
-                system = {};
+                fail();
                 return;
             }
         }
         std::string err;
-        if (!ar.IsValid() || !ValidateCompiledSystem(system, err) || HashCompiledSystem(system) != system.hash) {
-            system = {};
+        if (!ar.IsValid() || !ValidateCompiledSystem(candidate.system, err) || HashCompiledSystem(candidate.system) != candidate.system.hash) {
+            fail();
             return;
         }
-        valid = true;
+        candidate.valid = true;
+        *this           = std::move(candidate);
     }
 
     bool RegisterParticleAssets(SerializationContext *context)

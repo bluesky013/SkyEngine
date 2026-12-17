@@ -48,6 +48,11 @@ namespace {
 
         auto smoke    = MakeParticleEmitterPreset(ParticlePresetKind::SOFT_SMOKE, Name("smoke"));
         smoke.enabled = false;
+        MeshRendererConfig meshR;
+        meshR.primitive = ParticleMeshPrimitive::PYRAMID;
+        meshR.mesh      = Uuid::CreateFromString("00000000-0000-0000-0000-000000000003");
+        smoke.renderers.push_back(ParticleRendererNode{Name("shard"), true, meshR});
+        system.emitters.front().subEmitters.push_back(ParticleSubEmitterRule{Name("smoke"), ParticleEventTrigger::ON_DEATH, 2u, 0.75f, 0.5f, true, 0.f});
         system.emitters.push_back(std::move(smoke));
         return system;
     }
@@ -209,6 +214,13 @@ TEST(ParticleEffectAsset, BinaryRoundTripPreservesCompiledSystemAndParamBlocks)
     ASSERT_EQ(dstE.renderers.size(), 1u);
     EXPECT_EQ(dstE.renderers[0].texture.ToString(), "00000000-0000-0000-0000-000000000002");
     EXPECT_EQ(dstE.renderers[0].paramBlock.size(), srcE.renderers[0].paramBlock.size());
+    ASSERT_EQ(dstE.subEmitters.size(), 1u);
+    EXPECT_EQ(dstE.subEmitters[0].trigger, ParticleEventTrigger::ON_DEATH);
+    EXPECT_EQ(dstE.subEmitters[0].targetEmitterIndex, 1u);
+    EXPECT_EQ(dstE.subEmitters[0].spawnCount, 2u);
+    ASSERT_EQ(decoded.system.emitters[1].renderers.size(), 2u);
+    EXPECT_EQ(decoded.system.emitters[1].renderers[1].type, ParticleRendererType::MESH);
+    EXPECT_EQ(decoded.system.emitters[1].renderers[1].mesh.ToString(), "00000000-0000-0000-0000-000000000003");
 }
 
 TEST(ParticleEffectAsset, RejectsTruncatedLegacyAndCorruptedProducts)
@@ -236,14 +248,55 @@ TEST(ParticleEffectAsset, RejectsTruncatedLegacyAndCorruptedProducts)
     decoded.Load(legacyReader);
     EXPECT_FALSE(decoded.IsLoadValid());
 
-    // Corrupted hash or invalid enum must be rejected.
-    auto badHash                       = source;
-    badHash.system.emitters[0].hash   ^= 0x1234ull;
+    // Corrupted hash must be rejected, invalidate archive, and preserve an already-valid destination object.
+    ParticleEffectAssetData preserved;
+    {
+        IMemoryArchive     goodIn(output.Data(), output.Size());
+        BinaryInputArchive goodReader(goodIn);
+        preserved.Load(goodReader);
+        ASSERT_TRUE(preserved.IsLoadValid());
+        ASSERT_TRUE(goodReader.IsValid());
+    }
+    const uint64_t validHash = preserved.system.hash;
+
+    auto badHash                     = source;
+    badHash.system.emitters[0].hash ^= 0x1234ull;
     OMemoryArchive      badOut;
     BinaryOutputArchive badWriter(badOut);
     badHash.Save(badWriter);
     IMemoryArchive     badIn(badOut.Data(), badOut.Size());
     BinaryInputArchive badReader(badIn);
-    decoded.Load(badReader);
-    EXPECT_FALSE(decoded.IsLoadValid());
+    preserved.Load(badReader);
+    EXPECT_FALSE(badReader.IsValid());
+    EXPECT_TRUE(preserved.IsLoadValid());
+    EXPECT_EQ(preserved.system.hash, validHash);
+
+    // Invalid userParam enum (END, END+1, UINT32_MAX) must be rejected before narrowing without clobbering output.
+    for (const uint32_t badEnum : {static_cast<uint32_t>(ParticleUserParamType::END), static_cast<uint32_t>(ParticleUserParamType::END) + 1u,
+                                   0x100u, UINT32_MAX}) {
+        OMemoryArchive      enumOut;
+        BinaryOutputArchive ew(enumOut);
+        ew.SaveValue(uint32_t{0x50454350u});
+        ew.SaveValue(uint32_t{7u});
+        ew.SaveValue(uint32_t{1u});
+        ew.SaveValue(uint64_t{0u});
+        ew.SaveValue(uint32_t{1u});
+        ew.SaveValue(uint64_t{1u});
+        for (int i = 0; i < 10; ++i)
+            ew.SaveValue(0.f);
+        ew.SaveValue(uint32_t{1u});
+        ew.SaveValue(std::string("badParam"));
+        ew.SaveValue(badEnum);
+        ew.SaveValue(0.f);
+        for (int i = 0; i < 7; ++i)
+            ew.SaveValue(0.f);
+        ew.SaveValue(false);
+        ew.SaveValue(uint32_t{0u});
+        IMemoryArchive     enumIn(enumOut.Data(), enumOut.Size());
+        BinaryInputArchive enumReader(enumIn);
+        preserved.Load(enumReader);
+        EXPECT_FALSE(enumReader.IsValid());
+        EXPECT_TRUE(preserved.IsLoadValid());
+        EXPECT_EQ(preserved.system.hash, validHash);
+    }
 }

@@ -1,8 +1,10 @@
 #include <particle/render/ParticleRenderFeature.h>
 
 #include "GpuParticleSimulator.h"
+#include "MeshRendererBackend.h"
 #include "RibbonRendererBackend.h"
 #include "SpriteRendererBackend.h"
+#include <particle/ParticleState.h>
 #include <particle/render/ParticleRenderPayload.h>
 
 #include <algorithm>
@@ -20,6 +22,7 @@ namespace sky::particle {
     {
         backends[static_cast<size_t>(ParticleRendererType::SPRITE)] = std::make_unique<SpriteRendererBackend>();
         backends[static_cast<size_t>(ParticleRendererType::RIBBON)] = std::make_unique<RibbonRendererBackend>();
+        backends[static_cast<size_t>(ParticleRendererType::MESH)]   = std::make_unique<MeshRendererBackend>();
     }
 
     ParticleRenderFeature::~ParticleRenderFeature() = default;
@@ -138,6 +141,7 @@ namespace sky::particle {
             ParticleRenderDataBinding binding;
             binding.instanceId       = cpuRec.instanceId;
             binding.worldRevision    = reader.WorldRevision();
+            binding.elapsedTime      = cpuRec.elapsedTime;
             binding.stateBuffer      = std::get<aurora::RasterBufferRange>(uploadedStates);
             binding.aliveIndexBuffer = std::get<aurora::RasterBufferRange>(dummyIdx);
             binding.cpuStates        = cpuStateCopy;
@@ -152,17 +156,26 @@ namespace sky::particle {
                 return res;
         }
 
-        // 2. GPU-simulated emitters: run Aurora RDG Compute passes and feed GPU buffers into the exact same renderer backends!
-        DecodedGpuEmitterRecord gpuRec;
+        // 2. GPU-simulated emitters: run wave-batched Global GPU Pool Compute passes and bind sub-ranges into unified renderer backends.
+        std::vector<DecodedGpuEmitterRecord> gpuRecords;
+        DecodedGpuEmitterRecord              gpuRec;
         while (reader.NextGpu(gpuRec)) {
-            if (!gpuSimulator || gpuRec.renderers.empty())
+            if (gpuRec.renderers.empty() && gpuRec.frameHeader.eventTriggerMask == 0u)
                 continue;
-            const auto simResult = gpuSimulator->SimulateAndBind(context, gpuRec);
-            if (const auto *e = std::get_if<aurora::FrameError>(&simResult))
-                return *e;
-            const auto &binding = std::get<ParticleRenderDataBinding>(simResult);
-            if (const auto res = dispatchRenderers(binding, gpuRec.renderers); std::holds_alternative<aurora::FrameError>(res))
-                return res;
+            gpuRecords.push_back(std::move(gpuRec));
+        }
+        if (gpuSimulator && !gpuRecords.empty()) {
+            std::vector<ParticleRenderDataBinding> gpuBindings;
+            if (const auto simRes = gpuSimulator->SimulateAndBindBatch(context, gpuRecords, gpuBindings);
+                std::holds_alternative<aurora::FrameError>(simRes))
+                return simRes;
+            for (size_t i = 0u; i < gpuRecords.size() && i < gpuBindings.size(); ++i) {
+                if (!gpuRecords[i].renderers.empty()) {
+                    if (const auto res = dispatchRenderers(gpuBindings[i], gpuRecords[i].renderers);
+                        std::holds_alternative<aurora::FrameError>(res))
+                        return res;
+                }
+            }
         }
 
         if (colorPass.draws.empty())

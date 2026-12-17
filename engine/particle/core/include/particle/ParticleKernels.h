@@ -1,13 +1,15 @@
 #pragma once
 
 #include <particle/ParticleCompiled.h>
-#include <particle/ParticlePool.h>
 
 #include <cstdint>
 #include <span>
 #include <vector>
 
 namespace sky::particle {
+
+    struct CpuParticlePool;
+    struct EmitterRuntimeState;
 
     // Stateless cross-platform PCG32 hash; bit-identical to ParticleCommon.slangh on GPU.
     inline uint32_t PcgHash(uint32_t input) noexcept
@@ -65,15 +67,26 @@ namespace sky::particle {
                                          EmitterRuntimeState          &state,
                                          EmitterStepOutput            &output);
 
-        static void ExecuteParticleSpawn(const CompiledEmitterProgram &program,
-                                         const GpuEmitterFrameHeader  &header,
-                                         std::span<const Vector4>      dynamicArena,
-                                         CpuParticlePool              &pool);
+        static void ExecuteParticleSpawn(const CompiledEmitterProgram  &program,
+                                         const GpuEmitterFrameHeader   &header,
+                                         std::span<const Vector4>       dynamicArena,
+                                         CpuParticlePool               &pool,
+                                         std::vector<GpuParticleEvent> *eventsOut = nullptr);
 
-        static void ExecuteSolverUpdate(const CompiledEmitterProgram &program,
-                                        const GpuEmitterFrameHeader  &header,
-                                        std::span<const Vector4>      dynamicArena,
-                                        CpuParticlePool              &pool);
+        static void ExecuteParticleSpawnFromEvents(const CompiledEmitterProgram     &program,
+                                                   const GpuEmitterFrameHeader      &header,
+                                                   std::span<const Vector4>          dynamicArena,
+                                                   const GpuSubEmitterSpawnHeader   &rule,
+                                                   std::span<const GpuParticleEvent> events,
+                                                   CpuParticlePool                  &pool,
+                                                   std::vector<GpuParticleEvent>    *eventsOut = nullptr,
+                                                   uint32_t                          maxSpawn  = UINT32_MAX);
+
+        static void ExecuteSolverUpdate(const CompiledEmitterProgram  &program,
+                                        const GpuEmitterFrameHeader   &header,
+                                        std::span<const Vector4>       dynamicArena,
+                                        CpuParticlePool               &pool,
+                                        std::vector<GpuParticleEvent> *eventsOut = nullptr);
 
         // Executes warmup steps directly on CPU pool (for CPU emitters during initialization).
         static void ExecuteCpuWarmup(const CompiledEmitterProgram &program,

@@ -1,5 +1,5 @@
 // Generated from particle/ParticleSpritePass.h; do not edit.
-// Inputs: fc3d9e3d1777dbeb4abcbd94f95a390931430b0d693a888d631b95d1453d2649; exporter: ee42e0a2c193b06c9b0503fea4a45b1fe22818f0143090d748b907c5ae7d1a91
+// Inputs: c0cdfe6669045e1f91b372afa76ce5e734c076201595aedc70182eab42c10c4e; exporter: ee42e0a2c193b06c9b0503fea4a45b1fe22818f0143090d748b907c5ae7d1a91
 #pragma once
 
 #ifndef AURORA_DECLARATION_ATTRIBUTES
@@ -23,6 +23,9 @@ struct ParticleSpriteParams
     [AuroraField("spriteParams0")] float4 spriteParams0;
     [AuroraField("spriteParams1")] float4 spriteParams1;
     [AuroraField("subUvParams")] float4 subUvParams;
+    [AuroraField("facingAxis")] float4 facingAxis;
+    [AuroraField("softParams")] float4 softParams;
+    [AuroraField("projParams")] float4 projParams;
     [AuroraField("volume")] float4 volume[SCENE_MEDIUM_VECTOR_COUNT];
 };
 [AuroraResource(1, 0, "particle/ParticleSpritePass.h")]
@@ -85,5 +88,19 @@ struct ParticleSpriteParams
 [[vk::binding(8, 1)]] StructuredBuffer<uint> gAliveIndices
 #if !AURORA_TARGET_MSL
     : register(t8, space1)
+#endif
+;
+
+[AuroraResource(1, 9, "particle/ParticleSpritePass.h")]
+[[vk::binding(9, 1)]] Texture2D<float> gSceneDepth
+#if !AURORA_TARGET_MSL
+    : register(t9, space1)
+#endif
+;
+
+[AuroraResource(1, 10, "particle/ParticleSpritePass.h")]
+[[vk::binding(10, 1)]] SamplerState gDepthSampler
+#if !AURORA_TARGET_MSL
+    : register(s10, space1)
 #endif
 ;

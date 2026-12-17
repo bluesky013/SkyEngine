@@ -8,6 +8,8 @@
 
 namespace sky::particle {
 
+    struct ParticleSystemDesc;
+
     struct ParticleCompileDiagnostic {
         uint32_t      emitterIndex = 0u;
         ParticleStage stage        = ParticleStage::EMITTER_INIT;

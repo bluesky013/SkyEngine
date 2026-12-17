@@ -7,6 +7,7 @@
 #include <aurora/shader/ShaderTechnique.h>
 #include <cmath>
 #include <particle/ParticleGpuLayout.h>
+#include <particle/ParticleState.h>
 #include <span>
 
 namespace sky::particle {
@@ -87,10 +88,10 @@ namespace sky::particle {
 
         auto preparedShader = sameDevice ? ribbonShader : aurora::ShaderPtr{};
         if (!preparedShader) {
-            auto compiled = aurora::CompileShaderTechnique(files, info.backend, technique);
+            const auto compiled = aurora::CompileShaderTechnique(files, info.backend, technique);
             if (const auto *error = std::get_if<aurora::RendererError>(&compiled))
                 return aurora::FrameError{aurora::FrameErrorCode::COMPILE_FAILED, error->message};
-            auto shader = context.CreateShader(std::get<aurora::RenderTechniqueData>(compiled));
+            const auto shader = context.CreateShader(std::get<aurora::RenderTechniqueData>(compiled));
             if (const auto *error = std::get_if<aurora::FrameError>(&shader))
                 return *error;
             preparedShader = std::get<aurora::ShaderPtr>(shader);
@@ -98,18 +99,20 @@ namespace sky::particle {
 
         auto nextReactive = sameDevice ? reactiveShader : aurora::ShaderPtr{};
         if (needReactive && !nextReactive) {
-            technique.fragment.entry = "FSReactive";
-            auto reactiveProgram     = aurora::CompileShaderTechnique(files, info.backend, technique);
+            technique.fragment.entry   = "FSReactive";
+            const auto reactiveProgram = aurora::CompileShaderTechnique(files, info.backend, technique);
             if (const auto *error = std::get_if<aurora::RendererError>(&reactiveProgram))
                 return aurora::FrameError{aurora::FrameErrorCode::COMPILE_FAILED, error->message};
-            auto reactive = context.CreateShader(std::get<aurora::RenderTechniqueData>(reactiveProgram));
+            const auto reactive = context.CreateShader(std::get<aurora::RenderTechniqueData>(reactiveProgram));
             if (const auto *error = std::get_if<aurora::FrameError>(&reactive))
                 return *error;
             nextReactive = std::get<aurora::ShaderPtr>(reactive);
         }
 
-        if (!sameDevice)
-            ribbonSampler = nullptr;
+        if (!sameDevice) {
+            ribbonSampler        = nullptr;
+            ribbonRepeatUSampler = nullptr;
+        }
         ribbonShader   = std::move(preparedShader);
         reactiveShader = std::move(nextReactive);
         shaderBackend  = info.backend;
@@ -129,7 +132,9 @@ namespace sky::particle {
             return aurora::FrameError{aurora::FrameErrorCode::INVALID_STATE, "Particle ribbon shader is not prepared"};
         if (renderer.textureResourceIndex >= payload.resources.size())
             return aurora::FrameOperationComplete{};
-        if (binding.cpuStates.empty())
+
+        const bool hasGpuRibbon = (renderer.rendererIndex < binding.gpuRibbonDraws.size() && binding.gpuRibbonDraws[renderer.rendererIndex].has_value());
+        if (!hasGpuRibbon && binding.cpuStates.empty())
             return aurora::FrameOperationComplete{};
 
         const auto image = context.ResolveImage(payload.resources[renderer.textureResourceIndex]);
@@ -140,110 +145,173 @@ namespace sky::particle {
         if (!target)
             return aurora::FrameError{aurora::FrameErrorCode::INVALID_ARGUMENT, "Particle ribbon output target unavailable"};
 
-        if (!ribbonSampler) {
+        GpuRibbonRenderParams ribbonCfg;
+        if (!renderer.paramBlockBytes.empty())
+            (void)ReadGpuParamBlock(renderer.paramBlockBytes, 0u, ribbonCfg);
+
+        const uint32_t uvMode        = static_cast<uint32_t>(std::clamp(ribbonCfg.widthTessFace.w, 0.f, 2.f) + 0.5f);
+        const float    uvTileLen     = std::max(0.01f, ribbonCfg.uvAndTaper.x);
+        const float    uvScrollSpeed = ribbonCfg.uvAndTaper.y;
+        const bool     useRepeatU    = (uvMode != 0u || std::abs(uvScrollSpeed) > 1e-5f);
+
+        if (useRepeatU) {
+            if (!ribbonRepeatUSampler) {
+                aurora::Sampler::Descriptor sampler;
+                sampler.addressModeU = aurora::WrapMode::REPEAT;
+                sampler.addressModeV = sampler.addressModeW = aurora::WrapMode::CLAMP_TO_EDGE;
+                const auto created                          = context.CreateSampler(sampler);
+                if (const auto *error = std::get_if<aurora::FrameError>(&created))
+                    return *error;
+                ribbonRepeatUSampler = std::get<aurora::SamplerPtr>(created);
+            }
+        } else if (!ribbonSampler) {
             aurora::Sampler::Descriptor sampler;
             sampler.addressModeU = sampler.addressModeV = sampler.addressModeW = aurora::WrapMode::CLAMP_TO_EDGE;
-            auto created                                                       = context.CreateSampler(sampler);
+            const auto created                                                 = context.CreateSampler(sampler);
             if (const auto *error = std::get_if<aurora::FrameError>(&created))
                 return *error;
             ribbonSampler = std::get<aurora::SamplerPtr>(created);
         }
 
-        GpuRibbonRenderParams ribbonCfg;
-        if (!renderer.paramBlock.empty())
-            (void)ReadGpuParamBlock(renderer.paramBlock, 0u, ribbonCfg);
+        const bool faceCamera = ribbonCfg.widthTessFace.z > 0.5f;
 
-        const float    baseHalfW  = std::max(0.002f, ribbonCfg.widthTessFace.x * 0.5f);
-        const uint32_t tess       = std::clamp(static_cast<uint32_t>(ribbonCfg.widthTessFace.y + 0.5f), 1u, 32u);
-        const bool     faceCamera = ribbonCfg.widthTessFace.z > 0.5f;
-        const size_t   maxPoints  = static_cast<size_t>(std::clamp(tess * 4u + 4u, 8u, 36u));
-        const bool     isLocal    = (binding.simSpace == ParticleSimSpace::LOCAL);
+        aurora::RasterBufferRange                 segmentsRange;
+        std::optional<aurora::RasterIndirectDraw> gpuIndirect;
+        uint32_t                                  cpuSegmentCount = 0u;
 
-        auto &trailState         = emitterTrails[binding.instanceId];
-        trailState.lastSeenFrame = frameCounter;
+        if (hasGpuRibbon) {
+            const auto &gpuDraw = *binding.gpuRibbonDraws[renderer.rendererIndex];
+            segmentsRange       = gpuDraw.segments;
+            gpuIndirect         = gpuDraw.indirectDraw;
+        } else {
+            const float    baseHalfW     = std::max(0.002f, ribbonCfg.widthTessFace.x * 0.5f);
+            const uint32_t tess          = std::clamp(static_cast<uint32_t>(std::clamp(ribbonCfg.widthTessFace.y, 1.f, 32.f) + 0.5f), 1u, 32u);
+            const size_t   maxPoints     = static_cast<size_t>(std::clamp(tess * 4u + 4u, 8u, 32u));
+            const float    widthTaper    = std::max(0.f, ribbonCfg.uvAndTaper.z);
+            const float    alphaTaper    = std::max(0.f, ribbonCfg.uvAndTaper.w);
+            const float    minSegDist    = std::max(1e-4f, ribbonCfg.motionEmissive.x);
+            const float    minSegDistSq  = minSegDist * minSegDist;
+            const float    emissiveScale = std::max(0.f, ribbonCfg.motionEmissive.y);
+            const float    uvScrollOff   = uvScrollSpeed * binding.elapsedTime;
+            const float    invTileLen    = 1.f / uvTileLen;
+            const bool     isLocal       = (binding.simSpace == ParticleSimSpace::LOCAL);
 
-        // Update trajectory ring buffers at most once per world revision so multi-viewport renders stay identical.
-        if (trailState.lastRevision != binding.worldRevision) {
-            for (auto &[seed, track] : trailState.tracks)
-                track.seenThisRev = false;
+            auto      &trailState   = emitterTrails[{binding.instanceId, renderer.rendererIndex}];
+            const bool shouldUpdate = (binding.worldRevision == 0u) ? (trailState.lastSeenFrame != frameCounter)
+                                                                    : (trailState.lastRevision != binding.worldRevision);
+            trailState.lastSeenFrame = frameCounter;
 
-            for (const auto &s : binding.cpuStates) {
-                const Vector3 worldPos = isLocal ? TransformPoint(binding.emitterToWorld, s.position) : s.position;
-                const Vector3 worldVel = isLocal ? TransformDir(binding.emitterToWorld, s.velocity) : s.velocity;
-                auto         &track    = trailState.tracks[s.seed];
-                const bool    reset    = track.points.empty() || (s.age + 1e-4f < track.lastAge);
-                if (reset) {
-                    track.points.clear();
-                    const float speed2 = worldVel.x * worldVel.x + worldVel.y * worldVel.y + worldVel.z * worldVel.z;
-                    if (speed2 > 1e-4f) {
-                        const Vector3 backPos{worldPos.x - worldVel.x * 0.025f, worldPos.y - worldVel.y * 0.025f,
-                                              worldPos.z - worldVel.z * 0.025f};
-                        track.points.push_back({backPos, s.color, s.size});
-                    }
-                    track.points.push_back({worldPos, s.color, s.size});
-                } else {
-                    const auto   &last = track.points.back();
-                    const Vector3 diff{worldPos.x - last.position.x, worldPos.y - last.position.y, worldPos.z - last.position.z};
-                    const float   d2 = diff.x * diff.x + diff.y * diff.y + diff.z * diff.z;
-                    if (d2 >= 2.5e-5f || track.points.size() < 2u) {
+            // Update trajectory ring buffers at most once per world revision so multi-viewport renders stay identical.
+            if (shouldUpdate) {
+                for (auto &[seed, track] : trailState.tracks)
+                    track.seenThisRev = false;
+
+                for (size_t pIdx = 0u; pIdx < binding.cpuStates.size(); ++pIdx) {
+                    const auto   &s        = binding.cpuStates[pIdx];
+                    const Vector3 worldPos = isLocal ? TransformPoint(binding.emitterToWorld, s.position) : s.position;
+                    const Vector3 worldVel = isLocal ? TransformDir(binding.emitterToWorld, s.velocity) : s.velocity;
+                    uint32_t      trackKey = s.seed;
+                    if (const auto ex = trailState.tracks.find(trackKey); ex != trailState.tracks.end() && ex->second.seenThisRev)
+                        trackKey = s.seed ^ (static_cast<uint32_t>(pIdx + 1u) * 2654435761u);
+                    auto      &track = trailState.tracks[trackKey];
+                    const bool reset = track.points.empty() || (s.age + 1e-4f < track.lastAge);
+                    if (reset) {
+                        track.points.clear();
+                        const float speed2 = worldVel.x * worldVel.x + worldVel.y * worldVel.y + worldVel.z * worldVel.z;
+                        if (speed2 > 1e-4f) {
+                            const Vector3 backPos{worldPos.x - worldVel.x * 0.025f, worldPos.y - worldVel.y * 0.025f,
+                                                  worldPos.z - worldVel.z * 0.025f};
+                            track.points.push_back({backPos, s.color, s.size});
+                        }
                         track.points.push_back({worldPos, s.color, s.size});
-                        while (track.points.size() > maxPoints)
-                            track.points.pop_front();
                     } else {
-                        track.points.back() = {worldPos, s.color, s.size};
+                        const auto   &last = track.points.back();
+                        const Vector3 diff{worldPos.x - last.position.x, worldPos.y - last.position.y, worldPos.z - last.position.z};
+                        const float   d2 = diff.x * diff.x + diff.y * diff.y + diff.z * diff.z;
+                        if (d2 >= minSegDistSq || track.points.size() < 2u) {
+                            track.points.push_back({worldPos, s.color, s.size});
+                            while (track.points.size() > maxPoints)
+                                track.points.pop_front();
+                        } else {
+                            track.points.back() = {worldPos, s.color, s.size};
+                        }
                     }
+                    track.lastAge     = s.age;
+                    track.seenThisRev = true;
                 }
-                track.lastAge     = s.age;
-                track.seenThisRev = true;
+                std::erase_if(trailState.tracks, [](const auto &kv) { return !kv.second.seenThisRev; });
+                trailState.lastRevision = binding.worldRevision;
             }
-            std::erase_if(trailState.tracks, [](const auto &kv) { return !kv.second.seenThisRev; });
-            trailState.lastRevision = binding.worldRevision;
+
+            // Pack smooth mitered ribbon segments (6 float4s per segment).
+            segmentScratch.clear();
+            std::vector<Vector3> tangents;
+            std::vector<float>   arcDist;
+            for (const auto &[seed, track] : trailState.tracks) {
+                const size_t n = track.points.size();
+                if (n < 2u)
+                    continue;
+                tangents.resize(n);
+                arcDist.resize(n);
+                for (size_t i = 0; i < n; ++i) {
+                    const Vector3 &prev = track.points[i > 0u ? i - 1u : 0u].position;
+                    const Vector3 &next = track.points[i + 1u < n ? i + 1u : n - 1u].position;
+                    tangents[i]         = SafeNorm({next.x - prev.x, next.y - prev.y, next.z - prev.z}, {0.f, 1.f, 0.f});
+                }
+                arcDist[n - 1u] = 0.f;
+                for (size_t k = n - 1u; k > 0u; --k) {
+                    const Vector3 &a = track.points[k - 1u].position;
+                    const Vector3 &b = track.points[k].position;
+                    const float dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
+                    arcDist[k - 1u] = arcDist[k] + std::sqrt(dx * dx + dy * dy + dz * dz);
+                }
+
+                const size_t segCount = n - 1u;
+                const float  invDenom = 1.f / static_cast<float>(segCount);
+                for (size_t i = 0; i < segCount; ++i) {
+                    const auto &pA = track.points[i];
+                    const auto &pB = track.points[i + 1u];
+
+                    const float fracA      = 1.f - static_cast<float>(i) * invDenom;
+                    const float fracB      = 1.f - static_cast<float>(i + 1u) * invDenom;
+                    const float lifeRatioA = std::clamp(1.f - fracA, 0.f, 1.f);
+                    const float lifeRatioB = std::clamp(1.f - fracB, 0.f, 1.f);
+
+                    const float hwA   = (widthTaper <= 0.001f) ? baseHalfW : baseHalfW * (0.04f + 0.96f * std::pow(lifeRatioA, widthTaper));
+                    const float hwB   = (widthTaper <= 0.001f) ? baseHalfW : baseHalfW * (0.04f + 0.96f * std::pow(lifeRatioB, widthTaper));
+                    const float fadeA = (alphaTaper <= 0.001f) ? 1.f : std::pow(lifeRatioA, alphaTaper);
+                    const float fadeB = (alphaTaper <= 0.001f) ? 1.f : std::pow(lifeRatioB, alphaTaper);
+
+                    float uA = fracA + uvScrollOff;
+                    float uB = fracB + uvScrollOff;
+                    if (uvMode == 1u) {
+                        uA = arcDist[i] * invTileLen + uvScrollOff;
+                        uB = arcDist[i + 1u] * invTileLen + uvScrollOff;
+                    } else if (uvMode == 2u) {
+                        uA = static_cast<float>(segCount - i) + uvScrollOff;
+                        uB = static_cast<float>(segCount - (i + 1u)) + uvScrollOff;
+                    }
+
+                    segmentScratch.push_back({pA.position.x, pA.position.y, pA.position.z, hwA});
+                    segmentScratch.push_back({pB.position.x, pB.position.y, pB.position.z, hwB});
+                    segmentScratch.push_back({tangents[i].x, tangents[i].y, tangents[i].z, uA});
+                    segmentScratch.push_back({tangents[i + 1u].x, tangents[i + 1u].y, tangents[i + 1u].z, uB});
+                    segmentScratch.push_back(
+                        {pA.color.r * fadeA * emissiveScale, pA.color.g * fadeA * emissiveScale, pA.color.b * fadeA * emissiveScale, pA.color.a * fadeA});
+                    segmentScratch.push_back(
+                        {pB.color.r * fadeB * emissiveScale, pB.color.g * fadeB * emissiveScale, pB.color.b * fadeB * emissiveScale, pB.color.a * fadeB});
+                }
+            }
+
+            cpuSegmentCount = static_cast<uint32_t>(segmentScratch.size() / 6u);
+            if (cpuSegmentCount == 0u)
+                return aurora::FrameOperationComplete{};
+
+            const auto uploadedSegs = context.Upload(std::as_bytes(std::span{segmentScratch}), aurora::BufferUsageFlagBit::STORAGE);
+            if (const auto *e = std::get_if<aurora::FrameError>(&uploadedSegs))
+                return *e;
+            segmentsRange = std::get<aurora::RasterBufferRange>(uploadedSegs);
         }
-
-        // Pack smooth mitered camera-facing ribbon segments (6 float4s per segment).
-        segmentScratch.clear();
-        std::vector<Vector3> tangents;
-        for (const auto &[seed, track] : trailState.tracks) {
-            const size_t n = track.points.size();
-            if (n < 2u)
-                continue;
-            tangents.resize(n);
-            for (size_t i = 0; i < n; ++i) {
-                const Vector3 &prev = track.points[i > 0u ? i - 1u : 0u].position;
-                const Vector3 &next = track.points[i + 1u < n ? i + 1u : n - 1u].position;
-                tangents[i]         = SafeNorm({next.x - prev.x, next.y - prev.y, next.z - prev.z}, {0.f, 1.f, 0.f});
-            }
-            const float invDenom = 1.f / static_cast<float>(n - 1u);
-            for (size_t i = 0; i + 1u < n; ++i) {
-                const auto &pA = track.points[i];
-                const auto &pB = track.points[i + 1u];
-                // u = 0 at newest head (i == n-1), u = 1 at oldest tail (i == 0).
-                const float uA = 1.f - static_cast<float>(i) * invDenom;
-                const float uB = 1.f - static_cast<float>(i + 1u) * invDenom;
-
-                const float lifeRatioA = std::max(0.f, 1.f - uA);
-                const float lifeRatioB = std::max(0.f, 1.f - uB);
-                const float hwA        = baseHalfW * (0.08f + 0.92f * std::pow(lifeRatioA, 0.85f));
-                const float hwB        = baseHalfW * (0.08f + 0.92f * std::pow(lifeRatioB, 0.85f));
-                const float fadeA      = std::pow(lifeRatioA, 1.45f);
-                const float fadeB      = std::pow(lifeRatioB, 1.45f);
-
-                segmentScratch.push_back({pA.position.x, pA.position.y, pA.position.z, hwA});
-                segmentScratch.push_back({pB.position.x, pB.position.y, pB.position.z, hwB});
-                segmentScratch.push_back({tangents[i].x, tangents[i].y, tangents[i].z, uA});
-                segmentScratch.push_back({tangents[i + 1u].x, tangents[i + 1u].y, tangents[i + 1u].z, uB});
-                segmentScratch.push_back({pA.color.r * fadeA, pA.color.g * fadeA, pA.color.b * fadeA, pA.color.a * fadeA});
-                segmentScratch.push_back({pB.color.r * fadeB, pB.color.g * fadeB, pB.color.b * fadeB, pB.color.a * fadeB});
-            }
-        }
-
-        const uint32_t segmentCount = static_cast<uint32_t>(segmentScratch.size() / 6u);
-        if (segmentCount == 0u)
-            return aurora::FrameOperationComplete{};
-
-        const auto uploadedSegs = context.Upload(std::as_bytes(std::span{segmentScratch}), aurora::BufferUsageFlagBit::STORAGE);
-        if (const auto *e = std::get_if<aurora::FrameError>(&uploadedSegs))
-            return *e;
 
         auto sceneToLogical = aurora::RenderIdentityMatrix();
         sceneToLogical.v[5] = -1.f;
@@ -255,12 +323,12 @@ namespace sky::particle {
         params.cameraUp       = {viewInv.v[4], viewInv.v[5], viewInv.v[6], 0.f};
         params.cameraPosition = {viewInv.v[12], viewInv.v[13], viewInv.v[14], stage.view.view.projection.v[15] != 0.f ? 1.f : 0.f};
 
-        const auto fog     = stage.medium.value_or(aurora::SceneHeightFog{});
-        params.medium      = {fog.extinction, fog.baseHeight, 1.f / fog.scaleHeight, fog.maxDistance};
-        params.mediumColor = {fog.color.x, fog.color.y, fog.color.z,
-                              renderer.blend == ParticleBlendMode::ALPHA ? 0.f
-                              : renderer.blend == ParticleBlendMode::PREMULTIPLIED ? 1.f
-                                                                                   : 2.f};
+        const auto fog      = stage.medium.value_or(aurora::SceneHeightFog{});
+        params.medium       = {fog.extinction, fog.baseHeight, 1.f / fog.scaleHeight, fog.maxDistance};
+        params.mediumColor  = {fog.color.x, fog.color.y, fog.color.z,
+                               renderer.blend == ParticleBlendMode::ALPHA ? 0.f
+                               : renderer.blend == ParticleBlendMode::PREMULTIPLIED ? 1.f
+                                                                                    : 2.f};
         params.ribbonParams = {faceCamera ? 1.f : 0.f, 0.f, 0.f, 0.f};
         const auto volume   = aurora::PackSceneMedium(fog);
         std::copy(volume.begin(), volume.end(), params.volume);
@@ -271,7 +339,7 @@ namespace sky::particle {
             return r;
         if (const auto r = bindings.Image(shared::ParticleRibbonPassBindings::gRibbonTexture, *image); std::holds_alternative<aurora::FrameError>(r))
             return r;
-        if (const auto r = bindings.Sampler(shared::ParticleRibbonPassBindings::gRibbonSampler, ribbonSampler);
+        if (const auto r = bindings.Sampler(shared::ParticleRibbonPassBindings::gRibbonSampler, useRepeatU ? ribbonRepeatUSampler : ribbonSampler);
             std::holds_alternative<aurora::FrameError>(r))
             return r;
         if (const auto r = bindings.Image(shared::ParticleRibbonPassBindings::gRibbonTransmittance, stage.mediumLighting.transmittance);
@@ -286,7 +354,7 @@ namespace sky::particle {
         if (const auto r = bindings.Image(shared::ParticleRibbonPassBindings::gRibbonCloudScattering, stage.mediumLighting.cloudScattering);
             std::holds_alternative<aurora::FrameError>(r))
             return r;
-        if (const auto r = bindings.Storage(shared::ParticleRibbonPassBindings::gRibbonSegments, std::get<aurora::RasterBufferRange>(uploadedSegs));
+        if (const auto r = bindings.Storage(shared::ParticleRibbonPassBindings::gRibbonSegments, segmentsRange);
             std::holds_alternative<aurora::FrameError>(r))
             return r;
 
@@ -297,7 +365,11 @@ namespace sky::particle {
         draw.depth   = {true, false,
                         stage.view.view.depthMode == aurora::RenderDepthMode::REVERSE ? aurora::CompareOp::GREATER_OR_EQUAL
                                                                                       : aurora::CompareOp::LESS_OR_EQUAL};
-        draw.command = {6u, segmentCount, 0u, 0u};
+        if (gpuIndirect) {
+            draw.indirect = *gpuIndirect;
+        } else {
+            draw.command = {6u, cpuSegmentCount, 0u, 0u};
+        }
 
         const aurora::PassResourceBindings *groups[] = {&bindings};
         if (const auto applied = aurora::PassResourceBindings::Apply(context, draw, groups); std::holds_alternative<aurora::FrameError>(applied))
@@ -320,9 +392,10 @@ namespace sky::particle {
 
     void RibbonRendererBackend::OnRetired()
     {
-        ribbonShader   = nullptr;
-        reactiveShader = nullptr;
-        ribbonSampler  = nullptr;
+        ribbonShader         = nullptr;
+        reactiveShader       = nullptr;
+        ribbonSampler        = nullptr;
+        ribbonRepeatUSampler = nullptr;
         emitterTrails.clear();
         segmentScratch.clear();
         shaderBackend = aurora::API::DEFAULT;

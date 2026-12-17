@@ -92,6 +92,7 @@ namespace sky::particle {
                  SKY_PE(ParticleModifierMode, MULTIPLY_INITIAL)
                  SKY_PE(ParticleModifierMode, OVERRIDE)
                  SKY_PE(ParticleModifierMode, ADD)
+                 SKY_PE(ParticleModifierMode, MULTIPLY_CURRENT)
                  .EnumRange(ParticleModifierMode::MULTIPLY_INITIAL, ParticleModifierMode::END)
                  .GetStatus() && ok;
 
@@ -106,6 +107,7 @@ namespace sky::particle {
         ok = ctx->Register<ParticleRendererType>("ParticleRendererType")
                  SKY_PE(ParticleRendererType, SPRITE)
                  SKY_PE(ParticleRendererType, RIBBON)
+                 SKY_PE(ParticleRendererType, MESH)
                  .EnumRange(ParticleRendererType::SPRITE, ParticleRendererType::END)
                  .GetStatus() && ok;
 
@@ -113,7 +115,38 @@ namespace sky::particle {
                  SKY_PE(ParticleSpriteAlignment, CAMERA_FACING)
                  SKY_PE(ParticleSpriteAlignment, VELOCITY_STRETCHED)
                  SKY_PE(ParticleSpriteAlignment, AXIS_LOCKED)
+                 SKY_PE(ParticleSpriteAlignment, CUSTOM_AXIS)
                  .EnumRange(ParticleSpriteAlignment::CAMERA_FACING, ParticleSpriteAlignment::END)
+                 .GetStatus() && ok;
+
+        ok = ctx->Register<ParticleRingDistribution>("ParticleRingDistribution")
+                 SKY_PE(ParticleRingDistribution, RANDOM)
+                 SKY_PE(ParticleRingDistribution, UNIFORM)
+                 SKY_PE(ParticleRingDistribution, SWEEP_OVER_LIFE)
+                 .EnumRange(ParticleRingDistribution::RANDOM, ParticleRingDistribution::END)
+                 .GetStatus() && ok;
+
+        ok = ctx->Register<ParticleEventTrigger>("ParticleEventTrigger")
+                 SKY_PE(ParticleEventTrigger, ON_BIRTH)
+                 SKY_PE(ParticleEventTrigger, ON_DEATH)
+                 SKY_PE(ParticleEventTrigger, ON_COLLIDE)
+                 .EnumRange(ParticleEventTrigger::ON_BIRTH, ParticleEventTrigger::END)
+                 .GetStatus() && ok;
+
+        ok = ctx->Register<ParticleRibbonUvMode>("ParticleRibbonUvMode")
+                 SKY_PE(ParticleRibbonUvMode, STRETCH)
+                 SKY_PE(ParticleRibbonUvMode, TILE_WORLD)
+                 SKY_PE(ParticleRibbonUvMode, TILE_SEGMENT)
+                 .EnumRange(ParticleRibbonUvMode::STRETCH, ParticleRibbonUvMode::END)
+                 .GetStatus() && ok;
+
+        ok = ctx->Register<ParticleMeshPrimitive>("ParticleMeshPrimitive")
+                 SKY_PE(ParticleMeshPrimitive, CUBE)
+                 SKY_PE(ParticleMeshPrimitive, SPHERE)
+                 SKY_PE(ParticleMeshPrimitive, PYRAMID)
+                 SKY_PE(ParticleMeshPrimitive, RING_DISC)
+                 SKY_PE(ParticleMeshPrimitive, ASSET)
+                 .EnumRange(ParticleMeshPrimitive::CUBE, ParticleMeshPrimitive::END)
                  .GetStatus() && ok;
 
         ok = ctx->Register<ParticleBlendMode>("ParticleBlendMode")
@@ -159,16 +192,19 @@ namespace sky::particle {
                  SKY_PE(ParticleOpCode, SPAWN_SHAPE_CYLINDER)
                  SKY_PE(ParticleOpCode, SPAWN_SHAPE_RING)
                  SKY_PE(ParticleOpCode, SPAWN_SHAPE_LINE)
+                 SKY_PE(ParticleOpCode, SPAWN_SHAPE_TORUS)
                  SKY_PE(ParticleOpCode, INIT_VELOCITY_LINEAR)
                  SKY_PE(ParticleOpCode, INIT_VELOCITY_RADIAL)
                  SKY_PE(ParticleOpCode, INIT_VELOCITY_CONE)
                  SKY_PE(ParticleOpCode, INHERIT_EMITTER_VELOCITY)
+                 SKY_PE(ParticleOpCode, INIT_VELOCITY_TANGENTIAL)
                  SKY_PE(ParticleOpCode, FORCE_GRAVITY)
                  SKY_PE(ParticleOpCode, FORCE_WIND)
                  SKY_PE(ParticleOpCode, FORCE_POINT_ATTRACTOR)
                  SKY_PE(ParticleOpCode, FORCE_VORTEX)
                  SKY_PE(ParticleOpCode, FORCE_CURL_NOISE)
                  SKY_PE(ParticleOpCode, FORCE_ACCELERATION)
+                 SKY_PE(ParticleOpCode, FORCE_RADIAL_SPRING)
                  SKY_PE(ParticleOpCode, SOLVE_FORCES_AND_VELOCITY)
                  SKY_PE(ParticleOpCode, MOD_SIZE_OVER_LIFE)
                  SKY_PE(ParticleOpCode, MOD_COLOR_OVER_LIFE)
@@ -176,9 +212,11 @@ namespace sky::particle {
                  SKY_PE(ParticleOpCode, MOD_VELOCITY_SCALE_OVER_LIFE)
                  SKY_PE(ParticleOpCode, MOD_COLOR_BY_SPEED)
                  SKY_PE(ParticleOpCode, MOD_SUB_UV)
+                 SKY_PE(ParticleOpCode, MOD_FLICKER)
                  SKY_PE(ParticleOpCode, CONSTRAINT_KILL_BOX)
                  SKY_PE(ParticleOpCode, CONSTRAINT_KILL_SPHERE)
                  SKY_PE(ParticleOpCode, CONSTRAINT_PLANAR_COLLISION)
+                 SKY_PE(ParticleOpCode, CONSTRAINT_SPHERE_COLLISION)
                  .EnumRange(ParticleOpCode::EMITTER_LIFECYCLE, ParticleOpCode::END)
                  .GetStatus() && ok;
 
@@ -435,6 +473,10 @@ namespace sky::particle {
                  SKY_PF(SpawnShapeRingOp, rotationEuler)
                  SKY_PF(SpawnShapeRingOp, innerRadius).Property(kMin, Any(0.f))
                  SKY_PF(SpawnShapeRingOp, outerRadius).Property(kMin, Any(0.f))
+                 SKY_PF(SpawnShapeRingOp, startAngleDeg)
+                 SKY_PF(SpawnShapeRingOp, arcAngleDeg).Property(kMin, Any(0.f)).Property(kMax, Any(360.f))
+                 SKY_PF(SpawnShapeRingOp, distribution)
+                 SKY_PF(SpawnShapeRingOp, radiusScale)
                  .VerifyAllMembersRegistered()
                  .GetStatus() && ok;
         cat.BindOp<SpawnShapeRingOp>(ctx, ParticleOpCode::SPAWN_SHAPE_RING, ParticleStage::PARTICLE_SPAWN, true);
@@ -445,6 +487,17 @@ namespace sky::particle {
                  .VerifyAllMembersRegistered()
                  .GetStatus() && ok;
         cat.BindOp<SpawnShapeLineOp>(ctx, ParticleOpCode::SPAWN_SHAPE_LINE, ParticleStage::PARTICLE_SPAWN, true);
+
+        ok = ctx->Register<SpawnShapeTorusOp>("SpawnShapeTorusOp")
+                 SKY_PF(SpawnShapeTorusOp, offset)
+                 SKY_PF(SpawnShapeTorusOp, rotationEuler)
+                 SKY_PF(SpawnShapeTorusOp, majorRadius).Property(kMin, Any(0.f))
+                 SKY_PF(SpawnShapeTorusOp, minorRadius).Property(kMin, Any(0.f))
+                 SKY_PF(SpawnShapeTorusOp, arcAngleDeg).Property(kMin, Any(0.f)).Property(kMax, Any(360.f))
+                 SKY_PF(SpawnShapeTorusOp, surfaceOnly)
+                 .VerifyAllMembersRegistered()
+                 .GetStatus() && ok;
+        cat.BindOp<SpawnShapeTorusOp>(ctx, ParticleOpCode::SPAWN_SHAPE_TORUS, ParticleStage::PARTICLE_SPAWN, true);
 
         ok = ctx->Register<InitVelocityLinearOp>("InitVelocityLinearOp")
                  SKY_PF(InitVelocityLinearOp, velocity)
@@ -472,6 +525,16 @@ namespace sky::particle {
                  .VerifyAllMembersRegistered()
                  .GetStatus() && ok;
         cat.BindOp<InheritEmitterVelocityOp>(ctx, ParticleOpCode::INHERIT_EMITTER_VELOCITY, ParticleStage::PARTICLE_SPAWN, true);
+
+        ok = ctx->Register<InitVelocityTangentialOp>("InitVelocityTangentialOp")
+                 SKY_PF(InitVelocityTangentialOp, origin)
+                 SKY_PF(InitVelocityTangentialOp, axis)
+                 SKY_PF(InitVelocityTangentialOp, tangentialSpeed)
+                 SKY_PF(InitVelocityTangentialOp, radialSpeed)
+                 SKY_PF(InitVelocityTangentialOp, axialSpeed)
+                 .VerifyAllMembersRegistered()
+                 .GetStatus() && ok;
+        cat.BindOp<InitVelocityTangentialOp>(ctx, ParticleOpCode::INIT_VELOCITY_TANGENTIAL, ParticleStage::PARTICLE_SPAWN, true);
 
         // ---- Stage 4: Solver Update Ops ----
         ok = ctx->Register<GravityForceOp>("GravityForceOp")
@@ -530,8 +593,22 @@ namespace sky::particle {
                  .GetStatus() && ok;
         cat.BindOp<AccelerationForceOp>(ctx, ParticleOpCode::FORCE_ACCELERATION, ParticleStage::SOLVER_UPDATE, true);
 
+        ok = ctx->Register<RadialSpringForceOp>("RadialSpringForceOp")
+                 SKY_PF(RadialSpringForceOp, origin)
+                 SKY_PF(RadialSpringForceOp, axis)
+                 SKY_PF(RadialSpringForceOp, targetRadius)
+                 SKY_PF(RadialSpringForceOp, stiffness)
+                 SKY_PF(RadialSpringForceOp, damping).Property(kMin, Any(0.f))
+                 SKY_PF(RadialSpringForceOp, axialStiffness).Property(kMin, Any(0.f))
+                 SKY_PF(RadialSpringForceOp, cylindrical)
+                 SKY_PF(RadialSpringForceOp, space)
+                 .VerifyAllMembersRegistered()
+                 .GetStatus() && ok;
+        cat.BindOp<RadialSpringForceOp>(ctx, ParticleOpCode::FORCE_RADIAL_SPRING, ParticleStage::SOLVER_UPDATE, true);
+
         ok = ctx->Register<SolveForcesOp>("SolveForcesOp")
                  SKY_PF(SolveForcesOp, linearDrag)
+                 SKY_PF(SolveForcesOp, quadraticDrag).Property(kMin, Any(0.f))
                  SKY_PF(SolveForcesOp, angularDrag).Property(kMin, Any(0.f))
                  SKY_PF(SolveForcesOp, maxSpeed).Property(kMin, Any(0.f))
                  .VerifyAllMembersRegistered()
@@ -584,6 +661,16 @@ namespace sky::particle {
                  .GetStatus() && ok;
         cat.BindOp<SubUvAnimationOp>(ctx, ParticleOpCode::MOD_SUB_UV, ParticleStage::SOLVER_UPDATE, true);
 
+        ok = ctx->Register<FlickerOverLifeOp>("FlickerOverLifeOp")
+                 SKY_PF(FlickerOverLifeOp, frequency).Property(kMin, Any(0.f))
+                 SKY_PF(FlickerOverLifeOp, amplitude).Property(kMin, Any(0.f)).Property(kMax, Any(1.f))
+                 SKY_PF(FlickerOverLifeOp, phaseJitter).Property(kMin, Any(0.f)).Property(kMax, Any(1.f))
+                 SKY_PF(FlickerOverLifeOp, affectAlpha)
+                 SKY_PF(FlickerOverLifeOp, affectSize)
+                 .VerifyAllMembersRegistered()
+                 .GetStatus() && ok;
+        cat.BindOp<FlickerOverLifeOp>(ctx, ParticleOpCode::MOD_FLICKER, ParticleStage::SOLVER_UPDATE, true);
+
         ok = ctx->Register<KillBoxConstraintOp>("KillBoxConstraintOp")
                  SKY_PF(KillBoxConstraintOp, min)
                  SKY_PF(KillBoxConstraintOp, max)
@@ -614,15 +701,32 @@ namespace sky::particle {
                  .GetStatus() && ok;
         cat.BindOp<PlanarCollisionConstraintOp>(ctx, ParticleOpCode::CONSTRAINT_PLANAR_COLLISION, ParticleStage::SOLVER_UPDATE, true);
 
+        ok = ctx->Register<SphereCollisionConstraintOp>("SphereCollisionConstraintOp")
+                 SKY_PF(SphereCollisionConstraintOp, center)
+                 SKY_PF(SphereCollisionConstraintOp, radius).Property(kMin, Any(0.001f))
+                 SKY_PF(SphereCollisionConstraintOp, bounce).Property(kMin, Any(0.f)).Property(kMax, Any(2.f))
+                 SKY_PF(SphereCollisionConstraintOp, friction).Property(kMin, Any(0.f)).Property(kMax, Any(1.f))
+                 SKY_PF(SphereCollisionConstraintOp, particleRadius).Property(kMin, Any(0.f))
+                 SKY_PF(SphereCollisionConstraintOp, inside)
+                 SKY_PF(SphereCollisionConstraintOp, killOnCollide)
+                 SKY_PF(SphereCollisionConstraintOp, space)
+                 .VerifyAllMembersRegistered()
+                 .GetStatus() && ok;
+        cat.BindOp<SphereCollisionConstraintOp>(ctx, ParticleOpCode::CONSTRAINT_SPHERE_COLLISION, ParticleStage::SOLVER_UPDATE, true);
+
         // ---- Stage 5: Pluggable Renderer Configs ----
         ok = ctx->Register<SpriteRendererConfig>("SpriteRendererConfig")
                  SKY_PF(SpriteRendererConfig, alignment)
                  SKY_PF(SpriteRendererConfig, blend)
                  SKY_PF(SpriteRendererConfig, texture).Property(kAsset, Any(std::string("AuroraTexture")))
                  SKY_PF(SpriteRendererConfig, pivotOffset)
+                 SKY_PF(SpriteRendererConfig, facingAxis)
                  SKY_PF(SpriteRendererConfig, velocityStretch).Property(kMin, Any(0.f)).Property(kMax, Any(10.f))
                  SKY_PF(SpriteRendererConfig, stretchMinLength).Property(kMin, Any(0.f))
                  SKY_PF(SpriteRendererConfig, stretchMaxLength).Property(kMin, Any(0.f))
+                 SKY_PF(SpriteRendererConfig, emissiveScale).Property(kMin, Any(0.f))
+                 SKY_PF(SpriteRendererConfig, softParticles)
+                 SKY_PF(SpriteRendererConfig, softFadeDistance).Property(kMin, Any(0.001f))
                  .VerifyAllMembersRegistered()
                  .GetStatus() && ok;
         cat.BindRenderer<SpriteRendererConfig>(ctx, ParticleRendererType::SPRITE);
@@ -633,9 +737,40 @@ namespace sky::particle {
                  SKY_PF(RibbonRendererConfig, width).Property(kMin, Any(0.001f))
                  SKY_PF(RibbonRendererConfig, tessellation).Property(kMin, Any(1u)).Property(kMax, Any(32u))
                  SKY_PF(RibbonRendererConfig, faceCamera)
+                 SKY_PF(RibbonRendererConfig, uvMode)
+                 SKY_PF(RibbonRendererConfig, uvTileLength).Property(kMin, Any(0.01f))
+                 SKY_PF(RibbonRendererConfig, uvScrollSpeed)
+                 SKY_PF(RibbonRendererConfig, widthTaper).Property(kMin, Any(0.f))
+                 SKY_PF(RibbonRendererConfig, alphaTaper).Property(kMin, Any(0.f))
+                 SKY_PF(RibbonRendererConfig, minSegmentDistance).Property(kMin, Any(0.0001f))
+                 SKY_PF(RibbonRendererConfig, emissiveScale).Property(kMin, Any(0.f))
                  .VerifyAllMembersRegistered()
                  .GetStatus() && ok;
         cat.BindRenderer<RibbonRendererConfig>(ctx, ParticleRendererType::RIBBON);
+
+        ok = ctx->Register<MeshRendererConfig>("MeshRendererConfig")
+                 SKY_PF(MeshRendererConfig, primitive)
+                 SKY_PF(MeshRendererConfig, mesh).Property(kAsset, Any(std::string("AuroraMesh")))
+                 SKY_PF(MeshRendererConfig, texture).Property(kAsset, Any(std::string("AuroraTexture")))
+                 SKY_PF(MeshRendererConfig, blend)
+                 SKY_PF(MeshRendererConfig, meshScale)
+                 SKY_PF(MeshRendererConfig, emissiveScale).Property(kMin, Any(0.f))
+                 SKY_PF(MeshRendererConfig, velocityAlign)
+                 SKY_PF(MeshRendererConfig, doubleSided)
+                 .VerifyAllMembersRegistered()
+                 .GetStatus() && ok;
+        cat.BindRenderer<MeshRendererConfig>(ctx, ParticleRendererType::MESH);
+
+        ok = ctx->Register<ParticleSubEmitterRule>("ParticleSubEmitterRule")
+                 SKY_PF(ParticleSubEmitterRule, targetEmitter)
+                 SKY_PF(ParticleSubEmitterRule, trigger)
+                 SKY_PF(ParticleSubEmitterRule, spawnCount).Property(kMin, Any(1u)).Property(kMax, Any(64u))
+                 SKY_PF(ParticleSubEmitterRule, probability).Property(kMin, Any(0.f)).Property(kMax, Any(1.f))
+                 SKY_PF(ParticleSubEmitterRule, inheritVelocity).Property(kMin, Any(0.f)).Property(kMax, Any(4.f))
+                 SKY_PF(ParticleSubEmitterRule, inheritColor)
+                 SKY_PF(ParticleSubEmitterRule, inheritSizeScale).Property(kMin, Any(0.f))
+                 .VerifyAllMembersRegistered()
+                 .GetStatus() && ok;
 
         // ---- System / Emitter / Stage Nodes ----
         ok = ctx->Register<ParticleStageOpNode>("ParticleStageOpNode")
@@ -661,6 +796,7 @@ namespace sky::particle {
                  SKY_PF(ParticleEmitterDesc, particleSpawn)
                  SKY_PF(ParticleEmitterDesc, solverUpdate)
                  SKY_PF(ParticleEmitterDesc, renderers)
+                 SKY_PF(ParticleEmitterDesc, subEmitters)
                  .VerifyAllMembersRegistered()
                  .GetStatus() && ok;
 
@@ -686,6 +822,8 @@ namespace sky::particle {
                  SKY_PF(ParticleRuntimeEmitterTelemetry, culled).Property(kReadOnly, Any(true))
                  SKY_PF(ParticleRuntimeEmitterTelemetry, lodRateScale).Property(kReadOnly, Any(true))
                  SKY_PF(ParticleRuntimeEmitterTelemetry, cpuSimMs).Property(kReadOnly, Any(true))
+                 SKY_PF(ParticleRuntimeEmitterTelemetry, effectiveSpawnBudget).Property(kReadOnly, Any(true))
+                 SKY_PF(ParticleRuntimeEmitterTelemetry, budgetStarved).Property(kReadOnly, Any(true))
                  SKY_PF(ParticleRuntimeEmitterTelemetry, fallbackReason).Property(kReadOnly, Any(true))
                  .VerifyAllMembersRegistered()
                  .GetStatus() && ok;

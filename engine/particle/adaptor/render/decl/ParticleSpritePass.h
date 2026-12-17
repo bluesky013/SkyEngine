@@ -14,6 +14,9 @@
     F(T, FLOAT4, spriteParams0)                                                                                                                      \
     F(T, FLOAT4, spriteParams1)                                                                                                                      \
     F(T, FLOAT4, subUvParams)                                                                                                                        \
+    F(T, FLOAT4, facingAxis)                                                                                                                         \
+    F(T, FLOAT4, softParams)                                                                                                                         \
+    F(T, FLOAT4, projParams)                                                                                                                         \
     A(T, FLOAT4, volume, ::sky::aurora::SCENE_MEDIUM_VECTOR_COUNT)
 
 #define AURORA_PARTICLE_SPRITE_RESOURCES(R)                                                                                                          \
@@ -25,7 +28,9 @@
     R(TEXTURE, TEXTURE2D, FLOAT4, gParticleMultipleScattering, 1, 5)                                                                                 \
     R(TEXTURE, TEXTURE2D, FLOAT4, gParticleCloudScattering, 1, 6)                                                                                    \
     R(STRUCTURED, FLOAT4, gParticleStates, 1, 7)                                                                                                     \
-    R(STRUCTURED, UINT, gAliveIndices, 1, 8)
+    R(STRUCTURED, UINT, gAliveIndices, 1, 8)                                                                                                         \
+    R(TEXTURE, TEXTURE2D, FLOAT, gSceneDepth, 1, 9)                                                                                                  \
+    R(SAMPLER, REGULAR, gDepthSampler, 1, 10)
 
 AURORA_SHADER_PASS(sky::particle::shared, ParticleSpritePass, AURORA_PARTICLE_SPRITE_RESOURCES)
 

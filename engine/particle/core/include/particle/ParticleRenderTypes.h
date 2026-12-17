@@ -20,6 +20,7 @@ namespace sky::particle {
         ParticleSimSpace              simSpace       = ParticleSimSpace::WORLD;
         uint32_t                      subUvColumns   = 1u;
         uint32_t                      subUvRows      = 1u;
+        float                         elapsedTime    = 0.f;
         std::vector<ParticleState>    states;    // Dense alive particles (96B each).
         std::vector<CompiledRenderer> renderers; // Renderer backends consume states via unified SSBO.
     };

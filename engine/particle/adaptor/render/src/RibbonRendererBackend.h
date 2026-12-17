@@ -37,20 +37,34 @@ namespace sky::particle {
             bool                   seenThisRev = false;
         };
 
+        struct TrailKey {
+            Uuid     instanceId;
+            uint32_t rendererIndex = 0u;
+            bool     operator==(const TrailKey &) const = default;
+        };
+
+        struct TrailKeyHash {
+            size_t operator()(const TrailKey &k) const noexcept
+            {
+                return std::hash<Uuid>{}(k.instanceId) ^ (static_cast<size_t>(k.rendererIndex) * 2654435761u);
+            }
+        };
+
         struct EmitterTrailState {
             uint64_t                                 lastRevision  = UINT64_MAX;
             uint64_t                                 lastSeenFrame = 0u;
             std::unordered_map<uint32_t, TrailTrack> tracks;
         };
 
-        aurora::ShaderPtr                              ribbonShader;
-        aurora::ShaderPtr                              reactiveShader;
-        aurora::SamplerPtr                             ribbonSampler;
-        aurora::API                                    shaderBackend = aurora::API::DEFAULT;
-        uint64_t                                       shaderEpoch   = 0u;
-        uint64_t                                       frameCounter  = 0u;
-        std::unordered_map<Uuid, EmitterTrailState>    emitterTrails;
-        std::vector<Vector4>                           segmentScratch;
+        aurora::ShaderPtr                                             ribbonShader;
+        aurora::ShaderPtr                                             reactiveShader;
+        aurora::SamplerPtr                                            ribbonSampler;
+        aurora::SamplerPtr                                            ribbonRepeatUSampler;
+        aurora::API                                                   shaderBackend = aurora::API::DEFAULT;
+        uint64_t                                                      shaderEpoch   = 0u;
+        uint64_t                                                      frameCounter  = 0u;
+        std::unordered_map<TrailKey, EmitterTrailState, TrailKeyHash> emitterTrails;
+        std::vector<Vector4>                                          segmentScratch;
     };
 
 } // namespace sky::particle

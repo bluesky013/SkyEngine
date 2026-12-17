@@ -14,6 +14,10 @@
                     {
                         "source": "adaptor/render/decl/ParticleRibbonPass.h",
                         "include": "particle/ParticleRibbonPass.h"
+                    },
+                    {
+                        "source": "adaptor/render/decl/ParticleMeshPass.h",
+                        "include": "particle/ParticleMeshPass.h"
                     }
                 ],
                 "programs": [
@@ -36,9 +40,19 @@
                         "variants": [{}]
                     },
                     {
+                        "path": "particle/ParticleMeshRender.slang",
+                        "entries": [
+                            {"stage": "vertex", "name": "VSMain"},
+                            {"stage": "fragment", "name": "FSMain"},
+                            {"stage": "fragment", "name": "FSReactive"}
+                        ],
+                        "variants": [{}]
+                    },
+                    {
                         "path": "particle/ParticleInitFreeList.slang",
                         "entries": [
-                            {"stage": "compute", "name": "CSMain"}
+                            {"stage": "compute", "name": "CSMain"},
+                            {"stage": "compute", "name": "CSZeroBuffer"}
                         ],
                         "variants": [{}]
                     },
@@ -50,10 +64,20 @@
                         "variants": [{}]
                     },
                     {
+                        "path": "particle/ParticleSpawnFromEvents.slang",
+                        "entries": [
+                            {"stage": "compute", "name": "CSMain"}
+                        ],
+                        "variants": [{}]
+                    },
+                    {
                         "path": "particle/ParticlePrepareArgs.slang",
                         "entries": [
+                            {"stage": "compute", "name": "CSBeginStep"},
                             {"stage": "compute", "name": "CSPrepareSim"},
-                            {"stage": "compute", "name": "CSBuildDraw"}
+                            {"stage": "compute", "name": "CSBuildDraw"},
+                            {"stage": "compute", "name": "CSBuildMeshDraw"},
+                            {"stage": "compute", "name": "CSPrepareEventSpawn"}
                         ],
                         "variants": [{}]
                     },
@@ -61,6 +85,15 @@
                         "path": "particle/ParticleSimulate.slang",
                         "entries": [
                             {"stage": "compute", "name": "CSMain"}
+                        ],
+                        "variants": [{}]
+                    },
+                    {
+                        "path": "particle/ParticleRibbonTrail.slang",
+                        "entries": [
+                            {"stage": "compute", "name": "CSClearTrails"},
+                            {"stage": "compute", "name": "CSPrepareRibbon"},
+                            {"stage": "compute", "name": "CSUpdateAndBuildRibbon"}
                         ],
                         "variants": [{}]
                     }

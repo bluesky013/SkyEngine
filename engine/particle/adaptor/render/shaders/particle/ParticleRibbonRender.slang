@@ -58,11 +58,11 @@ float4 SampleRibbonColor(VSOut input)
 {
     float4 tex   = gRibbonTexture.Sample(gRibbonSampler, input.uv);
     // Smooth cylindrical glow cross-section across ribbon width so trails look silky and luminous.
-    float  edge  = saturate(1.0 - abs(input.uv.y * 2.0 - 1.0));
-    float  cross = pow(edge, 1.35);
-    float4 color = tex * input.color;
-    color.rgb *= (0.45 + 0.55 * cross);
-    color.a *= cross;
+    float  edge         = saturate(1.0 - abs(input.uv.y * 2.0 - 1.0));
+    float  crossProfile = (edge > 0.0) ? pow(edge, 1.35) : 0.0;
+    float4 color        = tex * input.color;
+    color.rgb *= (0.45 + 0.55 * crossProfile);
+    color.a *= crossProfile;
     return color;
 }
 

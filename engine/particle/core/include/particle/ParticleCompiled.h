@@ -1,7 +1,8 @@
 #pragma once
 
+#include <core/util/Uuid.h>
 #include <particle/ParticleGpuLayout.h>
-#include <particle/ParticleSystemDesc.h>
+#include <particle/ParticleTypes.h>
 
 #include <cstdint>
 #include <string>
@@ -18,15 +19,27 @@ namespace sky::particle {
         float   SampleChannel(uint32_t row, uint32_t channel, float t) const noexcept;
     };
 
-    enum class DynamicBindingKind : uint8_t { FLOAT_SCALAR, VEC3_XYZ, COLOR_RGBA, END };
+    enum class DynamicBindingKind : uint8_t { FLOAT_SCALAR, VEC3_XYZ, COLOR_RGBA, CURVE_SCALAR, END };
 
     struct DynamicParamBinding {
         uint32_t           userParamIndex     = INVALID_PARTICLE_SLOT;
         uint32_t           dynamicFloat4Index = 0u;
-        uint32_t           channel            = 0u; // 0..3 for FLOAT_SCALAR
+        uint32_t           channel            = 0u; // 0..3 for FLOAT_SCALAR / CURVE_SCALAR
         DynamicBindingKind kind               = DynamicBindingKind::FLOAT_SCALAR;
         float              scale              = 1.f;
         Vector3            bias{0.f, 0.f, 0.f};
+        uint32_t           lutRow             = INVALID_PARTICLE_SLOT;
+        uint32_t           lutChannel         = 0u;
+    };
+
+    struct CompiledSubEmitterRule {
+        uint32_t             targetEmitterIndex = INVALID_PARTICLE_SLOT;
+        ParticleEventTrigger trigger            = ParticleEventTrigger::ON_DEATH;
+        uint32_t             spawnCount         = 8u;
+        float                probability        = 1.f;
+        float                inheritVelocity    = 0.35f;
+        bool                 inheritColor       = true;
+        float                inheritSizeScale   = 0.5f;
     };
 
     struct CompiledBurstEntry {
@@ -77,6 +90,7 @@ namespace sky::particle {
         ParticleRendererType type       = ParticleRendererType::SPRITE;
         ParticleBlendMode    blend      = ParticleBlendMode::ALPHA;
         Uuid                 texture;
+        Uuid                 mesh;
         uint32_t             variantKey = 0u;
         std::vector<Vector4> paramBlock; // Variable-length 16B GPU render parameters.
     };
@@ -88,30 +102,33 @@ namespace sky::particle {
         mix(static_cast<uint32_t>(r.type));
         mix(static_cast<uint32_t>(r.blend));
         mix(r.texture ? 1u : 0u);
+        mix(r.mesh ? 1u : 0u);
         return key;
     }
 
     struct CompiledEmitterProgram {
-        uint64_t                         hash      = 0u;
-        Name                             name;
-        bool                             enabled   = true;
-        ParticleSimTarget                simTarget = ParticleSimTarget::CPU;
-        ParticleSimSpace                 simSpace  = ParticleSimSpace::WORLD;
-        uint32_t                         capacity  = 0u;
-        CompiledEmitterControl           control;
-        uint32_t                         spawnOpOffset  = 0u;
-        uint32_t                         spawnOpCount   = 0u;
-        uint32_t                         solverOpOffset = 0u;
-        uint32_t                         solverOpCount  = 0u;
-        uint32_t                         subUvColumns   = 1u;
-        uint32_t                         subUvRows      = 1u;
-        std::vector<GpuStageOp>          opStream;
-        std::vector<Vector4>             paramArena;
-        uint32_t                         dynamicFloat4Count = 0u;
-        std::vector<DynamicParamBinding> dynamicBindings;
-        ParticleLutAtlas                 lutAtlas;
-        std::vector<CompiledRenderer>    renderers;
-        uint64_t                         estimatedGpuBytes = 0u;
+        uint64_t                            hash      = 0u;
+        Name                                name;
+        bool                                enabled   = true;
+        ParticleSimTarget                   simTarget = ParticleSimTarget::CPU;
+        ParticleSimSpace                    simSpace  = ParticleSimSpace::WORLD;
+        uint32_t                            capacity  = 0u;
+        CompiledEmitterControl              control;
+        uint32_t                            spawnOpOffset    = 0u;
+        uint32_t                            spawnOpCount     = 0u;
+        uint32_t                            solverOpOffset   = 0u;
+        uint32_t                            solverOpCount    = 0u;
+        uint32_t                            subUvColumns     = 1u;
+        uint32_t                            subUvRows        = 1u;
+        uint32_t                            eventTriggerMask = 0u;
+        std::vector<GpuStageOp>             opStream;
+        std::vector<Vector4>                paramArena;
+        uint32_t                            dynamicFloat4Count = 0u;
+        std::vector<DynamicParamBinding>    dynamicBindings;
+        ParticleLutAtlas                    lutAtlas;
+        std::vector<CompiledRenderer>       renderers;
+        std::vector<CompiledSubEmitterRule> subEmitters;
+        uint64_t                            estimatedGpuBytes = 0u;
     };
 
     struct CompiledParticleSystem {

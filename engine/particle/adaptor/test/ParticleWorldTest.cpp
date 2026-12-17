@@ -9,6 +9,7 @@
 #include <particle/ParticleGpuContract.h>
 #include <particle/ParticleSystemDesc.h>
 #include <particle/ParticleTypes.h>
+#include <particle/ParticleView.h>
 #include <particle/assets/ParticleEffectAsset.h>
 #include <particle/assets/ParticlePreviewEffectRegistry.h>
 #include <particle/world/ParticleComponent.h>
@@ -289,7 +290,7 @@ TEST(ParticleWorld, MultiEmitterUserParamOverridesAssetLodAndExplicitGpuFallback
     world.Reset(nullptr);
 }
 
-TEST(ParticleWorld, GpuRibbonEmitterFallsBackExplicitlyToCpu)
+TEST(ParticleWorld, GpuRibbonEmitterRunsNativelyOnGpuWhenSupported)
 {
     ParticleSystemDesc desc;
     auto               ribbonEm = MakeParticleEmitterPreset(ParticlePresetKind::SPARKS, Name("gpu_ribbon"));
@@ -308,7 +309,7 @@ TEST(ParticleWorld, GpuRibbonEmitterFallsBackExplicitlyToCpu)
     ASSERT_TRUE(world);
     auto *system = new ParticleSystem();
     world->AddSubSystem(Name(ParticleSystem::NAME.data()), system);
-    auto *actor = world->CreateActor("GpuRibbonFallback");
+    auto *actor = world->CreateActor("GpuRibbonNative");
     ASSERT_TRUE(actor);
     auto *component = actor->AddComponent<ParticleComponent>();
     ASSERT_TRUE(component);
@@ -326,11 +327,97 @@ TEST(ParticleWorld, GpuRibbonEmitterFallsBackExplicitlyToCpu)
     ASSERT_EQ(telemetry.size(), 1u);
     ASSERT_EQ(telemetry[0].emitters.size(), 1u);
     EXPECT_EQ(telemetry[0].emitters[0].requestedSimTarget, ParticleSimTarget::GPU);
-    EXPECT_EQ(telemetry[0].emitters[0].actualSimTarget, ParticleSimTarget::CPU);
-    EXPECT_FALSE(telemetry[0].emitters[0].fallbackReason.empty());
-    EXPECT_GT(telemetry[0].emitters[0].aliveCount, 0u);
+    EXPECT_EQ(telemetry[0].emitters[0].actualSimTarget, ParticleSimTarget::GPU);
+    EXPECT_TRUE(telemetry[0].emitters[0].fallbackReason.empty());
+    EXPECT_FALSE(telemetry[0].emitters[0].budgetStarved);
 
     Interface<IParticleGpuCapabilityProvider>::Get()->UnRegister();
+    ParticlePreviewEffectRegistry::Get()->Clear(world->GetRuntimeId(), effectId);
+    world.Reset(nullptr);
+}
+
+TEST(ParticleWorld, SeparateGpuBudgetPreventsStarvingDownstreamCpuEmitters)
+{
+    ParticleSystemDesc desc;
+    auto               gpuHeavy = MakeParticleEmitterPreset(ParticlePresetKind::SPARKS, Name("gpu_heavy"));
+    gpuHeavy.simTarget          = ParticleSimTarget::GPU;
+    gpuHeavy.capacity           = 65536u; // Would have consumed 100% of old shared 65536 budget!
+    auto cpuTail                = MakeParticleEmitterPreset(ParticlePresetKind::SPARKS, Name("cpu_tail"));
+    cpuTail.simTarget           = ParticleSimTarget::CPU;
+    cpuTail.capacity            = 128u;
+    cpuTail.emitterUpdate       = {ParticleStageOpNode{Name("rate"), true, SpawnRateOp{MakeFloatConst(100.f)}}};
+    desc.emitters.push_back(std::move(gpuHeavy));
+    desc.emitters.push_back(std::move(cpuTail));
+    const auto data = CompilePreview(desc);
+
+    MockGpuCaps gpuCaps;
+    gpuCaps.caps = {true, true, true, true};
+    Interface<IParticleGpuCapabilityProvider>::Get()->Register(gpuCaps);
+
+    CounterPtr<World> world(World::CreateWorld());
+    ASSERT_TRUE(world);
+    auto *system = new ParticleSystem();
+    world->AddSubSystem(Name(ParticleSystem::NAME.data()), system);
+    auto *actor = world->CreateActor("BudgetTest");
+    ASSERT_TRUE(actor);
+    auto *component = actor->AddComponent<ParticleComponent>();
+    ASSERT_TRUE(component);
+    const Uuid effectId = Uuid::Create();
+    component->SetEffect(effectId);
+    ParticlePreviewEffectRegistry::Get()->Set(world->GetRuntimeId(), effectId, data);
+
+    world->StartSimulation();
+    world->Tick(0.2f);
+    const auto telemetry = system->CollectRuntimeTelemetry();
+    ASSERT_EQ(telemetry.size(), 1u);
+    ASSERT_EQ(telemetry[0].emitters.size(), 2u);
+    EXPECT_EQ(telemetry[0].emitters[0].actualSimTarget, ParticleSimTarget::GPU);
+    EXPECT_EQ(telemetry[0].emitters[1].actualSimTarget, ParticleSimTarget::CPU);
+    EXPECT_GT(telemetry[0].emitters[1].aliveCount, 0u);
+    EXPECT_FALSE(telemetry[0].emitters[1].budgetStarved);
+
+    Interface<IParticleGpuCapabilityProvider>::Get()->UnRegister();
+    ParticlePreviewEffectRegistry::Get()->Clear(world->GetRuntimeId(), effectId);
+    world.Reset(nullptr);
+}
+
+TEST(ParticleWorld, SubEmitterOrderRunsParentBeforeChildEvenWhenListedSecond)
+{
+    ParticleSystemDesc desc;
+    // List child BEFORE parent in asset to verify topological ordering!
+    auto child          = MakeParticleEmitterPreset(ParticlePresetKind::SPARKS, Name("child"));
+    child.simTarget     = ParticleSimTarget::CPU;
+    child.emitterUpdate.clear();
+
+    auto parent          = MakeParticleEmitterPreset(ParticlePresetKind::SPARKS, Name("parent"));
+    parent.simTarget     = ParticleSimTarget::CPU;
+    parent.emitterUpdate = {ParticleStageOpNode{Name("b"), true, SpawnBurstOp{0.f, 5u, 5u, 1u, 0.f, 1.f}}};
+    parent.subEmitters.push_back(ParticleSubEmitterRule{Name("child"), ParticleEventTrigger::ON_BIRTH, 2u, 1.f, 0.5f, true, 0.f});
+
+    desc.emitters.push_back(std::move(child));
+    desc.emitters.push_back(std::move(parent));
+    const auto data = CompilePreview(desc);
+
+    CounterPtr<World> world(World::CreateWorld());
+    ASSERT_TRUE(world);
+    auto *system = new ParticleSystem();
+    world->AddSubSystem(Name(ParticleSystem::NAME.data()), system);
+    auto *actor = world->CreateActor("SubEmitterOrder");
+    ASSERT_TRUE(actor);
+    auto *component = actor->AddComponent<ParticleComponent>();
+    ASSERT_TRUE(component);
+    const Uuid effectId = Uuid::Create();
+    component->SetEffect(effectId);
+    ParticlePreviewEffectRegistry::Get()->Set(world->GetRuntimeId(), effectId, data);
+
+    world->StartSimulation();
+    world->Tick(0.05f);
+    const auto telemetry = system->CollectRuntimeTelemetry();
+    ASSERT_EQ(telemetry.size(), 1u);
+    ASSERT_EQ(telemetry[0].emitters.size(), 2u);
+    EXPECT_EQ(telemetry[0].emitters[0].aliveCount, 10u); // child spawned 5 * 2 on the VERY SAME tick!
+    EXPECT_EQ(telemetry[0].emitters[1].aliveCount, 5u);  // parent
+
     ParticlePreviewEffectRegistry::Get()->Clear(world->GetRuntimeId(), effectId);
     world.Reset(nullptr);
 }
@@ -372,4 +459,79 @@ TEST(ParticleWorld, ConfigValidationRangeIsExplicit)
     config.lodMinRate = .5f;
     config.lodEnd     = config.lodStart - 1.f;
     EXPECT_FALSE(ValidateParticleWorldConfig(config, error));
+}
+
+TEST(ParticleWorld, GpuOnceDrainsBeforeCompleteAndPausedParentSuppressesSubEmitterLinks)
+{
+    struct CaptureSink final : public IParticleRenderSink {
+        void Submit(std::shared_ptr<const ParticleRenderFrame> frame) override { lastFrame = std::move(frame); }
+        void RemoveWorld(const Uuid &) override { lastFrame.reset(); }
+        std::shared_ptr<const ParticleRenderFrame> lastFrame;
+    };
+
+    ParticleSystemDesc desc;
+    auto               parent = MakeParticleEmitterPreset(ParticlePresetKind::SPARKS, Name("parent_gpu"));
+    parent.simTarget          = ParticleSimTarget::GPU;
+    parent.emitterInit        = {ParticleStageOpNode{Name("life"), true,
+                                                     EmitterLifecycleOp{0.2f, 0.f, ParticleLoopMode::ONCE, 1u,
+                                                                        ParticleCompletionMode::COMPLETE_WHEN_EMPTY}}};
+    parent.emitterUpdate      = {ParticleStageOpNode{Name("burst"), true, SpawnBurstOp{0.f, 4u, 4u, 1u, 0.f, 1.f}}};
+    parent.particleSpawn      = {ParticleStageOpNode{Name("init"), true, InitAttributesOp{MakeFloatConst(0.5f)}}};
+    parent.subEmitters.push_back(ParticleSubEmitterRule{Name("child_gpu"), ParticleEventTrigger::ON_DEATH, 2u, 1.f, 0.3f, true, 0.f});
+
+    auto child          = MakeParticleEmitterPreset(ParticlePresetKind::SPARKS, Name("child_gpu"));
+    child.simTarget     = ParticleSimTarget::GPU;
+    child.emitterUpdate.clear();
+
+    desc.emitters.push_back(std::move(parent));
+    desc.emitters.push_back(std::move(child));
+    const auto data = CompilePreview(desc);
+
+    MockGpuCaps gpuCaps;
+    gpuCaps.caps = {true, true, true, true};
+    CaptureSink sink;
+    Interface<IParticleGpuCapabilityProvider>::Get()->Register(gpuCaps);
+    Interface<IParticleRenderSink>::Get()->Register(sink);
+
+    CounterPtr<World> world(World::CreateWorld());
+    ASSERT_TRUE(world);
+    auto *system = new ParticleSystem();
+    world->AddSubSystem(Name(ParticleSystem::NAME.data()), system);
+    auto *actor = world->CreateActor("GpuDrainAndLinkTest");
+    ASSERT_TRUE(actor);
+    auto *component = actor->AddComponent<ParticleComponent>();
+    ASSERT_TRUE(component);
+    const Uuid effectId = Uuid::Create();
+    component->SetEffect(effectId);
+    ParticlePreviewEffectRegistry::Get()->Set(world->GetRuntimeId(), effectId, data);
+
+    world->StartSimulation();
+    // Tick past duration=0.2s while particle lifetime=0.5s is still draining -> parent MUST stay COMPLETING and simulating!
+    world->Tick(0.25f);
+    ASSERT_TRUE(sink.lastFrame);
+    ASSERT_EQ(sink.lastFrame->gpuFrames.size(), 2u);
+    EXPECT_TRUE(sink.lastFrame->gpuFrames[0].simulateThisFrame);
+    EXPECT_EQ(sink.lastFrame->gpuFrames[1].incomingSubEmitters.size(), 1u);
+    auto tel = system->CollectRuntimeTelemetry();
+    EXPECT_EQ(tel[0].emitters[0].lifecycleState, ParticleEmitterLifecycleState::COMPLETING);
+
+    // Pause autoplay -> parent stops simulating and MUST NOT emit stale GPU->GPU sub-emitter link!
+    component->SetAutoplay(false);
+    world->Tick(0.1f);
+    ASSERT_TRUE(sink.lastFrame);
+    ASSERT_EQ(sink.lastFrame->gpuFrames.size(), 2u);
+    EXPECT_FALSE(sink.lastFrame->gpuFrames[0].simulateThisFrame);
+    EXPECT_TRUE(sink.lastFrame->gpuFrames[1].incomingSubEmitters.empty());
+
+    // Resume and drain past particle lifetime -> parent transitions cleanly to COMPLETE.
+    component->SetAutoplay(true);
+    world->Tick(0.6f);
+    world->Tick(0.1f);
+    tel = system->CollectRuntimeTelemetry();
+    EXPECT_EQ(tel[0].emitters[0].lifecycleState, ParticleEmitterLifecycleState::COMPLETE);
+
+    Interface<IParticleRenderSink>::Get()->UnRegister();
+    Interface<IParticleGpuCapabilityProvider>::Get()->UnRegister();
+    ParticlePreviewEffectRegistry::Get()->Clear(world->GetRuntimeId(), effectId);
+    world.Reset(nullptr);
 }

@@ -1,7 +1,6 @@
 #pragma once
 
 #include <aurora/adaptor/renderer/ISceneRenderExtensionSource.h>
-#include <aurora/adaptor/renderer/SceneExtensionRetirementQueue.h>
 #include <aurora/renderer/IRenderFeature.h>
 #include <aurora/shader/ShaderFileSystem.h>
 #include <particle/ParticleGpuContract.h>
@@ -15,7 +14,6 @@
 #include <optional>
 #include <span>
 #include <unordered_map>
-#include <utility>
 
 namespace sky::particle {
 
@@ -43,6 +41,10 @@ namespace sky::particle {
             return aurora::SceneTemporalResponse::REACTIVE;
         }
         bool RequiresDepth() const override
+        {
+            return true;
+        }
+        bool RequiresSampledDepth() const override
         {
             return true;
         }
@@ -80,16 +82,23 @@ namespace sky::particle {
             ParticleViewInfo   info;
         };
         struct PendingGpuAccum {
-            uint32_t spawnCount     = 0u;
-            float    accumulatedDt  = 0.f;
-            bool     resetRequested = false;
-            bool     simulate       = false;
+            uint32_t                       spawnCount     = 0u;
+            float                          accumulatedDt  = 0.f;
+            bool                           resetRequested = false;
+            bool                           simulate       = false;
+            std::vector<GpuSubEmitterLink> incomingSubEmitters;
+        };
+        struct CachedParticleMesh {
+            uint64_t             revision = 0u;
+            std::vector<Vector4> vertices;
         };
         std::optional<aurora::RendererError> BuildAdditions(const aurora::SceneExtensionSourceContext &,
                                                             std::span<const aurora::RenderResourceKey>,
                                                             aurora::FramePacket &,
                                                             std::unordered_map<Uuid, std::vector<ViewBinding>> &,
-                                                            std::vector<aurora::RenderResourceKey> &);
+                                                            std::vector<aurora::RenderResourceKey> &,
+                                                            std::unordered_map<Uuid, std::vector<Uuid>> &,
+                                                            std::vector<Uuid> &);
         void                                 MergeAdditions(aurora::FramePacket &, aurora::FramePacket &&);
 
         std::shared_ptr<ParticleRenderFeature>                               feature;
@@ -106,6 +115,7 @@ namespace sky::particle {
         Uuid                                                                 whiteId = Uuid::Create();
         std::shared_ptr<const aurora::RenderResourcePayload>                 whitePayload;
         uint64_t                                                             whiteDeviceEpoch = 0u;
+        std::unordered_map<Uuid, CachedParticleMesh>                         meshCache;
         std::atomic<bool>                                                    gpuCapsReady{false};
     };
 

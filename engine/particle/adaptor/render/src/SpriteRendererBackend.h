@@ -24,6 +24,7 @@ namespace sky::particle {
         aurora::ShaderPtr  spriteShader;
         aurora::ShaderPtr  reactiveShader;
         aurora::SamplerPtr spriteSampler;
+        aurora::SamplerPtr depthSampler;
         aurora::API        shaderBackend = aurora::API::DEFAULT;
         uint64_t           shaderEpoch   = 0u;
     };

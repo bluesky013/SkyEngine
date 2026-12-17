@@ -13,35 +13,40 @@ static const float PARTICLE_PI          = 3.14159265358979323846;
 static const float PARTICLE_TWO_PI      = 6.28318530717958647692;
 
 // Op codes (exact parity with sky::particle::ParticleOpCode).
-static const uint OP_INIT_ATTRIBUTES             = 8u;
-static const uint OP_SPAWN_SHAPE_POINT           = 9u;
-static const uint OP_SPAWN_SHAPE_BOX             = 10u;
-static const uint OP_SPAWN_SHAPE_SPHERE          = 11u;
-static const uint OP_SPAWN_SHAPE_CONE            = 12u;
-static const uint OP_SPAWN_SHAPE_CYLINDER        = 13u;
-static const uint OP_SPAWN_SHAPE_RING            = 14u;
-static const uint OP_SPAWN_SHAPE_LINE            = 15u;
-static const uint OP_INIT_VELOCITY_LINEAR        = 16u;
-static const uint OP_INIT_VELOCITY_RADIAL        = 17u;
-static const uint OP_INIT_VELOCITY_CONE          = 18u;
-static const uint OP_INHERIT_EMITTER_VELOCITY    = 19u;
+static const uint OP_INIT_ATTRIBUTES              = 8u;
+static const uint OP_SPAWN_SHAPE_POINT            = 9u;
+static const uint OP_SPAWN_SHAPE_BOX              = 10u;
+static const uint OP_SPAWN_SHAPE_SPHERE           = 11u;
+static const uint OP_SPAWN_SHAPE_CONE             = 12u;
+static const uint OP_SPAWN_SHAPE_CYLINDER         = 13u;
+static const uint OP_SPAWN_SHAPE_RING             = 14u;
+static const uint OP_SPAWN_SHAPE_LINE             = 15u;
+static const uint OP_SPAWN_SHAPE_TORUS            = 16u;
+static const uint OP_INIT_VELOCITY_LINEAR         = 17u;
+static const uint OP_INIT_VELOCITY_RADIAL         = 18u;
+static const uint OP_INIT_VELOCITY_CONE           = 19u;
+static const uint OP_INHERIT_EMITTER_VELOCITY     = 20u;
+static const uint OP_INIT_VELOCITY_TANGENTIAL     = 21u;
 
-static const uint OP_FORCE_GRAVITY               = 20u;
-static const uint OP_FORCE_WIND                  = 21u;
-static const uint OP_FORCE_POINT_ATTRACTOR       = 22u;
-static const uint OP_FORCE_VORTEX                = 23u;
-static const uint OP_FORCE_CURL_NOISE            = 24u;
-static const uint OP_FORCE_ACCELERATION          = 25u;
-static const uint OP_SOLVE_FORCES_AND_VELOCITY   = 26u;
-static const uint OP_MOD_SIZE_OVER_LIFE          = 27u;
-static const uint OP_MOD_COLOR_OVER_LIFE         = 28u;
-static const uint OP_MOD_ROTATION_OVER_LIFE      = 29u;
-static const uint OP_MOD_VELOCITY_SCALE_OVER_LIFE = 30u;
-static const uint OP_MOD_COLOR_BY_SPEED          = 31u;
-static const uint OP_MOD_SUB_UV                  = 32u;
-static const uint OP_CONSTRAINT_KILL_BOX         = 33u;
-static const uint OP_CONSTRAINT_KILL_SPHERE      = 34u;
-static const uint OP_CONSTRAINT_PLANAR_COLLISION = 35u;
+static const uint OP_FORCE_GRAVITY                = 22u;
+static const uint OP_FORCE_WIND                   = 23u;
+static const uint OP_FORCE_POINT_ATTRACTOR        = 24u;
+static const uint OP_FORCE_VORTEX                 = 25u;
+static const uint OP_FORCE_CURL_NOISE             = 26u;
+static const uint OP_FORCE_ACCELERATION           = 27u;
+static const uint OP_FORCE_RADIAL_SPRING          = 28u;
+static const uint OP_SOLVE_FORCES_AND_VELOCITY    = 29u;
+static const uint OP_MOD_SIZE_OVER_LIFE           = 30u;
+static const uint OP_MOD_COLOR_OVER_LIFE          = 31u;
+static const uint OP_MOD_ROTATION_OVER_LIFE       = 32u;
+static const uint OP_MOD_VELOCITY_SCALE_OVER_LIFE = 33u;
+static const uint OP_MOD_COLOR_BY_SPEED           = 34u;
+static const uint OP_MOD_SUB_UV                   = 35u;
+static const uint OP_MOD_FLICKER                  = 36u;
+static const uint OP_CONSTRAINT_KILL_BOX          = 37u;
+static const uint OP_CONSTRAINT_KILL_SPHERE       = 38u;
+static const uint OP_CONSTRAINT_PLANAR_COLLISION  = 39u;
+static const uint OP_CONSTRAINT_SPHERE_COLLISION  = 40u;
 
 // Op flags (exact parity with ParticleGpuLayout.h).
 static const uint GPU_OP_FLAG_WORLD_SPACE      = 1u << 0u;
@@ -50,9 +55,19 @@ static const uint GPU_OP_FLAG_HEMISPHERE       = 1u << 2u;
 static const uint GPU_OP_FLAG_INVERT_VOLUME    = 1u << 3u;
 static const uint GPU_OP_FLAG_KILL_ON_COLLIDE  = 1u << 4u;
 static const uint GPU_OP_FLAG_RANDOM_SUB_UV    = 1u << 5u;
+static const uint GPU_OP_FLAG_CYLINDRICAL      = 1u << 6u;
+static const uint GPU_OP_FLAG_AFFECT_ALPHA     = 1u << 6u;
+static const uint GPU_OP_FLAG_AFFECT_SIZE      = 1u << 7u;
+static const uint GPU_OP_FLAG_COLLIDE_INSIDE   = 1u << 6u;
+static const uint GPU_OP_MODE_SHIFT            = 8u;
 static const uint GPU_OP_DYN_MASK_SHIFT        = 12u;
 
-// Matches GpuEmitterFrameHeader (208B, 16B aligned).
+// Event trigger bits matching ParticleEventTrigger.
+static const uint PARTICLE_EVENT_BIT_BIRTH     = 1u << 0u;
+static const uint PARTICLE_EVENT_BIT_DEATH     = 1u << 1u;
+static const uint PARTICLE_EVENT_BIT_COLLIDE   = 1u << 2u;
+
+// Matches GpuEmitterFrameHeader (224B, 16B aligned).
 struct ParticleFrameHeader {
     [AuroraField("emitterToWorld")]    column_major float4x4 emitterToWorld;
     [AuroraField("worldToEmitter")]    column_major float4x4 worldToEmitter;
@@ -70,7 +85,133 @@ struct ParticleFrameHeader {
     [AuroraField("lutRows")]           uint   lutRows;
     [AuroraField("subUvCols")]         uint   subUvCols;
     [AuroraField("subUvRows")]         uint   subUvRows;
+    [AuroraField("eventTriggerMask")]  uint   eventTriggerMask;
+    [AuroraField("maxEventsOut")]      uint   maxEventsOut;
+    [AuroraField("reserved0")]         uint   reserved0;
+    [AuroraField("reserved1")]         uint   reserved1;
 };
+
+// Matches GpuSubEmitterSpawnHeader (32B, 16B aligned).
+struct ParticleSubEmitterSpawnHeader {
+    [AuroraField("eventCount")]    uint  eventCount;
+    [AuroraField("spawnPerEvent")] uint  spawnPerEvent;
+    [AuroraField("triggerFilter")] uint  triggerFilter;
+    [AuroraField("inheritColor")]  uint  inheritColor;
+    [AuroraField("probability")]   float probability;
+    [AuroraField("inheritVel")]    float inheritVel;
+    [AuroraField("inheritSize")]   float inheritSize;
+    [AuroraField("ruleSeed")]      uint  ruleSeed;
+};
+
+// Matches GpuBatchDispatchParams (16B, 16B aligned).
+struct BatchDispatchParams {
+    [AuroraField("count")]     uint count;
+    [AuroraField("flags")]     uint flags;
+    [AuroraField("maxGroups")] uint maxGroups;
+    [AuroraField("extra")]     uint extra;
+};
+
+// Matches GpuBatchEmitterDesc (288B, 16B aligned).
+struct BatchEmitterDesc {
+    [AuroraField("frame")] ParticleFrameHeader frame;
+    [AuroraField("pool0")] uint4               pool0; // stateBase, indexBase, counterBase, indirectBase
+    [AuroraField("pool1")] uint4               pool1; // opBase, paramBase, lutRowBase, dynBase
+    [AuroraField("pool2")] uint4               pool2; // eventBase, pingPong, reservedMeshVerts, flags
+    [AuroraField("pool3")] uint4               pool3; // reserved
+};
+
+// Matches GpuBatchSubEmitterLink (64B, 16B aligned).
+struct BatchSubEmitterLink {
+    [AuroraField("rule")]    ParticleSubEmitterSpawnHeader rule;
+    [AuroraField("routing")] uint4                         routing; // targetEmitterIdx, srcCounterBase, srcEventBase, useGpuSourceCount
+    [AuroraField("extra")]   uint4                         extra;   // cpuEventOffset, maxWork, reserved0, reserved1
+};
+
+// Matches GpuBatchRibbonDesc (144B, 16B aligned).
+struct BatchRibbonDesc {
+    [AuroraField("emitterToWorld")] column_major float4x4 emitterToWorld;
+    [AuroraField("cfg0")]           float4                cfg0;       // baseHalfW, minSegDistSq, widthTaper, alphaTaper
+    [AuroraField("cfg1")]           float4                cfg1;       // uvMode, uvTileLength, uvScrollOffset, emissiveScale
+    [AuroraField("counts")]         uint4                 counts;     // capacity, maxPoints, isLocal, updateTrails
+    [AuroraField("pool")]           uint4                 pool;       // stateBase, indexBase, counterBase, pingPong
+    [AuroraField("ribbonPool")]     uint4                 ribbonPool; // metaBase, pointsBase, segmentsBase, drawArgsSlot
+};
+
+float4x4 MakeColMajorMat4(float4 c0, float4 c1, float4 c2, float4 c3)
+{
+    return float4x4(
+        c0.x, c1.x, c2.x, c3.x,
+        c0.y, c1.y, c2.y, c3.y,
+        c0.z, c1.z, c2.z, c3.z,
+        c0.w, c1.w, c2.w, c3.w);
+}
+
+BatchEmitterDesc LoadBatchEmitter(StructuredBuffer<float4> buf, uint idx)
+{
+    uint b = idx * 18u;
+    BatchEmitterDesc em;
+    em.frame.emitterToWorld    = MakeColMajorMat4(buf[b + 0u], buf[b + 1u], buf[b + 2u], buf[b + 3u]);
+    em.frame.worldToEmitter    = MakeColMajorMat4(buf[b + 4u], buf[b + 5u], buf[b + 6u], buf[b + 7u]);
+    em.frame.emitterVelocityDt = buf[b + 8u];
+    em.frame.timing            = buf[b + 9u];
+    uint4 u10                  = asuint(buf[b + 10u]);
+    uint4 u11                  = asuint(buf[b + 11u]);
+    uint4 u12                  = asuint(buf[b + 12u]);
+    uint4 u13                  = asuint(buf[b + 13u]);
+    em.frame.spawnOpOffset     = u10.x;
+    em.frame.spawnOpCount      = u10.y;
+    em.frame.solverOpOffset    = u10.z;
+    em.frame.solverOpCount     = u10.w;
+    em.frame.spawnCount        = u11.x;
+    em.frame.frameSeed         = u11.y;
+    em.frame.capacity          = u11.z;
+    em.frame.simSpace          = u11.w;
+    em.frame.lutWidth          = u12.x;
+    em.frame.lutRows           = u12.y;
+    em.frame.subUvCols         = u12.z;
+    em.frame.subUvRows         = u12.w;
+    em.frame.eventTriggerMask  = u13.x;
+    em.frame.maxEventsOut      = u13.y;
+    em.frame.reserved0         = u13.z;
+    em.frame.reserved1         = u13.w;
+    em.pool0                   = asuint(buf[b + 14u]);
+    em.pool1                   = asuint(buf[b + 15u]);
+    em.pool2                   = asuint(buf[b + 16u]);
+    em.pool3                   = asuint(buf[b + 17u]);
+    return em;
+}
+
+BatchSubEmitterLink LoadBatchSubLink(StructuredBuffer<float4> buf, uint idx)
+{
+    uint b  = idx * 4u;
+    uint4 u0 = asuint(buf[b + 0u]);
+    float4 f1 = buf[b + 1u];
+    BatchSubEmitterLink link;
+    link.rule.eventCount    = u0.x;
+    link.rule.spawnPerEvent = u0.y;
+    link.rule.triggerFilter = u0.z;
+    link.rule.inheritColor  = u0.w;
+    link.rule.probability   = f1.x;
+    link.rule.inheritVel    = f1.y;
+    link.rule.inheritSize   = f1.z;
+    link.rule.ruleSeed      = asuint(f1.w);
+    link.routing            = asuint(buf[b + 2u]);
+    link.extra              = asuint(buf[b + 3u]);
+    return link;
+}
+
+BatchRibbonDesc LoadBatchRibbon(StructuredBuffer<float4> buf, uint idx)
+{
+    uint b = idx * 9u;
+    BatchRibbonDesc rb;
+    rb.emitterToWorld = MakeColMajorMat4(buf[b + 0u], buf[b + 1u], buf[b + 2u], buf[b + 3u]);
+    rb.cfg0           = buf[b + 4u];
+    rb.cfg1           = buf[b + 5u];
+    rb.counts         = asuint(buf[b + 6u]);
+    rb.pool           = asuint(buf[b + 7u]);
+    rb.ribbonPool     = asuint(buf[b + 8u]);
+    return rb;
+}
 
 struct ParticleStateGpu {
     float3 position;
@@ -92,6 +233,35 @@ struct ParticleStateGpu {
 };
 
 ParticleStateGpu LoadParticleState(RWStructuredBuffer<float4> buf, uint slot)
+{
+    uint b = slot * 6u;
+    float4 w0 = buf[b + 0u];
+    float4 w1 = buf[b + 1u];
+    float4 w2 = buf[b + 2u];
+    float4 w3 = buf[b + 3u];
+    float4 w4 = buf[b + 4u];
+    float4 w5 = buf[b + 5u];
+    ParticleStateGpu p;
+    p.position           = w0.xyz;
+    p.age                = w0.w;
+    p.velocity           = w1.xyz;
+    p.lifetime           = w1.w;
+    p.color              = w2;
+    p.size               = w3.x;
+    p.rotation           = w3.y;
+    p.angularVelocity    = w3.z;
+    p.subUv              = w3.w;
+    p.initialSize        = w4.xy;
+    p.invMass            = w4.z;
+    p.custom0            = w4.w;
+    p.seed               = asuint(w5.x);
+    p.initialColorPacked = asuint(w5.y);
+    p.flags              = asuint(w5.z);
+    p.custom1            = w5.w;
+    return p;
+}
+
+ParticleStateGpu LoadParticleStateRO(StructuredBuffer<float4> buf, uint slot)
 {
     uint b = slot * 6u;
     float4 w0 = buf[b + 0u];
@@ -198,7 +368,7 @@ float3 MulArenaMatDir(StructuredBuffer<float4> arena, uint offset, float3 d)
     return c0.xyz * d.x + c1.xyz * d.y + c2.xyz * d.z;
 }
 
-float4 SampleLutRow(StructuredBuffer<float4> lut, uint width, uint rowCount, uint row, float t)
+float4 SampleLutRow(StructuredBuffer<float4> lut, uint lutRowBase, uint width, uint rowCount, uint row, float t)
 {
     if (row >= rowCount || width == 0u)
         return float4(1, 1, 1, 1);
@@ -206,13 +376,13 @@ float4 SampleLutRow(StructuredBuffer<float4> lut, uint width, uint rowCount, uin
     uint i0 = min(uint(floor(u)), width - 1u);
     uint i1 = min(i0 + 1u, width - 1u);
     float f = u - float(i0);
-    uint baseIdx = row * width;
+    uint baseIdx = (lutRowBase + row) * width;
     return lerp(lut[baseIdx + i0], lut[baseIdx + i1], f);
 }
 
-float SampleLutChannel(StructuredBuffer<float4> lut, uint width, uint rowCount, uint row, uint ch, float t)
+float SampleLutChannel(StructuredBuffer<float4> lut, uint lutRowBase, uint width, uint rowCount, uint row, uint ch, float t)
 {
-    float4 v = SampleLutRow(lut, width, rowCount, row, t);
+    float4 v = SampleLutRow(lut, lutRowBase, width, rowCount, row, t);
     return ch == 0u ? v.x : (ch == 1u ? v.y : (ch == 2u ? v.z : v.w));
 }
 

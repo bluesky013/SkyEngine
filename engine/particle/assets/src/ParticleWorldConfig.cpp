@@ -4,6 +4,7 @@
 
 #include <particle/world/ParticleWorldConfig.h>
 
+#include <framework/serialization/PropertyCommon.h>
 #include <framework/serialization/SerializationContext.h>
 #include <framework/world/WorldSubSystemRegistry.h>
 #include <particle/ParticleTypes.h>
@@ -15,6 +16,10 @@ namespace sky::particle {
     {
         if (value.maxParticles == 0 || value.maxParticles > MAX_PARTICLE_CAPACITY) {
             error = "Particle maxParticles must be between 1 and 16777216";
+            return false;
+        }
+        if (value.maxGpuParticles == 0 || value.maxGpuParticles > MAX_PARTICLE_CAPACITY) {
+            error = "Particle maxGpuParticles must be between 1 and 16777216";
             return false;
         }
         if (!std::isfinite(value.lodStart) || !std::isfinite(value.lodEnd) || !std::isfinite(value.lodMinRate) ||
@@ -29,14 +34,18 @@ namespace sky::particle {
 
     bool RegisterParticleWorldConfig(SerializationContext *context)
     {
-        const auto reflection = context->Register<ParticleWorldConfig>("ParticleWorldConfig")
-                                    .Member<&ParticleWorldConfig::maxParticles>("maxParticles")
-                                    .Member<&ParticleWorldConfig::simulate>("simulate")
-                                    .Member<&ParticleWorldConfig::lodStart>("lodStart")
-                                    .Member<&ParticleWorldConfig::lodEnd>("lodEnd")
-                                    .Member<&ParticleWorldConfig::lodMinRate>("lodMinRate")
-                                    .Member<&ParticleWorldConfig::cullDistance>("cullDistance")
-                                    .VerifyAllMembersRegistered();
+        const ParticleWorldConfig defaults;
+        const auto                reflection =
+            context->Register<ParticleWorldConfig>("ParticleWorldConfig")
+                .Member<&ParticleWorldConfig::maxParticles>("maxParticles")
+                .Member<&ParticleWorldConfig::maxGpuParticles>("maxGpuParticles")
+                .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(defaults.maxGpuParticles))
+                .Member<&ParticleWorldConfig::simulate>("simulate")
+                .Member<&ParticleWorldConfig::lodStart>("lodStart")
+                .Member<&ParticleWorldConfig::lodEnd>("lodEnd")
+                .Member<&ParticleWorldConfig::lodMinRate>("lodMinRate")
+                .Member<&ParticleWorldConfig::cullDistance>("cullDistance")
+                .VerifyAllMembersRegistered();
         if (!reflection.GetStatus())
             return false;
         WorldSubSystemRegistration schema;

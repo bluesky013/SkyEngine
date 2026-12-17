@@ -3,7 +3,6 @@
 #include <aurora/renderer/IRenderFeature.h>
 #include <core/util/Uuid.h>
 #include <particle/ParticleGpuLayout.h>
-#include <particle/ParticleRenderTypes.h>
 #include <particle/render/IParticleRendererBackend.h>
 
 #include <cstddef>
@@ -15,20 +14,34 @@
 
 namespace sky::particle {
 
+    struct ParticleRenderFrame;
+
     struct ParticleRenderTexture {
         Uuid                      id;
         aurora::RenderResourceKey resource;
     };
 
+    struct ParticleRenderMesh {
+        Uuid                 id;
+        std::vector<Vector4> vertices; // Non-indexed triangles: 2 float4s per vertex ({pos.xyz, u}, {normal.xyz, v})
+    };
+
     struct DecodedCpuEmitterRecord {
         Uuid                                 instanceId;
-        ParticleSimSpace                     simSpace     = ParticleSimSpace::WORLD;
-        uint32_t                             subUvColumns = 1u;
-        uint32_t                             subUvRows    = 1u;
+        ParticleSimSpace                     simSpace       = ParticleSimSpace::WORLD;
+        uint32_t                             subUvColumns   = 1u;
+        uint32_t                             subUvRows      = 1u;
+        float                                elapsedTime    = 0.f;
         Matrix4                              emitterToWorld = Matrix4::Identity();
         uint32_t                             stateCount     = 0u;
         std::span<const std::byte>           stateBytes;
         std::vector<ParticleDecodedRenderer> renderers;
+    };
+
+    struct DecodedGpuSubEmitterLink {
+        Uuid                       sourceInstanceId; // Empty for CPU->GPU event list
+        GpuSubEmitterSpawnHeader   header;
+        std::span<const std::byte> cpuEventBytes;    // N * sizeof(GpuParticleEvent) when sourceInstanceId is empty
     };
 
     struct DecodedGpuProgramSlice {
@@ -44,21 +57,26 @@ namespace sky::particle {
     };
 
     struct DecodedGpuEmitterRecord {
-        Uuid                                 instanceId;
-        uint64_t                             worldRevision     = 0u;
-        uint64_t                             programHash       = 0u;
-        bool                                 resetRequested    = false;
-        bool                                 simulateThisFrame = true;
-        uint32_t                             warmupSubsteps    = 0u;
-        float                                warmupSubDt       = 0.f;
-        GpuEmitterFrameHeader                frameHeader;
-        std::span<const std::byte>           dynamicArenaBytes;
-        DecodedGpuProgramSlice               program;
-        std::vector<ParticleDecodedRenderer> renderers;
+        Uuid                                  instanceId;
+        uint64_t                              worldRevision     = 0u;
+        uint64_t                              programHash       = 0u;
+        bool                                  resetRequested    = false;
+        bool                                  simulateThisFrame = true;
+        uint32_t                              warmupSubsteps    = 0u;
+        float                                 warmupSubDt       = 0.f;
+        GpuEmitterFrameHeader                 frameHeader;
+        std::span<const std::byte>            dynamicArenaBytes;
+        DecodedGpuProgramSlice                program;
+        std::vector<DecodedGpuSubEmitterLink> incomingSubEmitters;
+        std::vector<ParticleDecodedRenderer>  renderers;
     };
 
     std::variant<aurora::RendererError, aurora::FrameExtensionPayload>
-    EncodeParticleRenderFrame(const ParticleRenderFrame &, aurora::ViewportId, std::span<const ParticleRenderTexture>, const Uuid &view = {});
+    EncodeParticleRenderFrame(const ParticleRenderFrame &,
+                              aurora::ViewportId,
+                              std::span<const ParticleRenderTexture>,
+                              const Uuid                       &view   = {},
+                              std::span<const ParticleRenderMesh> meshes = {});
 
     std::optional<aurora::RendererError> ValidateParticleRenderPayload(const aurora::FrameExtensionPayload &, bool validateValues = false);
 
