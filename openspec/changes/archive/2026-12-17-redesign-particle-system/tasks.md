@@ -1,0 +1,18 @@
+# Tasks: Clean-Slate Particle System Redesign
+
+## Phase 1: Core, Reflection Assets, Builder & World Adaptor (CPU Closed Loop)
+- [x] 1.1 Redesign `engine/particle/core` (`ParticleTypes.h`, `ParticleState.h`, `ParticleOps.h`, `ParticleSystemDesc.h`, `ParticleGpuLayout.h`, `ParticleCompiled.h`, `ParticleCompiler.h`, `ParticlePool.h`, `ParticleKernels.h`, `ParticleGpuContract.h`, `ParticleRenderTypes.h`, presets & compiler/kernel implementations) with zero Framework/Aurora deps and zero field-name strings.
+- [x] 1.2 Rewrite `engine/particle/core/test` (`ParticleTest.cpp`, `ParticleInputsTest.cpp`) covering 5-stage compilation, 16B layout static asserts, LUT baking, variable-length OpStream, multi-force + integrator + over-life + 3D constraints, determinism, and `UserParameters` resolution.
+- [x] 1.3 Redesign `engine/particle/assets` (`reflection/ParticleReflection.cpp`, `reflection/ParticleOpCatalog.cpp`, `codec/ParticleReflectJson.cpp`, `asset/ParticleSystemAsset.cpp`, `ParticleWorldConfig.cpp`, `ParticleAssetsModule.cpp`) as sole metadata owner with `VerifyAllMembersRegistered()` and reflection-driven JSON/patch codec.
+- [x] 1.4 Update `engine/particle/builder` (`ParticleEffectBuilder.cpp` and tests) to cook new 5-stage JSON -> compiled binary product.
+- [x] 1.5 Update `engine/particle/adaptor` (`ParticleComponent`, `ParticleSystem`, `ParticleSystemInputs`, runtime telemetry, tests) and adapt `Weather.ParticleTest` and `WeatherPrecipitationAuthoringTest`.
+
+## Phase 2: Reflection-Driven Multi-Emitter MCP & 5-Stage Editor
+- [x] 2.1 Upgrade `engine/particle/editor` (`ParticleEditor.cpp`, `ParticleAssetViews.cpp`, `ParticleEditorModule.cpp`, `ParticleEditorTest.cpp`) to 5-stage emitter/op stack bound to `ReflectedFormView`, removing duplicate authoring reflection from editor module.
+- [x] 2.2 Redesign `engine/particle/editor/mcp` (`ParticleMcpProvider.cpp`, `ParticleMcpTest.cpp`) with 5 reflection-driven Resources (`McpSchemaBuilder`) and 6 orthogonal Tools (`particle_system_inspect`, `particle_system_create`, `particle_system_edit`, `particle_emitter_edit_stage`, `particle_instance_edit`, `particle_create_texture`).
+- [x] 2.3 Update `output/ParticleDemo/assets/particles/spark.particle` to the new clean multi-emitter 5-stage format.
+
+## Phase 3: Decoupled Render & Aurora RDG GPU Compute / Indirect Draw Backend
+- [x] 3.1 Update `engine/particle/adaptor/render/decl/ParticleSpritePass.h` (`gParticleStates` + `gAliveIndices` structured buffers), add `ParticleRibbonPass.h`, and author Slang compute, unified sprite, and 3D ribbon shaders (`ParticleCommon.slangh`, `ParticleInitFreeList.slang`, `ParticleSpawn.slang`, `ParticlePrepareArgs.slang`, `ParticleSimulate.slang`, `ParticleSpriteRender.slang`, `ParticleRibbonRender.slang`) sharing exact 16B layouts with `core/ParticleGpuLayout.h`.
+- [x] 3.2 Implement `IParticleRendererBackend` + `SpriteRendererBackend` + `RibbonRendererBackend`, `GpuParticleSimulator` (with split `counterBuf`/`indirectArgsBuf`, persistent `sideEffect`, and coalesced-dt substepping), and decoupled `ParticleRenderFeature` / `ParticleRenderSource` / `ParticleRenderPayload` (persistent AliveList Ping-Pong buffers, multi-tick GPU burst coalescing, paused-reset suppression, multi-view single-sim guard, GPU warmup substeps, capability reporting, and explicit CPU fallback).
+- [x] 3.3 Update `Particle.RenderTest` (mixed CPU+GPU wire encoding, ribbon payload & GPU burst coalescing, capability reporting, retirement, view scoping, and cross-backend Slang shader compilation across Vulkan/Metal/DX12), adapt `EnvironmentNativeTest.cpp`, and verify all particle/sandbox/weather test suites and `test_cmake_source_ownership.py`.

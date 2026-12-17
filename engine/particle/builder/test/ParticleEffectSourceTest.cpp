@@ -1,150 +1,101 @@
 #include <gtest/gtest.h>
-#include <particle/ParticleProgram.h>
-#include <particle/assets/ParticleEffectSource.h>
+#include <particle/ParticleCompiler.h>
+#include <particle/assets/ParticleReflectJson.h>
 
 using namespace sky::particle;
 
-TEST(ParticleEffectSource, ParsesAndCompilesSpriteEffect)
+TEST(ParticleEffectSource, ParsesAndCompilesFiveStageSystem)
 {
-    const char        *text = R"({
-        "version": 1,
+    const char *text = R"({
+        "schemaVersion": 1,
+        "settings": {
+            "fixedBounds": {"min": [-2, -2, -2], "max": [2, 2, 2]}
+        },
+        "userParameters": [
+            {"name": "wind", "type": "VEC3", "vec3Default": [1, 0, 0]}
+        ],
         "emitters": [{
             "name": "sparks",
-            "simTarget": "CPU",
-            "capacity": 64,
-            "spawn": {"rate": 8, "burstInterval": 0, "burstCount": 0},
-            "modules": [
-                {"type": "INITIALIZE", "params": {"lifetime": 2, "size": 0.5}},
-                {"type": "GRAVITY", "params": {"gravity": [0, -9.81, 0]}},
-                {"type": "SIZE_OVER_LIFE", "params": {"size": [{"time": 0, "value": 1}, {"time": 1, "value": 0.2}]}}
+            "simTarget": "GPU",
+            "simSpace": "WORLD",
+            "capacity": 128,
+            "emitterInit": [
+                {"type": "EmitterLifecycleOp", "params": {"duration": 3.0, "loopMode": "INFINITE"}},
+                {"type": "EmitterWarmupOp", "params": {"warmupSeconds": 0.5}}
             ],
-            "renderers": [{"type": "SPRITE", "blend": "ALPHA", "lit": false, "soft": false}]
+            "emitterUpdate": [
+                {"type": "SpawnRateOp", "params": {"rate": 20.0}},
+                {"type": "SpawnBurstOp", "params": {"time": 0.0, "countMin": 12, "countMax": 16}}
+            ],
+            "particleSpawn": [
+                {"type": "InitAttributesOp", "params": {"lifetime": {"min": 1.0, "max": 2.0}, "size": 0.25}},
+                {"type": "InitVelocityRadialOp", "params": {"speed": {"min": 4.0, "max": 8.0}}},
+                {"type": "SpawnShapeSphereOp", "params": {"radius": 0.5, "surfaceOnly": true}}
+            ],
+            "solverUpdate": [
+                {"type": "GravityForceOp", "params": {"acceleration": [0, -9.81, 0]}},
+                {"type": "WindForceOp", "params": {"velocity": {"mode": "USER_PARAM", "userParam": "wind"}}},
+                {"type": "SolveForcesOp", "params": {"linearDrag": 0.4}},
+                {"type": "SizeOverLifeOp", "params": {"curve": [[0, 1], [1, 0.1]]}}
+            ],
+            "renderers": [
+                {"type": "SpriteRendererConfig", "params": {"blend": "ADDITIVE", "velocityStretch": 0.15, "texture": "00000000-0000-0000-0000-000000000002"}}
+            ]
         }]
     })";
-    ParticleEffectDesc effect;
+
+    ParticleSystemDesc desc;
     std::string        error;
-    ASSERT_TRUE(ParseParticleSource(text, effect, error)) << error;
-    ASSERT_EQ(effect.emitters.size(), 1u);
-    EXPECT_EQ(effect.emitters.front().capacity, 64u);
-    EXPECT_EQ(effect.emitters.front().modules.size(), 3u);
-    const auto compiled = CompileParticleEffect(effect);
+    ASSERT_TRUE(ParseParticleSystemJson(text, desc, error)) << error;
+    ASSERT_EQ(desc.emitters.size(), 1u);
+    EXPECT_EQ(desc.emitters[0].capacity, 128u);
+    EXPECT_EQ(desc.emitters[0].particleSpawn.size(), 3u);
+    EXPECT_EQ(desc.emitters[0].solverUpdate.size(), 4u);
+
+    const auto compiled = CompileParticleSystem(desc);
     ASSERT_TRUE(compiled.succeeded);
-    ASSERT_EQ(compiled.programs.size(), 1u);
-    EXPECT_TRUE((uint32_t)compiled.programs.front().flags & (uint32_t)ParticleProgramFlags::GRAVITY);
-}
+    ASSERT_EQ(compiled.system.emitters.size(), 1u);
+    const auto &prog = compiled.system.emitters[0];
+    EXPECT_EQ(prog.spawnOpCount, 3u);
+    EXPECT_EQ(prog.solverOpCount, 4u);
+    EXPECT_EQ(prog.dynamicBindings.size(), 1u);
+    EXPECT_GT(prog.lutAtlas.rowCount, 0u);
+    EXPECT_EQ(prog.renderers[0].texture.ToString(), "00000000-0000-0000-0000-000000000002");
 
-TEST(ParticleEffectSource, RejectsMalformedSourcesAndRoundTripsNames)
-{
-    ParticleEffectDesc effect;
-    std::string        error;
-    EXPECT_FALSE(ParseParticleSource("{}", effect, error));
-    EXPECT_FALSE(ParseParticleSource(R"({"emitters":[{"name":"a"}]})", effect, error));
-    const char *text = R"({"version":1,"emitters":[{"name":"sparks","simTarget":"CPU","capacity":8,"modules":[],"renderers":[]}]})";
-    ASSERT_TRUE(ParseParticleSource(text, effect, error)) << error;
     std::string written;
-    ASSERT_TRUE(WriteParticleSource(effect, written));
-    ParticleEffectDesc roundtrip;
-    ASSERT_TRUE(ParseParticleSource(written, roundtrip, error)) << error;
-    EXPECT_TRUE(roundtrip.emitters.front().name == effect.emitters.front().name);
-    const auto before = CompileParticleEffect(effect);
-    const auto after  = CompileParticleEffect(roundtrip);
-    ASSERT_TRUE(before.succeeded);
-    ASSERT_TRUE(after.succeeded);
-    ASSERT_FALSE(before.programs.empty());
-    EXPECT_EQ(before.programs.front().hash, after.programs.front().hash);
+    ASSERT_TRUE(WriteParticleSystemJson(desc, written, error)) << error;
+    ParticleSystemDesc roundtrip;
+    ASSERT_TRUE(ParseParticleSystemJson(written, roundtrip, error)) << error;
+    const auto compiledAfter = CompileParticleSystem(roundtrip);
+    ASSERT_TRUE(compiledAfter.succeeded);
+    EXPECT_EQ(compiled.system.hash, compiledAfter.system.hash);
 }
 
-TEST(ParticleEffectSource, RoundTripsParametersCurvesAndBounds)
+TEST(ParticleEffectSource, RejectsMalformedAndWrongTypesWithoutOverwritingOutput)
 {
-    const char        *text = R"({
-        "version": 1,
-        "fixedBounds": {"min": [-2, -2, -2], "max": [2, 2, 2]},
-        "userParameters": [{"name": "wind", "value": [1, 0, 0]}],
+    ParticleSystemDesc desc;
+    std::string        error;
+    const char        *valid = R"({
+        "schemaVersion": 2,
         "emitters": [{
-            "name": "sparks", "simTarget": "CPU", "capacity": 64,
-            "spawn": {"rate": 8},
-            "modules": [
-                {"type": "INITIALIZE", "params": {"lifetime": 2, "size": {"min": 0.2, "max": 0.5}}},
-                {"type": "COLOR_OVER_LIFE", "params": {"color": [{"time": 0, "color": [1, 1, 1, 1]}, {"time": 1, "color": [1, 0, 0, 0]}]}},
-                {"type": "SIZE_OVER_LIFE", "params": {"size": [{"time": 0, "value": 1}, {"time": 1, "value": 0.1}]}}
-            ],
-            "renderers": [{"type": "SPRITE", "blend": "ADDITIVE", "lit": false, "soft": false, "texture": "00000000-0000-0000-0000-000000000002"}]
+            "name": "retained",
+            "simTarget": "CPU",
+            "capacity": 16
         }]
     })";
-    ParticleEffectDesc effect;
-    std::string        error;
-    ASSERT_TRUE(ParseParticleSource(text, effect, error)) << error;
-    std::string written;
-    ASSERT_TRUE(WriteParticleSource(effect, written));
-    ParticleEffectDesc roundtrip;
-    ASSERT_TRUE(ParseParticleSource(written, roundtrip, error)) << error;
-    ASSERT_EQ(roundtrip.userParameters.size(), 1u);
-    EXPECT_FLOAT_EQ(roundtrip.fixedBounds.max.x, 2.f);
-    ASSERT_EQ(roundtrip.emitters.front().modules.size(), 3u);
-    EXPECT_EQ(roundtrip.emitters.front().renderers.front().texture.ToString(), "00000000-0000-0000-0000-000000000002");
-    const auto before = CompileParticleEffect(effect);
-    const auto after  = CompileParticleEffect(roundtrip);
-    ASSERT_TRUE(before.succeeded);
-    ASSERT_TRUE(after.succeeded);
-    EXPECT_EQ(before.programs.front().hash, after.programs.front().hash);
-}
+    ASSERT_TRUE(ParseParticleSystemJson(valid, desc, error)) << error;
 
-TEST(ParticleEffectSource, RejectsWrongTypesWithoutOverwritingValidOutput)
-{
-    ParticleEffectDesc effect;
-    std::string        error;
-    const char        *valid = R"({"emitters":[{"name":"retained","simTarget":"CPU","capacity":8}]})";
-    ASSERT_TRUE(ParseParticleSource(valid, effect, error));
-    for (const auto *invalid :
-         {R"({"emitters":[{"name":"a","simTarget":"CPU","capacity":8,"spawn":[]}]})",
-          R"({"emitters":[{"name":"a","simTarget":"TYPO","capacity":8}]})",
-          R"({"emitters":[{"name":"a","simTarget":"CPU","capacity":8,"spawn":{"rate":1e100}}]})",
-          R"({"emitters":[{"name":"a","simTarget":"CPU","capacity":8,"renderers":[{"type":"TYPO","blend":"ALPHA"}]}]})",
-          R"({"emitters":[{"name":"a","simTarget":"CPU","capacity":8,"renderers":[{"type":"SPRITE","blend":"ALPHA","lit":1}]}]})"}) {
-        EXPECT_FALSE(ParseParticleSource(invalid, effect, error));
-        EXPECT_EQ(effect.emitters.front().name.GetStr(), "retained");
+    for (const auto *invalid : {
+             R"({})",
+             R"({"emitters":[{"name":"a","simTarget":"TYPO","capacity":8}]})",
+             R"({"emitters":[{"name":"a","simTarget":"CPU","capacity":8,"emitterUpdate":[{"type":"UnknownOp"}]}]})",
+             R"({"emitters":[{"name":"a","simTarget":"CPU","capacity":8,"emitterUpdate":[{"type":"GravityForceOp"}]}]})",
+             R"({"emitters":[{"name":"a","simTarget":"CPU","capacity":8,"renderers":[{"type":"SpriteRendererConfig","params":{"blend":"TYPO"}}]}]})",
+             R"({"emitters":[{"name":"a","simTarget":"CPU","capacity":8,"renderers":[{"type":"SpriteRendererConfig","params":{"lit":1}}]}]})",
+         }) {
+        EXPECT_FALSE(ParseParticleSystemJson(invalid, desc, error)) << invalid;
+        ASSERT_EQ(desc.emitters.size(), 1u);
+        EXPECT_EQ(desc.emitters.front().name.GetStr(), "retained");
         EXPECT_FALSE(error.empty());
     }
-}
-
-TEST(ParticleEffectSource, RoundTripsSimulationSpaceWarmupModuleNameAndAllValueFields)
-{
-    ParticleEffectDesc                 effect;
-    sky::particle::ParticleEmitterDesc emitter;
-    emitter.name                = sky::Name("roundtrip");
-    emitter.capacity            = 8;
-    emitter.space               = ParticleSimSpace::LOCAL;
-    emitter.spawn.warmupSeconds = 2.f;
-    emitter.bounds              = {{-1.f, -2.f, -3.f}, {1.f, 2.f, 3.f}};
-    ParticleModuleDesc module;
-    module.type = ParticleModuleType::INITIALIZE;
-    module.name = sky::Name("Spawn Settings");
-    ParticleValue size;
-    size.kind  = ParticleValueKind::RANDOM;
-    size.range = {.2f, .5f};
-    module.parameters.push_back({sky::Name("size"), size});
-    emitter.modules.push_back(module);
-    effect.emitters.push_back(emitter);
-    ParticleValue parameter;
-    parameter.kind       = ParticleValueKind::ATTRIBUTE;
-    parameter.attribute  = ParticleAttribute::VELOCITY;
-    parameter.parameter  = sky::Name("wind");
-    parameter.vector     = {1.f, 2.f, 3.f};
-    parameter.curve.keys = {{.5f, {1.f, 2.f, 3.f}}};
-    effect.userParameters.push_back({sky::Name("reference"), parameter});
-    std::string text, error;
-    ASSERT_TRUE(WriteParticleSource(effect, text));
-    ParticleEffectDesc decoded;
-    ASSERT_TRUE(ParseParticleSource(text, decoded, error)) << error;
-    const auto &result = decoded.emitters.front();
-    EXPECT_EQ(result.space, ParticleSimSpace::LOCAL);
-    EXPECT_FLOAT_EQ(result.spawn.warmupSeconds, 2.f);
-    EXPECT_FLOAT_EQ(result.bounds.max.y, 2.f);
-    EXPECT_EQ(result.modules.front().name.GetStr(), "Spawn Settings");
-    EXPECT_EQ(result.modules.front().parameters.front().value.kind, ParticleValueKind::RANDOM);
-    const auto &value = decoded.userParameters.front().value;
-    EXPECT_EQ(value.kind, ParticleValueKind::ATTRIBUTE);
-    EXPECT_EQ(value.attribute, ParticleAttribute::VELOCITY);
-    EXPECT_EQ(value.parameter.GetStr(), "wind");
-    EXPECT_FLOAT_EQ(value.curve.keys.front().value.z, 3.f);
 }

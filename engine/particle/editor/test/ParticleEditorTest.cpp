@@ -1,15 +1,21 @@
 #include <editor/ui/AssetViewProvider.h>
 #include <framework/serialization/SerializationContext.h>
 #include <gtest/gtest.h>
+#include <particle/ParticleOps.h>
+#include <particle/ParticleState.h>
 #include <particle/editor/ParticleEditor.h>
 
+#include <string_view>
+
 using namespace sky;
+using namespace sky::particle;
 using namespace sky::particle::editor;
 
 namespace {
     struct Storage {
-        std::string           text   = R"({"version":1,"emitters":[{"name":"sparks","simTarget":"CPU","capacity":16,"modules":[],"renderers":[]}]})";
-        uint32_t              writes = 0, cooks = 0;
+        std::string text =
+            R"({"schemaVersion":1,"emitters":[{"name":"sparks","simTarget":"CPU","capacity":16,"emitterUpdate":[{"type":"SpawnRateOp","params":{"rate":10}}],"particleSpawn":[{"type":"InitAttributesOp","params":{"lifetime":1}}],"solverUpdate":[{"type":"SolveForcesOp","params":{}}],"renderers":[{"type":"SpriteRendererConfig","params":{"blend":"ALPHA"}}]}]})";
+        uint32_t              writes = 0u, cooks = 0u;
         bool                  fail = false;
         ParticleSourceStorage Bind()
         {
@@ -19,9 +25,8 @@ namespace {
                     },
                     [this](std::string_view value) -> FileOperationStatus {
                         ++writes;
-                        if (fail) {
+                        if (fail)
                             return {FileOperationError::IOError, "Injected write failure"};
-                        }
                         text = value;
                         return {};
                     },
@@ -34,10 +39,10 @@ TEST(ParticleEditorDocument, LoadsSavesAndMarksDirty)
 {
     Storage          storage;
     ParticleDocument document(Uuid::Create(), storage.Bind());
-    ASSERT_TRUE(document.Load());
+    ASSERT_TRUE(document.Load()) << document.LastError();
     EXPECT_FALSE(document.IsDirty());
     ASSERT_EQ(document.Effect().emitters.size(), 1u);
-    document.Effect().emitters.front().capacity = 32;
+    document.Effect().emitters.front().capacity = 32u;
     document.MarkEdited();
     EXPECT_TRUE(document.IsDirty());
     document.RequestSave();
@@ -51,8 +56,8 @@ TEST(ParticleEditorDocument, FailedSavePreservesDirtyWork)
 {
     Storage          storage;
     ParticleDocument document(Uuid::Create(), storage.Bind());
-    ASSERT_TRUE(document.Load());
-    document.Effect().emitters.front().capacity = 64;
+    ASSERT_TRUE(document.Load()) << document.LastError();
+    document.Effect().emitters.front().capacity = 64u;
     document.MarkEdited();
     storage.fail = true;
     document.RequestSave();
@@ -61,15 +66,23 @@ TEST(ParticleEditorDocument, FailedSavePreservesDirtyWork)
     EXPECT_FALSE(document.LastError().empty());
 }
 
-TEST(ParticleEditorTypes, ModuleParametersAreEditable)
+TEST(ParticleEditorTypes, StageOpsAndStateAreReflectedForFormBinding)
 {
-    const auto *node = sky::GetTypeNode(TypeInfo<sky::particle::ParticleModuleDesc>::RegisteredId());
-    ASSERT_NE(node, nullptr);
-    EXPECT_NE(node->members.find("parameters"), node->members.end());
-    const auto *parameter = sky::GetTypeNode(TypeInfo<sky::particle::ParticleParameterDesc>::RegisteredId());
-    ASSERT_NE(parameter, nullptr);
-    EXPECT_NE(parameter->members.find("name"), parameter->members.end());
-    EXPECT_NE(parameter->members.find("value"), parameter->members.end());
+    const auto *opNode = sky::GetTypeNode(TypeInfo<GravityForceOp>::RegisteredId());
+    ASSERT_NE(opNode, nullptr);
+    EXPECT_TRUE(opNode->members.contains("acceleration"));
+    EXPECT_TRUE(opNode->members.contains("strength"));
+    EXPECT_TRUE(opNode->members.contains("space"));
+
+    const auto *spriteNode = sky::GetTypeNode(TypeInfo<SpriteRendererConfig>::RegisteredId());
+    ASSERT_NE(spriteNode, nullptr);
+    EXPECT_TRUE(spriteNode->members.contains("blend"));
+    EXPECT_TRUE(spriteNode->members.contains("velocityStretch"));
+
+    const auto *stateNode = sky::GetTypeNode(TypeInfo<ParticleState>::RegisteredId());
+    ASSERT_NE(stateNode, nullptr);
+    EXPECT_TRUE(stateNode->members.contains("position"));
+    EXPECT_TRUE(stateNode->members.contains("velocity"));
 }
 
 TEST(ParticleEditorProvider, RegistersParticleEffectType)
@@ -86,11 +99,13 @@ TEST(ParticleEditorDocument, StructureEditsAndPropertiesShareStableUndoHistory)
 {
     Storage          storage;
     ParticleDocument document(Uuid::Create(), storage.Bind());
-    ASSERT_TRUE(document.Load());
+    ASSERT_TRUE(document.Load()) << document.LastError();
     auto next                      = document.Effect();
-    next.emitters.front().capacity = 32;
+    next.emitters.front().capacity = 32u;
     ASSERT_TRUE(document.Apply("Change capacity", next));
-    next.emitters.push_back(next.emitters.front());
+    auto second = next.emitters.front();
+    second.name = Name("smoke");
+    next.emitters.push_back(std::move(second));
     ASSERT_TRUE(document.Apply("Add emitter", next));
     ASSERT_EQ(document.Commands().GetUndoCount(), 2u);
     ASSERT_TRUE(document.Commands().Undo());
@@ -109,9 +124,9 @@ TEST(ParticleEditorDocument, InvalidDraftDoesNotReplaceSourceOnSave)
 {
     Storage          storage;
     ParticleDocument document(Uuid::Create(), storage.Bind());
-    ASSERT_TRUE(document.Load());
+    ASSERT_TRUE(document.Load()) << document.LastError();
     auto next                      = document.Effect();
-    next.emitters.front().capacity = 0;
+    next.emitters.front().capacity = 0u;
     ASSERT_TRUE(document.Apply("Invalid capacity", std::move(next)));
     const auto before = storage.text;
     EXPECT_FALSE(document.Save());
@@ -127,7 +142,7 @@ TEST(ParticleEditorDocument, NoOpPreservesHistoryAndRevision)
 {
     Storage          storage;
     ParticleDocument document(Uuid::Create(), storage.Bind());
-    ASSERT_TRUE(document.Load());
+    ASSERT_TRUE(document.Load()) << document.LastError();
     const auto revision = document.Revision();
     ASSERT_TRUE(document.Apply("Unchanged", document.Effect()));
     EXPECT_EQ(document.Revision(), revision);

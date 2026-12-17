@@ -3,10 +3,12 @@
 #include <core/hash/Fnv1a.h>
 #include <framework/asset/AssetBuilder.h>
 #include <framework/asset/AssetBuilderManager.h>
+#include <particle/ParticleCompiler.h>
 #include <particle/assets/ParticleEffectAsset.h>
-#include <particle/assets/ParticleEffectSource.h>
+#include <particle/assets/ParticleReflectJson.h>
 
 #include <algorithm>
+#include <string_view>
 
 namespace sky::particle {
     class ParticleEffectBuilder final : public AssetBuilder {
@@ -27,32 +29,38 @@ namespace sky::particle {
                 result.error = "Particle source cannot be read";
                 return;
             }
-            ParticleEffectDesc effect;
+            ParticleSystemDesc desc;
             std::string        error;
-            if (!ParseParticleSource(text, effect, error)) {
+            if (!ParseParticleSystemJson(text, desc, error)) {
                 result.error = std::move(error);
                 return;
             }
-            const auto compiled = CompileParticleEffect(effect);
+            const auto compiled = CompileParticleSystem(desc);
             if (!compiled.succeeded) {
                 result.error = compiled.diagnostics.empty() ? "Particle compilation failed" : compiled.diagnostics.front().message;
                 return;
             }
-            auto asset = CreateProduct<ParticleEffectAsset>(request, result);
+            const auto asset = CreateProduct<ParticleEffectAsset>(request, result);
             if (!asset)
                 return;
             asset->Data().sourceHash = Fnv1a64(text);
-            asset->Data().programs   = compiled.programs;
+            asset->Data().system     = compiled.system;
             asset->Data().valid      = true;
-            std::vector<Uuid> textures;
-            for (const auto &emitter : effect.emitters) {
+
+            std::vector<Uuid> deps;
+            const auto        addDep = [&](const Uuid &id) {
+                if (id && std::find(deps.begin(), deps.end(), id) == deps.end())
+                    deps.push_back(id);
+            };
+            for (const auto &emitter : compiled.system.emitters) {
                 for (const auto &renderer : emitter.renderers) {
-                    if (renderer.texture && std::find(textures.begin(), textures.end(), renderer.texture) == textures.end())
-                        textures.push_back(renderer.texture);
+                    addDep(renderer.texture);
+                    addDep(renderer.mesh);
+                    addDep(renderer.material);
                 }
             }
-            for (const auto &texture : textures)
-                AddAssetDependency(asset, request, texture);
+            for (const auto &dep : deps)
+                AddAssetDependency(asset, request, dep);
             FinishProduct(asset, request, result);
         }
     };

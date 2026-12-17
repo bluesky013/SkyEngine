@@ -5,9 +5,16 @@
 
 #define AURORA_PARTICLE_SPRITE_FIELDS(F, A, T)                                                                                                       \
     F(T, MAT4, viewProjection)                                                                                                                       \
+    F(T, MAT4, emitterToWorld)                                                                                                                       \
     F(T, FLOAT4, cameraRight)                                                                                                                        \
     F(T, FLOAT4, cameraUp)                                                                                                                           \
-    F(T, FLOAT4, cameraPosition) F(T, FLOAT4, medium) F(T, FLOAT4, mediumColor) A(T, FLOAT4, volume, ::sky::aurora::SCENE_MEDIUM_VECTOR_COUNT)
+    F(T, FLOAT4, cameraPosition)                                                                                                                     \
+    F(T, FLOAT4, medium)                                                                                                                             \
+    F(T, FLOAT4, mediumColor)                                                                                                                        \
+    F(T, FLOAT4, spriteParams0)                                                                                                                      \
+    F(T, FLOAT4, spriteParams1)                                                                                                                      \
+    F(T, FLOAT4, subUvParams)                                                                                                                        \
+    A(T, FLOAT4, volume, ::sky::aurora::SCENE_MEDIUM_VECTOR_COUNT)
 
 #define AURORA_PARTICLE_SPRITE_RESOURCES(R)                                                                                                          \
     R(UNIFORM, ParticleSpriteParams, gParticleSprite, 1, 0, AURORA_PARTICLE_SPRITE_FIELDS)                                                           \
@@ -16,7 +23,9 @@
     R(TEXTURE, TEXTURE2D, FLOAT4, gParticleTransmittance, 1, 3)                                                                                      \
     R(TEXTURE, TEXTURE2D, FLOAT4, gParticleCloudOpticalDepth, 1, 4)                                                                                  \
     R(TEXTURE, TEXTURE2D, FLOAT4, gParticleMultipleScattering, 1, 5)                                                                                 \
-    R(TEXTURE, TEXTURE2D, FLOAT4, gParticleCloudScattering, 1, 6)
+    R(TEXTURE, TEXTURE2D, FLOAT4, gParticleCloudScattering, 1, 6)                                                                                    \
+    R(STRUCTURED, FLOAT4, gParticleStates, 1, 7)                                                                                                     \
+    R(STRUCTURED, UINT, gAliveIndices, 1, 8)
 
 AURORA_SHADER_PASS(sky::particle::shared, ParticleSpritePass, AURORA_PARTICLE_SPRITE_RESOURCES)
 

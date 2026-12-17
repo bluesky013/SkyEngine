@@ -14,6 +14,8 @@
 #include <particle/world/ParticleSystem.h>
 
 #include <filesystem>
+#include <memory>
+#include <string_view>
 
 using namespace sky;
 using namespace sky::particle;
@@ -47,11 +49,22 @@ namespace {
         }
     };
 
+    Vector3 WorldPosOf(const CpuParticleSimFrame &f, size_t idx = 0u)
+    {
+        const auto &p = f.states[idx].position;
+        if (f.simSpace == ParticleSimSpace::LOCAL) {
+            const Vector4 w = f.emitterToWorld * Vector4{p.x, p.y, p.z, 1.f};
+            return {w.x, w.y, w.z};
+        }
+        return p;
+    }
+
     std::string EffectSource(std::string_view space, uint32_t size)
     {
-        return "{\"version\":1,\"emitters\":[{\"name\":\"sparks\",\"simTarget\":\"CPU\",\"space\":\"" + std::string(space) +
-               "\",\"capacity\":32,\"spawn\":{\"rate\":20},\"modules\":[{\"type\":\"INITIALIZE\",\"params\":{\"lifetime\":100,\"size\":" +
-               std::to_string(size) + "}}],\"renderers\":[{\"type\":\"SPRITE\",\"blend\":\"ALPHA\"}]}]}";
+        return R"({"schemaVersion":1,"emitters":[{"name":"sparks","simTarget":"CPU","simSpace":")" + std::string(space) +
+               R"(","capacity":32,"emitterUpdate":[{"type":"SpawnRateOp","params":{"rate":20}}],"particleSpawn":[{"type":"InitAttributesOp","params":{"lifetime":100,"size":)" +
+               std::to_string(size) +
+               R"(}}],"solverUpdate":[{"type":"SolveForcesOp","params":{}}],"renderers":[{"type":"SpriteRendererConfig","params":{"blend":"ALPHA"}}]}]})";
     }
 
     class ParticleWorldIntegration : public testing::Test {
@@ -147,16 +160,16 @@ TEST_F(ParticleWorldIntegration, LoadsEffectAppliesCullBudgetAndPublishesSnapsho
     ASSERT_TRUE(sink.frame);
     EXPECT_EQ(sink.frame->world, world->GetRuntimeId());
     EXPECT_EQ(view.requestedWorld, world->GetRuntimeId());
-    EXPECT_FALSE(sink.frame->emitters.empty());
+    EXPECT_FALSE(sink.frame->cpuFrames.empty());
     const auto retained = sink.frame;
     component->SetBudget(1);
     Advance(.5f);
     EXPECT_LE(system->GetActiveParticleCount(), 1u);
-    EXPECT_GT(retained->emitters.front().instances.size(), 1u);
+    EXPECT_GT(retained->cpuFrames.front().states.size(), 1u);
     transform->SetLocalTranslation({500.f, 0.f, 0.f});
     Advance(.5f);
     ASSERT_TRUE(sink.frame);
-    EXPECT_TRUE(sink.frame->emitters.empty());
+    EXPECT_TRUE(sink.frame->cpuFrames.empty());
 }
 
 TEST_F(ParticleWorldIntegration, EffectReplacementAndProductReloadReplacePrograms)
@@ -168,18 +181,18 @@ TEST_F(ParticleWorldIntegration, EffectReplacementAndProductReloadReplaceProgram
     component->SetEffect(first);
     Advance(.1f);
     ASSERT_TRUE(sink.frame);
-    ASSERT_FALSE(sink.frame->emitters.empty());
-    const auto originalHash = sink.frame->emitters.front().programHash;
+    ASSERT_FALSE(sink.frame->cpuFrames.empty());
+    const auto originalHash = sink.frame->cpuFrames.front().programHash;
     component->SetEffect(second);
     Advance(.1f);
-    ASSERT_FALSE(sink.frame->emitters.empty());
-    EXPECT_NE(sink.frame->emitters.front().programHash, originalHash);
-    ASSERT_FALSE(sink.frame->emitters.front().instances.empty());
-    EXPECT_FLOAT_EQ(sink.frame->emitters.front().instances.front().size, 2.f);
+    ASSERT_FALSE(sink.frame->cpuFrames.empty());
+    EXPECT_NE(sink.frame->cpuFrames.front().programHash, originalHash);
+    ASSERT_FALSE(sink.frame->cpuFrames.front().states.empty());
+    EXPECT_FLOAT_EQ(sink.frame->cpuFrames.front().states.front().size, 2.f);
     EXPECT_EQ(Cook("second.particle", EffectSource("WORLD", 3)), second);
     Advance(.1f);
-    ASSERT_FALSE(sink.frame->emitters.front().instances.empty());
-    EXPECT_FLOAT_EQ(sink.frame->emitters.front().instances.front().size, 3.f);
+    ASSERT_FALSE(sink.frame->cpuFrames.front().states.empty());
+    EXPECT_FLOAT_EQ(sink.frame->cpuFrames.front().states.front().size, 3.f);
     EXPECT_TRUE(system->GetLastError().empty());
 }
 
@@ -193,23 +206,23 @@ TEST_F(ParticleWorldIntegration, WorldParticlesStayAtSpawnTransformAndLocalParti
     component->SetEffect(worldEffect);
     Advance(.1f);
     ASSERT_TRUE(sink.frame);
-    ASSERT_FALSE(sink.frame->emitters.front().instances.empty());
-    EXPECT_FLOAT_EQ(sink.frame->emitters.front().instances.front().position.x, 10.f);
+    ASSERT_FALSE(sink.frame->cpuFrames.front().states.empty());
+    EXPECT_FLOAT_EQ(WorldPosOf(sink.frame->cpuFrames.front()).x, 10.f);
     const auto count = system->GetActiveParticleCount();
     component->SetRateScale(0.f);
     transform->SetLocalTranslation({20.f, 0.f, 0.f});
     Advance(.1f);
     EXPECT_EQ(system->GetActiveParticleCount(), count);
-    EXPECT_FLOAT_EQ(sink.frame->emitters.front().instances.front().position.x, 10.f);
+    EXPECT_FLOAT_EQ(WorldPosOf(sink.frame->cpuFrames.front()).x, 10.f);
     component->SetEffect(localEffect);
     component->SetRateScale(1.f);
     Advance(.1f);
-    ASSERT_FALSE(sink.frame->emitters.front().instances.empty());
-    EXPECT_FLOAT_EQ(sink.frame->emitters.front().instances.front().position.x, 20.f);
+    ASSERT_FALSE(sink.frame->cpuFrames.front().states.empty());
+    EXPECT_FLOAT_EQ(WorldPosOf(sink.frame->cpuFrames.front()).x, 20.f);
     component->SetRateScale(0.f);
     transform->SetLocalTranslation({30.f, 0.f, 0.f});
     Advance(.1f);
-    EXPECT_FLOAT_EQ(sink.frame->emitters.front().instances.front().position.x, 30.f);
+    EXPECT_FLOAT_EQ(WorldPosOf(sink.frame->cpuFrames.front()).x, 30.f);
 }
 
 TEST_F(ParticleWorldIntegration, StopAndDetachWithdrawOnlyTheirWorldSnapshot)

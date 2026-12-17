@@ -849,16 +849,21 @@ FragmentOut FSMain(VertexOut input) {
             }
             particle::ParticleRenderTexture texture{{}, white.resource};
             particle::ParticleRenderFrame   frame;
-            frame.world       = Uuid::Create();
-            frame.revision    = 1;
-            auto &emitter     = frame.emitters.emplace_back();
-            emitter.blend     = particleBlend == 0   ? particle::ParticleBlendMode::ALPHA
-                                : particleBlend == 1 ? particle::ParticleBlendMode::PREMULTIPLIED
-                                                     : particle::ParticleBlendMode::ADDITIVE;
-            auto &instance    = emitter.instances.emplace_back();
-            instance.position = {0, 0, 0.25f};
-            instance.size     = 0.5f;
-            instance.color    = {particleBlend == 1 ? 0.5f : 1.f, 0, 0, 0.5f};
+            frame.world              = Uuid::Create();
+            frame.revision           = 1u;
+            auto &emitter            = frame.cpuFrames.emplace_back();
+            emitter.instanceId       = Uuid::Create();
+            emitter.subUvColumns     = precipitationAtlas ? 2u : 1u;
+            emitter.subUvRows        = 1u;
+            auto &spriteRenderer     = emitter.renderers.emplace_back();
+            spriteRenderer.type      = particle::ParticleRendererType::SPRITE;
+            spriteRenderer.blend     = particleBlend == 0   ? particle::ParticleBlendMode::ALPHA
+                                       : particleBlend == 1 ? particle::ParticleBlendMode::PREMULTIPLIED
+                                                            : particle::ParticleBlendMode::ADDITIVE;
+            auto &instance           = emitter.states.emplace_back();
+            instance.position        = {0, 0, 0.25f};
+            instance.size            = 0.5f;
+            instance.color           = {particleBlend == 1 ? 0.5f : 1.f, 0, 0, 0.5f};
             profileParticleFrame   = frame;
             profileParticleTexture = texture;
             auto payload           = particle::EncodeParticleRenderFrame(frame, {0, 1}, std::span{&texture, 1});
@@ -1479,8 +1484,8 @@ TEST_P(EnvironmentNativeTest, ParticleSpritesComposeWithAnalyticAndPhysicalMedia
     double elapsed = 0;
     for (const auto &mode : modes) {
         SCOPED_TRACE(static_cast<uint32_t>(mode.blend));
-        profileParticleFrame->emitters.front().blend                  = mode.blend;
-        profileParticleFrame->emitters.front().instances.front().color = mode.color;
+        profileParticleFrame->cpuFrames.front().renderers.front().blend = mode.blend;
+        profileParticleFrame->cpuFrames.front().states.front().color    = mode.color;
         referenceMedium                                                = 1;
         ASSERT_NO_FATAL_FAILURE(RenderNext(analytic, true, elapsed));
         Pixel(4, 4, mode.expected);
@@ -1619,9 +1624,9 @@ TEST_P(EnvironmentNativeTest, TsaaMovingParticlesAndSkyFogReprojection)
     for (const auto mode : {particle::ParticleBlendMode::ALPHA, particle::ParticleBlendMode::PREMULTIPLIED, particle::ParticleBlendMode::ADDITIVE}) {
         const std::string scenario = "moving-sprite-" + std::to_string(static_cast<uint32_t>(mode));
         SCOPED_TRACE(scenario);
-        auto &emitter      = profileParticleFrame->emitters.front();
-        emitter.blend      = mode;
-        auto &instance     = emitter.instances.front();
+        auto &emitter                          = profileParticleFrame->cpuFrames.front();
+        emitter.renderers.front().blend        = mode;
+        auto &instance                         = emitter.states.front();
         instance.position  = {-.5f, 0, .25f};
         instance.size      = .18f;
         instance.color     = {mode == particle::ParticleBlendMode::PREMULTIPLIED ? .4f : .8f, .1f, 0, .5f};
@@ -2410,15 +2415,17 @@ TEST_P(EnvironmentDualBackendNativeTest, TsaaRainSnowAtlasMotionRejectsCoverageA
     EnvironmentSettings settings;
     ASSERT_NO_FATAL_FAILURE(Render(settings, false, 0));
     ASSERT_TRUE(profileParticleFrame);
-    auto &instances = profileParticleFrame->emitters.front().instances;
+    auto &emitter       = profileParticleFrame->cpuFrames.front();
+    emitter.subUvColumns = 2u;
+    emitter.subUvRows    = 1u;
+    auto &instances     = emitter.states;
     instances.resize(2);
     instances[0].position = {-.5f, .5f, .25f};
     instances[1].position = {.5f, .5f, .25f};
     for (uint32_t i = 0; i < instances.size(); ++i) {
-        instances[i].size     = .2f;
-        instances[i].color    = {.6f, .7f, 1.f, .6f};
-        instances[i].subU     = .5f * i;
-        instances[i].subWidth = .5f;
+        instances[i].size  = .2f;
+        instances[i].color = {.6f, .7f, 1.f, .6f};
+        instances[i].subUv = static_cast<float>(i);
     }
     constexpr const char *scenario = "rain-snow-atlas";
     double                elapsed  = 0;

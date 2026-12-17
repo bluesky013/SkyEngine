@@ -1,16 +1,61 @@
-#include <particle/ParticleProgram.h>
+#include <particle/ParticleCompiler.h>
 
-#include <bit>
 #include <core/hash/Fnv1a.h>
-#include <particle/ParticleSchema.h>
+#include <core/math/Quaternion.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <string_view>
+#include <unordered_set>
+#include <variant>
 
 namespace sky::particle {
     namespace {
-        uint64_t HashBytes(uint64_t hash, const void *data, size_t size)
+        constexpr float kDegToRad = 3.14159265358979323846f / 180.f;
+
+        bool Finite(float v) noexcept
+        {
+            return std::isfinite(v);
+        }
+
+        bool Finite(const Vector2 &v) noexcept
+        {
+            return std::isfinite(v.x) && std::isfinite(v.y);
+        }
+
+        bool Finite(const Vector3 &v) noexcept
+        {
+            return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+        }
+
+        bool Finite(const Vector4 &v) noexcept
+        {
+            return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z) && std::isfinite(v.w);
+        }
+
+        Matrix4 BuildLocalTransform(const Vector3 &offset, const Vector3 &rotationEulerDeg)
+        {
+            Quaternion q;
+            q.FromEulerYZX(rotationEulerDeg);
+            Matrix4 m = q.ToMatrix();
+            m.m[3][0] = offset.x;
+            m.m[3][1] = offset.y;
+            m.m[3][2] = offset.z;
+            m.m[3][3] = 1.f;
+            return m;
+        }
+
+        Vector3 SafeNormalize(const Vector3 &v, const Vector3 &fallback) noexcept
+        {
+            const float lenSq = v.x * v.x + v.y * v.y + v.z * v.z;
+            if (!(lenSq > 1e-12f) || !std::isfinite(lenSq))
+                return fallback;
+            const float inv = 1.f / std::sqrt(lenSq);
+            return {v.x * inv, v.y * inv, v.z * inv};
+        }
+
+        uint64_t HashBytes(uint64_t hash, const void *data, size_t size) noexcept
         {
             const auto *bytes = static_cast<const uint8_t *>(data);
             for (size_t i = 0; i < size; ++i) {
@@ -20,361 +65,1169 @@ namespace sky::particle {
             return hash;
         }
 
-        uint64_t HashString(uint64_t hash, std::string_view value)
-        {
-            return HashBytes(hash, value.data(), value.size());
-        }
+        struct LutBaker {
+            ParticleLutAtlas &atlas;
+            uint32_t          scalarRow     = INVALID_PARTICLE_SLOT;
+            uint32_t          scalarChannel = 4u;
 
-        uint32_t AttributeSize(ParticleAttribute attribute)
-        {
-            switch (attribute) {
-            case ParticleAttribute::POSITION:
-            case ParticleAttribute::VELOCITY: return sizeof(float) * 3;
-            case ParticleAttribute::COLOR: return sizeof(float) * 4;
-            default: return sizeof(float);
+            explicit LutBaker(ParticleLutAtlas &target) : atlas(target)
+            {
+                atlas.width    = PARTICLE_LUT_WIDTH;
+                atlas.rowCount = 0u;
+                atlas.texels.clear();
             }
-        }
 
-        const ParticleValue *FindParameter(const ParticleModuleDesc &module, const char *name)
-        {
-            const Name key(name);
-            const auto found = std::find_if(module.parameters.begin(), module.parameters.end(), [&](const auto &entry) { return entry.name == key; });
-            return found == module.parameters.end() ? nullptr : &found->value;
-        }
-
-        float ScalarOr(const ParticleModuleDesc &module, const char *name, float fallback)
-        {
-            const auto *value = FindParameter(module, name);
-            return value ? (value->kind == ParticleValueKind::RANDOM ? value->range.min : value->constant) : fallback;
-        }
-
-        Vector3 VectorOr(const ParticleModuleDesc &module, const char *name, Vector3 fallback)
-        {
-            const auto *value = FindParameter(module, name);
-            return value ? value->vector : fallback;
-        }
-
-        void CompileModules(const std::vector<ParticleModuleDesc> &source,
-                            std::vector<ParticleCompiledModule>   &target,
-                            ParticleProgramFlags                  &flags,
-                            ParticleSpawnDesc                     &spawn)
-        {
-            for (const auto &module : source) {
-                if (!IsValidModuleType(module.type))
-                    continue;
-                ParticleCompiledModule compiled;
-                compiled.type = module.type;
-                switch (module.type) {
-                case ParticleModuleType::SPAWN_RATE: spawn.rate = ScalarOr(module, "rate", spawn.rate); break;
-                case ParticleModuleType::BURST:
-                    spawn.burstInterval = ScalarOr(module, "interval", spawn.burstInterval);
-                    spawn.burstCount    = static_cast<uint32_t>(std::max(0.f, ScalarOr(module, "count", float(spawn.burstCount))));
-                    flags               = flags | ParticleProgramFlags::BURST;
-                    target.push_back(compiled);
-                    break;
-                case ParticleModuleType::INITIALIZE: break;
-                case ParticleModuleType::GRAVITY: {
-                    const auto gravity = VectorOr(module, "gravity", Vector3{0.f, -9.81f, 0.f});
-                    compiled.values    = {gravity.x, gravity.y, gravity.z, 0.f};
-                    flags              = flags | ParticleProgramFlags::GRAVITY;
-                    target.push_back(compiled);
-                    break;
-                }
-                case ParticleModuleType::DRAG:
-                    compiled.values[0] = ScalarOr(module, "drag", 0.f);
-                    flags              = flags | ParticleProgramFlags::DRAG;
-                    target.push_back(compiled);
-                    break;
-                case ParticleModuleType::COLOR_OVER_LIFE: {
-                    const auto *value = FindParameter(module, "color");
-                    if (value)
-                        compiled.gradient = value->gradient;
-                    flags = flags | ParticleProgramFlags::COLOR_OVER_LIFE;
-                    target.push_back(compiled);
-                    break;
-                }
-                case ParticleModuleType::SIZE_OVER_LIFE: {
-                    const auto *value = FindParameter(module, "size");
-                    if (value)
-                        compiled.curve = value->kind == ParticleValueKind::CURVE ? value->curve : ParticleCurve{{{0.f, {value->constant, 0.f, 0.f}}}};
-                    flags = flags | ParticleProgramFlags::SIZE_OVER_LIFE;
-                    target.push_back(compiled);
-                    break;
-                }
-                case ParticleModuleType::ROTATION_OVER_LIFE: {
-                    const auto *value = FindParameter(module, "rotation");
-                    if (value)
-                        compiled.curve = value->kind == ParticleValueKind::CURVE ? value->curve : ParticleCurve{{{0.f, {value->constant, 0.f, 0.f}}}};
-                    flags = flags | ParticleProgramFlags::ROTATION_OVER_LIFE;
-                    target.push_back(compiled);
-                    break;
-                }
-                case ParticleModuleType::SUB_UV: {
-                    const auto *value = FindParameter(module, "frame");
-                    if (value)
-                        compiled.curve = value->kind == ParticleValueKind::CURVE ? value->curve : ParticleCurve{{{0.f, {value->constant, 0.f, 0.f}}}};
-                    compiled.values[0] = std::max(1.f, ScalarOr(module, "columns", 1.f));
-                    compiled.values[1] = std::max(1.f, ScalarOr(module, "rows", 1.f));
-                    flags              = flags | ParticleProgramFlags::SUB_UV;
-                    target.push_back(compiled);
-                    break;
-                }
-                case ParticleModuleType::KILL_VOLUME:
-                    compiled.values = {ScalarOr(module, "min", 0.f), ScalarOr(module, "max", 0.f), 0.f, 0.f};
-                    flags           = flags | ParticleProgramFlags::KILL_VOLUME;
-                    target.push_back(compiled);
-                    break;
-                default: break;
-                }
+            uint32_t AllocateRow()
+            {
+                const uint32_t row = atlas.rowCount++;
+                atlas.texels.resize(static_cast<size_t>(atlas.rowCount) * atlas.width, Vector4{0.f, 0.f, 0.f, 0.f});
+                return row;
             }
+
+            std::pair<uint32_t, uint32_t> BakeScalarCurve(const FloatCurve &curve)
+            {
+                if (scalarChannel >= 4u) {
+                    scalarRow     = AllocateRow();
+                    scalarChannel = 0u;
+                }
+                const uint32_t row = scalarRow;
+                const uint32_t ch  = scalarChannel++;
+                const float    inv = atlas.width > 1u ? 1.f / static_cast<float>(atlas.width - 1u) : 0.f;
+                for (uint32_t i = 0; i < atlas.width; ++i) {
+                    const float t                                            = static_cast<float>(i) * inv;
+                    atlas.texels[static_cast<size_t>(row) * atlas.width + i].v[ch] = curve.Evaluate(t);
+                }
+                return {row, ch};
+            }
+
+            uint32_t BakeColorGradient(const ColorGradient &gradient)
+            {
+                const uint32_t row = AllocateRow();
+                const float    inv = atlas.width > 1u ? 1.f / static_cast<float>(atlas.width - 1u) : 0.f;
+                for (uint32_t i = 0; i < atlas.width; ++i) {
+                    const Color c                                      = gradient.Evaluate(static_cast<float>(i) * inv);
+                    atlas.texels[static_cast<size_t>(row) * atlas.width + i] = Vector4{c.r, c.g, c.b, c.a};
+                }
+                return row;
+            }
+        };
+
+        uint32_t FindUserParamIndex(const std::vector<ParticleUserParamDesc> &params, const Name &name, ParticleUserParamType expectedType)
+        {
+            for (uint32_t i = 0; i < params.size(); ++i) {
+                if (params[i].name == name)
+                    return params[i].type == expectedType ? i : INVALID_PARTICLE_SLOT;
+            }
+            return INVALID_PARTICLE_SLOT;
+        }
+
+        uint32_t SpaceFlag(ParticleSimSpace space) noexcept
+        {
+            return space == ParticleSimSpace::WORLD ? GPU_OP_FLAG_WORLD_SPACE : 0u;
         }
 
     } // namespace
 
-    uint64_t HashParticleProgram(const ParticleProgram &program)
+    Vector4 ParticleLutAtlas::Sample(uint32_t row, float t) const noexcept
     {
-        uint64_t   hash    = FNVOffsetBias64;
-        const auto integer = [&](uint64_t value) {
-            for (uint32_t byte = 0; byte < 8; ++byte) {
-                const uint8_t bits = static_cast<uint8_t>(value >> (byte * 8));
-                hash               = HashBytes(hash, &bits, 1);
+        if (width == 0u || row >= rowCount || texels.size() < static_cast<size_t>(rowCount) * width)
+            return Vector4{1.f, 1.f, 1.f, 1.f};
+        const float    u      = std::clamp(t, 0.f, 1.f) * static_cast<float>(width - 1u);
+        const uint32_t idx0   = static_cast<uint32_t>(u);
+        const uint32_t idx1   = std::min(idx0 + 1u, width - 1u);
+        const float    frac   = u - static_cast<float>(idx0);
+        const size_t   base   = static_cast<size_t>(row) * width;
+        const Vector4 &a      = texels[base + idx0];
+        const Vector4 &b      = texels[base + idx1];
+        return a + (b - a) * frac;
+    }
+
+    float ParticleLutAtlas::SampleChannel(uint32_t row, uint32_t channel, float t) const noexcept
+    {
+        const Vector4 v = Sample(row, t);
+        return channel < 4u ? v.v[channel] : v.x;
+    }
+
+    uint64_t HashCompiledEmitter(const CompiledEmitterProgram &program) noexcept
+    {
+        uint64_t   hash = FNVOffsetBias64;
+        const auto u64  = [&](uint64_t value) {
+            for (uint32_t b = 0; b < 8; ++b) {
+                const uint8_t byte = static_cast<uint8_t>(value >> (b * 8u));
+                hash               = HashBytes(hash, &byte, 1u);
             }
         };
-        const auto scalar = [&](float value) { integer(std::bit_cast<uint32_t>(value == 0.f ? 0.f : value)); };
-        const auto vector = [&](const Vector3 &value) {
-            scalar(value.x);
-            scalar(value.y);
-            scalar(value.z);
+        const auto f32 = [&](float value) { u64(std::bit_cast<uint32_t>(value == 0.f ? 0.f : value)); };
+        const auto vec3 = [&](const Vector3 &v) {
+            f32(v.x);
+            f32(v.y);
+            f32(v.z);
         };
-        const auto string = [&](std::string_view value) {
-            integer(value.size());
-            hash = HashString(hash, value);
+        const auto vec4 = [&](const Vector4 &v) {
+            f32(v.x);
+            f32(v.y);
+            f32(v.z);
+            f32(v.w);
         };
-        integer(static_cast<uint32_t>(program.flags));
-        integer(program.capacity);
-        integer(static_cast<uint32_t>(program.space));
-        integer(program.layout.version);
-        integer(program.layout.stride);
-        for (const auto offset : program.layout.offsets)
-            integer(offset);
-        vector(program.bounds.min);
-        vector(program.bounds.max);
-        scalar(program.spawn.rate);
-        scalar(program.spawn.burstInterval);
-        integer(program.spawn.burstCount);
-        scalar(program.spawn.warmupSeconds);
-        const auto modules = [&](const auto &items) {
-            integer(items.size());
-            for (const auto &module : items) {
-                integer(static_cast<uint32_t>(module.type));
-                integer(static_cast<uint32_t>(module.attribute));
-                for (const auto value : module.values)
-                    scalar(value);
-                integer(module.randomMask);
-                for (const auto value : module.randomMaximum)
-                    scalar(value);
-                vector(module.position);
-                vector(module.velocity);
-                vector(module.positionSpread);
-                vector(module.velocitySpread);
-                scalar(module.radialRadius.min);
-                scalar(module.radialRadius.max);
-                scalar(module.radialSpeed.min);
-                scalar(module.radialSpeed.max);
-                integer(module.curve.keys.size());
-                for (const auto &key : module.curve.keys) {
-                    scalar(key.time);
-                    vector(key.value);
-                }
-                integer(module.gradient.keys.size());
-                for (const auto &key : module.gradient.keys) {
-                    scalar(key.time);
-                    for (const auto channel : key.color.v)
-                        scalar(channel);
-                }
-            }
+        const auto str = [&](std::string_view s) {
+            u64(s.size());
+            hash = HashBytes(hash, s.data(), s.size());
         };
-        modules(program.spawnModules);
-        modules(program.updateModules);
-        integer(program.renderers.size());
-        for (const auto &renderer : program.renderers) {
-            integer(static_cast<uint32_t>(renderer.type));
-            integer(static_cast<uint32_t>(renderer.blend));
-            integer(renderer.lit);
-            integer(renderer.soft);
-            scalar(renderer.velocityStretch);
-            string(renderer.texture.ToString());
+
+        str(program.name.GetStr());
+        u64(program.enabled ? 1u : 0u);
+        u64(program.solo ? 1u : 0u);
+        u64(static_cast<uint32_t>(program.simTarget));
+        u64(static_cast<uint32_t>(program.simSpace));
+        u64(program.capacity);
+        u64(program.spawnOpOffset);
+        u64(program.spawnOpCount);
+        u64(program.solverOpOffset);
+        u64(program.solverOpCount);
+        u64(program.subUvColumns);
+        u64(program.subUvRows);
+        u64(program.dynamicFloat4Count);
+
+        const auto &c = program.control;
+        f32(c.duration);
+        f32(c.startDelay);
+        u64(static_cast<uint32_t>(c.loopMode));
+        u64(c.loopCount);
+        u64(static_cast<uint32_t>(c.completionMode));
+        f32(c.warmupSeconds);
+        u64(static_cast<uint32_t>(c.seedMode));
+        u64(c.fixedSeed);
+        vec3(c.localBounds.min);
+        vec3(c.localBounds.max);
+        f32(c.spawnRateConstant);
+        u64(c.spawnRateLutRow);
+        u64(c.spawnRateLutChannel);
+        u64(c.spawnRateUserParamIndex);
+        f32(c.spawnRateScale);
+        f32(c.spawnRateBias);
+        f32(c.rateScaleConstant);
+        u64(c.rateScaleUserParamIndex);
+        f32(c.rateScaleScale);
+        f32(c.rateScaleBias);
+        f32(c.spawnPerUnitRate);
+        f32(c.spawnPerUnitMinSpeed);
+        u64(c.spawnPerUnitUserParamIndex);
+        f32(c.spawnPerUnitScale);
+        f32(c.spawnPerUnitBias);
+        u64(static_cast<uint32_t>(c.externalInputMode));
+        u64(c.bursts.size());
+        for (const auto &b : c.bursts) {
+            f32(b.time);
+            u64(b.countMin);
+            u64(b.countMax);
+            u64(b.cycles);
+            f32(b.interval);
+            f32(b.probability);
         }
-        string(program.emitter.GetStr());
+
+        u64(program.opStream.size());
+        for (const auto &op : program.opStream) {
+            u64(op.opCode);
+            u64(op.flags);
+            u64(op.paramOffset);
+            u64(op.dynamicSlot);
+        }
+        u64(program.paramArena.size());
+        for (const auto &slot : program.paramArena)
+            vec4(slot);
+        u64(program.dynamicBindings.size());
+        for (const auto &b : program.dynamicBindings) {
+            u64(b.userParamIndex);
+            u64(b.dynamicFloat4Index);
+            u64(b.channel);
+            u64(static_cast<uint32_t>(b.kind));
+            f32(b.scale);
+            vec3(b.bias);
+        }
+        u64(program.lutAtlas.width);
+        u64(program.lutAtlas.rowCount);
+        for (const auto &t : program.lutAtlas.texels)
+            vec4(t);
+        u64(program.renderers.size());
+        for (const auto &r : program.renderers) {
+            str(r.name.GetStr());
+            u64(static_cast<uint32_t>(r.type));
+            u64(static_cast<uint32_t>(r.blend));
+            u64(static_cast<uint32_t>(r.sortMode));
+            u64(r.lit ? 1u : 0u);
+            u64(r.soft ? 1u : 0u);
+            str(r.texture.ToString());
+            str(r.mesh.ToString());
+            str(r.material.ToString());
+            u64(r.variantKey);
+            u64(r.paramBlock.size());
+            for (const auto &slot : r.paramBlock)
+                vec4(slot);
+        }
         return hash;
     }
 
-    bool ValidateParticleProgram(const ParticleProgram &program, std::string &error)
+    uint64_t HashCompiledSystem(const CompiledParticleSystem &system) noexcept
     {
-        ParticleEffectDesc  effect;
-        ParticleEmitterDesc emitter;
-        emitter.capacity = program.capacity;
-        emitter.space    = program.space;
-        emitter.spawn    = program.spawn;
-        emitter.bounds   = program.bounds;
-        for (const auto &renderer : program.renderers)
-            emitter.renderers.push_back(
-                {renderer.type, renderer.blend, renderer.lit, renderer.soft, renderer.texture, renderer.velocityStretch});
-        effect.emitters.push_back(emitter);
-        if (!ValidateParticleEffect(effect, error) || program.space == ParticleSimSpace::CUSTOM ||
-            program.spawnModules.size() > MAX_PARTICLE_MODULES || program.updateModules.size() > MAX_PARTICLE_MODULES ||
-            (static_cast<uint32_t>(program.flags) & ~0xffu) != 0 || program.layout.version != 1)
-            return error = "Particle compiled program is invalid", false;
-        uint32_t stride = 0;
-        for (uint32_t attribute = 0; attribute < PARTICLE_ATTRIBUTE_COUNT; ++attribute) {
-            if (program.layout.offsets[attribute] != stride)
-                return error = "Particle compiled layout is invalid", false;
-            stride += AttributeSize(static_cast<ParticleAttribute>(attribute));
-        }
-        if (program.layout.stride != stride)
-            return error = "Particle compiled stride is invalid", false;
-        const auto validateModules = [&](const auto &modules, bool spawn) {
-            for (const auto &module : modules) {
-                if (!IsValidModuleType(module.type) || !IsValidAttribute(module.attribute) || module.randomMask > 15u ||
-                    (spawn != (module.type == ParticleModuleType::INITIALIZE)) ||
-                    !std::all_of(module.values.begin(), module.values.end(), [](float value) { return std::isfinite(value); }))
-                    return false;
-                ParticleValue value;
-                value.curve    = module.curve;
-                value.gradient = module.gradient;
-                value.vector   = module.position;
-                if (!ValidateParticleValue(value, error))
-                    return false;
-                value.vector = module.velocity;
-                if (!ValidateParticleValue(value, error))
-                    return false;
-                value.vector = module.positionSpread;
-                if (!ValidateParticleValue(value, error) || module.positionSpread.x < 0.f || module.positionSpread.y < 0.f ||
-                    module.positionSpread.z < 0.f)
-                    return false;
-                value.vector = module.velocitySpread;
-                if (!ValidateParticleValue(value, error) || module.velocitySpread.x < 0.f || module.velocitySpread.y < 0.f ||
-                    module.velocitySpread.z < 0.f)
-                    return false;
-                if (!std::isfinite(module.radialRadius.min) || !std::isfinite(module.radialRadius.max) || module.radialRadius.min < 0.f ||
-                    module.radialRadius.max < module.radialRadius.min || !std::isfinite(module.radialSpeed.min) ||
-                    !std::isfinite(module.radialSpeed.max) || module.radialSpeed.min < 0.f || module.radialSpeed.max < module.radialSpeed.min)
-                    return false;
-                for (size_t i = 0; i < module.randomMaximum.size(); ++i)
-                    if (!std::isfinite(module.randomMaximum[i]) || ((module.randomMask & (1u << i)) && module.randomMaximum[i] < module.values[i]))
-                        return false;
-                if (spawn && (module.values[0] <= 0.f || module.values[1] < 0.f))
-                    return false;
-                if (module.type == ParticleModuleType::SUB_UV &&
-                    (module.values[0] < 1.f || module.values[1] < 1.f || module.values[0] > float(MAX_PARTICLE_SUB_UV_DIMENSION) ||
-                     module.values[1] > float(MAX_PARTICLE_SUB_UV_DIMENSION) || std::floor(module.values[0]) != module.values[0] ||
-                     std::floor(module.values[1]) != module.values[1]))
-                    return false;
-                if (module.type == ParticleModuleType::DRAG && module.values[0] < 0.f)
-                    return false;
-                if (module.type == ParticleModuleType::KILL_VOLUME && module.values[0] > module.values[1])
-                    return false;
+        uint64_t   hash = FNVOffsetBias64;
+        const auto u64  = [&](uint64_t value) {
+            for (uint32_t b = 0; b < 8; ++b) {
+                const uint8_t byte = static_cast<uint8_t>(value >> (b * 8u));
+                hash               = HashBytes(hash, &byte, 1u);
             }
-            return true;
         };
-        if (!validateModules(program.spawnModules, true) || !validateModules(program.updateModules, false))
-            return error = "Particle compiled module is invalid", false;
+        const auto f32 = [&](float value) { u64(std::bit_cast<uint32_t>(value == 0.f ? 0.f : value)); };
+        u64(system.schemaVersion);
+        f32(system.settings.fixedBounds.min.x);
+        f32(system.settings.fixedBounds.min.y);
+        f32(system.settings.fixedBounds.min.z);
+        f32(system.settings.fixedBounds.max.x);
+        f32(system.settings.fixedBounds.max.y);
+        f32(system.settings.fixedBounds.max.z);
+        f32(system.settings.lod.startDistance);
+        f32(system.settings.lod.endDistance);
+        f32(system.settings.lod.minRateScale);
+        f32(system.settings.lod.cullDistance);
+        u64(system.userParameters.size());
+        for (const auto &p : system.userParameters) {
+            const auto name = p.name.GetStr();
+            u64(name.size());
+            hash = HashBytes(hash, name.data(), name.size());
+            u64(static_cast<uint32_t>(p.type));
+            f32(p.floatDefault);
+            f32(p.vec3Default.x);
+            f32(p.vec3Default.y);
+            f32(p.vec3Default.z);
+            f32(p.colorDefault.r);
+            f32(p.colorDefault.g);
+            f32(p.colorDefault.b);
+            f32(p.colorDefault.a);
+            u64(p.boolDefault ? 1u : 0u);
+        }
+        u64(system.emitters.size());
+        for (const auto &e : system.emitters)
+            u64(e.hash);
+        return hash;
+    }
+
+    bool ValidateCompiledEmitter(const CompiledEmitterProgram &program, std::string &error)
+    {
+        if (program.name.GetStr().empty() || program.name.GetStr().size() > 256u)
+            return error = "Compiled emitter requires a bounded non-empty name", false;
+        if (!IsValidParticleEnum(program.simTarget) || !IsValidParticleEnum(program.simSpace))
+            return error = "Compiled emitter simTarget or simSpace is invalid", false;
+        if (program.capacity == 0u || program.capacity > MAX_PARTICLE_CAPACITY)
+            return error = "Compiled emitter capacity is out of range", false;
+        if (program.opStream.size() > MAX_PARTICLE_OPS_PER_EMITTER || program.renderers.size() > MAX_PARTICLE_RENDERERS)
+            return error = "Compiled emitter exceeds op or renderer limits", false;
+        if (program.spawnOpOffset + program.spawnOpCount > program.opStream.size() ||
+            program.solverOpOffset + program.solverOpCount > program.opStream.size())
+            return error = "Compiled emitter stage op slices exceed opStream bounds", false;
+        if (program.lutAtlas.width != PARTICLE_LUT_WIDTH ||
+            program.lutAtlas.texels.size() != static_cast<size_t>(program.lutAtlas.rowCount) * program.lutAtlas.width)
+            return error = "Compiled emitter LUT atlas dimensions are invalid", false;
+        if (program.subUvColumns < 1u || program.subUvColumns > MAX_PARTICLE_SUB_UV_DIMENSION || program.subUvRows < 1u ||
+            program.subUvRows > MAX_PARTICLE_SUB_UV_DIMENSION)
+            return error = "Compiled emitter SubUV grid is invalid", false;
+        const auto &c = program.control;
+        if (!Finite(c.duration) || c.duration <= 0.f || !Finite(c.startDelay) || c.startDelay < 0.f ||
+            !IsValidParticleEnum(c.loopMode) || !IsValidParticleEnum(c.completionMode) || !Finite(c.warmupSeconds) ||
+            c.warmupSeconds < 0.f || c.warmupSeconds > MAX_PARTICLE_WARMUP_SECONDS || !IsValidParticleEnum(c.seedMode) ||
+            !c.localBounds.Valid() || !IsValidParticleEnum(c.externalInputMode))
+            return error = "Compiled emitter control parameters are invalid", false;
+        if (c.spawnRateLutRow != INVALID_PARTICLE_SLOT && c.spawnRateLutRow >= program.lutAtlas.rowCount)
+            return error = "Compiled spawnRate LUT row is out of bounds", false;
+        for (const auto &v : program.paramArena)
+            if (!Finite(v))
+                return error = "Compiled paramArena contains non-finite value", false;
+        for (const auto &t : program.lutAtlas.texels)
+            if (!Finite(t))
+                return error = "Compiled LUT atlas contains non-finite value", false;
+        for (const auto &op : program.opStream) {
+            const auto code = static_cast<ParticleOpCode>(op.opCode);
+            if (!IsValidParticleEnum(code) || op.paramOffset > program.paramArena.size())
+                return error = "Compiled opStream entry is invalid", false;
+            if (op.dynamicSlot != INVALID_PARTICLE_SLOT && op.dynamicSlot >= program.dynamicFloat4Count)
+                return error = "Compiled op dynamicSlot exceeds dynamicFloat4Count", false;
+        }
+        for (const auto &r : program.renderers) {
+            if (!IsValidParticleEnum(r.type) || !IsValidParticleEnum(r.blend) || !IsValidParticleEnum(r.sortMode))
+                return error = "Compiled renderer enum is invalid", false;
+            for (const auto &slot : r.paramBlock)
+                if (!Finite(slot))
+                    return error = "Compiled renderer paramBlock contains non-finite value", false;
+        }
         return true;
     }
 
-    ParticleCompileResult CompileParticleEffect(const ParticleEffectDesc &effect)
+    bool ValidateCompiledSystem(const CompiledParticleSystem &system, std::string &error)
+    {
+        if (system.schemaVersion != 1u || system.emitters.empty() || system.emitters.size() > MAX_PARTICLE_EMITTERS ||
+            !system.settings.fixedBounds.Valid() || !ValidateLodPolicy(system.settings.lod, error) ||
+            system.userParameters.size() > MAX_PARTICLE_USER_PARAMETERS)
+            return error.empty() ? (error = "Compiled particle system header is invalid", false) : false;
+        for (const auto &e : system.emitters) {
+            if (!ValidateCompiledEmitter(e, error))
+                return false;
+        }
+        return true;
+    }
+
+    ParticleCompileResult CompileParticleSystem(const ParticleSystemDesc &desc)
     {
         ParticleCompileResult result;
-        std::string           validation;
-        if (!ValidateParticleEffect(effect, validation)) {
-            result.diagnostics.push_back({0, validation});
+        const auto            addDiag = [&](uint32_t emIdx, ParticleStage st, uint32_t opIdx, std::string msg) {
+            result.diagnostics.push_back({emIdx, st, opIdx, std::move(msg)});
+        };
+
+        if (desc.schemaVersion != 1u) {
+            addDiag(0u, ParticleStage::EMITTER_INIT, 0u, "Unsupported ParticleSystemDesc schemaVersion");
             return result;
         }
-        for (uint32_t emitterIndex = 0; emitterIndex < effect.emitters.size(); ++emitterIndex) {
-            const auto &emitter = effect.emitters[emitterIndex];
-            if (emitter.simTarget != ParticleSimTarget::CPU || emitter.space == ParticleSimSpace::CUSTOM) {
-                result.diagnostics.push_back({emitterIndex, "GPU simulation and custom simulation space are not implemented"});
-                continue;
-            }
-            if (std::any_of(emitter.renderers.begin(), emitter.renderers.end(),
-                            [](const auto &renderer) { return renderer.type == ParticleRendererType::MESH; })) {
-                result.diagnostics.push_back({emitterIndex, "Mesh particle rendering is not implemented"});
-                continue;
-            }
-            if (std::any_of(emitter.renderers.begin(), emitter.renderers.end(), [](const auto &renderer) { return renderer.lit; })) {
-                result.diagnostics.push_back({emitterIndex, "Lit particle rendering is not implemented"});
-                continue;
-            }
-            if (std::any_of(emitter.renderers.begin(), emitter.renderers.end(), [](const auto &renderer) { return renderer.soft; })) {
-                result.diagnostics.push_back({emitterIndex, "Soft particle rendering is not implemented"});
-                continue;
-            }
-            const bool boundParameter = std::any_of(emitter.modules.begin(), emitter.modules.end(), [](const auto &module) {
-                return std::any_of(module.parameters.begin(), module.parameters.end(), [](const auto &parameter) {
-                    return parameter.value.kind == ParticleValueKind::PARAMETER || parameter.value.kind == ParticleValueKind::ATTRIBUTE;
-                });
-            });
-            if (boundParameter) {
-                result.diagnostics.push_back({emitterIndex, "User parameter and attribute bindings are not implemented"});
-                continue;
-            }
-            ParticleProgram program;
-            program.emitter       = emitter.name;
-            program.space         = emitter.space;
-            program.capacity      = emitter.capacity;
-            program.bounds        = emitter.bounds.Valid() ? emitter.bounds : effect.fixedBounds;
-            program.spawn         = emitter.spawn;
-            program.layout.stride = 0;
-            for (uint32_t attribute = 0; attribute < PARTICLE_ATTRIBUTE_COUNT; ++attribute) {
-                const auto size                   = AttributeSize(static_cast<ParticleAttribute>(attribute));
-                program.layout.offsets[attribute] = program.layout.stride;
-                program.layout.stride += size;
-            }
-            for (const auto &renderer : emitter.renderers)
-                program.renderers.push_back(
-                    {renderer.type, renderer.blend, renderer.lit, renderer.soft, renderer.texture, renderer.velocityStretch});
-            CompileModules(emitter.modules, program.updateModules, program.flags, program.spawn);
-            for (const auto &module : emitter.modules) {
-                if (module.type == ParticleModuleType::INITIALIZE) {
-                    ParticleCompiledModule compiled;
-                    compiled.type       = module.type;
-                    compiled.values[0]  = ScalarOr(module, "lifetime", 1.f);
-                    compiled.values[1]  = ScalarOr(module, "size", 1.f);
-                    compiled.values[2]  = ScalarOr(module, "rotation", 0.f);
-                    compiled.values[3]  = ScalarOr(module, "angularVelocity", 0.f);
-                    const char *names[] = {"lifetime", "size", "rotation", "angularVelocity"};
-                    for (uint32_t i = 0; i < 4; ++i) {
-                        const auto *value = FindParameter(module, names[i]);
-                        if (value && value->kind == ParticleValueKind::RANDOM) {
-                            compiled.randomMask |= 1u << i;
-                            compiled.randomMaximum[i] = value->range.max;
-                        }
-                    }
-                    compiled.position       = VectorOr(module, "position", {});
-                    compiled.velocity       = VectorOr(module, "velocity", {});
-                    compiled.positionSpread = VectorOr(module, "positionSpread", {});
-                    compiled.velocitySpread = VectorOr(module, "velocitySpread", {});
-                    const auto readRange    = [&](const char *name) {
-                        const auto *val = FindParameter(module, name);
-                        if (!val)
-                            return ParticleRange{0.f, 0.f};
-                        return val->kind == ParticleValueKind::RANDOM ? val->range : ParticleRange{val->constant, val->constant};
-                    };
-                    compiled.radialRadius = readRange("radialRadius");
-                    compiled.radialSpeed  = readRange("radialSpeed");
-                    program.spawnModules.push_back(compiled);
-                }
-            }
-            if (!ValidateParticleProgram(program, validation)) {
-                result.diagnostics.push_back({emitterIndex, validation});
-                continue;
-            }
-            program.hash = HashParticleProgram(program);
-            result.programs.push_back(std::move(program));
+        if (!desc.settings.fixedBounds.Valid()) {
+            addDiag(0u, ParticleStage::EMITTER_INIT, 0u, "System fixedBounds is invalid");
+            return result;
         }
-        result.succeeded = result.diagnostics.empty() && !result.programs.empty();
-        if (!result.succeeded)
-            result.programs.clear();
+        std::string lodErr;
+        if (!ValidateLodPolicy(desc.settings.lod, lodErr)) {
+            addDiag(0u, ParticleStage::EMITTER_INIT, 0u, std::move(lodErr));
+            return result;
+        }
+        if (desc.emitters.empty() || desc.emitters.size() > MAX_PARTICLE_EMITTERS) {
+            addDiag(0u, ParticleStage::EMITTER_INIT, 0u, "Particle system requires between 1 and 64 emitters");
+            return result;
+        }
+        if (desc.userParameters.size() > MAX_PARTICLE_USER_PARAMETERS) {
+            addDiag(0u, ParticleStage::EMITTER_INIT, 0u, "Particle system exceeds maximum user parameters");
+            return result;
+        }
+
+        std::unordered_set<std::string> seenUserParams;
+        for (uint32_t i = 0; i < desc.userParameters.size(); ++i) {
+            const auto &up   = desc.userParameters[i];
+            const auto  name = up.name.GetStr();
+            if (name.empty() || name.size() > 256u || !IsValidParticleEnum(up.type) || !Finite(up.floatDefault) ||
+                !Finite(up.vec3Default) || !Finite(up.colorDefault.r) || !Finite(up.colorDefault.g) || !Finite(up.colorDefault.b) ||
+                !Finite(up.colorDefault.a)) {
+                addDiag(0u, ParticleStage::EMITTER_INIT, i, "Invalid user parameter descriptor");
+                continue;
+            }
+            if (!seenUserParams.emplace(name).second) {
+                addDiag(0u, ParticleStage::EMITTER_INIT, i, "Duplicate user parameter name: " + std::string(name));
+            }
+        }
+
+        result.system.schemaVersion  = desc.schemaVersion;
+        result.system.settings       = desc.settings;
+        result.system.userParameters = desc.userParameters;
+
+        std::unordered_set<std::string> seenEmitterNames;
+        for (uint32_t emIdx = 0; emIdx < desc.emitters.size(); ++emIdx) {
+            const auto &em   = desc.emitters[emIdx];
+            const auto  name = em.name.GetStr();
+            if (name.empty() || name.size() > 256u) {
+                addDiag(emIdx, ParticleStage::EMITTER_INIT, 0u, "Emitter name must be non-empty and <= 256 characters");
+                continue;
+            }
+            if (!seenEmitterNames.emplace(name).second) {
+                addDiag(emIdx, ParticleStage::EMITTER_INIT, 0u, "Duplicate emitter name: " + std::string(name));
+                continue;
+            }
+            if (!IsValidParticleEnum(em.simTarget) || !IsValidParticleEnum(em.simSpace)) {
+                addDiag(emIdx, ParticleStage::EMITTER_INIT, 0u, "Emitter simTarget or simSpace is invalid");
+                continue;
+            }
+            if (em.capacity == 0u || em.capacity > MAX_PARTICLE_CAPACITY) {
+                addDiag(emIdx, ParticleStage::EMITTER_INIT, 0u, "Emitter capacity must be in [1, MAX_PARTICLE_CAPACITY]");
+                continue;
+            }
+            if (em.emitterInit.size() > MAX_PARTICLE_OPS_PER_STAGE || em.emitterUpdate.size() > MAX_PARTICLE_OPS_PER_STAGE ||
+                em.particleSpawn.size() > MAX_PARTICLE_OPS_PER_STAGE || em.solverUpdate.size() > MAX_PARTICLE_OPS_PER_STAGE) {
+                addDiag(emIdx, ParticleStage::EMITTER_INIT, 0u, "Emitter stage exceeds maximum op count");
+                continue;
+            }
+            if (em.particleSpawn.size() + em.solverUpdate.size() > MAX_PARTICLE_OPS_PER_EMITTER) {
+                addDiag(emIdx, ParticleStage::SOLVER_UPDATE, 0u, "Emitter exceeds maximum combined spawn/solver op count");
+                continue;
+            }
+            if (em.renderers.size() > MAX_PARTICLE_RENDERERS) {
+                addDiag(emIdx, ParticleStage::RENDER, 0u, "Emitter exceeds maximum renderer count");
+                continue;
+            }
+
+            CompiledEmitterProgram program;
+            program.name                = em.name;
+            program.enabled             = em.enabled;
+            program.solo                = em.solo;
+            program.simTarget           = em.simTarget;
+            program.simSpace            = em.simSpace;
+            program.capacity            = em.capacity;
+            program.control.localBounds = desc.settings.fixedBounds;
+            LutBaker baker(program.lutAtlas);
+
+            const size_t diagCountBefore = result.diagnostics.size();
+
+            // Helper: bind optional FloatParam userParam into a dynamicArena slot+channel.
+            const auto resolveFloatStaticAndBind = [&](const FloatParam &p, ParticleStage st, uint32_t opIdx, uint32_t dynSlot, uint32_t ch,
+                                                 uint32_t dynBit, uint32_t &dynMask, float &outMin, float &outMax) {
+                std::string err;
+                if (!ValidateFloatParam(p, err)) {
+                    addDiag(emIdx, st, opIdx, err);
+                    return;
+                }
+                if (p.mode == ParticleParamMode::CONSTANT) {
+                    outMin = outMax = p.constant;
+                } else if (p.mode == ParticleParamMode::RANGE) {
+                    outMin = p.min;
+                    outMax = p.max;
+                } else if (p.mode == ParticleParamMode::USER_PARAM) {
+                    const uint32_t idx = FindUserParamIndex(desc.userParameters, p.userParam, ParticleUserParamType::FLOAT);
+                    if (idx == INVALID_PARTICLE_SLOT) {
+                        addDiag(emIdx, st, opIdx, "Unresolved or mismatched FLOAT user parameter: " + std::string(p.userParam.GetStr()));
+                        return;
+                    }
+                    const float defVal = desc.userParameters[idx].floatDefault * p.scale + p.bias;
+                    outMin = outMax = defVal;
+                    dynMask |= dynBit;
+                    program.dynamicBindings.push_back(
+                        {idx, dynSlot, ch, DynamicBindingKind::FLOAT_SCALAR, p.scale, Vector3{p.bias, 0.f, 0.f}});
+                } else {
+                    addDiag(emIdx, st, opIdx, "CURVE mode is not supported on this scalar parameter");
+                }
+            };
+
+            const auto resolveVec3StaticAndBind = [&](const Vec3Param &p, ParticleStage st, uint32_t opIdx, uint32_t dynSlot, uint32_t dynBit,
+                                                uint32_t &dynMask, Vector3 &outMin, Vector3 &outMax, bool allowRange) {
+                std::string err;
+                if (!ValidateVec3Param(p, err)) {
+                    addDiag(emIdx, st, opIdx, err);
+                    return;
+                }
+                if (p.mode == ParticleParamMode::CONSTANT) {
+                    outMin = outMax = p.constant;
+                } else if (p.mode == ParticleParamMode::RANGE) {
+                    if (!allowRange) {
+                        addDiag(emIdx, st, opIdx, "RANGE mode is not supported on this vector force parameter");
+                        return;
+                    }
+                    outMin = p.min;
+                    outMax = p.max;
+                } else if (p.mode == ParticleParamMode::USER_PARAM) {
+                    const uint32_t idx = FindUserParamIndex(desc.userParameters, p.userParam, ParticleUserParamType::VEC3);
+                    if (idx == INVALID_PARTICLE_SLOT) {
+                        addDiag(emIdx, st, opIdx, "Unresolved or mismatched VEC3 user parameter: " + std::string(p.userParam.GetStr()));
+                        return;
+                    }
+                    outMin = outMax = desc.userParameters[idx].vec3Default * p.scale + p.bias;
+                    dynMask |= dynBit;
+                    program.dynamicBindings.push_back({idx, dynSlot, 0u, DynamicBindingKind::VEC3_XYZ, p.scale, p.bias});
+                } else {
+                    addDiag(emIdx, st, opIdx, "CURVE mode is not supported on this vector parameter");
+                }
+            };
+
+            // ---- Stage 1: Emitter Init ----
+            for (uint32_t opIdx = 0; opIdx < em.emitterInit.size(); ++opIdx) {
+                const auto &node = em.emitterInit[opIdx];
+                if (!node.enabled)
+                    continue;
+                const auto code = GetOpCode(node.payload);
+                if (GetOpStage(code) != ParticleStage::EMITTER_INIT) {
+                    addDiag(emIdx, ParticleStage::EMITTER_INIT, opIdx, "Op does not belong to EMITTER_INIT stage");
+                    continue;
+                }
+                std::visit(
+                    [&](const auto &cfg) {
+                        using T = std::decay_t<decltype(cfg)>;
+                        if constexpr (std::is_same_v<T, EmitterLifecycleOp>) {
+                            if (!Finite(cfg.duration) || cfg.duration <= 0.f || !Finite(cfg.startDelay) || cfg.startDelay < 0.f ||
+                                !IsValidParticleEnum(cfg.loopMode) || !IsValidParticleEnum(cfg.completionMode)) {
+                                addDiag(emIdx, ParticleStage::EMITTER_INIT, opIdx, "EmitterLifecycleOp has invalid values");
+                                return;
+                            }
+                            program.control.duration       = cfg.duration;
+                            program.control.startDelay     = cfg.startDelay;
+                            program.control.loopMode       = cfg.loopMode;
+                            program.control.loopCount      = cfg.loopCount;
+                            program.control.completionMode = cfg.completionMode;
+                        } else if constexpr (std::is_same_v<T, EmitterWarmupOp>) {
+                            if (!Finite(cfg.warmupSeconds) || cfg.warmupSeconds < 0.f || cfg.warmupSeconds > MAX_PARTICLE_WARMUP_SECONDS) {
+                                addDiag(emIdx, ParticleStage::EMITTER_INIT, opIdx, "EmitterWarmupOp warmupSeconds out of [0, 60]");
+                                return;
+                            }
+                            program.control.warmupSeconds = cfg.warmupSeconds;
+                        } else if constexpr (std::is_same_v<T, EmitterSeedOp>) {
+                            if (!IsValidParticleEnum(cfg.seedMode)) {
+                                addDiag(emIdx, ParticleStage::EMITTER_INIT, opIdx, "EmitterSeedOp seedMode invalid");
+                                return;
+                            }
+                            program.control.seedMode  = cfg.seedMode;
+                            program.control.fixedSeed = cfg.fixedSeed;
+                        } else if constexpr (std::is_same_v<T, EmitterBoundsOp>) {
+                            if (!cfg.localBounds.Valid()) {
+                                addDiag(emIdx, ParticleStage::EMITTER_INIT, opIdx, "EmitterBoundsOp localBounds invalid");
+                                return;
+                            }
+                            program.control.localBounds = cfg.localBounds;
+                        }
+                    },
+                    node.payload);
+            }
+
+            // ---- Stage 2: Emitter Update ----
+            for (uint32_t opIdx = 0; opIdx < em.emitterUpdate.size(); ++opIdx) {
+                const auto &node = em.emitterUpdate[opIdx];
+                if (!node.enabled)
+                    continue;
+                const auto code = GetOpCode(node.payload);
+                if (GetOpStage(code) != ParticleStage::EMITTER_UPDATE) {
+                    addDiag(emIdx, ParticleStage::EMITTER_UPDATE, opIdx, "Op does not belong to EMITTER_UPDATE stage");
+                    continue;
+                }
+                std::visit(
+                    [&](const auto &cfg) {
+                        using T = std::decay_t<decltype(cfg)>;
+                        if constexpr (std::is_same_v<T, SpawnRateOp>) {
+                            std::string err;
+                            if (!ValidateFloatParam(cfg.rate, err)) {
+                                addDiag(emIdx, ParticleStage::EMITTER_UPDATE, opIdx, err);
+                                return;
+                            }
+                            if (cfg.rate.mode == ParticleParamMode::CONSTANT) {
+                                if (cfg.rate.constant < 0.f) {
+                                    addDiag(emIdx, ParticleStage::EMITTER_UPDATE, opIdx, "SpawnRate must be non-negative");
+                                    return;
+                                }
+                                program.control.spawnRateConstant += cfg.rate.constant;
+                            } else if (cfg.rate.mode == ParticleParamMode::CURVE) {
+                                const auto [row, ch]               = baker.BakeScalarCurve(cfg.rate.curve);
+                                program.control.spawnRateLutRow     = row;
+                                program.control.spawnRateLutChannel = ch;
+                            } else if (cfg.rate.mode == ParticleParamMode::USER_PARAM) {
+                                const uint32_t idx = FindUserParamIndex(desc.userParameters, cfg.rate.userParam, ParticleUserParamType::FLOAT);
+                                if (idx == INVALID_PARTICLE_SLOT) {
+                                    addDiag(emIdx, ParticleStage::EMITTER_UPDATE, opIdx, "SpawnRateOp references unknown FLOAT user parameter");
+                                    return;
+                                }
+                                program.control.spawnRateUserParamIndex = idx;
+                                program.control.spawnRateScale          = cfg.rate.scale;
+                                program.control.spawnRateBias           = cfg.rate.bias;
+                            } else {
+                                addDiag(emIdx, ParticleStage::EMITTER_UPDATE, opIdx, "SpawnRateOp does not support RANGE mode");
+                            }
+                        } else if constexpr (std::is_same_v<T, SpawnBurstOp>) {
+                            if (!Finite(cfg.time) || cfg.time < 0.f || cfg.countMin > cfg.countMax || cfg.countMax > MAX_PARTICLE_CAPACITY ||
+                                !Finite(cfg.interval) || cfg.interval < 0.f || !Finite(cfg.probability) || cfg.probability < 0.f ||
+                                cfg.probability > 1.f) {
+                                addDiag(emIdx, ParticleStage::EMITTER_UPDATE, opIdx, "SpawnBurstOp has invalid values");
+                                return;
+                            }
+                            program.control.bursts.push_back(
+                                {cfg.time, cfg.countMin, cfg.countMax, cfg.cycles, cfg.interval, cfg.probability});
+                        } else if constexpr (std::is_same_v<T, SpawnPerUnitOp>) {
+                            std::string err;
+                            if (!ValidateFloatParam(cfg.ratePerMeter, err) || !Finite(cfg.minSpeed) || cfg.minSpeed < 0.f) {
+                                addDiag(emIdx, ParticleStage::EMITTER_UPDATE, opIdx, "SpawnPerUnitOp has invalid values");
+                                return;
+                            }
+                            program.control.spawnPerUnitMinSpeed = cfg.minSpeed;
+                            if (cfg.ratePerMeter.mode == ParticleParamMode::CONSTANT) {
+                                if (cfg.ratePerMeter.constant < 0.f) {
+                                    addDiag(emIdx, ParticleStage::EMITTER_UPDATE, opIdx, "SpawnPerUnit rate must be non-negative");
+                                    return;
+                                }
+                                program.control.spawnPerUnitRate += cfg.ratePerMeter.constant;
+                            } else if (cfg.ratePerMeter.mode == ParticleParamMode::USER_PARAM) {
+                                const uint32_t idx =
+                                    FindUserParamIndex(desc.userParameters, cfg.ratePerMeter.userParam, ParticleUserParamType::FLOAT);
+                                if (idx == INVALID_PARTICLE_SLOT) {
+                                    addDiag(emIdx, ParticleStage::EMITTER_UPDATE, opIdx, "SpawnPerUnitOp references unknown FLOAT user parameter");
+                                    return;
+                                }
+                                program.control.spawnPerUnitUserParamIndex = idx;
+                                program.control.spawnPerUnitScale          = cfg.ratePerMeter.scale;
+                                program.control.spawnPerUnitBias           = cfg.ratePerMeter.bias;
+                            } else {
+                                addDiag(emIdx, ParticleStage::EMITTER_UPDATE, opIdx, "SpawnPerUnitOp supports CONSTANT or USER_PARAM only");
+                            }
+                        } else if constexpr (std::is_same_v<T, ExternalInputOp>) {
+                            if (!IsValidParticleEnum(cfg.mode)) {
+                                addDiag(emIdx, ParticleStage::EMITTER_UPDATE, opIdx, "ExternalInputOp mode invalid");
+                                return;
+                            }
+                            program.control.externalInputMode = cfg.mode;
+                        } else if constexpr (std::is_same_v<T, EmitterRateScaleOp>) {
+                            std::string err;
+                            if (!ValidateFloatParam(cfg.rateScale, err)) {
+                                addDiag(emIdx, ParticleStage::EMITTER_UPDATE, opIdx, err);
+                                return;
+                            }
+                            if (cfg.rateScale.mode == ParticleParamMode::CONSTANT) {
+                                if (cfg.rateScale.constant < 0.f) {
+                                    addDiag(emIdx, ParticleStage::EMITTER_UPDATE, opIdx, "EmitterRateScale must be non-negative");
+                                    return;
+                                }
+                                program.control.rateScaleConstant *= cfg.rateScale.constant;
+                            } else if (cfg.rateScale.mode == ParticleParamMode::USER_PARAM) {
+                                const uint32_t idx = FindUserParamIndex(desc.userParameters, cfg.rateScale.userParam, ParticleUserParamType::FLOAT);
+                                if (idx == INVALID_PARTICLE_SLOT) {
+                                    addDiag(emIdx, ParticleStage::EMITTER_UPDATE, opIdx, "EmitterRateScaleOp references unknown FLOAT user parameter");
+                                    return;
+                                }
+                                program.control.rateScaleUserParamIndex = idx;
+                                program.control.rateScaleScale          = cfg.rateScale.scale;
+                                program.control.rateScaleBias           = cfg.rateScale.bias;
+                            } else {
+                                addDiag(emIdx, ParticleStage::EMITTER_UPDATE, opIdx, "EmitterRateScaleOp supports CONSTANT or USER_PARAM only");
+                            }
+                        }
+                    },
+                    node.payload);
+            }
+
+            // ---- Stage 3: Particle Spawn (lowers to variable-length GpuStageOp + 16B ParamArena) ----
+            program.spawnOpOffset = static_cast<uint32_t>(program.opStream.size());
+            for (uint32_t opIdx = 0; opIdx < em.particleSpawn.size(); ++opIdx) {
+                const auto &node = em.particleSpawn[opIdx];
+                if (!node.enabled)
+                    continue;
+                const auto code = GetOpCode(node.payload);
+                if (GetOpStage(code) != ParticleStage::PARTICLE_SPAWN) {
+                    addDiag(emIdx, ParticleStage::PARTICLE_SPAWN, opIdx, "Op does not belong to PARTICLE_SPAWN stage");
+                    continue;
+                }
+                std::visit(
+                    [&](const auto &cfg) {
+                        using T = std::decay_t<decltype(cfg)>;
+                        GpuStageOp gpuOp;
+                        gpuOp.opCode = static_cast<uint32_t>(code);
+
+                        if constexpr (std::is_same_v<T, InitAttributesOp>) {
+                            GpuInitAttributesParams p;
+                            const uint32_t          candSlot = program.dynamicFloat4Count;
+                            uint32_t                dynMask  = 0u;
+                            resolveFloatStaticAndBind(cfg.lifetime, ParticleStage::PARTICLE_SPAWN, opIdx, candSlot, 0u, 1u, dynMask,
+                                                      p.lifetimeSizeRange.x, p.lifetimeSizeRange.y);
+                            resolveFloatStaticAndBind(cfg.mass, ParticleStage::PARTICLE_SPAWN, opIdx, candSlot, 1u, 2u, dynMask,
+                                                      p.massSubUvRange.x, p.massSubUvRange.y);
+                            resolveFloatStaticAndBind(cfg.size, ParticleStage::PARTICLE_SPAWN, opIdx, candSlot, 2u, 4u, dynMask,
+                                                      p.lifetimeSizeRange.z, p.lifetimeSizeRange.w);
+                            std::string err;
+                            if (!ValidateFloatParam(cfg.rotation, err) || !ValidateFloatParam(cfg.angularVelocity, err) ||
+                                !ValidateFloatParam(cfg.initialSubUv, err) || !ValidateColorParam(cfg.color, err) || !Finite(cfg.sizeScale2D) ||
+                                cfg.sizeScale2D.x < 0.f || cfg.sizeScale2D.y < 0.f) {
+                                addDiag(emIdx, ParticleStage::PARTICLE_SPAWN, opIdx, err.empty() ? "InitAttributesOp invalid parameter" : err);
+                                return;
+                            }
+                            if (p.lifetimeSizeRange.x <= 0.f || p.massSubUvRange.x <= 0.f || p.lifetimeSizeRange.z < 0.f) {
+                                addDiag(emIdx, ParticleStage::PARTICLE_SPAWN, opIdx, "InitAttributesOp lifetime/mass must be > 0 and size >= 0");
+                                return;
+                            }
+                            const auto readSimpleRange = [&](const FloatParam &fp, float &mn, float &mx) {
+                                if (fp.mode == ParticleParamMode::RANGE) {
+                                    mn = fp.min;
+                                    mx = fp.max;
+                                } else {
+                                    mn = mx = fp.constant;
+                                }
+                            };
+                            readSimpleRange(cfg.rotation, p.rotAngVelRange.x, p.rotAngVelRange.y);
+                            readSimpleRange(cfg.angularVelocity, p.rotAngVelRange.z, p.rotAngVelRange.w);
+                            readSimpleRange(cfg.initialSubUv, p.massSubUvRange.z, p.massSubUvRange.w);
+                            p.sizeScale2DAndColorLut.x = cfg.sizeScale2D.x;
+                            p.sizeScale2DAndColorLut.y = cfg.sizeScale2D.y;
+                            p.sizeScale2DAndColorLut.w = static_cast<float>(static_cast<uint32_t>(cfg.color.mode));
+
+                            if (cfg.color.mode == ParticleColorParamMode::CONSTANT) {
+                                p.colorMin = p.colorMax = {cfg.color.constant.r, cfg.color.constant.g, cfg.color.constant.b, cfg.color.constant.a};
+                            } else if (cfg.color.mode == ParticleColorParamMode::RANDOM_BETWEEN) {
+                                p.colorMin = {cfg.color.min.r, cfg.color.min.g, cfg.color.min.b, cfg.color.min.a};
+                                p.colorMax = {cfg.color.max.r, cfg.color.max.g, cfg.color.max.b, cfg.color.max.a};
+                            } else if (cfg.color.mode == ParticleColorParamMode::GRADIENT) {
+                                const uint32_t row         = baker.BakeColorGradient(cfg.color.gradient);
+                                p.sizeScale2DAndColorLut.z = static_cast<float>(row);
+                            } else if (cfg.color.mode == ParticleColorParamMode::USER_PARAM) {
+                                const uint32_t idx = FindUserParamIndex(desc.userParameters, cfg.color.userParam, ParticleUserParamType::COLOR);
+                                if (idx == INVALID_PARTICLE_SLOT) {
+                                    addDiag(emIdx, ParticleStage::PARTICLE_SPAWN, opIdx, "InitAttributesOp references unknown COLOR user parameter");
+                                    return;
+                                }
+                                const Color c = desc.userParameters[idx].colorDefault;
+                                p.colorMin = p.colorMax = {c.r, c.g, c.b, c.a};
+                                dynMask |= 8u;
+                                program.dynamicBindings.push_back({idx, candSlot + 1u, 0u, DynamicBindingKind::COLOR_RGBA, 1.f, {}});
+                            }
+                            if (cfg.randomSubUvCell)
+                                gpuOp.flags |= GPU_OP_FLAG_RANDOM_SUB_UV;
+                            if (dynMask != 0u) {
+                                gpuOp.dynamicSlot = candSlot;
+                                gpuOp.flags |= (dynMask << GPU_OP_DYN_MASK_SHIFT);
+                                program.dynamicFloat4Count += (dynMask & 8u) ? 2u : 1u;
+                            }
+                            gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
+                            program.opStream.push_back(gpuOp);
+                        } else if constexpr (std::is_same_v<T, SpawnShapePointOp>) {
+                            if (!Finite(cfg.offset)) {
+                                addDiag(emIdx, ParticleStage::PARTICLE_SPAWN, opIdx, "SpawnShapePointOp offset non-finite");
+                                return;
+                            }
+                            GpuShapePointParams p{{cfg.offset.x, cfg.offset.y, cfg.offset.z, 0.f}};
+                            gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
+                            program.opStream.push_back(gpuOp);
+                        } else if constexpr (std::is_same_v<T, SpawnShapeBoxOp>) {
+                            if (!Finite(cfg.offset) || !Finite(cfg.rotationEuler) || !Finite(cfg.halfExtent) || cfg.halfExtent.x < 0.f ||
+                                cfg.halfExtent.y < 0.f || cfg.halfExtent.z < 0.f) {
+                                addDiag(emIdx, ParticleStage::PARTICLE_SPAWN, opIdx, "SpawnShapeBoxOp invalid values");
+                                return;
+                            }
+                            GpuShapeBoxParams p{BuildLocalTransform(cfg.offset, cfg.rotationEuler),
+                                                {cfg.halfExtent.x, cfg.halfExtent.y, cfg.halfExtent.z, 0.f}};
+                            if (cfg.surfaceOnly)
+                                gpuOp.flags |= GPU_OP_FLAG_SURFACE_ONLY;
+                            gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
+                            program.opStream.push_back(gpuOp);
+                        } else if constexpr (std::is_same_v<T, SpawnShapeSphereOp>) {
+                            if (!Finite(cfg.offset) || !Finite(cfg.radius) || cfg.radius < 0.f || !Finite(cfg.shellThickness) ||
+                                cfg.shellThickness < 0.f || cfg.shellThickness > 1.f) {
+                                addDiag(emIdx, ParticleStage::PARTICLE_SPAWN, opIdx, "SpawnShapeSphereOp invalid values");
+                                return;
+                            }
+                            GpuShapeSphereParams p{{cfg.offset.x, cfg.offset.y, cfg.offset.z, cfg.radius}, {cfg.shellThickness, 0.f, 0.f, 0.f}};
+                            if (cfg.surfaceOnly)
+                                gpuOp.flags |= GPU_OP_FLAG_SURFACE_ONLY;
+                            if (cfg.hemisphere)
+                                gpuOp.flags |= GPU_OP_FLAG_HEMISPHERE;
+                            gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
+                            program.opStream.push_back(gpuOp);
+                        } else if constexpr (std::is_same_v<T, SpawnShapeConeOp>) {
+                            if (!Finite(cfg.offset) || !Finite(cfg.rotationEuler) || !Finite(cfg.radius) || cfg.radius < 0.f ||
+                                !Finite(cfg.coneAngleDeg) || cfg.coneAngleDeg < 0.f || cfg.coneAngleDeg > 90.f || !Finite(cfg.height) ||
+                                cfg.height < 0.f) {
+                                addDiag(emIdx, ParticleStage::PARTICLE_SPAWN, opIdx, "SpawnShapeConeOp invalid values");
+                                return;
+                            }
+                            GpuShapeConeParams p{BuildLocalTransform(cfg.offset, cfg.rotationEuler),
+                                                 {cfg.radius, cfg.coneAngleDeg * kDegToRad, cfg.height, 0.f}};
+                            if (cfg.surfaceOnly)
+                                gpuOp.flags |= GPU_OP_FLAG_SURFACE_ONLY;
+                            gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
+                            program.opStream.push_back(gpuOp);
+                        } else if constexpr (std::is_same_v<T, SpawnShapeCylinderOp>) {
+                            if (!Finite(cfg.offset) || !Finite(cfg.rotationEuler) || !Finite(cfg.radius) || cfg.radius < 0.f ||
+                                !Finite(cfg.height) || cfg.height < 0.f) {
+                                addDiag(emIdx, ParticleStage::PARTICLE_SPAWN, opIdx, "SpawnShapeCylinderOp invalid values");
+                                return;
+                            }
+                            GpuShapeCylinderParams p{BuildLocalTransform(cfg.offset, cfg.rotationEuler), {cfg.radius, cfg.height, 0.f, 0.f}};
+                            if (cfg.surfaceOnly)
+                                gpuOp.flags |= GPU_OP_FLAG_SURFACE_ONLY;
+                            gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
+                            program.opStream.push_back(gpuOp);
+                        } else if constexpr (std::is_same_v<T, SpawnShapeRingOp>) {
+                            if (!Finite(cfg.offset) || !Finite(cfg.rotationEuler) || !Finite(cfg.innerRadius) || !Finite(cfg.outerRadius) ||
+                                cfg.innerRadius < 0.f || cfg.outerRadius < cfg.innerRadius) {
+                                addDiag(emIdx, ParticleStage::PARTICLE_SPAWN, opIdx, "SpawnShapeRingOp invalid values");
+                                return;
+                            }
+                            GpuShapeRingParams p{BuildLocalTransform(cfg.offset, cfg.rotationEuler), {cfg.innerRadius, cfg.outerRadius, 0.f, 0.f}};
+                            gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
+                            program.opStream.push_back(gpuOp);
+                        } else if constexpr (std::is_same_v<T, SpawnShapeLineOp>) {
+                            if (!Finite(cfg.start) || !Finite(cfg.end)) {
+                                addDiag(emIdx, ParticleStage::PARTICLE_SPAWN, opIdx, "SpawnShapeLineOp non-finite endpoints");
+                                return;
+                            }
+                            GpuShapeLineParams p{{cfg.start.x, cfg.start.y, cfg.start.z, 0.f}, {cfg.end.x, cfg.end.y, cfg.end.z, 0.f}};
+                            gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
+                            program.opStream.push_back(gpuOp);
+                        } else if constexpr (std::is_same_v<T, InitVelocityLinearOp>) {
+                            Vector3        mn{}, mx{};
+                            const uint32_t candSlot = program.dynamicFloat4Count;
+                            uint32_t       dynMask  = 0u;
+                            resolveVec3StaticAndBind(cfg.velocity, ParticleStage::PARTICLE_SPAWN, opIdx, candSlot, 1u, dynMask, mn, mx, true);
+                            GpuVelocityLinearParams p{{mn.x, mn.y, mn.z, cfg.velocity.mode == ParticleParamMode::RANGE ? 1.f : 0.f},
+                                                      {mx.x, mx.y, mx.z, 0.f}};
+                            if (dynMask != 0u) {
+                                gpuOp.dynamicSlot = candSlot;
+                                gpuOp.flags |= (dynMask << GPU_OP_DYN_MASK_SHIFT);
+                                ++program.dynamicFloat4Count;
+                            }
+                            gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
+                            program.opStream.push_back(gpuOp);
+                        } else if constexpr (std::is_same_v<T, InitVelocityRadialOp>) {
+                            if (!Finite(cfg.originOffset)) {
+                                addDiag(emIdx, ParticleStage::PARTICLE_SPAWN, opIdx, "InitVelocityRadialOp originOffset non-finite");
+                                return;
+                            }
+                            float          sMin = 0.f, sMax = 0.f;
+                            const uint32_t candSlot = program.dynamicFloat4Count;
+                            uint32_t       dynMask  = 0u;
+                            resolveFloatStaticAndBind(cfg.speed, ParticleStage::PARTICLE_SPAWN, opIdx, candSlot, 3u, 2u, dynMask, sMin, sMax);
+                            GpuVelocityRadialParams p{{cfg.originOffset.x, cfg.originOffset.y, cfg.originOffset.z, sMin}, {sMax, 0.f, 0.f, 0.f}};
+                            if (dynMask != 0u) {
+                                gpuOp.dynamicSlot = candSlot;
+                                gpuOp.flags |= (dynMask << GPU_OP_DYN_MASK_SHIFT);
+                                ++program.dynamicFloat4Count;
+                            }
+                            gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
+                            program.opStream.push_back(gpuOp);
+                        } else if constexpr (std::is_same_v<T, InitVelocityConeOp>) {
+                            if (!Finite(cfg.axis) || !Finite(cfg.coneAngleDeg) || cfg.coneAngleDeg < 0.f || cfg.coneAngleDeg > 180.f) {
+                                addDiag(emIdx, ParticleStage::PARTICLE_SPAWN, opIdx, "InitVelocityConeOp invalid axis or angle");
+                                return;
+                            }
+                            float          sMin = 0.f, sMax = 0.f;
+                            const uint32_t candSlot = program.dynamicFloat4Count;
+                            uint32_t       dynMask  = 0u;
+                            resolveFloatStaticAndBind(cfg.speed, ParticleStage::PARTICLE_SPAWN, opIdx, candSlot, 3u, 2u, dynMask, sMin, sMax);
+                            const Vector3         axis = SafeNormalize(cfg.axis, {0.f, 1.f, 0.f});
+                            GpuVelocityConeParams p{{axis.x, axis.y, axis.z, cfg.coneAngleDeg * kDegToRad}, {sMin, sMax, 0.f, 0.f}};
+                            if (dynMask != 0u) {
+                                gpuOp.dynamicSlot = candSlot;
+                                gpuOp.flags |= (dynMask << GPU_OP_DYN_MASK_SHIFT);
+                                ++program.dynamicFloat4Count;
+                            }
+                            gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
+                            program.opStream.push_back(gpuOp);
+                        } else if constexpr (std::is_same_v<T, InheritEmitterVelocityOp>) {
+                            if (!Finite(cfg.ratio) || cfg.ratio < 0.f || cfg.ratio > 10.f) {
+                                addDiag(emIdx, ParticleStage::PARTICLE_SPAWN, opIdx, "InheritEmitterVelocityOp ratio out of [0, 10]");
+                                return;
+                            }
+                            GpuInheritVelocityParams p{{cfg.ratio, 0.f, 0.f, 0.f}};
+                            gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
+                            program.opStream.push_back(gpuOp);
+                        }
+                    },
+                    node.payload);
+            }
+            program.spawnOpCount = static_cast<uint32_t>(program.opStream.size()) - program.spawnOpOffset;
+
+            // ---- Stage 4: Solver Update (variable-length op stream, zero fixed force/constraint limits) ----
+            program.solverOpOffset = static_cast<uint32_t>(program.opStream.size());
+            for (uint32_t opIdx = 0; opIdx < em.solverUpdate.size(); ++opIdx) {
+                const auto &node = em.solverUpdate[opIdx];
+                if (!node.enabled)
+                    continue;
+                const auto code = GetOpCode(node.payload);
+                if (GetOpStage(code) != ParticleStage::SOLVER_UPDATE) {
+                    addDiag(emIdx, ParticleStage::SOLVER_UPDATE, opIdx, "Op does not belong to SOLVER_UPDATE stage");
+                    continue;
+                }
+                std::visit(
+                    [&](const auto &cfg) {
+                        using T = std::decay_t<decltype(cfg)>;
+                        GpuStageOp gpuOp;
+                        gpuOp.opCode = static_cast<uint32_t>(code);
+
+                        if constexpr (std::is_same_v<T, GravityForceOp> || std::is_same_v<T, WindForceOp> ||
+                                      std::is_same_v<T, AccelerationForceOp>) {
+                            if (!IsValidParticleEnum(cfg.space)) {
+                                addDiag(emIdx, ParticleStage::SOLVER_UPDATE, opIdx, "Force op space invalid");
+                                return;
+                            }
+                            const auto    &vecParam = [&]() -> const Vec3Param & {
+                                if constexpr (std::is_same_v<T, WindForceOp>)
+                                    return cfg.velocity;
+                                else
+                                    return cfg.acceleration;
+                            }();
+                            Vector3        vMin{}, vMax{};
+                            float          sMin = 1.f, sMax = 1.f;
+                            const uint32_t candSlot = program.dynamicFloat4Count;
+                            uint32_t       dynMask  = 0u;
+                            resolveVec3StaticAndBind(vecParam, ParticleStage::SOLVER_UPDATE, opIdx, candSlot, 1u, dynMask, vMin, vMax, false);
+                            resolveFloatStaticAndBind(cfg.strength, ParticleStage::SOLVER_UPDATE, opIdx, candSlot, 3u, 2u, dynMask, sMin, sMax);
+                            GpuVectorForceParams p{{vMin.x, vMin.y, vMin.z, sMin}};
+                            gpuOp.flags |= SpaceFlag(cfg.space);
+                            if (dynMask != 0u) {
+                                gpuOp.dynamicSlot = candSlot;
+                                gpuOp.flags |= (dynMask << GPU_OP_DYN_MASK_SHIFT);
+                                ++program.dynamicFloat4Count;
+                            }
+                            gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
+                            program.opStream.push_back(gpuOp);
+                        } else if constexpr (std::is_same_v<T, PointAttractorForceOp>) {
+                            if (!IsValidParticleEnum(cfg.space) || !Finite(cfg.center) || !Finite(cfg.radius) || cfg.radius <= 0.f ||
+                                !Finite(cfg.falloff) || cfg.falloff < 0.f || !Finite(cfg.killRadius) || cfg.killRadius < 0.f) {
+                                addDiag(emIdx, ParticleStage::SOLVER_UPDATE, opIdx, "PointAttractorForceOp invalid values");
+                                return;
+                            }
+                            float          sMin = 0.f, sMax = 0.f;
+                            const uint32_t candSlot = program.dynamicFloat4Count;
+                            uint32_t       dynMask  = 0u;
+                            resolveFloatStaticAndBind(cfg.strength, ParticleStage::SOLVER_UPDATE, opIdx, candSlot, 3u, 2u, dynMask, sMin, sMax);
+                            GpuPointAttractorParams p{{cfg.center.x, cfg.center.y, cfg.center.z, cfg.radius},
+                                                      {cfg.falloff, cfg.killRadius, sMin, 0.f}};
+                            gpuOp.flags |= SpaceFlag(cfg.space);
+                            if (dynMask != 0u) {
+                                gpuOp.dynamicSlot = candSlot;
+                                gpuOp.flags |= (dynMask << GPU_OP_DYN_MASK_SHIFT);
+                                ++program.dynamicFloat4Count;
+                            }
+                            gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
+                            program.opStream.push_back(gpuOp);
+                        } else if constexpr (std::is_same_v<T, VortexForceOp>) {
+                            if (!IsValidParticleEnum(cfg.space) || !Finite(cfg.origin) || !Finite(cfg.axis) || !Finite(cfg.radius) ||
+                                cfg.radius <= 0.f) {
+                                addDiag(emIdx, ParticleStage::SOLVER_UPDATE, opIdx, "VortexForceOp invalid values");
+                                return;
+                            }
+                            float          tMin = 0.f, tMax = 0.f, rMin = 0.f, rMax = 0.f;
+                            const uint32_t candSlot = program.dynamicFloat4Count;
+                            uint32_t       dynMask  = 0u;
+                            resolveFloatStaticAndBind(cfg.tangentialStrength, ParticleStage::SOLVER_UPDATE, opIdx, candSlot, 0u, 1u, dynMask, tMin,
+                                                      tMax);
+                            resolveFloatStaticAndBind(cfg.radialPull, ParticleStage::SOLVER_UPDATE, opIdx, candSlot, 1u, 2u, dynMask, rMin, rMax);
+                            const Vector3   axis = SafeNormalize(cfg.axis, {0.f, 1.f, 0.f});
+                            GpuVortexParams p{{cfg.origin.x, cfg.origin.y, cfg.origin.z, cfg.radius},
+                                              {axis.x, axis.y, axis.z, tMin},
+                                              {rMin, 0.f, 0.f, 0.f}};
+                            gpuOp.flags |= SpaceFlag(cfg.space);
+                            if (dynMask != 0u) {
+                                gpuOp.dynamicSlot = candSlot;
+                                gpuOp.flags |= (dynMask << GPU_OP_DYN_MASK_SHIFT);
+                                ++program.dynamicFloat4Count;
+                            }
+                            gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
+                            program.opStream.push_back(gpuOp);
+                        } else if constexpr (std::is_same_v<T, CurlNoiseForceOp>) {
+                            if (!IsValidParticleEnum(cfg.space) || !Finite(cfg.frequency) || cfg.frequency <= 0.f || !Finite(cfg.scrollSpeed) ||
+                                cfg.octaves < 1u || cfg.octaves > 3u) {
+                                addDiag(emIdx, ParticleStage::SOLVER_UPDATE, opIdx, "CurlNoiseForceOp invalid values");
+                                return;
+                            }
+                            float          aMin = 0.f, aMax = 0.f;
+                            const uint32_t candSlot = program.dynamicFloat4Count;
+                            uint32_t       dynMask  = 0u;
+                            resolveFloatStaticAndBind(cfg.amplitude, ParticleStage::SOLVER_UPDATE, opIdx, candSlot, 3u, 2u, dynMask, aMin, aMax);
+                            GpuCurlNoiseParams p{{cfg.frequency, aMin, static_cast<float>(cfg.octaves), 0.f},
+                                                 {cfg.scrollSpeed.x, cfg.scrollSpeed.y, cfg.scrollSpeed.z, 0.f}};
+                            gpuOp.flags |= SpaceFlag(cfg.space);
+                            if (dynMask != 0u) {
+                                gpuOp.dynamicSlot = candSlot;
+                                gpuOp.flags |= (dynMask << GPU_OP_DYN_MASK_SHIFT);
+                                ++program.dynamicFloat4Count;
+                            }
+                            gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
+                            program.opStream.push_back(gpuOp);
+                        } else if constexpr (std::is_same_v<T, SolveForcesOp>) {
+                            if (!Finite(cfg.angularDrag) || cfg.angularDrag < 0.f || !Finite(cfg.maxSpeed) || cfg.maxSpeed < 0.f) {
+                                addDiag(emIdx, ParticleStage::SOLVER_UPDATE, opIdx, "SolveForcesOp invalid drag or maxSpeed");
+                                return;
+                            }
+                            float          dMin = 0.f, dMax = 0.f;
+                            const uint32_t candSlot = program.dynamicFloat4Count;
+                            uint32_t       dynMask  = 0u;
+                            resolveFloatStaticAndBind(cfg.linearDrag, ParticleStage::SOLVER_UPDATE, opIdx, candSlot, 3u, 2u, dynMask, dMin, dMax);
+                            if (dMin < 0.f) {
+                                addDiag(emIdx, ParticleStage::SOLVER_UPDATE, opIdx, "SolveForcesOp linearDrag must be non-negative");
+                                return;
+                            }
+                            GpuSolveForcesParams p{{dMin, cfg.angularDrag, cfg.maxSpeed, 0.f}};
+                            if (cfg.applyExternalAdvection)
+                                gpuOp.flags |= GPU_OP_FLAG_APPLY_ADVECTION;
+                            if (dynMask != 0u) {
+                                gpuOp.dynamicSlot = candSlot;
+                                gpuOp.flags |= (dynMask << GPU_OP_DYN_MASK_SHIFT);
+                                ++program.dynamicFloat4Count;
+                            }
+                            gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
+                            program.opStream.push_back(gpuOp);
+                        } else if constexpr (std::is_same_v<T, SizeOverLifeOp> || std::is_same_v<T, RotationOverLifeOp>) {
+                            std::string err;
+                            if (!IsValidParticleEnum(cfg.mode) || !ValidateFloatCurve(cfg.curve, err) || cfg.curve.keys.empty()) {
+                                addDiag(emIdx, ParticleStage::SOLVER_UPDATE, opIdx, err.empty() ? "OverLife curve op invalid" : err);
+                                return;
+                            }
+                            const auto [row, ch] = baker.BakeScalarCurve(cfg.curve);
+                            GpuLutModifierParams p{row, ch, static_cast<uint32_t>(cfg.mode), 1.f};
+                            gpuOp.flags |= PackOpMode(static_cast<uint32_t>(cfg.mode));
+                            gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
+                            program.opStream.push_back(gpuOp);
+                        } else if constexpr (std::is_same_v<T, VelocityScaleOverLifeOp>) {
+                            std::string err;
+                            if (!ValidateFloatCurve(cfg.curve, err) || cfg.curve.keys.empty()) {
+                                addDiag(emIdx, ParticleStage::SOLVER_UPDATE, opIdx, err.empty() ? "VelocityScaleOverLifeOp curve empty" : err);
+                                return;
+                            }
+                            const auto [row, ch] = baker.BakeScalarCurve(cfg.curve);
+                            GpuLutModifierParams p{row, ch, static_cast<uint32_t>(ParticleModifierMode::MULTIPLY_INITIAL), 1.f};
+                            gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
+                            program.opStream.push_back(gpuOp);
+                        } else if constexpr (std::is_same_v<T, ColorOverLifeOp>) {
+                            std::string err;
+                            if (!IsValidParticleEnum(cfg.mode) || !ValidateColorGradient(cfg.gradient, err) || cfg.gradient.keys.empty()) {
+                                addDiag(emIdx, ParticleStage::SOLVER_UPDATE, opIdx, err.empty() ? "ColorOverLifeOp gradient invalid" : err);
+                                return;
+                            }
+                            const uint32_t       row = baker.BakeColorGradient(cfg.gradient);
+                            GpuLutModifierParams p{row, 0xfu, static_cast<uint32_t>(cfg.mode), 1.f};
+                            gpuOp.flags |= PackOpMode(static_cast<uint32_t>(cfg.mode));
+                            gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
+                            program.opStream.push_back(gpuOp);
+                        } else if constexpr (std::is_same_v<T, ColorBySpeedOp>) {
+                            std::string err;
+                            if (!IsValidParticleEnum(cfg.mode) || !Finite(cfg.minSpeed) || !Finite(cfg.maxSpeed) || cfg.minSpeed < 0.f ||
+                                cfg.maxSpeed <= cfg.minSpeed || !ValidateColorGradient(cfg.gradient, err) || cfg.gradient.keys.empty()) {
+                                addDiag(emIdx, ParticleStage::SOLVER_UPDATE, opIdx, err.empty() ? "ColorBySpeedOp invalid" : err);
+                                return;
+                            }
+                            const uint32_t        row = baker.BakeColorGradient(cfg.gradient);
+                            GpuColorBySpeedParams p{row, static_cast<uint32_t>(cfg.mode), cfg.minSpeed, 1.f / (cfg.maxSpeed - cfg.minSpeed)};
+                            gpuOp.flags |= PackOpMode(static_cast<uint32_t>(cfg.mode));
+                            gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
+                            program.opStream.push_back(gpuOp);
+                        } else if constexpr (std::is_same_v<T, SubUvAnimationOp>) {
+                            std::string err;
+                            if (!IsValidParticleEnum(cfg.mode) || cfg.columns < 1u || cfg.columns > MAX_PARTICLE_SUB_UV_DIMENSION || cfg.rows < 1u ||
+                                cfg.rows > MAX_PARTICLE_SUB_UV_DIMENSION || !Finite(cfg.fps) || cfg.fps < 0.f ||
+                                !ValidateFloatCurve(cfg.frameCurve, err)) {
+                                addDiag(emIdx, ParticleStage::SOLVER_UPDATE, opIdx, err.empty() ? "SubUvAnimationOp invalid" : err);
+                                return;
+                            }
+                            if (cfg.mode == ParticleSubUvMode::CURVE && cfg.frameCurve.keys.empty()) {
+                                addDiag(emIdx, ParticleStage::SOLVER_UPDATE, opIdx, "SubUvAnimationOp CURVE mode requires keys");
+                                return;
+                            }
+                            GpuSubUvParams p{{static_cast<float>(cfg.columns), static_cast<float>(cfg.rows), cfg.fps,
+                                              static_cast<float>(static_cast<uint32_t>(cfg.mode))},
+                                             INVALID_PARTICLE_SLOT,
+                                             0u,
+                                             0u,
+                                             0u};
+                            if (cfg.mode == ParticleSubUvMode::CURVE) {
+                                const auto [row, ch] = baker.BakeScalarCurve(cfg.frameCurve);
+                                p.lutRow             = row;
+                                p.lutChannel         = ch;
+                            }
+                            program.subUvColumns = cfg.columns;
+                            program.subUvRows    = cfg.rows;
+                            gpuOp.flags |= PackOpMode(static_cast<uint32_t>(cfg.mode));
+                            gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
+                            program.opStream.push_back(gpuOp);
+                        } else if constexpr (std::is_same_v<T, KillBoxConstraintOp>) {
+                            if (!IsValidParticleEnum(cfg.space) || !Finite(cfg.min) || !Finite(cfg.max) || cfg.min.x > cfg.max.x ||
+                                cfg.min.y > cfg.max.y || cfg.min.z > cfg.max.z) {
+                                addDiag(emIdx, ParticleStage::SOLVER_UPDATE, opIdx, "KillBoxConstraintOp invalid bounds");
+                                return;
+                            }
+                            GpuKillBoxParams p{{cfg.min.x, cfg.min.y, cfg.min.z, 0.f}, {cfg.max.x, cfg.max.y, cfg.max.z, 0.f}};
+                            gpuOp.flags |= SpaceFlag(cfg.space) | (cfg.invert ? GPU_OP_FLAG_INVERT_VOLUME : 0u);
+                            gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
+                            program.opStream.push_back(gpuOp);
+                        } else if constexpr (std::is_same_v<T, KillSphereConstraintOp>) {
+                            if (!IsValidParticleEnum(cfg.space) || !Finite(cfg.center) || !Finite(cfg.radius) || cfg.radius < 0.f) {
+                                addDiag(emIdx, ParticleStage::SOLVER_UPDATE, opIdx, "KillSphereConstraintOp invalid center or radius");
+                                return;
+                            }
+                            GpuKillSphereParams p{{cfg.center.x, cfg.center.y, cfg.center.z, cfg.radius}};
+                            gpuOp.flags |= SpaceFlag(cfg.space) | (cfg.invert ? GPU_OP_FLAG_INVERT_VOLUME : 0u);
+                            gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
+                            program.opStream.push_back(gpuOp);
+                        } else if constexpr (std::is_same_v<T, PlanarCollisionConstraintOp>) {
+                            if (!IsValidParticleEnum(cfg.space) || !Finite(cfg.planeNormal) || !Finite(cfg.planeDistance) ||
+                                !Finite(cfg.bounce) || cfg.bounce < 0.f || cfg.bounce > 2.f || !Finite(cfg.friction) || cfg.friction < 0.f ||
+                                cfg.friction > 1.f || !Finite(cfg.particleRadius) || cfg.particleRadius < 0.f) {
+                                addDiag(emIdx, ParticleStage::SOLVER_UPDATE, opIdx, "PlanarCollisionConstraintOp invalid values");
+                                return;
+                            }
+                            const Vector3            n = SafeNormalize(cfg.planeNormal, {0.f, 1.f, 0.f});
+                            GpuPlanarCollisionParams p{{n.x, n.y, n.z, cfg.planeDistance}, {cfg.bounce, cfg.friction, cfg.particleRadius, 0.f}};
+                            gpuOp.flags |= SpaceFlag(cfg.space) | (cfg.killOnCollide ? GPU_OP_FLAG_KILL_ON_COLLIDE : 0u);
+                            gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
+                            program.opStream.push_back(gpuOp);
+                        }
+                    },
+                    node.payload);
+            }
+            program.solverOpCount = static_cast<uint32_t>(program.opStream.size()) - program.solverOpOffset;
+
+            // ---- Stage 5: Renderers (pluggable, lowers to 16B paramBlock per renderer type) ----
+            for (uint32_t rIdx = 0; rIdx < em.renderers.size(); ++rIdx) {
+                const auto &node = em.renderers[rIdx];
+                if (!node.enabled)
+                    continue;
+                std::visit(
+                    [&](const auto &r) {
+                        using T = std::decay_t<decltype(r)>;
+                        if constexpr (std::is_same_v<T, SpriteRendererConfig>) {
+                            if (!IsValidParticleEnum(r.alignment) || !IsValidParticleEnum(r.blend) || !IsValidParticleEnum(r.sortMode) ||
+                                !Finite(r.pivotOffset) || !Finite(r.velocityStretch) || r.velocityStretch < 0.f || r.velocityStretch > 10.f ||
+                                !Finite(r.stretchMinLength) || r.stretchMinLength < 0.f || !Finite(r.stretchMaxLength) ||
+                                r.stretchMaxLength < 0.f || !Finite(r.softFadeDistance) || r.softFadeDistance < 0.f) {
+                                addDiag(emIdx, ParticleStage::RENDER, rIdx, "SpriteRendererConfig is invalid");
+                                return;
+                            }
+                            if (r.lit || r.soft) {
+                                addDiag(emIdx, ParticleStage::RENDER, rIdx, "Lit and soft sprite rendering are not yet implemented");
+                                return;
+                            }
+                            CompiledRenderer cr;
+                            cr.name     = node.name;
+                            cr.type     = ParticleRendererType::SPRITE;
+                            cr.blend    = r.blend;
+                            cr.sortMode = r.sortMode;
+                            cr.lit      = r.lit;
+                            cr.soft     = r.soft;
+                            cr.texture  = r.texture;
+                            cr.material = r.material;
+                            GpuSpriteRenderParams gp;
+                            gp.pivotStretch      = {r.pivotOffset.x, r.pivotOffset.y, r.velocityStretch,
+                                                    static_cast<float>(static_cast<uint32_t>(r.alignment))};
+                            gp.stretchLimitsSoft = {r.stretchMinLength, r.stretchMaxLength, r.softFadeDistance, 0.f};
+                            AppendGpuParamBlock(cr.paramBlock, gp);
+                            cr.variantKey = ComputeRendererVariantKey(cr);
+                            program.renderers.push_back(std::move(cr));
+                        } else if constexpr (std::is_same_v<T, MeshRendererConfig>) {
+                            addDiag(emIdx, ParticleStage::RENDER, rIdx, "MeshRendererBackend is not yet implemented");
+                        } else if constexpr (std::is_same_v<T, RibbonRendererConfig>) {
+                            if (!IsValidParticleEnum(r.blend) || !Finite(r.width) || r.width <= 0.f || r.tessellation == 0u ||
+                                r.tessellation > 32u) {
+                                addDiag(emIdx, ParticleStage::RENDER, rIdx, "RibbonRendererConfig parameters are invalid");
+                                return;
+                            }
+                            CompiledRenderer cr;
+                            cr.name     = node.name;
+                            cr.type     = ParticleRendererType::RIBBON;
+                            cr.blend    = r.blend;
+                            cr.texture  = r.texture;
+                            cr.material = r.material;
+                            GpuRibbonRenderParams gp;
+                            gp.widthTessFace = {r.width, static_cast<float>(r.tessellation), r.faceCamera ? 1.f : 0.f, 0.f};
+                            AppendGpuParamBlock(cr.paramBlock, gp);
+                            cr.variantKey = ComputeRendererVariantKey(cr);
+                            program.renderers.push_back(std::move(cr));
+                        }
+                    },
+                    node.payload);
+            }
+
+            if (result.diagnostics.size() != diagCountBefore)
+                continue;
+
+            program.estimatedGpuBytes =
+                static_cast<uint64_t>(program.capacity) * (sizeof(ParticleState) + sizeof(uint32_t) * 3u) + sizeof(GpuEmitterCounterBlock) +
+                static_cast<uint64_t>(program.opStream.size()) * sizeof(GpuStageOp) +
+                static_cast<uint64_t>(program.paramArena.size()) * sizeof(Vector4) +
+                static_cast<uint64_t>(program.lutAtlas.texels.size()) * sizeof(Vector4);
+
+            std::string valErr;
+            if (!ValidateCompiledEmitter(program, valErr)) {
+                addDiag(emIdx, ParticleStage::EMITTER_INIT, 0u, std::move(valErr));
+                continue;
+            }
+            program.hash = HashCompiledEmitter(program);
+            result.system.emitters.push_back(std::move(program));
+        }
+
+        result.succeeded = result.diagnostics.empty() && !result.system.emitters.empty();
+        if (result.succeeded) {
+            result.system.hash = HashCompiledSystem(result.system);
+        } else {
+            result.system = {};
+        }
         return result;
     }
+
 } // namespace sky::particle

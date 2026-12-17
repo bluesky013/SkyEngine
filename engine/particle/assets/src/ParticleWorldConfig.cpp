@@ -6,7 +6,7 @@
 
 #include <framework/serialization/SerializationContext.h>
 #include <framework/world/WorldSubSystemRegistry.h>
-#include <particle/ParticleSchema.h>
+#include <particle/ParticleTypes.h>
 
 #include <cmath>
 
@@ -35,7 +35,8 @@ namespace sky::particle {
                                     .Member<&ParticleWorldConfig::lodStart>("lodStart")
                                     .Member<&ParticleWorldConfig::lodEnd>("lodEnd")
                                     .Member<&ParticleWorldConfig::lodMinRate>("lodMinRate")
-                                    .Member<&ParticleWorldConfig::cullDistance>("cullDistance");
+                                    .Member<&ParticleWorldConfig::cullDistance>("cullDistance")
+                                    .VerifyAllMembersRegistered();
         if (!reflection.GetStatus())
             return false;
         WorldSubSystemRegistration schema;

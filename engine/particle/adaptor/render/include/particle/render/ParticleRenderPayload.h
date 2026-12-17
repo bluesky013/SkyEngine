@@ -2,13 +2,16 @@
 
 #include <aurora/renderer/IRenderFeature.h>
 #include <core/util/Uuid.h>
+#include <particle/ParticleGpuLayout.h>
 #include <particle/ParticleRenderTypes.h>
+#include <particle/render/IParticleRendererBackend.h>
 
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
 #include <variant>
+#include <vector>
 
 namespace sky::particle {
 
@@ -17,11 +20,41 @@ namespace sky::particle {
         aurora::RenderResourceKey resource;
     };
 
-    struct ParticleRenderPayloadEmitter {
-        ParticleBlendMode          blend   = ParticleBlendMode::ALPHA;
-        uint32_t                   texture = 0;
-        uint32_t                   count   = 0;
-        std::span<const std::byte> instances;
+    struct DecodedCpuEmitterRecord {
+        Uuid                                 instanceId;
+        ParticleSimSpace                     simSpace     = ParticleSimSpace::WORLD;
+        uint32_t                             subUvColumns = 1u;
+        uint32_t                             subUvRows    = 1u;
+        Matrix4                              emitterToWorld = Matrix4::Identity();
+        uint32_t                             stateCount     = 0u;
+        std::span<const std::byte>           stateBytes;
+        std::vector<ParticleDecodedRenderer> renderers;
+    };
+
+    struct DecodedGpuProgramSlice {
+        bool                       present      = false;
+        uint32_t                   capacity     = 0u;
+        uint32_t                   subUvColumns = 1u;
+        uint32_t                   subUvRows    = 1u;
+        uint32_t                   lutWidth     = PARTICLE_LUT_WIDTH;
+        uint32_t                   lutRowCount  = 0u;
+        std::span<const std::byte> opStreamBytes;
+        std::span<const std::byte> paramArenaBytes;
+        std::span<const std::byte> lutTexelBytes;
+    };
+
+    struct DecodedGpuEmitterRecord {
+        Uuid                                 instanceId;
+        uint64_t                             worldRevision     = 0u;
+        uint64_t                             programHash       = 0u;
+        bool                                 resetRequested    = false;
+        bool                                 simulateThisFrame = true;
+        uint32_t                             warmupSubsteps    = 0u;
+        float                                warmupSubDt       = 0.f;
+        GpuEmitterFrameHeader                frameHeader;
+        std::span<const std::byte>           dynamicArenaBytes;
+        DecodedGpuProgramSlice               program;
+        std::vector<ParticleDecodedRenderer> renderers;
     };
 
     std::variant<aurora::RendererError, aurora::FrameExtensionPayload>
@@ -33,12 +66,20 @@ namespace sky::particle {
     class ParticleRenderPayloadReader {
     public:
         explicit ParticleRenderPayloadReader(std::span<const std::byte> bytes);
-        bool Next(ParticleRenderPayloadEmitter &out);
+
+        uint64_t WorldRevision() const noexcept { return worldRevision; }
+        uint32_t CpuCount() const noexcept { return cpuRemaining; }
+        uint32_t GpuCount() const noexcept { return gpuRemaining; }
+
+        bool NextCpu(DecodedCpuEmitterRecord &out);
+        bool NextGpu(DecodedGpuEmitterRecord &out);
 
     private:
         std::span<const std::byte> bytes;
-        size_t                     offset    = 0;
-        uint32_t                   remaining = 0;
+        size_t                     offset        = 0u;
+        uint64_t                   worldRevision = 0u;
+        uint32_t                   cpuRemaining  = 0u;
+        uint32_t                   gpuRemaining  = 0u;
     };
 
 } // namespace sky::particle

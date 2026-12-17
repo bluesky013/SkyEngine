@@ -15,7 +15,7 @@
 #include <framework/interface/Interface.h>
 #include <framework/world/WorldSubSystemRegistry.h>
 #include <particle/assets/ParticleEffectAsset.h>
-#include <particle/assets/ParticleEffectSource.h>
+#include <particle/assets/ParticleReflectJson.h>
 #include <particle/builder/ParticleEffectBuilder.h>
 #include <particle/editor/ParticleEditor.h>
 #include <particle/world/ParticleComponent.h>
@@ -37,7 +37,6 @@ namespace {
     const auto *metadata = test::AddReflectionEnvironment([] {
         auto *context = SerializationContext::Get();
         RegisterParticleAssets(context);
-        RegisterParticleAuthoringTypes(context);
         ParticleComponent::Reflect(context);
         RegisterParticleWorldConfig(context);
         PrecipitationComponent::Reflect(context);
@@ -171,20 +170,28 @@ namespace {
         {
             const bool         snow = GetParam();
             const std::string  name = snow ? "snow" : "rain";
-            ParticleEffectDesc effect;
+            ParticleSystemDesc effect;
             auto              &emitter = effect.emitters.emplace_back();
             emitter.name               = Name(name.c_str());
-            emitter.capacity           = 1024;
-            emitter.space              = ParticleSimSpace::WORLD;
-            emitter.spawn.rate         = 32.f;
-            auto &initialize           = emitter.modules.emplace_back();
-            initialize.type            = ParticleModuleType::INITIALIZE;
-            initialize.parameters      = {{Name("lifetime"), {.constant = 2.f}},
-                                          {Name("size"), {.constant = 0.1f}},
-                                          {Name("velocity"), {.vector = {0.f, snow ? -1.2f : -12.f, 0.f}}}};
-            emitter.renderers.emplace_back();
-            std::string text;
-            ASSERT_TRUE(WriteParticleSource(effect, text));
+            emitter.capacity           = 1024u;
+            emitter.simSpace           = ParticleSimSpace::WORLD;
+            emitter.emitterUpdate      = {
+                ParticleStageOpNode{Name("rate"), true, SpawnRateOp{MakeFloatConst(32.f)}},
+                ParticleStageOpNode{Name("ext"), true, ExternalInputOp{ParticleExternalInputMode::WORLD_PROVIDER}},
+            };
+            InitAttributesOp init;
+            init.lifetime = MakeFloatConst(2.f);
+            init.size     = MakeFloatConst(0.1f);
+            InitVelocityLinearOp vel;
+            vel.velocity          = MakeVec3Const(Vector3{0.f, snow ? -1.2f : -12.f, 0.f});
+            emitter.particleSpawn = {
+                ParticleStageOpNode{Name("init"), true, init},
+                ParticleStageOpNode{Name("vel"), true, vel},
+            };
+            emitter.solverUpdate = {ParticleStageOpNode{Name("solve"), true, SolveForcesOp{}}};
+            emitter.renderers    = {ParticleRendererNode{Name("sprite"), true, SpriteRendererConfig{}}};
+            std::string text, serErr;
+            ASSERT_TRUE(WriteParticleSystemJson(effect, text, serErr)) << serErr;
             const auto path = name + ".particle";
             const auto file = source->CreateOrOpenFile(path);
             ASSERT_TRUE(file);
@@ -210,9 +217,9 @@ namespace {
             AssetExecutor::Get()->WaitForAll();
             ASSERT_TRUE(asset->IsLoaded());
             ASSERT_TRUE(asset->Data().valid);
-            ASSERT_EQ(asset->Data().programs.size(), 1u);
-            EXPECT_EQ(asset->Data().programs.front().capacity, capacity);
-            EXPECT_EQ(asset->Data().programs.front().emitter, Name(name.c_str()));
+            ASSERT_EQ(asset->Data().system.emitters.size(), 1u);
+            EXPECT_EQ(asset->Data().system.emitters.front().capacity, capacity);
+            EXPECT_EQ(asset->Data().system.emitters.front().name, Name(name.c_str()));
         }
 
         std::filesystem::path root;
@@ -313,12 +320,12 @@ TEST_P(WeatherPrecipitationAuthoring, SaveCookReloadAndRestartFromDisk)
         }
         ASSERT_TRUE(sink.frame);
         EXPECT_EQ(sink.frame->world, play->GetRuntimeId());
-        ASSERT_EQ(sink.frame->emitters.size(), 1u);
-        const auto &emitter = sink.frame->emitters.front();
+        ASSERT_EQ(sink.frame->cpuFrames.size(), 1u);
+        const auto &emitter = sink.frame->cpuFrames.front();
         EXPECT_EQ(emitter.view, views.view.id);
         ASSERT_TRUE(emitter.inputSource.has_value());
-        ASSERT_FALSE(emitter.instances.empty());
-        for (const auto &instance : emitter.instances) {
+        ASSERT_FALSE(emitter.states.empty());
+        for (const auto &instance : emitter.states) {
             EXPECT_TRUE(std::isfinite(instance.position.y));
             EXPECT_GT(instance.position.x, 85.f);
             EXPECT_LT(instance.position.x, 120.f);

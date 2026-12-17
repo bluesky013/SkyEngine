@@ -10,15 +10,57 @@
                     {
                         "source": "adaptor/render/decl/ParticleSpritePass.h",
                         "include": "particle/ParticleSpritePass.h"
+                    },
+                    {
+                        "source": "adaptor/render/decl/ParticleRibbonPass.h",
+                        "include": "particle/ParticleRibbonPass.h"
                     }
                 ],
                 "programs": [
                     {
-                        "path": "particle/ParticleSprite.slang",
+                        "path": "particle/ParticleSpriteRender.slang",
                         "entries": [
                             {"stage": "vertex", "name": "VSMain"},
                             {"stage": "fragment", "name": "FSMain"},
                             {"stage": "fragment", "name": "FSReactive"}
+                        ],
+                        "variants": [{}]
+                    },
+                    {
+                        "path": "particle/ParticleRibbonRender.slang",
+                        "entries": [
+                            {"stage": "vertex", "name": "VSMain"},
+                            {"stage": "fragment", "name": "FSMain"},
+                            {"stage": "fragment", "name": "FSReactive"}
+                        ],
+                        "variants": [{}]
+                    },
+                    {
+                        "path": "particle/ParticleInitFreeList.slang",
+                        "entries": [
+                            {"stage": "compute", "name": "CSMain"}
+                        ],
+                        "variants": [{}]
+                    },
+                    {
+                        "path": "particle/ParticleSpawn.slang",
+                        "entries": [
+                            {"stage": "compute", "name": "CSMain"}
+                        ],
+                        "variants": [{}]
+                    },
+                    {
+                        "path": "particle/ParticlePrepareArgs.slang",
+                        "entries": [
+                            {"stage": "compute", "name": "CSPrepareSim"},
+                            {"stage": "compute", "name": "CSBuildDraw"}
+                        ],
+                        "variants": [{}]
+                    },
+                    {
+                        "path": "particle/ParticleSimulate.slang",
+                        "entries": [
+                            {"stage": "compute", "name": "CSMain"}
                         ],
                         "variants": [{}]
                     }

@@ -1,11 +1,14 @@
 #include <content/assets/WorldAsset.h>
 #include <core/archive/MemoryStreamArchive.h>
+#include <framework/interface/Interface.h>
 #include <framework/world/World.h>
 #include <framework/world/WorldSubSystemRegistry.h>
 #include <gtest/gtest.h>
 #include <limits>
-#include <particle/ParticleEffect.h>
-#include <particle/ParticleSchema.h>
+#include <particle/ParticleCompiler.h>
+#include <particle/ParticleGpuContract.h>
+#include <particle/ParticleSystemDesc.h>
+#include <particle/ParticleTypes.h>
 #include <particle/assets/ParticleEffectAsset.h>
 #include <particle/assets/ParticlePreviewEffectRegistry.h>
 #include <particle/world/ParticleComponent.h>
@@ -93,6 +96,25 @@ namespace {
         const Uuid effectId   = Uuid::Create();
         bool       registered = false;
     };
+
+    class MockGpuCaps final : public IParticleGpuCapabilityProvider {
+    public:
+        ParticleGpuCapabilities caps;
+        ParticleGpuCapabilities GetCapabilities() const noexcept override
+        {
+            return caps;
+        }
+    };
+
+    std::shared_ptr<ParticleEffectAssetData> CompilePreview(const ParticleSystemDesc &desc)
+    {
+        const auto compiled = CompileParticleSystem(desc);
+        EXPECT_TRUE(compiled.succeeded);
+        auto data    = std::make_shared<ParticleEffectAssetData>();
+        data->system = compiled.system;
+        data->valid  = compiled.succeeded;
+        return data;
+    }
 } // namespace
 
 TEST_F(ParticleWorldPersistence, LegacySourceDefaultsNewFieldsThroughWorldCookAndColdInstantiation)
@@ -120,7 +142,7 @@ TEST_F(ParticleWorldPersistence, LegacySourceDefaultsNewFieldsThroughWorldCookAn
     expected.loop      = false;
     expected.visible   = false;
     expected.rateScale = 2.5f;
-    expected.budget    = 37;
+    expected.budget    = 37u;
     EXPECT_EQ(component->GetData(), expected);
     EXPECT_TRUE(component->GetAttachment());
 }
@@ -149,22 +171,13 @@ TEST_F(ParticleWorldPersistence, MissingOriginalFieldsRejectCookAndPreserveValid
 
 TEST(ParticleWorld, InMemoryPreviewEffectDrivesSimulationWithoutACookedProduct)
 {
-    ParticleEffectDesc effect;
-    effect.fixedBounds = {{-1.f, -1.f, -1.f}, {1.f, 1.f, 1.f}};
-    ParticleEmitterDesc emitter;
-    emitter.name       = Name("spark");
-    emitter.capacity   = 32;
-    emitter.spawn.rate = 40.f;
-    emitter.bounds     = effect.fixedBounds;
-    emitter.modules.push_back({ParticleModuleType::INITIALIZE, Name("Initialize"), {}});
-    emitter.renderers.push_back({});
-    effect.emitters.push_back(emitter);
-    const auto compiled = CompileParticleEffect(effect);
-    ASSERT_TRUE(compiled.succeeded);
-
-    auto data      = std::make_shared<ParticleEffectAssetData>();
-    data->programs = compiled.programs;
-    data->valid    = true;
+    ParticleSystemDesc desc;
+    desc.settings.fixedBounds = {{-1.f, -1.f, -1.f}, {1.f, 1.f, 1.f}};
+    auto emitter              = MakeParticleEmitterPreset(ParticlePresetKind::SPARKS, Name("spark"));
+    emitter.capacity          = 32u;
+    emitter.emitterUpdate     = {ParticleStageOpNode{Name("rate"), true, SpawnRateOp{MakeFloatConst(40.f)}}};
+    desc.emitters.push_back(std::move(emitter));
+    const auto data = CompilePreview(desc);
 
     CounterPtr<World> world(World::CreateWorld());
     ASSERT_TRUE(world);
@@ -185,6 +198,120 @@ TEST(ParticleWorld, InMemoryPreviewEffectDrivesSimulationWithoutACookedProduct)
     ParticlePreviewEffectRegistry::Get()->Clear(world->GetRuntimeId(), effectId);
     world->Tick(0.1f);
     EXPECT_EQ(system->GetActiveParticleCount(), 0u);
+    world.Reset(nullptr);
+}
+
+TEST(ParticleWorld, MultiEmitterSoloUserParamOverridesAndExplicitGpuFallbackTelemetry)
+{
+    ParticleSystemDesc desc;
+    desc.userParameters.push_back(ParticleUserParamDesc{Name("rate"), ParticleUserParamType::FLOAT, 10.f});
+
+    auto a              = MakeParticleEmitterPreset(ParticlePresetKind::SPARKS, Name("sparks"));
+    a.simTarget         = ParticleSimTarget::GPU;
+    a.capacity          = 64u;
+    a.emitterUpdate     = {ParticleStageOpNode{Name("rate"), true, SpawnRateOp{MakeFloatUserParam("rate")}}};
+    auto b              = MakeParticleEmitterPreset(ParticlePresetKind::SOFT_SMOKE, Name("smoke"));
+    b.simTarget         = ParticleSimTarget::CPU;
+    b.capacity          = 64u;
+    b.emitterUpdate     = {ParticleStageOpNode{Name("rate"), true, SpawnRateOp{MakeFloatConst(20.f)}}};
+    desc.emitters.push_back(std::move(a));
+    desc.emitters.push_back(std::move(b));
+    const auto data = CompilePreview(desc);
+
+    CounterPtr<World> world(World::CreateWorld());
+    ASSERT_TRUE(world);
+    auto *system = new ParticleSystem();
+    world->AddSubSystem(Name(ParticleSystem::NAME.data()), system);
+    auto *actor = world->CreateActor("MultiEmitter");
+    ASSERT_TRUE(actor);
+    auto *component = actor->AddComponent<ParticleComponent>();
+    ASSERT_TRUE(component);
+    const Uuid effectId = Uuid::Create();
+    component->SetEffect(effectId);
+    component->SetUserParamOverrides({ParticleUserParamValue{Name("rate"), ParticleUserParamType::FLOAT, 40.f}});
+    ParticlePreviewEffectRegistry::Get()->Set(world->GetRuntimeId(), effectId, data);
+
+    // Without GPU capability provider, GPU emitter explicitly falls back to CPU with fallbackReason.
+    world->StartSimulation();
+    world->Tick(0.25f);
+    auto telemetry = system->CollectRuntimeTelemetry();
+    ASSERT_EQ(telemetry.size(), 1u);
+    ASSERT_EQ(telemetry[0].emitters.size(), 2u);
+    EXPECT_EQ(telemetry[0].emitters[0].requestedSimTarget, ParticleSimTarget::GPU);
+    EXPECT_EQ(telemetry[0].emitters[0].actualSimTarget, ParticleSimTarget::CPU);
+    EXPECT_FALSE(telemetry[0].emitters[0].fallbackReason.empty());
+    EXPECT_EQ(telemetry[0].emitters[0].aliveCount, 10u); // 40/s * 0.25s = 10 from UserParam override
+    EXPECT_EQ(telemetry[0].emitters[1].aliveCount, 5u);  // 20/s * 0.25s = 5
+
+    // Solo emitter "smoke" disables "sparks" cleanly.
+    component->SetSoloEmitter(Name("smoke"));
+    world->Tick(0.25f);
+    telemetry = system->CollectRuntimeTelemetry();
+    EXPECT_FALSE(telemetry[0].emitters[0].enabled);
+    EXPECT_EQ(telemetry[0].emitters[0].aliveCount, 0u);
+    EXPECT_TRUE(telemetry[0].emitters[1].enabled);
+    EXPECT_GT(telemetry[0].emitters[1].aliveCount, 5u);
+
+    // Register GPU capability provider and verify GPU emitter takes GPU path on reload.
+    MockGpuCaps gpuCaps;
+    gpuCaps.caps = {true, true, true, true, false};
+    Interface<IParticleGpuCapabilityProvider>::Get()->Register(gpuCaps);
+    component->SetSoloEmitter(Name{});
+    ParticlePreviewEffectRegistry::Get()->Set(world->GetRuntimeId(), effectId, data);
+    world->Tick(0.1f);
+    telemetry = system->CollectRuntimeTelemetry();
+    EXPECT_EQ(telemetry[0].emitters[0].actualSimTarget, ParticleSimTarget::GPU);
+    EXPECT_TRUE(telemetry[0].emitters[0].fallbackReason.empty());
+    EXPECT_EQ(telemetry[0].emitters[1].actualSimTarget, ParticleSimTarget::CPU);
+
+    Interface<IParticleGpuCapabilityProvider>::Get()->UnRegister();
+    ParticlePreviewEffectRegistry::Get()->Clear(world->GetRuntimeId(), effectId);
+    world.Reset(nullptr);
+}
+
+TEST(ParticleWorld, GpuRibbonEmitterFallsBackExplicitlyToCpu)
+{
+    ParticleSystemDesc desc;
+    auto               ribbonEm = MakeParticleEmitterPreset(ParticlePresetKind::SPARKS, Name("gpu_ribbon"));
+    ribbonEm.simTarget          = ParticleSimTarget::GPU;
+    ribbonEm.renderers.push_back(ParticleRendererNode{Name("ribbon"), true, RibbonRendererConfig{}});
+    desc.emitters.push_back(std::move(ribbonEm));
+    const auto compiled = CompileParticleSystem(desc);
+    ASSERT_TRUE(compiled.succeeded);
+
+    auto data     = std::make_shared<ParticleEffectAssetData>();
+    data->version = 1u;
+    data->system  = compiled.system;
+    data->valid   = true;
+
+    CounterPtr<World> world(World::CreateWorld());
+    ASSERT_TRUE(world);
+    auto *system = new ParticleSystem();
+    world->AddSubSystem(Name(ParticleSystem::NAME.data()), system);
+    auto *actor = world->CreateActor("GpuRibbonFallback");
+    ASSERT_TRUE(actor);
+    auto *component = actor->AddComponent<ParticleComponent>();
+    ASSERT_TRUE(component);
+    const Uuid effectId = Uuid::Create();
+    component->SetEffect(effectId);
+
+    MockGpuCaps gpuCaps;
+    gpuCaps.caps = {true, true, true, true, false};
+    Interface<IParticleGpuCapabilityProvider>::Get()->Register(gpuCaps);
+    ParticlePreviewEffectRegistry::Get()->Set(world->GetRuntimeId(), effectId, data);
+
+    world->StartSimulation();
+    world->Tick(0.25f);
+    const auto telemetry = system->CollectRuntimeTelemetry();
+    ASSERT_EQ(telemetry.size(), 1u);
+    ASSERT_EQ(telemetry[0].emitters.size(), 1u);
+    EXPECT_EQ(telemetry[0].emitters[0].requestedSimTarget, ParticleSimTarget::GPU);
+    EXPECT_EQ(telemetry[0].emitters[0].actualSimTarget, ParticleSimTarget::CPU);
+    EXPECT_FALSE(telemetry[0].emitters[0].fallbackReason.empty());
+    EXPECT_GT(telemetry[0].emitters[0].aliveCount, 0u);
+
+    Interface<IParticleGpuCapabilityProvider>::Get()->UnRegister();
+    ParticlePreviewEffectRegistry::Get()->Clear(world->GetRuntimeId(), effectId);
     world.Reset(nullptr);
 }
 
@@ -213,11 +340,11 @@ TEST(ParticleWorld, ConfigValidationRangeIsExplicit)
 {
     ParticleWorldConfig config;
     std::string         error;
-    config.maxParticles = 0;
+    config.maxParticles = 0u;
     EXPECT_FALSE(ValidateParticleWorldConfig(config, error));
-    config.maxParticles = 16u * 1024u * 1024u + 1;
+    config.maxParticles = 16u * 1024u * 1024u + 1u;
     EXPECT_FALSE(ValidateParticleWorldConfig(config, error));
-    config.maxParticles = 1024;
+    config.maxParticles = 1024u;
     EXPECT_TRUE(ValidateParticleWorldConfig(config, error));
     EXPECT_TRUE(error.empty());
     config.lodMinRate = std::numeric_limits<float>::quiet_NaN();

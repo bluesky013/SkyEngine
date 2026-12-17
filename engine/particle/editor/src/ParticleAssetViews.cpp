@@ -26,10 +26,10 @@ namespace sky::particle::editor {
                 if (!asset->IsLoaded() || !asset->Data().IsLoadValid())
                     return {};
                 ParticleEffectView view;
-                view.programCount = static_cast<uint32_t>(asset->Data().programs.size());
+                view.programCount = static_cast<uint32_t>(asset->Data().system.emitters.size());
                 view.emitterCount = view.programCount;
                 view.sourceHash   = asset->Data().sourceHash;
-                for (const auto &program : asset->Data().programs)
+                for (const auto &program : asset->Data().system.emitters)
                     view.totalCapacity += program.capacity;
                 sky::Any any(view);
                 auto     node = sky::GetTypeNode(any);

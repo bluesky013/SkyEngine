@@ -1,12 +1,13 @@
 //
 // Created on 2026/11/11.
 //
+#include <particle/ParticleCompiler.h>
 #include <particle/ParticleInputs.h>
+#include <particle/ParticleKernels.h>
 
 #include <cmath>
 #include <gtest/gtest.h>
 #include <limits>
-#include <particle/ParticleSolver.h>
 
 #if __has_include(<weather/IWeatherSession.h>) || __has_include(<framework/world/World.h>)
     #error Particle inputs must not depend on Weather or World implementations.
@@ -56,33 +57,51 @@ TEST(ParticleInputs, PublishedRateAndAdvectionLimitsRejectWithoutChangingInput)
     EXPECT_TRUE(error.empty());
 }
 
-TEST(ParticleInputs, AdvectionDoesNotAccumulateIntoAuthoredVelocityAndRejectsInvalidUpdate)
+TEST(ParticleInputs, AdvectionDoesNotAccumulateIntoAuthoredVelocity)
 {
-    ParticleEffectDesc  effect;
+    ParticleSystemDesc  sys;
     ParticleEmitterDesc emitter;
-    emitter.name       = Name("wind");
-    emitter.capacity   = 16;
-    emitter.spawn.rate = 4;
-    emitter.renderers.push_back({});
-    effect.emitters.push_back(emitter);
-    const auto compiled = CompileParticleEffect(effect);
-    ASSERT_TRUE(compiled.succeeded);
-    ParticleSolver     solver;
-    ParticleSolverDesc desc;
-    desc.gravity = 0;
-    ASSERT_TRUE(solver.Init(compiled.programs.front(), desc));
-    ASSERT_TRUE(solver.SetAdvectionVelocity({4, 0, 0}));
-    solver.Step(0.25f);
-    ASSERT_EQ(solver.GetStorage().aliveCount, 1u);
-    const auto slot = solver.GetStorage().alive.front();
-    EXPECT_FLOAT_EQ(solver.GetStorage().positions[slot].x, 1.f);
-    EXPECT_FLOAT_EQ(solver.GetStorage().velocities[slot].x, 0.f);
-    EXPECT_FALSE(solver.SetAdvectionVelocity({std::numeric_limits<float>::quiet_NaN(), 0, 0}));
-    solver.SetRateScale(0);
-    solver.Step(0.25f);
-    EXPECT_FLOAT_EQ(solver.GetStorage().positions[slot].x, 2.f);
-    ASSERT_TRUE(solver.SetAdvectionVelocity({-4, 0, 0}));
-    solver.Step(0.25f);
-    EXPECT_FLOAT_EQ(solver.GetStorage().positions[slot].x, 1.f);
-    EXPECT_FLOAT_EQ(solver.GetStorage().velocities[slot].x, 0.f);
+    emitter.name     = Name("wind");
+    emitter.capacity = 16u;
+    emitter.emitterUpdate.push_back({Name("rate"), true, SpawnRateOp{MakeFloatConst(4.f)}});
+    emitter.emitterUpdate.push_back({Name("ext"), true, ExternalInputOp{ParticleExternalInputMode::WORLD_PROVIDER}});
+    emitter.particleSpawn.push_back({Name("init"), true, InitAttributesOp{MakeFloatConst(5.f)}});
+    emitter.solverUpdate.push_back({Name("solve"), true, SolveForcesOp{MakeFloatConst(0.f), 0.f, 0.f, true}});
+    emitter.renderers.push_back({Name("sprite"), true, SpriteRendererConfig{}});
+    sys.emitters.push_back(std::move(emitter));
+
+    const auto compiled = CompileParticleSystem(sys);
+    ASSERT_TRUE(compiled.succeeded) << (compiled.diagnostics.empty() ? "" : compiled.diagnostics.front().message);
+    const auto &prog = compiled.system.emitters.front();
+
+    CpuParticlePool     pool;
+    EmitterRuntimeState state;
+    ASSERT_TRUE(pool.Init(prog.capacity));
+    ParticleKernels::ExecuteEmitterInit(prog, 1u, state);
+
+    EmitterFrameInput input;
+    input.deltaSeconds      = 0.25f;
+    input.externalAdvection = {4.f, 0.f, 0.f};
+    EmitterStepOutput step;
+    ParticleKernels::ExecuteEmitterUpdate(prog, input, pool.aliveCount, state, step);
+    ParticleKernels::ExecuteParticleSpawn(prog, step.header, step.dynamicArena, pool);
+    ParticleKernels::ExecuteSolverUpdate(prog, step.header, step.dynamicArena, pool);
+
+    ASSERT_EQ(pool.aliveCount, 1u);
+    const auto slot = pool.alive.front();
+    EXPECT_FLOAT_EQ(pool.positions[slot].x, 1.f);
+    EXPECT_FLOAT_EQ(pool.velocities[slot].x, 0.f);
+
+    input.componentRateScale = 0.f;
+    ParticleKernels::ExecuteEmitterUpdate(prog, input, pool.aliveCount, state, step);
+    ParticleKernels::ExecuteParticleSpawn(prog, step.header, step.dynamicArena, pool);
+    ParticleKernels::ExecuteSolverUpdate(prog, step.header, step.dynamicArena, pool);
+    EXPECT_FLOAT_EQ(pool.positions[slot].x, 2.f);
+
+    input.externalAdvection = {-4.f, 0.f, 0.f};
+    ParticleKernels::ExecuteEmitterUpdate(prog, input, pool.aliveCount, state, step);
+    ParticleKernels::ExecuteParticleSpawn(prog, step.header, step.dynamicArena, pool);
+    ParticleKernels::ExecuteSolverUpdate(prog, step.header, step.dynamicArena, pool);
+    EXPECT_FLOAT_EQ(pool.positions[slot].x, 1.f);
+    EXPECT_FLOAT_EQ(pool.velocities[slot].x, 0.f);
 }

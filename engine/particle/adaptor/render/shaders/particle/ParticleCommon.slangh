@@ -1,0 +1,290 @@
+#pragma once
+
+#ifndef AURORA_DECLARATION_ATTRIBUTES
+#define AURORA_DECLARATION_ATTRIBUTES
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraResourceAttribute { int logicalSet; int logicalBinding; string owner; };
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraFieldAttribute { string path; };
+#endif
+
+static const uint PARTICLE_INVALID_SLOT = 0xffffffffu;
+static const float PARTICLE_PI          = 3.14159265358979323846;
+static const float PARTICLE_TWO_PI      = 6.28318530717958647692;
+
+// Op codes (exact parity with sky::particle::ParticleOpCode).
+static const uint OP_INIT_ATTRIBUTES             = 9u;
+static const uint OP_SPAWN_SHAPE_POINT           = 10u;
+static const uint OP_SPAWN_SHAPE_BOX             = 11u;
+static const uint OP_SPAWN_SHAPE_SPHERE          = 12u;
+static const uint OP_SPAWN_SHAPE_CONE            = 13u;
+static const uint OP_SPAWN_SHAPE_CYLINDER        = 14u;
+static const uint OP_SPAWN_SHAPE_RING            = 15u;
+static const uint OP_SPAWN_SHAPE_LINE            = 16u;
+static const uint OP_INIT_VELOCITY_LINEAR        = 17u;
+static const uint OP_INIT_VELOCITY_RADIAL        = 18u;
+static const uint OP_INIT_VELOCITY_CONE          = 19u;
+static const uint OP_INHERIT_EMITTER_VELOCITY    = 20u;
+
+static const uint OP_FORCE_GRAVITY               = 21u;
+static const uint OP_FORCE_WIND                  = 22u;
+static const uint OP_FORCE_POINT_ATTRACTOR       = 23u;
+static const uint OP_FORCE_VORTEX                = 24u;
+static const uint OP_FORCE_CURL_NOISE            = 25u;
+static const uint OP_FORCE_ACCELERATION          = 26u;
+static const uint OP_SOLVE_FORCES_AND_VELOCITY   = 27u;
+static const uint OP_MOD_SIZE_OVER_LIFE          = 28u;
+static const uint OP_MOD_COLOR_OVER_LIFE         = 29u;
+static const uint OP_MOD_ROTATION_OVER_LIFE      = 30u;
+static const uint OP_MOD_VELOCITY_SCALE_OVER_LIFE = 31u;
+static const uint OP_MOD_COLOR_BY_SPEED          = 32u;
+static const uint OP_MOD_SUB_UV                  = 33u;
+static const uint OP_CONSTRAINT_KILL_BOX         = 34u;
+static const uint OP_CONSTRAINT_KILL_SPHERE      = 35u;
+static const uint OP_CONSTRAINT_PLANAR_COLLISION = 36u;
+
+// Op flags (exact parity with ParticleGpuLayout.h).
+static const uint GPU_OP_FLAG_WORLD_SPACE      = 1u << 0u;
+static const uint GPU_OP_FLAG_SURFACE_ONLY     = 1u << 1u;
+static const uint GPU_OP_FLAG_HEMISPHERE       = 1u << 2u;
+static const uint GPU_OP_FLAG_INVERT_VOLUME    = 1u << 3u;
+static const uint GPU_OP_FLAG_KILL_ON_COLLIDE  = 1u << 4u;
+static const uint GPU_OP_FLAG_RANDOM_SUB_UV    = 1u << 5u;
+static const uint GPU_OP_FLAG_APPLY_ADVECTION  = 1u << 6u;
+static const uint GPU_OP_DYN_MASK_SHIFT        = 12u;
+
+// Matches GpuEmitterFrameHeader (224B, 16B aligned).
+struct ParticleFrameHeader {
+    [AuroraField("emitterToWorld")]      column_major float4x4 emitterToWorld;
+    [AuroraField("worldToEmitter")]      column_major float4x4 worldToEmitter;
+    [AuroraField("emitterVelocityDt")]   float4 emitterVelocityDt;
+    [AuroraField("advectionEmitterAge")] float4 advectionEmitterAge;
+    [AuroraField("spawnHalfExtentPad")]  float4 spawnHalfExtentPad;
+    [AuroraField("spawnOpOffset")]       uint   spawnOpOffset;
+    [AuroraField("spawnOpCount")]        uint   spawnOpCount;
+    [AuroraField("solverOpOffset")]      uint   solverOpOffset;
+    [AuroraField("solverOpCount")]       uint   solverOpCount;
+    [AuroraField("spawnCount")]          uint   spawnCount;
+    [AuroraField("frameSeed")]           uint   frameSeed;
+    [AuroraField("capacity")]            uint   capacity;
+    [AuroraField("simSpace")]            uint   simSpace;
+    [AuroraField("lutWidth")]            uint   lutWidth;
+    [AuroraField("lutRows")]             uint   lutRows;
+    [AuroraField("subUvCols")]           uint   subUvCols;
+    [AuroraField("subUvRows")]           uint   subUvRows;
+};
+
+struct ParticleStateGpu {
+    float3 position;
+    float  age;
+    float3 velocity;
+    float  lifetime;
+    float4 color;
+    float  size;
+    float  rotation;
+    float  angularVelocity;
+    float  subUv;
+    float2 initialSize;
+    float  invMass;
+    float  custom0;
+    uint   seed;
+    uint   initialColorPacked;
+    uint   flags;
+    float  custom1;
+};
+
+ParticleStateGpu LoadParticleState(RWStructuredBuffer<float4> buf, uint slot)
+{
+    uint b = slot * 6u;
+    float4 w0 = buf[b + 0u];
+    float4 w1 = buf[b + 1u];
+    float4 w2 = buf[b + 2u];
+    float4 w3 = buf[b + 3u];
+    float4 w4 = buf[b + 4u];
+    float4 w5 = buf[b + 5u];
+    ParticleStateGpu p;
+    p.position           = w0.xyz;
+    p.age                = w0.w;
+    p.velocity           = w1.xyz;
+    p.lifetime           = w1.w;
+    p.color              = w2;
+    p.size               = w3.x;
+    p.rotation           = w3.y;
+    p.angularVelocity    = w3.z;
+    p.subUv              = w3.w;
+    p.initialSize        = w4.xy;
+    p.invMass            = w4.z;
+    p.custom0            = w4.w;
+    p.seed               = asuint(w5.x);
+    p.initialColorPacked = asuint(w5.y);
+    p.flags              = asuint(w5.z);
+    p.custom1            = w5.w;
+    return p;
+}
+
+void StoreParticleState(RWStructuredBuffer<float4> buf, uint slot, ParticleStateGpu p)
+{
+    uint b = slot * 6u;
+    buf[b + 0u] = float4(p.position, p.age);
+    buf[b + 1u] = float4(p.velocity, p.lifetime);
+    buf[b + 2u] = p.color;
+    buf[b + 3u] = float4(p.size, p.rotation, p.angularVelocity, p.subUv);
+    buf[b + 4u] = float4(p.initialSize, p.invMass, p.custom0);
+    buf[b + 5u] = float4(asfloat(p.seed), asfloat(p.initialColorPacked), asfloat(p.flags), p.custom1);
+}
+
+uint PackRgba8(float4 c)
+{
+    uint4 q = uint4(clamp(c, 0.0, 1.0) * 255.0 + 0.5);
+    return q.r | (q.g << 8u) | (q.b << 16u) | (q.a << 24u);
+}
+
+float4 UnpackRgba8(uint packed)
+{
+    return float4(
+        float((packed >> 0u) & 0xffu),
+        float((packed >> 8u) & 0xffu),
+        float((packed >> 16u) & 0xffu),
+        float((packed >> 24u) & 0xffu)) / 255.0;
+}
+
+uint PcgHash(uint input)
+{
+    uint state = input * 747796405u + 2891336453u;
+    uint word  = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+uint PcgCombine(uint a, uint b, uint c)
+{
+    return PcgHash(PcgHash(a ^ (b * 1664525u + 1013904223u)) ^ (c * 2246822519u + 3266489917u));
+}
+
+float PcgUnitFloat(uint h)
+{
+    return float(h & 0x00ffffffu) / float(0x01000000u);
+}
+
+float PcgRange(uint h, float minVal, float maxVal)
+{
+    return maxVal > minVal ? lerp(minVal, maxVal, PcgUnitFloat(h)) : minVal;
+}
+
+float3 SafeNorm(float3 v, float3 fallback)
+{
+    float l2 = dot(v, v);
+    return l2 > 1e-12 ? (v * rsqrt(l2)) : fallback;
+}
+
+void BuildOrthonormalBasis(float3 n, out float3 t, out float3 b)
+{
+    float3 refAxis = abs(n.y) < 0.99 ? float3(0, 1, 0) : float3(1, 0, 0);
+    t = SafeNorm(cross(refAxis, n), float3(1, 0, 0));
+    b = cross(n, t);
+}
+
+float3 MulArenaMatPoint(StructuredBuffer<float4> arena, uint offset, float3 p)
+{
+    float4 c0 = arena[offset + 0u];
+    float4 c1 = arena[offset + 1u];
+    float4 c2 = arena[offset + 2u];
+    float4 c3 = arena[offset + 3u];
+    return c0.xyz * p.x + c1.xyz * p.y + c2.xyz * p.z + c3.xyz;
+}
+
+float3 MulArenaMatDir(StructuredBuffer<float4> arena, uint offset, float3 d)
+{
+    float4 c0 = arena[offset + 0u];
+    float4 c1 = arena[offset + 1u];
+    float4 c2 = arena[offset + 2u];
+    return c0.xyz * d.x + c1.xyz * d.y + c2.xyz * d.z;
+}
+
+float4 SampleLutRow(StructuredBuffer<float4> lut, uint width, uint rowCount, uint row, float t)
+{
+    if (row >= rowCount || width == 0u)
+        return float4(1, 1, 1, 1);
+    float u = clamp(t, 0.0, 1.0) * float(width - 1u);
+    uint i0 = min(uint(floor(u)), width - 1u);
+    uint i1 = min(i0 + 1u, width - 1u);
+    float f = u - float(i0);
+    uint baseIdx = row * width;
+    return lerp(lut[baseIdx + i0], lut[baseIdx + i1], f);
+}
+
+float SampleLutChannel(StructuredBuffer<float4> lut, uint width, uint rowCount, uint row, uint ch, float t)
+{
+    float4 v = SampleLutRow(lut, width, rowCount, row, t);
+    return ch == 0u ? v.x : (ch == 1u ? v.y : (ch == 2u ? v.z : v.w));
+}
+
+// Stateless 3D curl noise matching CPU ParticleKernels.cpp identically.
+float Hash3ToFloat(int ix, int iy, int iz, uint seed)
+{
+    uint h = PcgHash(uint(ix) * 374761393u ^ uint(iy) * 668265263u ^ uint(iz) * 2147483647u ^ seed);
+    return PcgUnitFloat(h) * 2.0 - 1.0;
+}
+
+float Fade5(float t)
+{
+    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+}
+
+float ValueNoise3D(float3 p, uint seed)
+{
+    float3 fl = floor(p);
+    int ix = int(fl.x);
+    int iy = int(fl.y);
+    int iz = int(fl.z);
+    float tx = Fade5(p.x - fl.x);
+    float ty = Fade5(p.y - fl.y);
+    float tz = Fade5(p.z - fl.z);
+    float n000 = Hash3ToFloat(ix,     iy,     iz,     seed);
+    float n100 = Hash3ToFloat(ix + 1, iy,     iz,     seed);
+    float n010 = Hash3ToFloat(ix,     iy + 1, iz,     seed);
+    float n110 = Hash3ToFloat(ix + 1, iy + 1, iz,     seed);
+    float n001 = Hash3ToFloat(ix,     iy,     iz + 1, seed);
+    float n101 = Hash3ToFloat(ix + 1, iy,     iz + 1, seed);
+    float n011 = Hash3ToFloat(ix,     iy + 1, iz + 1, seed);
+    float n111 = Hash3ToFloat(ix + 1, iy + 1, iz + 1, seed);
+    float nx00 = lerp(n000, n100, tx);
+    float nx10 = lerp(n010, n110, tx);
+    float nx01 = lerp(n001, n101, tx);
+    float nx11 = lerp(n011, n111, tx);
+    float nxy0 = lerp(nx00, nx10, ty);
+    float nxy1 = lerp(nx01, nx11, ty);
+    return lerp(nxy0, nxy1, tz);
+}
+
+float3 PotentialFbm(float3 p, uint octaves)
+{
+    float3 sum = float3(0, 0, 0);
+    float amp  = 1.0;
+    float freq = 1.0;
+    for (uint o = 0u; o < octaves; ++o) {
+        float3 q = p * freq;
+        sum.x += ValueNoise3D(q, 101u + o * 97u) * amp;
+        sum.y += ValueNoise3D(q, 313u + o * 97u) * amp;
+        sum.z += ValueNoise3D(q, 617u + o * 97u) * amp;
+        freq *= 2.0;
+        amp  *= 0.5;
+    }
+    return sum;
+}
+
+float3 EvaluateCurlNoise(float3 pos, float freq, float amp, float3 scroll, float time, uint octaves)
+{
+    float3 p   = pos * freq + scroll * time;
+    float eps  = 0.05;
+    float3 dxp = PotentialFbm(p + float3(eps, 0, 0), octaves);
+    float3 dxn = PotentialFbm(p - float3(eps, 0, 0), octaves);
+    float3 dyp = PotentialFbm(p + float3(0, eps, 0), octaves);
+    float3 dyn = PotentialFbm(p - float3(0, eps, 0), octaves);
+    float3 dzp = PotentialFbm(p + float3(0, 0, eps), octaves);
+    float3 dzn = PotentialFbm(p - float3(0, 0, eps), octaves);
+    float inv  = 0.5 / eps;
+    return float3(
+        (dyp.z - dyn.z) * inv - (dzp.y - dzn.y) * inv,
+        (dzp.x - dzn.x) * inv - (dxp.z - dxn.z) * inv,
+        (dxp.y - dxn.y) * inv - (dyp.x - dyn.x) * inv) * amp;
+}

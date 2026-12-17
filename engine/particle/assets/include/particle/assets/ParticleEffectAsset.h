@@ -2,21 +2,21 @@
 
 #include <framework/asset/Asset.h>
 #include <framework/serialization/SerializationContext.h>
-#include <particle/ParticleProgram.h>
+#include <particle/ParticleCompiled.h>
 
 #include <cstdint>
-#include <vector>
+#include <string_view>
 
 namespace sky::particle {
 
     struct ParticleEffectAssetData {
-        uint32_t                     version    = 1;
-        uint64_t                     sourceHash = 0;
-        std::vector<ParticleProgram> programs;
+        uint32_t               version    = 1u;
+        uint64_t               sourceHash = 0u;
+        CompiledParticleSystem system;
 
         void Save(BinaryOutputArchive &archive) const;
         void Load(BinaryInputArchive &archive);
-        bool IsLoadValid() const
+        bool IsLoadValid() const noexcept
         {
             return valid;
         }
@@ -26,8 +26,8 @@ namespace sky::particle {
 
     class ParticleEffectAsset final : public RefObject {};
 
-    void RegisterParticleAuthoringTypes(SerializationContext *context);
-    void RegisterParticleAssets(SerializationContext *context);
+    // Sole metadata registration entry for Particle.Assets (includes full ParticleReflection).
+    bool RegisterParticleAssets(SerializationContext *context);
 
 } // namespace sky::particle
 

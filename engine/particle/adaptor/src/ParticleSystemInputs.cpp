@@ -1,11 +1,9 @@
-//
-// Created on 2026/11/11.
-//
 #include <particle/world/ParticleSystem.h>
+
+#include <framework/interface/Interface.h>
 
 #include <algorithm>
 #include <cmath>
-#include <framework/interface/Interface.h>
 #include <limits>
 
 namespace sky::particle {
@@ -19,23 +17,23 @@ namespace sky::particle {
         }
         if (requests.empty())
             return true;
+
         std::vector<ParticleInstanceInput> values;
         std::string                        inputError;
-        if (!requests.empty()) {
-            auto *provider = Interface<IParticleInputProvider>::Get()->GetApi();
-            if (!provider) {
-                lastError = "Particle external input provider is unavailable";
-                return false;
-            }
-            if (!provider->Evaluate(world->GetRuntimeId(), requests, values, inputError)) {
-                lastError = inputError.empty() ? "Particle input evaluation failed" : inputError;
-                return false;
-            }
-            if (values.size() != requests.size()) {
-                lastError = "Particle input batch size does not match requests";
-                return false;
-            }
+        auto                              *provider = Interface<IParticleInputProvider>::Get()->GetApi();
+        if (!provider) {
+            lastError = "Particle external input provider is unavailable";
+            return false;
         }
+        if (!provider->Evaluate(world->GetRuntimeId(), requests, values, inputError)) {
+            lastError = inputError.empty() ? "Particle input evaluation failed" : inputError;
+            return false;
+        }
+        if (values.size() != requests.size()) {
+            lastError = "Particle input batch size does not match requests";
+            return false;
+        }
+
         struct Candidate {
             Instance             *instance;
             ParticleInstanceInput input;
@@ -43,7 +41,8 @@ namespace sky::particle {
             bool                  reset = false;
         };
         std::vector<Candidate> candidates;
-        size_t                 index = 0;
+        size_t                 index = 0u;
+
         for (const auto &id : activeInstances) {
             auto &instance = instances.at(id);
             if (!instance.config.externalInputs)
@@ -76,7 +75,7 @@ namespace sky::particle {
             auto localVelocity = input.advectionVelocity;
             if ((localVelocity.x != 0.f || localVelocity.y != 0.f || localVelocity.z != 0.f) &&
                 std::any_of(instance.emitters.begin(), instance.emitters.end(),
-                            [](const auto &emitter) { return emitter.solver.GetProgram().space == ParticleSimSpace::LOCAL; })) {
+                            [](const auto &emitter) { return emitter.program && emitter.program->simSpace == ParticleSimSpace::LOCAL; })) {
                 const auto inverse = instance.transform.Inverse();
                 if (!std::all_of(std::begin(inverse.v), std::end(inverse.v), [](float v) { return std::isfinite(v); })) {
                     lastError = "Particle advection requires an invertible local transform";
@@ -89,22 +88,26 @@ namespace sky::particle {
                 lastError = "Particle local advection overflowed";
                 return false;
             }
-            for (const auto &emitter : instance.emitters)
-                candidate.velocities.push_back(emitter.solver.GetProgram().space == ParticleSimSpace::LOCAL ? localVelocity
-                                                                                                            : input.advectionVelocity);
+            for (const auto &emitter : instance.emitters) {
+                const bool isLocal = emitter.program && emitter.program->simSpace == ParticleSimSpace::LOCAL;
+                candidate.velocities.push_back(isLocal ? localVelocity : input.advectionVelocity);
+            }
             candidates.push_back(std::move(candidate));
         }
+
         for (auto &candidate : candidates) {
             auto &instance = *candidate.instance;
             instance.input = std::move(candidate.input);
             for (size_t i = 0; i < instance.emitters.size(); ++i) {
-                auto &solver = instance.emitters[i].solver;
-                if (candidate.reset)
-                    solver.Reset();
-                if (!solver.SetAdvectionVelocity(candidate.velocities[i])) {
-                    lastError = "Particle validated advection was rejected";
-                    return false;
+                auto &em = instance.emitters[i];
+                if (candidate.reset && em.program) {
+                    ParticleKernels::ExecuteEmitterInit(*em.program, em.state.rngState, em.state);
+                    if (em.actualSimTarget == ParticleSimTarget::CPU) {
+                        em.pool.Reset();
+                        em.state.resetRequested = false;
+                    }
                 }
+                em.advectionVelocity = candidate.velocities[i];
             }
         }
         return true;

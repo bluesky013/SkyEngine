@@ -12,6 +12,8 @@
 #include <framework/world/TransformComponent.h>
 #include <framework/world/WorldDesc.h>
 #include <gtest/gtest.h>
+#include <particle/ParticleCompiler.h>
+#include <particle/ParticleSystemDesc.h>
 #include <particle/assets/ParticlePreviewEffectRegistry.h>
 #include <particle/world/ParticleSystem.h>
 #include <rapidjson/document.h>
@@ -129,28 +131,40 @@ namespace {
                 Interface<IWeatherWorldProvider>::Get()->Register(*original);
             UnregisterWeatherWorld();
         }
+        static Vector3 WorldPosition(const CpuParticleSimFrame &emitter, size_t idx = 0u)
+        {
+            const auto &p = emitter.states[idx].position;
+            if (emitter.simSpace == ParticleSimSpace::LOCAL) {
+                const Vector4 w = emitter.emitterToWorld * Vector4{p.x, p.y, p.z, 1.f};
+                return {w.x, w.y, w.z};
+            }
+            return p;
+        }
         Actor *Add(bool snow = false, ParticleSimSpace space = ParticleSimSpace::WORLD)
         {
-            ParticleEffectDesc  effect;
+            ParticleSystemDesc  effect;
             ParticleEmitterDesc emitter;
-            emitter.name                = Name("precipitation");
-            emitter.space               = space;
-            emitter.capacity            = 64;
-            emitter.spawn.rate          = 4;
-            emitter.spawn.warmupSeconds = 0.5f;
-            ParticleModuleDesc init;
-            init.type = ParticleModuleType::INITIALIZE;
-            init.parameters.push_back({Name("lifetime"), ParticleValue{.constant = 10.f}});
-            emitter.modules.push_back(init);
-            emitter.renderers.push_back({});
-            effect.emitters.push_back(emitter);
-            const auto compiled = CompileParticleEffect(effect);
+            emitter.name          = Name("precipitation");
+            emitter.simSpace      = space;
+            emitter.capacity      = 64u;
+            emitter.emitterInit   = {ParticleStageOpNode{Name("warmup"), true, EmitterWarmupOp{0.5f}}};
+            emitter.emitterUpdate = {
+                ParticleStageOpNode{Name("rate"), true, SpawnRateOp{MakeFloatConst(4.f)}},
+                ParticleStageOpNode{Name("ext"), true, ExternalInputOp{ParticleExternalInputMode::WORLD_PROVIDER}},
+            };
+            InitAttributesOp init;
+            init.lifetime         = MakeFloatConst(10.f);
+            emitter.particleSpawn = {ParticleStageOpNode{Name("init"), true, init}};
+            emitter.solverUpdate  = {ParticleStageOpNode{Name("solve"), true, SolveForcesOp{}}};
+            emitter.renderers     = {ParticleRendererNode{Name("sprite"), true, SpriteRendererConfig{}}};
+            effect.emitters.push_back(std::move(emitter));
+            const auto compiled = CompileParticleSystem(effect);
             if (!compiled.succeeded) {
                 ADD_FAILURE() << "Compile failed";
                 return nullptr;
             }
             auto data           = std::make_shared<ParticleEffectAssetData>();
-            data->programs      = compiled.programs;
+            data->system        = compiled.system;
             data->valid         = true;
             const auto effectId = Uuid::Create();
             ParticlePreviewEffectRegistry::Get()->Set(world->GetRuntimeId(), effectId, data);
@@ -171,7 +185,7 @@ namespace {
         }
         float X() const
         {
-            return sink.frame->emitters.front().instances.front().position.x;
+            return WorldPosition(sink.frame->cpuFrames.front()).x;
         }
         WorldPtr               world;
         ParticleSystem        *particles = nullptr;
@@ -188,27 +202,27 @@ TEST_F(WeatherParticles, OneCommittedSnapshotDrivesRainSnowAndRetainedFrames)
     ASSERT_TRUE(Add(true));
     world->Tick(0.5f);
     ASSERT_TRUE(sink.frame);
-    ASSERT_EQ(sink.frame->emitters.size(), 2u);
+    ASSERT_EQ(sink.frame->cpuFrames.size(), 2u);
     EXPECT_EQ(counted.resolved, 1u);
     EXPECT_EQ(counted.session->acquired, 1u);
     const auto snapshot = counted.session->actual->AcquireSnapshot();
     size_t     small = 0, large = 0;
-    for (const auto &emitter : sink.frame->emitters) {
+    for (const auto &emitter : sink.frame->cpuFrames) {
         ASSERT_TRUE(emitter.inputSource);
         EXPECT_EQ(emitter.inputSource->revision, snapshot->stamp.revision);
         EXPECT_EQ(emitter.inputSource->world, snapshot->stamp.world);
-        if (emitter.instances.size() == 1)
+        if (emitter.states.size() == 1)
             ++small;
-        if (emitter.instances.size() == 4)
+        if (emitter.states.size() == 4)
             ++large;
-        ASSERT_FALSE(emitter.instances.empty());
-        EXPECT_FLOAT_EQ(emitter.instances.front().position.x, 2.f);
+        ASSERT_FALSE(emitter.states.empty());
+        EXPECT_FLOAT_EQ(WorldPosition(emitter).x, 2.f);
     }
     EXPECT_EQ(small, 1u);
     EXPECT_EQ(large, 1u);
     const auto retained = sink.frame;
     world->Tick(0.5f);
-    EXPECT_FLOAT_EQ(retained->emitters.front().instances.front().position.x, 2.f);
+    EXPECT_FLOAT_EQ(WorldPosition(retained->cpuFrames.front()).x, 2.f);
     EXPECT_FLOAT_EQ(X(), 4.f);
 }
 
@@ -276,7 +290,7 @@ TEST_F(WeatherParticles, MissingBindingAndServiceLossDoNotAdvanceAnyEmitter)
     ASSERT_TRUE(sink.frame);
     EXPECT_TRUE(particles->GetLastError().empty());
     EXPECT_FLOAT_EQ(X(), 4.f);
-    EXPECT_FLOAT_EQ(retained->emitters.front().instances.front().position.x, 2.f);
+    EXPECT_FLOAT_EQ(WorldPosition(retained->cpuFrames.front()).x, 2.f);
     second->RemoveComponent<PrecipitationComponent>();
     world->Tick(0.5f);
     EXPECT_FALSE(sink.frame);
@@ -321,7 +335,7 @@ TEST_F(WeatherParticles, ConsumerAdvectionLimitRejectsWholeBatchAndRecoversWitho
     EXPECT_FALSE(sink.frame);
     EXPECT_FALSE(particles->GetLastError().empty());
     EXPECT_EQ(particles->GetActiveParticleCount(), count);
-    EXPECT_FLOAT_EQ(retained->emitters.front().instances.front().position.x, initialX);
+    EXPECT_FLOAT_EQ(WorldPosition(retained->cpuFrames.front()).x, initialX);
     auto restoredWind        = highWind;
     restoredWind.target.wind = {4.f, 0.f, 0.f};
     ASSERT_TRUE(std::holds_alternative<uint64_t>(session->Enqueue(restoredWind)));
@@ -331,7 +345,7 @@ TEST_F(WeatherParticles, ConsumerAdvectionLimitRejectsWholeBatchAndRecoversWitho
     ASSERT_TRUE(sink.frame);
     EXPECT_TRUE(particles->GetLastError().empty());
     EXPECT_FLOAT_EQ(X(), initialX + 2.f);
-    EXPECT_FLOAT_EQ(retained->emitters.front().instances.front().position.x, initialX);
+    EXPECT_FLOAT_EQ(WorldPosition(retained->cpuFrames.front()).x, initialX);
 }
 
 TEST_F(WeatherParticles, LocalAdvectionAndReflectedSettingsRoundtrip)
@@ -582,25 +596,25 @@ TEST_F(WeatherParticles, CameraRelativeViewsOwnSeparateStorageAndPruneIndependen
     component->SetSpawnHalfExtent({});
     world->Tick(0.5f);
     ASSERT_TRUE(sink.frame);
-    ASSERT_EQ(sink.frame->emitters.size(), 2u);
+    ASSERT_EQ(sink.frame->cpuFrames.size(), 2u);
     EXPECT_EQ(counted.session->acquired, 1u);
     const auto retained = sink.frame;
-    for (const auto &emitter : retained->emitters) {
-        ASSERT_EQ(emitter.instances.size(), 4u);
-        EXPECT_FLOAT_EQ(emitter.instances.front().position.x, emitter.view == a ? 2.f : 102.f);
+    for (const auto &emitter : retained->cpuFrames) {
+        ASSERT_EQ(emitter.states.size(), 4u);
+        EXPECT_FLOAT_EQ(WorldPosition(emitter).x, emitter.view == a ? 2.f : 102.f);
     }
     views.values.front().position.x = 10;
     world->Tick(0.5f);
-    for (const auto &emitter : sink.frame->emitters) {
-        EXPECT_FLOAT_EQ(emitter.instances.front().position.x, emitter.view == a ? 4.f : 104.f);
-        EXPECT_FLOAT_EQ(emitter.instances.back().position.x, emitter.view == a ? 12.f : 102.f);
+    for (const auto &emitter : sink.frame->cpuFrames) {
+        EXPECT_FLOAT_EQ(WorldPosition(emitter, 0u).x, emitter.view == a ? 4.f : 104.f);
+        EXPECT_FLOAT_EQ(WorldPosition(emitter, emitter.states.size() - 1u).x, emitter.view == a ? 12.f : 102.f);
     }
     views.values.erase(views.values.begin());
     world->Tick(0.5f);
-    ASSERT_EQ(sink.frame->emitters.size(), 1u);
-    EXPECT_EQ(sink.frame->emitters.front().view, b);
+    ASSERT_EQ(sink.frame->cpuFrames.size(), 1u);
+    EXPECT_EQ(sink.frame->cpuFrames.front().view, b);
     EXPECT_EQ(particles->GetActiveParticleCount(), 12u);
-    EXPECT_EQ(retained->emitters.size(), 2u);
+    EXPECT_EQ(retained->cpuFrames.size(), 2u);
     ParticleWorldConfig config;
     config.maxParticles = 3;
     ASSERT_TRUE(particles->SetConfig(config));

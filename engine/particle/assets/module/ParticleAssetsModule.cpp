@@ -10,7 +10,8 @@ namespace sky::particle {
     public:
         void RegisterMeta() override
         {
-            RegisterParticleAssets(SerializationContext::Get());
+            if (!RegisterParticleAssets(SerializationContext::Get()))
+                LOG_E("Particle.Assets", "Particle reflection & asset metadata registration failed");
             if (!RegisterParticleWorldConfig(SerializationContext::Get()))
                 LOG_E("Particle.Assets", "Particle World config metadata registration failed");
         }

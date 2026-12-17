@@ -23,7 +23,12 @@ namespace sky::particle {
             .Member<&ParticleComponentData::cameraOffset>("cameraOffset")
             .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(defaults.cameraOffset))
             .Member<&ParticleComponentData::spawnHalfExtent>("spawnHalfExtent")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(defaults.spawnHalfExtent));
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(defaults.spawnHalfExtent))
+            .Member<&ParticleComponentData::soloEmitter>("soloEmitter")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(defaults.soloEmitter))
+            .Member<&ParticleComponentData::userParamOverrides>("userParamOverrides")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(defaults.userParamOverrides))
+            .VerifyAllMembersRegistered();
         context->Register<ParticleComponent>(kParticleComponentName);
         ComponentFactory::Get()->RegisterComponent<ParticleComponent>("Particle", {Name(ParticleSystem::NAME.data())});
     }

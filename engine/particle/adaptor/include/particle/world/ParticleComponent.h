@@ -1,24 +1,31 @@
 #pragma once
 
 #include <core/math/Vector3.h>
+#include <core/name/Name.h>
 #include <core/util/Uuid.h>
 #include <framework/world/Component.h>
+#include <particle/ParticleTypes.h>
+
+#include <string_view>
+#include <vector>
 
 namespace sky::particle {
 
     inline constexpr std::string_view kParticleComponentName = "ParticleComponent";
 
     struct ParticleComponentData {
-        Uuid     effect;
-        bool     autoplay       = true;
-        bool     loop           = true;
-        bool     visible        = true;
-        float    rateScale      = 1.f;
-        uint32_t budget         = 0;
-        bool     externalInputs = false;
-        bool     cameraRelative = false;
-        Vector3  cameraOffset{0, 10, 0};
-        Vector3  spawnHalfExtent{10, 5, 10};
+        Uuid                                effect;
+        bool                                autoplay       = true;
+        bool                                loop           = true;
+        bool                                visible        = true;
+        float                               rateScale      = 1.f;
+        uint32_t                            budget         = 0u;
+        bool                                externalInputs = false;
+        bool                                cameraRelative = false;
+        Vector3                             cameraOffset{0.f, 10.f, 0.f};
+        Vector3                             spawnHalfExtent{10.f, 5.f, 10.f};
+        Name                                soloEmitter;
+        std::vector<ParticleUserParamValue> userParamOverrides;
 
         bool operator==(const ParticleComponentData &) const = default;
     };
@@ -120,6 +127,22 @@ namespace sky::particle {
         const Vector3 &GetSpawnHalfExtent() const
         {
             return data.spawnHalfExtent;
+        }
+        void SetSoloEmitter(Name value)
+        {
+            data.soloEmitter = value;
+        }
+        Name GetSoloEmitter() const
+        {
+            return data.soloEmitter;
+        }
+        void SetUserParamOverrides(std::vector<ParticleUserParamValue> value)
+        {
+            data.userParamOverrides = std::move(value);
+        }
+        const std::vector<ParticleUserParamValue> &GetUserParamOverrides() const
+        {
+            return data.userParamOverrides;
         }
 
     private:

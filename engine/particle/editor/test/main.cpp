@@ -6,9 +6,9 @@
 int main(int argc, char **argv)
 {
     testing::InitGoogleTest(&argc, argv);
-    sky::particle::RegisterParticleAssets(sky::SerializationContext::Get());
+    if (!sky::particle::RegisterParticleAssets(sky::SerializationContext::Get()))
+        return 1;
     if (!sky::particle::RegisterParticleWorldConfig(sky::SerializationContext::Get()))
         return 1;
-    sky::particle::RegisterParticleAuthoringTypes(sky::SerializationContext::Get());
     return RUN_ALL_TESTS();
 }

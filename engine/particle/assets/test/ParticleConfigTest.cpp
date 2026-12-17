@@ -8,7 +8,7 @@
 #include <content/assets/WorldAsset.h>
 #include <framework/world/WorldSubSystemRegistry.h>
 #include <gtest/gtest.h>
-#include <particle/ParticleSchema.h>
+#include <particle/ParticleTypes.h>
 
 #include <limits>
 

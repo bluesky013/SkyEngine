@@ -1,5 +1,5 @@
-#include <array>
 #include <filesystem>
+#include <string_view>
 #include <framework/asset/AssetBuilderManager.h>
 #include <framework/asset/AssetDataBase.h>
 #include <framework/asset/AssetManager.h>
@@ -11,7 +11,7 @@
 using namespace sky;
 using namespace sky::particle;
 
-TEST(ParticleEffectBuilder, PublishesProductAndRejectsInvalidSources)
+TEST(ParticleEffectBuilder, PublishesProductTracksDependenciesAndRejectsInvalidSources)
 {
     RegisterParticleBuilder();
     std::error_code error;
@@ -31,16 +31,26 @@ TEST(ParticleEffectBuilder, PublishesProductAndRejectsInvalidSources)
             ASSERT_TRUE(stream->SaveRaw(text.data(), text.size()));
             stream->Flush();
         };
-        write(
-            R"({"version":1,"emitters":[{"name":"sparks","simTarget":"CPU","capacity":16,"spawn":{"rate":4},"modules":[{"type":"INITIALIZE","params":{"lifetime":1}}],"renderers":[{"type":"SPRITE","blend":"ALPHA"}]}]})");
+
+        write(R"({
+            "schemaVersion": 1,
+            "emitters": [{
+                "name": "sparks",
+                "simTarget": "CPU",
+                "capacity": 32,
+                "emitterUpdate": [
+                    {"type": "SpawnRateOp", "params": {"rate": 8.0}}
+                ],
+                "particleSpawn": [
+                    {"type": "InitAttributesOp", "params": {"lifetime": 1.2}}
+                ],
+                "renderers": [
+                    {"type": "SpriteRendererConfig", "params": {"blend": "ALPHA", "texture": "00000000-0000-0000-0000-000000000002"}}
+                ]
+            }]
+        })");
         const auto info = catalog->RegisterAsset("spark.particle", false);
         ASSERT_NE(info, nullptr);
-        AssetBuildRequest request;
-        request.file      = file;
-        request.assetInfo = info;
-        request.bundle    = "particle-tests";
-        request.target    = request.bundle;
-        AssetBuildResult result;
         AssetBuilderManager::Get()->RequestCook(info->uuid, "particle-tests");
         AssetExecutor::Get()->WaitForAll();
         const auto productFile = products->OpenFile(ProductFilePath(info->uuid));
@@ -49,8 +59,24 @@ TEST(ParticleEffectBuilder, PublishesProductAndRejectsInvalidSources)
         ASSERT_TRUE(productFile->ReadBin(first));
         EXPECT_FALSE(first.empty());
 
-        write(
-            R"({"version":1,"emitters":[{"name":"sparks","simTarget":"CPU","capacity":32,"spawn":{"rate":8},"modules":[{"type":"INITIALIZE","params":{"lifetime":2}}],"renderers":[{"type":"SPRITE","blend":"ALPHA"}]}]})");
+        // Recook with updated capacity produces a distinct binary product.
+        write(R"({
+            "schemaVersion": 1,
+            "emitters": [{
+                "name": "sparks",
+                "simTarget": "GPU",
+                "capacity": 128,
+                "emitterUpdate": [
+                    {"type": "SpawnRateOp", "params": {"rate": 24.0}}
+                ],
+                "particleSpawn": [
+                    {"type": "InitAttributesOp", "params": {"lifetime": 2.0}}
+                ],
+                "renderers": [
+                    {"type": "SpriteRendererConfig", "params": {"blend": "ADDITIVE"}}
+                ]
+            }]
+        })");
         AssetBuilderManager::Get()->RequestCook(info->uuid, "particle-tests");
         AssetExecutor::Get()->WaitForAll();
         const auto changed = products->OpenFile(ProductFilePath(info->uuid));
@@ -59,14 +85,15 @@ TEST(ParticleEffectBuilder, PublishesProductAndRejectsInvalidSources)
         ASSERT_TRUE(changed->ReadBin(recooked));
         EXPECT_NE(recooked, first);
 
-        write(R"({"version":1,"emitters":[]})");
+        // Invalid source (empty emitters) must not overwrite last valid cooked product.
+        write(R"({"schemaVersion": 2, "emitters": []})");
         AssetBuilderManager::Get()->RequestCook(info->uuid, "particle-tests");
         AssetExecutor::Get()->WaitForAll();
         const auto failed = products->OpenFile(ProductFilePath(info->uuid));
         ASSERT_NE(failed, nullptr);
-        std::vector<uint8_t> second;
-        ASSERT_TRUE(failed->ReadBin(second));
-        EXPECT_EQ(second, recooked);
+        std::vector<uint8_t> retained;
+        ASSERT_TRUE(failed->ReadBin(retained));
+        EXPECT_EQ(retained, recooked);
 
         catalog->Reset();
         manager->SetSourceCatalog(nullptr);
