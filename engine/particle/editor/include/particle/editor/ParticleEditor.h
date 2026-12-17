@@ -5,8 +5,8 @@
 #include <editor/core/document/SourceDocumentState.h>
 #include <editor/core/document/SourceDocumentStorage.h>
 #include <editor/ui/AssetViewProvider.h>
-#include <particle/ParticleEffect.h>
-#include <particle/ParticleProgram.h>
+#include <particle/ParticleCompiler.h>
+#include <particle/ParticleSystemDesc.h>
 #include <ui/UIElement.h>
 
 #include <functional>
@@ -38,28 +38,28 @@ namespace sky::particle::editor {
         bool                         FlushPendingSave();
         bool                         IsSavePending() const;
         bool                         IsLoaded() const;
-        const ParticleEffectDesc    &Effect() const;
-        ParticleEffectDesc          &Effect();
+        const ParticleSystemDesc    &Effect() const;
+        ParticleSystemDesc          &Effect();
         const ParticleCompileResult &Compiled() const;
         const std::string           &LastError() const;
         uint64_t                     Revision() const;
         const Uuid                  &AssetId() const;
         sky::editor::CommandService &Commands();
         void                         MarkEdited();
-        void                         ReplaceEffect(ParticleEffectDesc next);
-        sky::editor::UndoCommandPtr  MakeEdit(std::string label, ParticleEffectDesc next);
-        bool                         Apply(std::string label, ParticleEffectDesc next);
+        void                         ReplaceEffect(ParticleSystemDesc next);
+        sky::editor::UndoCommandPtr  MakeEdit(std::string label, ParticleSystemDesc next);
+        bool                         Apply(std::string label, ParticleSystemDesc next);
 
     private:
         class Edit;
-        void                        SetEffect(const ParticleEffectDesc &next);
-        Uuid                        asset;
-        ParticleSourceStorage       storage;
-        ParticleEffectDesc          effect;
-        ParticleCompileResult       compiled;
-        std::string                 lastError;
+        void                             SetEffect(const ParticleSystemDesc &next);
+        Uuid                             asset;
+        ParticleSourceStorage            storage;
+        ParticleSystemDesc               effect;
+        ParticleCompileResult            compiled;
+        std::string                      lastError;
         sky::editor::SourceDocumentState state;
-        sky::editor::CommandService commands;
+        sky::editor::CommandService      commands;
     };
 
     class ParticleEditorView final : public sky::ui::UIElement {
@@ -84,26 +84,25 @@ namespace sky::particle::editor {
         sky::ui::UISize OnMeasure(const sky::ui::UIConstraints &constraints) override;
 
     private:
-        void                            AddEmitter();
-        void                            AddModule();
-        void                            AddRenderer();
-        void                            RemoveSelection();
-        void                            MoveModule(int direction);
-        ParticleDocument               &document;
-        sky::ui::UITextSystem          *text = nullptr;
-        sky::editor::ReflectedFormView *form = nullptr;
-        class StackView;
+        void                                    AddEmitter();
+        void                                    AddStageOp();
+        void                                    AddRenderer();
+        void                                    RemoveSelection();
+        void                                    MoveStageItem(int direction);
         void                                    BindSelection();
+        ParticleDocument                       &document;
+        sky::ui::UITextSystem                  *text = nullptr;
+        sky::editor::ReflectedFormView         *form = nullptr;
+        class StackView;
         StackView                              *stack = nullptr;
         std::string                             error;
         std::string                             actionScope;
-        ParticleEffectDesc                      editSnapshot;
-        uint64_t                                boundRevision = 0;
-        sky::editor::CommandService::CallbackId beforeHistory = 0;
-        int                                     selectedEmitter   = -1;
-        int                                     selectedModule    = -1;
-        int                                     selectedRenderer  = -1;
-        int                                     selectedParameter = -1;
+        ParticleSystemDesc                      editSnapshot;
+        uint64_t                                boundRevision = 0u;
+        sky::editor::CommandService::CallbackId beforeHistory = 0u;
+        int                                     selectedEmitter  = -1;
+        ParticleStage                           selectedStage    = ParticleStage::END;
+        int                                     selectedStageIdx = -1;
     };
 
     std::unique_ptr<sky::editor::IAssetViewDocument> CreateParticleEditorDocument(const Uuid &asset, const std::string &type);

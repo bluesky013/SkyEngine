@@ -1,49 +1,31 @@
 #include <particle/render/ParticleRenderFeature.h>
 
-#include "ParticleSpritePass.h"
+#include "GpuParticleSimulator.h"
+#include "MeshRendererBackend.h"
+#include "RibbonRendererBackend.h"
+#include "SpriteRendererBackend.h"
+#include <particle/ParticleState.h>
 #include <particle/render/ParticleRenderPayload.h>
-#include <particle/render/ParticleSpritePacking.h>
 
 #include <algorithm>
-#include <aurora/renderer/PassResourceBindings.h>
-#include <aurora/shader/ShaderFileSystem.h>
-#include <aurora/shader/ShaderTechnique.h>
-#include <cmath>
+#include <array>
+#include <cstring>
+#include <memory>
+#include <optional>
 #include <span>
+#include <variant>
 
 namespace sky::particle {
-    namespace {
-        aurora::BlendState BlendFor(ParticleBlendMode mode)
-        {
-            aurora::BlendState blend;
-            blend.blendEn      = true;
-            blend.writeMask    = 0xF;
-            blend.colorBlendOp = aurora::BlendOp::ADD;
-            blend.alphaBlendOp = aurora::BlendOp::ADD;
-            switch (mode) {
-            case ParticleBlendMode::ADDITIVE:
-                blend.srcColor = aurora::BlendFactor::SRC_ALPHA;
-                blend.dstColor = aurora::BlendFactor::ONE;
-                blend.srcAlpha = aurora::BlendFactor::ONE;
-                blend.dstAlpha = aurora::BlendFactor::ONE;
-                break;
-            case ParticleBlendMode::PREMULTIPLIED:
-                blend.srcColor = aurora::BlendFactor::ONE;
-                blend.dstColor = aurora::BlendFactor::ONE_MINUS_SRC_ALPHA;
-                blend.srcAlpha = aurora::BlendFactor::ONE;
-                blend.dstAlpha = aurora::BlendFactor::ONE_MINUS_SRC_ALPHA;
-                break;
-            case ParticleBlendMode::ALPHA:
-            default:
-                blend.srcColor = aurora::BlendFactor::SRC_ALPHA;
-                blend.dstColor = aurora::BlendFactor::ONE_MINUS_SRC_ALPHA;
-                blend.srcAlpha = aurora::BlendFactor::ONE;
-                blend.dstAlpha = aurora::BlendFactor::ONE_MINUS_SRC_ALPHA;
-                break;
-            }
-            return blend;
-        }
-    } // namespace
+
+    ParticleRenderFeature::ParticleRenderFeature(aurora::ShaderResources resources)
+        : files(std::move(resources)), gpuSimulator(std::make_unique<GpuParticleSimulator>())
+    {
+        backends[static_cast<size_t>(ParticleRendererType::SPRITE)] = std::make_unique<SpriteRendererBackend>();
+        backends[static_cast<size_t>(ParticleRendererType::RIBBON)] = std::make_unique<RibbonRendererBackend>();
+        backends[static_cast<size_t>(ParticleRendererType::MESH)]   = std::make_unique<MeshRendererBackend>();
+    }
+
+    ParticleRenderFeature::~ParticleRenderFeature() = default;
 
     std::optional<aurora::RendererError> ParticleRenderFeature::Validate(const aurora::FrameExtensionPayload &payload) const
     {
@@ -54,55 +36,34 @@ namespace sky::particle {
 
     aurora::FrameOperationResult ParticleRenderFeature::Prepare(aurora::FrameFeaturePrepareContext &context)
     {
-        const auto info = context.GetRendererInfo();
-        const bool temporal =
-            std::ranges::any_of(context.GetInputs().prepared->extensions, [](const auto &payload) { return payload.conservativeRasterVisibility; });
-        const bool sameDevice = shaderBackend == info.backend && shaderEpoch == info.deviceEpoch;
-        if (sameDevice && spriteShader && (!temporal || reactiveShader))
-            return aurora::FrameOperationComplete{};
-        if (files.mode == aurora::ShaderResourceMode::DEVELOPMENT && !files.sources)
-            return aurora::FrameError{aurora::FrameErrorCode::INVALID_STATE, "Particle shader sources are unavailable"};
-        aurora::ShaderTechnique technique;
-        technique.vertex   = {.relativePath = "particle/ParticleSprite.slang", .entry = "VSMain"};
-        technique.fragment = {.relativePath = "particle/ParticleSprite.slang", .entry = "FSMain"};
-        auto preparedShader = sameDevice ? spriteShader : aurora::ShaderPtr{};
-        auto preparedAttributes = attributes;
-        if (!preparedShader) {
-            auto compiled = aurora::CompileShaderTechnique(files, info.backend, technique);
-            if (const auto *error = std::get_if<aurora::RendererError>(&compiled))
-                return aurora::FrameError{aurora::FrameErrorCode::INVALID_ARGUMENT, error->message};
-            auto shader = context.CreateShader(std::get<aurora::RenderTechniqueData>(compiled));
-            if (const auto *error = std::get_if<aurora::FrameError>(&shader))
-                return *error;
-            preparedShader = std::get<aurora::ShaderPtr>(shader);
-            for (uint32_t index = 0; index < preparedAttributes.size(); ++index) {
-                const auto &inputs = preparedShader->GetReflection().vertexInputs;
-                const auto  found  = std::find_if(inputs.begin(), inputs.end(), [&](const auto &input) {
-                    return (input.semantic == "INSTANCE" && input.semanticIndex == index) || input.semantic == "INSTANCE" + std::to_string(index);
-                });
-                if (found == inputs.end())
-                    return aurora::FrameError{aurora::FrameErrorCode::INVALID_ARGUMENT, "Particle shader instance input is missing"};
-                preparedAttributes[index] = {found->location, 0, index * 16u, aurora::Format::F_RGBA32, "INSTANCE", index};
+        const bool needReactive =
+            std::ranges::any_of(context.GetInputs().prepared->extensions, [](const auto &p) { return p.conservativeRasterVisibility; });
+
+        for (auto &backend : backends) {
+            if (!backend)
+                continue;
+            if (const auto r = backend->Prepare(context, files, needReactive); std::holds_alternative<aurora::FrameError>(r))
+                return r;
+        }
+
+        // Gather all GPU emitter records in this frame's payloads to allocate persistent RHI buffers during Prepare.
+        std::vector<DecodedGpuEmitterRecord> gpuRecords;
+        for (const auto &ext : context.GetInputs().prepared->extensions) {
+            if (ext.feature != GetName())
+                continue;
+            ParticleRenderPayloadReader reader(std::as_bytes(std::span{ext.bytes}));
+            DecodedCpuEmitterRecord     cpuSkip;
+            while (reader.NextCpu(cpuSkip)) {
             }
+            DecodedGpuEmitterRecord gpuRec;
+            while (reader.NextGpu(gpuRec))
+                gpuRecords.push_back(std::move(gpuRec));
         }
-        auto nextReactive = sameDevice ? reactiveShader : aurora::ShaderPtr{};
-        if (temporal && !nextReactive) {
-            technique.fragment.entry = "FSReactive";
-            auto reactiveProgram     = aurora::CompileShaderTechnique(files, info.backend, technique);
-            if (const auto *error = std::get_if<aurora::RendererError>(&reactiveProgram))
-                return aurora::FrameError{aurora::FrameErrorCode::COMPILE_FAILED, error->message};
-            auto reactive = context.CreateShader(std::get<aurora::RenderTechniqueData>(reactiveProgram));
-            if (const auto *error = std::get_if<aurora::FrameError>(&reactive))
-                return *error;
-            nextReactive = std::get<aurora::ShaderPtr>(reactive);
+
+        if (gpuSimulator) {
+            if (const auto r = gpuSimulator->Prepare(context, files, gpuRecords); std::holds_alternative<aurora::FrameError>(r))
+                return r;
         }
-        if (!sameDevice)
-            spriteSampler = nullptr;
-        reactiveShader = std::move(nextReactive);
-        attributes     = std::move(preparedAttributes);
-        spriteShader   = std::move(preparedShader);
-        shaderBackend  = info.backend;
-        shaderEpoch    = info.deviceEpoch;
         return aurora::FrameOperationComplete{};
     }
 
@@ -110,123 +71,129 @@ namespace sky::particle {
                                                               const aurora::SceneRenderStageContext &stage,
                                                               const aurora::FrameExtensionPayload   &payload)
     {
-        if (!spriteShader || (stage.temporalResponse.graph && !reactiveShader))
-            return aurora::FrameError{aurora::FrameErrorCode::INVALID_STATE, "Particle sprite shader is not prepared"};
         const auto target = context.GetOutput(stage.view.view.output);
         if (!target || !stage.depth.graph)
             return aurora::FrameError{aurora::FrameErrorCode::INVALID_ARGUMENT, "Particle scene attachments are unavailable"};
-        auto sceneToLogical = aurora::RenderIdentityMatrix();
-        sceneToLogical.v[5] = -1.f;
-        shared::ParticleSpriteParams params;
-        params.viewProjection  = target->logicalToClip * sceneToLogical * stage.view.view.projection * stage.view.view.view;
-        const auto viewInverse = stage.view.view.view.Inverse();
-        params.cameraRight     = {viewInverse.v[0], viewInverse.v[1], viewInverse.v[2], 0.f};
-        params.cameraUp        = {viewInverse.v[4], viewInverse.v[5], viewInverse.v[6], 0.f};
-        params.cameraPosition  = {viewInverse.v[12], viewInverse.v[13], viewInverse.v[14], stage.view.view.projection.v[15] != 0.f ? 1.f : 0.f};
-        const auto fog         = stage.medium.value_or(aurora::SceneHeightFog{});
-        params.medium          = {fog.extinction, fog.baseHeight, 1.f / fog.scaleHeight, fog.maxDistance};
-        params.mediumColor     = {fog.color.x, fog.color.y, fog.color.z, 0.f};
-        const auto volume      = aurora::PackSceneMedium(fog);
-        std::copy(volume.begin(), volume.end(), params.volume);
-        aurora::FrameRasterPass pass;
-        pass.profileLabel = "particle.sprites";
-        pass.color        = stage.color;
-        pass.load         = aurora::LoadOp::LOAD;
-        pass.store        = aurora::StoreOp::STORE;
-        pass.depth        = aurora::RasterDepthAttachment{
+
+        aurora::FrameRasterPass colorPass;
+        colorPass.profileLabel = "particle.render";
+        colorPass.color        = stage.color;
+        colorPass.load         = aurora::LoadOp::LOAD;
+        colorPass.store        = aurora::StoreOp::STORE;
+        colorPass.depth        = aurora::RasterDepthAttachment{
             .image = stage.depth, .load = aurora::LoadOp::LOAD, .store = aurora::StoreOp::STORE, .clear = 1.f, .readOnly = true};
 
-        aurora::FrameRasterPass response;
-        response.color        = stage.temporalResponse;
-        response.load         = aurora::LoadOp::LOAD;
-        response.depth        = pass.depth;
-        response.profileLabel = "particle.tsaa.reactive";
-        ParticleRenderPayloadReader  reader(std::as_bytes(std::span{payload.bytes}));
-        ParticleRenderPayloadEmitter emitter;
-        while (reader.Next(emitter)) {
-            if (!emitter.count || emitter.texture >= payload.resources.size())
-                continue;
-            const auto image = context.ResolveImage(payload.resources[emitter.texture]);
-            if (!image)
-                continue;
-            auto uploaded = context.Upload(emitter.instances, aurora::BufferUsageFlagBit::VERTEX);
-            if (const auto *error = std::get_if<aurora::FrameError>(&uploaded))
-                return *error;
-            if (!spriteSampler) {
-                aurora::Sampler::Descriptor sampler;
-                sampler.addressModeU = sampler.addressModeV = sampler.addressModeW = aurora::WrapMode::CLAMP_TO_EDGE;
-                auto created                                                       = context.CreateSampler(sampler);
-                if (const auto *error = std::get_if<aurora::FrameError>(&created))
-                    return *error;
-                spriteSampler = std::get<aurora::SamplerPtr>(created);
+        aurora::FrameRasterPass reactivePass;
+        reactivePass.color        = stage.temporalResponse;
+        reactivePass.load         = aurora::LoadOp::LOAD;
+        reactivePass.depth        = colorPass.depth;
+        reactivePass.profileLabel = "particle.tsaa.reactive";
+
+        // Shared 4-byte dummy alive-index buffer for CPU emitters (useIndirection == false).
+        std::optional<aurora::RasterBufferRange> dummyIndexRange;
+        const auto                               ensureDummyIndex = [&]() -> std::variant<aurora::FrameError, aurora::RasterBufferRange> {
+            if (!dummyIndexRange) {
+                static constexpr uint32_t kZero = 0u;
+                const auto up = context.Upload(std::as_bytes(std::span{&kZero, 1}), aurora::BufferUsageFlagBit::STORAGE);
+                if (const auto *e = std::get_if<aurora::FrameError>(&up))
+                    return *e;
+                dummyIndexRange = std::get<aurora::RasterBufferRange>(up);
             }
-            aurora::RasterDraw draw;
-            draw.shader  = spriteShader;
-            draw.blend   = BlendFor(emitter.blend);
-            draw.command = {6, emitter.count, 0, 0};
-            draw.scissor = {{0, 0}, stage.extent};
-            draw.vertices.push_back(
-                {std::get<aurora::RasterBufferRange>(uploaded), sizeof(ParticleSpriteInstance), aurora::VertexInputRate::PER_INSTANCE});
-            draw.attributes.assign(attributes.begin(), attributes.end());
-            draw.depth = {true, false,
-                          stage.view.view.depthMode == aurora::RenderDepthMode::REVERSE ? aurora::CompareOp::GREATER_OR_EQUAL
-                                                                                        : aurora::CompareOp::LESS_OR_EQUAL};
-            aurora::PassResourceBindings bindings(shared::GetParticleSpritePassReflection());
-            params.mediumColor.w = emitter.blend == ParticleBlendMode::ALPHA ? 0.f : emitter.blend == ParticleBlendMode::PREMULTIPLIED ? 1.f : 2.f;
-            if (const auto bound = bindings.UniformData(shared::ParticleSpritePassBindings::gParticleSprite, params);
-                std::holds_alternative<aurora::FrameError>(bound))
-                return bound;
-            if (const auto bound = bindings.Image(shared::ParticleSpritePassBindings::gSpriteTexture, *image);
-                std::holds_alternative<aurora::FrameError>(bound))
-                return bound;
-            if (const auto bound = bindings.Image(shared::ParticleSpritePassBindings::gParticleTransmittance, stage.mediumLighting.transmittance);
-                std::holds_alternative<aurora::FrameError>(bound))
-                return bound;
-            if (const auto bound =
-                    bindings.Image(shared::ParticleSpritePassBindings::gParticleCloudOpticalDepth, stage.mediumLighting.cloudOpticalDepth);
-                std::holds_alternative<aurora::FrameError>(bound))
-                return bound;
-            if (const auto bound =
-                    bindings.Image(shared::ParticleSpritePassBindings::gParticleMultipleScattering, stage.mediumLighting.atmosphereIncident);
-                std::holds_alternative<aurora::FrameError>(bound))
-                return bound;
-            if (const auto bound = bindings.Image(shared::ParticleSpritePassBindings::gParticleCloudScattering, stage.mediumLighting.cloudScattering);
-                std::holds_alternative<aurora::FrameError>(bound))
-                return bound;
-            if (const auto bound = bindings.Sampler(shared::ParticleSpritePassBindings::gSpriteSampler, spriteSampler);
-                std::holds_alternative<aurora::FrameError>(bound))
-                return bound;
-            const aurora::PassResourceBindings *groups[] = {&bindings};
-            if (const auto applied = aurora::PassResourceBindings::Apply(context, draw, groups); std::holds_alternative<aurora::FrameError>(applied))
-                return applied;
-            if (stage.temporalResponse.graph) {
-                auto reactive   = draw;
-                reactive.shader = reactiveShader;
-                // Binary responses use saturating UNORM addition, equivalent to max.
-                reactive.blend.blendEn      = true;
-                reactive.blend.colorBlendOp = reactive.blend.alphaBlendOp = aurora::BlendOp::ADD;
-                reactive.blend.srcColor = reactive.blend.dstColor = reactive.blend.srcAlpha = reactive.blend.dstAlpha = aurora::BlendFactor::ONE;
-                if (const auto bound = aurora::PassResourceBindings::Apply(context, reactive, groups);
-                    std::holds_alternative<aurora::FrameError>(bound))
-                    return bound;
-                response.draws.push_back(std::move(reactive));
+            return *dummyIndexRange;
+        };
+
+        const auto dispatchRenderers = [&](const ParticleRenderDataBinding &binding, const std::vector<ParticleDecodedRenderer> &renderers)
+            -> aurora::FrameOperationResult {
+            for (const auto &r : renderers) {
+                const size_t idx = static_cast<size_t>(r.type);
+                if (idx >= backends.size() || !backends[idx])
+                    continue;
+                if (const auto res = backends[idx]->EncodeDraw(context, stage, payload, binding, r, colorPass, reactivePass);
+                    std::holds_alternative<aurora::FrameError>(res))
+                    return res;
             }
-            pass.draws.push_back(std::move(draw));
-        }
-        if (pass.draws.empty())
             return aurora::FrameOperationComplete{};
-        auto rendered = context.Raster(std::move(pass));
-        if (std::holds_alternative<aurora::FrameError>(rendered))
+        };
+
+        ParticleRenderPayloadReader reader(std::as_bytes(std::span{payload.bytes}));
+
+        // 1. CPU-simulated emitters: upload dense ParticleState[] SSBO directly into unified ParticleRenderDataBinding.
+        std::vector<ParticleState> cpuStateCopy;
+        DecodedCpuEmitterRecord    cpuRec;
+        while (reader.NextCpu(cpuRec)) {
+            if (cpuRec.stateCount == 0u || cpuRec.renderers.empty())
+                continue;
+            const auto uploadedStates = context.Upload(cpuRec.stateBytes, aurora::BufferUsageFlagBit::STORAGE);
+            if (const auto *e = std::get_if<aurora::FrameError>(&uploadedStates))
+                return *e;
+            const auto dummyIdx = ensureDummyIndex();
+            if (const auto *e = std::get_if<aurora::FrameError>(&dummyIdx))
+                return *e;
+
+            const bool needsCpuStates = std::any_of(cpuRec.renderers.begin(), cpuRec.renderers.end(),
+                                                    [](const auto &r) { return r.type == ParticleRendererType::RIBBON; });
+            cpuStateCopy.clear();
+            if (needsCpuStates) {
+                cpuStateCopy.resize(cpuRec.stateCount);
+                std::memcpy(cpuStateCopy.data(), cpuRec.stateBytes.data(), static_cast<size_t>(cpuRec.stateCount) * sizeof(ParticleState));
+            }
+
+            ParticleRenderDataBinding binding;
+            binding.instanceId       = cpuRec.instanceId;
+            binding.worldRevision    = reader.WorldRevision();
+            binding.elapsedTime      = cpuRec.elapsedTime;
+            binding.stateBuffer      = std::get<aurora::RasterBufferRange>(uploadedStates);
+            binding.aliveIndexBuffer = std::get<aurora::RasterBufferRange>(dummyIdx);
+            binding.cpuStates        = cpuStateCopy;
+            binding.useIndirection   = false;
+            binding.directCount      = cpuRec.stateCount;
+            binding.emitterToWorld   = cpuRec.emitterToWorld;
+            binding.simSpace         = cpuRec.simSpace;
+            binding.subUvColumns     = cpuRec.subUvColumns;
+            binding.subUvRows        = cpuRec.subUvRows;
+
+            if (const auto res = dispatchRenderers(binding, cpuRec.renderers); std::holds_alternative<aurora::FrameError>(res))
+                return res;
+        }
+
+        // 2. GPU-simulated emitters: run wave-batched Global GPU Pool Compute passes and bind sub-ranges into unified renderer backends.
+        std::vector<DecodedGpuEmitterRecord> gpuRecords;
+        DecodedGpuEmitterRecord              gpuRec;
+        while (reader.NextGpu(gpuRec)) {
+            if (gpuRec.renderers.empty() && gpuRec.frameHeader.eventTriggerMask == 0u)
+                continue;
+            gpuRecords.push_back(std::move(gpuRec));
+        }
+        if (gpuSimulator && !gpuRecords.empty()) {
+            std::vector<ParticleRenderDataBinding> gpuBindings;
+            if (const auto simRes = gpuSimulator->SimulateAndBindBatch(context, gpuRecords, gpuBindings);
+                std::holds_alternative<aurora::FrameError>(simRes))
+                return simRes;
+            for (size_t i = 0u; i < gpuRecords.size() && i < gpuBindings.size(); ++i) {
+                if (!gpuRecords[i].renderers.empty()) {
+                    if (const auto res = dispatchRenderers(gpuBindings[i], gpuRecords[i].renderers);
+                        std::holds_alternative<aurora::FrameError>(res))
+                        return res;
+                }
+            }
+        }
+
+        if (colorPass.draws.empty())
+            return aurora::FrameOperationComplete{};
+        if (const auto rendered = context.Raster(std::move(colorPass)); std::holds_alternative<aurora::FrameError>(rendered))
             return rendered;
-        return stage.temporalResponse.graph ? context.Raster(std::move(response)) : aurora::FrameOperationResult{aurora::FrameOperationComplete{}};
+        return stage.temporalResponse.graph ? context.Raster(std::move(reactivePass))
+                                            : aurora::FrameOperationResult{aurora::FrameOperationComplete{}};
     }
+
     void ParticleRenderFeature::OnRetired()
     {
-        spriteShader   = nullptr;
-        reactiveShader = nullptr;
-        spriteSampler  = nullptr;
-        shaderBackend  = aurora::API::DEFAULT;
-        shaderEpoch    = 0;
-        attributes     = {};
+        for (auto &backend : backends) {
+            if (backend)
+                backend->OnRetired();
+        }
+        if (gpuSimulator)
+            gpuSimulator->OnRetired();
     }
+
 } // namespace sky::particle

@@ -10,9 +10,6 @@
 #include <framework/world/WorldSubSystemRegistry.h>
 #include <gtest/gtest.h>
 #include <weather/IWeatherSession.h>
-#if WEATHER_TEST_PARTICLE
-    #include <particle/ParticleInputs.h>
-#endif
 
 using namespace sky;
 using namespace sky::weather;
@@ -34,11 +31,6 @@ TEST(WeatherModules, ProcessMetadataSurvivesManagerReplacementAndLiveSessionShut
         ASSERT_TRUE(manager.RegisterModule({"Aurora.Metadata", {"Animation.GraphAssets"}}));
         ASSERT_TRUE(manager.RegisterModule({"Aurora.Render", {"Aurora.Metadata"}}));
         ASSERT_TRUE(manager.RegisterModule({"Weather.Render", {"Weather.Metadata", "Aurora.Render"}}));
-#if WEATHER_TEST_PARTICLE
-        ASSERT_TRUE(manager.RegisterModule({"Particle.Assets", {}}));
-        ASSERT_TRUE(manager.RegisterModule({"Particle.World", {"Particle.Assets"}}));
-        ASSERT_TRUE(manager.RegisterModule({"Weather.Particle", {"Weather.Metadata", "Weather.World", "Particle.World"}}));
-#endif
         ASSERT_TRUE(manager.TopoSort());
         StartArguments arguments;
         arguments.args = {"Weather.ModuleTest", "--aurora-provider-only"};
@@ -46,11 +38,6 @@ TEST(WeatherModules, ProcessMetadataSurvivesManagerReplacementAndLiveSessionShut
         ASSERT_TRUE(manager.IsModuleInitialized("Weather.World"));
         ASSERT_TRUE(manager.IsModuleInitialized("Weather.Render"));
         EXPECT_NE(Interface<aurora::ISceneLightInputProvider>::Get()->GetApi(), nullptr);
-#if WEATHER_TEST_PARTICLE
-        EXPECT_EQ(ModuleManager::GetBuildOption("SKY_BUILD_WEATHER_PARTICLE"), std::optional<bool>(true));
-        ASSERT_TRUE(manager.IsModuleInitialized("Weather.Particle"));
-        EXPECT_NE(Interface<particle::IParticleInputProvider>::Get()->GetApi(), nullptr);
-#endif
         EXPECT_FALSE(aurora::SceneRenderExtensionSourceRegistry::Get()->Empty());
         ASSERT_TRUE(manager.StartModules());
         ASSERT_TRUE(WorldSubSystemRegistry::Get().IsRegistered(Name("Weather")));
@@ -74,9 +61,6 @@ TEST(WeatherModules, ProcessMetadataSurvivesManagerReplacementAndLiveSessionShut
         EXPECT_TRUE(aurora::SceneRenderExtensionSourceRegistry::Get()->Empty());
         EXPECT_EQ(Interface<aurora::ISceneLightInputProvider>::Get()->GetApi(), nullptr);
         EXPECT_FALSE(Interface<IWeatherWorldProvider>::Get()->GetApi());
-#if WEATHER_TEST_PARTICLE
-        EXPECT_FALSE(Interface<particle::IParticleInputProvider>::Get()->GetApi());
-#endif
         EXPECT_TRUE(session->AcquireSnapshot()->stopped);
         EXPECT_TRUE(std::holds_alternative<WeatherError>(session->Enqueue({WeatherCommandType::PAUSE})));
         world.Reset(nullptr);

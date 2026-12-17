@@ -8,6 +8,8 @@
 #include <particle/assets/ParticleEffectAsset.h>
 #include <particle/editor/ParticleEditor.h>
 
+#include <memory>
+
 #if defined(SKY_PARTICLE_EDITOR_HAS_MCP)
     #include <mcp/McpRegistry.h>
     #include <particle/editor/ParticleMcpProvider.h>
@@ -18,7 +20,6 @@ namespace sky::particle::editor {
     public:
         void RegisterMeta() override
         {
-            RegisterParticleAuthoringTypes(SerializationContext::Get());
             RegisterParticleAssetViews(SerializationContext::Get());
         }
         bool Init(const StartArguments &) override

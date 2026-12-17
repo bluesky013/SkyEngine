@@ -1,10 +1,9 @@
 #pragma once
 
-#include <core/math/Color.h>
-#include <core/math/Vector3.h>
+#include <core/math/Matrix4.h>
 #include <core/util/Uuid.h>
-#include <particle/ParticleEffect.h>
-#include <particle/ParticleInputs.h>
+#include <particle/ParticleGpuContract.h>
+#include <particle/ParticleState.h>
 
 #include <cstdint>
 #include <memory>
@@ -12,33 +11,25 @@
 
 namespace sky::particle {
 
-    // World-space billboard instance; renderers own any GPU translation.
-    struct ParticleRenderInstance {
-        Vector3 position{};
-        float   size     = 1.f;
-        float   rotation = 0.f;
-        Vector3 stretch{};
-        Color   color{1.f, 1.f, 1.f, 1.f};
-        float   subU      = 0.f;
-        float   subV      = 0.f;
-        float   subWidth  = 1.f;
-        float   subHeight = 1.f;
-    };
-
-    struct ParticleRenderEmitter {
-        uint64_t                            programHash = 0;
-        Uuid                                view;
-        std::optional<ParticleInputStamp>   inputSource;
-        Uuid                                texture;
-        ParticleRendererType                type  = ParticleRendererType::SPRITE;
-        ParticleBlendMode                   blend = ParticleBlendMode::ALPHA;
-        std::vector<ParticleRenderInstance> instances;
+    // Pure simulation output for a CPU-simulated emitter (zero sprite/mesh/ribbon math).
+    struct CpuParticleSimFrame {
+        Uuid                          instanceId;
+        uint64_t                      programHash    = 0u;
+        Uuid                          view;
+        Matrix4                       emitterToWorld = Matrix4::Identity();
+        ParticleSimSpace              simSpace       = ParticleSimSpace::WORLD;
+        uint32_t                      subUvColumns   = 1u;
+        uint32_t                      subUvRows      = 1u;
+        float                         elapsedTime    = 0.f;
+        std::vector<ParticleState>    states;    // Dense alive particles (96B each).
+        std::vector<CompiledRenderer> renderers; // Renderer backends consume states via unified SSBO.
     };
 
     struct ParticleRenderFrame {
-        Uuid                               world;
-        uint64_t                           revision = 0;
-        std::vector<ParticleRenderEmitter> emitters;
+        Uuid                             world;
+        uint64_t                         revision = 0u;
+        std::vector<CpuParticleSimFrame> cpuFrames;
+        std::vector<GpuParticleSimFrame> gpuFrames;
     };
 
     class IParticleRenderSink {

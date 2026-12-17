@@ -4,6 +4,8 @@
 #include <particle/world/ParticleComponent.h>
 #include <particle/world/ParticleSystem.h>
 
+#include <memory>
+
 namespace sky::particle {
     class ParticleWorldModule final : public IModule {
     public:

@@ -27,7 +27,6 @@ class RuntimeResourceStagingTest(unittest.TestCase):
                 'Weather.Metadata': ('SKY_BUILD_WEATHER', set()),
                 'Weather.World': ('SKY_BUILD_WEATHER', {'Weather.Metadata'}),
                 'Weather.Render': ('SKY_BUILD_WEATHER', {'Weather.Metadata', 'Aurora.Render'}),
-                'Weather.Particle': ('SKY_BUILD_WEATHER_PARTICLE', {'Weather.Metadata', 'Weather.World', 'Particle.World'}),
             }
             for development in (True, False):
                 with self.subTest(development=development):

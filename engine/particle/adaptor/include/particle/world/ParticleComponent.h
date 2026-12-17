@@ -1,24 +1,27 @@
 #pragma once
 
 #include <core/math/Vector3.h>
+#include <core/name/Name.h>
 #include <core/util/Uuid.h>
 #include <framework/world/Component.h>
+#include <particle/ParticleTypes.h>
+
+#include <string_view>
+#include <vector>
 
 namespace sky::particle {
 
     inline constexpr std::string_view kParticleComponentName = "ParticleComponent";
 
     struct ParticleComponentData {
-        Uuid     effect;
-        bool     autoplay       = true;
-        bool     loop           = true;
-        bool     visible        = true;
-        float    rateScale      = 1.f;
-        uint32_t budget         = 0;
-        bool     externalInputs = false;
-        bool     cameraRelative = false;
-        Vector3  cameraOffset{0, 10, 0};
-        Vector3  spawnHalfExtent{10, 5, 10};
+        Uuid                                effect;
+        bool                                autoplay       = true;
+        bool                                visible        = true;
+        float                               rateScale      = 1.f;
+        uint32_t                            budget         = 0u;
+        bool                                cameraRelative = false;
+        Vector3                             cameraOffset{0.f, 10.f, 0.f};
+        std::vector<ParticleUserParamValue> userParamOverrides;
 
         bool operator==(const ParticleComponentData &) const = default;
     };
@@ -53,14 +56,6 @@ namespace sky::particle {
         {
             return data.autoplay;
         }
-        void SetLoop(bool value)
-        {
-            data.loop = value;
-        }
-        bool GetLoop() const
-        {
-            return data.loop;
-        }
         void SetVisible(bool value)
         {
             data.visible = value;
@@ -89,14 +84,6 @@ namespace sky::particle {
         {
             return attachment;
         }
-        void SetExternalInputs(bool value)
-        {
-            data.externalInputs = value;
-        }
-        bool GetExternalInputs() const
-        {
-            return data.externalInputs;
-        }
         void SetCameraRelative(bool value)
         {
             data.cameraRelative = value;
@@ -113,13 +100,13 @@ namespace sky::particle {
         {
             return data.cameraOffset;
         }
-        void SetSpawnHalfExtent(const Vector3 &value)
+        void SetUserParamOverrides(std::vector<ParticleUserParamValue> value)
         {
-            data.spawnHalfExtent = value;
+            data.userParamOverrides = std::move(value);
         }
-        const Vector3 &GetSpawnHalfExtent() const
+        const std::vector<ParticleUserParamValue> &GetUserParamOverrides() const
         {
-            return data.spawnHalfExtent;
+            return data.userParamOverrides;
         }
 
     private:

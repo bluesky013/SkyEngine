@@ -33,6 +33,9 @@ if (SKY_BUILD_TEST)
             ${CMAKE_CURRENT_SOURCE_DIR}/../../../aurora/rhi/test
         LIBS
             Particle.Render.Static
+            Aurora.ShaderCompiler.Static
             3rdParty::googletest
     )
+    target_compile_definitions(Particle.RenderTest PRIVATE
+        PARTICLE_TEST_BUNDLE="$<TARGET_FILE_DIR:Particle.RenderTest>")
 endif ()

@@ -17,6 +17,9 @@ sky_add_library(TARGET Particle.Editor.Static STATIC
         EditorWidgets
 )
 set_target_properties(Particle.Editor.Static PROPERTIES POSITION_INDEPENDENT_CODE ON)
+if (MSVC)
+    target_compile_options(Particle.Editor.Static PRIVATE /bigobj)
+endif ()
 
 set(PARTICLE_EDITOR_EXTRA_LIBS)
 set(PARTICLE_EDITOR_EXTRA_DEFS)
@@ -40,6 +43,9 @@ if (SKY_DEVELOP AND TARGET Mcp)
             3rdParty::stb
     )
     set_target_properties(Particle.Editor.Mcp.Static PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    if (MSVC)
+        target_compile_options(Particle.Editor.Mcp.Static PRIVATE /bigobj)
+    endif ()
     list(APPEND PARTICLE_EDITOR_EXTRA_LIBS Particle.Editor.Mcp.Static)
     list(APPEND PARTICLE_EDITOR_EXTRA_DEFS SKY_PARTICLE_EDITOR_HAS_MCP=1)
 endif ()

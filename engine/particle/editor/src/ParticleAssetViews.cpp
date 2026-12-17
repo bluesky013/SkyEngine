@@ -10,7 +10,6 @@ namespace sky::particle::editor {
     namespace {
         struct ParticleEffectView {
             uint32_t emitterCount  = 0;
-            uint32_t programCount  = 0;
             uint32_t totalCapacity = 0;
             uint64_t sourceHash    = 0;
         };
@@ -26,10 +25,9 @@ namespace sky::particle::editor {
                 if (!asset->IsLoaded() || !asset->Data().IsLoadValid())
                     return {};
                 ParticleEffectView view;
-                view.programCount = static_cast<uint32_t>(asset->Data().programs.size());
-                view.emitterCount = view.programCount;
+                view.emitterCount = static_cast<uint32_t>(asset->Data().system.emitters.size());
                 view.sourceHash   = asset->Data().sourceHash;
-                for (const auto &program : asset->Data().programs)
+                for (const auto &program : asset->Data().system.emitters)
                     view.totalCapacity += program.capacity;
                 sky::Any any(view);
                 auto     node = sky::GetTypeNode(any);
@@ -45,8 +43,6 @@ namespace sky::particle::editor {
         constexpr uint32_t readOnly = static_cast<uint32_t>(CommonPropertyKey::READONLY);
         context->Register<ParticleEffectView>("ParticleEffectView")
             .Member<&ParticleEffectView::emitterCount>("emitterCount")
-            .Property(readOnly, Any(true))
-            .Member<&ParticleEffectView::programCount>("programCount")
             .Property(readOnly, Any(true))
             .Member<&ParticleEffectView::totalCapacity>("totalCapacity")
             .Property(readOnly, Any(true))

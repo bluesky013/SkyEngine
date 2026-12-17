@@ -1,5 +1,5 @@
 // Generated from particle/ParticleSpritePass.h; do not edit.
-// Inputs: 76971436b383f15d24cc5e8087ca402e517781a3dbb72e861175b192813a426b; exporter: ee42e0a2c193b06c9b0503fea4a45b1fe22818f0143090d748b907c5ae7d1a91
+// Inputs: c0cdfe6669045e1f91b372afa76ce5e734c076201595aedc70182eab42c10c4e; exporter: ee42e0a2c193b06c9b0503fea4a45b1fe22818f0143090d748b907c5ae7d1a91
 #pragma once
 
 #ifndef AURORA_DECLARATION_ATTRIBUTES
@@ -14,11 +14,18 @@ struct AuroraFieldAttribute { string path; };
 struct ParticleSpriteParams
 {
     [AuroraField("viewProjection")] column_major float4x4 viewProjection;
+    [AuroraField("emitterToWorld")] column_major float4x4 emitterToWorld;
     [AuroraField("cameraRight")] float4 cameraRight;
     [AuroraField("cameraUp")] float4 cameraUp;
     [AuroraField("cameraPosition")] float4 cameraPosition;
     [AuroraField("medium")] float4 medium;
     [AuroraField("mediumColor")] float4 mediumColor;
+    [AuroraField("spriteParams0")] float4 spriteParams0;
+    [AuroraField("spriteParams1")] float4 spriteParams1;
+    [AuroraField("subUvParams")] float4 subUvParams;
+    [AuroraField("facingAxis")] float4 facingAxis;
+    [AuroraField("softParams")] float4 softParams;
+    [AuroraField("projParams")] float4 projParams;
     [AuroraField("volume")] float4 volume[SCENE_MEDIUM_VECTOR_COUNT];
 };
 [AuroraResource(1, 0, "particle/ParticleSpritePass.h")]
@@ -67,5 +74,33 @@ struct ParticleSpriteParams
 [[vk::binding(6, 1)]] Texture2D<float4> gParticleCloudScattering
 #if !AURORA_TARGET_MSL
     : register(t6, space1)
+#endif
+;
+
+[AuroraResource(1, 7, "particle/ParticleSpritePass.h")]
+[[vk::binding(7, 1)]] StructuredBuffer<float4> gParticleStates
+#if !AURORA_TARGET_MSL
+    : register(t7, space1)
+#endif
+;
+
+[AuroraResource(1, 8, "particle/ParticleSpritePass.h")]
+[[vk::binding(8, 1)]] StructuredBuffer<uint> gAliveIndices
+#if !AURORA_TARGET_MSL
+    : register(t8, space1)
+#endif
+;
+
+[AuroraResource(1, 9, "particle/ParticleSpritePass.h")]
+[[vk::binding(9, 1)]] Texture2D<float> gSceneDepth
+#if !AURORA_TARGET_MSL
+    : register(t9, space1)
+#endif
+;
+
+[AuroraResource(1, 10, "particle/ParticleSpritePass.h")]
+[[vk::binding(10, 1)]] SamplerState gDepthSampler
+#if !AURORA_TARGET_MSL
+    : register(s10, space1)
 #endif
 ;

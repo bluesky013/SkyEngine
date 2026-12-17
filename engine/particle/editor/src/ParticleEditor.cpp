@@ -13,15 +13,20 @@
 #include <framework/world/ComponentFactory.h>
 #include <framework/world/World.h>
 #include <framework/world/WorldSubSystemRegistry.h>
-#include <particle/ParticleSolver.h>
-#include <particle/ParticleSchema.h>
-#include <particle/assets/ParticleEffectSource.h>
+#include <particle/ParticleKernels.h>
+#include <particle/ParticlePool.h>
 #include <particle/assets/ParticleEffectAsset.h>
 #include <particle/assets/ParticlePreviewEffectRegistry.h>
+#include <particle/assets/ParticleReflectJson.h>
+#include <particle/assets/ParticleReflection.h>
 #include <ui/text/UITextSystem.h>
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <functional>
+#include <memory>
+#include <string_view>
 
 namespace sky::particle::editor {
     namespace {
@@ -32,6 +37,64 @@ namespace sky::particle::editor {
             const auto channel = [](float value) { return uint32_t(std::clamp(value, 0.f, 1.f) * 255.f + .5f); };
             return sky::editor::uidraw::RGB(channel(color.r), channel(color.g), channel(color.b), channel(color.a));
         }
+
+        std::vector<ParticleStageOpNode> *GetStageOpVector(ParticleEmitterDesc &emitter, ParticleStage stage) noexcept
+        {
+            switch (stage) {
+            case ParticleStage::EMITTER_INIT:   return &emitter.emitterInit;
+            case ParticleStage::EMITTER_UPDATE: return &emitter.emitterUpdate;
+            case ParticleStage::PARTICLE_SPAWN: return &emitter.particleSpawn;
+            case ParticleStage::SOLVER_UPDATE:  return &emitter.solverUpdate;
+            default:                            return nullptr;
+            }
+        }
+
+        const std::vector<ParticleStageOpNode> *GetStageOpVector(const ParticleEmitterDesc &emitter, ParticleStage stage) noexcept
+        {
+            switch (stage) {
+            case ParticleStage::EMITTER_INIT:   return &emitter.emitterInit;
+            case ParticleStage::EMITTER_UPDATE: return &emitter.emitterUpdate;
+            case ParticleStage::PARTICLE_SPAWN: return &emitter.particleSpawn;
+            case ParticleStage::SOLVER_UPDATE:  return &emitter.solverUpdate;
+            default:                            return nullptr;
+            }
+        }
+
+        std::string StageDisplayName(ParticleStage stage)
+        {
+            switch (stage) {
+            case ParticleStage::EMITTER_INIT:   return "Emitter Init";
+            case ParticleStage::EMITTER_UPDATE: return "Emitter Update";
+            case ParticleStage::PARTICLE_SPAWN: return "Particle Spawn";
+            case ParticleStage::SOLVER_UPDATE:  return "Solver Update";
+            case ParticleStage::RENDER:         return "Renderers";
+            default:                            return "Stage";
+            }
+        }
+
+        std::string OpNodeLabel(const ParticleStageOpNode &node)
+        {
+            const auto *entry = ParticleOpCatalog::Get()->FindOpByCode(GetOpCode(node.payload));
+            const auto *tNode = entry ? GetTypeNode(entry->typeId) : nullptr;
+            std::string label = tNode && tNode->info ? std::string(tNode->info->name) : std::string("Op");
+            if (!node.name.GetStr().empty())
+                label = std::string(node.name.GetStr()) + " (" + label + ")";
+            if (!node.enabled)
+                label = "[OFF] " + label;
+            return label;
+        }
+
+        std::string RendererNodeLabel(const ParticleRendererNode &node)
+        {
+            const auto *entry = ParticleOpCatalog::Get()->FindRendererByType(GetRendererType(node.payload));
+            const auto *tNode = entry ? GetTypeNode(entry->typeId) : nullptr;
+            std::string label = tNode && tNode->info ? std::string(tNode->info->name) : std::string("Renderer");
+            if (!node.name.GetStr().empty())
+                label = std::string(node.name.GetStr()) + " (" + label + ")";
+            if (!node.enabled)
+                label = "[OFF] " + label;
+            return label;
+        }
     } // namespace
 
     ParticleSourceStorage ParticleEffectStorage(const Uuid &asset)
@@ -41,7 +104,7 @@ namespace sky::particle::editor {
 
     class ParticleDocument::Edit final : public sky::editor::UndoCommand {
     public:
-        Edit(ParticleDocument &document, std::string label, ParticleEffectDesc next)
+        Edit(ParticleDocument &document, std::string label, ParticleSystemDesc next)
             : UndoCommand(std::move(label)), document(document), before(document.Effect()), after(std::move(next))
         {
         }
@@ -55,8 +118,8 @@ namespace sky::particle::editor {
         }
 
     private:
-        ParticleDocument  &document;
-        ParticleEffectDesc before, after;
+        ParticleDocument   &document;
+        ParticleSystemDesc  before, after;
     };
 
     ParticleDocument::ParticleDocument(Uuid inAsset, ParticleSourceStorage inStorage)
@@ -78,18 +141,18 @@ namespace sky::particle::editor {
             lastError = status.message;
             return false;
         }
-        ParticleEffectDesc next;
-        if (!ParseParticleSource(text, next, error)) {
+        ParticleSystemDesc next;
+        if (!ParseParticleSystemJson(text, next, error)) {
             lastError = error;
             return false;
         }
-        auto nextCompiled = CompileParticleEffect(next);
+        auto nextCompiled = CompileParticleSystem(next);
         if (!nextCompiled.succeeded) {
             lastError = nextCompiled.diagnostics.empty() ? "Particle compilation failed" : nextCompiled.diagnostics.front().message;
             return false;
         }
-        if (!WriteParticleSource(next, text)) {
-            lastError = "Particle source cannot be serialized";
+        if (!WriteParticleSystemJson(next, text, error)) {
+            lastError = error.empty() ? "Particle source cannot be serialized" : error;
             return false;
         }
         effect   = std::move(next);
@@ -100,17 +163,16 @@ namespace sky::particle::editor {
     }
     bool ParticleDocument::Save()
     {
-        if (!state.BeginSave(lastError)) {
+        if (!state.BeginSave(lastError))
             return false;
-        }
-        compiled = CompileParticleEffect(effect);
+        compiled = CompileParticleSystem(effect);
         if (!compiled.succeeded) {
             lastError = compiled.diagnostics.empty() ? "Particle compilation failed" : compiled.diagnostics.front().message;
             return false;
         }
-        std::string text;
-        if (!WriteParticleSource(effect, text)) {
-            lastError = "Particle source cannot be serialized";
+        std::string text, serErr;
+        if (!WriteParticleSystemJson(effect, text, serErr)) {
+            lastError = serErr.empty() ? "Particle source cannot be serialized" : serErr;
             return false;
         }
         const auto status = storage.write ? storage.write(text) : FileOperationStatus{FileOperationError::Unsupported, "Particle writer unavailable"};
@@ -142,11 +204,11 @@ namespace sky::particle::editor {
     {
         return state.IsLoaded();
     }
-    const ParticleEffectDesc &ParticleDocument::Effect() const
+    const ParticleSystemDesc &ParticleDocument::Effect() const
     {
         return effect;
     }
-    ParticleEffectDesc &ParticleDocument::Effect()
+    ParticleSystemDesc &ParticleDocument::Effect()
     {
         return effect;
     }
@@ -172,37 +234,37 @@ namespace sky::particle::editor {
     }
     void ParticleDocument::MarkEdited()
     {
-        compiled = CompileParticleEffect(effect);
+        compiled = CompileParticleSystem(effect);
         if (!compiled.succeeded)
             lastError = compiled.diagnostics.empty() ? "Particle compilation failed" : compiled.diagnostics.front().message;
         else
             lastError.clear();
-        std::string encoded;
-        const bool  valid = WriteParticleSource(effect, encoded);
+        std::string encoded, serErr;
+        const bool  valid = WriteParticleSystemJson(effect, encoded, serErr);
         state.Changed(*this, encoded, valid);
     }
-    void ParticleDocument::SetEffect(const ParticleEffectDesc &next)
+    void ParticleDocument::SetEffect(const ParticleSystemDesc &next)
     {
         effect = next;
         MarkEdited();
     }
-    sky::editor::UndoCommandPtr ParticleDocument::MakeEdit(std::string label, ParticleEffectDesc next)
+    sky::editor::UndoCommandPtr ParticleDocument::MakeEdit(std::string label, ParticleSystemDesc next)
     {
-        std::string current, encoded;
-        if (WriteParticleSource(effect, current) && WriteParticleSource(next, encoded) && current == encoded) {
+        std::string current, encoded, errA, errB;
+        if (WriteParticleSystemJson(effect, current, errA) && WriteParticleSystemJson(next, encoded, errB) && current == encoded) {
             lastError.clear();
             return {};
         }
         return std::make_unique<Edit>(*this, std::move(label), std::move(next));
     }
-    bool ParticleDocument::Apply(std::string label, ParticleEffectDesc next)
+    bool ParticleDocument::Apply(std::string label, ParticleSystemDesc next)
     {
         auto command = MakeEdit(std::move(label), std::move(next));
         return command ? commands.Execute(std::move(command)) : lastError.empty();
     }
-    void ParticleDocument::ReplaceEffect(ParticleEffectDesc next)
+    void ParticleDocument::ReplaceEffect(ParticleSystemDesc next)
     {
-        Apply("Edit Particle effect", std::move(next));
+        Apply("Edit Particle system", std::move(next));
     }
 
     class ParticlePreviewSession {
@@ -212,12 +274,12 @@ namespace sky::particle::editor {
 
         explicit ParticlePreviewSession(ParticleDocument &document);
         ~ParticlePreviewSession();
-        void                         Tick(float delta);
-        void                         Resize(uint32_t width, uint32_t height);
-        void                         Paint(sky::ui::UIPaintContext &context, const sky::ui::UIRect &rect, sky::ui::UITextSystem *text) const;
-        sky::ui::UIEventResult       Pointer(const sky::ui::UIPointerEvent &event, const sky::ui::UIRect &rect);
-        bool                         WantsPointerCapture() const;
-        const std::string           &Diagnostic() const;
+        void                   Tick(float delta);
+        void                   Resize(uint32_t width, uint32_t height);
+        void                   Paint(sky::ui::UIPaintContext &context, const sky::ui::UIRect &rect, sky::ui::UITextSystem *text) const;
+        sky::ui::UIEventResult Pointer(const sky::ui::UIPointerEvent &event, const sky::ui::UIRect &rect);
+        bool                   WantsPointerCapture() const;
+        const std::string     &Diagnostic() const;
 
     private:
         void SyncEffect();
@@ -225,36 +287,68 @@ namespace sky::particle::editor {
         ParticleDocument              &document;
         std::unique_ptr<Preview>       preview;
         std::unique_ptr<RenderPreview> render;
-        uint64_t                       revision     = 0;
+        uint64_t                       revision     = 0u;
         float                          lastPointerX = 0.f, lastPointerY = 0.f;
         bool                           orbiting     = false;
     };
 
     class ParticlePreviewSession::Preview {
     public:
+        struct SimEmitter {
+            CompiledEmitterProgram program;
+            EmitterRuntimeState    state;
+            CpuParticlePool        pool;
+            bool                   active = true;
+        };
+
         void Reset(const ParticleCompileResult &compiled)
         {
-            solvers.clear();
+            emitters.clear();
+            defaultParams.clear();
             if (!compiled.succeeded)
                 return;
-            for (const auto &program : compiled.programs) {
-                ParticleSolver solver;
-                if (solver.Init(program))
-                    solvers.push_back(std::move(solver));
+            for (const auto &def : compiled.system.userParameters)
+                defaultParams.push_back(
+                    ParticleUserParamValue{def.name, def.type, def.floatDefault, def.vec3Default, def.colorDefault, def.boolDefault});
+            uint32_t seed = 1337u;
+            for (const auto &prog : compiled.system.emitters) {
+                SimEmitter em;
+                em.program = prog;
+                em.active  = prog.enabled;
+                ParticleKernels::ExecuteEmitterInit(em.program, seed++, em.state);
+                em.pool.Init(em.program.capacity);
+                if (em.active && em.program.control.warmupSeconds > 0.f) {
+                    EmitterFrameInput warmIn;
+                    warmIn.resolvedUserParams = defaultParams;
+                    ParticleKernels::ExecuteCpuWarmup(em.program, warmIn, em.state, em.pool);
+                }
+                emitters.push_back(std::move(em));
             }
         }
         void Tick(float delta)
         {
             const auto start = std::chrono::steady_clock::now();
-            for (auto &solver : solvers)
-                solver.Step(std::max(0.f, delta));
+            const float dt   = std::max(0.f, delta);
+            for (auto &em : emitters) {
+                if (!em.active)
+                    continue;
+                EmitterFrameInput in;
+                in.deltaSeconds       = dt;
+                in.resolvedUserParams = defaultParams;
+                EmitterStepOutput out;
+                ParticleKernels::ExecuteEmitterUpdate(em.program, in, em.pool.aliveCount, em.state, out);
+                if (out.shouldSimulate) {
+                    ParticleKernels::ExecuteParticleSpawn(em.program, out.header, out.dynamicArena, em.pool);
+                    ParticleKernels::ExecuteSolverUpdate(em.program, out.header, out.dynamicArena, em.pool);
+                }
+            }
             simMilliseconds = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - start).count();
         }
         uint32_t Alive() const
         {
-            uint32_t count = 0;
-            for (const auto &solver : solvers)
-                count += solver.GetStorage().aliveCount;
+            uint32_t count = 0u;
+            for (const auto &em : emitters)
+                count += em.pool.aliveCount;
             return count;
         }
         float SimMilliseconds() const
@@ -267,19 +361,21 @@ namespace sky::particle::editor {
             context.AddRect(rect, sky::editor::uidraw::color::Field);
             const sky::ui::UIPoint center{(rect.left + rect.right) * .5f, (rect.top + rect.bottom) * .5f};
             const float            scale = std::min(rect.Width(), rect.Height()) / 24.f;
-            for (const auto &solver : solvers) {
-                const auto &storage = solver.GetStorage();
-                for (const auto slot : storage.alive) {
-                    const auto size = std::max(theme.metrics.controlPad * .5f, storage.sizes[slot] * scale);
-                    const auto x    = center.x + storage.positions[slot].x * scale;
-                    const auto y    = center.y - storage.positions[slot].y * scale;
+            for (const auto &em : emitters) {
+                if (!em.active)
+                    continue;
+                for (const uint32_t slot : em.pool.alive) {
+                    const float size = std::max(theme.metrics.controlPad * .5f, em.pool.sizes[slot] * scale);
+                    const float x    = center.x + em.pool.positions[slot].x * scale;
+                    const float y    = center.y - em.pool.positions[slot].y * scale;
                     if (x < rect.left - size || x > rect.right + size || y < rect.top - size || y > rect.bottom + size)
                         continue;
-                    context.AddRect({x - size * .5f, y - size * .5f, x + size * .5f, y + size * .5f}, PackColor(storage.colors[slot]));
+                    context.AddRect({x - size * .5f, y - size * .5f, x + size * .5f, y + size * .5f}, PackColor(em.pool.colors[slot]));
                 }
             }
             if (text) {
-                const std::string stats = "Particles " + std::to_string(Alive()) + "  sim " + std::to_string(SimMilliseconds()) + " ms";
+                const std::string stats = "Particles " + std::to_string(Alive()) + "  emitters " + std::to_string(emitters.size()) + "  sim " +
+                                          std::to_string(SimMilliseconds()) + " ms";
                 sky::editor::uidraw::Text(
                     context, stats, theme.fonts.label,
                     {rect.left + theme.metrics.controlPad, rect.top + theme.metrics.controlPad, rect.right, rect.top + theme.metrics.rowHeight},
@@ -288,8 +384,9 @@ namespace sky::particle::editor {
         }
 
     private:
-        std::vector<ParticleSolver> solvers;
-        float                       simMilliseconds = 0.f;
+        std::vector<SimEmitter>             emitters;
+        std::vector<ParticleUserParamValue> defaultParams;
+        float                               simMilliseconds = 0.f;
     };
 
     namespace {
@@ -336,7 +433,7 @@ namespace sky::particle::editor {
             const auto *type      = ParticleComponentType();
             auto       *component = type ? character->AddComponent(type->info->registeredId) : nullptr;
             if (!component || !SetParticleField(component, *type, "effect", Any(effect)) ||
-                !SetParticleField(component, *type, "autoplay", Any(true)) || !SetParticleField(component, *type, "loop", Any(true))) {
+                !SetParticleField(component, *type, "autoplay", Any(true))) {
                 diagnostic = "Registered Particle component does not provide the preview property contract";
                 return false;
             }
@@ -372,7 +469,7 @@ namespace sky::particle::editor {
             }
             session = {};
             world.Reset(nullptr);
-            texture = 0;
+            texture = 0u;
             ready   = false;
         }
         void Resize(uint32_t inWidth, uint32_t inHeight)
@@ -388,7 +485,7 @@ namespace sky::particle::editor {
             auto *provider = sky::editor::AssetPreviewProviderRegistry::Get()->GetProvider();
             if (!provider) {
                 diagnostic = "Preview renderer was closed";
-                texture    = 0;
+                texture    = 0u;
                 ready      = false;
                 return;
             }
@@ -401,36 +498,21 @@ namespace sky::particle::editor {
                 diagnostic = error->message;
             if (const auto *error = std::get_if<sky::editor::AssetPreviewError>(&state)) {
                 diagnostic = error->message;
-                texture    = 0;
+                texture    = 0u;
                 ready      = false;
             } else {
                 const auto &status = std::get<sky::editor::AssetPreviewStatus>(state);
                 texture            = status.texture;
-                ready              = status.state == sky::editor::AssetPreviewState::Ready && texture != 0;
+                ready              = status.state == sky::editor::AssetPreviewState::Ready && texture != 0u;
                 if (!status.diagnostic.empty())
                     diagnostic = status.diagnostic;
             }
         }
-        bool Available() const
-        {
-            return world != nullptr;
-        }
-        sky::editor::EditorCamera &Camera()
-        {
-            return camera;
-        }
-        bool Ready() const
-        {
-            return ready;
-        }
-        uint32_t Texture() const
-        {
-            return texture;
-        }
-        const std::string &Diagnostic() const
-        {
-            return diagnostic;
-        }
+        bool Available() const { return world != nullptr; }
+        sky::editor::EditorCamera &Camera() { return camera; }
+        bool Ready() const { return ready; }
+        uint32_t Texture() const { return texture; }
+        const std::string &Diagnostic() const { return diagnostic; }
 
     private:
         WorldPtr                        world;
@@ -438,18 +520,16 @@ namespace sky::particle::editor {
         Uuid                            previewWorld;
         sky::editor::AssetPreviewHandle session;
         sky::editor::EditorCamera       camera;
-        uint32_t                        width = 512, height = 512;
-        uint32_t                        texture = 0;
+        uint32_t                        width = 512u, height = 512u;
+        uint32_t                        texture = 0u;
         bool                            ready   = false;
         std::string                     diagnostic;
     };
 
     ParticlePreviewSession::ParticlePreviewSession(ParticleDocument &inDocument)
-        : document(inDocument)
-        , preview(std::make_unique<Preview>())
-        , render(std::make_unique<RenderPreview>())
+        : document(inDocument), preview(std::make_unique<Preview>()), render(std::make_unique<RenderPreview>())
     {
-        if (!render->Init(document.AssetId(), 512, 512))
+        if (!render->Init(document.AssetId(), 512u, 512u))
             LOG_W(TAG, "render preview unavailable: %s", render->Diagnostic().c_str());
         SyncEffect();
         preview->Reset(document.Compiled());
@@ -463,8 +543,8 @@ namespace sky::particle::editor {
     {
         auto        data     = std::make_shared<ParticleEffectAssetData>();
         const auto &compiled = document.Compiled();
-        data->version        = document.Effect().version;
-        data->programs       = compiled.programs;
+        data->version        = document.Effect().schemaVersion;
+        data->system         = compiled.system;
         data->valid          = compiled.succeeded;
         render->SetEffect(std::move(data));
     }
@@ -473,6 +553,7 @@ namespace sky::particle::editor {
         if (revision != document.Revision()) {
             revision = document.Revision();
             SyncEffect();
+            preview->Reset(document.Compiled());
         }
         const bool useRender = render->Available();
         if (useRender)
@@ -488,7 +569,7 @@ namespace sky::particle::editor {
     {
         const auto &theme = sky::editor::GetDefaultUiTheme();
         if (render->Ready() && render->Texture())
-            context.AddTexturedQuad(rect, {0, 0, 1, 1}, render->Texture(), theme.colors.white);
+            context.AddTexturedQuad(rect, {0.f, 0.f, 1.f, 1.f}, render->Texture(), theme.colors.white);
         else
             preview->Paint(context, rect, text);
         std::string message = document.LastError();
@@ -524,36 +605,19 @@ namespace sky::particle::editor {
         }
         return sky::ui::UIEventResult::UNHANDLED;
     }
-    bool ParticlePreviewSession::WantsPointerCapture() const
-    {
-        return orbiting;
-    }
-    const std::string &ParticlePreviewSession::Diagnostic() const
-    {
-        return render->Diagnostic();
-    }
+    bool ParticlePreviewSession::WantsPointerCapture() const { return orbiting; }
+    const std::string &ParticlePreviewSession::Diagnostic() const { return render->Diagnostic(); }
 
     class ParticlePreviewView final : public sky::ui::UIElement {
     public:
-        ParticlePreviewView(ParticlePreviewSession &session, sky::ui::UITextSystem *text) : session(session), text(text)
-        {
-        }
-        void OnPaint(sky::ui::UIPaintContext &context) override
-        {
-            session.Paint(context, GetBounds(), text);
-        }
+        ParticlePreviewView(ParticlePreviewSession &session, sky::ui::UITextSystem *text) : session(session), text(text) {}
+        void OnPaint(sky::ui::UIPaintContext &context) override { session.Paint(context, GetBounds(), text); }
         void ArrangeChildren(const sky::ui::UIRect &content) override
         {
             session.Resize(static_cast<uint32_t>(std::max(1.f, content.Width())), static_cast<uint32_t>(std::max(1.f, content.Height())));
         }
-        sky::ui::UIEventResult OnPointerEvent(const sky::ui::UIPointerEvent &event) override
-        {
-            return session.Pointer(event, GetBounds());
-        }
-        bool WantsPointerCapture() const override
-        {
-            return session.WantsPointerCapture();
-        }
+        sky::ui::UIEventResult OnPointerEvent(const sky::ui::UIPointerEvent &event) override { return session.Pointer(event, GetBounds()); }
+        bool WantsPointerCapture() const override { return session.WantsPointerCapture(); }
 
     private:
         ParticlePreviewSession &session;
@@ -562,37 +626,28 @@ namespace sky::particle::editor {
 
     class ParticleEditorView::StackView final : public sky::ui::UIElement {
     public:
-        enum class RowKind : int { EFFECT, EMITTER, MODULE, RENDERER, PARAMETER };
         struct Selection {
-            RowKind kind = RowKind::EFFECT;
-            int     emitter = -1;
-            int     module = -1;
-            int     renderer = -1;
-            int     parameter = -1;
+            int           emitter  = -1;
+            ParticleStage stage    = ParticleStage::END;
+            int           stageIdx = -1;
         };
         using Command = std::function<void(Selection)>;
-        StackView(ParticleDocument &document, Command command) : document(document), command(std::move(command))
+
+        StackView(ParticleDocument &document, Command command) : document(document), command(std::move(command)) {}
+        void SetSelection(int emitter, ParticleStage stage, int stageIdx)
         {
-        }
-        void SetSelection(int emitter, int module, int renderer, int parameter)
-        {
-            selectedEmitter   = emitter;
-            selectedModule    = module;
-            selectedRenderer  = renderer;
-            selectedParameter = parameter;
+            selectedEmitter  = emitter;
+            selectedStage    = stage;
+            selectedStageIdx = stageIdx;
             MarkPaintDirty();
         }
-        void ArrangeChildren(const sky::ui::UIRect &) override
-        {
-            MarkPaintDirty();
-        }
+        void ArrangeChildren(const sky::ui::UIRect &) override { MarkPaintDirty(); }
         sky::ui::UIEventResult OnPointerEvent(const sky::ui::UIPointerEvent &event) override
         {
             if (!GetBounds().Contains(event.x, event.y))
                 return sky::ui::UIEventResult::UNHANDLED;
             if (event.action == sky::ui::UIPointerAction::WHEEL) {
-                scroll = std::clamp(scroll - event.wheelDelta * sky::editor::GetDefaultUiTheme().metrics.rowHeight,
-                                    0.f, maxScroll);
+                scroll = std::clamp(scroll - event.wheelDelta * sky::editor::GetDefaultUiTheme().metrics.rowHeight, 0.f, maxScroll);
                 MarkPaintDirty();
                 return sky::ui::UIEventResult::HANDLED;
             }
@@ -618,7 +673,8 @@ namespace sky::particle::editor {
             float       y         = content.top + theme.metrics.controlPad - scroll;
             const float rowHeight = theme.metrics.rowHeight;
             const float indent    = theme.metrics.indentX;
-            auto        row       = [&](Selection selection, int depth, const std::string &label, bool selected) {
+
+            auto row = [&](Selection sel, int depth, const std::string &label, bool selected) {
                 sky::ui::UIRect rect{content.left + theme.metrics.controlPad + depth * indent, y, content.right - theme.metrics.controlPad,
                                      y + rowHeight};
                 skin.DrawRow(context, rect, selected ? sky::editor::RowState::Selected : sky::editor::RowState::Normal);
@@ -627,89 +683,49 @@ namespace sky::particle::editor {
                                               {rect.left + theme.metrics.controlPad, rect.top, rect.right, rect.bottom},
                                               selected ? theme.colors.textOnAccent : theme.colors.text, text, sky::editor::uidraw::HAlign::Left,
                                               sky::editor::uidraw::VAlign::Middle, true);
-                rows.push_back({selection, rect});
+                rows.push_back({sel, rect});
                 y += rowHeight;
             };
-            const auto group = [&](int depth, const std::string &label) {
-                if (!text)
-                    return;
-                const sky::ui::UIRect rect{content.left + theme.metrics.controlPad + depth * indent, y, content.right - theme.metrics.controlPad,
-                                           y + rowHeight};
-                sky::editor::uidraw::Text(context, label, theme.fonts.label, {rect.left + theme.metrics.controlPad, rect.top, rect.right, rect.bottom},
-                                          theme.colors.textMuted, text, sky::editor::uidraw::HAlign::Left, sky::editor::uidraw::VAlign::Middle);
-                y += rowHeight;
-            };
-            Selection effect;
-            row(effect, 0, "Effect", selectedEmitter < 0);
-            for (int emitter = 0; emitter < static_cast<int>(document.Effect().emitters.size()); ++emitter) {
-                const auto &value = document.Effect().emitters[emitter];
-                Selection   emitterSelection;
-                emitterSelection.kind    = RowKind::EMITTER;
-                emitterSelection.emitter = emitter;
-                row(emitterSelection, 1, std::string(value.name.GetStr()),
-                    selectedEmitter == emitter && selectedModule < 0 && selectedRenderer < 0);
-                if (selectedEmitter != emitter)
+
+            row(Selection{-1, ParticleStage::END, -1}, 0, "Particle System", selectedEmitter < 0);
+
+            const auto &emitters = document.Effect().emitters;
+            for (int e = 0; e < static_cast<int>(emitters.size()); ++e) {
+                const auto &em    = emitters[e];
+                std::string label = std::string(em.name.GetStr());
+                label += (em.simTarget == ParticleSimTarget::GPU) ? " [GPU]" : " [CPU]";
+                if (!em.enabled)
+                    label += " [OFF]";
+                row(Selection{e, ParticleStage::END, -1}, 1, label, selectedEmitter == e && selectedStage == ParticleStage::END);
+                if (selectedEmitter != e)
                     continue;
-                if (!value.modules.empty()) {
-                    group(2, "Modules");
-                    for (int module = 0; module < static_cast<int>(value.modules.size()); ++module) {
-                        Selection moduleSelection;
-                        moduleSelection.kind    = RowKind::MODULE;
-                        moduleSelection.emitter = emitter;
-                        moduleSelection.module  = module;
-                        row(moduleSelection, 3, std::string(moduleName(value.modules[module].type)), selectedModule == module && selectedParameter < 0);
-                        if (selectedModule != module)
-                            continue;
-                        const auto *schema = FindParticleModuleSchema(value.modules[module].type);
-                        if (!schema)
-                            continue;
-                        for (int parameter = 0; parameter < static_cast<int>(schema->parameters.size()); ++parameter) {
-                            Selection parameterSelection;
-                            parameterSelection.kind      = RowKind::PARAMETER;
-                            parameterSelection.emitter   = emitter;
-                            parameterSelection.module    = module;
-                            parameterSelection.parameter = parameter;
-                            row(parameterSelection, 4, std::string(schema->parameters[parameter].name), selectedParameter == parameter);
-                        }
+
+                for (const ParticleStage stage :
+                     {ParticleStage::EMITTER_INIT, ParticleStage::EMITTER_UPDATE, ParticleStage::PARTICLE_SPAWN, ParticleStage::SOLVER_UPDATE}) {
+                    const auto *ops = GetStageOpVector(em, stage);
+                    row(Selection{e, stage, -1}, 2, StageDisplayName(stage) + " (" + std::to_string(ops ? ops->size() : 0u) + ")",
+                        selectedEmitter == e && selectedStage == stage && selectedStageIdx < 0);
+                    if (!ops)
+                        continue;
+                    for (int i = 0; i < static_cast<int>(ops->size()); ++i) {
+                        row(Selection{e, stage, i}, 3, OpNodeLabel((*ops)[i]),
+                            selectedEmitter == e && selectedStage == stage && selectedStageIdx == i);
                     }
                 }
-                if (!value.renderers.empty()) {
-                    group(2, "Renderers");
-                    for (int renderer = 0; renderer < static_cast<int>(value.renderers.size()); ++renderer) {
-                        Selection rendererSelection;
-                        rendererSelection.kind     = RowKind::RENDERER;
-                        rendererSelection.emitter  = emitter;
-                        rendererSelection.renderer = renderer;
-                        row(rendererSelection, 3, std::string(rendererName(value.renderers[renderer].type)), selectedRenderer == renderer);
-                    }
+                row(Selection{e, ParticleStage::RENDER, -1}, 2, "Renderers (" + std::to_string(em.renderers.size()) + ")",
+                    selectedEmitter == e && selectedStage == ParticleStage::RENDER && selectedStageIdx < 0);
+                for (int r = 0; r < static_cast<int>(em.renderers.size()); ++r) {
+                    row(Selection{e, ParticleStage::RENDER, r}, 3, RendererNodeLabel(em.renderers[r]),
+                        selectedEmitter == e && selectedStage == ParticleStage::RENDER && selectedStageIdx == r);
                 }
             }
+
             context.PopClip();
             maxScroll = std::max(0.f, (y - content.top - theme.metrics.controlPad) - content.Height());
         }
-        void SetText(sky::ui::UITextSystem *value)
-        {
-            text = value;
-        }
+        void SetText(sky::ui::UITextSystem *value) { text = value; }
 
     private:
-        template <class T>
-        static std::string_view enumName(T value)
-        {
-            const auto *node = sky::GetTypeNode(TypeInfo<T>::RegisteredId());
-            if (!node)
-                return {};
-            const auto found = node->enums.find(static_cast<uint64_t>(value));
-            return found == node->enums.end() ? std::string_view{} : found->second;
-        }
-        static std::string_view moduleName(ParticleModuleType type)
-        {
-            return enumName(type);
-        }
-        static std::string_view rendererName(ParticleRendererType type)
-        {
-            return enumName(type);
-        }
         struct Row {
             Selection       selection;
             sky::ui::UIRect rect;
@@ -718,29 +734,25 @@ namespace sky::particle::editor {
         Command                command;
         sky::ui::UITextSystem *text = nullptr;
         std::vector<Row>       rows;
-        float                  scroll            = 0.f;
-        float                  maxScroll         = 0.f;
-        int                    selectedEmitter   = -1;
-        int                    selectedModule    = -1;
-        int                    selectedRenderer  = -1;
-        int                    selectedParameter = -1;
+        float                  scroll           = 0.f;
+        float                  maxScroll        = 0.f;
+        int                    selectedEmitter  = -1;
+        ParticleStage          selectedStage    = ParticleStage::END;
+        int                    selectedStageIdx = -1;
     };
 
     ParticleEditorView::ParticleEditorView(ParticleDocument &inDocument, sky::ui::UITextSystem *inText, std::string scope)
-        : document(inDocument)
-        , text(inText)
-        , actionScope(std::move(scope))
+        : document(inDocument), text(inText), actionScope(std::move(scope))
     {
         const sky::editor::ReflectedFormContext context{document.Commands(), sky::editor::EditorCore::GetPropertyEditors(),
                                                         sky::editor::EditorCore::GetPropertyChanges(), sky::editor::GetDefaultUiTheme()};
-        auto stackView = std::make_unique<StackView>(document, [this](StackView::Selection selection) {
-            selectedEmitter   = selection.emitter;
-            selectedModule    = selection.module;
-            selectedRenderer  = selection.renderer;
-            selectedParameter = selection.parameter;
+        auto stackView = std::make_unique<StackView>(document, [this](StackView::Selection sel) {
+            selectedEmitter  = sel.emitter;
+            selectedStage    = sel.stage;
+            selectedStageIdx = sel.stageIdx;
             BindSelection();
         });
-        stack          = static_cast<StackView *>(AddChild(std::move(stackView)));
+        stack = static_cast<StackView *>(AddChild(std::move(stackView)));
         stack->SetText(text);
         form = static_cast<sky::editor::ReflectedFormView *>(
             AddChild(std::make_unique<sky::editor::ReflectedFormView>(text, "Selected Particle Object", context)));
@@ -767,96 +779,112 @@ namespace sky::particle::editor {
                 sky::editor::EditorActionRegistry::Get()->Add(std::move(action));
             };
             addAction("particle.addEmitter", "Add emitter", "speed-up", 30, [this] { AddEmitter(); });
-            addAction("particle.addModule", "Add module", "speed-up", 31, [this] { AddModule(); });
-            {
-                sky::editor::EditorAction action;
-                action.id      = "particle.addRenderer";
-                action.label   = "Add renderer";
-                action.icon    = "speed-up";
-                action.group   = sky::editor::EditorGroup::History;
-                action.menu    = sky::editor::EditorMenu::Edit;
-                action.submenu = "Particle";
-                action.scope   = actionScope;
-                action.order   = 35;
-                action.enabled = [this] {
-                    return !Editing() && selectedEmitter >= 0 && selectedEmitter < static_cast<int>(document.Effect().emitters.size());
-                };
-                action.invoke = [this] { AddRenderer(); };
-                sky::editor::EditorActionRegistry::Get()->Add(std::move(action));
-            }
-            addAction("particle.remove", "Remove selection", "speed-down", 32, [this] { RemoveSelection(); });
-            addAction("particle.moveUp", "Move module up", "translate", 33, [this] { MoveModule(-1); });
-            addAction("particle.moveDown", "Move module down", "translate", 34, [this] { MoveModule(1); });
+            addAction("particle.addOp", "Add stage op", "speed-up", 31, [this] { AddStageOp(); });
+            addAction("particle.addRenderer", "Add renderer", "speed-up", 32, [this] { AddRenderer(); });
+            addAction("particle.remove", "Remove selection", "speed-down", 33, [this] { RemoveSelection(); });
+            addAction("particle.moveUp", "Move stage item up", "translate", 34, [this] { MoveStageItem(-1); });
+            addAction("particle.moveDown", "Move stage item down", "translate", 35, [this] { MoveStageItem(1); });
         }
         BindSelection();
     }
 
     void ParticleEditorView::AddEmitter()
     {
-        auto                next = document.Effect();
-        ParticleEmitterDesc emitter;
-        emitter.name       = Name(("Emitter " + std::to_string(next.emitters.size() + 1)).c_str());
-        emitter.capacity   = 128;
-        emitter.spawn.rate = 10.f;
-        emitter.modules.push_back({ParticleModuleType::INITIALIZE, Name("Initialize"), {}});
-        emitter.renderers.push_back({});
-        next.emitters.push_back(std::move(emitter));
+        auto next   = document.Effect();
+        auto preset = MakeParticleEmitterPreset(ParticlePresetKind::SPARKS, Name(("Emitter_" + std::to_string(next.emitters.size() + 1)).c_str()));
+        next.emitters.push_back(std::move(preset));
         document.Apply("Add Particle emitter", std::move(next));
-        selectedEmitter = static_cast<int>(document.Effect().emitters.size()) - 1;
-        selectedModule = selectedRenderer = -1;
+        selectedEmitter  = static_cast<int>(document.Effect().emitters.size()) - 1;
+        selectedStage    = ParticleStage::END;
+        selectedStageIdx = -1;
     }
-    void ParticleEditorView::AddRenderer()
-    {
-        if (selectedEmitter < 0 || selectedEmitter >= static_cast<int>(document.Effect().emitters.size()))
-            return;
-        auto                  next = document.Effect();
-        ParticleRendererDesc renderer;
-        next.emitters[selectedEmitter].renderers.push_back(renderer);
-        selectedRenderer = static_cast<int>(next.emitters[selectedEmitter].renderers.size()) - 1;
-        selectedModule   = -1;
-        document.Apply("Add Particle renderer", std::move(next));
-    }
-    void ParticleEditorView::AddModule()
+
+    void ParticleEditorView::AddStageOp()
     {
         auto next = document.Effect();
         if (selectedEmitter < 0 || selectedEmitter >= static_cast<int>(next.emitters.size()))
             return;
-        auto &modules = next.emitters[selectedEmitter].modules;
-        modules.push_back({ParticleModuleType::INITIALIZE, Name("Module"), {}});
-        selectedModule   = static_cast<int>(modules.size()) - 1;
-        selectedRenderer = -1;
-        document.Apply("Add Particle module", std::move(next));
+        const ParticleStage targetStage =
+            (selectedStage < ParticleStage::RENDER) ? selectedStage : ParticleStage::SOLVER_UPDATE;
+        auto *vec = GetStageOpVector(next.emitters[selectedEmitter], targetStage);
+        if (!vec)
+            return;
+        ParticleStageOpNode node;
+        node.enabled = true;
+        switch (targetStage) {
+        case ParticleStage::EMITTER_INIT:   node.name = Name("Lifecycle"); node.payload = EmitterLifecycleOp{}; break;
+        case ParticleStage::EMITTER_UPDATE: node.name = Name("SpawnRate"); node.payload = SpawnRateOp{}; break;
+        case ParticleStage::PARTICLE_SPAWN: node.name = Name("Init"); node.payload = InitAttributesOp{}; break;
+        case ParticleStage::SOLVER_UPDATE:  node.name = Name("Gravity"); node.payload = GravityForceOp{}; break;
+        default:                            return;
+        }
+        vec->push_back(std::move(node));
+        selectedStage    = targetStage;
+        selectedStageIdx = static_cast<int>(vec->size()) - 1;
+        document.Apply("Add Particle stage op", std::move(next));
     }
+
+    void ParticleEditorView::AddRenderer()
+    {
+        if (selectedEmitter < 0 || selectedEmitter >= static_cast<int>(document.Effect().emitters.size()))
+            return;
+        auto                 next = document.Effect();
+        ParticleRendererNode rNode;
+        rNode.name    = Name("Sprite");
+        rNode.enabled = true;
+        rNode.payload = SpriteRendererConfig{};
+        next.emitters[selectedEmitter].renderers.push_back(std::move(rNode));
+        selectedStage    = ParticleStage::RENDER;
+        selectedStageIdx = static_cast<int>(next.emitters[selectedEmitter].renderers.size()) - 1;
+        document.Apply("Add Particle renderer", std::move(next));
+    }
+
     void ParticleEditorView::RemoveSelection()
     {
         auto next = document.Effect();
         if (selectedEmitter < 0 || selectedEmitter >= static_cast<int>(next.emitters.size()))
             return;
         auto &emitter = next.emitters[selectedEmitter];
-        if (selectedModule >= 0 && selectedModule < static_cast<int>(emitter.modules.size()))
-            emitter.modules.erase(emitter.modules.begin() + selectedModule);
-        else if (selectedRenderer >= 0 && selectedRenderer < static_cast<int>(emitter.renderers.size()))
-            emitter.renderers.erase(emitter.renderers.begin() + selectedRenderer);
-        else if (next.emitters.size() > 1)
+        if (selectedStage == ParticleStage::RENDER && selectedStageIdx >= 0 && selectedStageIdx < static_cast<int>(emitter.renderers.size())) {
+            emitter.renderers.erase(emitter.renderers.begin() + selectedStageIdx);
+        } else if (auto *vec = GetStageOpVector(emitter, selectedStage);
+                   vec && selectedStageIdx >= 0 && selectedStageIdx < static_cast<int>(vec->size())) {
+            vec->erase(vec->begin() + selectedStageIdx);
+        } else if (next.emitters.size() > 1u) {
             next.emitters.erase(next.emitters.begin() + selectedEmitter);
-        else
+        } else {
             return;
+        }
         document.Apply("Remove Particle selection", std::move(next));
-        selectedEmitter = std::min(selectedEmitter, static_cast<int>(document.Effect().emitters.size()) - 1);
-        selectedModule = selectedRenderer = -1;
+        selectedEmitter  = std::min(selectedEmitter, static_cast<int>(document.Effect().emitters.size()) - 1);
+        selectedStage    = ParticleStage::END;
+        selectedStageIdx = -1;
     }
-    void ParticleEditorView::MoveModule(int direction)
+
+    void ParticleEditorView::MoveStageItem(int direction)
     {
         auto next = document.Effect();
         if (selectedEmitter < 0 || selectedEmitter >= static_cast<int>(next.emitters.size()))
             return;
-        auto     &modules = next.emitters[selectedEmitter].modules;
-        const int target  = selectedModule + direction;
-        if (selectedModule < 0 || target < 0 || selectedModule >= static_cast<int>(modules.size()) || target >= static_cast<int>(modules.size()))
+        auto &emitter = next.emitters[selectedEmitter];
+        if (selectedStage == ParticleStage::RENDER) {
+            const int target = selectedStageIdx + direction;
+            if (selectedStageIdx < 0 || target < 0 || selectedStageIdx >= static_cast<int>(emitter.renderers.size()) ||
+                target >= static_cast<int>(emitter.renderers.size()))
+                return;
+            std::swap(emitter.renderers[selectedStageIdx], emitter.renderers[target]);
+            document.Apply("Move Particle renderer", std::move(next));
+            selectedStageIdx = target;
             return;
-        std::swap(modules[selectedModule], modules[target]);
-        document.Apply("Move Particle module", std::move(next));
-        selectedModule = target;
+        }
+        if (auto *vec = GetStageOpVector(emitter, selectedStage)) {
+            const int target = selectedStageIdx + direction;
+            if (selectedStageIdx < 0 || target < 0 || selectedStageIdx >= static_cast<int>(vec->size()) || target >= static_cast<int>(vec->size()))
+                return;
+            std::swap((*vec)[selectedStageIdx], (*vec)[target]);
+            document.Apply("Move Particle stage op", std::move(next));
+            selectedStageIdx = target;
+        }
     }
 
     void ParticleEditorView::BindSelection()
@@ -865,57 +893,50 @@ namespace sky::particle::editor {
             return;
         form->CancelInteractions();
         editSnapshot = document.Effect();
-        if (selectedEmitter < 0 || selectedEmitter >= static_cast<int>(editSnapshot.emitters.size()))
-            selectedEmitter = selectedModule = selectedRenderer = selectedParameter = -1;
-        if (selectedModule < 0 || selectedModule >= static_cast<int>(editSnapshot.emitters[selectedEmitter].modules.size()))
-            selectedModule = selectedRenderer = selectedParameter = -1;
-        if (selectedRenderer < 0 || selectedRenderer >= static_cast<int>(editSnapshot.emitters[selectedEmitter].renderers.size()))
-            selectedRenderer = selectedParameter = -1;
-        const auto *schema = selectedModule >= 0 ? FindParticleModuleSchema(editSnapshot.emitters[selectedEmitter].modules[selectedModule].type) : nullptr;
-        if (!schema || selectedParameter < 0 || selectedParameter >= static_cast<int>(schema->parameters.size()))
-            selectedParameter = -1;
+        if (selectedEmitter < 0 || selectedEmitter >= static_cast<int>(editSnapshot.emitters.size())) {
+            selectedEmitter  = -1;
+            selectedStage    = ParticleStage::END;
+            selectedStageIdx = -1;
+        }
+
         const sky::editor::PropertyObject object = [&]() -> sky::editor::PropertyObject {
-            auto &effect = editSnapshot;
-            if (selectedEmitter >= 0 && selectedEmitter < static_cast<int>(effect.emitters.size())) {
-                auto       &emitter = effect.emitters[selectedEmitter];
-                const auto &module  = selectedModule;
-                if (module >= 0 && module < static_cast<int>(emitter.modules.size())) {
-                    if (selectedParameter >= 0 && schema) {
-                        auto      &parameters = emitter.modules[module].parameters;
-                        const auto name       = schema->parameters[selectedParameter].name;
-                        auto       found = std::find_if(parameters.begin(), parameters.end(), [&](const auto &parameter) {
-                            return parameter.name.GetStr() == name;
-                        });
-                        if (found == parameters.end()) {
-                            ParticleParameterDesc parameter;
-                            parameter.name = Name(std::string(name).c_str());
-                            parameters.push_back(std::move(parameter));
-                            found = std::prev(parameters.end());
-                        }
-                        return {&found->value, sky::GetTypeNode(TypeInfo<ParticleValue>::RegisteredId())};
-                    }
-                    return {&emitter.modules[module], sky::GetTypeNode(TypeInfo<ParticleModuleDesc>::RegisteredId())};
+            if (selectedEmitter >= 0 && selectedEmitter < static_cast<int>(editSnapshot.emitters.size())) {
+                auto &emitter = editSnapshot.emitters[selectedEmitter];
+                if (selectedStage == ParticleStage::RENDER && selectedStageIdx >= 0 &&
+                    selectedStageIdx < static_cast<int>(emitter.renderers.size())) {
+                    auto       &rNode = emitter.renderers[selectedStageIdx];
+                    const auto *entry = ParticleOpCatalog::Get()->FindRendererByType(GetRendererType(rNode.payload));
+                    if (entry)
+                        return {entry->extractMut(rNode.payload), sky::GetTypeNode(entry->typeId)};
+                } else if (auto *vec = GetStageOpVector(emitter, selectedStage);
+                           vec && selectedStageIdx >= 0 && selectedStageIdx < static_cast<int>(vec->size())) {
+                    auto       &opNode = (*vec)[selectedStageIdx];
+                    const auto *entry  = ParticleOpCatalog::Get()->FindOpByCode(GetOpCode(opNode.payload));
+                    if (entry)
+                        return {entry->extractMut(opNode.payload), sky::GetTypeNode(entry->typeId)};
                 }
-                if (selectedRenderer >= 0 && selectedRenderer < static_cast<int>(emitter.renderers.size()))
-                    return {&emitter.renderers[selectedRenderer], sky::GetTypeNode(TypeInfo<ParticleRendererDesc>::RegisteredId())};
                 return {&emitter, sky::GetTypeNode(TypeInfo<ParticleEmitterDesc>::RegisteredId())};
             }
-            return {&effect, sky::GetTypeNode(TypeInfo<ParticleEffectDesc>::RegisteredId())};
+            return {&editSnapshot.settings, sky::GetTypeNode(TypeInfo<ParticleSystemSettings>::RegisteredId())};
         }();
+
         form->Bind(object);
         if (stack)
-            stack->SetSelection(selectedEmitter, selectedModule, selectedRenderer, selectedParameter);
+            stack->SetSelection(selectedEmitter, selectedStage, selectedStageIdx);
         error = document.LastError();
         MarkPaintDirty();
     }
+
     ParticleEditorView::~ParticleEditorView()
     {
         document.Commands().RemoveBeforeHistoryCallback(beforeHistory);
-        for (const auto *id : {"particle.addEmitter", "particle.addModule", "particle.addRenderer", "particle.remove", "particle.moveUp",
-                               "particle.moveDown"})
+        for (const auto *id : {"particle.addEmitter", "particle.addOp", "particle.addRenderer", "particle.remove", "particle.moveUp",
+                               "particle.moveDown"}) {
             if (!actionScope.empty())
                 sky::editor::EditorActionRegistry::Get()->Remove(actionScope, id);
+        }
     }
+
     void ParticleEditorView::OnPaint(sky::ui::UIPaintContext &context)
     {
         context.AddRect(GetBounds(), sky::editor::GetDefaultUiTheme().colors.panel);
@@ -936,7 +957,7 @@ namespace sky::particle::editor {
         const auto           &theme = sky::editor::GetDefaultUiTheme();
         const float           pad   = theme.metrics.controlPad;
         const sky::ui::UIRect inner{content.left + pad, content.top + pad, content.right - pad, content.bottom - pad};
-        const auto            stackBottom = inner.top + inner.Height() * .4f;
+        const auto            stackBottom = inner.top + inner.Height() * .45f;
         if (stack)
             stack->Arrange({inner.left, inner.top, inner.right, stackBottom});
         form->Arrange({inner.left, stackBottom + pad, inner.right, inner.bottom});
@@ -952,10 +973,7 @@ namespace sky::particle::editor {
             return stack->OnPointerEvent(event);
         return sky::ui::UIEventResult::UNHANDLED;
     }
-    bool ParticleEditorView::WantsPointerCapture() const
-    {
-        return form && form->WantsPointerCapture();
-    }
+    bool ParticleEditorView::WantsPointerCapture() const { return form && form->WantsPointerCapture(); }
     sky::ui::UIEventResult ParticleEditorView::OnKeyEvent(const sky::ui::UIKeyEvent &event)
     {
         return form && form->OnKeyEvent(event) == sky::ui::UIEventResult::HANDLED ? sky::ui::UIEventResult::HANDLED
@@ -983,38 +1001,21 @@ namespace sky::particle::editor {
             boundRevision = document.Revision();
         }
     }
-    bool ParticleEditorView::Editing() const
-    {
-        return form && form->HasActiveInteraction();
-    }
+    bool ParticleEditorView::Editing() const { return form && form->HasActiveInteraction(); }
     void ParticleEditorView::Cancel()
     {
         if (form)
             form->CancelInteractions();
     }
-    sky::editor::CommandService &ParticleEditorView::History()
-    {
-        return document.Commands();
-    }
-    const std::string &ParticleEditorView::Error() const
-    {
-        return error;
-    }
+    sky::editor::CommandService &ParticleEditorView::History() { return document.Commands(); }
+    const std::string &ParticleEditorView::Error() const { return error; }
 
     namespace {
         class ParticleEditorDocument final : public sky::editor::IAssetViewDocument {
         public:
-            explicit ParticleEditorDocument(std::unique_ptr<ParticleDocument> document) : document(std::move(document))
-            {
-            }
-            void SetActionScope(std::string scope) override
-            {
-                actionScope = std::move(scope);
-            }
-            bool FitsContentToViewport() const override
-            {
-                return true;
-            }
+            explicit ParticleEditorDocument(std::unique_ptr<ParticleDocument> document) : document(std::move(document)) {}
+            void SetActionScope(std::string scope) override { actionScope = std::move(scope); }
+            bool FitsContentToViewport() const override { return true; }
             std::unique_ptr<sky::ui::UIElement> CreateContent(sky::ui::UITextSystem *text) override
             {
                 auto content = std::make_unique<ParticleEditorView>(*document, text, actionScope);
@@ -1027,31 +1028,16 @@ namespace sky::particle::editor {
                     preview = std::make_unique<ParticlePreviewSession>(*document);
                 return std::make_unique<ParticlePreviewView>(*preview, text);
             }
-            sky::editor::CommandService &History() override
-            {
-                return document->Commands();
-            }
-            bool IsDirty() const override
-            {
-                return document->IsDirty();
-            }
-            bool IsEditing() const override
-            {
-                return view && view->Editing();
-            }
+            sky::editor::CommandService &History() override { return document->Commands(); }
+            bool IsDirty() const override { return document->IsDirty(); }
+            bool IsEditing() const override { return view && view->Editing(); }
             void CancelInteractions() override
             {
                 if (view)
                     view->Cancel();
             }
-            void RequestSave() override
-            {
-                document->RequestSave();
-            }
-            bool IsSavePending() const override
-            {
-                return document->IsSavePending();
-            }
+            void RequestSave() override { document->RequestSave(); }
+            bool IsSavePending() const override { return document->IsSavePending(); }
             std::string Status() const override
             {
                 std::string status = document->IsDirty() ? "Unsaved draft. " : "Saved. ";
@@ -1081,10 +1067,7 @@ namespace sky::particle::editor {
 
         class ParticleViewProvider final : public sky::editor::IAssetViewProvider {
         public:
-            bool UsesDocumentWindow() const override
-            {
-                return true;
-            }
+            bool UsesDocumentWindow() const override { return true; }
             sky::editor::AssetViewDocument OpenDocument(const Uuid &asset, const std::string &type) override
             {
                 if (type != "ParticleEffect")

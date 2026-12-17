@@ -3,13 +3,15 @@
 #include <content/assets/WorldAsset.h>
 #include <framework/world/WorldSubSystemRegistry.h>
 #include <gtest/gtest.h>
-#include <particle/ParticleEffect.h>
-#include <particle/ParticleSchema.h>
+#include <particle/ParticleCompiler.h>
+#include <particle/ParticleSystemDesc.h>
+#include <particle/ParticleTypes.h>
 #include <particle/assets/ParticlePreviewEffectRegistry.h>
 #include <particle/world/ParticleSystem.h>
 #include <particle/world/ParticleWorldConfig.h>
 
 #include <array>
+#include <memory>
 
 using namespace sky;
 
@@ -83,21 +85,17 @@ TEST(ParticleModules, FactoryConsumesSimulationFlagAndWorldParticleCapacity)
     ASSERT_TRUE(manager.IsModuleInitialized("Particle.World"));
     ASSERT_TRUE(registry.IsRegistered(Name("Particle")));
 
-    ParticleEffectDesc effect;
-    effect.fixedBounds = {{-1.F, -1.F, -1.F}, {1.F, 1.F, 1.F}};
-    ParticleEmitterDesc emitter;
-    emitter.name       = Name("config-proof");
-    emitter.capacity   = 32;
-    emitter.spawn.rate = 40.F;
-    emitter.bounds     = effect.fixedBounds;
-    emitter.modules.push_back({ParticleModuleType::INITIALIZE, Name("Initialize"), {}});
-    emitter.renderers.push_back({});
+    ParticleSystemDesc effect;
+    effect.settings.fixedBounds = {{-1.F, -1.F, -1.F}, {1.F, 1.F, 1.F}};
+    auto emitter                = MakeParticleEmitterPreset(ParticlePresetKind::SPARKS, Name("config-proof"));
+    emitter.capacity            = 32u;
+    emitter.emitterUpdate       = {ParticleStageOpNode{Name("rate"), true, SpawnRateOp{MakeFloatConst(40.F)}}};
     effect.emitters.push_back(std::move(emitter));
-    const auto compiled = CompileParticleEffect(effect);
+    const auto compiled = CompileParticleSystem(effect);
     ASSERT_TRUE(compiled.succeeded);
-    auto data                                = std::make_shared<ParticleEffectAssetData>();
-    data->programs                           = compiled.programs;
-    data->valid                              = true;
+    auto data     = std::make_shared<ParticleEffectAssetData>();
+    data->system  = compiled.system;
+    data->valid   = true;
     const auto                      effectId = Uuid::Create();
     std::array<WorldPtr, 2>         worlds;
     std::array<ParticleSystem *, 2> systems{};

@@ -1,525 +1,682 @@
 #include <gtest/gtest.h>
-#include <particle/ParticleProgram.h>
-#include <particle/ParticleSolver.h>
 
-#include <chrono>
+#include <particle/ParticleCompiler.h>
+#include <particle/ParticleKernels.h>
+#include <particle/ParticlePool.h>
+#include <particle/ParticleSystemDesc.h>
+
 #include <cmath>
-#include <iostream>
+#include <limits>
 
 using namespace sky;
 using namespace sky::particle;
 
 namespace {
-    ParticleEffectDesc MakeEffect()
+    ParticleSystemDesc MakeBasicSystem(ParticleSimTarget target = ParticleSimTarget::CPU)
     {
-        ParticleEffectDesc effect;
-        effect.fixedBounds = {{-10.f, -10.f, -10.f}, {10.f, 10.f, 10.f}};
-        ParticleEmitterDesc emitter;
-        emitter.name       = Name("sparks");
-        emitter.capacity   = 128;
-        emitter.spawn.rate = 10.f;
-        ParticleModuleDesc initialize;
-        initialize.type = ParticleModuleType::INITIALIZE;
-        initialize.parameters.push_back({Name("lifetime"), ParticleValue{.kind = ParticleValueKind::CONSTANT, .constant = 2.f}});
-        initialize.parameters.push_back({Name("size"), ParticleValue{.kind = ParticleValueKind::CONSTANT, .constant = 0.5f}});
-        emitter.modules.push_back(initialize);
-        ParticleModuleDesc gravity;
-        gravity.type = ParticleModuleType::GRAVITY;
-        gravity.parameters.push_back({Name("gravity"), ParticleValue{.kind = ParticleValueKind::CONSTANT, .vector = {0.f, -9.81f, 0.f}}});
-        emitter.modules.push_back(gravity);
-        ParticleModuleDesc drag;
-        drag.type = ParticleModuleType::DRAG;
-        drag.parameters.push_back({Name("drag"), ParticleValue{.kind = ParticleValueKind::CONSTANT, .constant = 0.1f}});
-        emitter.modules.push_back(drag);
-        ParticleRendererDesc renderer;
-        renderer.type  = ParticleRendererType::SPRITE;
-        renderer.blend = ParticleBlendMode::ALPHA;
-        emitter.renderers.push_back(renderer);
-        effect.emitters.push_back(std::move(emitter));
-        return effect;
+        ParticleSystemDesc sys;
+        sys.settings.fixedBounds = {{-10.f, -10.f, -10.f}, {10.f, 10.f, 10.f}};
+        sys.userParameters.push_back({Name("intensity"), ParticleUserParamType::FLOAT, 1.f});
+        sys.userParameters.push_back({Name("wind"), ParticleUserParamType::VEC3, 0.f, {2.f, 0.f, 0.f}});
+        sys.userParameters.push_back({Name("tint"), ParticleUserParamType::COLOR, 0.f, {}, {1.f, 0.5f, 0.25f, 1.f}});
+
+        ParticleEmitterDesc em = MakeParticleEmitterPreset(ParticlePresetKind::SPARKS, Name("sparks"));
+        em.simTarget           = target;
+        sys.emitters.push_back(std::move(em));
+        return sys;
     }
 } // namespace
 
-TEST(ParticleCompiler, CompilesStableProgram)
+TEST(ParticleCoreTest, StateAndGpuLayoutsAreCrossPlatform16ByteAligned)
 {
-    const auto effect = MakeEffect();
-    const auto first  = CompileParticleEffect(effect);
-    const auto second = CompileParticleEffect(effect);
-    ASSERT_TRUE(first.succeeded) << first.diagnostics.front().message;
-    ASSERT_EQ(first.programs.size(), 1u);
-    const auto &program = first.programs.front();
-    EXPECT_EQ(program.capacity, 128u);
-    EXPECT_TRUE(program.emitter == Name("sparks"));
-    EXPECT_EQ(program.spawnModules.size(), 1u);
-    EXPECT_EQ(program.renderers.size(), 1u);
-    EXPECT_EQ(program.layout.offsets[(size_t)ParticleAttribute::POSITION], 0u);
-    EXPECT_EQ(program.layout.offsets[(size_t)ParticleAttribute::VELOCITY], 12u);
-    EXPECT_EQ(program.layout.offsets[(size_t)ParticleAttribute::COLOR], 32u);
-    EXPECT_TRUE((uint32_t)program.flags & (uint32_t)ParticleProgramFlags::GRAVITY);
-    EXPECT_TRUE((uint32_t)program.flags & (uint32_t)ParticleProgramFlags::DRAG);
-    EXPECT_EQ(program.hash, second.programs.front().hash);
+    EXPECT_EQ(sizeof(ParticleState), 96u);
+    EXPECT_EQ(alignof(ParticleState), 16u);
+    EXPECT_EQ(sizeof(GpuStageOp), 16u);
+    EXPECT_EQ(sizeof(GpuEmitterFrameHeader), 224u);
+    EXPECT_EQ(sizeof(GpuEmitterCounterBlock), 64u);
+
+    const Color    c{0.25f, 0.5f, 0.75f, 1.f};
+    const uint32_t packed   = PackRgba8(c);
+    const Color    unpacked = UnpackRgba8(packed);
+    EXPECT_NEAR(unpacked.r, c.r, 1.f / 255.f);
+    EXPECT_NEAR(unpacked.g, c.g, 1.f / 255.f);
+    EXPECT_NEAR(unpacked.b, c.b, 1.f / 255.f);
+    EXPECT_NEAR(unpacked.a, c.a, 1.f / 255.f);
 }
 
-TEST(ParticleCompiler, RejectsInvalidCapacityAndRenderers)
+TEST(ParticleCoreTest, CompilesMultiEmitterMixedCpuGpuSystemAndPacksVariableLengthParamArena)
 {
-    auto effect                      = MakeEffect();
-    effect.emitters.front().capacity = 0;
-    auto result                      = CompileParticleEffect(effect);
-    EXPECT_FALSE(result.succeeded);
-    EXPECT_FALSE(result.diagnostics.empty());
-
-    effect                                          = MakeEffect();
-    effect.emitters.front().renderers.front().blend = ParticleBlendMode::END;
-    result                                          = CompileParticleEffect(effect);
-    EXPECT_FALSE(result.succeeded);
-    EXPECT_FALSE(result.diagnostics.empty());
-
-    effect                                     = MakeEffect();
-    effect.emitters.front().renderers.front().lit = true;
-    result                                     = CompileParticleEffect(effect);
-    EXPECT_FALSE(result.succeeded);
-
-    effect                                      = MakeEffect();
-    effect.emitters.front().renderers.front().soft = true;
-    result                                      = CompileParticleEffect(effect);
-    EXPECT_FALSE(result.succeeded);
-
-    effect = MakeEffect();
-    ParticleModuleDesc bound;
-    bound.type = ParticleModuleType::GRAVITY;
-    bound.parameters.push_back({Name("gravity"), ParticleValue{.kind = ParticleValueKind::PARAMETER}});
-    effect.emitters.front().modules.push_back(std::move(bound));
-    result = CompileParticleEffect(effect);
-    EXPECT_FALSE(result.succeeded);
-
-    effect = MakeEffect();
-    effect.emitters.front().modules.front().parameters.push_back(
-        {Name("velocitySpread"), ParticleValue{.kind = ParticleValueKind::CONSTANT, .vector = {-0.5f, 0.f, 0.f}}});
-    EXPECT_FALSE(CompileParticleEffect(effect).succeeded);
-}
-
-TEST(ParticleSolver, InitializeSpreadAndAngularVelocityAreDeterministic)
-{
-    auto  effect = MakeEffect();
-    auto &init   = effect.emitters.front().modules.front();
-    init.parameters.push_back({Name("angularVelocity"), ParticleValue{.kind = ParticleValueKind::RANDOM, .range = {-2.f, 2.f}}});
-    init.parameters.push_back({Name("positionSpread"), ParticleValue{.kind = ParticleValueKind::CONSTANT, .vector = {0.5f, 0.25f, 0.5f}}});
-    init.parameters.push_back({Name("velocity"), ParticleValue{.kind = ParticleValueKind::CONSTANT, .vector = {0.f, 3.f, 0.f}}});
-    init.parameters.push_back({Name("velocitySpread"), ParticleValue{.kind = ParticleValueKind::CONSTANT, .vector = {1.f, 0.5f, 1.f}}});
-    effect.emitters.front().modules.erase(effect.emitters.front().modules.begin() + 1, effect.emitters.front().modules.end());
-    effect.emitters.front().spawn.rate = 0.f;
-
-    const auto compiled = CompileParticleEffect(effect);
-    ASSERT_TRUE(compiled.succeeded);
-
-    ParticleSolver     a, b;
-    ParticleSolverDesc desc;
-    desc.randomSeed = 77;
-    desc.gravity    = 0.f;
-    ASSERT_TRUE(a.Init(compiled.programs.front(), desc));
-    ASSERT_TRUE(b.Init(compiled.programs.front(), desc));
-    a.Step(0.25f, 16);
-    b.Step(0.25f, 16);
-    ASSERT_EQ(a.GetStorage().aliveCount, 16u);
-    ASSERT_EQ(b.GetStorage().aliveCount, 16u);
-
-    bool anySpreadPos = false;
-    bool anySpreadVel = false;
-    bool anySpin      = false;
-    for (uint32_t idx = 0; idx < 16u; ++idx) {
-        const auto slot = a.GetStorage().alive[idx];
-        EXPECT_FLOAT_EQ(a.GetStorage().positions[slot].x, b.GetStorage().positions[slot].x);
-        EXPECT_FLOAT_EQ(a.GetStorage().velocities[slot].x, b.GetStorage().velocities[slot].x);
-        EXPECT_FLOAT_EQ(a.GetStorage().rotations[slot], b.GetStorage().rotations[slot]);
-        EXPECT_GE(a.GetStorage().velocities[slot].x, -1.f);
-        EXPECT_LE(a.GetStorage().velocities[slot].x, 1.f);
-        EXPECT_GE(a.GetStorage().velocities[slot].y, 2.5f);
-        EXPECT_LE(a.GetStorage().velocities[slot].y, 3.5f);
-        EXPECT_GE(a.GetStorage().angularVelocities[slot], -2.f);
-        EXPECT_LE(a.GetStorage().angularVelocities[slot], 2.f);
-        if (std::abs(a.GetStorage().positions[slot].x) > 1e-4f)
-            anySpreadPos = true;
-        if (std::abs(a.GetStorage().velocities[slot].x) > 1e-4f)
-            anySpreadVel = true;
-        if (std::abs(a.GetStorage().rotations[slot]) > 1e-4f)
-            anySpin = true;
+    ParticleSystemDesc sys = MakeBasicSystem(ParticleSimTarget::CPU);
+    ParticleEmitterDesc gpuEm = MakeParticleEmitterPreset(ParticlePresetKind::CAMPFIRE_FLAME, Name("flame_gpu"));
+    gpuEm.simTarget           = ParticleSimTarget::GPU;
+    // Stack 10 forces to prove there is no fixed 8-force limit!
+    for (int i = 0; i < 10; ++i) {
+        gpuEm.solverUpdate.insert(
+            gpuEm.solverUpdate.begin(),
+            ParticleStageOpNode{Name(("extra_grav_" + std::to_string(i)).c_str()), true,
+                                GravityForceOp{MakeVec3Const({0.f, -0.1f, 0.f}), MakeFloatConst(1.f), ParticleSimSpace::WORLD}});
     }
-    EXPECT_TRUE(anySpreadPos);
-    EXPECT_TRUE(anySpreadVel);
-    EXPECT_TRUE(anySpin);
+    sys.emitters.push_back(std::move(gpuEm));
+
+    const auto res = CompileParticleSystem(sys);
+    ASSERT_TRUE(res.succeeded) << (res.diagnostics.empty() ? "" : res.diagnostics.front().message);
+    ASSERT_EQ(res.system.emitters.size(), 2u);
+    EXPECT_EQ(res.system.emitters[0].simTarget, ParticleSimTarget::CPU);
+    EXPECT_EQ(res.system.emitters[1].simTarget, ParticleSimTarget::GPU);
+    EXPECT_GT(res.system.emitters[1].solverOpCount, 12u);
+    EXPECT_GT(res.system.emitters[1].paramArena.size(), 12u);
+    EXPECT_GT(res.system.emitters[1].lutAtlas.rowCount, 0u);
+    EXPECT_NE(res.system.hash, 0u);
+
+    std::string err;
+    EXPECT_TRUE(ValidateCompiledSystem(res.system, err)) << err;
 }
 
-TEST(ParticleSolver, SpawnsAgesAndKillsDeterministically)
+TEST(ParticleCoreTest, RejectsDuplicateEmitterNamesAndStageMismatches)
 {
-    const auto compiled = CompileParticleEffect(MakeEffect());
-    ASSERT_TRUE(compiled.succeeded);
-    ParticleSolver     first, second;
-    ParticleSolverDesc desc;
-    desc.randomSeed = 42;
-    ASSERT_TRUE(first.Init(compiled.programs.front(), desc));
-    ASSERT_TRUE(second.Init(compiled.programs.front(), desc));
-    first.Step(0.1f);
-    second.Step(0.1f);
-    ASSERT_EQ(first.GetStorage().aliveCount, 1u);
-    ASSERT_EQ(second.GetStorage().aliveCount, 1u);
-    const auto slot = first.GetStorage().alive.front();
-    EXPECT_FLOAT_EQ(first.GetStorage().ages[slot], 0.1f);
-    EXPECT_LT(first.GetStorage().velocities[slot].y, 0.f);
-    EXPECT_FLOAT_EQ(first.GetStorage().velocities[slot].y, second.GetStorage().velocities[slot].y);
-    EXPECT_FLOAT_EQ(first.GetStorage().positions[slot].y, second.GetStorage().positions[slot].y);
-    auto killProgram       = compiled.programs.front();
-    killProgram.spawn.rate = 0.f;
-    ParticleSolver killer;
-    ASSERT_TRUE(killer.Init(killProgram, desc));
-    killer.Step(0.1f, 1);
-    ASSERT_EQ(killer.GetStorage().aliveCount, 1u);
-    killer.Step(2.5f);
-    EXPECT_EQ(killer.GetStorage().aliveCount, 0u);
+    ParticleSystemDesc sys = MakeBasicSystem();
+    sys.emitters.push_back(sys.emitters.front()); // Duplicate name "sparks".
+    const auto dupRes = CompileParticleSystem(sys);
+    EXPECT_FALSE(dupRes.succeeded);
+
+    sys.emitters.pop_back();
+    // Place a SOLVER_UPDATE op inside PARTICLE_SPAWN stage -> rejected.
+    sys.emitters[0].particleSpawn.push_back(ParticleStageOpNode{Name("bad"), true, GravityForceOp{}});
+    const auto badStage = CompileParticleSystem(sys);
+    EXPECT_FALSE(badStage.succeeded);
 }
 
-TEST(ParticleSolver, RejectsUninitializedProgram)
+TEST(ParticleCoreTest, PreservesInitialSizeAndColorWithOverLifeModifiersAndSimulatesForcesAndConstraints)
 {
-    ParticleSolver solver;
-    EXPECT_FALSE(solver.Init(ParticleProgram{}));
-}
+    ParticleSystemDesc  sys;
+    sys.settings.fixedBounds = {{-20.f, -20.f, -20.f}, {20.f, 20.f, 20.f}};
+    sys.userParameters.push_back({Name("windVec"), ParticleUserParamType::VEC3, 0.f, {4.f, 0.f, 0.f}});
+    sys.userParameters.push_back({Name("intensity"), ParticleUserParamType::FLOAT, 2.f});
 
-TEST(ParticleSolver, ChunkedUpdateMatchesSerialForLargeBatches)
-{
-    auto effect                        = MakeEffect();
-    effect.emitters.front().capacity   = 4096;
-    effect.emitters.front().spawn.rate = 1024.f;
-    const auto compiled                = CompileParticleEffect(effect);
-    ASSERT_TRUE(compiled.succeeded);
-    ParticleSolver     first, second;
-    ParticleSolverDesc desc;
-    desc.randomSeed = 99;
-    ASSERT_TRUE(first.Init(compiled.programs.front(), desc));
-    ASSERT_TRUE(second.Init(compiled.programs.front(), desc));
-    first.Step(1.f);
-    second.Step(1.f);
-    ASSERT_EQ(first.GetStorage().aliveCount, 1024u);
-    for (size_t i = 0; i < first.GetStorage().alive.size(); i += 97) {
-        const auto slot = first.GetStorage().alive[i];
-        EXPECT_FLOAT_EQ(first.GetStorage().positions[slot].x, second.GetStorage().positions[slot].x);
-        EXPECT_FLOAT_EQ(first.GetStorage().positions[slot].y, second.GetStorage().positions[slot].y);
-        EXPECT_FLOAT_EQ(first.GetStorage().velocities[slot].y, second.GetStorage().velocities[slot].y);
-    }
-}
+    ParticleEmitterDesc em;
+    em.name     = Name("test_em");
+    em.capacity = 128u;
+    em.emitterInit.push_back({Name("life"), true, EmitterLifecycleOp{2.f, 0.f, ParticleLoopMode::ONCE, 1u}});
+    em.emitterInit.push_back({Name("seed"), true, EmitterSeedOp{ParticleSeedMode::FIXED, 42u}});
+    em.emitterUpdate.push_back({Name("burst"), true, SpawnBurstOp{0.f, 10u, 10u, 1u, 0.f, 1.f}});
+    em.emitterUpdate.push_back({Name("scale"), true, EmitterRateScaleOp{MakeFloatUserParam("intensity")}});
 
-TEST(ParticleCompiler, TextureParticipatesInProgramIdentity)
-{
-    auto first                                        = MakeEffect();
-    auto second                                       = first;
-    second.emitters.front().renderers.front().texture = Uuid::CreateFromString("00000000-0000-0000-0000-000000000002");
-    const auto a                                      = CompileParticleEffect(first);
-    const auto b                                      = CompileParticleEffect(second);
-    ASSERT_TRUE(a.succeeded);
-    ASSERT_TRUE(b.succeeded);
-    EXPECT_NE(a.programs.front().hash, b.programs.front().hash);
-}
+    InitAttributesOp init;
+    init.lifetime = MakeFloatConst(2.f);
+    init.size     = MakeFloatRange(0.2f, 0.4f);
+    init.color    = MakeColorConst({0.5f, 1.f, 0.5f, 1.f});
+    em.particleSpawn.push_back({Name("init"), true, init});
+    em.particleSpawn.push_back({Name("pos"), true, SpawnShapePointOp{{0.f, 1.f, 0.f}}});
+    em.particleSpawn.push_back({Name("vel"), true, InitVelocityLinearOp{MakeVec3Const({0.f, -5.f, 0.f})}});
 
-TEST(ParticleSolver, SubUvCurveWritesFrameIndex)
-{
-    auto effect                        = MakeEffect();
-    effect.emitters.front().spawn.rate = 0.f;
-    ParticleModuleDesc subUv;
-    subUv.type = ParticleModuleType::SUB_UV;
-    subUv.parameters.push_back({Name("columns"), ParticleValue{.constant = 2.f}});
-    subUv.parameters.push_back({Name("rows"), ParticleValue{.constant = 2.f}});
-    ParticleValue frame;
-    frame.kind       = ParticleValueKind::CURVE;
-    frame.curve.keys = {{0.f, {0.f, 0.f, 0.f}}, {1.f, {3.f, 0.f, 0.f}}};
-    subUv.parameters.push_back({Name("frame"), frame});
-    effect.emitters.front().modules.push_back(subUv);
-    const auto compiled = CompileParticleEffect(effect);
-    ASSERT_TRUE(compiled.succeeded);
-    ParticleSolver solver;
-    ASSERT_TRUE(solver.Init(compiled.programs.front()));
-    solver.Step(1.f, 1);
-    ASSERT_EQ(solver.GetStorage().aliveCount, 1u);
-    const auto slot = solver.GetStorage().alive.front();
-    solver.Step(1.f);
-    EXPECT_NEAR(solver.GetStorage().subUv[slot], 3.f, 0.01f);
-}
+    em.solverUpdate.push_back({Name("grav"), true, GravityForceOp{MakeVec3Const({0.f, -9.81f, 0.f}), MakeFloatConst(1.f), ParticleSimSpace::WORLD}});
+    em.solverUpdate.push_back({Name("wind"), true, WindForceOp{MakeVec3UserParam("windVec"), MakeFloatConst(1.f), ParticleSimSpace::WORLD}});
+    em.solverUpdate.push_back({Name("curl"), true, CurlNoiseForceOp{1.2f, MakeFloatConst(0.5f), {0.f, 0.f, 0.f}, 1u, ParticleSimSpace::WORLD}});
+    em.solverUpdate.push_back({Name("solve"), true, SolveForcesOp{MakeFloatConst(0.2f), 0.f, 20.f}});
+    em.solverUpdate.push_back({Name("size_life"), true, SizeOverLifeOp{ParticleModifierMode::MULTIPLY_INITIAL, {{{0.f, 2.f}, {1.f, 2.f}}}}});
+    em.solverUpdate.push_back({Name("color_life"), true,
+                               ColorOverLifeOp{ParticleModifierMode::MULTIPLY_INITIAL, {{{0.f, {0.5f, 0.5f, 1.f, 1.f}}, {1.f, {0.5f, 0.5f, 1.f, 1.f}}}}}});
+    em.solverUpdate.push_back(
+        {Name("ground"), true, PlanarCollisionConstraintOp{{0.f, 1.f, 0.f}, 0.f, 0.8f, 0.1f, 0.f, false, ParticleSimSpace::WORLD}});
+    em.renderers.push_back({Name("sprite"), true, SpriteRendererConfig{}});
+    sys.emitters.push_back(std::move(em));
 
-TEST(ParticleSolver, BurstWarmupAndBudgetAreBounded)
-{
-    auto effect                                 = MakeEffect();
-    effect.emitters.front().capacity            = 256;
-    effect.emitters.front().spawn.rate          = 0.f;
-    effect.emitters.front().spawn.warmupSeconds = 1.f;
-    ParticleModuleDesc burst;
-    burst.type = ParticleModuleType::BURST;
-    burst.parameters.push_back({Name("interval"), ParticleValue{.constant = .5f}});
-    burst.parameters.push_back({Name("count"), ParticleValue{.constant = 3.f}});
-    effect.emitters.front().modules.push_back(burst);
-    const auto compiled = CompileParticleEffect(effect);
-    ASSERT_TRUE(compiled.succeeded);
-    auto program       = compiled.programs.front();
-    program.spawn.rate = 30.f;
-    ParticleSolver solver;
-    ASSERT_TRUE(solver.Init(program));
-    EXPECT_GT(solver.GetStorage().aliveCount, 0u);
-    solver.Step(1.f);
-    EXPECT_LE(solver.GetStorage().aliveCount, solver.GetStorage().capacity);
-    solver.KillExcess(10);
-    EXPECT_EQ(solver.GetStorage().aliveCount, 10u);
-}
+    const auto compiled = CompileParticleSystem(sys);
+    ASSERT_TRUE(compiled.succeeded) << (compiled.diagnostics.empty() ? "" : compiled.diagnostics.front().message);
+    const auto &prog = compiled.system.emitters[0];
 
-TEST(ParticleSolver, EmitsSpawnAndDeathEvents)
-{
-    auto effect                        = MakeEffect();
-    effect.emitters.front().spawn.rate = 0.f;
-    const auto compiled                = CompileParticleEffect(effect);
-    ASSERT_TRUE(compiled.succeeded);
-    ParticleSolver solver;
-    ASSERT_TRUE(solver.Init(compiled.programs.front()));
-    solver.Step(0.1f, 1);
-    auto events = solver.DrainEvents();
-    ASSERT_EQ(events.size(), 1u);
-    EXPECT_EQ(events.front().type, ParticleEventType::SPAWN);
-    solver.Step(2.1f);
-    events = solver.DrainEvents();
-    ASSERT_FALSE(events.empty());
-    EXPECT_EQ(events.front().type, ParticleEventType::DEATH);
-}
+    CpuParticlePool     pool;
+    EmitterRuntimeState state;
+    ASSERT_TRUE(pool.Init(prog.capacity));
+    ParticleKernels::ExecuteEmitterInit(prog, 999u, state);
 
-TEST(ParticleSolver, RateScaleReducesSpawnRate)
-{
-    auto effect                        = MakeEffect();
-    effect.emitters.front().capacity   = 256;
-    effect.emitters.front().spawn.rate = 10.f;
-    const auto compiled                = CompileParticleEffect(effect);
-    ASSERT_TRUE(compiled.succeeded);
-    ParticleSolver solver;
-    ASSERT_TRUE(solver.Init(compiled.programs.front()));
-    solver.SetRateScale(.5f);
-    solver.Step(1.f);
-    EXPECT_EQ(solver.GetStorage().aliveCount, 5u);
-}
+    std::vector<ParticleUserParamValue> userVals = {
+        {Name("windVec"), ParticleUserParamType::VEC3, 0.f, {6.f, 0.f, 0.f}},
+        {Name("intensity"), ParticleUserParamType::FLOAT, 2.f},
+    };
+    EmitterFrameInput input;
+    input.deltaSeconds       = 0.1f;
+    input.resolvedUserParams = userVals;
 
-TEST(ParticleSolver, HandlesHundredThousandParticleBudget)
-{
-    auto effect                        = MakeEffect();
-    effect.emitters.front().capacity   = 100000;
-    effect.emitters.front().spawn.rate = 100000.f;
-    const auto compiled                = CompileParticleEffect(effect);
-    ASSERT_TRUE(compiled.succeeded);
-    ParticleSolver solver;
-    ASSERT_TRUE(solver.Init(compiled.programs.front()));
-    const auto start = std::chrono::steady_clock::now();
-    solver.Step(1.f);
-    for (uint32_t i = 0; i < 8; ++i)
-        solver.Step(1.f / 60.f);
-    const auto elapsed = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - start).count();
-    std::cout << "[ParticleBenchmark] 100k spawn + 8 updates: " << elapsed << " ms\n";
-    EXPECT_EQ(solver.GetStorage().aliveCount, 100000u);
-    EXPECT_LT(elapsed, 10000.f);
-}
+    EmitterStepOutput step;
+    ParticleKernels::ExecuteEmitterUpdate(prog, input, pool.aliveCount, state, step);
+    EXPECT_EQ(step.header.spawnCount, 20u); // burst=10 * intensity=2.
+    ParticleKernels::ExecuteParticleSpawn(prog, step.header, step.dynamicArena, pool);
+    EXPECT_EQ(pool.aliveCount, 20u);
 
-TEST(ParticleCompiler, RendererVariantKeyDistinguishesConfiguration)
-{
-    ParticleCompiledRenderer a;
-    a.type                     = ParticleRendererType::SPRITE;
-    a.blend                    = ParticleBlendMode::ALPHA;
-    ParticleCompiledRenderer b = a;
-    b.blend                    = ParticleBlendMode::ADDITIVE;
-    ParticleCompiledRenderer c = a;
-    c.texture                  = Uuid::CreateFromString("00000000-0000-0000-0000-000000000002");
-    EXPECT_NE(RendererVariantKey(a), RendererVariantKey(b));
-    EXPECT_NE(RendererVariantKey(a), RendererVariantKey(c));
-    EXPECT_EQ(RendererVariantKey(a), RendererVariantKey(a));
-}
-
-TEST(ParticleCompiler, HashIncludesCurvesBoundsAndSimulationSpace)
-{
-    auto               effect = MakeEffect();
-    ParticleModuleDesc size;
-    size.type = ParticleModuleType::SIZE_OVER_LIFE;
-    ParticleValue value;
-    value.kind       = ParticleValueKind::CURVE;
-    value.curve.keys = {{0.f, {1.f, 0.f, 0.f}}, {1.f, {2.f, 0.f, 0.f}}};
-    size.parameters.push_back({Name("size"), value});
-    effect.emitters.front().modules.push_back(size);
-    const auto first = CompileParticleEffect(effect);
-    ASSERT_TRUE(first.succeeded);
-    effect.emitters.front().modules.back().parameters.front().value.curve.keys.back().value.x = 3.f;
-    auto next                                                                                 = CompileParticleEffect(effect);
-    ASSERT_TRUE(next.succeeded);
-    EXPECT_NE(first.programs.front().hash, next.programs.front().hash);
-    const auto previous           = next.programs.front().hash;
-    effect.emitters.front().space = ParticleSimSpace::LOCAL;
-    next                          = CompileParticleEffect(effect);
-    ASSERT_TRUE(next.succeeded);
-    EXPECT_NE(previous, next.programs.front().hash);
-    effect.emitters.front().modules.back().parameters.front().value.kind = ParticleValueKind::PARAMETER;
-    next                                                                 = CompileParticleEffect(effect);
-    EXPECT_FALSE(next.succeeded);
-    EXPECT_TRUE(next.programs.empty());
-}
-
-TEST(ParticleSolver, RandomInitializationUsesSeedAndPreservesRange)
-{
-    auto effect                        = MakeEffect();
-    effect.emitters.front().spawn.rate = 0.f;
-    auto &size                         = effect.emitters.front().modules.front().parameters[1].value;
-    size.kind                          = ParticleValueKind::RANDOM;
-    size.range                         = {.2f, .5f};
-    const auto compiled                = CompileParticleEffect(effect);
-    ASSERT_TRUE(compiled.succeeded);
-    ParticleSolver first, second;
-    ASSERT_TRUE(first.Init(compiled.programs.front()));
-    ASSERT_TRUE(second.Init(compiled.programs.front()));
-    first.Step(.01f, 32);
-    second.Step(.01f, 32);
-    for (const auto slot : first.GetStorage().alive) {
-        EXPECT_GE(first.GetStorage().sizes[slot], .2f);
-        EXPECT_LE(first.GetStorage().sizes[slot], .5f);
-        EXPECT_EQ(first.GetStorage().sizes[slot], second.GetStorage().sizes[slot]);
-    }
-    EXPECT_NE(first.GetStorage().sizes[0], first.GetStorage().sizes[1]);
-}
-
-TEST(ParticleSolver, AuthoredUpdateOrderAndRepeatedModulesArePreserved)
-{
-    auto effect                        = MakeEffect();
-    effect.emitters.front().spawn.rate = 0.f;
-    auto reversed                      = effect;
-    std::swap(reversed.emitters.front().modules[1], reversed.emitters.front().modules[2]);
-    ParticleSolver first, second;
-    ASSERT_TRUE(first.Init(CompileParticleEffect(effect).programs.front()));
-    ASSERT_TRUE(second.Init(CompileParticleEffect(reversed).programs.front()));
-    first.Step(.1f, 1);
-    second.Step(.1f, 1);
-    EXPECT_NE(first.GetStorage().velocities[0].y, second.GetStorage().velocities[0].y);
-    effect.emitters.front().modules.push_back(effect.emitters.front().modules[1]);
-    ParticleSolver repeated;
-    ASSERT_TRUE(repeated.Init(CompileParticleEffect(effect).programs.front()));
-    repeated.Step(.1f, 1);
-    EXPECT_LT(repeated.GetStorage().velocities[0].y, first.GetStorage().velocities[0].y);
-}
-
-TEST(ParticleSolver, SpawnTransformAppliesDuringWarmupOnlyInWorldSpace)
-{
-    auto effect                                 = MakeEffect();
-    effect.emitters.front().spawn.warmupSeconds = .1f;
-    Matrix4 transform                           = Matrix4::Identity();
-    transform.Translate({5.f, 0.f, 0.f});
-    ParticleSolver world, local;
-    ASSERT_TRUE(world.Init(CompileParticleEffect(effect).programs.front(), {}, transform));
-    effect.emitters.front().space = ParticleSimSpace::LOCAL;
-    ASSERT_TRUE(local.Init(CompileParticleEffect(effect).programs.front(), {}, transform));
-    ASSERT_FALSE(world.GetStorage().alive.empty());
-    EXPECT_FLOAT_EQ(world.GetStorage().positions[world.GetStorage().alive.front()].x, 5.f);
-    EXPECT_FLOAT_EQ(local.GetStorage().positions[local.GetStorage().alive.front()].x, 0.f);
-}
-
-TEST(ParticleSolver, DeathSweepReusesAllSlotsAndDrainsWithoutDiscardingOtherEmitters)
-{
-    auto effect                        = MakeEffect();
-    effect.emitters.front().capacity   = 20000;
-    effect.emitters.front().spawn.rate = 0.f;
-    ParticleSolver solver;
-    ASSERT_TRUE(solver.Init(CompileParticleEffect(effect).programs.front()));
-    solver.Step(.01f, 20000);
-    std::vector<ParticleEvent> events;
-    solver.DrainEvents(events);
-    const auto spawnEvents = events.size();
-    solver.Step(3.f);
-    EXPECT_EQ(solver.GetStorage().aliveCount, 0u);
-    EXPECT_EQ(solver.GetStorage().freeList.size(), 20000u);
-    solver.DrainEvents(events);
-    EXPECT_GT(events.size(), spawnEvents);
-    const auto count = events.size();
-    solver.DrainEvents(events);
-    EXPECT_EQ(events.size(), count);
-    solver.Step(.01f, 20000);
-    EXPECT_EQ(solver.GetStorage().aliveCount, 20000u);
-}
-
-TEST(ParticleSolver, SpawnWorkIsBoundedByFreeCapacity)
-{
-    auto effect                                 = MakeEffect();
-    effect.emitters.front().spawn.rate          = 1e30f;
-    effect.emitters.front().spawn.burstInterval = 1e-30f;
-    effect.emitters.front().spawn.burstCount    = 1000000u;
-    ParticleSolver solver;
-    ASSERT_TRUE(solver.Init(CompileParticleEffect(effect).programs.front()));
-    solver.Step(.01f);
-    EXPECT_EQ(solver.GetStorage().aliveCount, effect.emitters.front().capacity);
-}
-
-TEST(ParticleCompiler, RejectsUnsupportedTargetsAndGridOutsideTheSharedLimit)
-{
-    auto effect                       = MakeEffect();
-    effect.emitters.front().simTarget = ParticleSimTarget::GPU;
-    EXPECT_FALSE(CompileParticleEffect(effect).succeeded);
-    effect.emitters.front().simTarget = ParticleSimTarget::CPU;
-    ParticleModuleDesc subUv;
-    subUv.type = ParticleModuleType::SUB_UV;
-    subUv.parameters.push_back({Name("columns"), ParticleValue{.constant = 65535.f}});
-    subUv.parameters.push_back({Name("rows"), ParticleValue{.constant = 65535.f}});
-    effect.emitters.front().modules.push_back(subUv);
-    EXPECT_TRUE(CompileParticleEffect(effect).succeeded);
-    effect.emitters.front().modules.back().parameters.front().value.constant = 65536.f;
-    EXPECT_FALSE(CompileParticleEffect(effect).succeeded);
-}
-
-TEST(ParticleSolver, InvalidProgramDoesNotReplaceAnInitializedSolver)
-{
-    const auto compiled = CompileParticleEffect(MakeEffect());
-    ASSERT_TRUE(compiled.succeeded);
-    ParticleSolver solver;
-    ASSERT_TRUE(solver.Init(compiled.programs.front()));
-    solver.Step(.1f, 2);
-    const auto count                   = solver.GetStorage().aliveCount;
-    const auto hash                    = solver.GetProgram().hash;
-    auto       invalid                 = compiled.programs.front();
-    invalid.updateModules.front().type = ParticleModuleType::END;
-    EXPECT_FALSE(solver.Init(invalid));
-    EXPECT_EQ(solver.GetStorage().aliveCount, count);
-    EXPECT_EQ(solver.GetProgram().hash, hash);
-    invalid               = compiled.programs.front();
-    invalid.layout.stride = 0;
-    EXPECT_FALSE(solver.Init(invalid));
-    EXPECT_EQ(solver.GetStorage().aliveCount, count);
-}
-
-TEST(ParticleSolver, RadialShellInitializesUniformSphereAndValidatesVelocityStretch)
-{
-    auto effect                               = MakeEffect();
-    effect.emitters.front().capacity          = 128;
-    effect.emitters.front().spawn.rate        = 0.f;
-    effect.emitters.front().modules.resize(1);
-    effect.emitters.front().modules.front().parameters.push_back({Name("radialRadius"), ParticleValue{.constant = 2.5f}});
-    effect.emitters.front().modules.front().parameters.push_back({Name("radialSpeed"), ParticleValue{.constant = 6.f}});
-    effect.emitters.front().renderers.front().velocityStretch = 0.12f;
-
-    const auto compiled = CompileParticleEffect(effect);
-    ASSERT_TRUE(compiled.succeeded);
-    EXPECT_FLOAT_EQ(compiled.programs.front().renderers.front().velocityStretch, 0.12f);
-
-    ParticleSolver solver;
-    ASSERT_TRUE(solver.Init(compiled.programs.front(), ParticleSolverDesc{.gravity = 0.f, .drag = 0.f}));
-    solver.Step(1.f / 60.f, 64);
-    const auto &storage = solver.GetStorage();
-    ASSERT_EQ(storage.aliveCount, 64u);
-    for (const auto slot : storage.alive) {
-        const auto &v     = storage.velocities[slot];
-        const float speed = std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
-        EXPECT_NEAR(speed, 6.f, 1e-3f);
-        const auto &p      = storage.positions[slot];
-        const float radius = std::sqrt(p.x * p.x + p.y * p.y + p.z * p.z);
-        EXPECT_NEAR(radius, 2.5f + 6.f / 60.f, 1e-3f);
+    for (int f = 0; f < 6; ++f) {
+        if (f > 0) {
+            ParticleKernels::ExecuteEmitterUpdate(prog, input, pool.aliveCount, state, step);
+            ParticleKernels::ExecuteParticleSpawn(prog, step.header, step.dynamicArena, pool);
+        }
+        ParticleKernels::ExecuteSolverUpdate(prog, step.header, step.dynamicArena, pool);
     }
 
-    auto badStretch                                           = effect;
-    badStretch.emitters.front().renderers.front().velocityStretch = -0.1f;
-    EXPECT_FALSE(CompileParticleEffect(badStretch).succeeded);
-    badStretch.emitters.front().renderers.front().velocityStretch = 11.f;
-    EXPECT_FALSE(CompileParticleEffect(badStretch).succeeded);
+    ASSERT_EQ(pool.aliveCount, 20u);
+    bool anyDistinctSize = false;
+    float firstSize      = pool.sizes[pool.alive[0]];
+    for (const uint32_t slot : pool.alive) {
+        const ParticleState s = pool.ReadSlot(slot);
+        // Planar collision keeps particles above y >= 0.
+        EXPECT_GE(s.position.y, -1e-4f);
+        // Dynamic wind pushes +X.
+        EXPECT_GT(s.position.x, 0.f);
+        // SizeOverLife MULTIPLY_INITIAL preserves initialSize * 2.0 (in [0.4, 0.8]).
+        EXPECT_NEAR(s.size, s.initialSize.x * 2.f, 1e-4f);
+        EXPECT_GE(s.size, 0.39f);
+        EXPECT_LE(s.size, 0.81f);
+        if (std::abs(s.size - firstSize) > 1e-3f)
+            anyDistinctSize = true;
+        // ColorOverLife MULTIPLY_INITIAL multiplies initialColor(0.5, 1, 0.5) * (0.5, 0.5, 1) = (0.25, 0.5, 0.5).
+        EXPECT_NEAR(s.color.r, 0.25f, 0.01f);
+        EXPECT_NEAR(s.color.g, 0.5f, 0.01f);
+        EXPECT_NEAR(s.color.b, 0.5f, 0.01f);
+    }
+    EXPECT_TRUE(anyDistinctSize);
+}
 
-    auto badRadial = effect;
-    badRadial.emitters.front().modules.front().parameters.back().value.constant = -1.f;
-    EXPECT_FALSE(CompileParticleEffect(badRadial).succeeded);
+TEST(ParticleCoreTest, KillBoxInvertAndEmitterOnceLifecycleComplete)
+{
+    ParticleSystemDesc  sys;
+    sys.settings.fixedBounds = {{-5.f, -5.f, -5.f}, {5.f, 5.f, 5.f}};
+    ParticleEmitterDesc em;
+    em.name     = Name("box_kill");
+    em.capacity = 32u;
+    em.emitterInit.push_back({Name("life"), true, EmitterLifecycleOp{0.2f, 0.f, ParticleLoopMode::ONCE, 1u}});
+    em.emitterUpdate.push_back({Name("burst"), true, SpawnBurstOp{0.f, 4u, 4u, 1u, 0.f, 1.f}});
+    em.particleSpawn.push_back({Name("init"), true, InitAttributesOp{MakeFloatConst(5.f)}});
+    em.particleSpawn.push_back({Name("vel"), true, InitVelocityLinearOp{MakeVec3Const({10.f, 0.f, 0.f})}});
+    em.solverUpdate.push_back({Name("solve"), true, SolveForcesOp{}});
+    em.solverUpdate.push_back({Name("keep_inside"), true, KillBoxConstraintOp{{-2.f, -2.f, -2.f}, {2.f, 2.f, 2.f}, true, ParticleSimSpace::WORLD}});
+    em.renderers.push_back({Name("sprite"), true, SpriteRendererConfig{}});
+    sys.emitters.push_back(std::move(em));
+
+    const auto compiled = CompileParticleSystem(sys);
+    ASSERT_TRUE(compiled.succeeded);
+    const auto &prog = compiled.system.emitters[0];
+
+    CpuParticlePool     pool;
+    EmitterRuntimeState state;
+    ASSERT_TRUE(pool.Init(prog.capacity));
+    ParticleKernels::ExecuteEmitterInit(prog, 1u, state);
+
+    EmitterFrameInput input;
+    input.deltaSeconds = 0.1f;
+    EmitterStepOutput step;
+    ParticleKernels::ExecuteEmitterUpdate(prog, input, pool.aliveCount, state, step);
+    ParticleKernels::ExecuteParticleSpawn(prog, step.header, step.dynamicArena, pool);
+    ParticleKernels::ExecuteSolverUpdate(prog, step.header, step.dynamicArena, pool);
+    EXPECT_EQ(pool.aliveCount, 4u); // x = 1.0, inside [-2, 2].
+
+    // Step twice more -> x = 3.0 -> outside inverted kill box -> killed!
+    for (int i = 0; i < 3; ++i) {
+        ParticleKernels::ExecuteEmitterUpdate(prog, input, pool.aliveCount, state, step);
+        ParticleKernels::ExecuteParticleSpawn(prog, step.header, step.dynamicArena, pool);
+        ParticleKernels::ExecuteSolverUpdate(prog, step.header, step.dynamicArena, pool);
+    }
+    EXPECT_EQ(pool.aliveCount, 0u);
+    EXPECT_EQ(state.lifecycleState, ParticleEmitterLifecycleState::COMPLETE);
+}
+
+TEST(ParticleCoreTest, FixedSeedSimulationIsDeterministic)
+{
+    const auto runOnce = []() {
+        ParticleSystemDesc sys = MakeBasicSystem();
+        sys.emitters[0].emitterInit.push_back({Name("seed"), true, EmitterSeedOp{ParticleSeedMode::FIXED, 1337u}});
+        const auto compiled = CompileParticleSystem(sys);
+        EXPECT_TRUE(compiled.succeeded);
+        const auto &prog = compiled.system.emitters[0];
+        CpuParticlePool     pool;
+        EmitterRuntimeState state;
+        EXPECT_TRUE(pool.Init(prog.capacity));
+        ParticleKernels::ExecuteEmitterInit(prog, 99u, state);
+        EmitterFrameInput input;
+        input.deltaSeconds = 0.05f;
+        EmitterStepOutput step;
+        for (int i = 0; i < 10; ++i) {
+            ParticleKernels::ExecuteEmitterUpdate(prog, input, pool.aliveCount, state, step);
+            ParticleKernels::ExecuteParticleSpawn(prog, step.header, step.dynamicArena, pool);
+            ParticleKernels::ExecuteSolverUpdate(prog, step.header, step.dynamicArena, pool);
+        }
+        std::vector<ParticleState> out;
+        for (uint32_t slot : pool.alive)
+            out.push_back(pool.ReadSlot(slot));
+        return out;
+    };
+
+    const auto a = runOnce();
+    const auto b = runOnce();
+    ASSERT_FALSE(a.empty());
+    ASSERT_EQ(a.size(), b.size());
+    for (size_t i = 0; i < a.size(); ++i) {
+        EXPECT_EQ(a[i].seed, b[i].seed);
+        EXPECT_FLOAT_EQ(a[i].position.x, b[i].position.x);
+        EXPECT_FLOAT_EQ(a[i].position.y, b[i].position.y);
+        EXPECT_FLOAT_EQ(a[i].position.z, b[i].position.z);
+        EXPECT_FLOAT_EQ(a[i].size, b[i].size);
+    }
+}
+
+TEST(ParticleCoreTest, CompilesAndValidatesRibbonRendererConfig)
+{
+    ParticleSystemDesc sys = MakeBasicSystem(ParticleSimTarget::CPU);
+    RibbonRendererConfig ribbon;
+    ribbon.blend        = ParticleBlendMode::ADDITIVE;
+    ribbon.width        = 0.25f;
+    ribbon.tessellation = 6u;
+    ribbon.faceCamera   = true;
+    sys.emitters[0].renderers.push_back(ParticleRendererNode{Name("ribbon"), true, ribbon});
+
+    const auto ok = CompileParticleSystem(sys);
+    ASSERT_TRUE(ok.succeeded) << (ok.diagnostics.empty() ? "" : ok.diagnostics.front().message);
+    ASSERT_EQ(ok.system.emitters[0].renderers.size(), 2u);
+    const auto &compiledRibbon = ok.system.emitters[0].renderers[1];
+    EXPECT_EQ(compiledRibbon.type, ParticleRendererType::RIBBON);
+    EXPECT_EQ(compiledRibbon.blend, ParticleBlendMode::ADDITIVE);
+    GpuRibbonRenderParams decoded;
+    ASSERT_TRUE(ReadGpuParamBlock(compiledRibbon.paramBlock, 0u, decoded));
+    EXPECT_FLOAT_EQ(decoded.widthTessFace.x, 0.25f);
+    EXPECT_FLOAT_EQ(decoded.widthTessFace.y, 6.f);
+    EXPECT_FLOAT_EQ(decoded.widthTessFace.z, 1.f);
+
+    // Invalid width / tessellation must fail compilation.
+    std::get<RibbonRendererConfig>(sys.emitters[0].renderers[1].payload).width = 0.f;
+    EXPECT_FALSE(CompileParticleSystem(sys).succeeded);
+    std::get<RibbonRendererConfig>(sys.emitters[0].renderers[1].payload).width        = 0.2f;
+    std::get<RibbonRendererConfig>(sys.emitters[0].renderers[1].payload).tessellation = 0u;
+    EXPECT_FALSE(CompileParticleSystem(sys).succeeded);
+    std::get<RibbonRendererConfig>(sys.emitters[0].renderers[1].payload).tessellation = 33u;
+    EXPECT_FALSE(CompileParticleSystem(sys).succeeded);
+}
+
+TEST(ParticleCoreTest, Batch1OpsRingTorusTangentialSpringQuadraticDragColorBySpeedFlickerSphereCollision)
+{
+    ParticleSystemDesc sys;
+    ParticleEmitterDesc em;
+    em.name      = Name("portal_ring");
+    em.simTarget = ParticleSimTarget::CPU;
+    em.simSpace  = ParticleSimSpace::LOCAL;
+    em.capacity  = 64u;
+    em.emitterInit = {
+        ParticleStageOpNode{Name("life"), true, EmitterLifecycleOp{2.f, 0.f, ParticleLoopMode::ONCE, 1u, ParticleCompletionMode::COMPLETE_WHEN_EMPTY}},
+        ParticleStageOpNode{Name("seed"), true, EmitterSeedOp{ParticleSeedMode::FIXED, 77u}},
+    };
+    em.emitterUpdate = {
+        ParticleStageOpNode{Name("burst"), true, SpawnBurstOp{0.f, 8u, 8u, 1u, 0.f, 1.f}},
+    };
+
+    InitAttributesOp init;
+    init.lifetime = MakeFloatConst(2.f);
+    init.size     = MakeFloatConst(0.5f);
+    init.color    = MakeColorConst({0.5f, 0.4f, 0.2f, 0.8f});
+
+    SpawnShapeRingOp ring;
+    ring.innerRadius        = 2.f;
+    ring.outerRadius        = 2.f;
+    ring.startAngleDeg      = 0.f;
+    ring.arcAngleDeg        = 180.f;
+    ring.distribution       = ParticleRingDistribution::UNIFORM;
+    ring.radiusScale.mode   = ParticleParamMode::CURVE;
+    ring.radiusScale.curve  = FloatCurve{{{0.f, 0.5f}, {1.f, 1.f}}}; // emitterNormAge 0 -> r=1.0
+
+    InitVelocityTangentialOp tang;
+    tang.origin          = {0.f, 0.f, 0.f};
+    tang.axis            = {0.f, 1.f, 0.f};
+    tang.tangentialSpeed = MakeFloatConst(6.f);
+    tang.radialSpeed     = MakeFloatConst(0.f);
+    tang.axialSpeed      = MakeFloatConst(0.f);
+
+    em.particleSpawn = {
+        ParticleStageOpNode{Name("init"), true, init},
+        ParticleStageOpNode{Name("ring"), true, ring},
+        ParticleStageOpNode{Name("tang"), true, tang},
+    };
+
+    RadialSpringForceOp spring;
+    spring.origin       = {0.f, 0.f, 0.f};
+    spring.axis         = {0.f, 1.f, 0.f};
+    spring.targetRadius = MakeFloatConst(2.f);
+    spring.stiffness    = MakeFloatConst(20.f);
+    spring.damping      = 1.f;
+    spring.cylindrical  = true;
+
+    SolveForcesOp solve;
+    solve.linearDrag    = MakeFloatConst(0.f);
+    solve.quadraticDrag = 0.25f;
+
+    ColorBySpeedOp cbs;
+    cbs.mode     = ParticleModifierMode::ADD;
+    cbs.minSpeed = 0.f;
+    cbs.maxSpeed = 10.f;
+    cbs.gradient = ColorGradient{{{0.f, {0.1f, 0.1f, 0.1f, 0.f}}, {1.f, {0.4f, 0.2f, 0.f, 0.1f}}}};
+
+    FlickerOverLifeOp flick;
+    flick.frequency   = 5.f;
+    flick.amplitude   = 0.5f;
+    flick.phaseJitter = 0.f;
+    flick.affectAlpha = true;
+    flick.affectSize  = true;
+
+    SphereCollisionConstraintOp sphereCol;
+    sphereCol.center   = {0.f, 0.f, 0.f};
+    sphereCol.radius   = 1.5f;
+    sphereCol.bounce   = 0.5f;
+    sphereCol.friction = 0.1f;
+    sphereCol.inside   = true;
+
+    em.solverUpdate = {
+        ParticleStageOpNode{Name("spring"), true, spring},
+        ParticleStageOpNode{Name("solve"), true, solve},
+        ParticleStageOpNode{Name("cbs"), true, cbs},
+        ParticleStageOpNode{Name("flick"), true, flick},
+        ParticleStageOpNode{Name("spcol"), true, sphereCol},
+    };
+
+    MeshRendererConfig meshCfg;
+    meshCfg.primitive     = ParticleMeshPrimitive::RING_DISC;
+    meshCfg.blend         = ParticleBlendMode::ADDITIVE;
+    meshCfg.emissiveScale = 2.5f;
+    em.renderers          = {ParticleRendererNode{Name("mesh"), true, meshCfg}};
+    sys.emitters.push_back(std::move(em));
+
+    const auto compiled = CompileParticleSystem(sys);
+    ASSERT_TRUE(compiled.succeeded) << (compiled.diagnostics.empty() ? "" : compiled.diagnostics.front().message);
+    const auto &prog = compiled.system.emitters[0];
+    ASSERT_EQ(prog.renderers.size(), 1u);
+    EXPECT_EQ(prog.renderers[0].type, ParticleRendererType::MESH);
+
+    EmitterRuntimeState state;
+    ParticleKernels::ExecuteEmitterInit(prog, 1u, state);
+    CpuParticlePool pool;
+    pool.Init(prog.capacity);
+
+    EmitterFrameInput in;
+    in.deltaSeconds = 0.05f;
+    EmitterStepOutput out;
+    ParticleKernels::ExecuteEmitterUpdate(prog, in, pool.aliveCount, state, out);
+    ASSERT_EQ(out.header.spawnCount, 8u);
+    ParticleKernels::ExecuteParticleSpawn(prog, out.header, out.dynamicArena, pool);
+    ASSERT_EQ(pool.aliveCount, 8u);
+
+    // Radius scale curve at t=0.025 (0.05/2.0) -> ~0.5125 -> radius ~1.025, uniform angles in [0, pi], tangential speed = 6.
+    for (uint32_t slot : pool.alive) {
+        const float r = std::sqrt(pool.positions[slot].x * pool.positions[slot].x + pool.positions[slot].z * pool.positions[slot].z);
+        EXPECT_NEAR(r, 1.025f, 0.05f);
+        const float spd = std::sqrt(pool.velocities[slot].x * pool.velocities[slot].x + pool.velocities[slot].z * pool.velocities[slot].z);
+        EXPECT_NEAR(spd, 6.f, 0.05f);
+    }
+
+    ParticleKernels::ExecuteSolverUpdate(prog, out.header, out.dynamicArena, pool);
+    for (uint32_t slot : pool.alive) {
+        // ColorBySpeed(ADD) must add RGB without wiping alpha to 0!
+        EXPECT_GT(pool.colors[slot].r, 0.5f);
+        EXPECT_GT(pool.colors[slot].a, 0.2f);
+        // Quadratic drag reduces speed below 6.
+        const float spd = std::sqrt(pool.velocities[slot].x * pool.velocities[slot].x + pool.velocities[slot].z * pool.velocities[slot].z);
+        EXPECT_LT(spd, 6.f);
+    }
+
+    // SpawnShapeTorusOp compiles and places particles on majorRadius +/- minorRadius.
+    ParticleSystemDesc torusSys;
+    ParticleEmitterDesc torusEm;
+    torusEm.name     = Name("torus");
+    torusEm.capacity = 32u;
+    torusEm.emitterInit.push_back({Name("life"), true, EmitterLifecycleOp{2.f, 0.f, ParticleLoopMode::ONCE, 1u}});
+    torusEm.emitterUpdate.push_back({Name("burst"), true, SpawnBurstOp{0.f, 16u, 16u, 1u, 0.f, 1.f}});
+    torusEm.particleSpawn.push_back({Name("init"), true, InitAttributesOp{MakeFloatConst(2.f)}});
+    SpawnShapeTorusOp torus;
+    torus.majorRadius = 3.f;
+    torus.minorRadius = 0.25f;
+    torus.surfaceOnly = true;
+    torusEm.particleSpawn.push_back(ParticleStageOpNode{Name("torus"), true, torus});
+    torusEm.renderers.push_back({Name("sprite"), true, SpriteRendererConfig{}});
+    torusSys.emitters.push_back(std::move(torusEm));
+    const auto torusCompiled = CompileParticleSystem(torusSys);
+    ASSERT_TRUE(torusCompiled.succeeded);
+    EmitterRuntimeState torusState;
+    CpuParticlePool     torusPool;
+    torusPool.Init(32u);
+    ParticleKernels::ExecuteEmitterInit(torusCompiled.system.emitters[0], 7u, torusState);
+    EmitterStepOutput torusOut;
+    ParticleKernels::ExecuteEmitterUpdate(torusCompiled.system.emitters[0], in, 0u, torusState, torusOut);
+    ParticleKernels::ExecuteParticleSpawn(torusCompiled.system.emitters[0], torusOut.header, torusOut.dynamicArena, torusPool);
+    ASSERT_EQ(torusPool.aliveCount, 16u);
+    for (const uint32_t slot : torusPool.alive) {
+        const Vector3 &p = torusPool.positions[slot];
+        const float    r = std::sqrt(p.x * p.x + p.z * p.z);
+        const float    d = std::sqrt((r - 3.f) * (r - 3.f) + p.y * p.y);
+        EXPECT_NEAR(d, 0.25f, 1e-3f);
+    }
+}
+
+TEST(ParticleCoreTest, SpawnBurstAdvancesEvenWhenBudgetIsZero)
+{
+    ParticleSystemDesc sys = MakeBasicSystem(ParticleSimTarget::CPU);
+    sys.emitters[0].emitterUpdate = {
+        ParticleStageOpNode{Name("burst"), true, SpawnBurstOp{0.05f, 5u, 5u, 3u, 0.1f, 1.f}},
+    };
+    const auto compiled = CompileParticleSystem(sys);
+    ASSERT_TRUE(compiled.succeeded);
+    const auto &prog = compiled.system.emitters[0];
+
+    EmitterRuntimeState state;
+    ParticleKernels::ExecuteEmitterInit(prog, 1u, state);
+    EmitterFrameInput in;
+    in.deltaSeconds = 0.06f;
+    in.allowSpawn   = false; // Starved/suppressed across first burst window at t=0.05!
+    EmitterStepOutput out;
+    ParticleKernels::ExecuteEmitterUpdate(prog, in, 0u, state, out);
+    EXPECT_EQ(out.header.spawnCount, 0u);
+
+    // Next cycle at t=0.15 must still fire once allowSpawn resumes.
+    in.allowSpawn   = true;
+    in.deltaSeconds = 0.10f;
+    ParticleKernels::ExecuteEmitterUpdate(prog, in, 0u, state, out);
+    EXPECT_EQ(out.header.spawnCount, 5u);
+}
+
+TEST(ParticleCoreTest, SubEmitterDagValidationAndCollisionEventChaining)
+{
+    ParticleSystemDesc sys;
+    auto parent      = MakeParticleEmitterPreset(ParticlePresetKind::SPARKS, Name("parent"));
+    parent.simTarget = ParticleSimTarget::CPU;
+    parent.emitterUpdate = {ParticleStageOpNode{Name("b"), true, SpawnBurstOp{0.f, 4u, 4u, 1u, 0.f, 1.f}}};
+    PlanarCollisionConstraintOp floorCol;
+    floorCol.planeNormal   = {0.f, 1.f, 0.f};
+    floorCol.planeDistance = 0.f;
+    floorCol.bounce        = 0.5f;
+    floorCol.killOnCollide = true;
+    parent.solverUpdate.push_back(ParticleStageOpNode{Name("floor"), true, floorCol});
+    parent.subEmitters.push_back(ParticleSubEmitterRule{Name("child"), ParticleEventTrigger::ON_COLLIDE, 3u, 1.f, 0.25f, true, 0.f});
+
+    auto child      = MakeParticleEmitterPreset(ParticlePresetKind::SPARKS, Name("child"));
+    child.simTarget = ParticleSimTarget::CPU;
+    child.emitterUpdate.clear(); // Pure event-driven child emitter!
+
+    sys.emitters.push_back(parent);
+    sys.emitters.push_back(child);
+
+    const auto compiled = CompileParticleSystem(sys);
+    ASSERT_TRUE(compiled.succeeded) << (compiled.diagnostics.empty() ? "" : compiled.diagnostics.front().message);
+    EXPECT_NE(compiled.system.emitters[0].eventTriggerMask & (1u << static_cast<uint32_t>(ParticleEventTrigger::ON_COLLIDE)), 0u);
+    ASSERT_EQ(compiled.system.emitters[0].subEmitters.size(), 1u);
+    EXPECT_EQ(compiled.system.emitters[0].subEmitters[0].targetEmitterIndex, 1u);
+
+    // Cycle (child -> parent) must be rejected!
+    ParticleSystemDesc cyclic = sys;
+    cyclic.emitters[1].subEmitters.push_back(ParticleSubEmitterRule{Name("parent"), ParticleEventTrigger::ON_DEATH, 1u});
+    EXPECT_FALSE(CompileParticleSystem(cyclic).succeeded);
+
+    // Self-loop must be rejected!
+    ParticleSystemDesc selfLoop = sys;
+    selfLoop.emitters[0].subEmitters.push_back(ParticleSubEmitterRule{Name("parent"), ParticleEventTrigger::ON_BIRTH, 1u});
+    EXPECT_FALSE(CompileParticleSystem(selfLoop).succeeded);
+
+    // Run parent CPU simulation and verify ON_COLLIDE events spawn 3x child particles per impact.
+    const auto &pProg = compiled.system.emitters[0];
+    const auto &cProg = compiled.system.emitters[1];
+    EmitterRuntimeState pState, cState;
+    ParticleKernels::ExecuteEmitterInit(pProg, 1u, pState);
+    ParticleKernels::ExecuteEmitterInit(cProg, 2u, cState);
+    CpuParticlePool pPool, cPool;
+    pPool.Init(pProg.capacity);
+    cPool.Init(cProg.capacity);
+
+    EmitterFrameInput in;
+    in.deltaSeconds = 0.05f;
+    EmitterStepOutput pOut, cOut;
+    ParticleKernels::ExecuteEmitterUpdate(pProg, in, pPool.aliveCount, pState, pOut);
+    ParticleKernels::ExecuteParticleSpawn(pProg, pOut.header, pOut.dynamicArena, pPool);
+    ASSERT_EQ(pPool.aliveCount, 4u);
+    // Force all 4 parent particles downward through y=0 so they collide on this step.
+    for (uint32_t slot : pPool.alive) {
+        pPool.positions[slot]  = {0.f, 0.02f, 0.f};
+        pPool.velocities[slot] = {0.f, -5.f, 0.f};
+    }
+    std::vector<GpuParticleEvent> events;
+    ParticleKernels::ExecuteSolverUpdate(pProg, pOut.header, pOut.dynamicArena, pPool, &events);
+    ASSERT_EQ(events.size(), 4u);
+    EXPECT_EQ(pPool.aliveCount, 0u); // killOnCollide
+    for (const auto &evt : events)
+        EXPECT_NEAR(evt.positionSize.y, 0.f, 1e-4f); // Projected onto collision plane before kill.
+
+    ParticleKernels::ExecuteEmitterUpdate(cProg, in, cPool.aliveCount, cState, cOut);
+    GpuSubEmitterSpawnHeader subHdr;
+    subHdr.eventCount    = static_cast<uint32_t>(events.size());
+    subHdr.spawnPerEvent = pProg.subEmitters[0].spawnCount;
+    subHdr.triggerFilter = static_cast<uint32_t>(pProg.subEmitters[0].trigger);
+    subHdr.inheritColor  = pProg.subEmitters[0].inheritColor ? 1u : 0u;
+    subHdr.probability   = pProg.subEmitters[0].probability;
+    subHdr.inheritVel    = pProg.subEmitters[0].inheritVelocity;
+    subHdr.inheritSize   = pProg.subEmitters[0].inheritSizeScale;
+    subHdr.ruleSeed      = 1u;
+    ParticleKernels::ExecuteParticleSpawnFromEvents(cProg, cOut.header, cOut.dynamicArena, subHdr, events, cPool);
+    EXPECT_EQ(cPool.aliveCount, 12u); // 4 impacts * 3 child sparks
+}
+
+TEST(ParticleCoreTest, SubUvModesPresetsNanSafetyFlickerStabilityAndOnceFinalFrameBurst)
+{
+    // 1. SubUvAnimationOp must compile and validate cleanly in all 4 modes (not fail NaN check).
+    for (const ParticleSubUvMode mode :
+         {ParticleSubUvMode::LINEAR_OVER_LIFE, ParticleSubUvMode::CURVE, ParticleSubUvMode::FPS_LOOP, ParticleSubUvMode::RANDOM_STATIC}) {
+        ParticleSystemDesc sys = MakeBasicSystem(ParticleSimTarget::GPU);
+        SubUvAnimationOp   sub;
+        sub.columns = 4u;
+        sub.rows    = 4u;
+        sub.mode    = mode;
+        sub.fps     = 12.f;
+        if (mode == ParticleSubUvMode::CURVE)
+            sub.frameCurve = FloatCurve{{{0.f, 0.f}, {1.f, 15.f}}};
+        sys.emitters[0].solverUpdate.push_back({Name("subuv"), true, sub});
+        const auto compiled = CompileParticleSystem(sys);
+        ASSERT_TRUE(compiled.succeeded) << (compiled.diagnostics.empty() ? "" : compiled.diagnostics.front().message);
+        std::string err;
+        EXPECT_TRUE(ValidateCompiledSystem(compiled.system, err)) << err;
+    }
+
+    // 2. Presets must preserve SolveForcesOp::maxSpeed > 0 and quadraticDrag == 0 after field ordering fix.
+    const auto sparksPreset = MakeParticleEmitterPreset(ParticlePresetKind::SPARKS, Name("sparks"));
+    bool       foundSolve   = false;
+    for (const auto &node : sparksPreset.solverUpdate) {
+        if (const auto *sf = std::get_if<SolveForcesOp>(&node.payload)) {
+            foundSolve = true;
+            EXPECT_FLOAT_EQ(sf->maxSpeed, 15.f);
+            EXPECT_FLOAT_EQ(sf->quadraticDrag, 0.f);
+            EXPECT_FLOAT_EQ(sf->angularDrag, 0.f);
+        }
+    }
+    EXPECT_TRUE(foundSolve);
+
+    // 3. Standalone FlickerOverLifeOp (no prior Size/ColorOverLifeOp) must not decay to 0 over many frames.
+    {
+        ParticleSystemDesc  sys;
+        ParticleEmitterDesc em;
+        em.name     = Name("flicker_only");
+        em.capacity = 8u;
+        em.emitterInit.push_back({Name("life"), true, EmitterLifecycleOp{5.f, 0.f, ParticleLoopMode::ONCE, 1u}});
+        em.emitterUpdate.push_back({Name("burst"), true, SpawnBurstOp{0.f, 4u, 4u, 1u, 0.f, 1.f}});
+        InitAttributesOp init;
+        init.lifetime = MakeFloatConst(5.f);
+        init.size     = MakeFloatConst(1.f);
+        init.color    = MakeColorConst({1.f, 1.f, 1.f, 1.f});
+        em.particleSpawn.push_back({Name("init"), true, init});
+        em.solverUpdate.push_back({Name("flick"), true, FlickerOverLifeOp{4.f, 0.5f, 0.f, true, true}});
+        em.renderers.push_back({Name("sprite"), true, SpriteRendererConfig{}});
+        sys.emitters.push_back(std::move(em));
+
+        const auto compiled = CompileParticleSystem(sys);
+        ASSERT_TRUE(compiled.succeeded);
+        const auto &prog = compiled.system.emitters[0];
+        EmitterRuntimeState state;
+        CpuParticlePool     pool;
+        pool.Init(prog.capacity);
+        ParticleKernels::ExecuteEmitterInit(prog, 1u, state);
+        EmitterFrameInput in;
+        in.deltaSeconds = 0.05f;
+        EmitterStepOutput out;
+        for (int f = 0; f < 40; ++f) {
+            ParticleKernels::ExecuteEmitterUpdate(prog, in, pool.aliveCount, state, out);
+            ParticleKernels::ExecuteParticleSpawn(prog, out.header, out.dynamicArena, pool);
+            ParticleKernels::ExecuteSolverUpdate(prog, out.header, out.dynamicArena, pool);
+        }
+        ASSERT_EQ(pool.aliveCount, 4u);
+        for (const uint32_t slot : pool.alive) {
+            EXPECT_GE(pool.sizes[slot], 0.49f);
+            EXPECT_GE(pool.colors[slot].a, 0.49f);
+        }
+    }
+
+    // 4. NaN user parameters and LUT NaN samples must remain finite and in-bounds; ONCE burst on final frame stays COMPLETING.
+    {
+        ParticleSystemDesc  sys;
+        sys.userParameters.push_back({Name("lifeParam"), ParticleUserParamType::FLOAT, 1.f});
+        ParticleEmitterDesc em;
+        em.name     = Name("nan_and_once");
+        em.capacity = 8u;
+        em.emitterInit.push_back({Name("life"), true, EmitterLifecycleOp{0.1f, 0.f, ParticleLoopMode::ONCE, 1u}});
+        em.emitterUpdate.push_back({Name("burst"), true, SpawnBurstOp{0.f, 2u, 2u, 1u, 0.f, 1.f}});
+        InitAttributesOp init;
+        init.lifetime = MakeFloatUserParam("lifeParam");
+        em.particleSpawn.push_back({Name("init"), true, init});
+        em.solverUpdate.push_back({Name("size"), true, SizeOverLifeOp{ParticleModifierMode::MULTIPLY_INITIAL, {{{0.f, 1.f}, {1.f, 0.5f}}}}});
+        em.renderers.push_back({Name("sprite"), true, SpriteRendererConfig{}});
+        sys.emitters.push_back(std::move(em));
+
+        const auto compiled = CompileParticleSystem(sys);
+        ASSERT_TRUE(compiled.succeeded);
+        const auto &prog = compiled.system.emitters[0];
+        const Vector4 nanSample = prog.lutAtlas.Sample(0u, std::numeric_limits<float>::quiet_NaN());
+        EXPECT_TRUE(std::isfinite(nanSample.x));
+
+        EmitterRuntimeState state;
+        CpuParticlePool     pool;
+        pool.Init(prog.capacity);
+        ParticleKernels::ExecuteEmitterInit(prog, 1u, state);
+        std::vector<ParticleUserParamValue> nanParams = {
+            {Name("lifeParam"), ParticleUserParamType::FLOAT, std::numeric_limits<float>::quiet_NaN()},
+        };
+        EmitterFrameInput in;
+        in.deltaSeconds       = 0.2f; // Exceeds duration=0.1 on frame 0 while bursting!
+        in.resolvedUserParams = nanParams;
+        EmitterStepOutput out;
+        ParticleKernels::ExecuteEmitterUpdate(prog, in, pool.aliveCount, state, out);
+        EXPECT_EQ(out.header.spawnCount, 2u);
+        EXPECT_EQ(state.lifecycleState, ParticleEmitterLifecycleState::COMPLETING);
+        ParticleKernels::ExecuteParticleSpawn(prog, out.header, out.dynamicArena, pool);
+        ASSERT_EQ(pool.aliveCount, 2u);
+        for (const uint32_t slot : pool.alive)
+            EXPECT_TRUE(std::isfinite(pool.lifetimes[slot]) && pool.lifetimes[slot] > 0.f);
+    }
+
+    // 5. Reject unsupported RANGE on scalar force ops and coneAngleDeg == 90.
+    {
+        ParticleSystemDesc sys = MakeBasicSystem();
+        sys.emitters[0].solverUpdate.push_back(
+            {Name("bad_grav"), true, GravityForceOp{MakeVec3Const({0.f, -9.8f, 0.f}), MakeFloatRange(0.5f, 2.f), ParticleSimSpace::WORLD}});
+        EXPECT_FALSE(CompileParticleSystem(sys).succeeded);
+
+        ParticleSystemDesc coneSys = MakeBasicSystem();
+        coneSys.emitters[0].particleSpawn.push_back({Name("bad_cone"), true, SpawnShapeConeOp{{}, {}, 0.1f, 90.f, 1.f, false}});
+        EXPECT_FALSE(CompileParticleSystem(coneSys).succeeded);
+    }
 }
