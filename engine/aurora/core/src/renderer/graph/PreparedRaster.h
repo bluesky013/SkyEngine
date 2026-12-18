@@ -32,6 +32,7 @@ namespace sky::aurora {
         uint16_t                 vertexMask       = 0;
         BlendState               blend;
         RasterDepthState         depth;
+        CullingModeFlags         cullMode = CullModeFlagBits::NONE;
         RenderMaterialParameters parameters;
     };
     struct PreparedMaterialTechniques {
@@ -86,5 +87,6 @@ namespace sky::aurora {
                                                                        const PreparedRasterIndex &,
                                                                        Name                 tag,
                                                                        Rect2D               scissor,
-                                                                       const ShaderVariant &pipelineValues = {});
+                                                                       const ShaderVariant &pipelineValues = {},
+                                                                       std::span<const std::shared_ptr<const RenderInstanceData>> instances = {});
 } // namespace sky::aurora

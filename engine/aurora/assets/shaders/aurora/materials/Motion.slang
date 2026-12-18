@@ -6,6 +6,9 @@
 #if SKINNED
 #include <aurora/materials/Skinning.slangh>
 #endif
+#if INSTANCED
+#include <aurora/materials/Instancing.slangh>
+#endif
 
 struct MotionVertex {
     float4 position : SV_Position;
@@ -16,6 +19,8 @@ struct MotionVertex {
 
 #if SKINNED
 MotionVertex VSMain(float3 position : POSITION, uint4 joints : JOINTS, float4 weights : WEIGHTS)
+#elif INSTANCED
+MotionVertex VSMain(float3 position : POSITION, uint instanceId : SV_InstanceID)
 #else
 MotionVertex VSMain(float3 position : POSITION)
 #endif
@@ -31,8 +36,14 @@ MotionVertex VSMain(float3 position : POSITION)
     }
     position = SkinPosition(position, joints, weights);
 #endif
+#if INSTANCED
+    float4x4 instanceTransform = InstanceMatrix(instanceId);
+    float4 world = mul(gSceneBatch.world, mul(instanceTransform, float4(position, 1)));
+    float4 oldWorld = mul(gMotionBatch.previousWorld, mul(instanceTransform, float4(previous, 1)));
+#else
     float4 world = mul(gSceneBatch.world, float4(position, 1));
     float4 oldWorld = mul(gMotionBatch.previousWorld, float4(previous, 1));
+#endif
     MotionVertex result;
     result.position = mul(gMotionPass.rasterViewProjection, world);
     result.current = mul(gMotionPass.viewProjection, world);

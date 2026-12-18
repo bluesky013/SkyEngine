@@ -284,6 +284,35 @@ namespace sky::editor {
         bool                                    quitAfterGpuProfile = false;
         bool                                    screenshotRequested = false;
         bool                                    screenshotTimedOut  = false;
+        struct CameraTourWaypoint {
+            std::string name;
+            Vector3     position{0.f, 0.f, 0.f};
+            Vector3     target{0.f, 0.f, 0.f};
+            uint32_t    frames = 60;
+            std::string screenshot;
+        };
+        struct CameraTourState {
+            bool                            active       = false;
+            bool                            finished     = false;
+            bool                            quitWhenDone = false;
+            bool                            inWarmup     = true;
+            bool                            waitingShot  = false;
+            uint32_t                        warmupFrames = 45;
+            uint32_t                        phaseFrame   = 0;
+            size_t                          waypointIdx  = 0;
+            uint64_t                        lastRenderFrame = 0;
+            std::string                     outDir;
+            std::string                     pendingShotPath;
+            std::vector<CameraTourWaypoint> waypoints;
+            double                          lastStreamingMs    = 0.0;
+            double                          lastRendererTickMs = 0.0;
+        };
+        CameraTourState                         cameraTour;
+        bool                                    skipUserLayout = false;
+        FrameProfilerSample                     lastProfilerSample;
+        bool                                    hasLastProfilerSample = false;
+        bool                                    LoadCameraTour(const std::string &path);
+        void                                    UpdateCameraTour(sky::World *displayWorld);
 
         SceneDocument *lastDocPtr      = nullptr; // detects document switches
         bool           lastDocDirty    = false;

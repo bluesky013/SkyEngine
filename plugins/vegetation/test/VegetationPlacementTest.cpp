@@ -145,3 +145,38 @@ TEST(VegetationPlacementTest, QueryDensityReportsBiomeDensity)
     surface.valid = false;
     EXPECT_FLOAT_EQ(QueryDensity(surface, palette, Vector3(1.f, 0.f, 1.f)), 0.f);
 }
+
+TEST(VegetationPlacementTest, ExclusionMaskCarvesRoadsAndBuildingsAndBatchesInstances)
+{
+    TestSurface surface;
+    surface.cellSize = 16.f;
+
+    VegetationBiome biome;
+    biome.id          = 7;
+    biome.maxSlopeDeg = 45.f;
+    biome.layerIndex  = -1;
+    biome.density     = 1.f;
+    VegetationSpecies oak;
+    oak.mesh    = Uuid::CreateWithSeed(101);
+    oak.density = 1.f;
+    biome.species.push_back(oak);
+    VegetationPalette palette{{biome}};
+
+    VegetationPlacementConfig config;
+    config.pointsPerSquareMeter = 1.f;
+    config.exclusion.boxes.push_back({Vector3(0.f, -10.f, 0.f), Vector3(8.f, 10.f, 8.f)});
+    config.exclusion.corridors.push_back({{Vector3(0.f, 0.f, 12.f), Vector3(16.f, 0.f, 12.f)}, 2.5f});
+
+    std::vector<VegetationInstance> instances;
+    const uint32_t                  count = GenerateCellInstances(surface, config, palette, 0, 0, 1.f, instances);
+    EXPECT_GT(count, 0u);
+    EXPECT_LT(count, 256u);
+    for (const auto &inst : instances) {
+        EXPECT_FALSE(config.exclusion.IsExcluded(inst.position));
+    }
+
+    const auto batches = BuildVegetationInstanceBatches(palette, instances);
+    ASSERT_EQ(batches.size(), 1u);
+    EXPECT_EQ(batches[0].mesh, oak.mesh);
+    EXPECT_EQ(batches[0].transforms.size(), instances.size());
+}

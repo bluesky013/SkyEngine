@@ -95,7 +95,8 @@ namespace sky::aurora {
                                std::function<AssetPtr(const Uuid &)>                loader       = {},
                                FileSystemPtr                                        products     = {},
                                std::shared_ptr<const SceneMaterialCapabilitySource> capabilities = {},
-                               SceneMaterialCompilation                             compilation  = SceneMaterialCompilation::Synchronous)
+                               SceneMaterialCompilation                             compilation  = SceneMaterialCompilation::Synchronous,
+                               SceneAssetSourceLimits                               limits       = {})
     {
         auto surface     = std::make_shared<SceneMaterialCapabilitySource>();
         surface->resolve = [capabilities](const Uuid &id, const MaterialAssetData &data, uint64_t revision) {
@@ -110,7 +111,7 @@ namespace sky::aurora {
                     return asset;
                 return loader ? loader(id) : AssetManager::Get()->LoadAsset(id);
             },
-            std::move(products), std::move(surface), compilation);
+            std::move(products), std::move(surface), compilation, limits);
     }
     class SceneFixtureCatalog final : public ISourceCatalog {
     public:

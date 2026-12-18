@@ -7,12 +7,12 @@
 
 #include <aurora/adaptor/assets/LodGroupAsset.h>
 #include <aurora/adaptor/components/AuroraComponentData.h>
+#include <aurora/adaptor/renderer/SceneComponentEvent.h>
 #include <framework/asset/AssetManager.h>
-#include <framework/world/Component.h>
 
 namespace sky::aurora {
 
-    class LodGroupComponent : public ComponentAdaptor<LodGroupComponentData> {
+    class LodGroupComponent : public SceneComponentAdaptor<LodGroupComponentData> {
     public:
         LodGroupComponent()           = default;
         ~LodGroupComponent() override = default;
@@ -29,6 +29,7 @@ namespace sky::aurora {
                 return;
             }
             lodGroupAsset = uuid ? AssetManager::Get()->LoadAsset<sky::aurora::LodGroup>(uuid) : std::shared_ptr<Asset<sky::aurora::LodGroup>>{};
+            OnDataChanged("lodGroup");
         }
         const Uuid &GetLodGroupUuid() const
         {
@@ -38,6 +39,7 @@ namespace sky::aurora {
         void SetCastShadow(bool value)
         {
             data.castShadow = value;
+            OnDataChanged("castShadow");
         }
         bool GetCastShadow() const
         {
@@ -47,6 +49,7 @@ namespace sky::aurora {
         void SetReceiveShadow(bool value)
         {
             data.receiveShadow = value;
+            OnDataChanged("receiveShadow");
         }
         bool GetReceiveShadow() const
         {

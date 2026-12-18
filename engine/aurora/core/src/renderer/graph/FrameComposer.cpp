@@ -532,11 +532,13 @@ namespace sky::aurora {
         if (tag.Empty() || list >= PreparedDrawList::END)
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Scene queue requires a Tag and a known draw list"};
         const auto         &packets  = list == PreparedDrawList::VISIBLE ? view->draws : view->shadowCasters;
-        const auto          skinning = view->skinning ? std::span<const std::shared_ptr<const RenderSkinningData>>{*view->skinning}
-                                                      : std::span<const std::shared_ptr<const RenderSkinningData>>{};
+        const auto          skinning  = view->skinning ? std::span<const std::shared_ptr<const RenderSkinningData>>{*view->skinning}
+                                                       : std::span<const std::shared_ptr<const RenderSkinningData>>{};
+        const auto          instances = view->instances ? std::span<const std::shared_ptr<const RenderInstanceData>>{*view->instances}
+                                                        : std::span<const std::shared_ptr<const RenderInstanceData>>{};
         const ShaderVariant empty;
         auto resolved = ResolvePreparedRaster(device, context, inputs.lease, builder, view->view.scene, packets, skinning, *rasterIndex, tag, scissor,
-                                              pipelineValues ? *pipelineValues : empty);
+                                              pipelineValues ? *pipelineValues : empty, instances);
         if (const auto *error = std::get_if<FrameError>(&resolved))
             return *error;
         return std::move(std::get<PreparedRasterView>(resolved).draws);

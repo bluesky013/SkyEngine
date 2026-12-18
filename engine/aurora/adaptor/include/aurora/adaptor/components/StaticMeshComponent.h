@@ -22,6 +22,7 @@ namespace sky::aurora {
         void SetMeshUuid(const Uuid &uuid)
         {
             data.mesh = uuid;
+            OnDataChanged("mesh");
         }
         const Uuid &GetMeshUuid() const
         {
@@ -33,6 +34,7 @@ namespace sky::aurora {
         void SetMaterialUuid(const Uuid &uuid)
         {
             data.material = uuid;
+            OnDataChanged("material");
         }
         const Uuid &GetMaterialUuid() const
         {
@@ -42,6 +44,7 @@ namespace sky::aurora {
         void SetCastShadow(bool value)
         {
             data.castShadow = value;
+            OnDataChanged("castShadow");
         }
         bool GetCastShadow() const
         {
@@ -51,6 +54,7 @@ namespace sky::aurora {
         void SetReceiveShadow(bool value)
         {
             data.receiveShadow = value;
+            OnDataChanged("receiveShadow");
         }
         bool GetReceiveShadow() const
         {

@@ -306,9 +306,7 @@ namespace sky::aurora {
         if (image) {
             const auto &layout = *entry->candidate->metadata.image;
             const auto &desc   = image->descriptor;
-            const auto  format = layout.format == RenderImageFormat::RGBA16_FLOAT ? PixelFormat::RGBA16_SFLOAT
-                                 : layout.format == RenderImageFormat::RGBA8_SRGB ? PixelFormat::RGBA8_SRGB
-                                                                                  : PixelFormat::RGBA8_UNORM;
+            const auto  format = RenderImageToPixelFormat(layout.format);
             if (!image->image || !image->tracking || image->state != ImageLayout::GENERAL || desc.imageType != ImageType::IMAGE_2D ||
                 desc.extent.width != layout.width || desc.extent.height != layout.height || desc.extent.depth != 1 ||
                 desc.mipLevels != layout.mipLevels || desc.arrayLayers != layout.arrayLayers || desc.format != format ||

@@ -141,3 +141,45 @@ TEST(LayeredSceneDocumentTest, IncrementalSyncSparseTransformUndoAndPrefabOverri
     EXPECT_FALSE(flatDoc.Load());
     EXPECT_FALSE(flatDoc.GetLastError().empty());
 }
+
+TEST(LayeredSceneDocumentTest, PayloadLoadAndUnloadSyncsIncrementallyWithoutWorldRebuild)
+{
+    TempDir tmp;
+
+    const fs::path              payloadPath = tmp.path / "assets/payloads/district.payload.world";
+    std::unique_ptr<SceneStage> payloadStage;
+    ASSERT_TRUE(SceneStage::CreatePrefab(payloadPath.string(), "DistrictRoot", payloadStage));
+    std::string propPath;
+    ASSERT_TRUE(payloadStage->CreatePrim("/DistrictRoot", "Kiosk", "Actor", Uuid::Create(), propPath));
+    ASSERT_TRUE(payloadStage->SetTranslate(propPath, Vector3(5.0F, 0.0F, 7.0F)));
+    ASSERT_TRUE(payloadStage->Save());
+
+    const fs::path              scenePath = tmp.path / "assets/levels/metro.world";
+    std::unique_ptr<SceneStage> stage;
+    ASSERT_TRUE(SceneStage::Create(scenePath.string(), stage));
+    std::string districtPath;
+    ASSERT_TRUE(stage->CreatePrim("", "DistrictA", "Scope", Uuid::Create(), districtPath));
+    ASSERT_TRUE(stage->AddPayload(districtPath, "../../../payloads/district.payload.world", "/DistrictRoot"));
+    ASSERT_TRUE(stage->Save());
+
+    SceneDocumentOpenContext ctx{Uuid::Create(), tmp.path.string(), scenePath.string(), {}, {}};
+    LayeredSceneDocument     doc(ctx);
+    ASSERT_TRUE(doc.LoadWithPolicy(SceneLoadPolicy::LOAD_NONE)) << doc.GetLastError();
+    EXPECT_FALSE(doc.IsDirty());
+    EXPECT_FALSE(doc.IsPayloadLoaded(districtPath));
+    EXPECT_EQ(doc.GetWorld()->GetActors().size(), 1u); // Only DistrictA container prim
+
+    const uint64_t genBefore = doc.GetProjectionGeneration();
+
+    ASSERT_TRUE(doc.LoadPayload(districtPath)) << doc.GetLastError();
+    EXPECT_EQ(doc.GetProjectionGeneration(), genBefore);
+    EXPECT_FALSE(doc.IsDirty());
+    EXPECT_TRUE(doc.IsPayloadLoaded(districtPath));
+    EXPECT_EQ(doc.GetWorld()->GetActors().size(), 2u); // DistrictA + Kiosk
+
+    ASSERT_TRUE(doc.UnloadPayload(districtPath)) << doc.GetLastError();
+    EXPECT_EQ(doc.GetProjectionGeneration(), genBefore);
+    EXPECT_FALSE(doc.IsDirty());
+    EXPECT_FALSE(doc.IsPayloadLoaded(districtPath));
+    EXPECT_EQ(doc.GetWorld()->GetActors().size(), 1u);
+}

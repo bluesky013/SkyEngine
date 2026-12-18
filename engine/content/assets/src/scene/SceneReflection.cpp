@@ -552,7 +552,7 @@ namespace sky::scene {
                 } else {
                     return false;
                 }
-                if (ref.empty()) {
+                if (ref.empty() || ref == Uuid{}.ToString()) {
                     out = Any(Uuid{});
                     return true;
                 }

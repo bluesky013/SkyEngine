@@ -204,16 +204,16 @@ namespace sky::editor {
         // half the center column. Set explicit ratios for a balanced UE/Blender-like layout.
         if (auto *rootSplit = static_cast<SplitNode *>(layoutModel.GetRoot())) {
             if (rootSplit->children.size() == 2 && IsSplit(rootSplit->children[1].get())) {
-                rootSplit->ratios = {0.22f, 0.78f}; // outliner | rest
+                rootSplit->ratios = skipUserLayout ? std::vector<float>{0.10f, 0.90f} : std::vector<float>{0.22f, 0.78f}; // outliner | rest
                 auto *inner       = static_cast<SplitNode *>(rootSplit->children[1].get());
                 if (inner->children.size() == 2) {
-                    inner->ratios = {0.68f, 0.32f}; // (viewport/outputlog) | inspector
+                    inner->ratios = skipUserLayout ? std::vector<float>{0.90f, 0.10f} : std::vector<float>{0.68f, 0.32f}; // (viewport/outputlog) | inspector
                     // The vertical split nests the viewport over the bottom dock (asset browser +
                     // console); without this it defaults to a half-height dock.
                     if (IsSplit(inner->children[0].get())) {
                         auto *center = static_cast<SplitNode *>(inner->children[0].get());
                         if (center->orientation == SplitOrientation::VERTICAL && center->children.size() == 2) {
-                            center->ratios = {0.75f, 0.25f}; // viewport | bottom dock
+                            center->ratios = skipUserLayout ? std::vector<float>{0.90f, 0.10f} : std::vector<float>{0.75f, 0.25f}; // viewport | bottom dock
                         }
                     }
                 }
@@ -224,13 +224,17 @@ namespace sky::editor {
         layoutModel.CaptureDefault();
 
         // Per-user layout: restore a saved arrangement when present/valid, else
-        // keep the default built above.
-        layoutPath = LayoutPersistence::GetDefaultPath();
-        if (!layoutPath.empty()) {
-            std::vector<std::string> layoutWarnings;
-            if (LayoutPersistence::Load(layoutPath, layoutModel, &panelRegistry, &layoutWarnings)) {
-                LOG_I(TAG, "restored editor layout from %s", layoutPath.c_str());
+        // keep the default built above. Automated camera tours leave user layout untouched.
+        if (!skipUserLayout) {
+            layoutPath = LayoutPersistence::GetDefaultPath();
+            if (!layoutPath.empty()) {
+                std::vector<std::string> layoutWarnings;
+                if (LayoutPersistence::Load(layoutPath, layoutModel, &panelRegistry, &layoutWarnings)) {
+                    LOG_I(TAG, "restored editor layout from %s", layoutPath.c_str());
+                }
             }
+        } else {
+            layoutPath.clear();
         }
 
         shell.SetTextSystem(renderer.GetTextSystem());

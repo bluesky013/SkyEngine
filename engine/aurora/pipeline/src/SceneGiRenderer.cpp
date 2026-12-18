@@ -35,11 +35,25 @@ namespace sky::aurora {
 
         FrameOperationResult FillLights(const PreparedViewData &view, shared::SceneGiParams &params)
         {
-            if (view.sceneLights.size() > std::size(params.positions))
-                return FrameError{FrameErrorCode::UNSUPPORTED, "GI supports at most eight active scene lights"};
-            params.lightCount.x = float(view.sceneLights.size());
-            for (size_t i = 0; i < view.sceneLights.size(); ++i) {
-                const auto      &source = view.sceneLights[i];
+            // Select up to 8 most influential lights (directional first, then highest intensity) so >8 city lights never fail GI.
+            std::vector<size_t> order(view.sceneLights.size());
+            for (size_t i = 0; i < order.size(); ++i)
+                order[i] = i;
+            if (order.size() > std::size(params.positions)) {
+                std::partial_sort(order.begin(), order.begin() + std::size(params.positions), order.end(), [&](size_t a, size_t b) {
+                    const auto &la = view.sceneLights[a].light;
+                    const auto &lb = view.sceneLights[b].light;
+                    const bool  da = la.kind == RenderLightKind::DIRECTIONAL;
+                    const bool  db = lb.kind == RenderLightKind::DIRECTIONAL;
+                    if (da != db)
+                        return da;
+                    return la.intensity > lb.intensity;
+                });
+                order.resize(std::size(params.positions));
+            }
+            params.lightCount.x = float(order.size());
+            for (size_t i = 0; i < order.size(); ++i) {
+                const auto      &source = view.sceneLights[order[i]];
                 const auto      &light  = source.light;
                 if (!IsValidRenderLight(light))
                     return FrameError{FrameErrorCode::INVALID_ARGUMENT, "GI light is invalid"};
@@ -569,19 +583,28 @@ namespace sky::aurora {
                 return *error;
             sampler = std::get<SamplerPtr>(std::move(created));
         }
+        SceneGiSettings effectiveSettings = settings;
+        if (effectiveSettings.enabled && effectiveSettings.followCamera != 0u) {
+            const auto invView = view.view.view.Inverse();
+            const Vector3 camPos{invView.v[12], invView.v[13], invView.v[14]};
+            if (std::isfinite(camPos.x) && std::isfinite(camPos.y) && std::isfinite(camPos.z)) {
+                effectiveSettings.origin = ComputeClipmapGiOrigin(camPos, effectiveSettings);
+            }
+        }
         shared::SceneGiParams params{};
-        params.originSpacing  = {settings.origin.x, settings.origin.y, settings.origin.z, settings.spacing};
-        params.countsDistance = {float(settings.countX), float(settings.countY), float(settings.countZ), settings.maxDistance};
-        params.controls       = {settings.enabled ? settings.strength : 0, settings.normalBias, settings.historyWeight,
-                           settings.enabled ? float(settings.debug) : 0};
+        params.originSpacing  = {effectiveSettings.origin.x, effectiveSettings.origin.y, effectiveSettings.origin.z, effectiveSettings.spacing};
+        params.countsDistance = {float(effectiveSettings.countX), float(effectiveSettings.countY), float(effectiveSettings.countZ),
+                                 effectiveSettings.maxDistance};
+        params.controls       = {effectiveSettings.enabled ? effectiveSettings.strength : 0, effectiveSettings.normalBias,
+                                 effectiveSettings.historyWeight, effectiveSettings.enabled ? float(effectiveSettings.debug) : 0};
         ProbeImages                      probeImages{fallback, fallback};
         SceneVctRenderer::RadianceImages vctImages;
         vctImages.fill(fallback);
-        if (settings.enabled) {
-            const bool cachedVct  = settings.method == SceneGiMethod::VCT_PROBES;
-            const bool usesVct    = settings.method != SceneGiMethod::PROBES;
-            const bool usesProbes = settings.method != SceneGiMethod::VCT;
-            if (!programs.IsReady(settings.method))
+        if (effectiveSettings.enabled) {
+            const bool cachedVct  = effectiveSettings.method == SceneGiMethod::VCT_PROBES;
+            const bool usesVct    = effectiveSettings.method != SceneGiMethod::PROBES;
+            const bool usesProbes = effectiveSettings.method != SceneGiMethod::VCT;
+            if (!programs.IsReady(effectiveSettings.method))
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT, "GI shaders were not prepared"};
             const auto key      = std::pair{view.id.index, view.id.generation};
             const auto sequence = context.GetInputs().prepared->packetSequence;
@@ -589,13 +612,13 @@ namespace sky::aurora {
             if (found == pendingHistories.end() || !found->second.geometry)
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT, "GI scene geometry was not prepared"};
             auto &history = found->second;
-            if (history.RequiresReset(view.view.scene, settings)) {
+            if (history.RequiresReset(view.view.scene, effectiveSettings)) {
                 auto geometry    = std::move(history.geometry);
                 history          = {};
                 history.geometry = std::move(geometry);
             }
             history.scene    = view.view.scene;
-            history.settings = settings;
+            history.settings = effectiveSettings;
             history.lastUse  = sequence;
             params.trace.z   = float(history.geometry->data->nodes.size() / 3);
             if (const auto result = FillLights(view, params); std::holds_alternative<FrameError>(result))

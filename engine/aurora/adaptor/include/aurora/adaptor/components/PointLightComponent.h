@@ -21,6 +21,7 @@ namespace sky::aurora {
         void SetColor(const Vector3 &value)
         {
             data.color = value;
+            OnDataChanged("color");
         }
         const Vector3 &GetColor() const
         {
@@ -30,6 +31,7 @@ namespace sky::aurora {
         void SetIntensity(float value)
         {
             data.intensity = value;
+            OnDataChanged("intensity");
         }
         float GetIntensity() const
         {
@@ -39,6 +41,7 @@ namespace sky::aurora {
         void SetUnit(RenderLightUnit value)
         {
             data.unit = value;
+            OnDataChanged("unit");
         }
         RenderLightUnit GetUnit() const
         {
@@ -48,6 +51,7 @@ namespace sky::aurora {
         void SetRange(float value)
         {
             data.range = value;
+            OnDataChanged("range");
         }
         float GetRange() const
         {

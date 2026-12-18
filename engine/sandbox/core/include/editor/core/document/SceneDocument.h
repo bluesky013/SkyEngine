@@ -112,6 +112,11 @@ namespace sky::editor {
         virtual bool                     SaveSelectionAsPrefab(const Uuid        &entity,
                                                                const std::string &prefabAbsolutePath,
                                                                bool               replaceWithReference = false);
+        // Transient session-scoped Payload load/unload hooks (never dirties disk layers).
+        virtual bool                     LoadPayload(const std::string &primPath, bool recursive = true);
+        virtual bool                     UnloadPayload(const std::string &primPath);
+        virtual bool                     IsPayloadLoaded(const std::string &primPath) const;
+        virtual std::vector<std::string> CollectPayloadPrimPaths() const;
         // Exports the live in-memory scene via SceneInterchangeRegistry without coupling EditorCore to any format plugin.
         virtual SceneExportDocumentResult ExportScene(const SceneExportDocumentRequest &request) const;
 

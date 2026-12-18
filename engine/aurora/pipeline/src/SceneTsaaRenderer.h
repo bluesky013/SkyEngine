@@ -40,13 +40,15 @@ namespace sky::aurora {
                                                 PixelFormat,
                                                 RenderExposureMode);
         using SkinningUploadCache = std::unordered_map<const RenderSkinningData *, RasterBufferRange>;
+        using InstanceUploadCache = std::unordered_map<const RenderInstanceData *, RasterBufferRange>;
         FrameOperationResult Motion(FrameGraphBuildContext &,
                                     const PreparedViewData &,
                                     Session &,
                                     GraphImageHandle                    depth,
                                     std::span<const ResolvedRasterDraw> opaque,
                                     SkinningUploadCache                *skinningCache       = nullptr,
-                                    SceneMaterialReflectionCache       *materialSchemaCache = nullptr);
+                                    SceneMaterialReflectionCache       *materialSchemaCache = nullptr,
+                                    InstanceUploadCache                *instanceCache       = nullptr);
         std::variant<FrameError, GraphImageHandle> Resolve(FrameGraphBuildContext &,
                                                            Session &,
                                                            GraphImageHandle color,
@@ -67,6 +69,7 @@ namespace sky::aurora {
         struct Object {
             PreparedDrawPacket                        draw;
             std::shared_ptr<const RenderSkinningData> skin;
+            std::shared_ptr<const RenderInstanceData> instances;
         };
         struct Storage {
             FramePersistentImage color, depth;

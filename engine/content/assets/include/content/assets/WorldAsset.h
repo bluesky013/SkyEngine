@@ -3,6 +3,7 @@
 #include <framework/asset/Asset.h>
 #include <framework/serialization/Any.h>
 #include <framework/world/World.h>
+#include <framework/world/WorldStreaming.h>
 
 #include <cstdint>
 #include <span>
@@ -54,8 +55,15 @@ namespace sky {
                                           std::string                         &error);
 
     // Owned process-local values; callers provide explicit product references without runtime components.
+    struct WorldCookCell {
+        Uuid                        id;
+        WorldCellDesc               desc;
+        std::vector<WorldCookActor> actors;
+    };
+
     struct WorldCookInput {
         std::vector<WorldCookActor>          actors;
+        std::vector<WorldCookCell>           cells;
         std::vector<WorldCookSubSystem>      subSystems;
         std::vector<ComponentAssetReference> roots;
     };
@@ -72,6 +80,12 @@ namespace sky {
         std::vector<WorldComponentAsset> components;
     };
 
+    struct WorldCellAsset {
+        Uuid                         id;
+        WorldCellDesc                desc;
+        std::vector<WorldActorAsset> actors;
+    };
+
     struct WorldSubSystemAsset {
         std::string          name;
         bool                 enabled = true;
@@ -81,7 +95,7 @@ namespace sky {
 
     // Payloads contain bounded typed values, independent of live component/config ownership.
     struct WorldAssetData {
-        static constexpr uint32_t CURRENT_VERSION = 1;
+        static constexpr uint32_t CURRENT_VERSION = 2;
         static constexpr uint32_t MAX_BYTES       = 64 * 1024 * 1024;
         static constexpr uint32_t MAX_ACTORS      = 65536;
         static constexpr uint32_t MAX_COMPONENTS  = 1024;
@@ -92,6 +106,7 @@ namespace sky {
         static constexpr uint32_t MAX_DEPTH       = 32;
 
         std::vector<WorldActorAsset>         actors;
+        std::vector<WorldCellAsset>          cells;
         std::vector<WorldSubSystemAsset>     subSystems;
         std::vector<ComponentAssetReference> roots;
 

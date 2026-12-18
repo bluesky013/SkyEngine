@@ -1215,7 +1215,7 @@ def collect_world_asset_roots(project_dir, preset):
     return roots, error
 
 
-def stage_bundles(project_dir, preset, dest_products_dir, engine=None):
+def stage_bundles(project_dir, preset, dest_products_dir, engine=None, descriptor=None):
     """Copy the selected cooked bundles and write products/bundles.json.
 
     Cooked bundles are read from <Project>/products/<bundle> (cook output);
@@ -1237,7 +1237,7 @@ def stage_bundles(project_dir, preset, dest_products_dir, engine=None):
         return None
     assets = (project_dir / 'assets').resolve()
     roots = [{'path': world.relative_to(assets).as_posix(), 'type': 'World'} for world in worlds]
-    descriptor = optional_descriptor(project_dir)
+    descriptor = optional_descriptor(project_dir) if descriptor is None else descriptor
     default_scene = canonical_world_reference(descriptor.get('defaultScene', ''))
     if default_scene is None:
         print('Default World must be a relative project asset path', file=sys.stderr)
@@ -1394,7 +1394,7 @@ def maybe_pack_runtime(preset, root, package_id, development=False):
     return _pkg_maybe_pack_runtime(preset, root, package_id, development=development or development_preset(preset))
 
 
-def stage_configs(engine, project_dir, dest_configs_dir, development=True):
+def stage_configs(engine, project_dir, dest_configs_dir, development=True, descriptor=None):
     """Ship startup configuration in the read-only package; project files win."""
     if dest_configs_dir.exists():
         shutil.rmtree(dest_configs_dir)
@@ -1413,7 +1413,7 @@ def stage_configs(engine, project_dir, dest_configs_dir, development=True):
         if not isinstance(data, dict) or not isinstance(data.get('game', {}), dict):
             print('Game configuration must contain object-shaped startup settings', file=sys.stderr)
             return False
-        descriptor = optional_descriptor(project_dir)
+        descriptor = optional_descriptor(project_dir) if descriptor is None else descriptor
         if descriptor:
             default_scene = canonical_world_reference(descriptor.get('defaultScene', ''))
             if default_scene is None:
@@ -1429,8 +1429,9 @@ def stage_configs(engine, project_dir, dest_configs_dir, development=True):
     return True
 
 
-def stage_runtime_resources(engine, project_dir, preset, destination, development=None):
+def stage_runtime_resources(engine, project_dir, preset, destination, development=None, descriptor=None):
     development = development_preset(preset) if development is None else development
+    descriptor = optional_descriptor(project_dir) if descriptor is None else descriptor
     runtime_directory = None
     if (preset.get('platform') == 'macos' and destination.name == 'Resources' and destination.parent.name == 'Contents'
             and destination.parent.parent.suffix == '.app'):
@@ -1438,7 +1439,7 @@ def stage_runtime_resources(engine, project_dir, preset, destination, developmen
             return False
         runtime_directory = destination.parent / 'MacOS'
     if development:
-        configs, error = project_modules(engine, project_dir, optional_descriptor(project_dir))
+        configs, error = project_modules(engine, project_dir, descriptor)
         if not error:
             error = stage_module_sources(configs, destination / 'assets/shaders')
         if error:
@@ -1446,13 +1447,13 @@ def stage_runtime_resources(engine, project_dir, preset, destination, developmen
             return False
     else:
         strip_development_resources(destination, runtime_directory)
-    if not stage_configs(engine, project_dir, destination / 'configs', development=development):
+    if not stage_configs(engine, project_dir, destination / 'configs', development=development, descriptor=descriptor):
         return False
-    return stage_bundles(project_dir, preset, destination / 'products', engine) is not None
+    return stage_bundles(project_dir, preset, destination / 'products', engine, descriptor=descriptor) is not None
 
 
-def deploy_runtime_resources(engine, project_dir, preset, destination, package_id, development=None):
-    if not stage_runtime_resources(engine, project_dir, preset, destination, development):
+def deploy_runtime_resources(engine, project_dir, preset, destination, package_id, development=None, descriptor=None):
+    if not stage_runtime_resources(engine, project_dir, preset, destination, development, descriptor=descriptor):
         return False
     return maybe_pack_runtime(preset, destination, package_id,
                               development=development_preset(preset) if development is None else development)
@@ -1780,7 +1781,7 @@ def cmd_stage_shaders(args):
 
 def cmd_stage_runtime(args):
     engine = Path(args.engine).resolve() if args.engine else REPO_ROOT
-    project, _ = load_descriptor(args.project)
+    project, descriptor = load_descriptor(args.project)
     project_dir = project.parent
     preset = find_preset(project_dir, args.distribution)
     if getattr(args, 'xcode_environment', False):
@@ -1818,7 +1819,7 @@ def cmd_stage_runtime(args):
     if not args.development and not manifest.is_file():
         print('Shader distribution has not been cooked: ' + args.distribution, file=sys.stderr)
         return 1
-    if not deploy_runtime_resources(engine, project_dir, preset, destination, project.stem, args.development):
+    if not deploy_runtime_resources(engine, project_dir, preset, destination, project.stem, args.development, descriptor=descriptor):
         return 1
     if receipt is not None:
         files = apple_resource_inventory(destination)

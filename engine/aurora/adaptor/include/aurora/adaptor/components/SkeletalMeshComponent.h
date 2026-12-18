@@ -11,10 +11,12 @@ namespace sky::aurora {
         void        SetConfig(const SkeletalMeshComponentData &value)
         {
             data = value;
+            OnDataChanged({});
         }
         void SetMeshUuid(const Uuid &value)
         {
             data.mesh = value;
+            OnDataChanged("mesh");
         }
         const Uuid &GetMeshUuid() const
         {
@@ -23,6 +25,7 @@ namespace sky::aurora {
         void SetSkinUuid(const Uuid &value)
         {
             data.skin = value;
+            OnDataChanged("skin");
         }
         const Uuid &GetSkinUuid() const
         {
@@ -31,6 +34,7 @@ namespace sky::aurora {
         void SetSkeletonUuid(const Uuid &value)
         {
             data.skeleton = value;
+            OnDataChanged("skeleton");
         }
         const Uuid &GetSkeletonUuid() const
         {
@@ -39,6 +43,7 @@ namespace sky::aurora {
         void SetMaterialUuid(const Uuid &value)
         {
             data.material = value;
+            OnDataChanged("material");
         }
         const Uuid &GetMaterialUuid() const
         {
@@ -47,6 +52,7 @@ namespace sky::aurora {
         void SetPoseMode(SkeletalPoseMode value)
         {
             data.pose = value;
+            OnDataChanged("pose");
         }
         SkeletalPoseMode GetPoseMode() const
         {
@@ -63,6 +69,7 @@ namespace sky::aurora {
         void SetCastShadow(bool value)
         {
             data.castShadow = value;
+            OnDataChanged("castShadow");
         }
         bool GetCastShadow() const
         {
@@ -71,6 +78,7 @@ namespace sky::aurora {
         void SetReceiveShadow(bool value)
         {
             data.receiveShadow = value;
+            OnDataChanged("receiveShadow");
         }
         bool GetReceiveShadow() const
         {

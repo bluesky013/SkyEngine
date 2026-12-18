@@ -44,12 +44,28 @@ namespace sky {
         bool     succeeded           = true;
     };
 
-    // Versioned SHA-256 incremental cook cache with portable cross-target object reuse and orphan GC.
+    enum class CookCacheHitTier : uint8_t {
+        NONE = 0,
+        LOCAL,
+        SHARED,
+        END
+    };
+
+    struct CachePruneReport {
+        uint32_t removedEntries = 0;
+        uint64_t reclaimedBytes = 0;
+        uint64_t remainingBytes = 0;
+        bool     succeeded      = true;
+    };
+
+    // Versioned SHA-256 incremental cook cache with tiered local/shared DDC, LRU pruning, and orphan GC.
     class CookCache {
     public:
-        explicit CookCache(NativeFileSystemPtr workspaceRoot = {});
+        explicit CookCache(NativeFileSystemPtr workspaceRoot = {}, NativeFileSystemPtr sharedDdcRoot = {});
 
-        void SetWorkspaceRoot(NativeFileSystemPtr workspaceRoot);
+        void                SetWorkspaceRoot(NativeFileSystemPtr workspaceRoot);
+        void                SetSharedDdcRoot(NativeFileSystemPtr sharedDdcRoot);
+        NativeFileSystemPtr GetSharedDdcRoot() const;
 
         static std::string Sha256Hex(std::span<const uint8_t> bytes);
         static std::string ComputeCookKey(const CookKeyInput &input);
@@ -69,15 +85,33 @@ namespace sky {
                      const std::string   &cookKey,
                      const FileSystemPtr &destBundleFs) const;
 
-        // Store portable (!IsPlatformDependent) cooked products into <workspace>/cache/cook_objects/.
-        bool StorePortableObjects(const std::string &cookKey, const std::vector<Uuid> &productUuids, const FileSystemPtr &sourceBundleFs) const;
+        // Store cooked products (portable or platform-dependent; target is hashed into cookKey) into local DDC and best-effort shared DDC.
+        bool StoreObjects(const std::string &cookKey, const std::vector<Uuid> &productUuids, const FileSystemPtr &sourceBundleFs) const;
 
-        // Reuse portable cooked products for cookKey into destBundleFs via hardlink or atomic copy.
+        // Reuse cooked products from local DDC, falling back to shared DDC (with read-through write-back to local DDC).
+        // When deferredIndexBatch is non-null, appends (canonicalPath, primaryUuid) instead of rewriting product.idx per item.
+        bool TryReuseObjects(const std::string                           &cookKey,
+                             const FileSystemPtr                         &destBundleFs,
+                             std::vector<Uuid>                           &outProductUuids,
+                             std::string_view                             logicalPath        = {},
+                             const Uuid                                  &primaryUuid        = {},
+                             CookCacheHitTier                            *outHitTier         = nullptr,
+                             std::vector<std::pair<std::string, Uuid>>   *deferredIndexBatch = nullptr) const;
+
+        // Backward-compatible aliases for portable object reuse.
+        bool StorePortableObjects(const std::string &cookKey, const std::vector<Uuid> &productUuids, const FileSystemPtr &sourceBundleFs) const;
         bool TryReusePortableObjects(const std::string   &cookKey,
                                      const FileSystemPtr &destBundleFs,
                                      std::vector<Uuid>   &outProductUuids,
                                      std::string_view     logicalPath = {},
                                      const Uuid          &primaryUuid = {}) const;
+
+        // Atomically commits a batch of (canonicalPath, uuid) entries into destBundleFs/product.idx under one bundle lock.
+        static bool CommitIndexBatch(const FileSystemPtr &destBundleFs, std::span<const std::pair<std::string, Uuid>> entries);
+
+        // Evicts oldest DDC entries (by manifest last-write-time) when cache size exceeds maxBytes.
+        CachePruneReport        PruneLocalCacheLru(uint64_t maxBytes) const;
+        static CachePruneReport PruneObjectStoreLru(const NativeFileSystemPtr &rootFs, const FilePath &objectsDirRel, uint64_t maxBytes);
 
         // Remove unreferenced <xx>/<uuid>.bin files and prune product.idx entries in destBundleFs.
         static OrphanReclaimReport ReclaimOrphanProducts(const FileSystemPtr &destBundleFs, const std::unordered_set<Uuid> &activeProductUuids);
@@ -88,6 +122,21 @@ namespace sky {
         static FilePath    StateRelPath(const std::string &target, const std::string &bundle);
         static FilePath    PortableManifestRelPath(const std::string &cookKey);
         static FilePath    PortableObjectRelPath(const std::string &cookKey, const Uuid &productUuid);
+        static FilePath    ManifestRelPath(std::string_view objectsDir, const std::string &cookKey);
+        static FilePath    ObjectRelPath(std::string_view objectsDir, const std::string &cookKey, const Uuid &productUuid);
+        static bool        StoreObjectsInRoot(const NativeFileSystemPtr &rootFs,
+                                              std::string_view           objectsDir,
+                                              const std::string         &cookKey,
+                                              const std::vector<Uuid>   &sortedProducts,
+                                              const FileSystemPtr       &sourceBundleFs);
+        static bool        TryReuseObjectsFromRoot(const NativeFileSystemPtr                 &rootFs,
+                                                   std::string_view                           objectsDir,
+                                                   const std::string                         &cookKey,
+                                                   const FileSystemPtr                       &destBundleFs,
+                                                   std::vector<Uuid>                         &outProductUuids,
+                                                   std::string_view                           logicalPath,
+                                                   const Uuid                                &primaryUuid,
+                                                   std::vector<std::pair<std::string, Uuid>> *deferredIndexBatch);
         static bool        VerifyProductFast(const FileSystemPtr &bundleFs, const Uuid &productUuid);
         static bool        SaveTextAtomic(const FileSystemPtr &fs, const FilePath &relPath, std::string_view content);
         static bool        InstallObjectIntoBundle(const NativeFileSystemPtr &workspaceFs,
@@ -97,6 +146,7 @@ namespace sky {
 
         mutable std::mutex                                                        mutex;
         NativeFileSystemPtr                                                       workspace;
+        NativeFileSystemPtr                                                       sharedDdc;
         std::unordered_map<std::string, std::unordered_map<Uuid, CookStateEntry>> states;
     };
 

@@ -13,12 +13,41 @@ namespace sky {
         void SaveWorldCells(const WorldStreaming &streaming, JsonOutputArchive &archive)
         {
             archive.StartArray();
-            streaming.VisitCells([&](const Uuid &id, WorldCellTarget initialTarget, std::span<Actor *const> actors) {
+            streaming.VisitCellsWithDesc([&](const Uuid &id, const WorldCellDesc &desc, std::span<Actor *const> actors) {
                 archive.StartObject();
                 archive.Key("uuid");
                 archive.SaveValue(id.ToString());
                 archive.Key("initialTarget");
-                archive.SaveEnum(initialTarget);
+                archive.SaveEnum(desc.initialTarget);
+                if (desc.hasBounds) {
+                    archive.Key("bounds");
+                    archive.StartObject();
+                    archive.Key("min");
+                    archive.StartArray();
+                    archive.SaveValue(desc.bounds.min.x);
+                    archive.SaveValue(desc.bounds.min.y);
+                    archive.SaveValue(desc.bounds.min.z);
+                    archive.EndArray();
+                    archive.Key("max");
+                    archive.StartArray();
+                    archive.SaveValue(desc.bounds.max.x);
+                    archive.SaveValue(desc.bounds.max.y);
+                    archive.SaveValue(desc.bounds.max.z);
+                    archive.EndArray();
+                    archive.EndObject();
+                }
+                if (desc.loadRadius > 0.f) {
+                    archive.Key("loadRadius");
+                    archive.SaveValue(desc.loadRadius);
+                }
+                if (desc.unloadRadius > 0.f) {
+                    archive.Key("unloadRadius");
+                    archive.SaveValue(desc.unloadRadius);
+                }
+                if (desc.hlodCell) {
+                    archive.Key("hlodCell");
+                    archive.SaveValue(desc.hlodCell.ToString());
+                }
                 archive.Key("actors");
                 archive.StartArray();
                 for (auto *actor : actors)
@@ -39,12 +68,12 @@ namespace sky {
             const auto has = [](const rapidjson::Value &value, const char *name, rapidjson::Type type) {
                 return value.IsObject() && value.HasMember(name) && value[name].GetType() == type;
             };
-            if (!manifest || !manifest->IsArray() || manifest->Size() > 4096) {
-                error = "World cells must be a bounded array";
+            if (!manifest || !manifest->IsArray()) {
+                error = "World cells must be an array";
                 return false;
             }
             for (const auto &cell : manifest->GetArray()) {
-                if (!has(cell, "uuid", rapidjson::kStringType) || !has(cell, "actors", rapidjson::kArrayType) || cell["actors"].Size() > 128 ||
+                if (!has(cell, "uuid", rapidjson::kStringType) || !has(cell, "actors", rapidjson::kArrayType) ||
                     (cell.HasMember("initialTarget") &&
                      (!cell["initialTarget"].IsUint() || cell["initialTarget"].GetUint() >= static_cast<uint32_t>(WorldCellTarget::END)))) {
                     error = "Malformed cell identity, actors or initial target";
@@ -65,11 +94,6 @@ namespace sky {
                 }
             }
             const auto count = archive.StartArray("cells");
-            if (count > 4096) {
-                error = "World cell manifest exceeds cell budget";
-                archive.End();
-                return false;
-            }
             for (uint32_t i = 0; i < count; ++i) {
                 if (!archive.Start("uuid")) {
                     error = "Cell identity is missing";
@@ -78,9 +102,47 @@ namespace sky {
                 }
                 const auto id = Uuid::CreateFromString(archive.LoadString());
                 archive.End();
-                auto initialTarget = WorldCellTarget::Unloaded;
+                WorldCellDesc desc;
                 if (archive.Start("initialTarget")) {
-                    initialTarget = static_cast<WorldCellTarget>(archive.LoadUint());
+                    desc.initialTarget = static_cast<WorldCellTarget>(archive.LoadUint());
+                    archive.End();
+                }
+                if (archive.Start("bounds")) {
+                    if (archive.HasMember("min") && archive.HasMember("max")) {
+                        const auto minCount = archive.StartArray("min");
+                        if (minCount == 3) {
+                            desc.bounds.min.x = static_cast<float>(archive.LoadDouble());
+                            archive.NextArrayElement();
+                            desc.bounds.min.y = static_cast<float>(archive.LoadDouble());
+                            archive.NextArrayElement();
+                            desc.bounds.min.z = static_cast<float>(archive.LoadDouble());
+                        }
+                        archive.End();
+                        const auto maxCount = archive.StartArray("max");
+                        if (maxCount == 3) {
+                            desc.bounds.max.x = static_cast<float>(archive.LoadDouble());
+                            archive.NextArrayElement();
+                            desc.bounds.max.y = static_cast<float>(archive.LoadDouble());
+                            archive.NextArrayElement();
+                            desc.bounds.max.z = static_cast<float>(archive.LoadDouble());
+                        }
+                        archive.End();
+                        if (minCount == 3 && maxCount == 3) {
+                            desc.hasBounds = true;
+                        }
+                    }
+                    archive.End();
+                }
+                if (archive.Start("loadRadius")) {
+                    desc.loadRadius = static_cast<float>(archive.LoadDouble());
+                    archive.End();
+                }
+                if (archive.Start("unloadRadius")) {
+                    desc.unloadRadius = static_cast<float>(archive.LoadDouble());
+                    archive.End();
+                }
+                if (archive.Start("hlodCell")) {
+                    desc.hlodCell = Uuid::CreateFromString(archive.LoadString());
                     archive.End();
                 }
                 std::vector<std::unique_ptr<Actor>> definitions;
@@ -90,12 +152,6 @@ namespace sky {
                     return false;
                 }
                 const auto actors = archive.StartArray("actors");
-                if (actors > 128) {
-                    error = "Cell activation group exceeds actor budget";
-                    archive.End();
-                    archive.End();
-                    return false;
-                }
                 for (uint32_t j = 0; j < actors; ++j) {
                     auto actor = std::make_unique<Actor>();
                     if (!actor->LoadJson(archive, &error, skipMetadataOnlyComponents)) {
@@ -107,7 +163,7 @@ namespace sky {
                     archive.NextArrayElement();
                 }
                 archive.End();
-                if (!streaming.AddCell(id, definitions, error, initialTarget)) {
+                if (!streaming.AddCell(id, definitions, error, desc)) {
                     archive.End();
                     return false;
                 }

@@ -1482,6 +1482,7 @@ namespace sky::aurora {
                     layout.vertexMask       = vertexMask;
                     layout.blend            = source.blend;
                     layout.depth            = source.depth;
+                    layout.cullMode         = source.cullMode;
                     layout.parameters       = parameters;
                     material.techniques.emplace_back(tag, std::move(layout));
                     return {};

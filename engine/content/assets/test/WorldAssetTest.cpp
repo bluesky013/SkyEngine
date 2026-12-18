@@ -762,7 +762,7 @@ TEST_F(WorldAssetTest, TypedFieldsRoundTripWithoutJsonPayload)
     auto bytes = Encode(data);
     ASSERT_GT(bytes.size(), 12u);
     EXPECT_EQ(std::string(bytes.begin(), bytes.begin() + 4), "WRLD");
-    EXPECT_EQ(bytes[4], 1u);
+    EXPECT_EQ(bytes[4], WorldAssetData::CURRENT_VERSION);
     EXPECT_EQ(bytes[5], 0u);
     EXPECT_EQ(std::string(bytes.begin(), bytes.end()).find("\"classId\""), std::string::npos);
     WorldAssetData restored;
@@ -1125,4 +1125,86 @@ TEST_F(WorldAssetTest, SelectedCaptureRejectsAParentOutsideTheSelection)
     std::string    error;
     EXPECT_FALSE(CaptureWorldAsset(*world, selected, captured, error));
     EXPECT_TRUE(captured.actors.empty());
+}
+
+TEST_F(WorldAssetTest, CookedWorldV2PreservesStreamingCellsMetadataAndInstantiatesStreaming)
+{
+    const auto world = World::CreateWorld();
+    ASSERT_TRUE(world->Build(WorldDesc{}));
+    auto *rootActor = world->CreateActor("PersistentSun");
+
+    auto      &streaming = world->GetStreaming();
+    const Uuid hlodId    = Uuid::Create();
+    const Uuid cellId    = Uuid::Create();
+    const Uuid cellActorId = Uuid::Create();
+    std::string error;
+    {
+        std::vector<std::unique_ptr<Actor>> defs;
+        auto actor = std::make_unique<Actor>(cellActorId);
+        actor->SetName("StreamedTower");
+        actor->AddComponent<TransformComponent>()->SetLocalTranslation({128.f, 0.f, 128.f});
+        defs.push_back(std::move(actor));
+        WorldCellDesc desc;
+        desc.hasBounds     = true;
+        desc.bounds        = AABB{{0.f, 0.f, 0.f}, {256.f, 120.f, 256.f}};
+        desc.loadRadius    = 350.f;
+        desc.unloadRadius  = 500.f;
+        desc.hlodCell      = hlodId;
+        desc.initialTarget = WorldCellTarget::Unloaded;
+        ASSERT_TRUE(streaming.AddCell(cellId, defs, error, desc)) << error;
+    }
+
+    // 1. Capture -> Binary RoundTrip -> Instantiate
+    WorldAssetData captured;
+    ASSERT_TRUE(CaptureWorldAsset(*world, captured, error)) << error;
+    ASSERT_EQ(captured.actors.size(), 1u);
+    EXPECT_EQ(captured.actors[0].uuid, rootActor->GetUuid());
+    ASSERT_EQ(captured.cells.size(), 1u);
+    EXPECT_EQ(captured.cells[0].id, cellId);
+    EXPECT_TRUE(captured.cells[0].desc.hasBounds);
+    EXPECT_FLOAT_EQ(captured.cells[0].desc.bounds.max.x, 256.f);
+    EXPECT_FLOAT_EQ(captured.cells[0].desc.loadRadius, 350.f);
+    EXPECT_FLOAT_EQ(captured.cells[0].desc.unloadRadius, 500.f);
+    EXPECT_EQ(captured.cells[0].desc.hlodCell, hlodId);
+    ASSERT_EQ(captured.cells[0].actors.size(), 1u);
+    EXPECT_EQ(captured.cells[0].actors[0].uuid, cellActorId);
+
+    WorldAssetData loaded;
+    ASSERT_TRUE(Decode(Encode(captured), loaded)) << loaded.GetLoadError();
+    ASSERT_EQ(loaded.cells.size(), 1u);
+    EXPECT_EQ(loaded.cells[0].id, cellId);
+    EXPECT_EQ(loaded.cells[0].desc.hlodCell, hlodId);
+    EXPECT_FLOAT_EQ(loaded.cells[0].desc.loadRadius, 350.f);
+
+    WorldPtr instantiated;
+    ASSERT_TRUE(InstantiateWorldAsset(loaded, instantiated, error)) << error;
+    ASSERT_NE(instantiated, nullptr);
+    ASSERT_NE(instantiated->FindStreaming(), nullptr);
+    EXPECT_TRUE(instantiated->FindStreaming()->HasCell(cellId));
+    EXPECT_EQ(instantiated->FindStreaming()->GetCellDesc(cellId).hlodCell, hlodId);
+    EXPECT_EQ(instantiated->GetActorByUuid(cellActorId), nullptr);
+
+    // Spatial update activates the streamed cell actor.
+    instantiated->GetStreaming().UpdateSpatial({100.f, 0.f, 100.f}, {});
+    for (int i = 0; i < 4; ++i)
+        instantiated->GetStreaming().Tick();
+    EXPECT_EQ(instantiated->FindStreaming()->GetState(cellId), WorldCellState::Active);
+    EXPECT_NE(instantiated->GetActorByUuid(cellActorId), nullptr);
+
+    // 2. JSON Save -> CookWorldJson round-trip preserves streaming cells & metadata!
+    OMemoryArchive jsonOut;
+    {
+        JsonOutputArchive archive(jsonOut);
+        SaveWorldJson(*world, archive);
+    }
+    IMemoryArchive jsonIn(jsonOut.Data(), jsonOut.Size());
+    WorldAssetData cookedFromJson;
+    ASSERT_TRUE(CookWorldJson(jsonIn, cookedFromJson, error)) << error;
+    ASSERT_EQ(cookedFromJson.cells.size(), 1u);
+    EXPECT_EQ(cookedFromJson.cells[0].id, cellId);
+    EXPECT_TRUE(cookedFromJson.cells[0].desc.hasBounds);
+    EXPECT_FLOAT_EQ(cookedFromJson.cells[0].desc.bounds.max.y, 120.f);
+    EXPECT_EQ(cookedFromJson.cells[0].desc.hlodCell, hlodId);
+    ASSERT_EQ(cookedFromJson.cells[0].actors.size(), 1u);
+    EXPECT_EQ(cookedFromJson.cells[0].actors[0].uuid, cellActorId);
 }

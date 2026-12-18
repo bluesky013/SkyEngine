@@ -8,19 +8,21 @@ namespace sky::aurora {
     {
         if (usage != SceneImageUsage::ENVIRONMENT && usage != SceneImageUsage::MATERIAL)
             return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Unknown scene image usage"};
-        const auto &data = asset.Data();
-        if (data.type != ImageAssetType::TEXTURE_2D || data.depth != 1 || data.arrayLayers != 1 ||
-            (data.format != PixelFormat::RGBA8_UNORM && data.format != PixelFormat::RGBA16_SFLOAT &&
-             (usage != SceneImageUsage::MATERIAL || data.format != PixelFormat::RGBA8_SRGB))) {
-            return RendererError{.code = RendererErrorCode::UNSUPPORTED, .message = "Environment inputs require linear RGBA8/RGBA16_FLOAT 2D images"};
+        const auto &data         = asset.Data();
+        const auto  renderFormat = PixelFormatToRenderImage(data.format);
+        const bool  envValid     = data.format == PixelFormat::RGBA8_UNORM || data.format == PixelFormat::RGBA16_SFLOAT;
+        const bool  formatValid  = usage == SceneImageUsage::ENVIRONMENT ? envValid : renderFormat.has_value();
+        if (data.type != ImageAssetType::TEXTURE_2D || data.depth != 1 || data.arrayLayers != 1 || !formatValid) {
+            return RendererError{.code    = RendererErrorCode::UNSUPPORTED,
+                                 .message = usage == SceneImageUsage::ENVIRONMENT
+                                                ? "Environment inputs require linear RGBA8/RGBA16_FLOAT 2D images"
+                                                : "Material textures require RGBA8/RGBA16_FLOAT/BC5/BC7/ASTC 2D images"};
         }
         const RenderImageLayout layout{.width       = data.width,
                                        .height      = data.height,
                                        .mipLevels   = data.mipLevels,
                                        .arrayLayers = data.arrayLayers,
-                                       .format      = data.format == PixelFormat::RGBA16_SFLOAT ? RenderImageFormat::RGBA16_FLOAT
-                                                      : data.format == PixelFormat::RGBA8_SRGB  ? RenderImageFormat::RGBA8_SRGB
-                                                                                                : RenderImageFormat::RGBA8_UNORM};
+                                       .format      = *renderFormat};
         const auto              bytes = RenderImageByteSize(layout);
         if (!asset.GetUuid() || (info.deviceEpoch == 0u) || data.version != ImageAssetData::CURRENT_VERSION || !bytes ||
             *bytes > 64ull * 1024 * 1024 || data.dataSize > 64ull * 1024 * 1024 || data.slices.size() != data.mipLevels ||
@@ -38,8 +40,9 @@ namespace sky::aurora {
         std::vector<std::pair<uint64_t, uint64_t>> ranges;
         uint64_t                                   destination = 0;
         for (uint32_t mip = 0; mip < data.mipLevels; ++mip) {
-            const auto     found = std::ranges::find_if(data.slices, [&](const auto &slice) { return slice.mipLevel == mip; });
-            const uint64_t size = uint64_t(std::max(1u, data.width >> mip)) * std::max(1u, data.height >> mip) * RenderImageTexelBytes(layout.format);
+            const auto     found    = std::ranges::find_if(data.slices, [&](const auto &slice) { return slice.mipLevel == mip; });
+            const auto     mipBytes = RenderImageMipByteSize(layout, mip);
+            const uint64_t size     = mipBytes ? *mipBytes : 0u;
             if (found == data.slices.end() || (found->layer != 0u) || (found->depth != 0u) || found->size != size || found->offset > data.dataSize ||
                 size > data.dataSize - found->offset ||
                 std::ranges::any_of(ranges, [&](auto range) { return found->offset < range.second && range.first < found->offset + size; })) {

@@ -35,6 +35,18 @@ namespace sky::terrain {
         bool QuerySplatWeights(const Vector3 &worldPos, Vector4 &outWeights) const override;
         bool Raycast(const Vector3 &origin, const Vector3 &dir, float maxDist, TerrainRaycastHit &out) const override;
 
+        // Grading / cut-and-fill edits on resident tiles with smoothstep embankment transition.
+        // Returns the number of modified height samples and optionally appends dirty tile coordinates.
+        uint32_t FlattenBox(const Vector3                 &minBounds,
+                            const Vector3                 &maxBounds,
+                            float                          targetHeight,
+                            float                          falloffRadius,
+                            std::vector<TerrainTileCoord> *dirtyTiles = nullptr);
+        uint32_t FlattenPolyline(const std::vector<Vector3>    &points,
+                                 float                          halfWidth,
+                                 float                          falloffRadius,
+                                 std::vector<TerrainTileCoord> *dirtyTiles = nullptr);
+
     private:
         struct StoredTile {
             std::vector<float>                heights;  // (tileSize + 1)^2 decoded world heights

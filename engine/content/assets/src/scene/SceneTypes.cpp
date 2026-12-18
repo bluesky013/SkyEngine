@@ -149,4 +149,31 @@ namespace sky::scene {
         return false;
     }
 
+    const char *SceneCellInitialTargetName(SceneCellInitialTarget target)
+    {
+        switch (target) {
+        case SceneCellInitialTarget::UNLOADED: return "unloaded";
+        case SceneCellInitialTarget::READY: return "ready";
+        case SceneCellInitialTarget::ACTIVE: return "active";
+        default: return "";
+        }
+    }
+
+    bool ParseSceneCellInitialTarget(std::string_view text, SceneCellInitialTarget &out)
+    {
+        if (text == "unloaded") {
+            out = SceneCellInitialTarget::UNLOADED;
+            return true;
+        }
+        if (text == "ready") {
+            out = SceneCellInitialTarget::READY;
+            return true;
+        }
+        if (text == "active") {
+            out = SceneCellInitialTarget::ACTIVE;
+            return true;
+        }
+        return false;
+    }
+
 } // namespace sky::scene

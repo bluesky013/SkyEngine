@@ -16,6 +16,28 @@ SPEC.loader.exec_module(PACKAGE)
 
 
 class RuntimeResourceStagingTest(unittest.TestCase):
+    def test_explicit_descriptor_controls_startup_and_world_selection(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            project, engine, destination = root / 'project', root / 'engine', root / 'stage'
+            (project / 'assets').mkdir(parents=True)
+            (engine / 'configs').mkdir(parents=True)
+            (engine / 'configs/modules_game.json').write_text('{"modules": []}')
+            for name in ('first', 'selected'):
+                (project / 'assets' / (name + '.world')).write_text('{"assetRoots": []}')
+                (project / (name + '.skyproj')).write_text(json.dumps({'defaultScene': name + '.world'}))
+            selected = {'defaultScene': 'selected.world'}
+            preset = {'platform': 'windows', 'worlds': ['selected.world'], 'bundles': ['common']}
+            with mock.patch.object(PACKAGE, 'project_modules', return_value=({}, None)), \
+                    mock.patch.object(PACKAGE, 'stage_module_sources', return_value=None), \
+                    mock.patch.object(PACKAGE, 'find_asset_tool', return_value=engine / 'AssetTool.exe'), \
+                    mock.patch.object(PACKAGE.subprocess, 'run', return_value=SimpleNamespace(returncode=0)):
+                self.assertTrue(PACKAGE.stage_runtime_resources(engine, project, preset, destination, True, descriptor=selected))
+            startup = json.loads((destination / 'configs/modules_game.json').read_text())
+            self.assertEqual(startup['game']['defaultScene'], 'selected.world')
+            roots = json.loads((destination / 'products/asset-roots.json').read_text())
+            self.assertEqual([v['path'] for v in roots['roots']], ['selected.world'])
+
     def test_created_project_stages_weather_modules_for_development_and_shipping(self):
         with tempfile.TemporaryDirectory() as temp:
             created = subprocess.run([sys.executable, str(PACKAGE.REPO_ROOT / 'python/package_project.py'),

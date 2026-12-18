@@ -91,6 +91,22 @@ namespace sky::editor {
     {
         return false;
     }
+    bool SceneDocument::LoadPayload(const std::string &, bool)
+    {
+        return false;
+    }
+    bool SceneDocument::UnloadPayload(const std::string &)
+    {
+        return false;
+    }
+    bool SceneDocument::IsPayloadLoaded(const std::string &) const
+    {
+        return false;
+    }
+    std::vector<std::string> SceneDocument::CollectPayloadPrimPaths() const
+    {
+        return {};
+    }
     SceneExportDocumentResult SceneDocument::ExportScene(const SceneExportDocumentRequest &) const
     {
         SceneExportDocumentResult result;

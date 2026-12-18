@@ -4,6 +4,7 @@
 
 #include "ReflectionTestEnvironment.h"
 #include <content/editor/WorldDocument.h>
+#include <content/editor/WorldEditorState.h>
 #include <editor/core/EditorCore.h>
 #include <editor/core/command/CommandService.h>
 #include <editor/core/property/PropertyDescriptor.h>
@@ -476,4 +477,48 @@ TEST(WorldDocumentTest, ReadOnlyLegacyDocumentRejectsSaveAndEveryEditingEntry)
     std::error_code error;
     std::filesystem::remove(path, error);
     EXPECT_FALSE(error);
+}
+
+TEST(WorldDocumentTest, DetachingUnrelatedActorPreservesSelectionWhileDetachingSelectedPrunesIt)
+{
+    WorldDocument    document("", WorldDocument::Access::LEGACY_EDITABLE);
+    SelectionService selection;
+    WorldEditorState editorState(selection);
+    editorState.Bind(&document);
+
+    auto *actorA = document.GetWorld()->CreateActor("SelectedA");
+    auto *actorB = document.GetWorld()->CreateActor("SelectedB");
+    auto *actorC = document.GetWorld()->CreateActor("StreamingCellActor");
+    ASSERT_NE(actorA, nullptr);
+    ASSERT_NE(actorB, nullptr);
+    ASSERT_NE(actorC, nullptr);
+    const sky::Uuid idA = actorA->GetUuid();
+    const sky::Uuid idB = actorB->GetUuid();
+
+    selection.SetSelection({{SelectionType::ENTITY, idA}, {SelectionType::ENTITY, idB}});
+    uint32_t changeCount = 0;
+    const auto cbId = selection.AddChangedCallback([&] { ++changeCount; });
+
+    // Detaching an unselected actor (e.g. distant streaming cell unloading) must not clear or disturb selection.
+    auto detachedC = document.GetWorld()->DetachFromWorld(actorC);
+    ASSERT_NE(detachedC, nullptr);
+    EXPECT_EQ(changeCount, 0u);
+    ASSERT_EQ(selection.GetSelection().size(), 2u);
+    EXPECT_EQ(selection.GetSelection()[0].id, idA);
+    EXPECT_EQ(selection.GetSelection()[1].id, idB);
+
+    // Detaching one selected actor removes only that actor from selection.
+    auto detachedB = document.GetWorld()->DetachFromWorld(actorB);
+    ASSERT_NE(detachedB, nullptr);
+    EXPECT_EQ(changeCount, 1u);
+    ASSERT_EQ(selection.GetSelection().size(), 1u);
+    EXPECT_EQ(selection.GetSelection()[0].id, idA);
+
+    // Detaching the last selected actor empties selection cleanly.
+    auto detachedA = document.GetWorld()->DetachFromWorld(actorA);
+    ASSERT_NE(detachedA, nullptr);
+    EXPECT_EQ(changeCount, 2u);
+    EXPECT_TRUE(selection.IsEmpty());
+
+    selection.RemoveChangedCallback(cbId);
 }

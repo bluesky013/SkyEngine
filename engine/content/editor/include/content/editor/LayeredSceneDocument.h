@@ -8,6 +8,7 @@
 #include <vector>
 
 namespace sky::scene {
+    enum class SceneLoadPolicy : uint32_t;
     class SceneStage;
 }
 
@@ -28,6 +29,7 @@ namespace sky::editor {
         const scene::SceneStage *GetStage() const;
 
         bool        Load() override;
+        bool        LoadWithPolicy(scene::SceneLoadPolicy policy);
         bool        Save() override;
         bool        IsReadOnly() const override;
         std::string GetReadOnlyReason() const override;
@@ -49,6 +51,10 @@ namespace sky::editor {
         bool                     SaveSelectionAsPrefab(const Uuid        &entity,
                                                        const std::string &prefabAbsolutePath,
                                                        bool               replaceWithReference = false) override;
+        bool                     LoadPayload(const std::string &primPath, bool recursive = true) override;
+        bool                     UnloadPayload(const std::string &primPath) override;
+        bool                     IsPayloadLoaded(const std::string &primPath) const override;
+        std::vector<std::string> CollectPayloadPrimPaths() const override;
         SceneExportDocumentResult ExportScene(const SceneExportDocumentRequest &request) const override;
 
         World                 *GetWorld() const override;

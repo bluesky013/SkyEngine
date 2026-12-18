@@ -27,6 +27,7 @@ sky_add_module(TARGET VegetationRender
 )
 
 add_subdirectory(terrain)
+add_subdirectory(adaptor)
 
 sky_plugin_apply_target_dependencies(CONFIG "${CMAKE_CURRENT_LIST_DIR}/plugin.json")
 

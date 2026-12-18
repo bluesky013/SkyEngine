@@ -299,6 +299,7 @@ namespace sky::aurora {
         std::optional<RasterIndirectDraw>  indirect;
         FrameBindingGroups                 groups;
         RasterDepthState                   depth;
+        CullingModeFlags                   cullMode = CullModeFlagBits::NONE;
         std::vector<BlendState>            blendStates;
     };
     inline const BlendState &ResolveDrawBlendState(const RasterDraw &draw, uint32_t colorIndex) noexcept

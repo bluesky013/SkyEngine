@@ -39,13 +39,17 @@
 #include <framework/platform/PlatformBase.h>
 #include <framework/serialization/SerializationContext.h>
 #include <framework/window/NativeWindowManager.h>
+#include <framework/world/WorldStreaming.h>
 
 #include <core/file/FileSystem.h>
+#include <rapidjson/document.h>
 
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <optional>
 
 static const char *TAG = "SandboxModule";
@@ -124,12 +128,15 @@ namespace sky::editor {
             std::string world;
             std::string asset;
             std::string screenshot;
+            std::string cameraTour;
+            std::string cameraTourOut;
             uint32_t    screenshotFrame      = 60;
             uint32_t    gpuProfileFrames     = 0;
             uint32_t    gpuProfileWarmup     = 120;
             bool        play                 = false;
             bool        quitAfterScreenshot  = false;
             bool        quitAfterGpuProfile  = false;
+            bool        quitAfterCameraTour  = false;
             bool        gpuProfileValidation = false;
             bool        valid                = true;
             std::string error;
@@ -158,6 +165,9 @@ namespace sky::editor {
             options.add_options()("gpu-profile-warmup", "Completed scene frames before GPU measurement", sky::CmdValue<std::string>());
             options.add_options()("gpu-profile-validation", "Enable native validation during GPU measurement");
             options.add_options()("quit-after-gpu-profile", "Exit after GPU measurement completes or fails");
+            options.add_options()("camera-tour", "JSON waypoint file for automated viewport roaming benchmark", sky::CmdValue<std::string>());
+            options.add_options()("camera-tour-out", "Directory for per-waypoint camera tour screenshots", sky::CmdValue<std::string>());
+            options.add_options()("quit-after-camera-tour", "Exit after camera tour completes");
 
             auto result = options.parse(static_cast<int32_t>(args.args.size()), args.args.data());
             if (result.count("world") != 0u) {
@@ -169,6 +179,13 @@ namespace sky::editor {
             if (result.count("screenshot") != 0u) {
                 startup.screenshot = result["screenshot"].as<std::string>();
             }
+            if (result.count("camera-tour") != 0u) {
+                startup.cameraTour = result["camera-tour"].as<std::string>();
+            }
+            if (result.count("camera-tour-out") != 0u) {
+                startup.cameraTourOut = result["camera-tour-out"].as<std::string>();
+            }
+            startup.quitAfterCameraTour = result.count("quit-after-camera-tour") != 0u;
             if (result.count("screenshot-frame") != 0u) {
                 const std::string value  = result["screenshot-frame"].as<std::string>();
                 uint32_t          frame  = 0;
@@ -442,7 +459,8 @@ namespace sky::editor {
         uiScale = EffectiveUiScale();
 
         // No project -> hub (Project Manager); otherwise the editor shell.
-        bool ok = false;
+        skipUserLayout = !startup.cameraTour.empty();
+        bool ok        = false;
         if (hubMode) {
             ok = BuildHub();
         } else {
@@ -477,6 +495,15 @@ namespace sky::editor {
             screenshotRequested   = false;
             screenshotTimedOut    = false;
             screenshotStarted     = std::chrono::steady_clock::now();
+            if (!startup.cameraTour.empty()) {
+                cameraTour              = CameraTourState{};
+                cameraTour.outDir       = startup.cameraTourOut;
+                cameraTour.quitWhenDone = startup.quitAfterCameraTour;
+                if (!LoadCameraTour(startup.cameraTour)) {
+                    LOG_E(TAG, "Failed to load camera tour '%s'", startup.cameraTour.c_str());
+                    return false;
+                }
+            }
         }
         renderer.SetReadbackCallback([this](const sky::aurora::ViewportReadback &pixels) { SaveScreenshot(pixels); });
         renderer.SetRendererEventObserver([this](const sky::aurora::RendererEvent &event) {
@@ -550,6 +577,8 @@ namespace sky::editor {
                 }
             }
             profilerModel.PushSample(sample);
+            lastProfilerSample    = sample;
+            hasLastProfilerSample = true;
             shell.SetFrameStats(profilerModel.SmoothedFps());
         });
 
@@ -644,6 +673,24 @@ namespace sky::editor {
                 }
             }
         }
+        if (cameraTour.waitingShot && !cameraTour.pendingShotPath.empty()) {
+            const std::string targetPath = cameraTour.pendingShotPath;
+            cameraTour.pendingShotPath.clear();
+            cameraTour.waitingShot = false;
+            if (pixels.format == sky::aurora::PixelFormat::RGBA8_UNORM && pixels.extent.width > 0u && pixels.extent.height > 0u &&
+                WriteScreenshotPng(targetPath, pixels.extent.width, pixels.extent.height, pixels.bytes)) {
+                LOG_I(TAG, "EDITOR_TOUR_SHOT path=%s width=%u height=%u", targetPath.c_str(), pixels.extent.width, pixels.extent.height);
+            } else {
+                LOG_E(TAG, "EDITOR_TOUR_SHOT_FAILED path=%s", targetPath.c_str());
+            }
+            std::fflush(stdout);
+            if (cameraTour.finished && cameraTour.quitWhenDone) {
+                if (auto *system = Interface<ISystemNotify>::Get()->GetApi()) {
+                    system->SetExit();
+                }
+            }
+            return;
+        }
         if (screenshotPath.empty() || pixels.extent.width == 0u || pixels.extent.height == 0u) {
             return;
         }
@@ -657,6 +704,170 @@ namespace sky::editor {
         if (quitAfterScreenshot) {
             if (auto *system = Interface<ISystemNotify>::Get()->GetApi())
                 system->SetExit();
+        }
+    }
+
+    bool SandboxModule::LoadCameraTour(const std::string &path)
+    {
+        std::filesystem::path tourPath(path);
+        std::error_code       ec;
+        if (!tourPath.is_absolute() && !project.Dir().empty()) {
+            const auto fromProject = std::filesystem::path(project.Dir()) / tourPath;
+            if (std::filesystem::exists(fromProject, ec)) {
+                tourPath = fromProject;
+            }
+        }
+        std::ifstream file(tourPath, std::ios::binary);
+        if (!file.is_open()) {
+            return false;
+        }
+        const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+        if (text.empty()) {
+            return false;
+        }
+        rapidjson::Document doc;
+        doc.Parse(text.c_str(), text.size());
+        if (doc.HasParseError() || !doc.IsObject() || !doc.HasMember("waypoints") || !doc["waypoints"].IsArray()) {
+            return false;
+        }
+        if (doc.HasMember("warmupFrames") && doc["warmupFrames"].IsUint()) {
+            cameraTour.warmupFrames = doc["warmupFrames"].GetUint();
+        }
+        const auto readVec3 = [](const rapidjson::Value &obj, const char *key, Vector3 &out) {
+            if (!obj.HasMember(key) || !obj[key].IsArray() || obj[key].Size() != 3u) {
+                return false;
+            }
+            const auto &arr = obj[key];
+            if (!arr[0].IsNumber() || !arr[1].IsNumber() || !arr[2].IsNumber()) {
+                return false;
+            }
+            out = Vector3(static_cast<float>(arr[0].GetDouble()), static_cast<float>(arr[1].GetDouble()), static_cast<float>(arr[2].GetDouble()));
+            return true;
+        };
+        cameraTour.waypoints.clear();
+        for (const auto &wpVal : doc["waypoints"].GetArray()) {
+            if (!wpVal.IsObject()) {
+                return false;
+            }
+            CameraTourWaypoint wp;
+            if (wpVal.HasMember("name") && wpVal["name"].IsString()) {
+                wp.name = wpVal["name"].GetString();
+            }
+            if (!readVec3(wpVal, "position", wp.position) || !readVec3(wpVal, "target", wp.target)) {
+                return false;
+            }
+            if (wpVal.HasMember("frames") && wpVal["frames"].IsUint() && wpVal["frames"].GetUint() > 0u) {
+                wp.frames = wpVal["frames"].GetUint();
+            }
+            if (wpVal.HasMember("screenshot") && wpVal["screenshot"].IsString()) {
+                wp.screenshot = wpVal["screenshot"].GetString();
+            }
+            cameraTour.waypoints.push_back(std::move(wp));
+        }
+        if (cameraTour.waypoints.empty()) {
+            return false;
+        }
+        if (!cameraTour.outDir.empty()) {
+            std::filesystem::create_directories(cameraTour.outDir, ec);
+        }
+        cameraTour.active = true;
+        LOG_I(TAG, "loaded camera tour '%s' (%zu waypoints, warmup=%u)", tourPath.string().c_str(), cameraTour.waypoints.size(),
+              cameraTour.warmupFrames);
+        return true;
+    }
+
+    void SandboxModule::UpdateCameraTour(sky::World *displayWorld)
+    {
+        if (!cameraTour.active || cameraTour.finished || !viewportController || !displayWorld) {
+            return;
+        }
+        const auto &waypoints = cameraTour.waypoints;
+        if (waypoints.empty()) {
+            cameraTour.finished = true;
+            return;
+        }
+        if (cameraTour.waitingShot) {
+            return;
+        }
+        const bool newRenderedFrame = completedRenderFrames > cameraTour.lastRenderFrame;
+        if (newRenderedFrame) {
+            cameraTour.lastRenderFrame = completedRenderFrames;
+        }
+
+        // Compute target camera pose for the current warmup or waypoint segment.
+        Vector3 pos = waypoints[0].position;
+        Vector3 tgt = waypoints[0].target;
+        if (!cameraTour.inWarmup) {
+            const auto &curr = waypoints[cameraTour.waypointIdx];
+            const auto &prev = cameraTour.waypointIdx > 0u ? waypoints[cameraTour.waypointIdx - 1u] : curr;
+            const float rawT = curr.frames > 0u ? std::clamp(static_cast<float>(cameraTour.phaseFrame) / static_cast<float>(curr.frames), 0.f, 1.f)
+                                                : 1.f;
+            const float s    = rawT * rawT * (3.f - 2.f * rawT);
+            pos              = prev.position + (curr.position - prev.position) * s;
+            tgt              = prev.target + (curr.target - prev.target) * s;
+        }
+        viewportController->camera.LookAt(pos, tgt);
+
+        if (!newRenderedFrame) {
+            return;
+        }
+
+        if (cameraTour.inWarmup) {
+            ++cameraTour.phaseFrame;
+            if (cameraTour.phaseFrame >= cameraTour.warmupFrames) {
+                cameraTour.inWarmup    = false;
+                cameraTour.phaseFrame  = 0;
+                cameraTour.waypointIdx = 0;
+            }
+            return;
+        }
+
+        const auto &curr = waypoints[cameraTour.waypointIdx];
+        WorldStreamingStats streamStats;
+        if (const auto *streaming = displayWorld->FindStreaming()) {
+            streamStats = streaming->GetStats();
+        }
+        const uint64_t bridgeEval = renderer.LastSceneBridgeEvaluatedActors();
+        const uint32_t draws      = hasLastProfilerSample ? lastProfilerSample.drawCalls : 0u;
+        const double   cpuMs      = hasLastProfilerSample ? lastProfilerSample.totalCpuMs : 0.0;
+        const double   prepareMs  = hasLastProfilerSample ? lastProfilerSample.prepareMs : 0.0;
+        const double   encodeMs   = hasLastProfilerSample ? lastProfilerSample.encodeWaitMs : 0.0;
+        const double   gpuMs      = (hasLastProfilerSample && lastProfilerSample.gpuProfileAvailable) ? lastProfilerSample.gpuTotalMs : -1.0;
+        const double   intervalMs = hasLastProfilerSample ? lastProfilerSample.frameIntervalMs : 0.0;
+
+        LOG_I(TAG,
+              "EDITOR_TOUR_FRAME wp=%s wp_idx=%zu frame=%u pos=(%.1f,%.1f,%.1f) activeCells=%zu readyCells=%zu prepCells=%zu failCells=%zu "
+              "matCells=%zu totalCells=%zu worldActors=%zu bridgeEval=%llu draws=%u cpuMs=%.3f prepareMs=%.3f encodeMs=%.3f gpuMs=%.3f "
+              "streamMs=%.3f renderTickMs=%.3f intervalMs=%.3f%s%s",
+              curr.name.c_str(), cameraTour.waypointIdx, cameraTour.phaseFrame, pos.x, pos.y, pos.z, streamStats.activeCells,
+              streamStats.readyCells, streamStats.preparingCells, streamStats.failedCells, streamStats.materializedCells, streamStats.totalCells,
+              displayWorld->GetActors().size(), static_cast<unsigned long long>(bridgeEval), draws, cpuMs, prepareMs, encodeMs, gpuMs,
+              cameraTour.lastStreamingMs, cameraTour.lastRendererTickMs, intervalMs,
+              streamStats.firstError.empty() ? "" : " err=", streamStats.firstError.c_str());
+        if (cameraTour.phaseFrame % 15u == 0u) {
+            std::fflush(stdout);
+        }
+
+        ++cameraTour.phaseFrame;
+        if (cameraTour.phaseFrame > curr.frames) {
+            if (!curr.screenshot.empty() && !cameraTour.outDir.empty()) {
+                cameraTour.pendingShotPath = (std::filesystem::path(cameraTour.outDir) / curr.screenshot).string();
+                cameraTour.waitingShot     = true;
+                renderer.RequestSceneReadback();
+            }
+            cameraTour.phaseFrame = 0;
+            ++cameraTour.waypointIdx;
+            if (cameraTour.waypointIdx >= waypoints.size()) {
+                cameraTour.finished = true;
+                LOG_I(TAG, "EDITOR_TOUR_COMPLETE waypoints=%zu completedFrames=%llu", waypoints.size(),
+                      static_cast<unsigned long long>(completedRenderFrames));
+                std::fflush(stdout);
+                if (cameraTour.quitWhenDone && !cameraTour.waitingShot) {
+                    if (auto *system = Interface<ISystemNotify>::Get()->GetApi()) {
+                        system->SetExit();
+                    }
+                }
+            }
         }
     }
 
@@ -1297,7 +1508,32 @@ namespace sky::editor {
             EditorWorldContext::Get()->SetWorld(displayWorld, !hubMode && playSession.GetState() == PlayState::Editing && worldDocument &&
                                                                   worldDocument->AllowsDirectWorldEditing());
             renderer.SetWorld(displayWorld);
+            if (displayWorld != nullptr && displayWorld->FindStreaming() != nullptr && displayWorld->FindStreaming()->GetCellCount() > 0) {
+                if (cameraTour.active && !cameraTour.finished) {
+                    UpdateCameraTour(displayWorld);
+                    if (viewportController) {
+                        renderer.SetEditorCamera(viewportController->IsEditing() ? std::optional{viewportController->camera} : std::nullopt);
+                        renderer.SetFallbackCamera(viewportController->camera);
+                    }
+                }
+                if (const auto focusPos = renderer.GetActiveCameraPosition()) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    displayWorld->GetStreaming().UpdateSpatial(*focusPos, WorldStreamingPolicy{});
+                    if (playSession.GetState() == PlayState::Editing) {
+                        displayWorld->GetStreaming().Tick();
+                    }
+                    cameraTour.lastStreamingMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                }
+            } else if (cameraTour.active && !cameraTour.finished && displayWorld != nullptr) {
+                UpdateCameraTour(displayWorld);
+                if (viewportController) {
+                    renderer.SetEditorCamera(viewportController->IsEditing() ? std::optional{viewportController->camera} : std::nullopt);
+                    renderer.SetFallbackCamera(viewportController->camera);
+                }
+            }
+            const auto rt0 = std::chrono::steady_clock::now();
             renderer.Tick(delta);
+            cameraTour.lastRendererTickMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rt0).count();
             if (completedStepDone) {
                 completedStepDone(completedStepOk, std::move(completedStepErr));
             }

@@ -349,10 +349,31 @@ namespace sky::editor {
             selection.SetSelection(std::move(retained));
         }
     }
-    void WorldEditorState::OnActorDetached(Actor *)
+    void WorldEditorState::OnActorDetached(Actor *actor)
     {
-        // Selection is invalidated before the actor's reflected storage can be released.
-        selection.Clear();
+        if (!actor) {
+            selection.Clear();
+            return;
+        }
+        const Uuid  detachedId = actor->GetUuid();
+        const auto &current    = selection.GetSelection();
+        if (current.empty()) {
+            return;
+        }
+        std::vector<SelectionItem> retained;
+        retained.reserve(current.size());
+        bool removed = false;
+        for (const auto &item : current) {
+            if (item.type == SelectionType::ENTITY && item.id == detachedId) {
+                removed = true;
+                continue;
+            }
+            retained.push_back(item);
+        }
+        if (removed) {
+            // Invalidate detached entities before their reflected storage can be released without dropping unrelated selections.
+            selection.SetSelection(std::move(retained));
+        }
     }
     std::vector<PropertyObject> WorldEditorState::Resolve(const Uuid &id) const
     {

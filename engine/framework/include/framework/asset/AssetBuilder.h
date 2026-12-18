@@ -9,6 +9,7 @@
 #include <core/util/Uuid.h>
 #include <framework/asset/Asset.h>
 #include <framework/asset/AssetCommon.h>
+#include <framework/asset/AssetProduct.h>
 #include <framework/serialization/JsonArchive.h>
 #include <map>
 #include <memory>
@@ -43,6 +44,12 @@ namespace sky {
 
         virtual void Request(const AssetBuildRequest &request, AssetBuildResult &result)
         {
+        }
+
+        // Called after a successful cook with that exact captured request; the producer owns its report schema.
+        virtual ProductStatus InspectProductStatistics(const AssetBuildRequest &, std::string &) const
+        {
+            return {ProductError::Unsupported, "This builder does not export product statistics"};
         }
 
         virtual std::string_view QueryType(const std::string &ext) const

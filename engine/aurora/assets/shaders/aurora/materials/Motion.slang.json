@@ -1,1 +1,1 @@
-{"entries":["VSMain","FSMain"],"sources":[{"name":"feature","width":1}],"variants":[{"key":"SKINNED","source":"feature","width":1,"default":0}],"vertex":[{"name":"SKINNED","semantics":["JOINTS","WEIGHTS"]}]}
+{"entries":["VSMain","FSMain"],"sources":[{"name":"feature","width":2}],"variants":[{"key":"SKINNED","source":"feature","width":1,"default":0},{"key":"INSTANCED","source":"feature","width":1,"default":0}],"vertex":[{"name":"SKINNED","semantics":["JOINTS","WEIGHTS"]},{"name":"INSTANCED","semantics":["INSTANCE"]}]}

@@ -21,33 +21,96 @@ namespace sky::aurora {
         uint64_t          bindingRevision = 0;
     };
 
-    enum class RenderImageFormat : uint8_t { RGBA8_UNORM, RGBA16_FLOAT, RGBA8_SRGB };
-    inline uint32_t RenderImageTexelBytes(RenderImageFormat format)
+    enum class RenderImageFormat : uint8_t {
+        RGBA8_UNORM,
+        RGBA16_FLOAT,
+        RGBA8_SRGB,
+        BC5_UNORM,
+        BC7_UNORM,
+        BC7_SRGB,
+        ASTC_4x4_UNORM,
+        ASTC_4x4_SRGB,
+        ASTC_6x6_UNORM,
+        ASTC_6x6_SRGB,
+        ASTC_8x8_UNORM,
+        ASTC_8x8_SRGB,
+        END
+    };
+    inline PixelFormat RenderImageToPixelFormat(RenderImageFormat format)
     {
         switch (format) {
-        case RenderImageFormat::RGBA8_UNORM:
-        case RenderImageFormat::RGBA8_SRGB: return 4;
-        case RenderImageFormat::RGBA16_FLOAT: return 8;
-        default: return 0;
+        case RenderImageFormat::RGBA8_UNORM: return PixelFormat::RGBA8_UNORM;
+        case RenderImageFormat::RGBA16_FLOAT: return PixelFormat::RGBA16_SFLOAT;
+        case RenderImageFormat::RGBA8_SRGB: return PixelFormat::RGBA8_SRGB;
+        case RenderImageFormat::BC5_UNORM: return PixelFormat::BC5_UNORM_BLOCK;
+        case RenderImageFormat::BC7_UNORM: return PixelFormat::BC7_UNORM_BLOCK;
+        case RenderImageFormat::BC7_SRGB: return PixelFormat::BC7_SRGB_BLOCK;
+        case RenderImageFormat::ASTC_4x4_UNORM: return PixelFormat::ASTC_4x4_UNORM_BLOCK;
+        case RenderImageFormat::ASTC_4x4_SRGB: return PixelFormat::ASTC_4x4_SRGB_BLOCK;
+        case RenderImageFormat::ASTC_6x6_UNORM: return PixelFormat::ASTC_6x6_UNORM_BLOCK;
+        case RenderImageFormat::ASTC_6x6_SRGB: return PixelFormat::ASTC_6x6_SRGB_BLOCK;
+        case RenderImageFormat::ASTC_8x8_UNORM: return PixelFormat::ASTC_8x8_UNORM_BLOCK;
+        case RenderImageFormat::ASTC_8x8_SRGB: return PixelFormat::ASTC_8x8_SRGB_BLOCK;
+        default: return PixelFormat::UNDEFINED;
         }
+    }
+    inline std::optional<RenderImageFormat> PixelFormatToRenderImage(PixelFormat format)
+    {
+        switch (format) {
+        case PixelFormat::RGBA8_UNORM: return RenderImageFormat::RGBA8_UNORM;
+        case PixelFormat::RGBA16_SFLOAT: return RenderImageFormat::RGBA16_FLOAT;
+        case PixelFormat::RGBA8_SRGB: return RenderImageFormat::RGBA8_SRGB;
+        case PixelFormat::BC5_UNORM_BLOCK: return RenderImageFormat::BC5_UNORM;
+        case PixelFormat::BC7_UNORM_BLOCK: return RenderImageFormat::BC7_UNORM;
+        case PixelFormat::BC7_SRGB_BLOCK: return RenderImageFormat::BC7_SRGB;
+        case PixelFormat::ASTC_4x4_UNORM_BLOCK: return RenderImageFormat::ASTC_4x4_UNORM;
+        case PixelFormat::ASTC_4x4_SRGB_BLOCK: return RenderImageFormat::ASTC_4x4_SRGB;
+        case PixelFormat::ASTC_6x6_UNORM_BLOCK: return RenderImageFormat::ASTC_6x6_UNORM;
+        case PixelFormat::ASTC_6x6_SRGB_BLOCK: return RenderImageFormat::ASTC_6x6_SRGB;
+        case PixelFormat::ASTC_8x8_UNORM_BLOCK: return RenderImageFormat::ASTC_8x8_UNORM;
+        case PixelFormat::ASTC_8x8_SRGB_BLOCK: return RenderImageFormat::ASTC_8x8_SRGB;
+        default: return {};
+        }
+    }
+    inline uint32_t RenderImageTexelBytes(RenderImageFormat format)
+    {
+        const auto pf = RenderImageToPixelFormat(format);
+        return pf == PixelFormat::UNDEFINED ? 0u : GetImageFormatInfo(pf).blockSize;
     }
     struct RenderImageLayout {
         uint32_t          width = 0, height = 0, mipLevels = 1, arrayLayers = 1;
         RenderImageFormat format = RenderImageFormat::RGBA8_UNORM;
     };
+    inline std::optional<uint64_t> RenderImageMipByteSize(const RenderImageLayout &image, uint32_t mip)
+    {
+        const auto pf = RenderImageToPixelFormat(image.format);
+        if (pf == PixelFormat::UNDEFINED || !image.width || !image.height || mip >= image.mipLevels)
+            return {};
+        const auto    &info = GetImageFormatInfo(pf);
+        const uint32_t w    = std::max(1u, image.width >> mip);
+        const uint32_t h    = std::max(1u, image.height >> mip);
+        const uint64_t bx   = (uint64_t(w) + std::max(1u, info.blockWidth) - 1) / std::max(1u, info.blockWidth);
+        const uint64_t by   = (uint64_t(h) + std::max(1u, info.blockHeight) - 1) / std::max(1u, info.blockHeight);
+        if (bx > UINT64_MAX / std::max<uint64_t>(1, by))
+            return {};
+        const uint64_t blocks = bx * by;
+        if (blocks > UINT64_MAX / std::max<uint64_t>(1, info.blockSize))
+            return {};
+        return blocks * info.blockSize;
+    }
     // Complete 2D payloads are tightly packed, layer-major then mip-major, with no row padding.
     inline std::optional<uint64_t> RenderImageByteSize(const RenderImageLayout &image)
     {
-        const auto texelBytes = RenderImageTexelBytes(image.format);
+        const auto pf = RenderImageToPixelFormat(image.format);
         if (!image.width || !image.height || !image.arrayLayers || !image.mipLevels ||
-            image.mipLevels > std::bit_width(std::max(image.width, image.height)) || !texelBytes)
+            image.mipLevels > std::bit_width(std::max(image.width, image.height)) || pf == PixelFormat::UNDEFINED)
             return {};
         uint64_t bytes = 0;
         for (uint32_t mip = 0; mip < image.mipLevels; ++mip) {
-            const uint64_t pixels = uint64_t(std::max(1u, image.width >> mip)) * std::max(1u, image.height >> mip);
-            if (pixels > (UINT64_MAX - bytes) / texelBytes)
+            const auto mipBytes = RenderImageMipByteSize(image, mip);
+            if (!mipBytes || *mipBytes > UINT64_MAX - bytes)
                 return {};
-            bytes += pixels * texelBytes;
+            bytes += *mipBytes;
         }
         if (bytes > UINT64_MAX / image.arrayLayers)
             return {};

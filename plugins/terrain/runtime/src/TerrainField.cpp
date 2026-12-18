@@ -234,4 +234,151 @@ namespace sky::terrain {
         return false;
     }
 
+    namespace {
+        float SmoothBlend(float dist, float falloff)
+        {
+            if (dist <= 0.f) {
+                return 1.f;
+            }
+            if (falloff <= 0.f || dist >= falloff) {
+                return 0.f;
+            }
+            const float t = 1.f - (dist / falloff);
+            return t * t * (3.f - 2.f * t);
+        }
+    } // namespace
+
+    uint32_t TerrainField::FlattenBox(const Vector3                 &minBounds,
+                                      const Vector3                 &maxBounds,
+                                      float                          targetHeight,
+                                      float                          falloffRadius,
+                                      std::vector<TerrainTileCoord> *dirtyTiles)
+    {
+        const uint32_t size = meta.GetTileVertexSize();
+        if (tiles.empty() || size < 2 || meta.resolution <= 0.f || !std::isfinite(targetHeight)) {
+            return 0;
+        }
+        const float minX    = std::min(minBounds.x, maxBounds.x);
+        const float maxX    = std::max(minBounds.x, maxBounds.x);
+        const float minZ    = std::min(minBounds.z, maxBounds.z);
+        const float maxZ    = std::max(minBounds.z, maxBounds.z);
+        const float falloff = std::max(falloffRadius, 0.f);
+        const float tileSpan = static_cast<float>(meta.tileSize) * meta.resolution;
+
+        uint32_t modified = 0;
+        for (auto &[coord, tile] : tiles) {
+            if (tile.heights.size() < static_cast<size_t>(size) * size) {
+                continue;
+            }
+            const float tileMinX = meta.origin.x + static_cast<float>(coord.x) * tileSpan;
+            const float tileMinZ = meta.origin.z + static_cast<float>(coord.y) * tileSpan;
+            if (tileMinX + tileSpan < minX - falloff || tileMinX > maxX + falloff || tileMinZ + tileSpan < minZ - falloff ||
+                tileMinZ > maxZ + falloff) {
+                continue;
+            }
+            bool tileDirty = false;
+            for (uint32_t iz = 0; iz < size; ++iz) {
+                const float wz = tileMinZ + static_cast<float>(iz) * meta.resolution;
+                const float dz = wz < minZ ? (minZ - wz) : (wz > maxZ ? (wz - maxZ) : 0.f);
+                if (dz > falloff) {
+                    continue;
+                }
+                for (uint32_t ix = 0; ix < size; ++ix) {
+                    const float wx = tileMinX + static_cast<float>(ix) * meta.resolution;
+                    const float dx = wx < minX ? (minX - wx) : (wx > maxX ? (wx - maxX) : 0.f);
+                    const float d  = std::hypot(dx, dz);
+                    const float w  = SmoothBlend(d, falloff);
+                    if (w <= 0.f) {
+                        continue;
+                    }
+                    float &h     = tile.heights[static_cast<size_t>(iz) * size + ix];
+                    const float next = h + (targetHeight - h) * w;
+                    if (next != h) {
+                        h = next;
+                        ++modified;
+                        tileDirty = true;
+                    }
+                }
+            }
+            if (tileDirty && dirtyTiles != nullptr) {
+                dirtyTiles->push_back(coord);
+            }
+        }
+        return modified;
+    }
+
+    uint32_t TerrainField::FlattenPolyline(const std::vector<Vector3>    &points,
+                                           float                          halfWidth,
+                                           float                          falloffRadius,
+                                           std::vector<TerrainTileCoord> *dirtyTiles)
+    {
+        const uint32_t size = meta.GetTileVertexSize();
+        if (tiles.empty() || points.size() < 2 || size < 2 || meta.resolution <= 0.f || halfWidth < 0.f) {
+            return 0;
+        }
+        const float falloff  = std::max(falloffRadius, 0.f);
+        const float maxReach = halfWidth + falloff;
+        const float tileSpan = static_cast<float>(meta.tileSize) * meta.resolution;
+
+        float pMinX = points[0].x, pMaxX = points[0].x, pMinZ = points[0].z, pMaxZ = points[0].z;
+        for (const auto &p : points) {
+            pMinX = std::min(pMinX, p.x);
+            pMaxX = std::max(pMaxX, p.x);
+            pMinZ = std::min(pMinZ, p.z);
+            pMaxZ = std::max(pMaxZ, p.z);
+        }
+
+        uint32_t modified = 0;
+        for (auto &[coord, tile] : tiles) {
+            if (tile.heights.size() < static_cast<size_t>(size) * size) {
+                continue;
+            }
+            const float tileMinX = meta.origin.x + static_cast<float>(coord.x) * tileSpan;
+            const float tileMinZ = meta.origin.z + static_cast<float>(coord.y) * tileSpan;
+            if (tileMinX + tileSpan < pMinX - maxReach || tileMinX > pMaxX + maxReach || tileMinZ + tileSpan < pMinZ - maxReach ||
+                tileMinZ > pMaxZ + maxReach) {
+                continue;
+            }
+            bool tileDirty = false;
+            for (uint32_t iz = 0; iz < size; ++iz) {
+                const float wz = tileMinZ + static_cast<float>(iz) * meta.resolution;
+                for (uint32_t ix = 0; ix < size; ++ix) {
+                    const float wx = tileMinX + static_cast<float>(ix) * meta.resolution;
+                    float       bestDist = maxReach + 1.f;
+                    float       bestY    = 0.f;
+                    for (size_t s = 0; s + 1 < points.size(); ++s) {
+                        const auto &a  = points[s];
+                        const auto &b  = points[s + 1];
+                        const float dx = b.x - a.x;
+                        const float dz = b.z - a.z;
+                        const float dd = dx * dx + dz * dz;
+                        const float t  = dd > 1e-8f ? std::clamp(((wx - a.x) * dx + (wz - a.z) * dz) / dd, 0.f, 1.f) : 0.f;
+                        const float px = a.x + dx * t;
+                        const float pz = a.z + dz * t;
+                        const float d  = std::hypot(wx - px, wz - pz);
+                        if (d < bestDist) {
+                            bestDist = d;
+                            bestY    = a.y + (b.y - a.y) * t;
+                        }
+                    }
+                    const float w = SmoothBlend(bestDist - halfWidth, falloff);
+                    if (w <= 0.f) {
+                        continue;
+                    }
+                    float      &h    = tile.heights[static_cast<size_t>(iz) * size + ix];
+                    const float next = h + (bestY - h) * w;
+                    if (next != h) {
+                        h = next;
+                        ++modified;
+                        tileDirty = true;
+                    }
+                }
+            }
+            if (tileDirty && dirtyTiles != nullptr) {
+                dirtyTiles->push_back(coord);
+            }
+        }
+        return modified;
+    }
+
 } // namespace sky::terrain

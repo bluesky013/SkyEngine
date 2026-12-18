@@ -24,6 +24,16 @@ namespace sky::aurora {
         float           innerConeAngle = 0, outerConeAngle = 0.785398f;
         bool            castShadow = false;
         RenderLightUnit unit       = RenderLightUnit::LEGACY_RELATIVE;
+        // Directional CSM parameters (UE-aligned defaults; clamped safely at projection time).
+        float           shadowDistance           = 600.f;
+        uint32_t        shadowCascadeCount       = 4;
+        uint32_t        shadowResolution         = 2048;
+        float           shadowSplitLambda        = 0.75f;
+        float           shadowTransitionFraction = 0.10f;
+        float           shadowFadeFraction       = 0.15f;
+        float           shadowDepthBias          = 0.5f;
+        float           shadowSlopeBias          = 1.5f;
+        float           shadowNormalBias         = 1.5f;
 
         bool operator==(const RenderLightDesc &) const = default;
     };
@@ -38,13 +48,29 @@ namespace sky::aurora {
         AABB                 bounds;
     };
 
+    struct RenderInstanceData {
+        uint64_t             revision = 0;
+        // Local-to-entity transforms; combined with entity world matrix in the vertex shader.
+        std::vector<Matrix4> transforms;
+        // Optional precomputed entity-local union bounds; when omitted, PrepareMeshes computes from mesh bounds.
+        std::optional<AABB>  localBounds;
+    };
+
     struct RenderVisibilityDesc {
-        uint64_t mask          = ~uint64_t{0};
-        uint64_t tags          = 1;
-        uint64_t temporalReset = 0;
+        uint64_t mask            = ~uint64_t{0};
+        uint64_t tags            = 1;
+        uint64_t temporalReset   = 0;
+        float    minDrawDistance = 0.f; // inclusive lower bound; 0 disables
+        float    maxDrawDistance = 0.f; // exclusive upper bound; 0 = infinite
 
         bool operator==(const RenderVisibilityDesc &) const = default;
     };
+
+    inline bool IsValidRenderVisibility(const RenderVisibilityDesc &v)
+    {
+        return std::isfinite(v.minDrawDistance) && std::isfinite(v.maxDrawDistance) && v.minDrawDistance >= 0.f && v.maxDrawDistance >= 0.f &&
+               (v.maxDrawDistance == 0.f || v.minDrawDistance < v.maxDrawDistance);
+    }
 
     struct RenderMeshDesc {
         RenderResourceBinding mesh;
@@ -93,6 +119,22 @@ namespace sky::aurora {
         return true;
     }
 
+    inline bool IsValidRenderInstances(const RenderInstanceData &instances)
+    {
+        if (instances.transforms.empty() || instances.transforms.size() > (UINT32_MAX / 4u)) {
+            return false;
+        }
+        if (instances.localBounds && !IsValidRenderResourceMetadata({.bounds = instances.localBounds})) {
+            return false;
+        }
+        for (const auto &matrix : instances.transforms) {
+            if (!IsValidRenderTransform(matrix)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     struct CreateScene {
         SceneId   id;
         SceneDesc desc;
@@ -107,14 +149,17 @@ namespace sky::aurora {
         std::optional<RenderMeshDesc>             mesh;
         std::shared_ptr<const RenderSkinningData> skinning;
         std::optional<RenderLightDesc>            light;
+        std::shared_ptr<const RenderInstanceData> instances;
     };
     inline bool IsValidCreateRenderEntity(const CreateRenderEntity &cmd)
     {
-        if (!IsValidRenderTransform(cmd.world))
+        if (!IsValidRenderTransform(cmd.world) || !IsValidRenderVisibility(cmd.visibility))
             return false;
         if (cmd.light && !IsValidRenderLight(*cmd.light))
             return false;
         if (cmd.skinning && (!cmd.mesh || !IsValidRenderSkinning(*cmd.skinning, &*cmd.mesh)))
+            return false;
+        if (cmd.instances && (!cmd.mesh || cmd.skinning || !IsValidRenderInstances(*cmd.instances)))
             return false;
         return true;
     }
@@ -145,6 +190,15 @@ namespace sky::aurora {
         uint64_t                                  revision = 0;
     };
     struct RemoveRenderSkinning {
+        RenderEntityRef id;
+        uint64_t        revision = 0;
+    };
+    struct SetRenderInstances {
+        RenderEntityRef                           id;
+        std::shared_ptr<const RenderInstanceData> instances;
+        uint64_t                                  revision = 0;
+    };
+    struct RemoveRenderInstances {
         RenderEntityRef id;
         uint64_t        revision = 0;
     };
@@ -231,6 +285,8 @@ namespace sky::aurora {
                                        RemoveRenderMesh,
                                        SetRenderSkinning,
                                        RemoveRenderSkinning,
+                                       SetRenderInstances,
+                                       RemoveRenderInstances,
                                        SetRenderLight,
                                        RemoveRenderLight,
                                        DestroyRenderEntity,

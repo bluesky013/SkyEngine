@@ -4,12 +4,14 @@
 #include <aurora/adaptor/components/CameraComponent.h>
 #include <aurora/adaptor/components/DirectLightComponent.h>
 #include <aurora/adaptor/components/EnvironmentComponent.h>
+#include <aurora/adaptor/components/InstancedStaticMeshComponent.h>
 #include <aurora/adaptor/components/LodGroupComponent.h>
 #include <aurora/adaptor/components/PointLightComponent.h>
 #include <aurora/adaptor/components/SkeletalMeshComponent.h>
 #include <aurora/adaptor/components/SpotLightComponent.h>
 #include <aurora/adaptor/components/StaticMeshComponent.h>
 #include <aurora/adaptor/renderer/ISceneLightInputProvider.h>
+#include <aurora/pipeline/ScenePostProcess.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
 #include <cmath>
 #include <framework/interface/Interface.h>
@@ -22,7 +24,14 @@
 
 namespace sky::aurora {
     namespace {
-        using Key = std::tuple<Uuid, Uuid, uint32_t>;
+        using Key = std::tuple<Uuid, Uuid, uint32_t, uint32_t>;
+        float MaxAxisScale(const Matrix4 &world)
+        {
+            const auto axis = [](float x, float y, float z) { return std::sqrt(x * x + y * y + z * z); };
+            const float s   = std::max({axis(world.v[0], world.v[1], world.v[2]), axis(world.v[4], world.v[5], world.v[6]),
+                                        axis(world.v[8], world.v[9], world.v[10])});
+            return std::isfinite(s) && s > 1e-6f ? s : 1.f;
+        }
         auto ResourceKey(const RenderResourceKey &key)
         {
             return std::tuple{key.product, key.revision, key.usageVariant, key.deviceEpoch};
@@ -53,9 +62,52 @@ namespace sky::aurora {
             return std::isfinite(determinant) && determinant != 0.f &&
                    std::all_of(std::begin(matrix.v), std::end(matrix.v), [](float value) { return std::isfinite(value); });
         }
+        struct GeometryDiff {
+            bool transform  = false;
+            bool mesh       = false;
+            bool capability = false;
+            bool ready      = false;
+            bool Any() const
+            {
+                return transform || mesh || capability || ready;
+            }
+            bool Semantic() const
+            {
+                return transform || mesh || capability;
+            }
+        };
+        GeometryDiff DiffGeometryInstance(const SceneGeometryInstance &previous, SceneGeometryInstance &current)
+        {
+            GeometryDiff diff;
+            diff.transform  = !std::equal(std::begin(current.world.v), std::end(current.world.v), std::begin(previous.world.v));
+            diff.mesh       = current.mesh != previous.mesh || current.generation != previous.generation;
+            diff.capability = current.material != previous.material || current.visibilityMask != previous.visibilityMask;
+            if (previous.resources && current.resources) {
+                diff.mesh |= previous.resources->parts.size() != current.resources->parts.size();
+                diff.capability |= previous.resources->parts.size() != current.resources->parts.size();
+                for (size_t j = 0; j < std::min(previous.resources->parts.size(), current.resources->parts.size()); ++j) {
+                    const auto &x = previous.resources->parts[j], &y = current.resources->parts[j];
+                    diff.mesh |= x.part != y.part || x.mesh.resource != y.mesh.resource;
+                    diff.capability |= x.surface != y.surface || x.material.resource != y.material.resource;
+                }
+            }
+            // Equal resource keys promise immutable bytes; a producer may return a fresh shared owner each extraction.
+            if (!diff.mesh && !diff.capability && current.state == SceneGeometryState::READY && previous.state == SceneGeometryState::READY)
+                current.resources = previous.resources;
+            const bool bounds = current.bounds.has_value() != previous.bounds.has_value() ||
+                                (current.bounds && previous.bounds &&
+                                 (current.bounds->min != previous.bounds->min || current.bounds->max != previous.bounds->max));
+            diff.ready = current.state != previous.state || current.resources != previous.resources || bounds || current.message != previous.message;
+            current.transformRevision  = previous.transformRevision + uint64_t(diff.transform);
+            current.geometryRevision   = previous.geometryRevision + uint64_t(diff.mesh);
+            current.capabilityRevision = previous.capabilityRevision + uint64_t(diff.capability);
+            current.readinessRevision  = previous.readinessRevision + uint64_t(diff.ready);
+            return diff;
+        }
     } // namespace
 
     struct RenderSceneBridge::Impl final : IWorldEvent, ISceneComponentEvent {
+        using ResourceId = decltype(ResourceKey({}));
         struct SkeletalInstance {
             SkeletalMeshComponentData                     config;
             Uuid                                          generation = Uuid::Create();
@@ -63,7 +115,9 @@ namespace sky::aurora {
             std::shared_ptr<const RenderSkinningData>     skinning;
             Matrix4                                       world = RenderIdentityMatrix();
         };
-        std::map<std::pair<Uuid, Uuid>, SkeletalInstance> skeletal;
+        std::map<std::pair<Uuid, Uuid>, SkeletalInstance>                          skeletal;
+        std::map<std::pair<Uuid, Uuid>, std::shared_ptr<const RenderInstanceData>> instancedBatches;
+        uint64_t                                                                   nextInstanceBatchRevision = 0;
         struct Slot {
             RenderEntityRef    id;
             CreateRenderEntity state;
@@ -71,7 +125,8 @@ namespace sky::aurora {
             bool               occupied = false, retiring = false, destroyQueued = false;
         };
         struct TransformWatch final : ITransformEvent {
-            explicit TransformWatch(Actor *actor, uint64_t &revision) : actor(actor), revision(revision)
+            explicit TransformWatch(Actor *actor, uint64_t &revision, std::set<Uuid> &dirtyActors)
+                : actor(actor), revision(revision), dirtyActors(dirtyActors)
             {
                 TransformEvent::Connect(actor, this);
             }
@@ -83,6 +138,7 @@ namespace sky::aurora {
             {
                 dirty = true;
                 ++revision;
+                dirtyActors.insert(actor->GetUuid());
             }
             const Matrix4 &Read()
             {
@@ -92,10 +148,11 @@ namespace sky::aurora {
                 }
                 return matrix;
             }
-            uint64_t &revision;
-            Actor    *actor;
-            bool      dirty = true;
-            Matrix4   matrix;
+            uint64_t       &revision;
+            std::set<Uuid> &dirtyActors;
+            Actor          *actor;
+            bool            dirty = true;
+            Matrix4         matrix;
         };
         Impl(RendererInfo value, std::shared_ptr<ISceneResourceSource> source) : info(value), resources(std::move(source))
         {
@@ -105,26 +162,131 @@ namespace sky::aurora {
             Bind(nullptr);
         }
 
+        void RetireSlot(uint32_t index)
+        {
+            if (index < slots.size()) {
+                slots[index].retiring = true;
+                pendingDestroySlots.push_back(index);
+            }
+        }
+        void DecrementResourceRef(const ResourceId &res)
+        {
+            const auto it = resourceRefCounts.find(res);
+            if (it == resourceRefCounts.end()) {
+                return;
+            }
+            if (it->second <= 1u) {
+                resourceRefCounts.erase(it);
+                zeroRefResources.insert(res);
+            } else {
+                --it->second;
+            }
+        }
+        void ReplaceResourceSet(std::set<ResourceId> &current, std::set<ResourceId> next)
+        {
+            for (const auto &res : current) {
+                if (!next.contains(res)) {
+                    DecrementResourceRef(res);
+                }
+            }
+            for (const auto &res : next) {
+                if (!current.contains(res)) {
+                    ++resourceRefCounts[res];
+                }
+            }
+            current = std::move(next);
+        }
+        void ReplaceActorResources(const Uuid &actorId, std::set<ResourceId> next)
+        {
+            const auto it = actorResources.find(actorId);
+            if (it == actorResources.end()) {
+                if (!next.empty()) {
+                    for (const auto &res : next) {
+                        ++resourceRefCounts[res];
+                    }
+                    actorResources.emplace(actorId, std::move(next));
+                }
+                return;
+            }
+            ReplaceResourceSet(it->second, std::move(next));
+            if (it->second.empty()) {
+                actorResources.erase(it);
+            }
+        }
+        void ReplaceEnvironmentResources(std::set<ResourceId> next)
+        {
+            ReplaceResourceSet(environmentResources, std::move(next));
+        }
+
         void Remove(const Uuid &actor, const Uuid *component = nullptr)
         {
             if (environmentActor == actor && (!component || *component == TypeInfo<EnvironmentComponent>::RegisteredId()))
                 retainedEnvironment.reset();
+            if (!component || *component == TypeInfo<EnvironmentComponent>::RegisteredId())
+                environmentActors.erase(actor);
+            if (!component || *component == TypeInfo<SkeletalMeshComponent>::RegisteredId())
+                skeletalActors.erase(actor);
+            if (!component || *component == TypeInfo<DirectLightComponent>::RegisteredId())
+                directLightActors.erase(actor);
             ++geometryRevision;
             instanceGenerations.erase(actor);
             std::erase_if(skeletal, [&](const auto &item) { return item.first.first == actor && (!component || item.first.second == *component); });
-            std::erase_if(active, [&](const auto &item) {
-                if (std::get<0>(item.first) != actor || (component && std::get<1>(item.first) != *component)) {
-                    return false;
+            std::erase_if(instancedBatches,
+                          [&](const auto &item) { return item.first.first == actor && (!component || item.first.second == *component); });
+            if (const auto keysIt = actorKeys.find(actor); keysIt != actorKeys.end()) {
+                if (!component) {
+                    for (const auto &key : keysIt->second) {
+                        if (const auto activeIt = active.find(key); activeIt != active.end()) {
+                            RetireSlot(activeIt->second);
+                            active.erase(activeIt);
+                        }
+                    }
+                    actorKeys.erase(keysIt);
+                } else {
+                    std::erase_if(keysIt->second, [&](const Key &key) {
+                        if (std::get<1>(key) != *component) {
+                            return false;
+                        }
+                        if (const auto activeIt = active.find(key); activeIt != active.end()) {
+                            RetireSlot(activeIt->second);
+                            active.erase(activeIt);
+                        }
+                        return true;
+                    });
+                    if (keysIt->second.empty()) {
+                        actorKeys.erase(keysIt);
+                    }
                 }
-                slots[item.second].retiring = true;
-                return true;
-            });
+            }
+            // Also retire any matching keys outside actorKeys (e.g. from prior full sync with extraActors).
+            for (auto it = active.lower_bound(Key{actor, {}, 0, 0}); it != active.end() && std::get<0>(it->first) == actor;) {
+                if (!component || std::get<1>(it->first) == *component) {
+                    RetireSlot(it->second);
+                    it = active.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            if (!component) {
+                ReplaceActorResources(actor, {});
+                dirtyActors.erase(actor);
+                detachedActors.insert(actor);
+            }
         }
         void OnActorAttached(Actor *actor) override
         {
             ++geometryRevision;
-            if (!watches.contains(actor->GetUuid())) {
-                watches.emplace(actor->GetUuid(), std::make_unique<TransformWatch>(actor, geometryRevision));
+            const Uuid id = actor->GetUuid();
+            detachedActors.erase(id);
+            dirtyActors.insert(id);
+            if (actor->GetComponent<EnvironmentComponent>() != nullptr)
+                environmentActors.insert(id);
+            if (actor->GetComponent<SkeletalMeshComponent>() != nullptr)
+                skeletalActors.insert(id);
+            if (actor->GetComponent<DirectLightComponent>() != nullptr)
+                directLightActors.insert(id);
+            if (!watches.contains(id)) {
+                watches.emplace(id, std::make_unique<TransformWatch>(actor, geometryRevision, dirtyActors));
             }
         }
         void OnActorDetached(Actor *actor) override
@@ -135,8 +297,20 @@ namespace sky::aurora {
         void OnSceneComponentChanged(ComponentBase &component, bool attached) override
         {
             ++geometryRevision;
-            if (!attached && (component.GetActor() != nullptr)) {
-                Remove(component.GetActor()->GetUuid(), &component.GetTypeId());
+            if (auto *actor = component.GetActor()) {
+                const Uuid id   = actor->GetUuid();
+                const Uuid type = component.GetTypeId();
+                if (!attached) {
+                    Remove(id, &type);
+                } else {
+                    if (type == TypeInfo<EnvironmentComponent>::RegisteredId())
+                        environmentActors.insert(id);
+                    else if (type == TypeInfo<SkeletalMeshComponent>::RegisteredId())
+                        skeletalActors.insert(id);
+                    else if (type == TypeInfo<DirectLightComponent>::RegisteredId())
+                        directLightActors.insert(id);
+                }
+                dirtyActors.insert(id);
             }
         }
         void Bind(World *next)
@@ -153,16 +327,33 @@ namespace sky::aurora {
             environmentWorld = {};
             environmentActor = {};
             skeletal.clear();
+            instancedBatches.clear();
             snapshotIndex.clear();
             instanceGenerations.clear();
             ++geometryRevision;
             watches.clear();
             for (const auto &[key, index] : active) {
-                slots[index].retiring = true;
+                RetireSlot(index);
             }
             active.clear();
-            world = next;
+            actorKeys.clear();
+            actorResources.clear();
+            environmentResources.clear();
+            resourceRefCounts.clear();
+            zeroRefResources.clear();
+            dirtyActors.clear();
+            detachedActors.clear();
+            skeletalActors.clear();
+            directLightActors.clear();
+            environmentActors.clear();
+            fullSyncNeeded             = true;
+            lastHasExtraActors         = false;
+            lastHadLightProvider       = false;
+            lastSyncedResourceRevision = 0;
+            syncedWorldRuntimeId       = {};
+            world                      = next;
             if (world) {
+                syncedWorldRuntimeId = world->GetRuntimeId();
                 WorldEvent::Connect(world.Get(), this);
                 Event<ISceneComponentEvent>::Connect(world.Get(), this);
                 for (const auto &actor : world->GetActors()) {
@@ -182,10 +373,11 @@ namespace sky::aurora {
                 const bool visibilityChanged = slot.state.visibility != next.visibility;
                 const bool meshChanged       = !SameMeshSemantics(slot.state.mesh, next.mesh);
                 const bool skinningChanged   = slot.state.skinning != next.skinning;
+                const bool instancesChanged  = slot.state.instances != next.instances;
                 const bool lightChanged      = slot.state.light != next.light;
-                if (!transformChanged && !visibilityChanged && !meshChanged && !skinningChanged && !lightChanged)
+                if (!transformChanged && !visibilityChanged && !meshChanged && !skinningChanged && !instancesChanged && !lightChanged)
                     return {};
-                if (slot.revision >= UINT64_MAX - 6) {
+                if (slot.revision >= UINT64_MAX - 7) {
                     return RendererError{.code = RendererErrorCode::OUT_OF_MEMORY, .message = "Scene binding revision exhausted"};
                 }
                 if (transformChanged) {
@@ -219,6 +411,16 @@ namespace sky::aurora {
                         packet.commands.emplace_back(RemoveRenderSkinning{.id = slot.id, .revision = slot.revision});
                     }
                 }
+                if (instancesChanged) {
+                    ++slot.revision;
+                    if (next.instances) {
+                        slot.state.instances = next.instances;
+                        packet.commands.emplace_back(SetRenderInstances{.id = slot.id, .instances = next.instances, .revision = slot.revision});
+                    } else {
+                        slot.state.instances.reset();
+                        packet.commands.emplace_back(RemoveRenderInstances{.id = slot.id, .revision = slot.revision});
+                    }
+                }
                 if (lightChanged) {
                     ++slot.revision;
                     if (next.light) {
@@ -231,13 +433,18 @@ namespace sky::aurora {
                 }
                 return {};
             }
-            size_t index = 0;
-            while (index < slots.size() && (slots[index].occupied || slots[index].id.entity.generation == UINT32_MAX)) {
-                ++index;
+            size_t index = slots.size();
+            while (!freeSlots.empty()) {
+                const uint32_t candidate = freeSlots.back();
+                freeSlots.pop_back();
+                if (candidate < slots.size() && !slots[candidate].occupied && slots[candidate].id.entity.generation != UINT32_MAX) {
+                    index = candidate;
+                    break;
+                }
             }
             if (index == slots.size()) {
-                if (index >= 8192) {
-                    return RendererError{.code = RendererErrorCode::OUT_OF_MEMORY, .message = "Scene bridge entity budget exceeded"};
+                if (slots.size() >= UINT32_MAX) {
+                    return RendererError{.code = RendererErrorCode::OUT_OF_MEMORY, .message = "Scene bridge entity index space exhausted"};
                 }
                 slots.emplace_back();
             }
@@ -386,267 +593,412 @@ namespace sky::aurora {
             state.skinning = instance.skinning;
             return instance.resources->geometry;
         }
-        std::optional<RendererError> Append(FramePacket &packet, SceneId scene, ViewportId output, std::span<Actor *const> extraActors)
+        struct ActorEvalResult {
+            std::vector<Key>                   emittedKeys;
+            std::set<ResourceId>               emittedResources;
+            std::vector<SceneGeometryInstance> emittedGeometry;
+            bool                               keepDirty = false;
+        };
+        void EvaluateActor(Actor           &actor,
+                           bool             inWorld,
+                           bool             collectGeometry,
+                           FramePacket     &packet,
+                           SceneId          scene,
+                           ActorEvalResult &out)
         {
-            issues.clear();
-            if (!scene.IsValid() || (packet.sequence == 0u) || (info.deviceEpoch == 0u) || !resources) {
-                return RendererError{.code    = RendererErrorCode::INVALID_ARGUMENT,
-                                     .message = "Scene bridge requires a scene, packet sequence and resource source"};
-            }
-            if (boundScene.IsValid() && boundScene != scene) {
-                return RendererError{.code = RendererErrorCode::INVALID_ARGUMENT, .message = "Scene bridge cannot change renderer scene while alive"};
-            }
-            auto geometry = snapshotsEnabled ? std::make_shared<SceneGeometrySnapshot>() : nullptr;
-            boundScene    = scene;
-            std::set<Key>                                          seen;
-            std::map<decltype(ResourceKey({})), RenderResourceKey> used;
-            const auto                                             add = [&](const Key &key, CreateRenderEntity next) {
-                seen.insert(key);
+            const Uuid actorId = actor.GetUuid();
+            const auto watch   = watches.find(actorId);
+            const auto matrix  = watch != watches.end() ? watch->second->Read() : WorldMatrix(actor);
+            const auto add     = [&](const Key &key, CreateRenderEntity next) {
+                out.emittedKeys.push_back(key);
                 if (const auto error = Upsert(packet, scene, key, std::move(next))) {
                     issues.push_back(*error);
+                    out.keepDirty = true;
                     return false;
                 }
                 return true;
             };
-            if (world) {
-                const auto &worldActors = world->GetActors();
-                for (size_t index = 0; index < worldActors.size() + extraActors.size(); ++index) {
-                    const bool inWorld = index < worldActors.size();
-                    auto      *actor   = inWorld ? worldActors[index].get() : extraActors[index - worldActors.size()];
-                    if (!actor)
-                        return RendererError{.code = RendererErrorCode::INVALID_ARGUMENT, .message = "Scene bridge requires a valid extra actor"};
-                    const auto watch  = watches.find(actor->GetUuid());
-                    const auto matrix = watch != watches.end() ? watch->second->Read() : WorldMatrix(*actor);
-                    for (const auto &[type, component] : actor->GetComponents()) {
-                        const bool isStatic   = type == TypeInfo<StaticMeshComponent>::RegisteredId();
-                        const bool isSkeletal = type == TypeInfo<SkeletalMeshComponent>::RegisteredId();
-                        const bool isLodGroup = type == TypeInfo<LodGroupComponent>::RegisteredId();
-                        if (isStatic || isSkeletal || isLodGroup) {
-                            const bool                       skinned = isSkeletal;
-                            StaticMeshComponentData          data;
-                            const SkeletalMeshComponentData *skinConfig = nullptr;
-                            if (skinned) {
-                                skinConfig = &static_cast<const SkeletalMeshComponent &>(*component).GetData();
-                                data       = {skinConfig->mesh, skinConfig->material, skinConfig->castShadow, skinConfig->receiveShadow};
-                            } else if (isLodGroup) {
-                                const auto &lodComp = static_cast<const LodGroupComponent &>(*component);
-                                const auto &lodData = lodComp.GetData();
-                                if (!lodData.lodGroup || !lodComp.IsLodGroupLoaded())
-                                    continue;
-                                const auto *asset = lodComp.GetLodGroupAsset();
-                                if (!asset || asset->Data().levels.empty() || !asset->Data().levels.front().mesh)
-                                    continue;
-                                data = {asset->Data().levels.front().mesh, {}, lodData.castShadow, lodData.receiveShadow};
-                            } else {
-                                data = static_cast<const StaticMeshComponent &>(*component).GetData();
-                            }
-                            if (!data.mesh) {
-                                continue;
-                            }
-                            SceneGeometryInstance *instance = nullptr;
-                            if (geometry && inWorld) {
-                                instance            = &geometry->instances.emplace_back();
-                                instance->actor     = actor->GetUuid();
-                                instance->component = type;
-                                auto identity       = instanceGenerations.find(instance->actor);
-                                if (identity == instanceGenerations.end())
-                                    identity = instanceGenerations.emplace(instance->actor, ++nextInstanceGeneration).first;
-                                instance->generation = identity->second;
-                                instance->mesh       = data.mesh;
-                                instance->material   = data.material;
-                                instance->world      = matrix;
-                            }
-                            CreateRenderEntity  skeletalState;
-                            SceneResourceResult result;
-                            if (skinned) {
-                                result = ResolveSkeletal(*actor, type, *skinConfig, matrix, skeletalState);
-                            } else {
-                                result = resources->ResolveMesh(data.mesh, data.material, info);
-                            }
-                            if (instance) {
-                                instance->bounds = skinned && skeletalState.skinning
-                                                       ? std::optional<AABB>{skeletalState.skinning->bounds}
-                                                       : resources->MeshBounds(data.mesh);
-                                if (skinned) {
-                                    instance->state      = SceneGeometryState::UNSUPPORTED;
-                                    instance->message    = "Skeletal geometry supports bounds only; exact picking and highlight are unsupported";
-                                    instance->selectable = false;
-                                    instance->occluder   = false;
-                                    instance->world      = skeletalState.world;
-                                }
-                            }
-                            if (const auto *error = std::get_if<RendererError>(&result)) {
-                                issues.push_back(*error);
-                                if (instance) {
-                                    instance->state =
-                                        error->code == RendererErrorCode::UNSUPPORTED ? SceneGeometryState::UNSUPPORTED : SceneGeometryState::ERROR;
-                                    instance->message = error->message;
-                                }
-                                continue;
-                            }
-                            const auto *ready = std::get_if<std::shared_ptr<const SceneMeshResources>>(&result);
-                            if ((ready == nullptr) || !*ready) {
-                                continue;
-                            }
-                            if (instance) {
-                                instance->state   = SceneGeometryState::ERROR;
-                                instance->message = "Scene resources failed validation";
-                            }
-                            if ((*ready)->parts.size() > 8192 || (*ready)->payloads.size() > 8193) {
-                                issues.push_back({.code = RendererErrorCode::OUT_OF_MEMORY, .message = "Scene mesh part budget exceeded"});
-                                continue;
-                            }
-                            const auto validBinding = [&](const auto &binding) {
-                                return binding.resource.product && binding.resource.revision && binding.resource.deviceEpoch == info.deviceEpoch &&
-                                       std::any_of((*ready)->payloads.begin(), (*ready)->payloads.end(),
-                                                   [&](const auto &payload) { return payload && payload->resource == binding.resource; });
-                            };
-                            if (std::any_of((*ready)->parts.begin(), (*ready)->parts.end(),
-                                            [&](const auto &part) { return !validBinding(part.mesh) || !validBinding(part.material); })) {
-                                issues.push_back({.code    = RendererErrorCode::INVALID_ARGUMENT,
-                                                  .message = "Scene source returned missing or stale resource versions"});
-                                continue;
-                            }
-                            if (instance) {
-                                instance->state     = skinned ? SceneGeometryState::UNSUPPORTED : SceneGeometryState::READY;
-                                instance->resources = *ready;
-                                if (!skinned) {
-                                    instance->message.clear();
-                                } else {
-                                    instance->message = "Skeletal geometry supports bounds only; exact picking and highlight are unsupported";
-                                }
-                            }
-                            for (const auto &payload : (*ready)->payloads) {
-                                if (!payload)
-                                    continue;
-                                used.emplace(ResourceKey(payload->resource), payload->resource);
-                                if (published.emplace(ResourceKey(payload->resource), payload->resource).second) {
-                                    packet.commands.emplace_back(ResourceCpuReady{*payload});
-                                }
-                            }
-                            for (const auto &part : (*ready)->parts) {
-                                CreateRenderEntity next = skinned ? skeletalState : CreateRenderEntity{};
-                                if (!skinned) {
-                                    next.world = matrix;
-                                }
-                                next.mesh = RenderMeshDesc{.mesh          = part.mesh,
-                                                           .material      = part.material,
-                                                           .subMesh       = part.part,
-                                                           .castShadow    = data.castShadow,
-                                                           .receiveShadow = data.receiveShadow};
-                                if (!add({actor->GetUuid(), type, part.part}, std::move(next)) && instance) {
-                                    instance->state   = SceneGeometryState::ERROR;
-                                    instance->message = issues.back().message;
-                                }
-                            }
-                        } else {
-                            CreateRenderEntity next;
-                            next.world           = matrix;
-                            next.visibility.tags = 0;
-                            RenderLightDesc light;
-                            if (type == TypeInfo<PointLightComponent>::RegisteredId()) {
-                                const auto &data = static_cast<const PointLightComponent &>(*component).GetData();
-                                light.color      = data.color;
-                                light.intensity  = data.intensity;
-                                light.unit       = data.unit;
-                                light.range      = data.range;
-                            } else if (type == TypeInfo<DirectLightComponent>::RegisteredId()) {
-                                const auto &data = static_cast<const DirectLightComponent &>(*component).GetData();
-                                light.color      = data.color;
-                                light.intensity  = data.intensity;
-                                light.unit       = data.unit;
-                                light.kind       = RenderLightKind::DIRECTIONAL;
-                                light.castShadow = data.castShadow;
-                            } else if (type == TypeInfo<SpotLightComponent>::RegisteredId()) {
-                                const auto &data     = static_cast<const SpotLightComponent &>(*component).GetData();
-                                light.color          = data.color;
-                                light.intensity      = data.intensity;
-                                light.unit           = data.unit;
-                                light.range          = data.range;
-                                light.kind           = RenderLightKind::SPOT;
-                                light.innerConeAngle = data.innerConeAngle;
-                                light.outerConeAngle = data.outerConeAngle;
-                            } else {
-                                continue;
-                            }
-                            light.direction = Direction(matrix);
-                            if (light.kind == RenderLightKind::DIRECTIONAL) {
-                                if (auto *provider = Interface<ISceneLightInputProvider>::Get()->GetApi()) {
-                                    auto input = provider->Evaluate(world->GetRuntimeId(), actor->GetUuid(), light);
-                                    if (const auto *error = std::get_if<RendererError>(&input)) {
-                                        issues.push_back(*error);
-                                        seen.insert({actor->GetUuid(), type, 0});
-                                        continue;
-                                    }
-                                    if (const auto &overrideValue = std::get<std::optional<RenderLightDesc>>(input))
-                                        light = *overrideValue;
-                                }
-                            }
-                            next.light = light;
-                            add({actor->GetUuid(), type, 0}, std::move(next));
-                        }
-                    }
+            const auto recordPayload = [&](const RenderResourcePayload &payload) {
+                const auto resId = ResourceKey(payload.resource);
+                out.emittedResources.insert(resId);
+                if (published.emplace(resId, payload.resource).second) {
+                    packet.commands.emplace_back(ResourceCpuReady{payload});
                 }
-            }
-            if (geometry) {
-                const auto               sourceRevision  = resources->Revision();
-                bool                     semanticChanged = !snapshot || sourceRevision != resourceRevision;
-                std::map<Uuid, uint32_t> nextIndex;
-                for (uint32_t i = 0; i < geometry->instances.size(); ++i) {
-                    auto &current = geometry->instances[i];
-                    nextIndex.emplace(current.actor, i);
-                    const auto found = snapshotIndex.find(current.actor);
-                    if (!snapshot || found == snapshotIndex.end()) {
-                        geometry->changed.push_back(i);
-                        semanticChanged = true;
+            };
+            for (const auto &[type, component] : actor.GetComponents()) {
+                const bool isStatic    = type == TypeInfo<StaticMeshComponent>::RegisteredId();
+                const bool isInstanced = type == TypeInfo<InstancedStaticMeshComponent>::RegisteredId();
+                const bool isSkeletal  = type == TypeInfo<SkeletalMeshComponent>::RegisteredId();
+                const bool isLodGroup  = type == TypeInfo<LodGroupComponent>::RegisteredId();
+                if (isStatic || isSkeletal) {
+                    if (isSkeletal && inWorld) {
+                        skeletalActors.insert(actorId);
+                    }
+                    const bool                       skinned = isSkeletal;
+                    StaticMeshComponentData          data;
+                    const SkeletalMeshComponentData *skinConfig = nullptr;
+                    if (skinned) {
+                        skinConfig = &static_cast<const SkeletalMeshComponent &>(*component).GetData();
+                        data       = {skinConfig->mesh, skinConfig->material, skinConfig->castShadow, skinConfig->receiveShadow};
+                    } else {
+                        data = static_cast<const StaticMeshComponent &>(*component).GetData();
+                    }
+                    if (!data.mesh) {
                         continue;
                     }
-                    const auto &previous   = snapshot->instances[found->second];
-                    const bool  transform  = !std::equal(std::begin(current.world.v), std::end(current.world.v), std::begin(previous.world.v));
-                    bool        mesh       = current.mesh != previous.mesh || current.generation != previous.generation;
-                    bool        capability = current.material != previous.material || current.visibilityMask != previous.visibilityMask;
-                    if (previous.resources && current.resources) {
-                        mesh |= previous.resources->parts.size() != current.resources->parts.size();
-                        capability |= previous.resources->parts.size() != current.resources->parts.size();
-                        for (size_t j = 0; j < std::min(previous.resources->parts.size(), current.resources->parts.size()); ++j) {
-                            const auto &x = previous.resources->parts[j], &y = current.resources->parts[j];
-                            mesh |= x.part != y.part || x.mesh.resource != y.mesh.resource;
-                            capability |= x.surface != y.surface || x.material.resource != y.material.resource;
+                    SceneGeometryInstance *instance = nullptr;
+                    if (collectGeometry && inWorld) {
+                        instance            = &out.emittedGeometry.emplace_back();
+                        instance->actor     = actorId;
+                        instance->component = type;
+                        auto identity       = instanceGenerations.find(instance->actor);
+                        if (identity == instanceGenerations.end())
+                            identity = instanceGenerations.emplace(instance->actor, ++nextInstanceGeneration).first;
+                        instance->generation = identity->second;
+                        instance->mesh       = data.mesh;
+                        instance->material   = data.material;
+                        instance->world      = matrix;
+                    }
+                    CreateRenderEntity  skeletalState;
+                    SceneResourceResult result;
+                    if (skinned) {
+                        result = ResolveSkeletal(actor, type, *skinConfig, matrix, skeletalState);
+                    } else {
+                        result = resources->ResolveMesh(data.mesh, data.material, info);
+                    }
+                    if (instance) {
+                        instance->bounds = skinned && skeletalState.skinning
+                                               ? std::optional<AABB>{skeletalState.skinning->bounds}
+                                               : resources->MeshBounds(data.mesh);
+                        if (skinned) {
+                            instance->state      = SceneGeometryState::UNSUPPORTED;
+                            instance->message    = "Skeletal geometry supports bounds only; exact picking and highlight are unsupported";
+                            instance->selectable = false;
+                            instance->occluder   = false;
+                            instance->world      = skeletalState.world;
                         }
                     }
-                    // Equal resource keys promise immutable bytes; a producer may return a fresh shared owner each extraction.
-                    if (!mesh && !capability && current.state == SceneGeometryState::READY && previous.state == SceneGeometryState::READY)
-                        current.resources = previous.resources;
-                    const bool bounds = current.bounds.has_value() != previous.bounds.has_value() ||
-                                        (current.bounds && previous.bounds &&
-                                         (current.bounds->min != previous.bounds->min || current.bounds->max != previous.bounds->max));
-                    const bool ready =
-                        current.state != previous.state || current.resources != previous.resources || bounds || current.message != previous.message;
-                    current.transformRevision  = previous.transformRevision + uint64_t(transform);
-                    current.geometryRevision   = previous.geometryRevision + uint64_t(mesh);
-                    current.capabilityRevision = previous.capabilityRevision + uint64_t(capability);
-                    current.readinessRevision  = previous.readinessRevision + uint64_t(ready);
-                    if (transform || mesh || capability || ready)
-                        geometry->changed.push_back(i);
-                    semanticChanged |= transform || mesh || capability;
-                }
-                for (const auto &[actor, index] : snapshotIndex)
-                    if (!nextIndex.contains(actor)) {
-                        geometry->removed.push_back(actor);
-                        semanticChanged = true;
+                    if (const auto *error = std::get_if<RendererError>(&result)) {
+                        issues.push_back(*error);
+                        out.keepDirty = true;
+                        if (instance) {
+                            instance->state =
+                                error->code == RendererErrorCode::UNSUPPORTED ? SceneGeometryState::UNSUPPORTED : SceneGeometryState::ERROR;
+                            instance->message = error->message;
+                        }
+                        continue;
                     }
-                if (semanticChanged)
-                    ++geometryRevision;
-                resourceRevision   = sourceRevision;
-                geometry->revision = geometryRevision;
-                if (!snapshot || semanticChanged || !geometry->changed.empty() || !geometry->removed.empty() ||
-                    snapshot->revision != geometryRevision) {
-                    geometry->baseVersion = snapshot ? snapshot->version : 0;
-                    geometry->version     = ++snapshotVersion;
-                    snapshot              = std::move(geometry);
-                    snapshotIndex         = std::move(nextIndex);
+                    const auto *ready = std::get_if<std::shared_ptr<const SceneMeshResources>>(&result);
+                    if ((ready == nullptr) || !*ready) {
+                        out.keepDirty = true;
+                        continue;
+                    }
+                    if (instance) {
+                        instance->state   = SceneGeometryState::ERROR;
+                        instance->message = "Scene resources failed validation";
+                    }
+                    if ((*ready)->parts.size() > 8192 || (*ready)->payloads.size() > 8193) {
+                        issues.push_back({.code = RendererErrorCode::OUT_OF_MEMORY, .message = "Scene mesh part budget exceeded"});
+                        out.keepDirty = true;
+                        continue;
+                    }
+                    const auto validBinding = [&](const auto &binding) {
+                        return binding.resource.product && binding.resource.revision && binding.resource.deviceEpoch == info.deviceEpoch &&
+                               std::any_of((*ready)->payloads.begin(), (*ready)->payloads.end(),
+                                           [&](const auto &payload) { return payload && payload->resource == binding.resource; });
+                    };
+                    if (std::any_of((*ready)->parts.begin(), (*ready)->parts.end(),
+                                    [&](const auto &part) { return !validBinding(part.mesh) || !validBinding(part.material); })) {
+                        issues.push_back({.code    = RendererErrorCode::INVALID_ARGUMENT,
+                                          .message = "Scene source returned missing or stale resource versions"});
+                        out.keepDirty = true;
+                        continue;
+                    }
+                    if (instance) {
+                        instance->state     = skinned ? SceneGeometryState::UNSUPPORTED : SceneGeometryState::READY;
+                        instance->resources = *ready;
+                        if (!skinned) {
+                            instance->message.clear();
+                        } else {
+                            instance->message = "Skeletal geometry supports bounds only; exact picking and highlight are unsupported";
+                        }
+                    }
+                    for (const auto &payload : (*ready)->payloads) {
+                        if (payload) {
+                            recordPayload(*payload);
+                        }
+                    }
+                    for (const auto &part : (*ready)->parts) {
+                        CreateRenderEntity next = skinned ? skeletalState : CreateRenderEntity{};
+                        if (!skinned) {
+                            next.world = matrix;
+                        }
+                        next.mesh = RenderMeshDesc{.mesh          = part.mesh,
+                                                   .material      = part.material,
+                                                   .subMesh       = part.part,
+                                                   .castShadow    = data.castShadow,
+                                                   .receiveShadow = data.receiveShadow};
+                        if (!add({actorId, type, part.part, 0}, std::move(next)) && instance) {
+                            instance->state   = SceneGeometryState::ERROR;
+                            instance->message = issues.back().message;
+                        }
+                    }
+                } else if (isLodGroup) {
+                    const auto &lodComp = static_cast<const LodGroupComponent &>(*component);
+                    const auto &lodData = lodComp.GetData();
+                    if (!lodData.lodGroup) {
+                        continue;
+                    }
+                    if (!lodComp.IsLodGroupLoaded()) {
+                        out.keepDirty = true;
+                        continue;
+                    }
+                    const auto *asset = lodComp.GetLodGroupAsset();
+                    if (!asset || asset->Data().levels.empty()) {
+                        continue;
+                    }
+                    struct ResolvedLodLevel {
+                        uint32_t                                  levelIndex = 0;
+                        float                                     screenSize = 1.f;
+                        Uuid                                      meshId;
+                        std::shared_ptr<const SceneMeshResources> resources;
+                    };
+                    std::vector<ResolvedLodLevel> resolvedLevels;
+                    resolvedLevels.reserve(asset->Data().levels.size());
+                    float                  worldRadius = 1.f;
+                    bool                   hasRadius   = false;
+                    SceneGeometryInstance *instance    = nullptr;
+                    if (collectGeometry && inWorld && asset->Data().levels.front().mesh) {
+                        instance            = &out.emittedGeometry.emplace_back();
+                        instance->actor     = actorId;
+                        instance->component = type;
+                        auto identity       = instanceGenerations.find(instance->actor);
+                        if (identity == instanceGenerations.end())
+                            identity = instanceGenerations.emplace(instance->actor, ++nextInstanceGeneration).first;
+                        instance->generation = identity->second;
+                        instance->mesh       = asset->Data().levels.front().mesh;
+                        instance->world      = matrix;
+                    }
+                    const float scale = MaxAxisScale(matrix);
+                    for (uint32_t levelIdx = 0; levelIdx < static_cast<uint32_t>(asset->Data().levels.size()); ++levelIdx) {
+                        const auto &level = asset->Data().levels[levelIdx];
+                        if (!level.mesh)
+                            continue;
+                        auto result = resources->ResolveMesh(level.mesh, {}, info);
+                        if (levelIdx == 0 && instance) {
+                            instance->bounds = resources->MeshBounds(level.mesh);
+                        }
+                        if (!hasRadius) {
+                            if (const auto bounds = resources->MeshBounds(level.mesh)) {
+                                const Vector3 ext = (bounds->max - bounds->min) * 0.5f;
+                                const float   r   = std::sqrt(ext.x * ext.x + ext.y * ext.y + ext.z * ext.z) * scale;
+                                if (std::isfinite(r) && r > 0.f) {
+                                    worldRadius = r;
+                                    hasRadius   = true;
+                                }
+                            }
+                        }
+                        if (const auto *error = std::get_if<RendererError>(&result)) {
+                            issues.push_back(*error);
+                            out.keepDirty = true;
+                            if (levelIdx == 0 && instance) {
+                                instance->state =
+                                    error->code == RendererErrorCode::UNSUPPORTED ? SceneGeometryState::UNSUPPORTED : SceneGeometryState::ERROR;
+                                instance->message = error->message;
+                            }
+                            continue;
+                        }
+                        const auto *ready = std::get_if<std::shared_ptr<const SceneMeshResources>>(&result);
+                        if ((ready == nullptr) || !*ready) {
+                            out.keepDirty = true;
+                            continue;
+                        }
+                        if ((*ready)->parts.size() > 8192 || (*ready)->payloads.size() > 8193) {
+                            issues.push_back({.code = RendererErrorCode::OUT_OF_MEMORY, .message = "Scene mesh part budget exceeded"});
+                            out.keepDirty = true;
+                            continue;
+                        }
+                        const auto validBinding = [&](const auto &binding) {
+                            return binding.resource.product && binding.resource.revision && binding.resource.deviceEpoch == info.deviceEpoch &&
+                                   std::any_of((*ready)->payloads.begin(), (*ready)->payloads.end(),
+                                               [&](const auto &payload) { return payload && payload->resource == binding.resource; });
+                        };
+                        if (std::any_of((*ready)->parts.begin(), (*ready)->parts.end(),
+                                        [&](const auto &part) { return !validBinding(part.mesh) || !validBinding(part.material); })) {
+                            issues.push_back({.code    = RendererErrorCode::INVALID_ARGUMENT,
+                                              .message = "Scene source returned missing or stale resource versions"});
+                            out.keepDirty = true;
+                            continue;
+                        }
+                        if (levelIdx == 0 && instance) {
+                            instance->state     = SceneGeometryState::READY;
+                            instance->resources = *ready;
+                            instance->message.clear();
+                        }
+                        resolvedLevels.push_back({levelIdx, level.screenSize, level.mesh, *ready});
+                    }
+                    // Convert descending screenSize thresholds into monotonic [minDist, maxDist) bands matching LodGroup::SelectLod.
+                    std::vector<float> transitions(resolvedLevels.size(), 0.f);
+                    for (size_t k = 1; k < resolvedLevels.size(); ++k) {
+                        const float screenSize = std::max(1e-4f, resolvedLevels[k].screenSize);
+                        const float dist       = std::max(1.f, worldRadius / screenSize);
+                        transitions[k]         = std::max(transitions[k - 1] + 1e-3f, dist);
+                    }
+                    for (size_t k = 0; k < resolvedLevels.size(); ++k) {
+                        const auto &resolved = resolvedLevels[k];
+                        const float minDist  = transitions[k];
+                        const float maxDist  = (k + 1 < resolvedLevels.size()) ? transitions[k + 1] : 0.f;
+                        for (const auto &payload : resolved.resources->payloads) {
+                            if (payload) {
+                                recordPayload(*payload);
+                            }
+                        }
+                        for (const auto &part : resolved.resources->parts) {
+                            CreateRenderEntity next;
+                            next.world                      = matrix;
+                            next.visibility.minDrawDistance = minDist;
+                            next.visibility.maxDrawDistance = maxDist;
+                            next.mesh                       = RenderMeshDesc{.mesh          = part.mesh,
+                                                                             .material      = part.material,
+                                                                             .subMesh       = part.part,
+                                                                             .castShadow    = lodData.castShadow,
+                                                                             .receiveShadow = lodData.receiveShadow};
+                            if (!add({actorId, type, part.part, resolved.levelIndex}, std::move(next)) && resolved.levelIndex == 0 && instance) {
+                                instance->state   = SceneGeometryState::ERROR;
+                                instance->message = issues.back().message;
+                            }
+                        }
+                    }
+                } else if (isInstanced) {
+                    const auto &instData = static_cast<const InstancedStaticMeshComponent &>(*component).GetData();
+                    if (!instData.mesh || instData.transforms.empty())
+                        continue;
+                    auto result = resources->ResolveInstancedMesh(instData.mesh, instData.material, info);
+                    if (const auto *error = std::get_if<RendererError>(&result)) {
+                        issues.push_back(*error);
+                        out.keepDirty = true;
+                        continue;
+                    }
+                    const auto *ready = std::get_if<std::shared_ptr<const SceneMeshResources>>(&result);
+                    if ((ready == nullptr) || !*ready) {
+                        out.keepDirty = true;
+                        continue;
+                    }
+                    if ((*ready)->parts.size() > 8192 || (*ready)->payloads.size() > 8193) {
+                        issues.push_back({.code = RendererErrorCode::OUT_OF_MEMORY, .message = "Scene mesh part budget exceeded"});
+                        out.keepDirty = true;
+                        continue;
+                    }
+                    const auto validBinding = [&](const auto &binding) {
+                        return binding.resource.product && binding.resource.revision && binding.resource.deviceEpoch == info.deviceEpoch &&
+                               std::any_of((*ready)->payloads.begin(), (*ready)->payloads.end(),
+                                           [&](const auto &payload) { return payload && payload->resource == binding.resource; });
+                    };
+                    if (std::any_of((*ready)->parts.begin(), (*ready)->parts.end(),
+                                    [&](const auto &part) { return !validBinding(part.mesh) || !validBinding(part.material); })) {
+                        issues.push_back({.code    = RendererErrorCode::INVALID_ARGUMENT,
+                                          .message = "Scene source returned missing or stale resource versions"});
+                        out.keepDirty = true;
+                        continue;
+                    }
+                    const auto batchKey  = std::pair{actorId, type};
+                    auto      &cached    = instancedBatches[batchKey];
+                    const bool unchanged = cached && cached->transforms.size() == instData.transforms.size() &&
+                                           std::equal(cached->transforms.begin(), cached->transforms.end(), instData.transforms.begin(),
+                                                      [](const Matrix4 &a, const Matrix4 &b) {
+                                                          return std::equal(std::begin(a.v), std::end(a.v), std::begin(b.v));
+                                                      });
+                    if (!unchanged) {
+                        auto nextBatch        = std::make_shared<RenderInstanceData>();
+                        nextBatch->revision   = ++nextInstanceBatchRevision;
+                        nextBatch->transforms = instData.transforms;
+                        cached                = std::move(nextBatch);
+                    }
+                    for (const auto &payload : (*ready)->payloads) {
+                        if (payload) {
+                            recordPayload(*payload);
+                        }
+                    }
+                    for (const auto &part : (*ready)->parts) {
+                        CreateRenderEntity next;
+                        next.world                      = matrix;
+                        next.visibility.minDrawDistance = instData.minDrawDistance;
+                        next.visibility.maxDrawDistance = instData.maxDrawDistance;
+                        next.mesh                       = RenderMeshDesc{.mesh          = part.mesh,
+                                                                         .material      = part.material,
+                                                                         .subMesh       = part.part,
+                                                                         .castShadow    = instData.castShadow,
+                                                                         .receiveShadow = instData.receiveShadow};
+                        next.instances                  = cached;
+                        add({actorId, type, part.part, 0}, std::move(next));
+                    }
+                } else {
+                    CreateRenderEntity next;
+                    next.world           = matrix;
+                    next.visibility.tags = 0;
+                    RenderLightDesc light;
+                    if (type == TypeInfo<PointLightComponent>::RegisteredId()) {
+                        const auto &data = static_cast<const PointLightComponent &>(*component).GetData();
+                        light.color      = data.color;
+                        light.intensity  = data.intensity;
+                        light.unit       = data.unit;
+                        light.range      = data.range;
+                    } else if (type == TypeInfo<DirectLightComponent>::RegisteredId()) {
+                        if (inWorld) {
+                            directLightActors.insert(actorId);
+                        }
+                        const auto &data               = static_cast<const DirectLightComponent &>(*component).GetData();
+                        light.color                    = data.color;
+                        light.intensity                = data.intensity;
+                        light.unit                     = data.unit;
+                        light.kind                     = RenderLightKind::DIRECTIONAL;
+                        light.castShadow               = data.castShadow;
+                        light.shadowDistance           = data.shadowDistance;
+                        light.shadowCascadeCount       = data.shadowCascadeCount;
+                        light.shadowResolution         = data.shadowResolution;
+                        light.shadowSplitLambda        = data.shadowSplitLambda;
+                        light.shadowTransitionFraction = data.shadowTransitionFraction;
+                        light.shadowFadeFraction       = data.shadowFadeFraction;
+                        light.shadowDepthBias          = data.shadowDepthBias;
+                        light.shadowSlopeBias          = data.shadowSlopeBias;
+                        light.shadowNormalBias         = data.shadowNormalBias;
+                    } else if (type == TypeInfo<SpotLightComponent>::RegisteredId()) {
+                        const auto &data     = static_cast<const SpotLightComponent &>(*component).GetData();
+                        light.color          = data.color;
+                        light.intensity      = data.intensity;
+                        light.unit           = data.unit;
+                        light.range          = data.range;
+                        light.kind           = RenderLightKind::SPOT;
+                        light.innerConeAngle = data.innerConeAngle;
+                        light.outerConeAngle = data.outerConeAngle;
+                    } else {
+                        if (inWorld && type == TypeInfo<EnvironmentComponent>::RegisteredId()) {
+                            environmentActors.insert(actorId);
+                        }
+                        continue;
+                    }
+                    light.direction = Direction(matrix);
+                    if (light.kind == RenderLightKind::DIRECTIONAL) {
+                        if (auto *provider = Interface<ISceneLightInputProvider>::Get()->GetApi()) {
+                            auto input = provider->Evaluate(world->GetRuntimeId(), actorId, light);
+                            if (const auto *error = std::get_if<RendererError>(&input)) {
+                                issues.push_back(*error);
+                                out.emittedKeys.push_back({actorId, type, 0, 0});
+                                out.keepDirty = true;
+                                continue;
+                            }
+                            if (const auto &overrideValue = std::get<std::optional<RenderLightDesc>>(input))
+                                light = *overrideValue;
+                        }
+                    }
+                    next.light = light;
+                    add({actorId, type, 0, 0}, std::move(next));
                 }
             }
+        }
+        void EvaluateEnvironment(FramePacket &packet, ViewportId output)
+        {
+            std::set<ResourceId> nextEnvResources;
             if (world && output.IsValid()) {
                 if (environmentWorld != world->GetRuntimeId()) {
                     retainedEnvironment.reset();
@@ -657,13 +1009,18 @@ namespace sky::aurora {
                 uint32_t                    count       = 0;
                 Uuid                        actorId;
                 bool                        retainedOwnerPresent = false;
-                for (const auto &actor : world->GetActors()) {
-                    if (const auto *component = actor->GetComponent<EnvironmentComponent>()) {
-                        environment = component;
-                        actorId     = actor->GetUuid();
-                        retainedOwnerPresent |= actorId == environmentActor;
-                        ++count;
+                for (auto it = environmentActors.begin(); it != environmentActors.end();) {
+                    auto       *actor     = world->GetActorByUuid(*it);
+                    const auto *component = actor ? actor->GetComponent<EnvironmentComponent>() : nullptr;
+                    if (!component) {
+                        it = environmentActors.erase(it);
+                        continue;
                     }
+                    environment = component;
+                    actorId     = actor->GetUuid();
+                    retainedOwnerPresent |= actorId == environmentActor;
+                    ++count;
+                    ++it;
                 }
                 if (!retainedOwnerPresent)
                     retainedEnvironment.reset();
@@ -691,6 +1048,8 @@ namespace sky::aurora {
                         issues.push_back(*exposureIssue);
                     } else if (const auto giIssue = ValidateSceneGi(data.gi)) {
                         issues.push_back(*giIssue);
+                    } else if (const auto postIssue = ValidateScenePostProcessSettings(data.postProcess)) {
+                        issues.push_back(*postIssue);
                     } else if (!std::isfinite(data.intensity) || data.intensity < 0.f || data.intensity > 64.f) {
                         issues.push_back({.code    = RendererErrorCode::INVALID_ARGUMENT,
                                           .message = "Environment intensity must be finite and between 0 and 64"});
@@ -725,54 +1084,378 @@ namespace sky::aurora {
                                 {.code = RendererErrorCode::INVALID_ARGUMENT, .message = "Environment source returned an invalid image version"});
                             continue;
                         }
-                        images[i] = payload.resource;
-                        used.emplace(ResourceKey(payload.resource), payload.resource);
-                        if (published.emplace(ResourceKey(payload.resource), payload.resource).second) {
+                        images[i]        = payload.resource;
+                        const auto resId = ResourceKey(payload.resource);
+                        nextEnvResources.insert(resId);
+                        if (published.emplace(resId, payload.resource).second) {
                             packet.commands.emplace_back(ResourceCpuReady{payload});
                         }
                     }
                     packet.extensions.push_back(SceneViewInput(Name("aurora.scene"), output, viewSettings, images));
+                    if (data.hdr && data.postProcess.AnyEnabled()) {
+                        packet.extensions.push_back(ScenePostProcessInput(Name("aurora.scene"), output, data.postProcess));
+                    }
                 }
             }
-            std::erase_if(active, [&](const auto &item) {
-                if (seen.contains(item.first)) {
-                    return false;
-                }
-                slots[item.second].retiring = true;
-                return true;
-            });
-            for (auto &slot : slots) {
-                if (slot.occupied && slot.retiring && !slot.destroyQueued) {
-                    packet.commands.emplace_back(DestroyRenderEntity{slot.id});
-                    slot.destroyQueued = true;
+            ReplaceEnvironmentResources(std::move(nextEnvResources));
+        }
+        void FlushPendingDestroys(FramePacket &packet)
+        {
+            for (const uint32_t idx : pendingDestroySlots) {
+                if (idx < slots.size()) {
+                    auto &slot = slots[idx];
+                    if (slot.occupied && slot.retiring && !slot.destroyQueued) {
+                        packet.commands.emplace_back(DestroyRenderEntity{slot.id});
+                        slot.destroyQueued = true;
+                    }
                 }
             }
-            std::erase_if(published, [&](const auto &item) {
-                if (used.contains(item.first)) {
-                    return false;
+            pendingDestroySlots.clear();
+        }
+        void FlushZeroRefResources(FramePacket &packet)
+        {
+            for (const auto &resId : zeroRefResources) {
+                if (resourceRefCounts.contains(resId)) {
+                    continue;
                 }
-                packet.releasedResources.push_back(item.second);
-                return true;
-            });
+                if (const auto it = published.find(resId); it != published.end()) {
+                    packet.releasedResources.push_back(it->second);
+                    published.erase(it);
+                }
+            }
+            zeroRefResources.clear();
+        }
+        std::optional<RendererError> Append(FramePacket &packet, SceneId scene, ViewportId output, std::span<Actor *const> extraActors)
+        {
+            issues.clear();
+            lastEvaluatedActorCount = 0;
+            if (!scene.IsValid() || (packet.sequence == 0u) || (info.deviceEpoch == 0u) || !resources) {
+                return RendererError{.code    = RendererErrorCode::INVALID_ARGUMENT,
+                                     .message = "Scene bridge requires a scene, packet sequence and resource source"};
+            }
+            if (boundScene.IsValid() && boundScene != scene) {
+                return RendererError{.code = RendererErrorCode::INVALID_ARGUMENT, .message = "Scene bridge cannot change renderer scene while alive"};
+            }
+            boundScene = scene;
+
+            const uint64_t sourceRevision   = resources->Revision();
+            const bool     hasExtraActors   = !extraActors.empty();
+            const bool     hasLightProvider = Interface<ISceneLightInputProvider>::Get()->GetApi() != nullptr;
+            const bool     worldReset       = world && world->GetRuntimeId() != syncedWorldRuntimeId;
+            if (worldReset) {
+                syncedWorldRuntimeId = world->GetRuntimeId();
+            }
+            const bool doFullSync = fullSyncNeeded || worldReset || hasExtraActors || lastHasExtraActors ||
+                                    sourceRevision != lastSyncedResourceRevision || snapshotsEnabled != lastSnapshotsEnabled ||
+                                    (snapshotsEnabled && !snapshot);
+
+            if (doFullSync) {
+                auto geometry = snapshotsEnabled ? std::make_shared<SceneGeometrySnapshot>() : nullptr;
+                std::set<Key> seen;
+                actorKeys.clear();
+                actorResources.clear();
+                environmentResources.clear();
+                resourceRefCounts.clear();
+                zeroRefResources.clear();
+                skeletalActors.clear();
+                directLightActors.clear();
+                environmentActors.clear();
+                std::set<Uuid> nextDirtyActors;
+
+                if (world) {
+                    const auto &worldActors = world->GetActors();
+                    for (size_t index = 0; index < worldActors.size() + extraActors.size(); ++index) {
+                        const bool inWorld = index < worldActors.size();
+                        auto      *actor   = inWorld ? worldActors[index].get() : extraActors[index - worldActors.size()];
+                        if (!actor)
+                            return RendererError{.code = RendererErrorCode::INVALID_ARGUMENT, .message = "Scene bridge requires a valid extra actor"};
+                        ++lastEvaluatedActorCount;
+                        ActorEvalResult eval;
+                        EvaluateActor(*actor, inWorld, geometry != nullptr, packet, scene, eval);
+                        for (const auto &key : eval.emittedKeys) {
+                            seen.insert(key);
+                        }
+                        if (inWorld) {
+                            const Uuid actorId = actor->GetUuid();
+                            if (!eval.emittedKeys.empty()) {
+                                actorKeys.emplace(actorId, std::move(eval.emittedKeys));
+                            }
+                            if (!eval.emittedResources.empty()) {
+                                for (const auto &resId : eval.emittedResources) {
+                                    ++resourceRefCounts[resId];
+                                }
+                                actorResources.emplace(actorId, std::move(eval.emittedResources));
+                            }
+                            if (eval.keepDirty) {
+                                nextDirtyActors.insert(actorId);
+                            }
+                            if (geometry) {
+                                for (auto &inst : eval.emittedGeometry) {
+                                    geometry->instances.push_back(std::move(inst));
+                                }
+                            }
+                        } else {
+                            for (const auto &resId : eval.emittedResources) {
+                                ++resourceRefCounts[resId];
+                            }
+                        }
+                    }
+                }
+                if (geometry) {
+                    bool                     semanticChanged = !snapshot || sourceRevision != resourceRevision;
+                    std::map<Uuid, uint32_t> nextIndex;
+                    for (uint32_t i = 0; i < geometry->instances.size(); ++i) {
+                        auto &current = geometry->instances[i];
+                        nextIndex.emplace(current.actor, i);
+                        const auto found = snapshotIndex.find(current.actor);
+                        if (!snapshot || found == snapshotIndex.end()) {
+                            geometry->changed.push_back(i);
+                            semanticChanged = true;
+                            continue;
+                        }
+                        const auto diff = DiffGeometryInstance(snapshot->instances[found->second], current);
+                        if (diff.Any())
+                            geometry->changed.push_back(i);
+                        semanticChanged |= diff.Semantic();
+                    }
+                    for (const auto &[actor, index] : snapshotIndex)
+                        if (!nextIndex.contains(actor)) {
+                            geometry->removed.push_back(actor);
+                            semanticChanged = true;
+                        }
+                    if (semanticChanged)
+                        ++geometryRevision;
+                    resourceRevision   = sourceRevision;
+                    geometry->revision = geometryRevision;
+                    if (!snapshot || semanticChanged || !geometry->changed.empty() || !geometry->removed.empty() ||
+                        snapshot->revision != geometryRevision) {
+                        geometry->baseVersion = snapshot ? snapshot->version : 0;
+                        geometry->version     = ++snapshotVersion;
+                        snapshot              = std::move(geometry);
+                        snapshotIndex         = std::move(nextIndex);
+                    }
+                }
+                EvaluateEnvironment(packet, output);
+                std::erase_if(active, [&](const auto &item) {
+                    if (seen.contains(item.first)) {
+                        return false;
+                    }
+                    RetireSlot(item.second);
+                    return true;
+                });
+                FlushPendingDestroys(packet);
+                std::erase_if(published, [&](const auto &item) {
+                    if (resourceRefCounts.contains(item.first)) {
+                        return false;
+                    }
+                    packet.releasedResources.push_back(item.second);
+                    return true;
+                });
+                zeroRefResources.clear();
+                dirtyActors                = std::move(nextDirtyActors);
+                detachedActors.clear();
+                fullSyncNeeded             = false;
+                lastHasExtraActors         = hasExtraActors;
+                lastSnapshotsEnabled       = snapshotsEnabled;
+                lastHadLightProvider       = hasLightProvider;
+                lastSyncedResourceRevision = sourceRevision;
+                return {};
+            }
+
+            // Incremental O(N_dirty) path: only evaluate dirty, skeletal, or provider-driven directional light actors.
+            std::set<Uuid> toEvaluate = std::move(dirtyActors);
+            dirtyActors.clear();
+            for (const auto &id : skeletalActors) {
+                toEvaluate.insert(id);
+            }
+            if (hasLightProvider || lastHadLightProvider) {
+                for (const auto &id : directLightActors) {
+                    toEvaluate.insert(id);
+                }
+            }
+            std::set<Uuid> removedFromSnapshot = std::move(detachedActors);
+            detachedActors.clear();
+
+            std::set<Uuid>                                    nextDirtyActors;
+            std::map<Uuid, std::optional<SceneGeometryInstance>> updatedGeometry;
+            bool                                              forceSnapshotRebuild = false;
+
+            if (world) {
+                for (const auto &actorId : toEvaluate) {
+                    Actor *actor = world->GetActorByUuid(actorId);
+                    if (!actor) {
+                        removedFromSnapshot.insert(actorId);
+                        continue;
+                    }
+                    ++lastEvaluatedActorCount;
+                    ActorEvalResult eval;
+                    EvaluateActor(*actor, true, snapshotsEnabled, packet, scene, eval);
+                    if (eval.keepDirty) {
+                        nextDirtyActors.insert(actorId);
+                    }
+                    // Reconcile RenderEntity keys for this actor.
+                    if (const auto prevKeysIt = actorKeys.find(actorId); prevKeysIt != actorKeys.end()) {
+                        for (const auto &oldKey : prevKeysIt->second) {
+                            if (std::ranges::find(eval.emittedKeys, oldKey) == eval.emittedKeys.end()) {
+                                if (const auto activeIt = active.find(oldKey); activeIt != active.end()) {
+                                    RetireSlot(activeIt->second);
+                                    active.erase(activeIt);
+                                }
+                            }
+                        }
+                    }
+                    if (eval.emittedKeys.empty()) {
+                        actorKeys.erase(actorId);
+                    } else {
+                        actorKeys[actorId] = std::move(eval.emittedKeys);
+                    }
+                    ReplaceActorResources(actorId, std::move(eval.emittedResources));
+
+                    if (snapshotsEnabled) {
+                        if (eval.emittedGeometry.size() > 1u) {
+                            forceSnapshotRebuild = true;
+                        } else if (eval.emittedGeometry.size() == 1u) {
+                            updatedGeometry.emplace(actorId, std::move(eval.emittedGeometry.front()));
+                        } else {
+                            updatedGeometry.emplace(actorId, std::nullopt);
+                        }
+                    }
+                }
+            }
+
+            if (snapshotsEnabled && snapshot) {
+                if (forceSnapshotRebuild) {
+                    fullSyncNeeded = true;
+                } else {
+                    std::vector<Uuid>                  removals;
+                    std::vector<SceneGeometryInstance> additions;
+                    std::vector<std::pair<uint32_t, SceneGeometryInstance>> modifications;
+                    bool                               semanticChanged = false;
+
+                    for (const auto &actorId : removedFromSnapshot) {
+                        if (snapshotIndex.contains(actorId)) {
+                            removals.push_back(actorId);
+                            semanticChanged = true;
+                        }
+                    }
+                    for (auto &[actorId, maybeInst] : updatedGeometry) {
+                        const auto found = snapshotIndex.find(actorId);
+                        if (!maybeInst) {
+                            if (found != snapshotIndex.end()) {
+                                removals.push_back(actorId);
+                                semanticChanged = true;
+                            }
+                            continue;
+                        }
+                        if (found == snapshotIndex.end()) {
+                            additions.push_back(std::move(*maybeInst));
+                            semanticChanged = true;
+                        } else {
+                            auto &current = *maybeInst;
+                            const auto diff = DiffGeometryInstance(snapshot->instances[found->second], current);
+                            if (diff.Any()) {
+                                modifications.emplace_back(found->second, std::move(current));
+                                semanticChanged |= diff.Semantic();
+                            }
+                        }
+                    }
+                    if (semanticChanged) {
+                        ++geometryRevision;
+                    }
+                    resourceRevision = sourceRevision;
+                    if (semanticChanged || !removals.empty() || !additions.empty() || !modifications.empty() ||
+                        snapshot->revision != geometryRevision) {
+                        auto nextSnapshot        = std::make_shared<SceneGeometrySnapshot>();
+                        nextSnapshot->instances  = snapshot->instances;
+                        nextSnapshot->revision   = geometryRevision;
+                        nextSnapshot->baseVersion = snapshot->version;
+                        nextSnapshot->version    = ++snapshotVersion;
+                        // Apply modifications before removals so indices from snapshotIndex remain valid;
+                        // track modified actor UUIDs to emit final indices after swap-and-pop removals.
+                        std::vector<Uuid> changedActors;
+                        changedActors.reserve(modifications.size() + additions.size());
+                        for (auto &[idx, inst] : modifications) {
+                            changedActors.push_back(inst.actor);
+                            nextSnapshot->instances[idx] = std::move(inst);
+                        }
+                        for (const auto &actorId : removals) {
+                            const auto it = snapshotIndex.find(actorId);
+                            if (it == snapshotIndex.end()) {
+                                continue;
+                            }
+                            const uint32_t idx     = it->second;
+                            const uint32_t lastIdx = static_cast<uint32_t>(nextSnapshot->instances.size() - 1);
+                            if (idx != lastIdx) {
+                                const Uuid movedActor        = nextSnapshot->instances[lastIdx].actor;
+                                nextSnapshot->instances[idx] = std::move(nextSnapshot->instances[lastIdx]);
+                                snapshotIndex[movedActor]    = idx;
+                            }
+                            nextSnapshot->instances.pop_back();
+                            snapshotIndex.erase(it);
+                            nextSnapshot->removed.push_back(actorId);
+                        }
+                        for (auto &inst : additions) {
+                            const uint32_t idx = static_cast<uint32_t>(nextSnapshot->instances.size());
+                            changedActors.push_back(inst.actor);
+                            snapshotIndex.emplace(inst.actor, idx);
+                            nextSnapshot->instances.push_back(std::move(inst));
+                        }
+                        for (const auto &actorId : changedActors) {
+                            if (const auto it = snapshotIndex.find(actorId); it != snapshotIndex.end()) {
+                                nextSnapshot->changed.push_back(it->second);
+                            }
+                        }
+                        snapshot = std::move(nextSnapshot);
+                    }
+                }
+            }
+
+            EvaluateEnvironment(packet, output);
+            FlushPendingDestroys(packet);
+            FlushZeroRefResources(packet);
+            dirtyActors                = std::move(nextDirtyActors);
+            lastHasExtraActors         = hasExtraActors;
+            lastSnapshotsEnabled       = snapshotsEnabled;
+            lastHadLightProvider       = hasLightProvider;
+            lastSyncedResourceRevision = sourceRevision;
             return {};
         }
-        RendererInfo                                           info;
-        std::shared_ptr<ISceneResourceSource>                  resources;
-        WorldPtr                                               world;
-        std::optional<EnvironmentData>                         retainedEnvironment;
-        Uuid                                                   environmentWorld, environmentActor;
-        bool                                                   snapshotsEnabled = false;
-        uint64_t                                               geometryRevision = 0, resourceRevision = 0;
-        std::shared_ptr<const SceneGeometrySnapshot>           snapshot;
-        std::map<Uuid, uint32_t>                               snapshotIndex;
-        std::map<Uuid, uint64_t>                               instanceGenerations;
-        uint64_t                                               snapshotVersion = 0, nextInstanceGeneration = 0;
-        SceneId                                                boundScene;
-        std::map<Uuid, std::unique_ptr<TransformWatch>>        watches;
-        std::map<Key, uint32_t>                                active;
-        std::vector<Slot>                                      slots;
-        std::map<decltype(ResourceKey({})), RenderResourceKey> published;
-        std::vector<RendererError>                             issues;
+        RendererInfo                                    info;
+        std::shared_ptr<ISceneResourceSource>           resources;
+        WorldPtr                                        world;
+        std::optional<EnvironmentData>                  retainedEnvironment;
+        Uuid                                            environmentWorld, environmentActor;
+        bool                                            snapshotsEnabled = false;
+        uint64_t                                        geometryRevision = 0, resourceRevision = 0;
+        std::shared_ptr<const SceneGeometrySnapshot>    snapshot;
+        std::map<Uuid, uint32_t>                        snapshotIndex;
+        std::map<Uuid, uint64_t>                        instanceGenerations;
+        uint64_t                                        snapshotVersion = 0, nextInstanceGeneration = 0;
+        SceneId                                         boundScene;
+        std::map<Uuid, std::unique_ptr<TransformWatch>> watches;
+        std::map<Key, uint32_t>                         active;
+        std::vector<Slot>                               slots;
+        std::vector<uint32_t>                           freeSlots;
+        std::vector<uint32_t>                           pendingDestroySlots;
+        std::map<ResourceId, RenderResourceKey>         published;
+        std::map<Uuid, std::vector<Key>>                actorKeys;
+        std::map<Uuid, std::set<ResourceId>>            actorResources;
+        std::set<ResourceId>                            environmentResources;
+        std::map<ResourceId, uint32_t>                  resourceRefCounts;
+        std::set<ResourceId>                            zeroRefResources;
+        std::set<Uuid>                                  dirtyActors;
+        std::set<Uuid>                                  detachedActors;
+        std::set<Uuid>                                  skeletalActors;
+        std::set<Uuid>                                  directLightActors;
+        std::set<Uuid>                                  environmentActors;
+        bool                                            fullSyncNeeded             = true;
+        bool                                            lastHasExtraActors         = false;
+        bool                                            lastSnapshotsEnabled       = false;
+        bool                                            lastHadLightProvider       = false;
+        uint64_t                                        lastSyncedResourceRevision = 0;
+        uint64_t                                        lastEvaluatedActorCount    = 0;
+        Uuid                                            syncedWorldRuntimeId;
+        std::vector<RendererError>                      issues;
     };
 
     RenderSceneBridge::RenderSceneBridge(RendererInfo info, std::shared_ptr<ISceneResourceSource> resources)
@@ -788,6 +1471,8 @@ namespace sky::aurora {
     {
         impl->snapshotsEnabled = enabled;
         impl->snapshot.reset();
+        impl->snapshotIndex.clear();
+        impl->fullSyncNeeded = true;
     }
     std::shared_ptr<const SceneGeometrySnapshot> RenderSceneBridge::GeometrySnapshot() const
     {
@@ -806,7 +1491,7 @@ namespace sky::aurora {
                 if (geometry->state != SceneGeometryState::READY || !geometry->resources)
                     continue;
             }
-            auto it = impl->active.lower_bound(Key{actor, {}, 0});
+            auto it = impl->active.lower_bound(Key{actor, {}, 0, 0});
             for (; it != impl->active.end() && std::get<0>(it->first) == actor; ++it) {
                 const auto &slot = impl->slots[it->second];
                 if (!slot.occupied || slot.retiring || slot.destroyQueued)
@@ -834,25 +1519,38 @@ namespace sky::aurora {
     {
         return impl->issues;
     }
+    uint64_t RenderSceneBridge::LastAppendEvaluatedActorCount() const
+    {
+        return impl->lastEvaluatedActorCount;
+    }
     void RenderSceneBridge::OnEvent(const RendererEvent &event)
     {
         if (std::holds_alternative<RendererStopped>(event)) {
             impl->Bind(nullptr);
             impl->slots.clear();
+            impl->freeSlots.clear();
+            impl->pendingDestroySlots.clear();
             impl->published.clear();
             impl->boundScene = {};
             return;
         }
         if (const auto *destroyed = std::get_if<EntityDestroyed>(&event)) {
-            for (auto &slot : impl->slots) {
+            const uint32_t idx = destroyed->entity.entity.index;
+            if (idx < impl->slots.size()) {
+                auto &slot = impl->slots[idx];
                 if (slot.occupied && slot.retiring && slot.destroyQueued && slot.id == destroyed->entity) {
                     slot.occupied = false;
+                    if (slot.id.entity.generation != UINT32_MAX) {
+                        impl->freeSlots.push_back(idx);
+                    }
                 }
             }
         }
         if (const auto *destroyed = std::get_if<SceneDestroyed>(&event); (destroyed != nullptr) && destroyed->scene == impl->boundScene) {
             impl->Bind(nullptr);
             impl->slots.clear();
+            impl->freeSlots.clear();
+            impl->pendingDestroySlots.clear();
             impl->published.clear();
             impl->boundScene = {};
         }

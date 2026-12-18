@@ -124,3 +124,31 @@ TEST(TerrainFieldTest, RaycastHitAndMiss)
     TerrainRaycastHit miss;
     EXPECT_FALSE(field.Raycast(Vector3(2.f, 10.f, 2.f), Vector3(1.f, 0.f, 0.f), 20.f, miss));
 }
+
+TEST(TerrainFieldTest, FlattenBoxAndFlattenPolylineGradeTerrainWithDirtyTiles)
+{
+    const TerrainMeta meta = MakeMeta();
+    TerrainField      field;
+    field.SetMeta(meta);
+    ASSERT_TRUE(field.AddTile({0, 0}, MakeHeightPayload(meta, [](float x, float z) { return 2.f + 0.5f * x + 0.25f * z; })));
+
+    std::vector<TerrainTileCoord> dirty;
+    const uint32_t                boxModified = field.FlattenBox({1.f, 0.f, 1.f}, {3.f, 0.f, 3.f}, 10.f, 2.f, &dirty);
+    EXPECT_GT(boxModified, 0u);
+    ASSERT_EQ(dirty.size(), 1u);
+    EXPECT_EQ(dirty.front().x, 0);
+    EXPECT_EQ(dirty.front().y, 0);
+
+    float hCenter = 0.f;
+    ASSERT_TRUE(field.QueryHeight({2.f, 0.f, 2.f}, hCenter));
+    EXPECT_NEAR(hCenter, 10.f, 0.05f);
+
+    dirty.clear();
+    const uint32_t roadModified = field.FlattenPolyline({{0.f, 6.f, 3.f}, {4.f, 6.f, 3.f}}, 0.8f, 1.f, &dirty);
+    EXPECT_GT(roadModified, 0u);
+    EXPECT_EQ(dirty.size(), 1u);
+
+    float hRoad = 0.f;
+    ASSERT_TRUE(field.QueryHeight({2.f, 0.f, 3.f}, hRoad));
+    EXPECT_NEAR(hRoad, 6.f, 0.05f);
+}

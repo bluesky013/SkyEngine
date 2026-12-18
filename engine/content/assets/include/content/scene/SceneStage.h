@@ -25,7 +25,9 @@ namespace sky::scene {
         // When createBaseLayer is true, creates an Assembly Root (.world) referencing layers/<stem>/base.layer.world as initial edit layer.
         static SceneStatus Create(const std::string &filePath, std::unique_ptr<SceneStage> &out, bool createBaseLayer = true);
         static SceneStatus CreatePrefab(const std::string &filePath, const std::string &rootPrimName, std::unique_ptr<SceneStage> &out);
-        static SceneStatus Open(const std::string &filePath, std::unique_ptr<SceneStage> &out);
+        static SceneStatus Open(const std::string           &filePath,
+                                std::unique_ptr<SceneStage> &out,
+                                SceneLoadPolicy              loadPolicy = SceneLoadPolicy::LOAD_ALL);
         static SceneStatus CreateInMemory(const std::string &identifier, std::unique_ptr<SceneStage> &out);
 
         SceneStatus Save();
@@ -61,8 +63,16 @@ namespace sky::scene {
 
         void SetChangeCallback(ChangeCallback callback);
 
+        // Lightweight prim header for indexing/outliner views without deep-copying component payloads.
+        struct ComposedPrimSummary {
+            std::string path;
+            std::string name;
+            Uuid        uuid;
+        };
+
         // Composed read API.
         std::vector<ComposedPrim>            CollectPrims() const;
+        std::vector<ComposedPrimSummary>     CollectPrimSummaries() const;
         SceneStatus                          ReadPrim(const std::string &primPath, ComposedPrim &out) const;
         std::string                          FindPrimPathByUuid(const Uuid &uuid) const;
         bool                                 HasPrimInWeakerOrReferencedLayers(const std::string &primPath) const;
@@ -112,6 +122,21 @@ namespace sky::scene {
         SceneStatus SaveSubtreeAsPrefab(const std::string &primPath,
                                         const std::string &prefabAbsolutePath,
                                         bool               replaceWithReference = false);
+
+        // Payload authoring & selective lazy loading (LIVRPS P, weaker than L and R).
+        SceneStatus              AddPayload(const std::string &primPath, const std::string &relativePayloadPath, const std::string &targetPrimPath = {});
+        SceneStatus              RemovePayload(const std::string &primPath, const std::string &relativePayloadPath, const std::string &targetPrimPath = {});
+        SceneStatus              LoadPayload(const std::string &primPath, bool recursive = true);
+        SceneStatus              UnloadPayload(const std::string &primPath);
+        SceneStatus              LoadAllPayloads();
+        SceneStatus              UnloadAllPayloads();
+        bool                     IsPayloadLoaded(const std::string &primPath) const;
+        std::vector<std::string> CollectPayloadPrimPaths() const;
+        SceneLoadPolicy          GetLoadPolicy() const;
+
+        // Spatial streaming cell metadata authoring (compiled to WorldAssetData::cells by SceneWorldCompiler).
+        SceneStatus SetPrimStreamingCell(const std::string &primPath, const SceneCellMetadata &cell);
+        SceneStatus ClearPrimStreamingCell(const std::string &primPath);
 
         // Sparse per-channel Transform authoring.
         SceneStatus SetTransform(const std::string &primPath, const Transform &local);

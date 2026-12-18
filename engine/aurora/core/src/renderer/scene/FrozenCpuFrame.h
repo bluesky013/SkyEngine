@@ -79,6 +79,12 @@ namespace sky::aurora {
         static std::span<const EntityId> Ordered(const CpuSceneState &s) noexcept { return s.orderedSkinned; }
     };
     template <>
+    struct RenderComponentTraits<RenderInstances> {
+        static constexpr bool REGISTERED = true;
+        static constexpr bool DERIVED    = false;
+        static std::span<const EntityId> Ordered(const CpuSceneState &s) noexcept { return s.orderedInstanced; }
+    };
+    template <>
     struct RenderComponentTraits<RenderLight> {
         static constexpr bool REGISTERED = true;
         static constexpr bool DERIVED    = false;
@@ -98,7 +104,7 @@ namespace sky::aurora {
     };
 
     using RenderComponentList =
-        std::tuple<RenderTransform, RenderVisibility, RenderMesh, RenderSkinning, RenderLight, PreparedMesh, PreparedLight>;
+        std::tuple<RenderTransform, RenderVisibility, RenderMesh, RenderSkinning, RenderInstances, RenderLight, PreparedMesh, PreparedLight>;
 
     template <typename T>
     inline constexpr bool IsDerivedComponent = RenderComponentTraits<T>::DERIVED;
@@ -423,6 +429,10 @@ namespace sky::aurora {
         {
             return skinning;
         }
+        const std::shared_ptr<const std::vector<std::shared_ptr<const RenderInstanceData>>> &Instances() const
+        {
+            return instances;
+        }
         FrozenBindResult Bind(const SystemDesc &system) const;
 
     private:
@@ -435,6 +445,7 @@ namespace sky::aurora {
         std::vector<FrozenViewInput>                                                  views;
         std::vector<CpuSceneState *>                                                  scenes;
         std::shared_ptr<const std::vector<std::shared_ptr<const RenderSkinningData>>> skinning;
+        std::shared_ptr<const std::vector<std::shared_ptr<const RenderInstanceData>>> instances;
         std::shared_ptr<void>                                                         lease;
         mutable std::atomic_bool                                                      prepareStarted = false;
     };

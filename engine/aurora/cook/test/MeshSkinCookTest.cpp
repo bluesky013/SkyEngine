@@ -60,6 +60,71 @@ namespace {
     };
 } // namespace
 
+TEST(MeshSkinCook, NamedMaterialsReachProductsAndInvalidRecookPreservesPreviousProduct)
+{
+    std::error_code error;
+    const auto      root = std::filesystem::temp_directory_path(error) / ("sky-named-materials-" + Uuid::Create().ToString());
+    ASSERT_FALSE(error);
+    {
+        CounterPtr<MeshProductFiles> fs  = new MeshProductFiles(FilePath(root));
+        const std::string            obj = "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 2 0 0\nv 3 0 0\nv 2 1 0\n"
+                                           "vt 0 0\nvt 1 0\nvt 0 1\nvn 0 0 1\nusemtl stone\nf 1/1/1 2/2/1 3/3/1\n"
+                                           "usemtl glass\nf 4/1/1 5/2/1 6/3/1\n";
+        ASSERT_TRUE(fs->WriteFileExclusive("named.obj", std::vector<uint8_t>(obj.begin(), obj.end())));
+        auto *database = AssetDataBase::Get();
+        database->Reset();
+        database->SetWorkSpaceFs(fs);
+        const auto source = database->RegisterAsset("named.obj", false);
+        ASSERT_TRUE(source);
+        auto *manager = AssetManager::Get();
+        manager->RegisterAssetHandler<Mesh>();
+        manager->RegisterAssetHandler<Material>();
+        manager->AddAssetProductBundle(new HashedAssetBundle(fs, "named-materials-test"));
+        manager->SetSourceCatalog(database);
+        const auto stone = Uuid::Create();
+        const auto glass = Uuid::Create();
+        for (const auto id : {stone, glass}) {
+            const auto material = manager->CreateBuildAsset(id, Name("AuroraMaterial"));
+            ASSERT_TRUE(material);
+            ASSERT_TRUE(manager->SaveAsset(material, "named-materials-test"));
+        }
+        AuroraMeshBuilder builder;
+        AssetBuildRequest request;
+        request.assetInfo                    = source;
+        request.file                         = fs->OpenFile("named.obj");
+        request.target                       = "common";
+        request.bundle                       = "named-materials-test";
+        request.settings["materialBindings"] = "{\"stone\":\"" + stone.ToString() + "\",\"glass\":\"" + glass.ToString() + "\"}";
+        AssetBuildResult result{};
+        builder.Request(request, result);
+        ASSERT_EQ(result.retCode, AssetBuildRetCode::SUCCESS) << result.error;
+        const auto mesh = manager->LoadAsset<Mesh>(source->uuid, AssetLoadPolicy::ProductsOnly);
+        ASSERT_TRUE(mesh);
+        mesh->BlockUntilLoaded();
+        ASSERT_TRUE(mesh->IsLoaded());
+        EXPECT_EQ(mesh->Data().materials, (std::vector<Uuid>{stone, glass}));
+        ASSERT_EQ(mesh->Data().subMeshes.size(), 2U);
+        EXPECT_EQ(mesh->Data().subMeshes[0].materialIndex, 0U);
+        EXPECT_EQ(mesh->Data().subMeshes[1].materialIndex, 1U);
+        AssetProductInspection before;
+        ASSERT_TRUE(manager->InspectProduct(source->uuid, request.bundle, before));
+        EXPECT_EQ(before.dependencies, (std::vector<Uuid>{stone, glass}));
+        request.settings["materialBindings"] = "{\"stone\":\"" + stone.ToString() + "\"}";
+        builder.Request(request, result);
+        EXPECT_EQ(result.retCode, AssetBuildRetCode::FAILED);
+        AssetProductInspection after;
+        ASSERT_TRUE(manager->InspectProduct(source->uuid, request.bundle, after));
+        EXPECT_EQ(after.dependencies, before.dependencies);
+        EXPECT_EQ(manager->LoadAsset<Mesh>(source->uuid, AssetLoadPolicy::ProductsOnly).get(), mesh.get());
+        manager->SetSourceCatalog(nullptr);
+        database->Reset();
+        database->SetWorkSpaceFs({});
+        AssetExecutor::Get()->WaitForAll();
+    }
+    std::filesystem::remove_all(root, error);
+    EXPECT_FALSE(error) << error.message();
+}
+
 TEST(MeshSkinCook, OriginalFifthInfluenceIsRejectedAndFourAreNormalized)
 {
     std::vector<CookMeshSource> sources;

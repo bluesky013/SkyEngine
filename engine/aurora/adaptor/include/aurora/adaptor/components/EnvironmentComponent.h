@@ -18,6 +18,9 @@ namespace sky::aurora {
             if (archive.GetError().empty())
                 if (const auto error = ValidateSceneTsaa(loaded.tsaa))
                     archive.SetError(error->message);
+            if (archive.GetError().empty())
+                if (const auto error = ValidateScenePostProcessSettings(loaded.postProcess))
+                    archive.SetError(error->message);
             if (archive.GetError().empty() && loaded.tsaa.mode != SceneTsaaMode::NONE && !loaded.hdr)
                 archive.SetError("TSAA requires HDR scene rendering");
             if (archive.GetError().empty())
@@ -25,14 +28,17 @@ namespace sky::aurora {
                     archive.SetError(error->message);
             if (archive.GetError().empty() && loaded.bloom.enabled && !loaded.hdr)
                 archive.SetError("Bloom requires HDR scene rendering");
-            if (archive.GetError().empty())
+            if (archive.GetError().empty()) {
                 data = loaded;
+                OnDataChanged({});
+            }
         }
         bool SetBloomSettings(const SceneBloomSettings &value)
         {
             if (ValidateSceneBloom(value) || (value.enabled && !data.hdr))
                 return false;
             data.bloom = value;
+            OnDataChanged("bloom");
             return true;
         }
         const SceneBloomSettings &GetBloomSettings() const
@@ -44,6 +50,7 @@ namespace sky::aurora {
             if (ValidateSceneTsaa(value) || (value.mode != SceneTsaaMode::NONE && !data.hdr))
                 return false;
             data.tsaa = value;
+            OnDataChanged("tsaa");
             return true;
         }
         const SceneTsaaSettings &GetTsaaSettings() const
@@ -53,14 +60,28 @@ namespace sky::aurora {
         void SetDiffuseIrradiance(const Uuid &value)
         {
             data.diffuseIrradiance = value;
+            OnDataChanged("diffuseIrradiance");
         }
         void SetGiSettings(const SceneGiSettings &value)
         {
             data.gi = value;
+            OnDataChanged("gi");
         }
         const SceneGiSettings &GetGiSettings() const
         {
             return data.gi;
+        }
+        bool SetPostProcessSettings(const ScenePostProcessSettings &value)
+        {
+            if (ValidateScenePostProcessSettings(value))
+                return false;
+            data.postProcess = value;
+            OnDataChanged("postProcess");
+            return true;
+        }
+        const ScenePostProcessSettings &GetPostProcessSettings() const
+        {
+            return data.postProcess;
         }
         const Uuid &GetDiffuseIrradiance() const
         {
@@ -69,6 +90,7 @@ namespace sky::aurora {
         void SetSpecularEnvironment(const Uuid &value)
         {
             data.specularEnvironment = value;
+            OnDataChanged("specularEnvironment");
         }
         const Uuid &GetSpecularEnvironment() const
         {
@@ -77,6 +99,7 @@ namespace sky::aurora {
         void SetBrdfIntegration(const Uuid &value)
         {
             data.brdfIntegration = value;
+            OnDataChanged("brdfIntegration");
         }
         const Uuid &GetBrdfIntegration() const
         {
@@ -85,6 +108,7 @@ namespace sky::aurora {
         void SetIntensity(float value)
         {
             data.intensity = value;
+            OnDataChanged("intensity");
         }
         float GetIntensity() const
         {
@@ -93,6 +117,7 @@ namespace sky::aurora {
         void SetExposure(float value)
         {
             data.exposure = value;
+            OnDataChanged("exposure");
         }
         float GetExposure() const
         {
@@ -101,6 +126,7 @@ namespace sky::aurora {
         void SetExposureMode(RenderExposureMode value)
         {
             data.exposureMode = value;
+            OnDataChanged("exposureMode");
         }
         RenderExposureMode GetExposureMode() const
         {
@@ -109,6 +135,7 @@ namespace sky::aurora {
         void SetLensTransmittance(float value)
         {
             data.lensTransmittance = value;
+            OnDataChanged("lensTransmittance");
         }
         float GetLensTransmittance() const
         {
@@ -117,6 +144,7 @@ namespace sky::aurora {
         void SetToneMap(RenderToneMapMode value)
         {
             data.toneMap = value;
+            OnDataChanged("toneMap");
         }
         RenderToneMapMode GetToneMap() const
         {
@@ -125,6 +153,7 @@ namespace sky::aurora {
         void SetAtmosphereMultipleScattering(bool value)
         {
             data.atmosphereMultipleScattering = value;
+            OnDataChanged("atmosphereMultipleScattering");
         }
         bool GetAtmosphereMultipleScattering() const
         {
@@ -133,6 +162,7 @@ namespace sky::aurora {
         void SetCloudMultipleScattering(bool value)
         {
             data.cloudMultipleScattering = value;
+            OnDataChanged("cloudMultipleScattering");
         }
         bool GetCloudMultipleScattering() const
         {
@@ -141,6 +171,7 @@ namespace sky::aurora {
         void SetGroundAlbedo(const Vector3 &value)
         {
             data.groundAlbedo = value;
+            OnDataChanged("groundAlbedo");
         }
         const Vector3 &GetGroundAlbedo() const
         {
@@ -149,6 +180,7 @@ namespace sky::aurora {
         void SetEnabled(bool value)
         {
             data.enabled = value;
+            OnDataChanged("enabled");
         }
         bool GetEnabled() const
         {
@@ -159,6 +191,7 @@ namespace sky::aurora {
             if (!value && (data.tsaa.mode != SceneTsaaMode::NONE || data.bloom.enabled))
                 return false;
             data.hdr = value;
+            OnDataChanged("hdr");
             return true;
         }
         bool GetHdr() const

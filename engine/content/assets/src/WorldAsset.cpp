@@ -788,17 +788,18 @@ namespace sky {
             return ReadValue(reader, FindType(id), object, budget, 0) && reader.End();
         }
 
-        bool Hierarchy(const WorldAssetData &data, std::string &error)
+        bool ActorGroupHierarchy(std::span<const WorldActorAsset> actors, std::set<Uuid> &globalIds, std::string &error)
         {
             std::unordered_map<Uuid, size_t> indices;
-            for (size_t i = 0; i < data.actors.size(); ++i)
-                if (!data.actors[i].uuid || !indices.emplace(data.actors[i].uuid, i).second)
+            for (size_t i = 0; i < actors.size(); ++i) {
+                if (!actors[i].uuid || !indices.emplace(actors[i].uuid, i).second || !globalIds.insert(actors[i].uuid).second)
                     return Fail(error, "World actors require unique non-empty identities");
-            const auto          count = data.actors.size();
+            }
+            const auto          count = actors.size();
             std::vector<size_t> parents(count, count);
             std::vector<bool>   transforms(count, false);
             for (size_t i = 0; i < count; ++i)
-                for (const auto &component : data.actors[i].components)
+                for (const auto &component : actors[i].components)
                     if (component.componentType == TypeInfo<TransformComponent>::RegisteredId()) {
                         if (component.dataType != TypeInfo<TransformData>::RegisteredId())
                             return Fail(error, "World Transform persistence type mismatch");
@@ -835,6 +836,86 @@ namespace sky {
             return true;
         }
 
+        bool Hierarchy(const WorldAssetData &data, std::string &error)
+        {
+            std::set<Uuid> globalIds;
+            if (!ActorGroupHierarchy(data.actors, globalIds, error))
+                return false;
+            for (const auto &cell : data.cells) {
+                if (!ActorGroupHierarchy(cell.actors, globalIds, error))
+                    return false;
+            }
+            return true;
+        }
+
+        bool ValidCellMeta(const Uuid &id, const WorldCellDesc &desc, std::string &error)
+        {
+            if (!id || desc.initialTarget >= WorldCellTarget::END || desc.hlodCell == id)
+                return Fail(error, "World cell requires valid identity and initial target");
+            if (!std::isfinite(desc.loadRadius) || !std::isfinite(desc.unloadRadius) || desc.loadRadius < 0.f || desc.unloadRadius < 0.f ||
+                (desc.unloadRadius > 0.f && desc.loadRadius > 0.f && desc.unloadRadius < desc.loadRadius))
+                return Fail(error, "World cell streaming radii are invalid");
+            if (desc.hasBounds) {
+                const auto &b = desc.bounds;
+                if (!std::isfinite(b.min.x) || !std::isfinite(b.min.y) || !std::isfinite(b.min.z) || !std::isfinite(b.max.x) ||
+                    !std::isfinite(b.max.y) || !std::isfinite(b.max.z) || b.min.x > b.max.x || b.min.y > b.max.y || b.min.z > b.max.z)
+                    return Fail(error, "World cell bounds are invalid");
+            }
+            return true;
+        }
+
+        bool WriteFloat32(Writer &writer, float value)
+        {
+            return writer.Integer(std::bit_cast<uint32_t>(value), 4);
+        }
+
+        bool ReadFloat32(Reader &reader, float &value)
+        {
+            uint64_t bits = 0;
+            if (!reader.Integer(bits, 4))
+                return false;
+            value = std::bit_cast<float>(static_cast<uint32_t>(bits));
+            return std::isfinite(value);
+        }
+
+        bool WriteActorList(std::span<const WorldActorAsset> actors, Writer &writer)
+        {
+            if (!writer.Integer(actors.size(), 4))
+                return false;
+            for (const auto &actor : actors) {
+                if (!writer.Id(actor.uuid) || !writer.Text(actor.name) || !writer.Integer(actor.components.size(), 4))
+                    return false;
+                for (const auto &component : actor.components)
+                    if (!writer.Id(component.componentType) || !writer.Id(component.dataType) || !writer.Blob(component.payload))
+                        return false;
+            }
+            return true;
+        }
+
+        bool ReadActorList(Reader &reader, uint64_t &records, std::vector<WorldActorAsset> &out)
+        {
+            uint32_t count = 0;
+            if (!reader.Count(count, WorldAssetData::MAX_ACTORS, 24))
+                return false;
+            records += count;
+            if (records > WorldAssetData::MAX_ELEMENTS)
+                return Fail(reader.error, "World record allocation budget exceeded");
+            out.resize(count);
+            for (auto &actor : out) {
+                uint32_t components = 0;
+                if (!reader.Id(actor.uuid) || !reader.Text(actor.name) || !reader.Count(components, WorldAssetData::MAX_COMPONENTS, 36))
+                    return false;
+                records += components;
+                if (records > WorldAssetData::MAX_ELEMENTS)
+                    return Fail(reader.error, "World record allocation budget exceeded");
+                actor.components.resize(components);
+                for (auto &component : actor.components)
+                    if (!reader.Id(component.componentType) || !reader.Id(component.dataType) || !reader.Blob(component.payload))
+                        return false;
+            }
+            return true;
+        }
+
         bool Config(const WorldSubSystemAsset &entry, Any &config, std::string &error)
         {
             const auto *registration = WorldSubSystemRegistry::Get().GetPersistentSchema(Name(entry.name.c_str()));
@@ -863,21 +944,25 @@ namespace sky {
             for (const auto &root : data.roots)
                 if (!writer.Id(root.uuid) || !writer.Text(root.type))
                     return false;
-            if (!writer.Integer(data.actors.size(), 4))
+            if (!WriteActorList(data.actors, writer))
                 return false;
-            for (const auto &actor : data.actors) {
-                if (!writer.Id(actor.uuid) || !writer.Text(actor.name) || !writer.Integer(actor.components.size(), 4))
-                    return false;
-                for (const auto &component : actor.components)
-                    if (!writer.Id(component.componentType) || !writer.Id(component.dataType) || !writer.Blob(component.payload))
-                        return false;
-            }
             if (!writer.Integer(data.subSystems.size(), 4))
                 return false;
             for (const auto &entry : data.subSystems)
                 if (!writer.Text(entry.name) || !writer.Integer(entry.enabled ? 1 : 0, 1) || !writer.Id(entry.configType) ||
                     !writer.Blob(entry.payload))
                     return false;
+            if (!writer.Integer(data.cells.size(), 4))
+                return false;
+            for (const auto &cell : data.cells) {
+                if (!writer.Id(cell.id) || !writer.Integer(static_cast<uint64_t>(cell.desc.initialTarget), 1) ||
+                    !writer.Integer(cell.desc.hasBounds ? 1 : 0, 1) || !WriteFloat32(writer, cell.desc.bounds.min.x) ||
+                    !WriteFloat32(writer, cell.desc.bounds.min.y) || !WriteFloat32(writer, cell.desc.bounds.min.z) ||
+                    !WriteFloat32(writer, cell.desc.bounds.max.x) || !WriteFloat32(writer, cell.desc.bounds.max.y) ||
+                    !WriteFloat32(writer, cell.desc.bounds.max.z) || !WriteFloat32(writer, cell.desc.loadRadius) ||
+                    !WriteFloat32(writer, cell.desc.unloadRadius) || !writer.Id(cell.desc.hlodCell) || !WriteActorList(cell.actors, writer))
+                    return false;
+            }
             return true;
         }
 
@@ -891,22 +976,8 @@ namespace sky {
             for (auto &root : data.roots)
                 if (!reader.Id(root.uuid) || !reader.Text(root.type))
                     return false;
-            if (!reader.Count(count, WorldAssetData::MAX_ACTORS, 24))
+            if (!ReadActorList(reader, records, data.actors))
                 return false;
-            records += count;
-            data.actors.resize(count);
-            for (auto &actor : data.actors) {
-                uint32_t components = 0;
-                if (!reader.Id(actor.uuid) || !reader.Text(actor.name) || !reader.Count(components, WorldAssetData::MAX_COMPONENTS, 36))
-                    return false;
-                records += components;
-                if (records > WorldAssetData::MAX_ELEMENTS)
-                    return Fail(reader.error, "World record allocation budget exceeded");
-                actor.components.resize(components);
-                for (auto &component : actor.components)
-                    if (!reader.Id(component.componentType) || !reader.Id(component.dataType) || !reader.Blob(component.payload))
-                        return false;
-            }
             if (!reader.Count(count, WorldAssetData::MAX_SUBSYSTEMS, 25))
                 return false;
             data.subSystems.resize(count);
@@ -916,6 +987,21 @@ namespace sky {
                     !reader.Blob(entry.payload))
                     return Fail(reader.error, "Invalid World subsystem record");
                 entry.enabled = enabled != 0;
+            }
+            if (!reader.Count(count, WorldAssetData::MAX_ACTORS, 70))
+                return false;
+            data.cells.resize(count);
+            for (auto &cell : data.cells) {
+                uint64_t initialTarget = 0, hasBounds = 0;
+                if (!reader.Id(cell.id) || !reader.Integer(initialTarget, 1) || initialTarget >= static_cast<uint64_t>(WorldCellTarget::END) ||
+                    !reader.Integer(hasBounds, 1) || hasBounds > 1 || !ReadFloat32(reader, cell.desc.bounds.min.x) ||
+                    !ReadFloat32(reader, cell.desc.bounds.min.y) || !ReadFloat32(reader, cell.desc.bounds.min.z) ||
+                    !ReadFloat32(reader, cell.desc.bounds.max.x) || !ReadFloat32(reader, cell.desc.bounds.max.y) ||
+                    !ReadFloat32(reader, cell.desc.bounds.max.z) || !ReadFloat32(reader, cell.desc.loadRadius) ||
+                    !ReadFloat32(reader, cell.desc.unloadRadius) || !reader.Id(cell.desc.hlodCell) || !ReadActorList(reader, records, cell.actors))
+                    return Fail(reader.error, "Invalid World streaming cell record");
+                cell.desc.initialTarget = static_cast<WorldCellTarget>(initialTarget);
+                cell.desc.hasBounds     = hasBounds != 0;
             }
             return reader.End();
         }
@@ -1001,36 +1087,49 @@ namespace sky {
             if (!inserted && it->second != root.type)
                 return Fail(error, "World asset root has conflicting types");
         }
-        Budget budget;
-        for (const auto &actor : actors) {
-            if (actor.name.size() > MAX_STRING || !Utf8(actor.name) || actor.name.find('\0') != std::string::npos ||
-                actor.components.size() > MAX_COMPONENTS || !add(24 + actor.name.size()))
-                return Fail(error, "Invalid World actor or byte budget");
-            records += actor.components.size();
-            if (records > MAX_ELEMENTS)
-                return Fail(error, "World component count exceeds its budget");
-            std::set<Uuid> components;
-            for (const auto &component : actor.components) {
-                if (!ComponentType(component.componentType) || !components.insert(component.componentType).second || !component.dataType ||
-                    !add(36 + component.payload.size()))
-                    return Fail(error, "Unknown, duplicate or oversized World component");
-                const auto *type = ComponentFactory::Get()->GetPersistentDataType(component.componentType);
-                if (!type)
-                    return Fail(error, "World component has no static persistence schema");
-                if (type->registeredId != component.dataType)
-                    return Fail(error, "World component data schema mismatch");
-                const auto validate = ComponentFactory::Get()->GetPersistentDataValidator(component.componentType);
-                Any        candidate;
-                if (validate) {
-                    candidate = MakeAny(component.dataType);
-                    if (!candidate.Info() || candidate.Info()->registeredId != component.dataType)
-                        return Fail(error, "World component validation requires constructible persistence data");
+        const auto validateActors = [&](std::span<const WorldActorAsset> list) {
+            for (const auto &actor : list) {
+                if (actor.name.size() > MAX_STRING || !Utf8(actor.name) || actor.name.find('\0') != std::string::npos ||
+                    actor.components.size() > MAX_COMPONENTS || !add(24 + actor.name.size()))
+                    return Fail(error, "Invalid World actor or byte budget");
+                records += actor.components.size();
+                if (records > MAX_ELEMENTS)
+                    return Fail(error, "World component count exceeds its budget");
+                std::set<Uuid> components;
+                for (const auto &component : actor.components) {
+                    if (!ComponentType(component.componentType) || !components.insert(component.componentType).second || !component.dataType ||
+                        !add(36 + component.payload.size()))
+                        return Fail(error, "Unknown, duplicate or oversized World component");
+                    const auto *type = ComponentFactory::Get()->GetPersistentDataType(component.componentType);
+                    if (!type)
+                        return Fail(error, "World component has no static persistence schema");
+                    if (type->registeredId != component.dataType)
+                        return Fail(error, "World component data schema mismatch");
+                    const auto validate = ComponentFactory::Get()->GetPersistentDataValidator(component.componentType);
+                    Any        candidate;
+                    if (validate) {
+                        candidate = MakeAny(component.dataType);
+                        if (!candidate.Info() || candidate.Info()->registeredId != component.dataType)
+                            return Fail(error, "World component validation requires constructible persistence data");
+                    }
+                    Budget componentBudget;
+                    if (!Payload(component.dataType, component.payload, validate ? candidate.Data() : nullptr, componentBudget, error))
+                        return false;
+                    if (validate && !validate(candidate.Data(), error))
+                        return Fail(error, error.empty() ? "World component data validation failed" : error);
                 }
-                if (!Payload(component.dataType, component.payload, validate ? candidate.Data() : nullptr, budget, error))
-                    return false;
-                if (validate && !validate(candidate.Data(), error))
-                    return Fail(error, error.empty() ? "World component data validation failed" : error);
             }
+            return true;
+        };
+        if (!validateActors(actors))
+            return false;
+        std::set<Uuid> cellIds;
+        for (const auto &cell : cells) {
+            if (!ValidCellMeta(cell.id, cell.desc, error) || !cellIds.insert(cell.id).second || !add(70))
+                return Fail(error, error.empty() ? "Duplicate or oversized World streaming cell" : error);
+            records += cell.actors.size();
+            if (records > MAX_ELEMENTS || !validateActors(cell.actors))
+                return false;
         }
         std::set<std::string> systems;
         for (const auto &entry : subSystems) {
@@ -1041,7 +1140,8 @@ namespace sky {
             if (!registration || (registration->configType ? registration->configType->registeredId : Uuid{}) != entry.configType)
                 return Fail(error, "Unknown World subsystem or config schema mismatch");
             if (entry.configType) {
-                if (!Payload(entry.configType, entry.payload, nullptr, budget, error))
+                Budget subsystemBudget;
+                if (!Payload(entry.configType, entry.payload, nullptr, subsystemBudget, error))
                     return false;
             } else if (!entry.payload.empty())
                 return Fail(error, "World subsystem without a config has a payload");
@@ -1095,6 +1195,7 @@ namespace sky {
             *this = std::move(candidate);
         else {
             actors.clear();
+            cells.clear();
             subSystems.clear();
             roots.clear();
             loadError = error.empty() ? "Invalid World binary header, version or length" : std::move(error);
@@ -1115,12 +1216,13 @@ namespace sky {
             return false;
         rapidjson::Document document;
         document.Parse<rapidjson::kParseValidateEncodingFlag | rapidjson::kParseIterativeFlag>(text.data(), text.size());
-        if (document.HasParseError() || !Keys(document, {"actors", "subSystems", "assetRoots"}, error) ||
+        if (document.HasParseError() || !Keys(document, {"actors", "subSystems", "assetRoots", "cells"}, error) ||
             !Required(document, {"actors", "subSystems", "assetRoots"}, error))
             return Fail(error, "Invalid World source document");
         if (!document["actors"].IsArray() || document["actors"].Size() > WorldAssetData::MAX_ACTORS || !document["subSystems"].IsArray() ||
             document["subSystems"].Size() > WorldAssetData::MAX_SUBSYSTEMS || !document["assetRoots"].IsArray() ||
-            document["assetRoots"].Size() > WorldAssetData::MAX_ROOTS)
+            document["assetRoots"].Size() > WorldAssetData::MAX_ROOTS ||
+            (document.HasMember("cells") && !document["cells"].IsArray()))
             return Fail(error, "Invalid World source record arrays");
         WorldAssetData candidate;
         for (const auto &root : document["assetRoots"].GetArray()) {
@@ -1130,11 +1232,10 @@ namespace sky {
                 return false;
             candidate.roots.push_back(std::move(reference));
         }
-        Budget budget;
-        for (const auto &actor : document["actors"].GetArray()) {
+        Budget     budget;
+        const auto cookJsonActor = [&](const Json &actor, WorldActorAsset &entry) -> bool {
             if (!Keys(actor, {"uuid", "name", "components"}, error) || !Required(actor, {"uuid", "name", "components"}, error))
                 return false;
-            WorldActorAsset entry;
             if (!ParseUuid(actor["uuid"], entry.uuid, error) || !JsonText(actor["name"], entry.name, error) || !actor["components"].IsArray() ||
                 actor["components"].Size() > WorldAssetData::MAX_COMPONENTS)
                 return Fail(error, "Invalid World actor record");
@@ -1154,7 +1255,63 @@ namespace sky {
                 data.payload = std::move(writer.bytes);
                 entry.components.push_back(std::move(data));
             }
+            return true;
+        };
+        for (const auto &actor : document["actors"].GetArray()) {
+            WorldActorAsset entry;
+            if (!cookJsonActor(actor, entry))
+                return false;
             candidate.actors.push_back(std::move(entry));
+        }
+        if (document.HasMember("cells")) {
+            const auto parseVec3 = [&](const Json &v, Vector3 &outVec) -> bool {
+                if (!v.IsArray() || v.Size() != 3 || !v[0].IsNumber() || !v[1].IsNumber() || !v[2].IsNumber())
+                    return Fail(error, "Invalid World cell bounds vector");
+                outVec = {static_cast<float>(v[0].GetDouble()), static_cast<float>(v[1].GetDouble()), static_cast<float>(v[2].GetDouble())};
+                return true;
+            };
+            for (const auto &cellJson : document["cells"].GetArray()) {
+                if (!Keys(cellJson, {"uuid", "initialTarget", "bounds", "loadRadius", "unloadRadius", "hlodCell", "actors"}, error) ||
+                    !Required(cellJson, {"uuid", "actors"}, error))
+                    return false;
+                WorldCellAsset cell;
+                if (!ParseUuid(cellJson["uuid"], cell.id, error) || !cellJson["actors"].IsArray())
+                    return Fail(error, "Invalid World cell record");
+                if (cellJson.HasMember("initialTarget")) {
+                    if (!cellJson["initialTarget"].IsUint() ||
+                        cellJson["initialTarget"].GetUint() >= static_cast<uint32_t>(WorldCellTarget::END))
+                        return Fail(error, "Invalid World cell initialTarget");
+                    cell.desc.initialTarget = static_cast<WorldCellTarget>(cellJson["initialTarget"].GetUint());
+                }
+                if (cellJson.HasMember("bounds")) {
+                    const auto &b = cellJson["bounds"];
+                    if (!b.IsObject() || !Keys(b, {"min", "max"}, error) || !Required(b, {"min", "max"}, error) ||
+                        !parseVec3(b["min"], cell.desc.bounds.min) || !parseVec3(b["max"], cell.desc.bounds.max))
+                        return false;
+                    cell.desc.hasBounds = true;
+                }
+                if (cellJson.HasMember("loadRadius")) {
+                    if (!cellJson["loadRadius"].IsNumber())
+                        return Fail(error, "Invalid World cell loadRadius");
+                    cell.desc.loadRadius = static_cast<float>(cellJson["loadRadius"].GetDouble());
+                }
+                if (cellJson.HasMember("unloadRadius")) {
+                    if (!cellJson["unloadRadius"].IsNumber())
+                        return Fail(error, "Invalid World cell unloadRadius");
+                    cell.desc.unloadRadius = static_cast<float>(cellJson["unloadRadius"].GetDouble());
+                }
+                if (cellJson.HasMember("hlodCell")) {
+                    if (!ParseUuid(cellJson["hlodCell"], cell.desc.hlodCell, error))
+                        return false;
+                }
+                for (const auto &actor : cellJson["actors"].GetArray()) {
+                    WorldActorAsset entry;
+                    if (!cookJsonActor(actor, entry))
+                        return false;
+                    cell.actors.push_back(std::move(entry));
+                }
+                candidate.cells.push_back(std::move(cell));
+            }
         }
         for (const auto &system : document["subSystems"].GetArray()) {
             if (!Keys(system, {"name", "enabled", "config"}, error) || !Required(system, {"name", "enabled"}, error))
@@ -1338,9 +1495,9 @@ namespace sky {
             return false;
         WorldCookInput candidate;
         candidate.roots = source.roots;
-        Budget budget;
-        for (const auto &actor : source.actors) {
-            WorldCookActor entry{actor.uuid, actor.name, {}};
+        Budget     budget;
+        const auto decodeActor = [&](const WorldActorAsset &actor, WorldCookActor &entry) -> bool {
+            entry = {actor.uuid, actor.name, {}};
             for (const auto &component : actor.components) {
                 WorldCookComponent value{component.componentType, {}};
                 if (!DefaultAny(FindType(component.dataType), value.persistentData, error) ||
@@ -1348,7 +1505,23 @@ namespace sky {
                     return false;
                 entry.components.push_back(std::move(value));
             }
+            return true;
+        };
+        for (const auto &actor : source.actors) {
+            WorldCookActor entry;
+            if (!decodeActor(actor, entry))
+                return false;
             candidate.actors.push_back(std::move(entry));
+        }
+        for (const auto &cell : source.cells) {
+            WorldCookCell cookedCell{cell.id, cell.desc, {}};
+            for (const auto &actor : cell.actors) {
+                WorldCookActor entry;
+                if (!decodeActor(actor, entry))
+                    return false;
+                cookedCell.actors.push_back(std::move(entry));
+            }
+            candidate.cells.push_back(std::move(cookedCell));
         }
         for (const auto &system : source.subSystems) {
             WorldCookSubSystem entry{system.name, system.enabled, {}};
@@ -1383,25 +1556,34 @@ namespace sky {
             roots.emplace(root.uuid, root.type);
             candidate.push_back({root.uuid, root.type});
         }
-        const auto *factory = ComponentFactory::Get();
-        for (const auto &actor : decoded.actors) {
-            for (const auto &component : actor.components) {
-                const auto *schema  = factory->GetPersistentDataType(component.componentType);
-                const auto  collect = factory->GetPersistentAssetReferences(component.componentType);
-                if (!schema || !component.persistentData.Info() || schema->registeredId != component.persistentData.Info()->registeredId)
-                    return {ProductError::InvalidData, "Transient World component persistence schema does not match"};
-                if (!collect)
-                    return {ProductError::Unsupported, actor.uuid.ToString() + ": component " + component.componentType.ToString() +
-                                                           " has no persistent asset-reference collector"};
-                std::vector<ComponentAssetReference> required;
-                if (!collect(component.persistentData.Data(), required, error))
-                    return {ProductError::InvalidData, actor.uuid.ToString() + ": " + error};
-                for (const auto &reference : required) {
-                    const auto found = roots.find(reference.uuid);
-                    if (!reference.uuid || found == roots.end() || found->second != reference.type)
-                        return {ProductError::InvalidData, "Transient World component references an asset absent from its typed roots"};
+        const auto *factory       = ComponentFactory::Get();
+        const auto  checkActors   = [&](std::span<const WorldCookActor> list) -> ProductStatus {
+            for (const auto &actor : list) {
+                for (const auto &component : actor.components) {
+                    const auto *schema  = factory->GetPersistentDataType(component.componentType);
+                    const auto  collect = factory->GetPersistentAssetReferences(component.componentType);
+                    if (!schema || !component.persistentData.Info() || schema->registeredId != component.persistentData.Info()->registeredId)
+                        return {ProductError::InvalidData, "Transient World component persistence schema does not match"};
+                    if (!collect)
+                        return {ProductError::Unsupported, actor.uuid.ToString() + ": component " + component.componentType.ToString() +
+                                                               " has no persistent asset-reference collector"};
+                    std::vector<ComponentAssetReference> required;
+                    if (!collect(component.persistentData.Data(), required, error))
+                        return {ProductError::InvalidData, actor.uuid.ToString() + ": " + error};
+                    for (const auto &reference : required) {
+                        const auto found = roots.find(reference.uuid);
+                        if (!reference.uuid || found == roots.end() || found->second != reference.type)
+                            return {ProductError::InvalidData, "Transient World component references an asset absent from its typed roots"};
+                    }
                 }
             }
+            return {};
+        };
+        if (const auto status = checkActors(decoded.actors); !status)
+            return status;
+        for (const auto &cell : decoded.cells) {
+            if (const auto status = checkActors(cell.actors); !status)
+                return status;
         }
         references = std::move(candidate);
         return {};
@@ -1428,24 +1610,46 @@ namespace sky {
                 return Fail(error, "World typed input root exceeds its budget");
             candidate.roots.push_back(root);
         }
-        for (const auto &actor : source.actors) {
+        const auto cookTypedActor = [&](const WorldCookActor &actor, WorldActorAsset &entry) -> bool {
             if (actor.name.size() > WorldAssetData::MAX_STRING || actor.components.size() > WorldAssetData::MAX_COMPONENTS ||
                 !account(24 + actor.name.size()))
                 return Fail(error, "World typed input actor exceeds its budget");
             records += actor.components.size();
             if (records > WorldAssetData::MAX_ELEMENTS)
                 return Fail(error, "World typed input component count exceeds its budget");
-            WorldActorAsset entry{actor.uuid, actor.name, {}};
+            entry = {actor.uuid, actor.name, {}};
             for (const auto &component : actor.components) {
                 const auto *type = ComponentFactory::Get()->GetPersistentDataType(component.componentType);
                 if (!type || !component.persistentData || component.persistentData.Info() != type)
                     return Fail(error, "World typed component does not match its registered persistent schema");
                 Writer writer(error);
-                if (!CaptureValue(writer, type, component.persistentData.Data(), budget, 0) || !account(36 + writer.bytes.size()))
+                Budget componentBudget;
+                if (!CaptureValue(writer, type, component.persistentData.Data(), componentBudget, 0) || !account(36 + writer.bytes.size()))
                     return false;
                 entry.components.push_back({component.componentType, type->registeredId, std::move(writer.bytes)});
             }
+            return true;
+        };
+        for (const auto &actor : source.actors) {
+            WorldActorAsset entry;
+            if (!cookTypedActor(actor, entry))
+                return false;
             candidate.actors.push_back(std::move(entry));
+        }
+        for (const auto &cell : source.cells) {
+            if (!account(70))
+                return false;
+            WorldCellAsset cookedCell{cell.id, cell.desc, {}};
+            records += cell.actors.size();
+            if (records > WorldAssetData::MAX_ELEMENTS)
+                return Fail(error, "World typed input cell actor count exceeds its budget");
+            for (const auto &actor : cell.actors) {
+                WorldActorAsset entry;
+                if (!cookTypedActor(actor, entry))
+                    return false;
+                cookedCell.actors.push_back(std::move(entry));
+            }
+            candidate.cells.push_back(std::move(cookedCell));
         }
         for (const auto &system : source.subSystems) {
             if (system.name.size() > WorldAssetData::MAX_STRING || !account(25 + system.name.size()))
@@ -1485,25 +1689,54 @@ namespace sky {
         Budget         budget;
         if ((selected ? selected->size() : world.GetActors().size()) > WorldAssetData::MAX_ACTORS)
             return Fail(error, "World actor count exceeds its budget");
-        for (const auto &actor : world.GetActors()) {
-            if (selected && !selected->contains(actor->GetUuid()))
-                continue;
-            WorldActorAsset entry{actor->GetUuid(), actor->GetName(), {}};
-            if (actor->GetComponents().size() > WorldAssetData::MAX_COMPONENTS)
+        const auto *streaming    = selected ? nullptr : world.FindStreaming();
+        const auto  captureActor = [&](const Actor &actor, WorldActorAsset &entry) -> bool {
+            entry = {actor.GetUuid(), actor.GetName(), {}};
+            if (actor.GetComponents().size() > WorldAssetData::MAX_COMPONENTS)
                 return Fail(error, "World component count exceeds its budget");
-            for (const auto &[id, component] : actor->GetComponents()) {
+            for (const auto &[id, component] : actor.GetComponents()) {
                 const auto *type = component->GetPersistentDataType();
                 if (!type)
                     return Fail(error, "World component does not provide persistence data");
                 WorldComponentAsset data{id, type->registeredId, {}};
                 Writer              writer(error);
-                if (!CaptureValue(writer, type, component->GetPersistentData(), budget, 0))
+                Budget              componentBudget;
+                if (!CaptureValue(writer, type, component->GetPersistentData(), componentBudget, 0))
                     return false;
                 data.payload = std::move(writer.bytes);
                 entry.components.push_back(std::move(data));
                 component->CollectAssetReferences(candidate.roots);
             }
+            return true;
+        };
+        for (const auto &actor : world.GetActors()) {
+            if (selected && !selected->contains(actor->GetUuid()))
+                continue;
+            if (streaming && streaming->OwnsActor(actor->GetUuid()))
+                continue;
+            WorldActorAsset entry;
+            if (!captureActor(*actor, entry))
+                return false;
             candidate.actors.push_back(std::move(entry));
+        }
+        if (streaming) {
+            bool cellOk = true;
+            streaming->VisitCellsWithDesc([&](const Uuid &cellId, const WorldCellDesc &desc, std::span<Actor *const> cellActors) {
+                if (!cellOk)
+                    return;
+                WorldCellAsset cookedCell{cellId, desc, {}};
+                for (Actor *actor : cellActors) {
+                    WorldActorAsset entry;
+                    if (!actor || !captureActor(*actor, entry)) {
+                        cellOk = false;
+                        return;
+                    }
+                    cookedCell.actors.push_back(std::move(entry));
+                }
+                candidate.cells.push_back(std::move(cookedCell));
+            });
+            if (!cellOk)
+                return false;
         }
         if (const auto *description = world.GetWorldDesc()) {
             if (description->subSystems.size() > WorldAssetData::MAX_SUBSYSTEMS)
@@ -1563,24 +1796,29 @@ namespace sky {
             return false;
         std::vector<std::unique_ptr<Actor>> actors;
         Budget                              budget;
-        for (const auto &entry : data.actors) {
-            auto actor = std::make_unique<Actor>(entry.uuid);
-            actor->SetName(entry.name);
-            for (const auto &saved : entry.components) {
-                auto component = CreateComponent(saved.componentType, error);
-                if (!component)
-                    return false;
-                if (component->GetPersistentDataType()->registeredId != saved.dataType)
-                    return Fail(error, "World component data schema mismatch");
-                if (!Payload(saved.dataType, saved.payload, component->GetPersistentData(), budget, error))
-                    return false;
-                auto *attached = component.get();
-                if (!actor->AttachComponent(component))
-                    return Fail(error, "World component attachment failed");
-                attached->OnSerialized();
+        const auto buildActors = [&](std::span<const WorldActorAsset> sourceActors, std::vector<std::unique_ptr<Actor>> &outActors) -> bool {
+            for (const auto &entry : sourceActors) {
+                auto actor = std::make_unique<Actor>(entry.uuid);
+                actor->SetName(entry.name);
+                for (const auto &saved : entry.components) {
+                    auto component = CreateComponent(saved.componentType, error);
+                    if (!component)
+                        return false;
+                    if (component->GetPersistentDataType()->registeredId != saved.dataType)
+                        return Fail(error, "World component data schema mismatch");
+                    if (!Payload(saved.dataType, saved.payload, component->GetPersistentData(), budget, error))
+                        return false;
+                    auto *attached = component.get();
+                    if (!actor->AttachComponent(component))
+                        return Fail(error, "World component attachment failed");
+                    attached->OnSerialized();
+                }
+                outActors.push_back(std::move(actor));
             }
-            actors.push_back(std::move(actor));
-        }
+            return true;
+        };
+        if (!buildActors(data.actors, actors))
+            return false;
         WorldDesc description;
         for (const auto &entry : data.subSystems) {
             WorldSubSystemDesc system;
@@ -1619,6 +1857,47 @@ namespace sky {
             return Fail(error, candidate->GetLastError());
         if (!candidate->Build(description))
             return Fail(error, candidate->GetLastError());
+        if (!data.cells.empty()) {
+            auto &streaming = candidate->GetStreaming();
+            for (const auto &cell : data.cells) {
+                auto              cellSnapshot = std::make_shared<WorldCellAsset>(cell);
+                std::vector<Uuid> declaredIds;
+                declaredIds.reserve(cellSnapshot->actors.size());
+                for (const auto &actorEntry : cellSnapshot->actors) {
+                    declaredIds.push_back(actorEntry.uuid);
+                }
+                auto loader = [cellSnapshot](std::vector<std::unique_ptr<Actor>> &outActors, std::string &loadError) -> bool {
+                    Budget cellBudget;
+                    outActors.reserve(cellSnapshot->actors.size());
+                    for (const auto &entry : cellSnapshot->actors) {
+                        auto actor = std::make_unique<Actor>(entry.uuid);
+                        actor->SetName(entry.name);
+                        for (const auto &saved : entry.components) {
+                            auto component = CreateComponent(saved.componentType, loadError);
+                            if (!component) {
+                                return false;
+                            }
+                            if (component->GetPersistentDataType()->registeredId != saved.dataType) {
+                                return Fail(loadError, "World component data schema mismatch");
+                            }
+                            if (!Payload(saved.dataType, saved.payload, component->GetPersistentData(), cellBudget, loadError)) {
+                                return false;
+                            }
+                            auto *attached = component.get();
+                            if (!actor->AttachComponent(component)) {
+                                return Fail(loadError, "World component attachment failed");
+                            }
+                            attached->OnSerialized();
+                        }
+                        outActors.push_back(std::move(actor));
+                    }
+                    return true;
+                };
+                if (!streaming.AddLazyCell(cell.id, cell.desc, std::move(declaredIds), std::move(loader), error)) {
+                    return false;
+                }
+            }
+        }
         out = std::move(candidate);
         return true;
     }

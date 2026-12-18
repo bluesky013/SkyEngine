@@ -187,6 +187,61 @@ namespace sky::aurora {
             .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MIN), Any(0.f))
             .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MAX), Any(8.f))
             .Member<&SceneGiSettings::debug>("debug");
+        context->Register<SceneGtaoSettings>("SceneGtaoSettings")
+            .Member<&SceneGtaoSettings::enabled>("enabled")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(false))
+            .Member<&SceneGtaoSettings::radius>("radius")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(1.5f))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MIN), Any(0.05f))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MAX), Any(32.f))
+            .Member<&SceneGtaoSettings::intensity>("intensity")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(1.0f))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MIN), Any(0.f))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MAX), Any(4.f))
+            .Member<&SceneGtaoSettings::falloff>("falloff")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(1.0f))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MIN), Any(0.1f))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MAX), Any(8.f))
+            .Member<&SceneGtaoSettings::directions>("directions")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(uint32_t{4}))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MIN), Any(uint32_t{1}))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MAX), Any(uint32_t{8}))
+            .Member<&SceneGtaoSettings::steps>("steps")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(uint32_t{4}))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MIN), Any(uint32_t{1}))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MAX), Any(uint32_t{8}))
+            .Member<&SceneGtaoSettings::maxScreenRadius>("maxScreenRadius")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(32.f))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MIN), Any(4.f))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MAX), Any(128.f));
+        context->Register<SceneSsrSettings>("SceneSsrSettings")
+            .Member<&SceneSsrSettings::enabled>("enabled")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(false))
+            .Member<&SceneSsrSettings::maxDistance>("maxDistance")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(80.f))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MIN), Any(1.f))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MAX), Any(500.f))
+            .Member<&SceneSsrSettings::thickness>("thickness")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(0.35f))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MIN), Any(0.01f))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MAX), Any(10.f))
+            .Member<&SceneSsrSettings::intensity>("intensity")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(0.85f))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MIN), Any(0.f))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MAX), Any(1.f))
+            .Member<&SceneSsrSettings::roughnessCutoff>("roughnessCutoff")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(0.65f))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MIN), Any(0.f))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MAX), Any(1.f))
+            .Member<&SceneSsrSettings::maxSteps>("maxSteps")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(uint32_t{32}))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MIN), Any(uint32_t{4}))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MAX), Any(uint32_t{64}));
+        context->Register<ScenePostProcessSettings>("ScenePostProcessSettings")
+            .Member<&ScenePostProcessSettings::gtao>("gtao")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(SceneGtaoSettings{}))
+            .Member<&ScenePostProcessSettings::ssr>("ssr")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(SceneSsrSettings{}));
         context->Register<EnvironmentData>("EnvironmentData")
             .Member<&EnvironmentData::diffuseIrradiance>("diffuseIrradiance")
             .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<aurora::Texture>::ASSET_TYPE))
@@ -214,7 +269,9 @@ namespace sky::aurora {
             .Member<&EnvironmentData::bloom>("bloom")
             .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(SceneBloomSettings{}))
             .Member<&EnvironmentData::gi>("gi")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(SceneGiSettings{}));
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(SceneGiSettings{}))
+            .Member<&EnvironmentData::postProcess>("postProcess")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(ScenePostProcessSettings{}));
         context->Register<SkeletalPoseMode>("SkeletalPoseMode")
             .EnumRange(SkeletalPoseMode::ReferencePose, SkeletalPoseMode::END)
             .Enum(SkeletalPoseMode::ReferencePose, "ReferencePose")
@@ -240,6 +297,18 @@ namespace sky::aurora {
             .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<aurora::Material>::ASSET_TYPE))
             .Member<&StaticMeshComponentData::castShadow>("castShadow")
             .Member<&StaticMeshComponentData::receiveShadow>("receiveShadow");
+        context->Register<InstancedStaticMeshComponentData>("InstancedStaticMeshComponentData")
+            .Member<&InstancedStaticMeshComponentData::mesh>("mesh")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<aurora::Mesh>::ASSET_TYPE))
+            .Member<&InstancedStaticMeshComponentData::material>("material")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<aurora::Material>::ASSET_TYPE))
+            .Member<&InstancedStaticMeshComponentData::transforms>("transforms")
+            .Member<&InstancedStaticMeshComponentData::castShadow>("castShadow")
+            .Member<&InstancedStaticMeshComponentData::receiveShadow>("receiveShadow")
+            .Member<&InstancedStaticMeshComponentData::minDrawDistance>("minDrawDistance")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(0.f))
+            .Member<&InstancedStaticMeshComponentData::maxDrawDistance>("maxDrawDistance")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(0.f));
         context->Register<LodGroupComponentData>("LodGroupComponentData")
             .Member<&LodGroupComponentData::lodGroup>("lodGroup")
             .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<aurora::LodGroup>::ASSET_TYPE))
@@ -254,7 +323,25 @@ namespace sky::aurora {
             .Member<&DirectLightData::intensity>("intensity")
             .Member<&DirectLightData::unit>("unit")
             .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(RenderLightUnit::LEGACY_RELATIVE))
-            .Member<&DirectLightData::castShadow>("castShadow");
+            .Member<&DirectLightData::castShadow>("castShadow")
+            .Member<&DirectLightData::shadowDistance>("shadowDistance")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(600.f))
+            .Member<&DirectLightData::shadowCascadeCount>("shadowCascadeCount")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(uint32_t{4}))
+            .Member<&DirectLightData::shadowResolution>("shadowResolution")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(uint32_t{2048}))
+            .Member<&DirectLightData::shadowSplitLambda>("shadowSplitLambda")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(0.75f))
+            .Member<&DirectLightData::shadowTransitionFraction>("shadowTransitionFraction")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(0.10f))
+            .Member<&DirectLightData::shadowFadeFraction>("shadowFadeFraction")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(0.15f))
+            .Member<&DirectLightData::shadowDepthBias>("shadowDepthBias")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(0.5f))
+            .Member<&DirectLightData::shadowSlopeBias>("shadowSlopeBias")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(1.5f))
+            .Member<&DirectLightData::shadowNormalBias>("shadowNormalBias")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(1.5f));
         context->Register<PointLightData>("PointLightData")
             .Member<&PointLightData::color>("color")
             .Member<&PointLightData::intensity>("intensity")
@@ -324,6 +411,21 @@ namespace sky::aurora {
                                                                  }
                                                                  return true;
                                                              });
+        RegisterPersistentComponent<InstancedStaticMeshComponentData>(
+            "InstancedStaticMeshComponent", [](const void *value, std::vector<ComponentAssetReference> &out, std::string &error) {
+                if (!value) {
+                    error = "Instanced Static Mesh persistent data is missing";
+                    return false;
+                }
+                const auto &data = *static_cast<const InstancedStaticMeshComponentData *>(value);
+                if (data.mesh) {
+                    out.push_back({data.mesh, std::string(AssetTraits<Mesh>::ASSET_TYPE)});
+                }
+                if (data.material) {
+                    out.push_back({data.material, std::string(AssetTraits<Material>::ASSET_TYPE)});
+                }
+                return true;
+            });
         RegisterPersistentComponent<CameraComponentData>(
             "CameraComponent", [](const void *value, std::vector<ComponentAssetReference> &, std::string &error) {
                 if (!value) {
@@ -348,6 +450,16 @@ namespace sky::aurora {
                 if (!std::isfinite(data.intensity) || data.intensity < 0 || !std::isfinite(data.color.x) || !std::isfinite(data.color.y) ||
                     !std::isfinite(data.color.z) || data.color.x < 0 || data.color.y < 0 || data.color.z < 0) {
                     error = "Direct Light persistent color or intensity is invalid";
+                    return false;
+                }
+                if (!std::isfinite(data.shadowDistance) || data.shadowDistance <= 0.f || !std::isfinite(data.shadowSplitLambda) ||
+                    data.shadowSplitLambda < 0.f || data.shadowSplitLambda > 1.f || !std::isfinite(data.shadowTransitionFraction) ||
+                    data.shadowTransitionFraction < 0.f || data.shadowTransitionFraction > 0.5f || !std::isfinite(data.shadowFadeFraction) ||
+                    data.shadowFadeFraction < 0.f || data.shadowFadeFraction > 0.5f || !std::isfinite(data.shadowDepthBias) ||
+                    data.shadowDepthBias < 0.f || !std::isfinite(data.shadowSlopeBias) || data.shadowSlopeBias < 0.f ||
+                    !std::isfinite(data.shadowNormalBias) || data.shadowNormalBias < 0.f || data.shadowCascadeCount == 0 ||
+                    data.shadowCascadeCount > 4 || data.shadowResolution < 128 || data.shadowResolution > 4096) {
+                    error = "Direct Light shadow parameters are out of valid range";
                     return false;
                 }
                 return true;

@@ -1,5 +1,5 @@
 // Generated from aurora/pipeline/SceneLightingPass.h; do not edit.
-// Inputs: 9f344beb8761587e1df3c000e58399ee5ab8d16dff1e1ce639f2a643115b98b0; exporter: ee42e0a2c193b06c9b0503fea4a45b1fe22818f0143090d748b907c5ae7d1a91
+// Inputs: 4693577e9e26f032451e4149eb7b0bc206637d57f59936a0e68f9a9540b15126; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
 #pragma once
 
 #ifndef AURORA_DECLARATION_ATTRIBUTES
@@ -17,8 +17,19 @@ struct SceneLightingParams
     [AuroraField("directions")] float4 directions[8];
     [AuroraField("colors")] float4 colors[8];
     [AuroraField("cones")] float4 cones[8];
-    [AuroraField("shadowViewProjection")] column_major float4x4 shadowViewProjection;
+    [AuroraField("shadowViewProjection0")] column_major float4x4 shadowViewProjection0;
+    [AuroraField("shadowViewProjection1")] column_major float4x4 shadowViewProjection1;
+    [AuroraField("shadowViewProjection2")] column_major float4x4 shadowViewProjection2;
+    [AuroraField("shadowViewProjection3")] column_major float4x4 shadowViewProjection3;
+    [AuroraField("shadowCascadeSplits")] float4 shadowCascadeSplits;
+    [AuroraField("shadowCascadeTexelSizes")] float4 shadowCascadeTexelSizes;
+    [AuroraField("shadowCascadeDepthRanges")] float4 shadowCascadeDepthRanges;
     [AuroraField("shadowControl")] float4 shadowControl;
+    [AuroraField("shadowParams")] float4 shadowParams;
+    [AuroraField("shadowCameraForward")] float4 shadowCameraForward;
+    [AuroraField("clusterGrid")] float4 clusterGrid;
+    [AuroraField("clusterProjection")] float4 clusterProjection;
+    [AuroraField("clusterView")] column_major float4x4 clusterView;
 };
 [AuroraResource(1, 1, "aurora/pipeline/SceneLightingPass.h")]
 [[vk::binding(1, 1)]] ConstantBuffer<SceneLightingParams> gSceneLighting
@@ -28,7 +39,7 @@ struct SceneLightingParams
 ;
 
 [AuroraResource(1, 2, "aurora/pipeline/SceneLightingPass.h")]
-[[vk::binding(2, 1)]] Texture2D<float> gShadowImage
+[[vk::binding(2, 1)]] Texture2DArray<float> gShadowImage
 #if !AURORA_TARGET_MSL
     : register(t2, space1)
 #endif
@@ -38,5 +49,19 @@ struct SceneLightingParams
 [[vk::binding(3, 1)]] SamplerState gShadowSampler
 #if !AURORA_TARGET_MSL
     : register(s3, space1)
+#endif
+;
+
+[AuroraResource(0, 2, "aurora/pipeline/SceneLightingPass.h")]
+[[vk::binding(2, 0)]] StructuredBuffer<float4> gSceneLights
+#if !AURORA_TARGET_MSL
+    : register(t2, space0)
+#endif
+;
+
+[AuroraResource(0, 3, "aurora/pipeline/SceneLightingPass.h")]
+[[vk::binding(3, 0)]] StructuredBuffer<float4> gLightClusters
+#if !AURORA_TARGET_MSL
+    : register(t3, space0)
 #endif
 ;

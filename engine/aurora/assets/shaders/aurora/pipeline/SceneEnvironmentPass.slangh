@@ -1,5 +1,5 @@
 // Generated from aurora/pipeline/SceneEnvironmentPass.h; do not edit.
-// Inputs: 5691c2e39189bfe69bf75a5dbbbfdd17833235a5bab27e8bf609bc1581a28595; exporter: ee42e0a2c193b06c9b0503fea4a45b1fe22818f0143090d748b907c5ae7d1a91
+// Inputs: 5691c2e39189bfe69bf75a5dbbbfdd17833235a5bab27e8bf609bc1581a28595; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
 #pragma once
 
 #ifndef AURORA_DECLARATION_ATTRIBUTES

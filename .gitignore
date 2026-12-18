@@ -47,3 +47,7 @@ __pycache__/
 # user-local build configuration
 /third_party_build.ini
 /CMakeUserPresets.json
+
+# local sample/demo projects (not tracked in engine repo)
+/projects/
+*.jsonl.lock

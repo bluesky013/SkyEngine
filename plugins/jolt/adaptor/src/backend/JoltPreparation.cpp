@@ -46,7 +46,7 @@ namespace sky::phy {
                 request->shape->scale.x == scale.x && request->shape->scale.y == scale.y && request->shape->scale.z == scale.z)
                 return request;
         }
-        constexpr size_t               MAX_BYTES = 256u * 1024u * 1024u;
+        constexpr size_t               MAX_BYTES = 1024u * 1024u * 1024u;
         size_t                         bytes = 0, count = 0;
         std::vector<const ShapeDesc *> pending{source.get()};
         while (!pending.empty()) {
@@ -62,8 +62,8 @@ namespace sky::phy {
             for (const auto &child : shape->children)
                 pending.push_back(&child);
         }
-        if (session->preparationTasks.load() >= 32 || session->preparationCount.load() >= 1024 ||
-            bytes > MAX_BYTES - session->preparationBytes.load()) {
+        const size_t usedBytes = session->preparationBytes.load();
+        if (session->preparationTasks.load() >= 32 || usedBytes > MAX_BYTES || bytes > MAX_BYTES - usedBytes) {
             Fail(PhysicsError::CapacityExceeded, "Shape preparation residency budget exceeded");
             return {};
         }
@@ -110,19 +110,48 @@ namespace sky::phy {
         if (!activation)
             return;
         activation = false;
+        if (!commit) {
+            for (const auto id : staged) {
+                if (Resolve(id))
+                    DestroyObject(id);
+            }
+            staged.clear();
+            return;
+        }
+
+        std::vector<JPH::BodyID> inactiveBatch;
+        std::vector<JPH::BodyID> activeBatch;
+        inactiveBatch.reserve(staged.size());
         for (const auto id : staged) {
             auto *entry = Resolve(id);
             if (!entry)
                 continue;
-            if (!commit) {
-                DestroyObject(id);
-                continue;
-            }
-            native->GetBodyInterface().AddBody(entry->body, entry->desc.startsAsleep || entry->desc.kind == BodyKind::Static
-                                                                ? JPH::EActivation::DontActivate
-                                                                : JPH::EActivation::Activate);
+            const bool sleep = entry->desc.startsAsleep || entry->desc.kind == BodyKind::Static;
+            (sleep ? inactiveBatch : activeBatch).push_back(entry->body);
             entry->added = true;
+        }
+        auto &bodyInterface = native->GetBodyInterface();
+        const auto addBatch = [&](std::vector<JPH::BodyID> &ids, JPH::EActivation mode) {
+            if (ids.empty())
+                return;
+            if (ids.size() == 1) {
+                bodyInterface.AddBody(ids.front(), mode);
+                return;
+            }
+            auto handle = bodyInterface.AddBodiesPrepare(ids.data(), static_cast<int>(ids.size()));
+            bodyInterface.AddBodiesFinalize(ids.data(), static_cast<int>(ids.size()), handle, mode);
+        };
+        addBatch(inactiveBatch, JPH::EActivation::DontActivate);
+        addBatch(activeBatch, JPH::EActivation::Activate);
+
+        const size_t totalAdded = inactiveBatch.size() + activeBatch.size();
+        if (totalAdded > 0) {
             collisionStepDelta = 0.f;
+            unoptimizedBodyAdds += static_cast<uint32_t>(totalAdded);
+            if (unoptimizedBodyAdds >= 8u) {
+                native->OptimizeBroadPhase();
+                unoptimizedBodyAdds = 0;
+            }
         }
         staged.clear();
     }

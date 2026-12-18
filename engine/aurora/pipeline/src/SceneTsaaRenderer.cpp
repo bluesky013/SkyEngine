@@ -4,6 +4,7 @@
 
 #include "SceneTsaaRenderer.h"
 #include "GlobalBlock.h"
+#include "InstanceBatch.h"
 #include "MotionBatch.h"
 #include "MotionPass.h"
 #include "PreviousSkin.h"
@@ -250,6 +251,13 @@ namespace sky::aurora {
                     return FrameError{FrameErrorCode::INVALID_ARGUMENT, "TSAA pose exceeds its validated palette capacity"};
                 objectBytes += sizeof(RenderSkinningData) + object.skin->matrices.size() * sizeof(Matrix4);
             }
+            if (packet.instances != UINT32_MAX) {
+                if (!view.instances || packet.instances >= view.instances->size())
+                    return FrameError{FrameErrorCode::INVALID_ARGUMENT, "TSAA instance snapshot is missing"};
+                object.instances = view.instances->at(packet.instances);
+                if (!object.instances || object.instances->transforms.empty())
+                    return FrameError{FrameErrorCode::INVALID_ARGUMENT, "TSAA instance snapshot is empty"};
+            }
             if (objectBytes > MAX_SNAPSHOT_BYTES || snapshotBytes > MAX_SNAPSHOT_BYTES - objectBytes)
                 return FrameError{FrameErrorCode::OUT_OF_MEMORY, "TSAA aggregate object and pose snapshot budget exhausted"};
             if (!version->objects.emplace(ObjectKey{packet.entity.entity.index, packet.entity.entity.generation}, std::move(object)).second)
@@ -273,10 +281,13 @@ namespace sky::aurora {
                                                    GraphImageHandle                    depth,
                                                    std::span<const ResolvedRasterDraw> opaque,
                                                    SkinningUploadCache                *skinningCache,
-                                                   SceneMaterialReflectionCache       *materialSchemaCache)
+                                                   SceneMaterialReflectionCache       *materialSchemaCache,
+                                                   InstanceUploadCache                *instanceCache)
     {
         SkinningUploadCache          localSkinningCache;
         SkinningUploadCache         &skinningUploads = skinningCache ? *skinningCache : localSkinningCache;
+        InstanceUploadCache          localInstanceCache;
+        InstanceUploadCache         &instanceUploads = instanceCache ? *instanceCache : localInstanceCache;
         SceneMaterialReflectionCache localSchemaCache;
         SceneMaterialReflectionCache &schemaCache = materialSchemaCache ? *materialSchemaCache : localSchemaCache;
         const auto                   uploadSkin   = [&](const RenderSkinningData *data) -> std::variant<FrameError, RasterBufferRange> {
@@ -287,6 +298,16 @@ namespace sky::aurora {
                 return *error;
             const auto range = std::get<RasterBufferRange>(uploaded);
             skinningUploads.emplace(data, range);
+            return range;
+        };
+        const auto uploadInstances = [&](const RenderInstanceData *data) -> std::variant<FrameError, RasterBufferRange> {
+            if (const auto found = instanceUploads.find(data); found != instanceUploads.end())
+                return found->second;
+            auto uploaded = context.Upload(std::as_bytes(std::span{data->transforms}), BufferUsageFlagBit::STORAGE);
+            if (const auto *error = std::get_if<FrameError>(&uploaded))
+                return *error;
+            const auto range = std::get<RasterBufferRange>(uploaded);
+            instanceUploads.emplace(data, range);
             return range;
         };
         auto image = context.CreateImage(ImageDesc(session.current->storage->extent, PixelFormat::RGBA32_SFLOAT));
@@ -375,11 +396,14 @@ namespace sky::aurora {
             bool        valid  = old && old->draw.mesh.resource == object.draw.mesh.resource &&
                          old->draw.material.resource == object.draw.material.resource && old->draw.lod == object.draw.lod &&
                          old->draw.subMesh == object.draw.subMesh && old->draw.temporalReset == object.draw.temporalReset &&
-                         bool(old->skin) == bool(object.skin);
+                         bool(old->skin) == bool(object.skin) && bool(old->instances) == bool(object.instances);
             if (valid && object.skin)
                 valid = old->skin->binding == object.skin->binding && old->skin->worldEpoch == object.skin->worldEpoch &&
                         old->skin->instanceGeneration == object.skin->instanceGeneration &&
                         old->skin->matrices.size() == object.skin->matrices.size();
+            if (valid && object.instances)
+                valid = old->instances->revision == object.instances->revision &&
+                        old->instances->transforms.size() == object.instances->transforms.size();
             auto hoistedIt = std::ranges::find(hoistedSets, draw.shader.Get(), &HoistedPassSets::shader);
             if (hoistedIt == hoistedSets.end()) {
                 FrameBindingGroups groups{};
@@ -393,7 +417,7 @@ namespace sky::aurora {
                 return *error;
             PassResourceBindings batch(shared::GetSceneBatchReflection()), previous(shared::GetMotionBatchReflection()),
                 skin(shared::GetSkinningBatchReflection()), oldSkin(shared::GetPreviousSkinReflection()),
-                material(*std::get<const ShaderReflection *>(schema));
+                inst(shared::GetInstanceBatchReflection()), material(*std::get<const ShaderReflection *>(schema));
             if (auto error = Failure({batch.UniformData(shared::SceneBatchBindings::gSceneBatch, shared::SceneBatchParams{source.world}),
                                       previous.UniformData(shared::MotionBatchBindings::gMotionBatch,
                                                            shared::MotionBatchParams{valid ? old->draw.world : source.world, {valid ? 1.f : 0.f, 0, 0, 0}})}))
@@ -412,9 +436,16 @@ namespace sky::aurora {
                                  oldSkin.Storage(shared::PreviousSkinBindings::gPreviousPalette, std::get<RasterBufferRange>(previousPalette))}))
                     return *error;
             }
+            if (object.instances) {
+                auto current = uploadInstances(object.instances.get());
+                if (const auto *error = std::get_if<FrameError>(&current))
+                    return *error;
+                if (auto error = Failure({inst.Storage(shared::InstanceBatchBindings::gInstanceTransforms, std::get<RasterBufferRange>(current))}))
+                    return *error;
+            }
             draw.groups[0] = hoistedIt->set0;
             draw.groups[1] = hoistedIt->set1;
-            const PassResourceBindings *perDrawGroups[]{&batch, &previous, &skin, &oldSkin, &material};
+            const PassResourceBindings *perDrawGroups[]{&batch, &previous, &skin, &oldSkin, &inst, &material};
             if (auto error = Failure({PassResourceBindings::ApplySets(context, draw.shader, kPerDrawSetMask, perDrawGroups, draw.groups)}))
                 return *error;
             pass.draws.push_back(std::move(draw));

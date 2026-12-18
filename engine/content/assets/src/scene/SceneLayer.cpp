@@ -319,6 +319,47 @@ namespace sky::scene {
                         writer.Key("payloads");
                         WriteReferenceListOp(writer, spec.payloads);
                     }
+                    if (spec.streamingCell.has_value()) {
+                        const auto &cell = *spec.streamingCell;
+                        writer.Key("streamingCell");
+                        writer.StartObject();
+                        if (cell.hasBounds) {
+                            writer.Key("boundsMin");
+                            writer.StartArray();
+                            writer.Double(cell.boundsMin.x);
+                            writer.Double(cell.boundsMin.y);
+                            writer.Double(cell.boundsMin.z);
+                            writer.EndArray();
+                            writer.Key("boundsMax");
+                            writer.StartArray();
+                            writer.Double(cell.boundsMax.x);
+                            writer.Double(cell.boundsMax.y);
+                            writer.Double(cell.boundsMax.z);
+                            writer.EndArray();
+                        }
+                        if (cell.loadRadius > 0.0F) {
+                            writer.Key("loadRadius");
+                            writer.Double(cell.loadRadius);
+                        }
+                        if (cell.unloadRadius > 0.0F) {
+                            writer.Key("unloadRadius");
+                            writer.Double(cell.unloadRadius);
+                        }
+                        if (cell.hlodCell) {
+                            const std::string hlodStr = cell.hlodCell.ToString();
+                            writer.Key("hlodCell");
+                            writer.String(hlodStr.data(), static_cast<rapidjson::SizeType>(hlodStr.size()));
+                        }
+                        if (!cell.hlodCellPrimPath.empty()) {
+                            writer.Key("hlodCellPrimPath");
+                            writer.String(cell.hlodCellPrimPath.data(), static_cast<rapidjson::SizeType>(cell.hlodCellPrimPath.size()));
+                        }
+                        if (cell.initialTarget != SceneCellInitialTarget::UNLOADED) {
+                            writer.Key("initialTarget");
+                            writer.String(SceneCellInitialTargetName(cell.initialTarget));
+                        }
+                        writer.EndObject();
+                    }
                     if (!spec.variantSelections.empty()) {
                         writer.Key("variantSelections");
                         writer.StartObject();
@@ -416,12 +457,12 @@ namespace sky::scene {
     {
         std::string normalized(relativePath);
         std::replace(normalized.begin(), normalized.end(), '\\', '/');
-        if (normalized.ends_with(".layer.world") || normalized.ends_with(".prefab.world")) {
+        if (normalized.ends_with(".layer.world") || normalized.ends_with(".prefab.world") || normalized.ends_with(".payload.world")) {
             return true;
         }
         const fs::path parsed(normalized);
         for (const auto &part : parsed) {
-            if (part == "layers" || part == "prefabs") {
+            if (part == "layers" || part == "prefabs" || part == "payloads" || part == "cells") {
                 return true;
             }
         }
@@ -433,7 +474,7 @@ namespace sky::scene {
         if (!relativePath.empty()) {
             std::string normalized(relativePath);
             std::replace(normalized.begin(), normalized.end(), '\\', '/');
-            if (normalized.ends_with(".prefab.world")) {
+            if (normalized.ends_with(".prefab.world") || normalized.ends_with(".payload.world")) {
                 return WorldFileKind::LAYERED_PREFAB;
             }
             if (normalized.ends_with(".layer.world")) {
@@ -587,6 +628,72 @@ namespace sky::scene {
                         status.path = path;
                         return status;
                     }
+                }
+                if (obj.HasMember("streamingCell")) {
+                    const auto &sc = obj["streamingCell"];
+                    if (!sc.IsObject()) {
+                        return {SceneError::PARSE_ERROR, path, "Prim 'streamingCell' must be an object"};
+                    }
+                    SceneCellMetadata cell;
+                    const bool        hasMin = sc.HasMember("boundsMin");
+                    const bool        hasMax = sc.HasMember("boundsMax");
+                    if (hasMin != hasMax) {
+                        return {SceneError::PARSE_ERROR, path, "streamingCell must specify both 'boundsMin' and 'boundsMax'"};
+                    }
+                    if (hasMin) {
+                        float bmin[3] = {};
+                        float bmax[3] = {};
+                        if (!ParseFloatArray(sc["boundsMin"], bmin, 3) || !ParseFloatArray(sc["boundsMax"], bmax, 3) || bmin[0] > bmax[0] ||
+                            bmin[1] > bmax[1] || bmin[2] > bmax[2]) {
+                            return {SceneError::PARSE_ERROR, path, "Invalid streamingCell bounds"};
+                        }
+                        cell.hasBounds = true;
+                        cell.boundsMin = Vector3(bmin[0], bmin[1], bmin[2]);
+                        cell.boundsMax = Vector3(bmax[0], bmax[1], bmax[2]);
+                    }
+                    if (sc.HasMember("loadRadius")) {
+                        if (!sc["loadRadius"].IsNumber() || !IsFiniteFloat(sc["loadRadius"].GetDouble()) || sc["loadRadius"].GetDouble() < 0.0) {
+                            return {SceneError::PARSE_ERROR, path, "Invalid streamingCell 'loadRadius'"};
+                        }
+                        cell.loadRadius = static_cast<float>(sc["loadRadius"].GetDouble());
+                    }
+                    if (sc.HasMember("unloadRadius")) {
+                        if (!sc["unloadRadius"].IsNumber() || !IsFiniteFloat(sc["unloadRadius"].GetDouble()) ||
+                            sc["unloadRadius"].GetDouble() < 0.0) {
+                            return {SceneError::PARSE_ERROR, path, "Invalid streamingCell 'unloadRadius'"};
+                        }
+                        cell.unloadRadius = static_cast<float>(sc["unloadRadius"].GetDouble());
+                    }
+                    if (cell.unloadRadius > 0.0F && cell.loadRadius > 0.0F && cell.unloadRadius < cell.loadRadius) {
+                        return {SceneError::PARSE_ERROR, path, "streamingCell 'unloadRadius' cannot be smaller than 'loadRadius'"};
+                    }
+                    if (sc.HasMember("hlodCell")) {
+                        if (!sc["hlodCell"].IsString()) {
+                            return {SceneError::PARSE_ERROR, path, "streamingCell 'hlodCell' must be a UUID string"};
+                        }
+                        const Uuid hlodId = Uuid::CreateFromString(sc["hlodCell"].GetString());
+                        if (!hlodId) {
+                            return {SceneError::PARSE_ERROR, path, "Malformed streamingCell 'hlodCell' UUID"};
+                        }
+                        cell.hlodCell = hlodId;
+                    }
+                    if (sc.HasMember("hlodCellPrimPath")) {
+                        if (!sc["hlodCellPrimPath"].IsString()) {
+                            return {SceneError::PARSE_ERROR, path, "streamingCell 'hlodCellPrimPath' must be a string"};
+                        }
+                        std::string hlodPath(sc["hlodCellPrimPath"].GetString(), sc["hlodCellPrimPath"].GetStringLength());
+                        if (!hlodPath.empty() && !IsValidPrimPath(hlodPath)) {
+                            return {SceneError::PARSE_ERROR, path, "Invalid streamingCell 'hlodCellPrimPath'"};
+                        }
+                        cell.hlodCellPrimPath = std::move(hlodPath);
+                    }
+                    if (sc.HasMember("initialTarget")) {
+                        if (!sc["initialTarget"].IsString() ||
+                            !ParseSceneCellInitialTarget(sc["initialTarget"].GetString(), cell.initialTarget)) {
+                            return {SceneError::PARSE_ERROR, path, "Invalid streamingCell 'initialTarget'"};
+                        }
+                    }
+                    spec.streamingCell = std::move(cell);
                 }
                 if (obj.HasMember("variantSelections")) {
                     const auto &vs = obj["variantSelections"];

@@ -716,3 +716,112 @@ TEST_F(PreparedSceneTest, TemporalNativeOutputKeepsScreenCoverageUntilAcquire)
     EXPECT_EQ(temporal->views.back().draws.front().entity, (RenderEntityRef{a, {0, 1}}));
     EXPECT_TRUE(temporal->views.front().draws.empty());
 }
+
+TEST_F(PreparedSceneTest, VisibilityDistanceBandsSelectActiveLodEntityPerView)
+{
+    auto lod0                       = Entity({a, {0, 1}}, 0.f, 0.5f);
+    lod0.visibility.minDrawDistance = 0.f;
+    lod0.visibility.maxDrawDistance = 2.f;
+
+    auto lod1                       = Entity({a, {1, 1}}, 0.f, 0.5f);
+    lod1.visibility.minDrawDistance = 2.f;
+    lod1.visibility.maxDrawDistance = 0.f;
+
+    // Camera 0 sits at origin (distance ~0.5 < 2 -> lod0 only); camera 1 sits at x=4 (distance ~4 >= 2 -> lod1 only).
+    Apply({lod0, lod1});
+    Bind({a, {0, 1}});
+    Bind({a, {1, 1}});
+
+    auto frame = Run();
+    ASSERT_TRUE(frame);
+    ASSERT_EQ(frame->views[0].draws.size(), 1u);
+    EXPECT_EQ(frame->views[0].draws[0].entity, (RenderEntityRef{a, {0, 1}}));
+
+    // Move entity to x=4 so view 1 (camera at x=4, distance ~0.5) draws lod0 while view 0 (camera at origin) is outside frustum/band.
+    Matrix4 shifted = RenderIdentityMatrix();
+    shifted.v[12]   = 4.f;
+    shifted.v[14]   = 0.5f;
+    Apply({SetRenderTransform{{a, {0, 1}}, shifted, 1}, SetRenderTransform{{a, {1, 1}}, shifted, 1}});
+    frame = Run();
+    ASSERT_TRUE(frame);
+    ASSERT_EQ(frame->views[1].draws.size(), 1u);
+    EXPECT_EQ(frame->views[1].draws[0].entity, (RenderEntityRef{a, {0, 1}}));
+
+    // Move entity to x=0, camera 0 stays at origin, change bands so lod0 is [0, 0.25) and lod1 is [0.25, inf) -> lod1 only!
+    Matrix4 atOrigin = RenderIdentityMatrix();
+    atOrigin.v[14]   = 0.5f;
+    RenderVisibilityDesc v0{};
+    v0.minDrawDistance = 0.f;
+    v0.maxDrawDistance = 0.25f;
+    RenderVisibilityDesc v1{};
+    v1.minDrawDistance = 0.25f;
+    v1.maxDrawDistance = 0.f;
+    Apply({SetRenderTransform{{a, {0, 1}}, atOrigin, 2}, SetRenderTransform{{a, {1, 1}}, atOrigin, 2},
+           SetRenderVisibility{{a, {0, 1}}, v0, 3}, SetRenderVisibility{{a, {1, 1}}, v1, 3}});
+    frame = Run();
+    ASSERT_TRUE(frame);
+    ASSERT_EQ(frame->views[0].draws.size(), 1u);
+    EXPECT_EQ(frame->views[0].draws[0].entity, (RenderEntityRef{a, {1, 1}}));
+
+    // Invalid distance band (min >= max > 0) must be rejected.
+    auto bad                       = Entity({a, {2, 1}});
+    bad.visibility.minDrawDistance = 10.f;
+    bad.visibility.maxDrawDistance = 5.f;
+    FramePacket packet;
+    packet.sequence = ++sequence;
+    packet.commands.emplace_back(bad);
+    EXPECT_FALSE(store.Apply(packet).Succeeded());
+}
+
+TEST_F(PreparedSceneTest, InstancedEntityComputesUnionBoundsAndUpdatesIncrementally)
+{
+    auto batch      = std::make_shared<RenderInstanceData>();
+    batch->revision = 1;
+    Matrix4 m0      = RenderIdentityMatrix();
+    m0.v[12]        = -0.25f;
+    m0.v[14]        = 0.5f;
+    Matrix4 m1      = RenderIdentityMatrix();
+    m1.v[12]        = 0.25f;
+    m1.v[14]        = 0.5f;
+    batch->transforms = {m0, m1};
+
+    auto ent      = Entity({a, {0, 1}}, 0.f, 0.f);
+    ent.instances = batch;
+    Apply({ent});
+    Bind({a, {0, 1}});
+
+    auto frame = Run();
+    ASSERT_TRUE(frame);
+    ASSERT_EQ(frame->views[0].draws.size(), 1u);
+    const auto &draw = frame->views[0].draws[0];
+    ASSERT_NE(draw.instances, UINT32_MAX);
+    ASSERT_TRUE(frame->views[0].instances);
+    ASSERT_LT(draw.instances, frame->views[0].instances->size());
+    EXPECT_EQ(frame->views[0].instances->at(draw.instances)->transforms.size(), 2u);
+    ASSERT_TRUE(draw.worldBounds.has_value());
+    EXPECT_LT(draw.worldBounds->min.x, -0.2f);
+    EXPECT_GT(draw.worldBounds->max.x, 0.2f);
+
+    // Update instance batch incrementally via SetRenderInstances.
+    auto nextBatch        = std::make_shared<RenderInstanceData>(*batch);
+    nextBatch->revision   = 2;
+    Matrix4 m2            = RenderIdentityMatrix();
+    m2.v[12]              = 0.5f;
+    m2.v[14]              = 0.5f;
+    nextBatch->transforms.push_back(m2);
+    Apply({SetRenderInstances{{a, {0, 1}}, nextBatch, 1}});
+    frame = Run();
+    ASSERT_TRUE(frame);
+    ASSERT_EQ(frame->views[0].draws.size(), 1u);
+    const auto &updated = frame->views[0].draws[0];
+    ASSERT_NE(updated.instances, UINT32_MAX);
+    EXPECT_EQ(frame->views[0].instances->at(updated.instances)->transforms.size(), 3u);
+    EXPECT_GT(updated.worldBounds->max.x, 0.45f);
+
+    // Empty instance batch must be rejected.
+    auto emptyBatch = std::make_shared<RenderInstanceData>();
+    FramePacket badPacket;
+    badPacket.sequence = ++sequence;
+    badPacket.commands.emplace_back(SetRenderInstances{{a, {0, 1}}, emptyBatch, 2});
+    EXPECT_FALSE(store.Apply(badPacket).Succeeded());
+}

@@ -7,6 +7,7 @@
 #include <content/scene/SceneStage.h>
 #include <core/cmdline/CmdParser.h>
 #include <core/file/FileIO.h>
+#include <core/hash/Sha256.h>
 #include <core/file/MultiFileSystem.h>
 #include <core/logger/Logger.h>
 #include <framework/application/Application.h>
@@ -17,16 +18,24 @@
 #include <framework/asset/AssetExecutor.h>
 #include <framework/asset/AssetManager.h>
 #include <framework/asset/CookCache.h>
+#include <framework/asset/JsonLines.h>
 #include <framework/asset/ProductIndex.h>
+#include <framework/asset/SourceGroup.h>
 #include <framework/platform/PlatformBase.h>
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <map>
 #include <mutex>
+#include <rapidjson/stringbuffer.h>
+#include <rapidjson/writer.h>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -59,6 +68,9 @@ namespace {
                      "  -i, --intermediate <dir>       Intermediate directory (default: <project>/Intermediate)\n"
                      "  --target <name>                Target platform / quality tier (alias: --platform)\n"
                      "  --bundles <b1,b2,...>          Restrict cooking to the listed product bundles\n"
+                     "  --ddc-dir <dir>                Shared DDC root directory (default: $SKY_DDC_PATH)\n"
+                     "  --ddc-max-mb <MB>              Local DDC LRU size quota in MiB (0 = unlimited)\n"
+                     "  --cook-profile <file.json>     Write JSON cook timing & cache telemetry report\n"
                      "  --format <id>                  Export format ID (default: usd)\n"
                      "  --output <path>                Destination path for --export-scene\n"
                      "  --flatten                      Export a single flattened file instead of preserving layers\n"
@@ -164,6 +176,26 @@ namespace {
         {
             return exportIncludeCustomComponents;
         }
+        const std::string &StatisticsOutput() const
+        {
+            return statisticsOutput;
+        }
+        const std::string &SourcePrefix() const
+        {
+            return sourcePrefix;
+        }
+        const std::string &SharedDdcDir() const
+        {
+            return sharedDdcDir;
+        }
+        uint64_t LocalDdcMaxMb() const
+        {
+            return localDdcMaxMb;
+        }
+        const std::string &CookProfileOutput() const
+        {
+            return cookProfileOutput;
+        }
 
     protected:
         void ParseStartArgs() override
@@ -171,12 +203,18 @@ namespace {
             CmdOptions options("AssetTool", "SkyEngine stateless batch asset cook & audit CLI");
             options.allow_unrecognised_options();
             options.add_options()("audit-products", "Verify a staged package asset-roots.json without source access or cook", CmdValue<std::string>())(
-                "dump-index", "Inspect a binary SPDI v1 product.idx file", CmdValue<std::string>())("p,project", "Project Directory", CmdValue<std::string>())(
-                "e,engine", "Engine Directory", CmdValue<std::string>())("i,intermediate", "Intermediate Directory", CmdValue<std::string>())(
+                "dump-index", "Inspect a binary SPDI v1 product.idx file", CmdValue<std::string>())(
+                "mesh-statistics", "Export producer-owned statistics after successful cook", CmdValue<std::string>())(
+                "source-prefix", "Restrict cook-all to a logical source directory", CmdValue<std::string>())(
+                "p,project", "Project Directory", CmdValue<std::string>())("e,engine", "Engine Directory", CmdValue<std::string>())(
+                "i,intermediate", "Intermediate Directory", CmdValue<std::string>())(
                 "m,migrate", "Seed legacy (bundle, path) UUIDs into every source manifest")("cook-all", "Cook all project sources for --target/--platform")(
                 "cook-ids", "Comma-separated source UUIDs to cook", CmdValue<std::string>())("target", "Target name / platform", CmdValue<std::string>())(
                 "platform", "Target platform alias for --target", CmdValue<std::string>())("bundles", "Comma-separated product bundles to cook",
                                                                                            CmdValue<std::string>())(
+                "ddc-dir", "Shared DDC root directory (default: $SKY_DDC_PATH)", CmdValue<std::string>())(
+                "ddc-max-mb", "Local DDC LRU size quota in MiB", CmdValue<std::string>())(
+                "cook-profile", "Output JSON cook timing and cache telemetry report", CmdValue<std::string>())(
                 "export-scene", "Native layered .world scene to export", CmdValue<std::string>())(
                 "format", "Export format ID (e.g. usd)", CmdValue<std::string>())("output", "Output path for scene export",
                                                                                   CmdValue<std::string>())(
@@ -228,6 +266,28 @@ namespace {
             exportNoMeshes                = result.count("no-meshes") != 0u;
             exportNoMaterials             = result.count("no-materials") != 0u;
             exportIncludeCustomComponents = result.count("include-custom-components") != 0u;
+            if (result.count("mesh-statistics") != 0u) {
+                statisticsOutput = result["mesh-statistics"].as<std::string>();
+            }
+            if (result.count("source-prefix") != 0u) {
+                sourcePrefix = result["source-prefix"].as<std::string>();
+            }
+            if (result.count("ddc-dir") != 0u) {
+                sharedDdcDir = result["ddc-dir"].as<std::string>();
+            } else if (const char *envDdc = std::getenv("SKY_DDC_PATH"); envDdc != nullptr && envDdc[0] != '\0') {
+                sharedDdcDir = envDdc;
+            }
+            if (result.count("ddc-max-mb") != 0u) {
+                const std::string raw = result["ddc-max-mb"].as<std::string>();
+                char             *end = nullptr;
+                const auto        val = std::strtoull(raw.c_str(), &end, 10);
+                if (end != raw.c_str() && *end == '\0') {
+                    localDdcMaxMb = static_cast<uint64_t>(val);
+                }
+            }
+            if (result.count("cook-profile") != 0u) {
+                cookProfileOutput = result["cook-profile"].as<std::string>();
+            }
         }
 
         bool LoadConfigs() override
@@ -312,6 +372,11 @@ namespace {
         std::string                     exportScenePath;
         std::string                     exportFormat;
         std::string                     exportOutput;
+        std::string                     statisticsOutput;
+        std::string                     sourcePrefix;
+        std::string                     sharedDdcDir;
+        std::string                     cookProfileOutput;
+        uint64_t                        localDdcMaxMb                 = 0;
         bool                            migrate                       = false;
         bool                            cookAll                       = false;
         bool                            exportFlatten                 = false;
@@ -364,6 +429,13 @@ namespace {
             }
         } else {
             for (const auto &[id, src] : allSources) {
+                if (!app.SourcePrefix().empty() && src) {
+                    auto logical = src->path.GetStr();
+                    std::replace(logical.begin(), logical.end(), '\\', '/');
+                    if (!logical.starts_with(app.SourcePrefix())) {
+                        continue;
+                    }
+                }
                 selectedSources.insert(id);
             }
         }
@@ -384,13 +456,26 @@ namespace {
             return 1;
         }
 
-        NativeFileSystemPtr workspaceFs = new NativeFileSystem(app.ProjectPath());
-        CookCache           cookCache(workspaceFs);
+        const auto batchStartTime = std::chrono::steady_clock::now();
 
-        std::unordered_set<std::string>                                  loadedStates;
-        std::map<std::pair<std::string, std::string>, bool>              dirtyStates;
-        std::unordered_map<std::string, std::unordered_set<Uuid>> activeProductsByBundle;
-        if (!isSubset) {
+        NativeFileSystemPtr workspaceFs = new NativeFileSystem(app.ProjectPath());
+        NativeFileSystemPtr sharedDdcFs;
+        if (!app.SharedDdcDir().empty()) {
+            std::error_code ddcEc;
+            std::filesystem::create_directories(app.SharedDdcDir(), ddcEc);
+            if (!ddcEc) {
+                sharedDdcFs = new NativeFileSystem(app.SharedDdcDir());
+            } else {
+                LOG_W(TAG, "shared DDC directory '%s' unavailable: %s", app.SharedDdcDir().c_str(), ddcEc.message().c_str());
+            }
+        }
+        CookCache cookCache(workspaceFs, sharedDdcFs);
+
+        std::unordered_set<std::string>                            loadedStates;
+        std::map<std::pair<std::string, std::string>, bool>        dirtyStates;
+        std::unordered_map<std::string, std::unordered_set<Uuid>>  activeProductsByBundle;
+        const bool                                                 hasSubsetFilter = isSubset || !app.SourcePrefix().empty();
+        if (!hasSubsetFilter) {
             // Seed all bundles targeted by this run so bundles whose sources were all deleted are still GC'd.
             for (const auto &target : effectiveCfg.GetTargets("", activePlatform)) {
                 const std::string bundle = effectiveCfg.ResolveBundleForTarget(target);
@@ -410,192 +495,395 @@ namespace {
             }
         };
 
-        uint32_t cookedCount   = 0;
-        uint32_t skippedCount  = 0;
-        uint32_t reusedCount   = 0;
-        uint32_t failedCount   = 0;
-        uint32_t resolvedJobs  = 0;
+        struct CookProfileEntry {
+            std::string uuid;
+            std::string path;
+            std::string target;
+            std::string bundle;
+            std::string outcome; // "skip" | "local-ddc" | "shared-ddc" | "cooked" | "failed"
+            double      durationMs = 0.0;
+        };
 
-        for (const auto &wave : waves) {
-            struct PendingJob {
-                AssetSourcePtr src;
-                std::string    target;
-                std::string    bundle;
-                std::string    cookKey;
-                bool           isPlatformDependent = false;
-                FileSystemPtr  bundleFs;
-            };
-
-            std::vector<PendingJob> toBuild;
-            for (const auto &uuid : wave) {
-                if (!selectedSources.contains(uuid)) {
-                    continue;
-                }
-                const auto srcIt = allSources.find(uuid);
-                if (srcIt == allSources.end() || !srcIt->second) {
-                    continue;
-                }
-                const auto &src      = srcIt->second;
-                const auto *builder  = builderMgr->QueryBuilder(src->ext);
-                const auto  cookJson = db->GetCookJson(uuid);
-                const auto  targets  = effectiveCfg.GetTargets(cookJson, activePlatform);
-
-                for (const auto &target : targets) {
-                    const std::string bundle = effectiveCfg.ResolveBundleForTarget(target);
-                    if (!app.BundleFilter().empty() && !app.BundleFilter().contains(bundle)) {
-                        continue;
-                    }
-                    ++resolvedJobs;
-                    ensureStateLoaded(target, bundle);
-
-                    const auto bundleFs = am->GetBundleFileSystem(bundle);
-                    if (!bundleFs) {
-                        LOG_E(TAG, "cook: product bundle '%s' (target '%s') is not registered", bundle.c_str(), target.c_str());
-                        ++failedCount;
-                        continue;
-                    }
-
-                    // Compute SHA-256 CookKey for incremental skip & cross-target portable reuse.
-                    std::string cookKey;
-                    const bool  platformDependent = builder ? builder->IsPlatformDependent() : false;
-                    if (builder != nullptr) {
-                        const auto snapshot = db->CaptureSource(uuid);
-                        std::vector<uint8_t> sourceBytes;
-                        if (snapshot.filesystem && snapshot.source) {
-                            if (const auto f = snapshot.filesystem->OpenFile(snapshot.source->path)) {
-                                f->ReadBin(sourceBytes);
-                            }
-                        }
-                        CookKeyInput keyIn;
-                        keyIn.sourceUuid          = uuid;
-                        keyIn.builderId           = src->ext;
-                        keyIn.builderVersion      = builder->GetVersion();
-                        keyIn.isPlatformDependent = platformDependent;
-                        keyIn.target              = target;
-                        const std::string domain           = std::string(builder->QueryType(src->ext));
-                        const auto        overrideSettings = effectiveCfg.GetEffectiveTargetSettings(cookJson, target, domain);
-                        for (const auto &[k, v] : builderMgr->GetBuilderSettings(src->ext, bundle, overrideSettings)) {
-                            keyIn.effectiveSettings[k] = v;
-                        }
-                        for (const auto &[k, v] : overrideSettings) {
-                            keyIn.effectiveSettings[k] = v;
-                        }
-                        keyIn.sourceBytes = sourceBytes;
-                        bool extraInputsComplete = true;
-                        if (snapshot.filesystem && snapshot.source) {
-                            std::vector<std::string> extraFiles;
-                            if (builder->CollectAdditionalInputFiles(snapshot.filesystem, snapshot.source->path, extraFiles)) {
-                                for (const auto &ef : extraFiles) {
-                                    std::vector<uint8_t> extraBytes;
-                                    if (ReadBin(FilePath(ef), extraBytes)) {
-                                        keyIn.extraInputSha256.emplace_back(ef, CookCache::Sha256Hex(extraBytes));
-                                    } else {
-                                        extraInputsComplete = false;
-                                        break;
-                                    }
-                                }
-                            } else {
-                                extraInputsComplete = false;
-                            }
-                        }
-                        for (const auto &depId : src->dependencies) {
-                            Uuid depOwner = depId;
-                            db->GetOwner(depId, depOwner);
-                            const auto &keyMap = computedCookKeys[target];
-                            const auto  kIt    = keyMap.find(depOwner);
-                            keyIn.directDepCookKeys.emplace_back(depId, kIt != keyMap.end() ? kIt->second : std::string{});
-                        }
-                        if (extraInputsComplete) {
-                            cookKey = CookCache::ComputeCookKey(keyIn);
-                        }
-                    }
-
-                    // 1. Incremental cache hit check (fast 64B SPRD v2 header check).
-                    if (!cookKey.empty() && cookCache.CanSkip(target, bundle, uuid, cookKey, bundleFs)) {
-                        CookStateEntry entry;
-                        if (cookCache.GetEntry(target, bundle, uuid, entry)) {
-                            for (const auto &pid : entry.productUuids) {
-                                activeProductsByBundle[bundle].insert(pid);
-                            }
-                        }
-                        computedCookKeys[target][uuid] = cookKey;
-                        ++skippedCount;
-                        continue;
-                    }
-
-                    // 2. Cross-target portable object reuse (!IsPlatformDependent).
-                    if (!cookKey.empty() && !platformDependent) {
-                        std::vector<Uuid> reusedProducts;
-                        if (cookCache.TryReusePortableObjects(cookKey, bundleFs, reusedProducts, src->path.GetStr(), uuid)) {
-                            am->RefreshProductIndex();
-                            cookCache.PutEntry(target, bundle, {uuid, cookKey, reusedProducts});
-                            dirtyStates[{target, bundle}] = true;
-                            for (const auto &pid : reusedProducts) {
-                                activeProductsByBundle[bundle].insert(pid);
-                            }
-                            computedCookKeys[target][uuid] = cookKey;
-                            ++reusedCount;
-                            ++skippedCount;
-                            continue;
-                        }
-                    }
-
-                    toBuild.push_back({src, target, bundle, cookKey, platformDependent, bundleFs});
+        // Build selected-source DAG for ready-queue scheduling (eliminates wave-tail barriers).
+        std::unordered_map<Uuid, uint32_t>          inDegree;
+        std::unordered_map<Uuid, uint32_t>          initialInDegree;
+        std::unordered_map<Uuid, std::vector<Uuid>> dependents;
+        for (const auto &uuid : selectedSources) {
+            inDegree[uuid] = 0;
+        }
+        for (const auto &uuid : selectedSources) {
+            std::unordered_set<Uuid> uniqueDeps;
+            for (const auto &rawDep : graph.Dependencies(uuid)) {
+                Uuid depOwner = rawDep;
+                db->GetOwner(rawDep, depOwner);
+                if (depOwner != uuid && selectedSources.contains(depOwner) && uniqueDeps.insert(depOwner).second) {
+                    ++inDegree[uuid];
+                    dependents[depOwner].push_back(uuid);
                 }
             }
+            initialInDegree[uuid] = inDegree[uuid];
+        }
 
-            if (toBuild.empty()) {
+        std::vector<Uuid> initialReady;
+        for (const auto &[uuid, deg] : inDegree) {
+            if (deg == 0) {
+                initialReady.push_back(uuid);
+            }
+        }
+        std::sort(initialReady.begin(), initialReady.end(), [](const Uuid &a, const Uuid &b) { return a.ToString() < b.ToString(); });
+
+        std::mutex                                                                    schedMutex;
+        std::condition_variable                                                       schedCv;
+        std::deque<Uuid>                                                              readyQueue(initialReady.begin(), initialReady.end());
+        std::unordered_map<Uuid, uint32_t>                                            remainingTargets;
+        std::unordered_map<std::string, std::vector<std::pair<std::string, Uuid>>>    deferredIndexByBundle;
+        std::vector<CookProfileEntry>                                                 profileEntries;
+        size_t                                                                        inFlightJobs     = 0;
+        uint32_t                                                                      cookedCount      = 0;
+        uint32_t                                                                      skippedCount     = 0;
+        uint32_t                                                                      localReusedCount = 0;
+        uint32_t                                                                      sharedReusedCount = 0;
+        uint32_t                                                                      failedCount      = 0;
+        uint32_t                                                                      resolvedJobs     = 0;
+
+        const auto flushDeferredIndices = [&]() {
+            std::unordered_map<std::string, std::vector<std::pair<std::string, Uuid>>> batches;
+            {
+                std::lock_guard<std::mutex> lock(schedMutex);
+                batches.swap(deferredIndexByBundle);
+            }
+            bool anyCommitted = false;
+            for (const auto &[bundle, entries] : batches) {
+                if (entries.empty()) {
+                    continue;
+                }
+                if (const auto bundleFs = am->GetBundleFileSystem(bundle)) {
+                    if (CookCache::CommitIndexBatch(bundleFs, entries)) {
+                        anyCommitted = true;
+                    } else {
+                        LOG_E(TAG, "cook: failed to commit batched product.idx for bundle '%s'", bundle.c_str());
+                        std::lock_guard<std::mutex> lock(schedMutex);
+                        ++failedCount;
+                    }
+                }
+            }
+            if (anyCommitted) {
+                am->RefreshProductIndex();
+            }
+        };
+
+        const auto markSourceDoneLocked = [&](const Uuid &doneId) {
+            if (const auto it = dependents.find(doneId); it != dependents.end()) {
+                for (const auto &dep : it->second) {
+                    auto degIt = inDegree.find(dep);
+                    if (degIt != inDegree.end() && degIt->second > 0) {
+                        --degIt->second;
+                        if (degIt->second == 0) {
+                            readyQueue.push_back(dep);
+                        }
+                    }
+                }
+            }
+            schedCv.notify_one();
+        };
+
+        struct PendingJob {
+            AssetSourcePtr src;
+            std::string    target;
+            std::string    bundle;
+            std::string    cookKey;
+            bool           isPlatformDependent = false;
+            FileSystemPtr  bundleFs;
+        };
+
+        for (;;) {
+            Uuid uuid;
+            {
+                std::unique_lock<std::mutex> lock(schedMutex);
+                schedCv.wait(lock, [&]() { return !readyQueue.empty() || inFlightJobs == 0; });
+                if (readyQueue.empty() && inFlightJobs == 0) {
+                    break;
+                }
+                uuid = readyQueue.front();
+                readyQueue.pop_front();
+            }
+
+            const auto srcIt = allSources.find(uuid);
+            if (srcIt == allSources.end() || !srcIt->second) {
+                std::lock_guard<std::mutex> lock(schedMutex);
+                markSourceDoneLocked(uuid);
                 continue;
             }
 
-            // Execute all independent jobs in this wave concurrently on AssetExecutor::cookPool.
-            std::vector<AssetBuildResult> results(toBuild.size());
-            std::vector<uint8_t>          completed(toBuild.size(), 0);
-            std::mutex                    resultMutex;
-
-            for (size_t i = 0; i < toBuild.size(); ++i) {
-                const auto &job = toBuild[i];
-                builderMgr->BuildRequest(job.src->uuid, job.target, [&, i](const AssetBuildResult &res) {
-                    std::lock_guard<std::mutex> lock(resultMutex);
-                    results[i]   = res;
-                    completed[i] = 1;
-                });
+            // Ensure any batched product.idx entries from upstream DDC hits are visible before cooking a dependent source.
+            if (initialInDegree[uuid] > 0) {
+                flushDeferredIndices();
             }
-            AssetExecutor::Get()->WaitForAll();
 
-            for (size_t i = 0; i < toBuild.size(); ++i) {
-                const auto &job = toBuild[i];
-                if (!completed[i]) {
-                    LOG_E(TAG, "cook: missing build completion for '%s' target '%s'", job.src->path.GetStr().c_str(), job.target.c_str());
-                    ++failedCount;
+            const auto              &src      = srcIt->second;
+            const auto              *builder  = builderMgr->QueryBuilder(src->ext);
+            const auto               cookJson = db->GetCookJson(uuid);
+            const auto               targets  = effectiveCfg.GetTargets(cookJson, activePlatform);
+            std::vector<PendingJob>  toBuild;
+
+            for (const auto &target : targets) {
+                const std::string bundle = effectiveCfg.ResolveBundleForTarget(target);
+                if (!app.BundleFilter().empty() && !app.BundleFilter().contains(bundle)) {
                     continue;
                 }
-                const auto &res = results[i];
-                if (res.retCode != AssetBuildRetCode::SUCCESS && res.retCode != AssetBuildRetCode::SKIPPED) {
-                    LOG_E(TAG, "cook-all: failed '%s' target '%s': %s", job.src->path.GetStr().c_str(), job.target.c_str(), res.error.c_str());
+                {
+                    std::lock_guard<std::mutex> lock(schedMutex);
+                    ++resolvedJobs;
+                    ensureStateLoaded(target, bundle);
+                }
+
+                const auto bundleFs = am->GetBundleFileSystem(bundle);
+                if (!bundleFs) {
+                    LOG_E(TAG, "cook: product bundle '%s' (target '%s') is not registered", bundle.c_str(), target.c_str());
+                    std::lock_guard<std::mutex> lock(schedMutex);
                     ++failedCount;
+                    profileEntries.push_back({uuid.ToString(), src->path.GetStr(), target, bundle, "failed", 0.0});
                     continue;
                 }
 
-                const auto products = CollectProductsForSource(db, job.src->uuid);
-                for (const auto &pid : products) {
-                    activeProductsByBundle[job.bundle].insert(pid);
-                }
-                if (!job.cookKey.empty()) {
-                    cookCache.PutEntry(job.target, job.bundle, {job.src->uuid, job.cookKey, products});
-                    dirtyStates[{job.target, job.bundle}] = true;
-                    computedCookKeys[job.target][job.src->uuid] = job.cookKey;
-                    if (!job.isPlatformDependent) {
-                        cookCache.StorePortableObjects(job.cookKey, products, job.bundleFs);
+                const auto  t0                = std::chrono::steady_clock::now();
+                std::string cookKey;
+                const bool  platformDependent = builder ? builder->IsPlatformDependent() : false;
+                if (builder != nullptr) {
+                    const auto           snapshot = db->CaptureSource(uuid);
+                    std::vector<uint8_t> sourceBytes;
+                    if (snapshot.filesystem && snapshot.source) {
+                        if (const auto f = snapshot.filesystem->OpenFile(snapshot.source->path)) {
+                            f->ReadBin(sourceBytes);
+                        }
+                    }
+                    CookKeyInput keyIn;
+                    keyIn.sourceUuid          = uuid;
+                    keyIn.builderId           = src->ext;
+                    keyIn.builderVersion      = builder->GetVersion();
+                    keyIn.isPlatformDependent = platformDependent;
+                    keyIn.target              = target;
+                    const std::string domain           = std::string(builder->QueryType(src->ext));
+                    const auto        overrideSettings = effectiveCfg.GetEffectiveTargetSettings(cookJson, target, domain);
+                    for (const auto &[k, v] : builderMgr->GetBuilderSettings(src->ext, bundle, overrideSettings)) {
+                        keyIn.effectiveSettings[k] = v;
+                    }
+                    for (const auto &[k, v] : overrideSettings) {
+                        keyIn.effectiveSettings[k] = v;
+                    }
+                    keyIn.sourceBytes        = sourceBytes;
+                    bool extraInputsComplete = true;
+                    if (snapshot.filesystem && snapshot.source) {
+                        std::vector<std::string> extraFiles;
+                        if (builder->CollectAdditionalInputFiles(snapshot.filesystem, snapshot.source->path, extraFiles)) {
+                            for (const auto &ef : extraFiles) {
+                                std::vector<uint8_t> extraBytes;
+                                if (ReadBin(FilePath(ef), extraBytes)) {
+                                    keyIn.extraInputSha256.emplace_back(ef, CookCache::Sha256Hex(extraBytes));
+                                } else {
+                                    extraInputsComplete = false;
+                                    break;
+                                }
+                            }
+                        } else {
+                            extraInputsComplete = false;
+                        }
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(schedMutex);
+                        const auto                 &keyMap = computedCookKeys[target];
+                        for (const auto &depId : src->dependencies) {
+                            Uuid depOwner = depId;
+                            db->GetOwner(depId, depOwner);
+                            const auto kIt = keyMap.find(depOwner);
+                            keyIn.directDepCookKeys.emplace_back(depId, kIt != keyMap.end() ? kIt->second : std::string{});
+                        }
+                    }
+                    if (extraInputsComplete) {
+                        cookKey = CookCache::ComputeCookKey(keyIn);
                     }
                 }
-                ++cookedCount;
+
+                // 1. Incremental cache hit check (fast 64B SPRD v2 header check).
+                if (!cookKey.empty() && cookCache.CanSkip(target, bundle, uuid, cookKey, bundleFs)) {
+                    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                    std::lock_guard<std::mutex> lock(schedMutex);
+                    CookStateEntry              entry;
+                    if (cookCache.GetEntry(target, bundle, uuid, entry)) {
+                        for (const auto &pid : entry.productUuids) {
+                            activeProductsByBundle[bundle].insert(pid);
+                        }
+                    }
+                    computedCookKeys[target][uuid] = cookKey;
+                    ++skippedCount;
+                    profileEntries.push_back({uuid.ToString(), src->path.GetStr(), target, bundle, "skip", ms});
+                    continue;
+                }
+
+                // 2. Tiered DDC reuse (local workspace -> shared DDC; supports both portable and platform-dependent products).
+                if (!cookKey.empty()) {
+                    std::vector<Uuid>                         reusedProducts;
+                    CookCacheHitTier                          hitTier = CookCacheHitTier::NONE;
+                    std::vector<std::pair<std::string, Uuid>> localIndexBatch;
+                    if (cookCache.TryReuseObjects(cookKey, bundleFs, reusedProducts, src->path.GetStr(), uuid, &hitTier, &localIndexBatch)) {
+                        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                        std::lock_guard<std::mutex> lock(schedMutex);
+                        auto                       &bundleBatch = deferredIndexByBundle[bundle];
+                        bundleBatch.insert(bundleBatch.end(), localIndexBatch.begin(), localIndexBatch.end());
+                        cookCache.PutEntry(target, bundle, {uuid, cookKey, reusedProducts});
+                        dirtyStates[{target, bundle}] = true;
+                        for (const auto &pid : reusedProducts) {
+                            activeProductsByBundle[bundle].insert(pid);
+                        }
+                        computedCookKeys[target][uuid] = cookKey;
+                        if (hitTier == CookCacheHitTier::SHARED) {
+                            ++sharedReusedCount;
+                        } else {
+                            ++localReusedCount;
+                        }
+                        ++skippedCount;
+                        profileEntries.push_back({uuid.ToString(), src->path.GetStr(), target, bundle,
+                                                  hitTier == CookCacheHitTier::SHARED ? "shared-ddc" : "local-ddc", ms});
+                        continue;
+                    }
+                }
+
+                toBuild.push_back({src, target, bundle, cookKey, platformDependent, bundleFs});
+            }
+
+            if (toBuild.empty()) {
+                std::lock_guard<std::mutex> lock(schedMutex);
+                markSourceDoneLocked(uuid);
+                continue;
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(schedMutex);
+                remainingTargets[uuid] = static_cast<uint32_t>(toBuild.size());
+                inFlightJobs += toBuild.size();
+            }
+
+            for (auto &job : toBuild) {
+                const auto jobStart = std::chrono::steady_clock::now();
+                builderMgr->BuildRequest(job.src->uuid, job.target, [&, job, uuid, jobStart](const AssetBuildResult &res) {
+                    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - jobStart).count();
+                    const bool   ok = (res.retCode == AssetBuildRetCode::SUCCESS || res.retCode == AssetBuildRetCode::SKIPPED);
+                    std::vector<Uuid> products;
+                    if (ok) {
+                        products = CollectProductsForSource(db, job.src->uuid);
+                        if (!job.cookKey.empty()) {
+                            cookCache.StoreObjects(job.cookKey, products, job.bundleFs);
+                        }
+                    } else {
+                        LOG_E(TAG, "cook-all: failed '%s' target '%s': %s", job.src->path.GetStr().c_str(), job.target.c_str(), res.error.c_str());
+                    }
+
+                    std::lock_guard<std::mutex> lock(schedMutex);
+                    if (ok) {
+                        for (const auto &pid : products) {
+                            activeProductsByBundle[job.bundle].insert(pid);
+                        }
+                        if (!job.cookKey.empty()) {
+                            cookCache.PutEntry(job.target, job.bundle, {job.src->uuid, job.cookKey, products});
+                            dirtyStates[{job.target, job.bundle}]       = true;
+                            computedCookKeys[job.target][job.src->uuid] = job.cookKey;
+                        }
+                        ++cookedCount;
+                        profileEntries.push_back({uuid.ToString(), job.src->path.GetStr(), job.target, job.bundle, "cooked", ms});
+                    } else {
+                        ++failedCount;
+                        profileEntries.push_back({uuid.ToString(), job.src->path.GetStr(), job.target, job.bundle, "failed", ms});
+                    }
+                    --inFlightJobs;
+                    auto remIt = remainingTargets.find(uuid);
+                    if (remIt != remainingTargets.end() && remIt->second > 0) {
+                        --remIt->second;
+                        if (remIt->second == 0) {
+                            markSourceDoneLocked(uuid);
+                        }
+                    } else {
+                        schedCv.notify_one();
+                    }
+                });
             }
         }
+
+        AssetExecutor::Get()->WaitForAll();
+        flushDeferredIndices();
+        const uint32_t reusedCount = localReusedCount + sharedReusedCount;
 
         for (const auto &[tb, dirty] : dirtyStates) {
             if (dirty) {
                 cookCache.SaveState(tb.first, tb.second);
+            }
+        }
+
+        if (app.LocalDdcMaxMb() > 0) {
+            const auto prune = cookCache.PruneLocalCacheLru(app.LocalDdcMaxMb() * 1024ull * 1024ull);
+            if (prune.removedEntries > 0) {
+                LOG_I(TAG, "ddc-lru: evicted %u entries (%.2f MiB reclaimed, %.2f MiB remaining)", prune.removedEntries,
+                      static_cast<double>(prune.reclaimedBytes) / (1024.0 * 1024.0),
+                      static_cast<double>(prune.remainingBytes) / (1024.0 * 1024.0));
+            }
+        }
+
+        if (!app.CookProfileOutput().empty()) {
+            const double totalWallMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - batchStartTime).count();
+            std::sort(profileEntries.begin(), profileEntries.end(),
+                      [](const CookProfileEntry &a, const CookProfileEntry &b) { return a.durationMs > b.durationMs; });
+            rapidjson::StringBuffer                    sb;
+            rapidjson::Writer<rapidjson::StringBuffer> w(sb);
+            w.StartObject();
+            w.Key("platform");
+            w.String(activePlatform.c_str(), static_cast<rapidjson::SizeType>(activePlatform.size()));
+            w.Key("totalWallMs");
+            w.Double(totalWallMs);
+            w.Key("counts");
+            w.StartObject();
+            w.Key("cooked");
+            w.Uint(cookedCount);
+            w.Key("skipped");
+            w.Uint(skippedCount);
+            w.Key("localDdcHit");
+            w.Uint(localReusedCount);
+            w.Key("sharedDdcHit");
+            w.Uint(sharedReusedCount);
+            w.Key("failed");
+            w.Uint(failedCount);
+            w.EndObject();
+            w.Key("entries");
+            w.StartArray();
+            for (const auto &e : profileEntries) {
+                w.StartObject();
+                w.Key("uuid");
+                w.String(e.uuid.c_str(), static_cast<rapidjson::SizeType>(e.uuid.size()));
+                w.Key("path");
+                w.String(e.path.c_str(), static_cast<rapidjson::SizeType>(e.path.size()));
+                w.Key("target");
+                w.String(e.target.c_str(), static_cast<rapidjson::SizeType>(e.target.size()));
+                w.Key("bundle");
+                w.String(e.bundle.c_str(), static_cast<rapidjson::SizeType>(e.bundle.size()));
+                w.Key("outcome");
+                w.String(e.outcome.c_str(), static_cast<rapidjson::SizeType>(e.outcome.size()));
+                w.Key("durationMs");
+                w.Double(e.durationMs);
+                w.EndObject();
+            }
+            w.EndArray();
+            w.EndObject();
+
+            const std::filesystem::path profilePath(app.CookProfileOutput());
+            std::error_code             profEc;
+            const auto parent = profilePath.parent_path().empty() ? std::filesystem::current_path(profEc) : profilePath.parent_path();
+            if (!profEc && !profilePath.parent_path().empty()) {
+                std::filesystem::create_directories(parent, profEc);
+            }
+            if (!profEc && !profilePath.filename().empty()) {
+                FileSystemPtr profileFs = new NativeFileSystem(FilePath(parent));
+                if (const auto written = SaveAtomic(profileFs, FilePath(profilePath.filename()), std::string(sb.GetString(), sb.GetSize()));
+                    !written) {
+                    LOG_W(TAG, "cook-profile: failed to write '%s': %s", app.CookProfileOutput().c_str(), written.status.message.c_str());
+                }
             }
         }
 
@@ -607,7 +895,7 @@ namespace {
 
         uint32_t reclaimedFiles = 0;
         uint32_t reclaimedIdx   = 0;
-        if (!isSubset && failedCount == 0) {
+        if (!hasSubsetFilter && failedCount == 0) {
             for (const auto &[bundle, activeIds] : activeProductsByBundle) {
                 if (const auto bundleFs = am->GetBundleFileSystem(bundle)) {
                     const auto gc = CookCache::ReclaimOrphanProducts(bundleFs, activeIds);
@@ -615,6 +903,106 @@ namespace {
                     reclaimedIdx += gc.removedIndexEntries;
                     if (gc.removedIndexEntries > 0) {
                         am->RefreshProductIndex();
+                    }
+                }
+            }
+        }
+
+        if (!app.StatisticsOutput().empty() && failedCount == 0) {
+            rapidjson::Document statistics(rapidjson::kArrayType);
+            for (const auto &uuid : selectedSources) {
+                const auto srcIt = allSources.find(uuid);
+                if (srcIt == allSources.end() || !srcIt->second)
+                    continue;
+                const auto &src      = srcIt->second;
+                const auto *builder  = builderMgr->QueryBuilder(src->ext);
+                const auto  cookJson = db->GetCookJson(uuid);
+                for (const auto &target : effectiveCfg.GetTargets(cookJson, activePlatform)) {
+                    AssetBuildRequest captured;
+                    if (const auto status = builderMgr->PrepareRequest(uuid, target, captured); !status) {
+                        LOG_E(TAG, "statistics: preparation failed: %s", status.Describe().c_str());
+                        ++failedCount;
+                        continue;
+                    }
+                    std::string report;
+                    const auto  status = builder ? builder->InspectProductStatistics(captured, report) : ProductStatus{ProductError::Unsupported, {}};
+                    if (status.error == ProductError::Unsupported)
+                        continue;
+                    if (!status) {
+                        LOG_E(TAG, "statistics: %s", status.Describe().c_str());
+                        ++failedCount;
+                        continue;
+                    }
+                    rapidjson::Document value;
+                    value.Parse(report.data(), report.size());
+                    if (value.HasParseError() || !value.IsObject()) {
+                        LOG_E(TAG, "statistics: invalid producer report");
+                        ++failedCount;
+                        continue;
+                    }
+                    auto            &allocator = value.GetAllocator();
+                    rapidjson::Value configurations(rapidjson::kArrayType);
+                    bool             valid = true;
+                    for (const auto &relative : builder->ConfigurationFiles()) {
+                        const auto           filePath = FilePath("configs") / relative;
+                        const bool           project  = builderMgr->GetWorkSpaceFs()->FileExist(filePath);
+                        const auto           root     = project ? builderMgr->GetWorkSpaceFs() : builderMgr->GetEngineFs();
+                        const auto           file     = root ? root->OpenFile(filePath) : FilePtr{};
+                        std::vector<uint8_t> bytes;
+                        if (!file || !file->ReadBin(bytes)) {
+                            valid = false;
+                            break;
+                        }
+                        const auto  digest = Sha256(bytes);
+                        std::string hash;
+                        for (const auto byte : digest) {
+                            hash += "0123456789abcdef"[byte >> 4];
+                            hash += "0123456789abcdef"[byte & 15];
+                        }
+                        rapidjson::Value configuration(rapidjson::kObjectType);
+                        const auto       path = (project ? std::string{} : std::string("@engine/")) + filePath.GetStr();
+                        configuration.AddMember("path", rapidjson::Value(path.c_str(), allocator), allocator);
+                        configuration.AddMember("sha256", rapidjson::Value(hash.c_str(), allocator), allocator);
+                        configurations.PushBack(configuration, allocator);
+                    }
+                    if (!valid) {
+                        LOG_E(TAG, "statistics: configuration snapshot failed");
+                        ++failedCount;
+                        continue;
+                    }
+                    std::unique_ptr<AssetPublicationScope> statisticsScope;
+                    if (const auto pubStatus = captured.publication->Acquire(statisticsScope); !pubStatus) {
+                        LOG_E(TAG, "statistics: %s", pubStatus.Describe().c_str());
+                        ++failedCount;
+                        continue;
+                    }
+                    value.AddMember("configurationFiles", configurations, allocator);
+                    rapidjson::Value copied;
+                    copied.CopyFrom(value, statistics.GetAllocator());
+                    statistics.PushBack(copied, statistics.GetAllocator());
+                }
+            }
+            if (statistics.Empty()) {
+                LOG_E(TAG, "statistics: no supported mesh products matched the request");
+                ++failedCount;
+            } else if (failedCount == 0) {
+                rapidjson::StringBuffer                    buffer;
+                rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+                statistics.Accept(writer);
+                const std::filesystem::path path(app.StatisticsOutput());
+                std::error_code             error;
+                const auto                  parent = path.parent_path().empty() ? std::filesystem::current_path(error) : path.parent_path();
+                if (!error && !path.parent_path().empty())
+                    std::filesystem::create_directories(parent, error);
+                if (error || path.filename().empty()) {
+                    LOG_E(TAG, "statistics: invalid output path");
+                    ++failedCount;
+                } else {
+                    FileSystemPtr outputFs = new NativeFileSystem(FilePath(parent));
+                    const auto    written  = SaveAtomic(outputFs, FilePath(path.filename()), std::string(buffer.GetString(), buffer.GetSize()));
+                    if (!written) {
+                        LOG_E(TAG, "statistics: output write failed: %s", written.status.message.c_str());
+                        ++failedCount;
                     }
                 }
             }
@@ -683,6 +1071,20 @@ int main(int argc, char **argv)
     }
 
     Logger::SetOutputStream(stderr);
+    if (argc >= 2 && (std::string_view(argv[1]) == "--publish-source-group" || std::string_view(argv[1]) == "--recover-source-group")) {
+        if (argc != 3) {
+            LOG_E(TAG, "Source group operation requires exactly one path");
+            return 1;
+        }
+        const auto result = std::string_view(argv[1]) == "--publish-source-group"
+                                ? PublishSourceGroupRequest(FilePath(argv[2]))
+                                : RecoverSourceGroup(FileSystemPtr(new NativeFileSystem(FilePath(argv[2]))));
+        if (!result)
+            LOG_E(TAG, "%s", result.Describe().c_str());
+        else
+            LOG_I(TAG, "Source group operation completed");
+        return result ? 0 : 1;
+    }
 
     Platform *platform = Platform::Get();
     if (!platform->Init({})) {
@@ -710,8 +1112,11 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    if (const auto error = AssetDataBase::Get()->Load(); !error.Succeeded()) {
-        LOG_E(TAG, "asset scan failed at '%s': %s", error.errors.front().path.GetStr().c_str(), error.errors.front().code.message().c_str());
+    if (const auto error = AssetDataBase::Get()->Load(); !error.Complete()) {
+        if (!error.errors.empty())
+            LOG_E(TAG, "asset scan failed at '%s': %s", error.errors.front().path.GetStr().c_str(), error.errors.front().code.message().c_str());
+        else
+            LOG_E(TAG, "asset scan skipped %zu blocked directories; resolve pending publication before cook", error.blockedDirs.size());
         return 1;
     }
 

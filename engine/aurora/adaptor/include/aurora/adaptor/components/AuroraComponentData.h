@@ -6,10 +6,13 @@
 
 #include <aurora/pipeline/SceneBloom.h>
 #include <aurora/pipeline/SceneGi.h>
+#include <aurora/pipeline/ScenePostProcess.h>
 #include <aurora/pipeline/SceneTsaa.h>
 #include <aurora/renderer/RendererTypes.h>
+#include <core/math/Matrix4.h>
 #include <core/math/Vector3.h>
 #include <core/util/Uuid.h>
+#include <vector>
 
 namespace sky::aurora {
 
@@ -19,6 +22,17 @@ namespace sky::aurora {
         Uuid material;
         bool castShadow    = false;
         bool receiveShadow = false;
+    };
+
+    struct InstancedStaticMeshComponentData {
+        Uuid                 mesh;
+        // Empty uses the mesh material table; an override affects slot zero only.
+        Uuid                 material;
+        std::vector<Matrix4> transforms;
+        bool                 castShadow      = false;
+        bool                 receiveShadow   = false;
+        float                minDrawDistance = 0.f;
+        float                maxDrawDistance = 0.f;
     };
 
     enum class SkeletalPoseMode : uint8_t { ReferencePose, SameActorAnimation, FollowActorPose, END };
@@ -49,10 +63,19 @@ namespace sky::aurora {
     };
 
     struct DirectLightData {
-        Vector3         color      = {1.f, 1.f, 1.f};
-        float           intensity  = 1.f;
-        bool            castShadow = true;
-        RenderLightUnit unit       = RenderLightUnit::LEGACY_RELATIVE;
+        Vector3         color                    = {1.f, 1.f, 1.f};
+        float           intensity                = 1.f;
+        bool            castShadow               = true;
+        RenderLightUnit unit                     = RenderLightUnit::LEGACY_RELATIVE;
+        float           shadowDistance           = 600.f;
+        uint32_t        shadowCascadeCount       = 4;
+        uint32_t        shadowResolution         = 2048;
+        float           shadowSplitLambda        = 0.75f;
+        float           shadowTransitionFraction = 0.10f;
+        float           shadowFadeFraction       = 0.15f;
+        float           shadowDepthBias          = 0.5f;
+        float           shadowSlopeBias          = 1.5f;
+        float           shadowNormalBias         = 1.5f;
     };
 
     struct PointLightData {
@@ -81,9 +104,10 @@ namespace sky::aurora {
         bool               atmosphereMultipleScattering = true;
         bool               cloudMultipleScattering      = true;
         Vector3            groundAlbedo{};
-        SceneGiSettings    gi;
-        SceneTsaaSettings  tsaa;
-        SceneBloomSettings bloom;
+        SceneGiSettings          gi;
+        SceneTsaaSettings        tsaa;
+        SceneBloomSettings       bloom;
+        ScenePostProcessSettings postProcess;
     };
 
 } // namespace sky::aurora

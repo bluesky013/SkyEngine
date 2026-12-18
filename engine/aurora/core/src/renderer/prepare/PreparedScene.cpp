@@ -50,7 +50,7 @@ namespace sky::aurora {
 
         void PrepareMeshes(const FrozenPrepareContext &context, SceneId scene, const Bindings &bindings)
         {
-            context.Write<PreparedMesh, RenderTransform, RenderVisibility, RenderMesh, Optional<RenderSkinning>>(scene)
+            context.Write<PreparedMesh, RenderTransform, RenderVisibility, RenderMesh, Optional<RenderSkinning>, Optional<RenderInstances>>(scene)
                 .ForEachInvalidated(
                     [&](RenderEntityId id, const PreparedMesh &object) {
                         const auto &v = object.value;
@@ -58,7 +58,7 @@ namespace sky::aurora {
                                v.selectedMaterial != Select(context, bindings, {scene, id}, ResourceBindingSlot::MATERIAL, v.material);
                     },
                     [&](RenderEntityId id, PreparedMesh::Value &object, const RenderTransform &transform, const RenderVisibility &visibility,
-                        const RenderMesh &mesh, const RenderSkinning *skinning) {
+                        const RenderMesh &mesh, const RenderSkinning *skinning, const RenderInstances *instances) {
                         object.world            = transform.world;
                         object.mesh             = mesh.mesh;
                         object.material         = mesh.material;
@@ -68,10 +68,17 @@ namespace sky::aurora {
                         object.castShadow       = mesh.castShadow;
                         object.receiveShadow    = mesh.receiveShadow;
                         object.temporalReset    = visibility.temporalReset;
+                        object.minDrawDistance  = visibility.minDrawDistance;
+                        object.maxDrawDistance  = visibility.maxDrawDistance;
                         object.skinning         = skinning ? skinning->data : nullptr;
+                        object.instances        = instances ? instances->data : nullptr;
                         object.selectedMesh     = Select(context, bindings, {scene, id}, ResourceBindingSlot::MESH, mesh.mesh);
                         object.selectedMaterial = Select(context, bindings, {scene, id}, ResourceBindingSlot::MATERIAL, mesh.material);
                         object.worldBounds.reset();
+                        if (object.skinning && object.instances) {
+                            context.Fail("Render entity cannot combine skinning and instancing");
+                            return;
+                        }
                         if (object.skinning) {
                             if (mesh.mesh.resource.product != object.skinning->binding.mesh) {
                                 context.Fail("Skinning binding does not match entity mesh product");
@@ -87,6 +94,20 @@ namespace sky::aurora {
                             object.worldBounds = AABB::Transform(object.skinning->bounds, transform.world);
                             if (!Finite(*object.worldBounds)) {
                                 context.Fail("Transformed skinned bounds overflowed");
+                            }
+                        } else if (object.instances) {
+                            if (object.instances->localBounds) {
+                                object.worldBounds = AABB::Transform(*object.instances->localBounds, transform.world);
+                            } else if (object.selectedMesh && object.selectedMesh->metadata.bounds) {
+                                AABB combined{Vector3{std::numeric_limits<float>::max()}, Vector3{-std::numeric_limits<float>::max()}};
+                                for (const auto &instMatrix : object.instances->transforms) {
+                                    const auto b = AABB::Transform(*object.selectedMesh->metadata.bounds, transform.world * instMatrix);
+                                    combined.Merge(b);
+                                }
+                                object.worldBounds = combined;
+                            }
+                            if (object.worldBounds && !Finite(*object.worldBounds)) {
+                                context.Fail("Transformed instanced bounds overflowed");
                             }
                         } else if (object.selectedMesh && object.selectedMesh->metadata.bounds) {
                             object.worldBounds = AABB::Transform(*object.selectedMesh->metadata.bounds, transform.world);
@@ -140,7 +161,8 @@ namespace sky::aurora {
                                const ViewDesc                                       &view,
                                bool                                                  sceneGeometry,
                                const Matrix4                                        &rasterClip,
-                               const std::map<const RenderSkinningData *, uint32_t> &skinning)
+                               const std::map<const RenderSkinningData *, uint32_t> &skinning,
+                               const std::map<const RenderInstanceData *, uint32_t> &instances)
         {
             context.Read<PreparedMesh>(view.scene).ForEach([&](RenderEntityId id, const PreparedMesh &data) {
                 if (!data.valid) {
@@ -159,6 +181,10 @@ namespace sky::aurora {
                 const double y        = double(center.y) - view.cameraPosition.y;
                 const double z        = double(center.z) - view.cameraPosition.z;
                 const double distance = std::sqrt(x * x + y * y + z * z);
+                if (object.minDrawDistance > 0.f && distance < double(object.minDrawDistance))
+                    return;
+                if (object.maxDrawDistance > 0.f && distance >= double(object.maxDrawDistance))
+                    return;
                 const auto  &lods     = object.selectedMesh->metadata.lodDistances;
                 PreparedDrawPacket draw{{view.scene, id},
                                         object.world,
@@ -183,6 +209,14 @@ namespace sky::aurora {
                         return;
                     }
                     draw.skinning = found->second;
+                }
+                if (object.instances) {
+                    const auto found = instances.find(object.instances.get());
+                    if (found == instances.end()) {
+                        context.Fail("Instance snapshot is not owned by the prepared frame");
+                        return;
+                    }
+                    draw.instances = found->second;
                 }
                 if (object.castShadow)
                     Emit(context, SHADOW_CASTER, draw);
@@ -268,6 +302,12 @@ namespace sky::aurora {
                 skinning.emplace((*frame.Skinning())[i].get(), i);
             }
         }
+        std::map<const RenderInstanceData *, uint32_t> instances;
+        if (frame.Instances()) {
+            for (uint32_t i = 0; i < frame.Instances()->size(); ++i) {
+                instances.emplace((*frame.Instances())[i].get(), i);
+            }
+        }
         struct SceneProducers {
             SystemId meshes = 0;
             SystemId lights = 0;
@@ -284,6 +324,7 @@ namespace sky::aurora {
                                 ComponentAccess<RenderVisibility>("scene", owner, AccessMode::READ),
                                 ComponentAccess<RenderMesh>("scene", owner, AccessMode::READ),
                                 ComponentAccess<RenderSkinning>("scene", owner, AccessMode::READ),
+                                ComponentAccess<RenderInstances>("scene", owner, AccessMode::READ),
                                 ComponentAccess<PreparedMesh>("scene", owner, AccessMode::WRITE)};
             program.sceneSystems.push_back({meshId, scene});
             program.work.systems.push_back(std::move(meshSys));
@@ -327,7 +368,8 @@ namespace sky::aurora {
             const bool   geometry  = std::ranges::find(geometryOutputs, view.desc.output) != geometryOutputs.end();
             const size_t viewIndex = program.frame.views.size();
             program.frame.views.push_back({view.id, view.desc, input.sceneRevision, {}});
-            program.frame.views.back().skinning = frame.Skinning();
+            program.frame.views.back().skinning  = frame.Skinning();
+            program.frame.views.back().instances = frame.Instances();
 
             const SystemId meshExtractId = work.size() + 1;
             SystemDesc     meshExtract{meshExtractId, "ExtractViewMeshes"};
@@ -352,13 +394,13 @@ namespace sky::aurora {
             program.viewSystems.push_back({lightExtractId, viewIndex});
             work.push_back({WorkKind::EXTRACT_VIEW_LIGHTS, view.desc.scene, view.desc, clip, geometry, rasterClip});
         }
-        program.work.kernel = [work = std::move(work), bindings = std::move(bindings),
-                               skinning = std::move(skinning)](const FrozenPrepareContext &context) {
+        program.work.kernel = [work = std::move(work), bindings = std::move(bindings), skinning = std::move(skinning),
+                               instances = std::move(instances)](const FrozenPrepareContext &context) {
             const auto &item = work[context.Id() - 1];
             switch (item.kind) {
             case WorkKind::PREPARE_MESHES: PrepareMeshes(context, item.scene, *bindings); break;
             case WorkKind::PREPARE_LIGHTS: PrepareLights(context, item.scene); break;
-            case WorkKind::EXTRACT_VIEW_MESHES: ExtractViewMeshes(context, *item.view, item.sceneGeometry, item.rasterClip, skinning); break;
+            case WorkKind::EXTRACT_VIEW_MESHES: ExtractViewMeshes(context, *item.view, item.sceneGeometry, item.rasterClip, skinning, instances); break;
             case WorkKind::EXTRACT_VIEW_LIGHTS: ExtractViewLights(context, *item.view, item.clip, item.sceneGeometry); break;
             }
         };

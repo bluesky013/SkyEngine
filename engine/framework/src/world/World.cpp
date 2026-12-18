@@ -332,8 +332,8 @@ namespace sky {
     bool World::TryAttachGroup(std::vector<std::unique_ptr<Actor>> &group)
     {
         lastError.clear();
-        if (membershipLocked || group.size() > 128) {
-            lastError = "Attachment group is busy or exceeds 128 actors";
+        if (membershipLocked) {
+            lastError = "Attachment group is busy";
             return false;
         }
         std::unordered_set<Uuid> ids;
@@ -425,7 +425,7 @@ namespace sky {
 
     bool World::DetachGroup(std::span<Actor *const> group)
     {
-        if (group.size() > 128 || !CanDetachGroup(group))
+        if (!CanDetachGroup(group))
             return false;
         std::unordered_set<Uuid> ids;
         for (auto *actor : group)

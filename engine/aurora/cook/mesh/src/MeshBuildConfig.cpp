@@ -7,13 +7,70 @@
 #include <algorithm>
 #include <aurora/adaptor/assets/SceneAssets.h>
 #include <aurora/cook/mesh/MeshProcess.h>
+#include <aurora/cook/mesh/MeshSource.h>
 #include <core/logger/Logger.h>
 #include <framework/asset/AssetDataBase.h>
 #include <rapidjson/document.h>
+#include <set>
 
 static const char *TAG = "AuroraMeshCook";
 
 namespace sky::aurora::cook {
+
+    MeshCookStatus ResolveMeshSourceMaterials(const MeshBuildConfig          &config,
+                                              std::span<const CookMeshSource> sources,
+                                              std::string_view                bindings,
+                                              std::vector<std::vector<Uuid>> &out)
+    {
+        std::map<std::string, Uuid> named;
+        if (!bindings.empty()) {
+            rapidjson::Document document;
+            document.Parse(bindings.data(), bindings.size());
+            if (document.HasParseError() || !document.IsObject() || document.MemberCount() > 8192)
+                return {MeshCookError::InvalidData, "materialBindings must be a bounded JSON object string"};
+            for (const auto &entry : document.GetObject()) {
+                if (!entry.value.IsString() || !entry.name.GetStringLength())
+                    return {MeshCookError::InvalidData, "materialBindings requires nonempty names and UUID strings"};
+                const std::string_view value(entry.value.GetString(), entry.value.GetStringLength());
+                bool                   valid = value.size() == 36;
+                for (size_t i = 0; valid && i < value.size(); ++i) {
+                    const char ch = value[i];
+                    valid         = (i == 8 || i == 13 || i == 18 || i == 23)
+                                        ? ch == '-'
+                                        : (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
+                }
+                if (!valid)
+                    return {MeshCookError::InvalidData, "materialBindings contains an invalid UUID"};
+                const auto id = Uuid::CreateFromString(value);
+                if (!id || !named.emplace(std::string(entry.name.GetString(), entry.name.GetStringLength()), id).second)
+                    return {MeshCookError::InvalidData, "materialBindings contains an empty UUID or duplicate name"};
+            }
+        }
+        std::set<std::string>          used;
+        std::vector<std::vector<Uuid>> candidate;
+        for (const auto &source : sources) {
+            if (source.materialNames.size() > 8192)
+                return {MeshCookError::InvalidData, "Mesh material slots exceed the product limit"};
+            std::vector<Uuid> supplied;
+            if (!bindings.empty()) {
+                for (const auto &name : source.materialNames) {
+                    const auto found = named.find(name);
+                    if (found == named.end())
+                        return {MeshCookError::InvalidData, "materialBindings omits imported material: " + name};
+                    supplied.push_back(found->second);
+                    used.insert(name);
+                }
+            }
+            std::vector<Uuid> slots;
+            if (const auto status = ResolveMeshMaterials(config, static_cast<uint32_t>(source.materialNames.size()), supplied, slots); !status)
+                return status;
+            candidate.push_back(std::move(slots));
+        }
+        if (used.size() != named.size())
+            return {MeshCookError::InvalidData, "materialBindings contains an unused material name"};
+        out = std::move(candidate);
+        return {};
+    }
 
     MeshCookStatus ResolveMeshMaterials(const MeshBuildConfig &config, uint32_t slotCount, std::span<const Uuid> supplied, std::vector<Uuid> &out)
     {
@@ -79,6 +136,26 @@ namespace sky::aurora::cook {
                         return {MeshCookError::InvalidData, std::string("Mesh setting must be boolean: ") + name};
                     *value = setting->value.GetBool();
                 }
+            }
+            if (const auto setting = entry.value.FindMember("lodLevels"); setting != entry.value.MemberEnd()) {
+                if (!setting->value.IsUint() || setting->value.GetUint() < 1 || setting->value.GetUint() > 8)
+                    return {MeshCookError::InvalidData, "Mesh lodLevels must be an integer in [1, 8]"};
+                config.lodLevels = setting->value.GetUint();
+            }
+            if (const auto setting = entry.value.FindMember("lodTargetRatio"); setting != entry.value.MemberEnd()) {
+                if (!setting->value.IsNumber() || setting->value.GetDouble() <= 0.0 || setting->value.GetDouble() >= 1.0)
+                    return {MeshCookError::InvalidData, "Mesh lodTargetRatio must be in (0, 1)"};
+                config.lodTargetRatio = static_cast<float>(setting->value.GetDouble());
+            }
+            if (const auto setting = entry.value.FindMember("lodTargetError"); setting != entry.value.MemberEnd()) {
+                if (!setting->value.IsNumber() || setting->value.GetDouble() <= 0.0 || setting->value.GetDouble() > 1.0)
+                    return {MeshCookError::InvalidData, "Mesh lodTargetError must be in (0, 1]"};
+                config.lodTargetError = static_cast<float>(setting->value.GetDouble());
+            }
+            if (const auto setting = entry.value.FindMember("lodDistanceScale"); setting != entry.value.MemberEnd()) {
+                if (!setting->value.IsNumber() || setting->value.GetDouble() <= 0.0)
+                    return {MeshCookError::InvalidData, "Mesh lodDistanceScale must be positive"};
+                config.lodDistanceScale = static_cast<float>(setting->value.GetDouble());
             }
             candidate.bundles.emplace(entry.name.GetString(), std::move(config));
         }

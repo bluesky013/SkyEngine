@@ -16,6 +16,7 @@ namespace sky::aurora {
 
     uint32_t GetSceneMaterialResourceSet();
     bool     MatchesSceneSkinningPalette(const ShaderReflection &reflection, bool skeletal);
+    bool     MatchesSceneInstanceBuffer(const ShaderReflection &reflection, bool instanced);
     std::variant<RendererError, Vector3> ResolveSceneGiDiffuse(const RenderMaterialData &material);
 
 } // namespace sky::aurora
