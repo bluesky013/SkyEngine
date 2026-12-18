@@ -29,6 +29,7 @@
 #include <editor/core/layout/LayoutPersistence.h>
 #include <editor/core/preferences/ProjectEditorSettings.h>
 #include <editor/core/property/ReflectionDemoTypes.h>
+#include <editor/ui/EditorPanelProvider.h>
 #include <editor/ui/UiTheme.h>
 #include <framework/application/ModuleManager.h>
 
@@ -1294,8 +1295,49 @@ namespace sky::editor {
             // Reflect document edits (-> title/status dirty marker).
             RefreshDocumentInfo();
             auto *displayWorld = playSession.GetWorld() ? playSession.GetWorld().Get() : worldDocument ? worldDocument->GetWorld() : nullptr;
+            std::string worldSourcePath;
+            if (worldDocument) {
+                const std::string &rawPath = worldDocument->GetPath();
+                const auto         wsFs    = AssetDataBase::Get()->GetWorkSpaceFs();
+                const std::string  wsRoot  = wsFs ? wsFs->GetPath().GetStr() : std::string{};
+                if (cachedWorldSourceValid && rawPath == cachedWorldSourceRaw && wsRoot == cachedWorldWorkspaceRoot) {
+                    worldSourcePath = cachedWorldSourcePath;
+                } else {
+                    worldSourcePath = rawPath;
+                    const std::filesystem::path rawFsPath(rawPath);
+                    if (!wsRoot.empty() && !rawPath.empty()) {
+                        std::error_code ec;
+                        const auto      base = std::filesystem::weakly_canonical(std::filesystem::path(wsRoot), ec);
+                        if (!ec) {
+                            const auto target = rawFsPath.is_absolute() ? rawFsPath : (base / rawFsPath);
+                            const auto full   = std::filesystem::weakly_canonical(target, ec);
+                            if (!ec) {
+                                const auto rel = std::filesystem::relative(full, base, ec);
+                                if (!ec) {
+                                    if (!rel.empty() && !rel.is_absolute() && *rel.begin() != "..") {
+                                        worldSourcePath = rel.generic_string();
+                                    }
+                                    cachedWorldSourceRaw     = rawPath;
+                                    cachedWorldWorkspaceRoot = wsRoot;
+                                    cachedWorldSourcePath    = worldSourcePath;
+                                    cachedWorldSourceValid   = true;
+                                }
+                            }
+                        }
+                    } else {
+                        cachedWorldSourceRaw     = rawPath;
+                        cachedWorldWorkspaceRoot = wsRoot;
+                        cachedWorldSourcePath    = worldSourcePath;
+                        cachedWorldSourceValid   = true;
+                    }
+                }
+            } else {
+                InvalidateWorldSourcePathCache();
+            }
             EditorWorldContext::Get()->SetWorld(displayWorld, !hubMode && playSession.GetState() == PlayState::Editing && worldDocument &&
-                                                                  worldDocument->AllowsDirectWorldEditing());
+                                                                  worldDocument->AllowsDirectWorldEditing(),
+                                                std::move(worldSourcePath));
+            EditorPanelProviderRegistry::Get()->TickAll(delta);
             renderer.SetWorld(displayWorld);
             renderer.Tick(delta);
             if (completedStepDone) {
@@ -1325,6 +1367,7 @@ namespace sky::editor {
 
     void SandboxModule::Shutdown()
     {
+        InvalidateWorldSourcePathCache();
         EditorCore::GetCommandService().SetHistoryDispatcher({});
         EditorCore::GetCommandService().SetExecutionDispatcher({});
         CancelSceneActions();
@@ -1349,6 +1392,10 @@ namespace sky::editor {
         if (worldEditor)
             worldEditor->SetStructureDispatcher({});
         EditorWorldContext::Get()->Clear();
+        EditorPanelProviderRegistry::Get()->SetHostObserver({}, {});
+        for (const auto &actionId : externalPanelActions)
+            EditorActionRegistry::Get()->Remove("global", actionId);
+        externalPanelActions.clear();
         StopPlay();
         shell.SetWorldDocument(nullptr);
         BindWorldEditor(nullptr);
@@ -1386,6 +1433,7 @@ namespace sky::editor {
             extensionHost.UnregisterAll();
             logService.Uninstall();
         }
+        shell.SetTextSystem(nullptr);
         if (initialized) {
             renderer.Shutdown();
         }

@@ -90,19 +90,25 @@ namespace sky::editor {
             return 0.0f;
         }
 
+        bool HasAlphaChannel(const PropertyField &field)
+        {
+            int index = -1;
+            return FloatMemberIndex(field.descriptor, "a", index) || FloatMemberIndex(field.descriptor, "w", index);
+        }
+
         void ReadColor(const PropertyField &field, ColorRGBA &out)
         {
             int index = -1;
-            if (FloatMemberIndex(field.descriptor, "r", index)) {
+            if (FloatMemberIndex(field.descriptor, "r", index) || FloatMemberIndex(field.descriptor, "x", index)) {
                 out.r = ReadChannel(field, index);
             }
-            if (FloatMemberIndex(field.descriptor, "g", index)) {
+            if (FloatMemberIndex(field.descriptor, "g", index) || FloatMemberIndex(field.descriptor, "y", index)) {
                 out.g = ReadChannel(field, index);
             }
-            if (FloatMemberIndex(field.descriptor, "b", index)) {
+            if (FloatMemberIndex(field.descriptor, "b", index) || FloatMemberIndex(field.descriptor, "z", index)) {
                 out.b = ReadChannel(field, index);
             }
-            if (FloatMemberIndex(field.descriptor, "a", index)) {
+            if (FloatMemberIndex(field.descriptor, "a", index) || FloatMemberIndex(field.descriptor, "w", index)) {
                 out.a = ReadChannel(field, index);
             }
         }
@@ -114,11 +120,13 @@ namespace sky::editor {
             if (copy.Data() == nullptr || node == nullptr) {
                 return {};
             }
-            const char *names[4]  = {"r", "g", "b", "a"};
-            const float values[4] = {color.r, color.g, color.b, color.a};
+            const char *names[4]     = {"r", "g", "b", "a"};
+            const char *fallbacks[4] = {"x", "y", "z", "w"};
+            const float values[4]    = {color.r, color.g, color.b, color.a};
             for (int c = 0; c < 4; ++c) {
                 int target = -1;
-                if (!FloatMemberIndex(field.descriptor, names[c], target)) {
+                if (!FloatMemberIndex(field.descriptor, names[c], target) &&
+                    (fallbacks[c] == nullptr || !FloatMemberIndex(field.descriptor, fallbacks[c], target))) {
                     continue;
                 }
                 const serialize::TypeMemberNode *member = FloatMemberAt(node, target);
@@ -146,10 +154,10 @@ namespace sky::editor {
         dragValue     = 0.0;
     }
 
-    sky::ui::UIRect ColorReflectedWidget::Segment(const sky::ui::UIRect &control, int index) const
+    sky::ui::UIRect ColorReflectedWidget::Segment(const sky::ui::UIRect &control, int index, int channelCount) const
     {
         const float left = control.left + 30.0f;
-        const float span = std::max(1.0f, (control.right - left) / 4.0f);
+        const float span = std::max(1.0f, (control.right - left) / static_cast<float>(std::max(1, channelCount)));
         return sky::ui::UIRect{left + span * static_cast<float>(index), control.top, left + span * static_cast<float>(index + 1), control.bottom};
     }
 
@@ -176,9 +184,10 @@ namespace sky::editor {
         const sky::ui::UIRect swatch{rect.left, rect.top + 1.0f, rect.left + 26.0f, rect.bottom - 1.0f};
         host.Skin().DrawColorSwatch(context, swatch, PackColor(color));
 
-        static const char *labels[4] = {"R", "G", "B", "A"};
-        for (int i = 0; i < 4; ++i) {
-            const sky::ui::UIRect segment = Segment(rect, i);
+        static const char *labels[4]    = {"R", "G", "B", "A"};
+        const int          channelCount = HasAlphaChannel(field) ? 4 : 3;
+        for (int i = 0; i < channelCount; ++i) {
+            const sky::ui::UIRect segment = Segment(rect, i, channelCount);
             uc::Text(context, labels[i], th.fonts.tiny, sky::ui::UIRect{segment.left, segment.top, segment.left + 12.0f, segment.bottom},
                      th.colors.textMuted, host.Text());
             const bool     active = target == &field && dragComponent == i;
@@ -222,11 +231,13 @@ namespace sky::editor {
             return true;
         }
 
-        for (int i = 0; i < 4; ++i) {
-            const sky::ui::UIRect segment = Segment(rect, i);
+        const int channelCount = HasAlphaChannel(field) ? 4 : 3;
+        for (int i = 0; i < channelCount; ++i) {
+            const sky::ui::UIRect segment = Segment(rect, i, channelCount);
             if (event.x >= segment.left && event.x < segment.right) {
                 dragControl                  = rect;
                 dragComponent                = i;
+                dragChannelCount             = channelCount;
                 const sky::ui::UIRect slider = Slider(segment);
                 dragValue                    = Fraction(event.x, slider.left, slider.right);
                 host.MarkDirty();
@@ -241,7 +252,7 @@ namespace sky::editor {
         if (dragComponent < 0) {
             return false;
         }
-        const sky::ui::UIRect slider = Slider(Segment(dragControl, dragComponent));
+        const sky::ui::UIRect slider = Slider(Segment(dragControl, dragComponent, dragChannelCount));
         dragValue                    = Fraction(event.x, slider.left, slider.right);
         host.MarkDirty();
         return true;

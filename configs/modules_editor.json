@@ -112,6 +112,9 @@
     {
       "name": "SandboxModule",
       "dependencies": [
+        "Content.World",
+        "Audio.World",
+        "Script.World",
         "Aurora.Render",
         "Aurora.ShaderCompiler",
         "Aurora.Render.Editor",
@@ -120,8 +123,14 @@
         "Content.Editor"
       ],
       "optionalDependencies": [
+        "JoltPhysicsModule",
+        "JoltPhysicsRenderModule",
         "RecastNavigation.Editor",
         "Animation.Editor",
+        "SoftBody.World",
+        "SoftBody.Editor",
+        "Particle.Editor",
+        "Weather.Render",
         "SkyUsd.Editor"
       ]
     },

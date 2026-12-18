@@ -7,6 +7,7 @@
 #include <editor/core/extension/DefaultEditorExtension.h>
 #include <editor/core/extension/EditorActionRegistry.h>
 #include <editor/core/extension/EditorExtensionHost.h>
+#include <editor/core/extension/EditorExtensionRegistry.h>
 #include <editor/core/extension/EditorScopeStack.h>
 #include <editor/core/property/PropertyDescriptor.h>
 #include <framework/world/Actor.h>
@@ -251,4 +252,57 @@ TEST(EditorExtensionTest, ConflictingFailedAndInvalidPreparedEditsNeverExecute)
         EXPECT_FALSE(componentResult.error.empty());
         EXPECT_EQ(value, 0);
     }
+}
+
+TEST(EditorExtensionTest, RegistryScopesStagedExtensionsAndTransfersOwnership)
+{
+    struct StubExtension final : EditorExtension {
+        explicit StubExtension(const char *name) : name(name)
+        {
+        }
+        const char *GetName() const override
+        {
+            return name;
+        }
+        void Register() override
+        {
+        }
+        void Unregister() override
+        {
+        }
+        const char *name;
+    };
+
+    auto *registry = EditorExtensionRegistry::Get();
+    registry->TakeAll();
+    EXPECT_FALSE(registry->Add(nullptr));
+
+    {
+        auto handle = registry->Add(std::make_unique<StubExtension>("scoped"));
+        ASSERT_TRUE(handle);
+        handle.Reset();
+        EXPECT_TRUE(registry->TakeAll().empty());
+    }
+
+    {
+        auto handle = registry->Add(std::make_unique<StubExtension>("taken"));
+        ASSERT_TRUE(handle);
+        auto taken = registry->TakeAll();
+        ASSERT_EQ(taken.size(), 1u);
+        EXPECT_STREQ(taken.front()->GetName(), "taken");
+    }
+    EXPECT_TRUE(registry->TakeAll().empty());
+
+    auto movedFrom = registry->Add(std::make_unique<StubExtension>("moved"));
+    ASSERT_TRUE(movedFrom);
+    auto movedTo = std::move(movedFrom);
+    EXPECT_FALSE(movedFrom);
+    movedTo.Reset();
+    EXPECT_TRUE(registry->TakeAll().empty());
+
+    auto stale = registry->Add(std::make_unique<StubExtension>("stale"));
+    ASSERT_TRUE(stale);
+    registry->TakeAll();
+    stale.Reset();
+    EXPECT_TRUE(registry->TakeAll().empty());
 }

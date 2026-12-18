@@ -38,15 +38,16 @@ namespace sky::editor {
         bool OnEscape(ReflectedWidgetHost &host) override;
 
     private:
-        sky::ui::UIRect Segment(const sky::ui::UIRect &control, int index) const;
+        sky::ui::UIRect Segment(const sky::ui::UIRect &control, int index, int channelCount) const;
         sky::ui::UIRect Slider(const sky::ui::UIRect &segment) const;
         float           Fraction(float x, float left, float right) const;
 
         ColorPicker     picker;
         PropertyField  *target = nullptr;
         sky::ui::UIRect dragControl;
-        int             dragComponent = -1;
-        double          dragValue     = 0.0;
+        int             dragComponent    = -1;
+        int             dragChannelCount = 4;
+        double          dragValue        = 0.0;
     };
 
 } // namespace sky::editor

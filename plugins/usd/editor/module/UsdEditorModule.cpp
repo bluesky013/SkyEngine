@@ -16,14 +16,18 @@ namespace sky::usd {
             if (!editor_ext::IsUsdExportReady()) {
                 return false;
             }
-            editor::EditorExtensionRegistry::Get()->Add(editor_ext::CreateUsdEditorExtension());
+            stagedExtension = editor::EditorExtensionRegistry::Get()->Add(editor_ext::CreateUsdEditorExtension());
             return true;
         }
 
         void Shutdown() override
         {
+            stagedExtension.Reset();
             editor_ext::UnregisterUsdEditorActions();
         }
+
+    private:
+        editor::ScopedEditorExtension stagedExtension;
     };
 
 } // namespace sky::usd
