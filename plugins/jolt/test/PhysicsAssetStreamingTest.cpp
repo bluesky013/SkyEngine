@@ -154,10 +154,15 @@ TEST_F(PhysicsAssetStreamingTest, AttachedBodyPreparationReportsReadyAfterLoader
 
 TEST_F(PhysicsAssetStreamingTest, FailedAttachedBodyPreparationDoesNotLaterReportReady)
 {
-    auto  actor = Body(Uuid::Create());
-    auto *body  = actor->GetComponent<PhysicsBodyComponent>();
-    ASSERT_NE(host->TryAttachToWorld(actor), nullptr);
+    auto         actor    = Body(Uuid::Create());
+    auto        *body     = actor->GetComponent<PhysicsBodyComponent>();
+    // Missing-product lookup runs asynchronously and may fail before or after TryAttachToWorld checks it.
+    const Actor *attached = host->TryAttachToWorld(actor);
     AssetExecutor::Get()->WaitForLoads();
+    if (attached == nullptr) {
+        EXPECT_FALSE(body->GetLastStatus());
+        EXPECT_FALSE(host->GetLastError().empty());
+    }
     std::string error;
     EXPECT_EQ(body->PollWorldPreparation(error), ComponentPreparation::Failed);
     EXPECT_FALSE(error.empty());
