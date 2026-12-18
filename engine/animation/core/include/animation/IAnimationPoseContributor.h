@@ -5,6 +5,7 @@
 #include <memory>
 
 namespace sky {
+
     struct AnimationPoseBinding {
         AnimationInstanceHandle instance;
         AnimationAssetVersion   skeleton;
@@ -30,7 +31,19 @@ namespace sky {
     class IAnimationPoseContributor {
     public:
         virtual ~IAnimationPoseContributor() = default;
-        // Main-thread snapshot evaluation; results own their storage and never mutate the base.
+
+        // Ordered execution stage (defaults preserve backward compatibility with SoftBody).
+        virtual PoseContributionStage GetStage() const noexcept
+        {
+            return PoseContributionStage::PhysicsSecondary;
+        }
+        // Threading contract: WorkerThreadSafe contributors may run inside Phase B worker chunks.
+        virtual PoseContributorThreading GetThreading() const noexcept
+        {
+            return PoseContributorThreading::MainThreadOnly;
+        }
+
+        // Snapshot evaluation; results own their storage and never mutate base.
         virtual AnimationPoseContribution Evaluate(const AnimationPoseBase &base) const = 0;
     };
 
@@ -42,10 +55,12 @@ namespace sky {
     class IAnimationPoseContributionRegistry {
     public:
         virtual ~IAnimationPoseContributionRegistry() = default;
-        // One contribution slot per instance; stale bindings and occupied slots fail explicitly.
+
+        // Multi-stage registration per instance (ordered by PoseContributionStage, one contributor per stage slot).
         virtual AnimationStatus RegisterPoseContributor(const AnimationPoseBinding                &binding,
                                                         std::shared_ptr<IAnimationPoseContributor> contributor,
                                                         AnimationPoseContributionToken            &out)           = 0;
         virtual AnimationStatus UnregisterPoseContributor(const AnimationPoseContributionToken &token) = 0;
     };
+
 } // namespace sky

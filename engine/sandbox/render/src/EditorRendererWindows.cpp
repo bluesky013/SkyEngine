@@ -108,6 +108,10 @@ namespace sky::editor {
         init.prepareWorkers                        = prepareWorkersOverride.value_or(defaultPrepare);
         init.encodeWorkers                         = encodeWorkersOverride.value_or(defaultEncode);
         init.transientAliasingMode                 = aliasingModeOverride.value_or(aurora::TransientAliasingMode::HEAP);
+        // Editor scenes routinely exceed 100+ skinned/static drawables across shadow + opaque passes.
+        init.resourceDescriptors                   = resourceDescriptorsOverride.value_or(8192u);
+        init.samplerDescriptors                    = samplerDescriptorsOverride.value_or(512u);
+        init.descriptorSets                        = descriptorSetsOverride.value_or(2048u);
         init.backend                               = api;
         init.vulkan                                = vulkan;
 #if SKY_ENABLE_GPU_VALIDATION

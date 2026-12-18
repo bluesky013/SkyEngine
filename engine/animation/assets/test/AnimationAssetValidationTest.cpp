@@ -1,15 +1,17 @@
-#include <content/adaptor/ContentReflection.h>
-#include <content/adaptor/assets/AnimationAsset.h>
+#include <animation/assets/AnimationAsset.h>
+#include <animation/assets/GraphAsset.h>
 
 #include <core/archive/MemoryStreamArchive.h>
-#include <framework/serialization/SerializationContext.h>
 #include <gtest/gtest.h>
 
-#include <limits>
+#include <cstdint>
+#include <vector>
 
 using namespace sky;
+using namespace sky::animation;
 
 namespace {
+
     class MemoryClipAsset : public Asset<AnimationClip> {
     public:
         void Bind(std::vector<uint8_t> value)
@@ -21,104 +23,60 @@ namespace {
         }
     };
 
-    AnimNodeChannelData ConstantChannel()
+    AnimBoneTrack ConstantTrack()
     {
-        AnimNodeChannelData channel;
-        channel.name           = "root";
-        channel.position.times = {0, 10, 60};
-        channel.position.keys  = {Vector3(2.f), Vector3(2.f), Vector3(2.f)};
-        return channel;
+        AnimBoneTrack track;
+        track.boneName        = Name("root");
+        track.position.times  = {0, 10, 60};
+        track.position.values = {Vector3(2.f), Vector3(2.f), Vector3(2.f)};
+        return track;
     }
 
-    std::vector<uint8_t> Source(uint32_t version, uint32_t frames, const AnimNodeChannelData &channel)
-    {
-        OMemoryArchive      bytes;
-        BinaryOutputArchive ar(bytes);
-        ar.SaveValue(version);
-        ar.SaveValue(std::string("constant"));
-        ar.SaveValue(30.f);
-        ar.SaveValue(Uuid{});
-        if (version >= 3) {
-            ar.SaveValue(frames);
-        }
-        ar.SaveValue(1U);
-        ar.SaveValue(channel.name);
-        const auto write = [&ar](const auto &values) {
-            const auto size = values.size() * sizeof(typename std::decay_t<decltype(values)>::value_type);
-            ar.SaveValue(static_cast<uint32_t>(size));
-            if (size != 0) {
-                ar.SaveValue(reinterpret_cast<const char *>(values.data()), size);
-            }
-        };
-        write(channel.position.times);
-        write(channel.position.keys);
-        write(channel.scale.times);
-        write(channel.scale.keys);
-        write(channel.rotation.times);
-        write(channel.rotation.keys);
-        return {bytes.Data(), bytes.Data() + bytes.Size()};
-    }
 } // namespace
 
-TEST(AnimationAssetValidation, LegacyAndExplicitSourceDurationSurviveProductRoundTrip)
+TEST(AnimationAssetValidation, AnimJsonAndV4ProductRoundTripPreserveExplicitFrameCount)
 {
-    for (const uint32_t version : {2U, 3U}) {
-        const auto             bytes = Source(version, 90, ConstantChannel());
-        IMemoryArchive         stream(bytes.data(), bytes.size());
-        BinaryInputArchive     reader(stream);
-        AnimationClipAssetData data;
-        ASSERT_TRUE(data.LoadSource(reader));
-        const uint32_t frames = version == 2 ? 61 : 90;
-        EXPECT_EQ(data.sourceFrameCount, frames);
-        for (auto &channel : data.nodeChannels) {
-            channel.Compress();
-        }
-        auto bulk = data.BuildBulk();
-        EXPECT_EQ(data.channels[0].positionTimes.size, sizeof(AnimTimeKey));
-        OMemoryArchive      header;
-        BinaryOutputArchive writer(header);
-        data.Save(writer);
-        IMemoryArchive     headerInput(header.Data(), header.Size());
-        BinaryInputArchive headerReader(headerInput);
-        auto               asset = std::make_shared<MemoryClipAsset>();
-        asset->Data().Load(headerReader);
-        ASSERT_TRUE(asset->Data().validation);
-        asset->Bind(std::move(bulk));
-        AnimationStatus status;
-        const auto      clip = CreateAnimationClipFromAsset(asset, &status);
-        ASSERT_TRUE(status) << status.message;
-        ASSERT_NE(clip, nullptr);
-        EXPECT_EQ(clip->GetFrameCount(), frames);
-        EXPECT_FLOAT_EQ(clip->GetDuration(), static_cast<float>(frames) / 30.f);
-    }
-}
+    AnimationClip srcClip(Name("constant"));
+    srcClip.SetFrameRate(30.f);
+    srcClip.SetSourceFrameCount(90u);
+    ASSERT_TRUE(srcClip.AddTrack(ConstantTrack()));
 
-TEST(AnimationAssetValidation, RejectsInvalidSourceAndTruncatedArrays)
-{
-    auto                   channel  = ConstantChannel();
-    const auto             tooShort = Source(3, 20, channel);
-    IMemoryArchive         stream(tooShort.data(), tooShort.size());
-    BinaryInputArchive     reader(stream);
+    std::string animJson;
+    ASSERT_TRUE(WriteAnimJsonSource(srcClip, Uuid{}, AnimAclBuildHint{}, animJson));
+
+    AnimationClip    parsed;
+    Uuid             skelId;
+    AnimAclBuildHint hint;
+    ASSERT_TRUE(ParseAnimJsonSource(animJson, parsed, skelId, hint));
+    EXPECT_EQ(parsed.GetFrameCount(), 90u);
+    parsed.CompressAllPlateaus();
+
     AnimationClipAssetData data;
-    EXPECT_FALSE(data.LoadSource(reader));
-    EXPECT_EQ(data.validation.error, AnimationError::InvalidDuration);
+    ASSERT_TRUE(data.PopulateFromClip(parsed, skelId, hint));
+    std::vector<uint8_t> bulk;
+    ASSERT_TRUE(data.BuildBulk(bulk));
+    EXPECT_EQ(data.channels[0].posTimes.size, sizeof(AnimTimeKey));
 
-    channel.position.times[1]    = 0;
-    const auto         duplicate = Source(2, 0, channel);
-    IMemoryArchive     duplicateStream(duplicate.data(), duplicate.size());
-    BinaryInputArchive duplicateReader(duplicateStream);
-    EXPECT_FALSE(data.LoadSource(duplicateReader));
-    EXPECT_EQ(data.validation.error, AnimationError::InvalidChannel);
+    OMemoryArchive      header;
+    BinaryOutputArchive writer(header);
+    data.Save(writer);
 
-    auto truncated = Source(2, 0, ConstantChannel());
-    truncated.resize(truncated.size() - 1);
-    IMemoryArchive     shortStream(truncated.data(), truncated.size());
-    BinaryInputArchive shortReader(shortStream);
-    EXPECT_FALSE(data.LoadSource(shortReader));
-    EXPECT_EQ(data.validation.error, AnimationError::InvalidAsset);
+    IMemoryArchive     headerInput(header.Data(), header.Size());
+    BinaryInputArchive headerReader(headerInput);
+    auto               asset = std::make_shared<MemoryClipAsset>();
+    asset->Data().Load(headerReader);
+    ASSERT_TRUE(asset->Data().IsLoadValid()) << asset->Data().validation.message;
+    asset->Bind(std::move(bulk));
+
+    AnimationStatus status;
+    const auto      clip = FetchOrCreateAnimationClipByAsset(asset, &status);
+    ASSERT_TRUE(status) << status.message;
+    ASSERT_NE(clip, nullptr);
+    EXPECT_EQ(clip->GetFrameCount(), 90u);
+    EXPECT_FLOAT_EQ(clip->GetDuration(), 90.f / 30.f);
 }
 
-TEST(AnimationAssetValidation, ObsoleteProductFailsHandlerWithRecookDiagnostic)
+TEST(AnimationAssetValidation, ObsoleteProductFailsWithRecookDiagnostic)
 {
     OMemoryArchive      bytes;
     BinaryOutputArchive writer(bytes);
@@ -129,49 +87,72 @@ TEST(AnimationAssetValidation, ObsoleteProductFailsHandlerWithRecookDiagnostic)
     EXPECT_FALSE(handler.Load(stream, asset));
     EXPECT_EQ(asset->Data().validation.error, AnimationError::UnsupportedVersion);
     EXPECT_NE(asset->Data().validation.message.find("recook"), std::string::npos);
+
     AnimationStatus status;
-    EXPECT_EQ(CreateAnimationClipFromAsset(asset, &status), nullptr);
+    EXPECT_EQ(FetchOrCreateAnimationClipByAsset(asset, &status), nullptr);
     EXPECT_EQ(status.error, AnimationError::UnsupportedVersion);
 }
 
-TEST(AnimationAssetValidation, InvalidBulkFailsBeforeCopyOrLargeAllocation)
+TEST(AnimationAssetValidation, InvalidBulkSlicesFailSafely)
 {
     auto  asset = std::make_shared<MemoryClipAsset>();
     auto &data  = asset->Data();
-    data.nodeChannels.push_back(ConstantChannel());
-    data.frameRate = 30.f;
-    ASSERT_TRUE(data.PrepareSource());
-    auto bulk = data.BuildBulk();
+    data.frameRate        = 30.f;
+    data.sourceFrameCount = 61;
+    data.sourceTracks.push_back(ConstantTrack());
+    std::vector<uint8_t> bulk;
+    ASSERT_TRUE(data.BuildBulk(bulk));
     asset->Bind(bulk);
-    data.channels[0].positionKeys.size -= 1;
+
+    data.channels[0].posValues.size -= 1;
     AnimationStatus status;
-    EXPECT_EQ(CreateAnimationClipFromAsset(asset, &status), nullptr);
-    EXPECT_EQ(status.error, AnimationError::InvalidAsset);
-    data.BuildBulk();
-    data.channels[0].positionTimes.offset = UINT64_MAX;
-    EXPECT_EQ(CreateAnimationClipFromAsset(asset, &status), nullptr);
-    data.BuildBulk();
+    EXPECT_EQ(FetchOrCreateAnimationClipByAsset(asset, &status), nullptr);
+    EXPECT_FALSE(status);
+
+    ASSERT_TRUE(data.BuildBulk(bulk));
+    data.channels[0].posTimes.offset = UINT32_MAX;
+    EXPECT_EQ(FetchOrCreateAnimationClipByAsset(asset, &status), nullptr);
+
+    ASSERT_TRUE(data.BuildBulk(bulk));
     bulk.pop_back();
     asset->Bind(bulk);
-    EXPECT_EQ(CreateAnimationClipFromAsset(asset, &status), nullptr);
-    EXPECT_TRUE(asset->ReadBulk(0, UINT32_MAX).empty());
+    EXPECT_EQ(FetchOrCreateAnimationClipByAsset(asset, &status), nullptr);
 }
 
-TEST(AnimationAssetValidation, SourceWriterPreservesExplicitLength)
+TEST(AnimationAssetValidation, GraphSourceStrictEnumAndModifyBoneDefaults)
 {
-    AnimationClipAssetData data;
-    data.name             = "idle";
-    data.frameRate        = 30.f;
-    data.sourceFrameCount = 120;
-    data.nodeChannels.push_back(ConstantChannel());
-    OMemoryArchive      bytes;
-    BinaryOutputArchive writer(bytes);
-    ASSERT_TRUE(data.SaveSource(writer));
-    IMemoryArchive         stream(bytes.Data(), bytes.Size());
-    BinaryInputArchive     reader(stream);
-    AnimationClipAssetData loaded;
-    ASSERT_TRUE(loaded.LoadSource(reader));
-    EXPECT_EQ(loaded.sourceFrameCount, 120U);
-    ASSERT_EQ(loaded.nodeChannels.size(), 1U);
-    EXPECT_EQ(loaded.nodeChannels[0].position.times, data.nodeChannels[0].position.times);
+    // Unknown blendMode string must be rejected instead of silently defaulting.
+    const std::string badBlendJson = R"json({
+        "version": 3,
+        "nodes": [
+            {"id": "11111111-1111-4111-8111-111111111111", "kind": "Blend2", "blendMode": "InvalidMode"}
+        ]
+    })json";
+    GraphSource parsed;
+    EXPECT_FALSE(ParseGraphSource(badBlendJson, parsed));
+
+    // ModifyBone without explicit modifyScale defaults scale to (1,1,1), not (0,0,0).
+    const std::string modifyBoneJson = R"json({
+        "version": 3,
+        "nodes": [
+            {"id": "22222222-2222-4222-8222-222222222222", "kind": "ModifyBone", "boneName": "Head"}
+        ]
+    })json";
+    GraphSource modifyParsed;
+    const auto  st = ParseGraphSource(modifyBoneJson, modifyParsed);
+    ASSERT_TRUE(st) << (st.diagnostics.empty() ? "" : st.diagnostics.front().message);
+    ASSERT_EQ(modifyParsed.definition.nodes.size(), 1u);
+    EXPECT_FLOAT_EQ(modifyParsed.definition.nodes[0].modifyDelta.scale.x, 1.f);
+    EXPECT_FLOAT_EQ(modifyParsed.definition.nodes[0].modifyDelta.scale.y, 1.f);
+    EXPECT_FLOAT_EQ(modifyParsed.definition.nodes[0].modifyDelta.scale.z, 1.f);
+
+    // Zero-length modifyRotation quaternion must be rejected.
+    const std::string badQuatJson = R"json({
+        "version": 3,
+        "nodes": [
+            {"id": "33333333-3333-4333-8333-333333333333", "kind": "ModifyBone", "boneName": "Head", "modifyRotation": [0, 0, 0, 0]}
+        ]
+    })json";
+    GraphSource badQuatParsed;
+    EXPECT_FALSE(ParseGraphSource(badQuatJson, badQuatParsed));
 }

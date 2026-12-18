@@ -5,5 +5,7 @@ namespace sky {
 }
 
 namespace sky::animation {
+
     void RegisterSkeletonAssetTypes(SerializationContext *context);
-}
+
+} // namespace sky::animation

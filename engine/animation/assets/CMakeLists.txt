@@ -4,6 +4,7 @@ sky_add_library(TARGET Animation.Assets.Static STATIC
     PUBLIC_INC include
     LINK_LIBS Animation Framework
 )
+set_target_properties(Animation.Assets.Static PROPERTIES POSITION_INDEPENDENT_CODE ON)
 sky_add_module(TARGET Animation.GraphAssets
     SOURCES module/GraphAssetsModule.cpp
     LINK_LIBS Animation.Assets.Static

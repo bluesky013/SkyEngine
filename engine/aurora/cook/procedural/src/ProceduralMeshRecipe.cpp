@@ -671,6 +671,14 @@ namespace {
             }
 
             ProceduralMeshPart part;
+            if (node.HasMember("id") && node["id"].IsString()) {
+                part.name = node["id"].GetString();
+            }
+            if (node.HasMember("boneTag") && node["boneTag"].IsString()) {
+                part.boneTag = node["boneTag"].GetString();
+            } else if (node.HasMember("bone") && node["bone"].IsString()) {
+                part.boneTag = node["bone"].GetString();
+            }
             part.streams       = std::move(sp.streams);
             part.materialIndex = sp.materialSlot;
             part.transform     = Matrix4::Identity();
@@ -892,6 +900,14 @@ namespace {
         }
 
         ProceduralMeshPart part;
+        if (node.HasMember("id") && node["id"].IsString()) {
+            part.name = node["id"].GetString();
+        }
+        if (node.HasMember("boneTag") && node["boneTag"].IsString()) {
+            part.boneTag = node["boneTag"].GetString();
+        } else if (node.HasMember("bone") && node["bone"].IsString()) {
+            part.boneTag = node["bone"].GetString();
+        }
         part.streams       = std::move(streams);
         part.materialIndex = matSlot;
         part.transform     = Matrix4::Identity();

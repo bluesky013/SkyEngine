@@ -5,15 +5,17 @@
 #include <framework/serialization/SerializationContext.h>
 
 namespace sky::animation {
+
     class GraphAssetsModule final : public IModule {
     public:
         void RegisterMeta() override
         {
-            ContentReflection(SerializationContext::Get());
+            RegisterClipAssetTypes(SerializationContext::Get());
             RegisterGraphAssets(SerializationContext::Get());
             RegisterSkeletonAssetTypes(SerializationContext::Get());
         }
     };
+
 } // namespace sky::animation
 
 REGISTER_MODULE_TAGGED(sky::animation::GraphAssetsModule)

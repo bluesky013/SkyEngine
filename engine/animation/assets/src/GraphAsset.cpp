@@ -1,117 +1,142 @@
-#include <animation/assets/AnimationComponentData.h>
 #include <animation/assets/GraphAsset.h>
 
+#include <animation/assets/AnimationComponentData.h>
 #include <framework/asset/AssetManager.h>
+#include <framework/serialization/BinaryArchive.h>
 #include <framework/serialization/SerializationContext.h>
 
 namespace sky::animation {
+
     namespace {
-        constexpr uint32_t MAGIC     = 0x32524741;
-        constexpr uint32_t MAX_BYTES = 8u * 1024u * 1024u;
-        GraphValidation    Invalid(const char *text)
-        {
-            return {{{{}, "", text}}};
-        }
+        constexpr uint32_t kGraphProductMagic = 0x33524741u; // "AGR3"
+        constexpr uint32_t kMaxGraphJsonBytes = 8u * 1024u * 1024u;
+
         class GraphHandler final : public AssetHandler<GraphAsset> {
         public:
-            bool SaveChecked(OStreamArchive &archive, const AssetPtr &base) override
+            bool SaveChecked(OStreamArchive &archive, const std::shared_ptr<AssetBase> &assetBase) override
             {
-                if (!base || base->GetType() != Name("AnimationGraph")) {
+                if (!assetBase || assetBase->GetType() != Name(AssetTraits<GraphAsset>::ASSET_TYPE.data())) {
                     return false;
                 }
-                const auto  asset = std::static_pointer_cast<Asset<GraphAsset>>(base);
-                CookedGraph checked;
-                if (!CompileGraphDefinition(asset->Data().graph.definition, checked) ||
-                    checked.topologicalNodes != asset->Data().graph.topologicalNodes || checked.dependencies != asset->Data().graph.dependencies) {
+                const auto  typed = std::static_pointer_cast<Asset<GraphAsset>>(assetBase);
+                CookedGraph verified;
+                const auto  val = CompileGraphDefinition(typed->Data().graph.definition, verified);
+                if (!val) {
                     return false;
                 }
-                return AssetHandler<GraphAsset>::SaveChecked(archive, base);
+                if (verified.topologicalNodes != typed->Data().graph.topologicalNodes ||
+                    verified.dependencies != typed->Data().graph.dependencies) {
+                    return false;
+                }
+                return AssetHandler<GraphAsset>::SaveChecked(archive, assetBase);
             }
         };
     } // namespace
+
+    void GraphAssetData::Save(BinaryOutputArchive &archive) const
+    {
+        GraphSource src;
+        src.definition = graph.definition;
+        std::string json;
+        if (!WriteGraphSource(src, json, false)) {
+            json.clear();
+        }
+
+        archive.SaveValue(kGraphProductMagic);
+        archive.SaveValue(GRAPH_VERSION);
+        archive.SaveValue(static_cast<uint32_t>(json.size()));
+        if (!json.empty()) {
+            archive.SaveValue(json.data(), static_cast<uint32_t>(json.size()));
+        }
+        archive.SaveValue(static_cast<uint32_t>(graph.topologicalNodes.size()));
+        for (const uint32_t idx : graph.topologicalNodes) {
+            archive.SaveValue(idx);
+        }
+        archive.SaveValue(static_cast<uint32_t>(graph.dependencies.size()));
+        for (const auto &dep : graph.dependencies) {
+            archive.SaveValue(dep.ToString());
+        }
+    }
+
     void GraphAssetData::Load(BinaryInputArchive &archive)
     {
-        graph          = {};
-        validation     = Invalid("Truncated or corrupt Graph product");
-        uint32_t magic = 0, version = 0, size = 0;
+        clear();
+        uint32_t magic = 0;
+        uint32_t ver   = 0;
         archive.LoadValue(magic);
-        archive.LoadValue(version);
-        archive.LoadValue(size);
-        if (magic != MAGIC || version != GRAPH_VERSION) {
-            validation = Invalid("Legacy or unsupported Graph product; recook the source");
+        archive.LoadValue(ver);
+        if (!archive.IsValid() || magic != kGraphProductMagic || ver != GRAPH_VERSION) {
+            validation.diagnostics.push_back(
+                {AnimationError::UnsupportedVersion, "unsupported AnimationGraph product version; recook source"});
             return;
         }
-        if (!archive.IsValid() || !size || size > MAX_BYTES) {
+        uint32_t jsonSize = 0;
+        archive.LoadValue(jsonSize);
+        if (!archive.IsValid() || jsonSize == 0 || jsonSize > kMaxGraphJsonBytes) {
+            validation.diagnostics.push_back({AnimationError::InvalidAsset, "invalid graph JSON payload size"});
             return;
         }
-        std::string text(size, '\0');
-        archive.LoadValue(text.data(), size);
+        std::string json(jsonSize, '\0');
+        archive.LoadValue(json.data(), jsonSize);
+
+        uint32_t topoCount = 0;
+        archive.LoadValue(topoCount);
+        if (!archive.IsValid() || topoCount > 4096u) {
+            validation.diagnostics.push_back({AnimationError::InvalidAsset, "invalid graph topological node count"});
+            return;
+        }
+        std::vector<uint32_t> savedTopo(topoCount);
+        for (uint32_t &idx : savedTopo) {
+            archive.LoadValue(idx);
+        }
+
+        uint32_t depCount = 0;
+        archive.LoadValue(depCount);
+        if (!archive.IsValid() || depCount > 4096u) {
+            validation.diagnostics.push_back({AnimationError::InvalidAsset, "invalid graph dependency count"});
+            return;
+        }
+        std::vector<Uuid> savedDeps(depCount);
+        for (auto &dep : savedDeps) {
+            uint32_t len = 0;
+            archive.LoadValue(len);
+            if (!archive.IsValid() || len == 0 || len > 64u) {
+                validation.diagnostics.push_back({AnimationError::InvalidAsset, "invalid graph dependency UUID"});
+                return;
+            }
+            std::string str(len, '\0');
+            archive.LoadValue(str.data(), len);
+            dep = Uuid::CreateFromString(str);
+        }
         if (!archive.IsValid()) {
+            validation.diagnostics.push_back({AnimationError::InvalidAsset, "truncated AnimationGraph binary product"});
             return;
         }
-        GraphSource source;
-        validation = ParseGraphSource(text, source);
-        if (!validation) {
+
+        GraphSource parsed;
+        if (auto parseVal = ParseGraphSource(json, parsed); !parseVal) {
+            validation = std::move(parseVal);
             return;
         }
         CookedGraph compiled;
-        validation = CompileGraphDefinition(source.definition, compiled);
-        if (!validation) {
+        if (auto compVal = CompileGraphDefinition(parsed.definition, compiled); !compVal) {
+            validation = std::move(compVal);
             return;
         }
-        uint32_t count = 0;
-        archive.LoadValue(count);
-        if (!archive.IsValid() || count != compiled.topologicalNodes.size()) {
-            validation = Invalid("Graph topology count is invalid");
+        if (compiled.topologicalNodes != savedTopo || compiled.dependencies != savedDeps) {
+            validation.diagnostics.push_back({AnimationError::InvalidAsset, "cooked graph integrity check mismatch"});
             return;
         }
-        for (const auto expected : compiled.topologicalNodes) {
-            uint32_t index = 0;
-            archive.LoadValue(index);
-            if (!archive.IsValid() || index != expected) {
-                validation = Invalid("Graph topology is inconsistent");
-                return;
-            }
-        }
-        archive.LoadValue(count);
-        if (!archive.IsValid() || count != compiled.dependencies.size()) {
-            validation = Invalid("Graph dependency count is invalid");
-            return;
-        }
-        for (const auto &expected : compiled.dependencies) {
-            Uuid id;
-            archive.LoadValue(id);
-            if (!archive.IsValid() || id != expected) {
-                validation = Invalid("Graph dependencies are inconsistent");
-                return;
-            }
-        }
-        graph      = std::move(compiled);
-        validation = {};
+        graph = std::move(compiled);
     }
-    void GraphAssetData::Save(BinaryOutputArchive &archive) const
-    {
-        GraphSource source;
-        source.definition = graph.definition;
-        std::string text;
-        const auto  valid = WriteGraphSource(source, text, false);
-        archive.SaveValue(valid ? MAGIC : 0u);
-        archive.SaveValue(GRAPH_VERSION);
-        archive.SaveValue(static_cast<uint32_t>(text.size()));
-        archive.SaveValue(text.data(), text.size());
-        archive.SaveValue(static_cast<uint32_t>(graph.topologicalNodes.size()));
-        for (const auto node : graph.topologicalNodes) {
-            archive.SaveValue(node);
-        }
-        archive.SaveValue(static_cast<uint32_t>(graph.dependencies.size()));
-        for (const auto &id : graph.dependencies) {
-            archive.SaveValue(id);
-        }
-    }
+
     void RegisterGraphAssets(SerializationContext *context)
     {
         RegisterAnimationComponentData(context);
-        context->Register<GraphAssetData>("GraphAssetData").BinLoad<&GraphAssetData::Load>().BinSave<&GraphAssetData::Save>();
+        context->Register<GraphAssetData>("GraphAssetData")
+            .BinLoad<&GraphAssetData::Load>()
+            .BinSave<&GraphAssetData::Save>();
         AssetManager::Get()->RegisterAssetHandler(AssetTraits<GraphAsset>::ASSET_TYPE, new GraphHandler());
     }
+
 } // namespace sky::animation

@@ -1,117 +1,127 @@
 #pragma once
 
 #include <animation/assets/AnimationComponentData.h>
+#include <animation/core/AnimationStatus.h>
 #include <framework/world/Component.h>
 
+#include <cmath>
+#include <string>
+#include <vector>
+
 namespace sky::animation {
+
     class AnimationComponent final : public ComponentAdaptor<AnimationComponentData> {
     public:
+        AnimationComponent()           = default;
+        ~AnimationComponent() override = default;
+
+        static void Reflect(SerializationContext *context);
         COMPONENT_RUNTIME_INFO(AnimationComponent)
-        void SetParameters(const std::vector<AnimationParameterOverride> &value)
+
+        bool            ValidatePersistentData(const void *candidate, std::string &error) const override;
+        void            LoadJson(JsonInputArchive &ar) override;
+        AnimationStatus TryLoadJson(JsonInputArchive &ar);
+        bool            TryAttachToWorld(std::string &error) override;
+        void            OnAttachToWorld() override;
+        void            OnDetachFromWorld() override;
+
+        const Uuid &GetAttachmentId() const noexcept { return attachmentId; }
+
+        bool SetConfig(const AnimationComponentData &next)
         {
-            data.parameters = value;
-        }
-        const std::vector<AnimationParameterOverride> &GetParameters() const
-        {
-            return data.parameters;
-        }
-        static void            Reflect(SerializationContext *context);
-        AnimationStatus        TryLoadJson(JsonInputArchive &archive);
-        void                   LoadJson(JsonInputArchive &archive) override;
-        bool                   TryAttachToWorld(std::string &error) override;
-        const AnimationStatus &GetLoadStatus() const
-        {
-            return loadStatus;
-        }
-        void OnAttachToWorld() override
-        {
-            attachment = Uuid::Create();
-        }
-        void OnDetachFromWorld() override
-        {
-            attachment = {};
-        }
-        void SetConfig(const AnimationComponentData &value)
-        {
-            data       = value;
-            loadStatus = {};
-        }
-        const Uuid &GetAttachment() const
-        {
-            return attachment;
+            std::string error;
+            return ApplyPersistentData(&next, error);
         }
 
-        void SetSkeleton(const Uuid &value)
+        bool SetMode(AnimationMode mode) noexcept
         {
-            data.skeleton = value;
-        }
-        const Uuid &GetSkeleton() const
-        {
-            return data.skeleton;
-        }
-        void SetClip(const Uuid &value)
-        {
-            data.clip = value;
-        }
-        const Uuid &GetClip() const
-        {
-            return data.clip;
-        }
-        void SetGraph(const Uuid &value)
-        {
-            data.graph = value;
-        }
-        const Uuid &GetGraph() const
-        {
-            return data.graph;
-        }
-        bool SetMode(AnimationMode value)
-        {
-            if (value < AnimationMode::Clip || value >= AnimationMode::END) {
+            if (!IsValidAnimationMode(static_cast<uint32_t>(mode))) {
                 return false;
             }
-            data.mode = value;
+            data.mode = mode;
+            NotifyDataChanged("mode");
             return true;
         }
-        AnimationMode GetMode() const
+        bool SetRootPolicy(AnimationRootPolicy policy) noexcept
         {
-            return data.mode;
+            if (!IsValidAnimationRootPolicy(static_cast<uint32_t>(policy))) {
+                return false;
+            }
+            data.rootPolicy = policy;
+            NotifyDataChanged("rootPolicy");
+            return true;
         }
-        void SetAutoplay(bool value)
+        bool SetLodTier(AnimLodTier tier) noexcept
         {
-            data.autoplay = value;
+            if (!IsValidAnimLodTier(static_cast<uint32_t>(tier))) {
+                return false;
+            }
+            data.lodTier = tier;
+            NotifyDataChanged("lodTier");
+            return true;
         }
-        bool GetAutoplay() const
+
+        AnimationMode                                  GetMode() const noexcept { return data.mode; }
+        AnimationRootPolicy                            GetRootPolicy() const noexcept { return data.rootPolicy; }
+        AnimLodTier                                    GetLodTier() const noexcept { return data.lodTier; }
+        const Uuid                                    &GetSkeletonUuid() const noexcept { return data.skeleton; }
+        const Uuid                                    &GetClipUuid() const noexcept { return data.clip; }
+        const Uuid                                    &GetGraphUuid() const noexcept { return data.graph; }
+        bool                                           GetAutoplay() const noexcept { return data.autoplay; }
+        bool                                           GetLoop() const noexcept { return data.loop; }
+        float                                          GetPlayRate() const noexcept { return data.playRate; }
+        const std::vector<AnimationParameterOverride> &GetParameters() const noexcept { return data.parameters; }
+
+        void SetSkeletonUuid(const Uuid &id)
         {
-            return data.autoplay;
+            data.skeleton = id;
+            NotifyDataChanged("skeleton");
         }
-        void SetLoop(bool value)
+        void SetClipUuid(const Uuid &id)
         {
-            data.loop = value;
+            data.clip = id;
+            NotifyDataChanged("clip");
         }
-        bool GetLoop() const
+        void SetGraphUuid(const Uuid &id)
         {
-            return data.loop;
+            data.graph = id;
+            NotifyDataChanged("graph");
         }
-        void SetPlayRate(float value)
+        bool SetParameters(std::vector<AnimationParameterOverride> params)
         {
-            data.playRate = value;
+            for (const auto &ov : params) {
+                if (!IsValidAnimationParamOverrideKind(static_cast<uint32_t>(ov.kind)) || !std::isfinite(ov.floatValue) ||
+                    !std::isfinite(ov.vec3Value.x) || !std::isfinite(ov.vec3Value.y) || !std::isfinite(ov.vec3Value.z)) {
+                    return false;
+                }
+            }
+            data.parameters = std::move(params);
+            NotifyDataChanged("parameters");
+            return true;
         }
-        float GetPlayRate() const
+        void SetAutoplay(bool v) noexcept
         {
-            return data.playRate;
+            data.autoplay = v;
+            NotifyDataChanged("autoplay");
         }
-        void SetRootPolicy(AnimationRootPolicy value)
+        void SetLoop(bool v) noexcept
         {
-            data.rootPolicy = value;
+            data.loop = v;
+            NotifyDataChanged("loop");
         }
-        AnimationRootPolicy GetRootPolicy() const
+        bool SetPlayRate(float rate) noexcept
         {
-            return data.rootPolicy;
+            if (!std::isfinite(rate) || rate < 0.f) {
+                return false;
+            }
+            data.playRate = rate;
+            NotifyDataChanged("playRate");
+            return true;
         }
 
     private:
-        Uuid            attachment;
+        Uuid            attachmentId;
         AnimationStatus loadStatus;
     };
+
 } // namespace sky::animation

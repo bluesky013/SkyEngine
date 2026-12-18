@@ -5,11 +5,13 @@
 #include <framework/serialization/SerializationContext.h>
 
 namespace sky::animation {
+
     void RegisterSkeletonAssetTypes(SerializationContext *context)
     {
-        context->Register<aurora::SkeletonAssetData>("SkeletonAssetData")
-            .BinLoad<&aurora::SkeletonAssetData::Load>()
-            .BinSave<&aurora::SkeletonAssetData::Save>();
+        context->Register<SkeletonAssetData>("SkeletonAssetData")
+            .BinLoad<&SkeletonAssetData::Load>()
+            .BinSave<&SkeletonAssetData::Save>();
         AssetManager::Get()->RegisterAssetHandler<Skeleton>();
     }
+
 } // namespace sky::animation

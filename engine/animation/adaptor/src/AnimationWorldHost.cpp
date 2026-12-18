@@ -1,915 +1,662 @@
 #include <animation/world/AnimationWorldHost.h>
 
-#include <algorithm>
-#include <animation/IAnimationClipSource.h>
-#include <animation/IAnimationSkeletonSource.h>
-#include <animation/assets/GraphAsset.h>
-#include <animation/core/AnimationPlayer.h>
-#include <animation/core/AnimationUtils.h>
-#include <animation/graph/GraphInstance.h>
+#include "AnimationWorldInternal.h"
+
 #include <animation/world/AnimationComponent.h>
+#include <framework/world/Actor.h>
+#include <framework/world/TransformComponent.h>
+#include <framework/world/World.h>
+
+#include <algorithm>
 #include <cmath>
-#include <framework/asset/AssetManager.h>
-#include <framework/interface/Interface.h>
-#include <unordered_map>
-#include <unordered_set>
+#include <memory>
 
 namespace sky::animation {
-    Uuid AnimationWorldHost::GetComponentType() const
-    {
-        return TypeInfo<AnimationComponent>::RegisteredId();
-    }
+
     namespace {
-        AnimationStatus Stale()
-        {
-            return {AnimationError::StaleGeneration, "Animation instance generation is stale"};
-        }
-        bool SameBinding(const AnimationComponentData &a, const AnimationComponentData &b)
-        {
-            return a.mode == b.mode && a.skeleton == b.skeleton && a.clip == b.clip && a.graph == b.graph &&
-                   (a.mode != AnimationMode::Graph || a.parameters == b.parameters);
-        }
-        struct BoundAnimation {
-            std::shared_ptr<Asset<GraphAsset>>                graphAsset;
-            std::vector<AnimationSourceResult<AnimationClip>> graphClips;
-
-            AnimationSourceResult<Skeleton>      rig;
-            AnimationSourceResult<AnimationClip> clip;
-            // Plans and players must die before their provider resource snapshots.
-            std::unique_ptr<GraphInstance> graph;
-            AnimationSequencePlayer        player;
-            AnimPose                       pose;
-            std::vector<Matrix4>           models;
-        };
-        struct Instance {
-            std::shared_ptr<Asset<GraphAsset>>                                  graphRequest;
-            std::vector<std::pair<Uuid, AnimationSourceRequest<AnimationClip>>> graphRequests;
-
-            bool                                  seen = false;
-            AnimationComponentData                config;
-            Uuid                                  attachment;
-            Uuid                                  generation = Uuid::Create();
-            AnimationSourceRequest<Skeleton>      rigRequest;
-            AnimationSourceRequest<AnimationClip> clipRequest;
-            std::unique_ptr<BoundAnimation>       bound;
-            AnimationStatus                       diagnostic;
-            AnimationSourceState                  state        = AnimationSourceState::Pending;
-            uint64_t                              poseRevision = 0;
-            bool                                  pending      = false;
-            bool                                  retained     = false;
-            float                                 rate         = 1.f;
-            aurora::SkeletalPoseResult            published;
-            uint64_t                              publishedBaseRevision         = 0;
-            uint64_t                              publishedContributionRevision = 0;
-            Uuid                                  publishedContributor;
-            AnimationStatus                       contributionDiagnostic;
-        };
-        struct Contributor {
-            AnimationPoseContributionToken             token;
-            std::shared_ptr<IAnimationPoseContributor> provider;
-        };
-        class System;
-        struct Registry {
-            std::unordered_map<const void *, System *>             systems;
-            std::unordered_map<Uuid, std::shared_ptr<Contributor>> contributors;
-            bool                                                   active = true;
-        };
-        class System final : public IWorldSubSystem {
+        class AnimationWorldHostImpl final : public AnimationWorldHost {
         public:
-            explicit System(std::shared_ptr<Registry> owner) : registry(std::move(owner))
-            {
-            }
-            ~System() override
-            {
-                Detach();
-            }
-            void OnAttachToWorld(World &value) override
-            {
-                world = &value;
-                epoch = value.GetRuntimeId();
-                registry->systems.emplace(world, this);
-            }
-            void OnDetachFromWorld(World &) override
-            {
-                Detach();
-            }
-            void StartSimulation() override
-            {
-                running = true;
-            }
-            void StopSimulation() override
-            {
-                running = false;
-                ClearContributors();
-                instances.clear();
-            }
-            void Drain()
-            {
-                ClearContributors();
-                instances.clear();
-                running = false;
-            }
-            void Tick(float delta) override
-            {
-                if (!world || !registry->active) {
-                    return;
-                }
-                if (epoch != world->GetRuntimeId()) {
-                    ClearContributors();
-                    epoch = world->GetRuntimeId();
-                    instances.clear();
-                }
-                const auto *clips     = Interface<IAnimationClipSource>::Get()->GetApi();
-                const auto *rigs      = Interface<IAnimationSkeletonSource>::Get()->GetApi();
-                const auto  nextClips = clips ? clips->GetChangeSerial() : 0;
-                const auto  nextRigs  = rigs ? rigs->GetChangeSerial() : 0;
-                const auto  nextGraph = AssetManager::Get()->GetProductChangeSerial();
-                const bool  reload =
-                    nextClips != clipSerial || nextRigs != rigSerial || clips != clipProvider || rigs != rigProvider || graphSerial != nextGraph;
-                graphSerial  = nextGraph;
-                clipProvider = clips;
-                rigProvider  = rigs;
-                clipSerial   = nextClips;
-                rigSerial    = nextRigs;
-                for (auto &[id, instance] : instances) {
-                    instance->seen = false;
-                }
-                for (const auto &actor : world->GetActors()) {
-                    const auto *component = actor->GetComponent<AnimationComponent>();
-                    if (!component || !component->GetAttachment()) {
-                        continue;
-                    }
-                    const auto id = actor->GetUuid();
-
-                    auto       &slot   = instances[id];
-                    const auto &config = component->GetData();
-                    if (!slot || slot->attachment != component->GetAttachment() || !SameBinding(slot->config, config)) {
-                        if (slot) {
-                            registry->contributors.erase(slot->generation);
-                        }
-                        slot             = std::make_unique<Instance>();
-                        slot->config     = config;
-                        slot->rate       = config.playRate;
-                        slot->attachment = component->GetAttachment();
-                        Request(*slot);
-                    } else if (reload) {
-                        Request(*slot);
-                    }
-                    auto &instance = *slot;
-                    instance.seen  = true;
-                    if (instance.config.playRate != config.playRate) {
-                        instance.rate = config.playRate;
-                    }
-                    instance.config = config;
-                    if (Poll(instance, running ? delta : 0.f, running)) {
-                        continue;
-                    }
-                    if (!instance.bound || instance.retained) {
-                        continue;
-                    }
-                    auto &bound  = *instance.bound;
-                    auto  status = AdvanceBound(bound, instance.rate, config.loop, delta, running);
-                    if (status) {
-                        status = Evaluate(instance);
-                    }
-                    instance.diagnostic = status;
-                    instance.state      = status ? AnimationSourceState::Ready : AnimationSourceState::Error;
-                }
-                std::erase_if(instances, [&](const auto &entry) {
-                    if (!entry.second->seen) {
-                        registry->contributors.erase(entry.second->generation);
-                        return true;
-                    }
-                    return false;
-                });
-            }
-            Instance *Find(const Uuid &actor) const
-            {
-                if (!world || !registry->active || epoch != world->GetRuntimeId()) {
-                    return nullptr;
-                }
-                const auto found = instances.find(actor);
-                if (found == instances.end()) {
-                    return nullptr;
-                }
-                auto       *owner     = world->GetActorByUuid(actor);
-                const auto *component = owner ? owner->GetComponent<AnimationComponent>() : nullptr;
-                auto       *instance  = found->second.get();
-                if (!component || component->GetAttachment() != instance->attachment || !SameBinding(component->GetData(), instance->config)) {
-                    return nullptr;
-                }
-                return instance;
-            }
-            AnimationInstanceStatus Status(const Uuid &actor, bool includeDebug = true) const
-            {
-                AnimationInstanceStatus result;
-                result.handle        = {world, epoch, actor, {}};
-                const auto *instance = Find(actor);
-                if (!instance) {
-                    result.diagnostic = Stale();
-                    result.state      = AnimationSourceState::Error;
-                    return result;
-                }
-                result.handle.generation = instance->generation;
-                result.state             = instance->state;
-                result.diagnostic        = instance->diagnostic;
-                result.retainedVersion   = instance->retained;
-                result.poseRevision      = instance->poseRevision;
-                result.rate              = instance->rate;
-                if (!instance->contributionDiagnostic) {
-                    result.diagnostic      = instance->contributionDiagnostic;
-                    result.state           = AnimationSourceState::Error;
-                    result.retainedVersion = instance->published.state == aurora::SkeletalPoseState::Ready;
-                }
-                if (instance->bound) {
-                    const auto &bound = *instance->bound;
-                    result.skeleton   = bound.rig.version;
-                    if (bound.graph) {
-                        result.animation = {bound.graphAsset->GetUuid(), bound.graphAsset->GetInstanceId(), bound.graphAsset->GetRevision(), 0};
-                        result.playing   = bound.graph->IsPlaying();
-                        if (includeDebug) {
-                            const auto debug          = bound.graph->Debug();
-                            result.activeState        = debug.activeState;
-                            result.destinationState   = debug.destinationState;
-                            result.transition         = debug.transition;
-                            result.transitionProgress = debug.progress;
-                            for (const auto &node : debug.nodes) {
-                                result.nodes.push_back({node.node, node.sampleTime, node.elapsed, node.active});
-                            }
-                            const auto &parameters = bound.graphAsset->Data().graph.definition.parameters;
-                            const auto &values     = bound.graph->GetParameters();
-                            for (size_t i = 0; i < parameters.size(); ++i) {
-                                result.parameters.push_back({parameters[i].id, parameters[i].name, values[i]});
-                            }
-                        }
-                    } else if (bound.clip.resource) {
-                        result.animation = bound.clip.version;
-                        result.playing   = bound.player.IsPlaying();
-                        result.time      = bound.player.GetCurrentTime();
-                        result.duration  = bound.clip.resource->GetDuration();
-                    }
-                }
-                return result;
-            }
-            AnimationStatus Control(const AnimationInstanceHandle &handle, AnimationControlOp op, float value)
-            {
-                auto *instance = Find(handle.actor);
-                if (!instance || handle.worldEpoch != epoch || handle.generation != instance->generation) {
-                    return Stale();
-                }
-                if (op == AnimationControlOp::Reload) {
-                    Request(*instance);
-                    return {};
-                }
-                if (!instance->bound) {
-                    return {AnimationError::InvalidPlayback, "Animation resources are not ready"};
-                }
-                if (!instance->bound->graph && !instance->bound->clip.resource) {
-                    return {AnimationError::Unsupported, "Reference pose has no playback timeline"};
-                }
-                if (auto *graph = instance->bound->graph.get()) {
-                    switch (op) {
-                    case AnimationControlOp::Play: graph->SetPlaying(true); return {};
-                    case AnimationControlOp::Pause: graph->SetPlaying(false); return {};
-                    case AnimationControlOp::Stop: graph->Stop(); return Evaluate(*instance);
-                    case AnimationControlOp::Seek: return {AnimationError::Unsupported, "Graph Seek is unsupported"};
-                    case AnimationControlOp::SetRate: {
-                        const auto status = graph->SetRate(value);
-                        if (status) {
-                            instance->rate = value;
-                        }
-                        return status;
-                    }
-                    default: return {AnimationError::Unsupported, "Unknown animation control"};
-                    }
-                }
-                auto           &player = instance->bound->player;
-                AnimationStatus result;
-                switch (op) {
-                case AnimationControlOp::Play: result = player.SetPlaying(true); break;
-                case AnimationControlOp::Pause: result = player.SetPlaying(false); break;
-                case AnimationControlOp::Stop:
-                    player.Stop();
-                    result = Evaluate(*instance);
-                    break;
-                case AnimationControlOp::Seek:
-                    result = player.Seek(value);
-                    if (result) {
-                        result = Evaluate(*instance);
-                    }
-                    break;
-                case AnimationControlOp::SetRate:
-                    result = player.SetPlayRate(value);
-                    if (result) {
-                        instance->rate = value;
-                    }
-                    break;
-                default: result = {AnimationError::Unsupported, "Unknown animation control"}; break;
-                }
-                return result;
-            }
-            AnimationStatus SetParameter(const AnimationInstanceHandle &handle, const Uuid &id, const AnimationParam &value)
-            {
-                auto *instance = Find(handle.actor);
-                if (!instance || handle.worldEpoch != epoch || handle.generation != instance->generation) {
-                    return Stale();
-                }
-                if (!instance->bound || !instance->bound->graph) {
-                    return {AnimationError::Unsupported, "Instance has no ready Graph"};
-                }
-                const auto status = instance->bound->graph->SetParameter(id, value);
-                return status ? Evaluate(*instance) : status;
-            }
-            aurora::SkeletalPoseResult Describe(const Uuid &actor) const
-            {
-                const auto                 status = Status(actor, false);
-                aurora::SkeletalPoseResult result;
-                result.instance        = {world, epoch, actor, status.handle.generation};
-                result.skeleton        = {status.skeleton.asset, status.skeleton.generation, status.skeleton.revision, status.skeleton.layout};
-                result.revision        = status.poseRevision;
-                result.retainedVersion = status.retainedVersion;
-                result.diagnostic      = status.diagnostic.message;
-                const auto *instance   = Find(actor);
-                if (instance && instance->bound && (instance->state == AnimationSourceState::Ready || instance->retained)) {
-                    result.state           = aurora::SkeletalPoseState::Ready;
-                    result.models          = instance->bound->models;
-                    result.retainedVersion = instance->retained;
-                    result.diagnostic      = instance->diagnostic.message;
-                } else {
-                    result.state =
-                        status.state == AnimationSourceState::Pending ? aurora::SkeletalPoseState::Pending : aurora::SkeletalPoseState::Error;
-                }
-                return result;
-            }
-
-        private:
-            static AnimationStatus AdvanceBound(BoundAnimation &bound, float rate, bool loop, float delta, bool simulate)
-            {
-                if (bound.graph) {
-                    const auto status = bound.graph->SetRate(rate);
-                    return status && simulate ? bound.graph->Tick(delta) : status;
-                }
-                if (!bound.clip.resource) {
-                    return {};
-                }
-                bound.player.SetLoop(loop);
-                const auto status = bound.player.SetPlayRate(rate);
-                return status ? bound.player.Tick(simulate ? delta : 0.f) : status;
-            }
-
-            static bool PollGraph(Instance &instance, AnimationSourceResult<Skeleton> rig, float delta, bool simulate)
-            {
-                const auto asset = instance.graphRequest;
-                if (rig.state == AnimationSourceState::Error) {
-                    Fail(instance, rig.status);
-                    return false;
-                }
-                if (!asset || asset->GetStatus() == AssetBase::Status::FAILED) {
-                    Fail(instance, {AnimationError::InvalidAsset, "Graph product or one of its dependencies failed to load"});
-                    return false;
-                }
-                if (rig.state != AnimationSourceState::Ready || !asset->IsLoaded()) {
-                    return false;
-                }
-                const auto &definition = asset->Data().graph.definition;
-                if (!rig.resource || rig.version.asset != instance.config.skeleton || !rig.version.generation || !rig.version.revision ||
-                    rig.version.layout != rig.resource->GetLayoutSignature() || definition.skeleton != rig.version.asset ||
-                    asset->GetUuid() != instance.config.graph || !asset->Data().IsLoadValid()) {
-                    Fail(instance, {AnimationError::InvalidAsset, "Graph and Skeleton versions are incompatible"});
-                    return false;
-                }
-                if (instance.graphRequests.empty()) {
-                    auto *source = Interface<IAnimationClipSource>::Get()->GetApi();
-                    if (!source) {
-                        Fail(instance, {AnimationError::MissingProvider, "Animation Clip provider is unavailable"});
-                        return false;
-                    }
-                    std::unordered_set<Uuid> requested;
-                    for (const auto &node : definition.nodes) {
-                        if (node.kind == GraphNodeKind::Clip && requested.insert(node.clip).second) {
-                            instance.graphRequests.emplace_back(node.clip, source->Request(node.clip));
-                        }
-                    }
-                }
-                std::vector<AnimationSourceResult<AnimationClip>> results;
-                results.reserve(instance.graphRequests.size());
-                bool pending = false;
-                for (auto &[id, request] : instance.graphRequests) {
-                    auto clip = request.Poll();
-                    if (clip.state == AnimationSourceState::Error) {
-                        Fail(instance, clip.status);
-                        return false;
-                    }
-                    if (clip.state != AnimationSourceState::Ready) {
-                        pending = true;
-                        continue;
-                    }
-                    if (!clip.resource || clip.version.asset != id || !clip.version.generation || !clip.version.revision ||
-                        (clip.skeletonHint && clip.skeletonHint != rig.version.asset)) {
-                        Fail(instance, {AnimationError::InvalidAsset, "Graph Clip provider returned an incompatible version"});
-                        return false;
-                    }
-                    const auto status = clip.resource->Validate(rig.resource.Get());
-                    if (!status) {
-                        Fail(instance, status);
-                        return false;
-                    }
-                    results.push_back(std::move(clip));
-                }
-                if (pending) {
-                    return false;
-                }
-                auto next        = std::make_unique<BoundAnimation>();
-                next->graphAsset = asset;
-                next->graphClips = std::move(results);
-                next->rig        = std::move(rig);
-                GraphInstance::Clips clips;
-                for (const auto &clip : next->graphClips) {
-                    clips.emplace(clip.version.asset, clip.resource);
-                }
-                AnimationStatus status;
-                next->graph = GraphInstance::Create(asset->Data().graph, next->rig.resource, clips, status);
-                if (!next->graph) {
-                    Fail(instance, status);
-                    return false;
-                }
-                std::unordered_set<Uuid> overrides;
-                for (const auto &parameter : instance.config.parameters) {
-                    if (!overrides.insert(parameter.parameter).second) {
-                        Fail(instance, {AnimationError::InvalidAsset, "Graph initial parameter override is duplicated"});
-                        return false;
-                    }
-                    status = next->graph->SetParameter(parameter.parameter, parameter.isBoolean ? AnimationParam(parameter.booleanValue)
-                                                                                                : AnimationParam(parameter.floatValue));
-                    if (!status) {
-                        Fail(instance, status);
-                        return false;
-                    }
-                }
-                if (instance.bound && instance.bound->graph) {
-                    const auto &old        = *instance.bound;
-                    const auto &parameters = old.graphAsset->Data().graph.definition.parameters;
-                    const auto &values     = old.graph->GetParameters();
-                    for (size_t i = 0; i < parameters.size(); ++i) {
-                        const auto found = std::find_if(definition.parameters.begin(), definition.parameters.end(),
-                                                        [&](const auto &entry) { return entry.id == parameters[i].id; });
-                        if (found == definition.parameters.end()) {
-                            continue;
-                        }
-                        status = next->graph->SetParameter(parameters[i].id, values[i]);
-                        if (!status) {
-                            Fail(instance, status);
-                            return false;
-                        }
-                    }
-                }
-                next->graph->SetPlaying(instance.bound ? instance.bound->graph->IsPlaying() : instance.config.autoplay);
-                status = AdvanceBound(*next, instance.rate, false, delta, simulate);
-                if (status) {
-                    status = EvaluateBound(*next, instance.config.rootPolicy);
-                }
-                if (!status) {
-                    Fail(instance, status);
-                    return false;
-                }
-                instance.bound      = std::move(next);
-                instance.pending    = false;
-                instance.retained   = false;
-                instance.rigRequest = {};
-                instance.graphRequest.reset();
-                instance.graphRequests.clear();
-                instance.diagnostic = {};
-                instance.state      = AnimationSourceState::Ready;
-                ++instance.poseRevision;
-                return true;
-            }
-
-            void Detach()
-            {
-                ClearContributors();
-                if (world) {
-                    const auto found = registry->systems.find(world);
-                    if (found != registry->systems.end() && found->second == this) {
-                        registry->systems.erase(found);
-                    }
-                }
-                world = nullptr;
-                instances.clear();
-            }
-            void ClearContributors()
-            {
-                std::erase_if(registry->contributors, [&](const auto &entry) { return entry.second->token.binding.instance.world == world; });
-            }
-            static void Fail(Instance &instance, AnimationStatus status)
-            {
-                instance.pending     = false;
-                instance.rigRequest  = {};
-                instance.clipRequest = {};
-                instance.graphRequest.reset();
-                instance.graphRequests.clear();
-                instance.state      = AnimationSourceState::Error;
-                instance.diagnostic = std::move(status);
-                instance.retained   = instance.bound != nullptr;
-            }
-            static void Request(Instance &instance)
-            {
-                instance.rigRequest  = {};
-                instance.clipRequest = {};
-                instance.graphRequest.reset();
-                instance.graphRequests.clear();
-                instance.retained   = instance.bound != nullptr;
-                instance.pending    = false;
-                instance.state      = AnimationSourceState::Pending;
-                instance.diagnostic = {};
-                if (instance.config.mode < AnimationMode::Clip || instance.config.mode >= AnimationMode::END) {
-                    Fail(instance, {AnimationError::Unsupported, "Unknown animation mode"});
-                    return;
-                }
-                auto *rigs  = Interface<IAnimationSkeletonSource>::Get()->GetApi();
-                auto *clips = Interface<IAnimationClipSource>::Get()->GetApi();
-                if (!rigs || (instance.config.mode != AnimationMode::ReferencePose && !clips)) {
-                    Fail(instance, {AnimationError::MissingProvider, "Animation Clip/Skeleton provider is unavailable"});
-                    return;
-                }
-                instance.rigRequest = rigs->Request(instance.config.skeleton);
-                if (instance.config.mode == AnimationMode::Clip) {
-                    instance.clipRequest = clips->Request(instance.config.clip);
-                } else if (instance.config.mode == AnimationMode::Graph) {
-                    instance.graphRequest = AssetManager::Get()->LoadAsset<GraphAsset>(instance.config.graph, AssetLoadPolicy::ProductsOnly);
-                }
-                instance.pending = true;
-            }
-            static bool Poll(Instance &instance, float delta, bool running)
-            {
-                if (!instance.pending) {
-                    return false;
-                }
-                auto rig = instance.rigRequest.Poll();
-                if (instance.config.mode == AnimationMode::Graph) {
-                    return PollGraph(instance, std::move(rig), delta, running);
-                }
-                if (instance.config.mode == AnimationMode::ReferencePose) {
-                    if (rig.state == AnimationSourceState::Pending) {
-                        return false;
-                    }
-                    if (rig.state != AnimationSourceState::Ready || !rig.resource || rig.version.asset != instance.config.skeleton ||
-                        !rig.version.generation || !rig.version.revision || rig.version.layout != rig.resource->GetLayoutSignature()) {
-                        Fail(instance, {AnimationError::InvalidSkeleton, "Reference pose Skeleton version is unavailable or incompatible"});
-                        return false;
-                    }
-                    auto next           = std::make_unique<BoundAnimation>();
-                    next->rig           = std::move(rig);
-                    next->pose.skeleton = next->rig.resource.Get();
-                    const auto status   = EvaluateBound(*next, instance.config.rootPolicy);
-                    if (!status) {
-                        Fail(instance, status);
-                        return false;
-                    }
-                    instance.bound      = std::move(next);
-                    instance.pending    = false;
-                    instance.retained   = false;
-                    instance.rigRequest = {};
-                    instance.diagnostic = {};
-                    instance.state      = AnimationSourceState::Ready;
-                    ++instance.poseRevision;
-                    return true;
-                }
-                auto clip = instance.clipRequest.Poll();
-                if (rig.state == AnimationSourceState::Error) {
-                    Fail(instance, rig.status);
-                    return false;
-                }
-                if (clip.state == AnimationSourceState::Error) {
-                    Fail(instance, clip.status);
-                    return false;
-                }
-                if (rig.state != AnimationSourceState::Ready || clip.state != AnimationSourceState::Ready) {
-                    return false;
-                }
-                if (!rig.resource || !clip.resource || rig.version.asset != instance.config.skeleton || clip.version.asset != instance.config.clip ||
-                    !rig.version.generation || !clip.version.generation || !rig.version.revision || !clip.version.revision ||
-                    rig.version.layout != rig.resource->GetLayoutSignature() || (clip.skeletonHint && clip.skeletonHint != rig.version.asset)) {
-                    Fail(instance, {AnimationError::InvalidAsset, "Animation provider returned an incompatible asset version"});
-                    return false;
-                }
-                auto status = clip.resource->Validate(rig.resource.Get());
-                if (!status) {
-                    Fail(instance, status);
-                    return false;
-                }
-                auto next           = std::make_unique<BoundAnimation>();
-                next->rig           = std::move(rig);
-                next->clip          = std::move(clip);
-                next->pose.skeleton = next->rig.resource.Get();
-                next->pose.ResetRefPose();
-                status = next->player.SetClip(next->clip.resource);
-                next->player.SetLoop(instance.config.loop);
-                if (status) {
-                    status = next->player.SetPlayRate(instance.rate);
-                }
-                if (status && instance.bound) {
-                    status = next->player.Seek(instance.bound->player.GetCurrentTime());
-                }
-                if (status) {
-                    status = next->player.SetPlaying(instance.bound ? instance.bound->player.IsPlaying() : instance.config.autoplay);
-                }
-                if (!status) {
-                    Fail(instance, status);
-                    return false;
-                }
-                if (status) {
-                    status = next->player.Tick(delta);
-                }
-                if (!status) {
-                    Fail(instance, status);
-                    return false;
-                }
-                // Validate and sample the entire candidate before replacing the live resource tuple.
-                status = EvaluateBound(*next, instance.config.rootPolicy);
-                if (!status) {
-                    Fail(instance, status);
-                    return false;
-                }
-                instance.bound       = std::move(next);
-                instance.pending     = false;
-                instance.retained    = false;
-                instance.rigRequest  = {};
-                instance.clipRequest = {};
-                instance.graphRequest.reset();
-                instance.graphRequests.clear();
-                instance.diagnostic = {};
-                instance.state      = AnimationSourceState::Ready;
-                ++instance.poseRevision;
-                return true;
-            }
-            static AnimationStatus EvaluateBound(BoundAnimation &bound, AnimationRootPolicy rootPolicy)
-            {
-                if (bound.graph) {
-                    bound.graph->Evaluate(bound.pose);
-                } else if (bound.clip.resource) {
-                    const auto status = bound.clip.resource->SamplePose(
-                        bound.pose,
-                        {Anim::ConvertFromFrameRate(bound.player.GetCurrentTime(), bound.clip.resource->GetPlayRate()), AnimInterpolation::LINEAR});
-                    if (!status) {
-                        return status;
-                    }
-                } else {
-                    bound.pose.ResetRefPose();
-                }
-                if (rootPolicy == AnimationRootPolicy::LockToReference) {
-                    for (const auto *root : bound.rig.resource->GetRoots()) {
-                        bound.pose.transforms[root->index] = bound.rig.resource->GetRefPos()->transforms[root->index];
-                    }
-                }
-                return bound.pose.ToSkinRenderData(bound.models, Transform{});
-            }
-            static AnimationStatus Evaluate(Instance &instance)
-            {
-                const auto status = EvaluateBound(*instance.bound, instance.config.rootPolicy);
-                if (status) {
-                    ++instance.poseRevision;
-                }
-                return status;
-            }
-            std::shared_ptr<Registry>                           registry;
-            World                                              *world = nullptr;
-            Uuid                                                epoch;
-            bool                                                running      = false;
-            uint64_t                                            clipSerial   = 0;
-            uint64_t                                            rigSerial    = 0;
-            uint64_t                                            graphSerial  = 0;
-            const IAnimationClipSource                         *clipProvider = nullptr;
-            const IAnimationSkeletonSource                     *rigProvider  = nullptr;
-            std::unordered_map<Uuid, std::unique_ptr<Instance>> instances;
-        };
-        AnimationPoseBinding BindingOf(const aurora::SkeletalPoseResult &pose)
-        {
-            return {{static_cast<const World *>(pose.instance.world), pose.instance.worldEpoch, pose.instance.actor, pose.instance.generation},
-                    {pose.skeleton.asset, pose.skeleton.generation, pose.skeleton.revision, pose.skeleton.layout}};
-        }
-        Instance *FindBound(const std::shared_ptr<Registry> &registry, const AnimationPoseBinding &binding)
-        {
-            const auto found = registry->systems.find(binding.instance.world);
-            if (!registry->active || found == registry->systems.end()) {
-                return nullptr;
-            }
-            const auto status = found->second->Status(binding.instance.actor, false);
-            if (status.handle != binding.instance || status.skeleton != binding.skeleton) {
-                return nullptr;
-            }
-            auto *instance = found->second->Find(binding.instance.actor);
-            return instance && instance->bound ? instance : nullptr;
-        }
-        bool ValidPoseMatrix(const Matrix4 &matrix, bool normal)
-        {
-            if (!std::all_of(std::begin(matrix.v), std::end(matrix.v), [](float value) { return std::isfinite(value); })) {
-                return false;
-            }
-            const float determinant = matrix.Determinant();
-            return std::isfinite(determinant) && determinant != 0.f &&
-                   (normal || (matrix[0][3] == 0.f && matrix[1][3] == 0.f && matrix[2][3] == 0.f && matrix[3][3] == 1.f));
-        }
-        AnimationStatus ValidateContribution(const AnimationPoseBase &base, const AnimationPoseContribution &value)
-        {
-            if (!value.status) {
-                return value.status;
-            }
-            if (value.binding != base.binding || value.baseRevision != base.revision || !value.revision) {
-                return {AnimationError::StaleGeneration, "Pose contribution instance, Skeleton or base revision is stale"};
-            }
-            if (value.models.size() != base.models.size() || (!value.modelNormals.empty() && value.modelNormals.size() != base.models.size()) ||
-                !std::all_of(value.models.begin(), value.models.end(), [](const auto &matrix) { return ValidPoseMatrix(matrix, false); }) ||
-                !std::all_of(value.modelNormals.begin(), value.modelNormals.end(),
-                             [](const auto &matrix) { return ValidPoseMatrix(matrix, true); })) {
-                return {AnimationError::InvalidAsset, "Pose contribution contains incompatible, nonfinite or singular matrices"};
-            }
-            return {};
-        }
-        aurora::SkeletalPoseResult RetainPose(Instance &instance, AnimationStatus status)
-        {
-            instance.contributionDiagnostic = std::move(status);
-            auto result                     = instance.published;
-            result.retainedVersion          = true;
-            result.diagnostic               = instance.contributionDiagnostic.message;
-            return result;
-        }
-        aurora::SkeletalPoseResult ComposePose(const std::shared_ptr<Registry> &registry, aurora::SkeletalPoseResult base)
-        {
-            if (base.state != aurora::SkeletalPoseState::Ready) {
-                return base;
-            }
-            const auto binding  = BindingOf(base);
-            auto      *instance = FindBound(registry, binding);
-            if (!instance) {
-                base.state = aurora::SkeletalPoseState::Error;
-                base.models.clear();
-                base.diagnostic = "Pose instance detached before composition";
-                return base;
-            }
-            if (instance->published.state != aurora::SkeletalPoseState::Ready) {
-                instance->published             = base;
-                instance->publishedBaseRevision = base.revision;
-            }
-            const uint64_t baseRevision = base.revision;
-            Uuid           contributorId;
-            uint64_t       contributionRevision = 0;
-            const auto     found                = registry->contributors.find(binding.instance.generation);
-            if (found != registry->contributors.end()) {
-                const auto contributor = found->second;
-                if (contributor->token.binding != binding) {
-                    return RetainPose(*instance, {AnimationError::StaleGeneration, "Pose contributor is bound to a different Skeleton version"});
-                }
-                const AnimationPoseBase input{binding, baseRevision, base.models};
-                auto                    contribution = contributor->provider->Evaluate(input);
-                // The callback may detach the world or revoke itself; never retain a borrowed Instance across it.
-                instance = FindBound(registry, binding);
-                if (!instance) {
-                    base.state = aurora::SkeletalPoseState::Error;
-                    base.models.clear();
-                    base.diagnostic = "Pose instance detached during contribution evaluation";
-                    return base;
-                }
-                const auto current = registry->contributors.find(binding.instance.generation);
-                if (current == registry->contributors.end() || current->second != contributor || instance->poseRevision != baseRevision) {
-                    return RetainPose(*instance,
-                                      {AnimationError::StaleGeneration, "Pose registration or base changed during contribution evaluation"});
-                }
-                if (const auto status = ValidateContribution(input, contribution); !status) {
-                    return RetainPose(*instance, status);
-                }
-                contributorId        = contributor->token.id;
-                contributionRevision = contribution.revision;
-                if (instance->publishedContributor == contributorId && contributionRevision < instance->publishedContributionRevision) {
-                    return RetainPose(*instance, {AnimationError::StaleGeneration, "Pose contribution revision moved backwards"});
-                }
-                base.models       = std::move(contribution.models);
-                base.modelNormals = std::move(contribution.modelNormals);
-            }
-            instance->contributionDiagnostic = {};
-            if (instance->publishedBaseRevision != baseRevision || instance->publishedContributor != contributorId ||
-                instance->publishedContributionRevision != contributionRevision || instance->published.skeleton != base.skeleton) {
-                if (instance->published.revision == UINT64_MAX) {
-                    return RetainPose(*instance, {AnimationError::InvalidPlayback, "Published pose revision is exhausted"});
-                }
-                base.revision                           = std::max(baseRevision, instance->published.revision + 1);
-                instance->published                     = std::move(base);
-                instance->publishedBaseRevision         = baseRevision;
-                instance->publishedContributor          = contributorId;
-                instance->publishedContributionRevision = contributionRevision;
-            } else {
-                instance->published.retainedVersion = base.retainedVersion;
-                instance->published.diagnostic      = base.diagnostic;
-            }
-            return instance->published;
-        }
-        class Host final : public AnimationWorldHost {
-        public:
-            Host() : registry(std::make_shared<Registry>())
-            {
-            }
-            ~Host() override
+            AnimationWorldHostImpl() : shared(std::make_shared<HostSharedState>()) {}
+            ~AnimationWorldHostImpl() override
             {
                 Drain();
+                for (auto &[w, sys] : shared->systems) {
+                    if (sys != nullptr) {
+                        sys->SetHostQuery(nullptr);
+                    }
+                }
             }
+
             std::unique_ptr<IWorldSubSystem> CreateSystem() override
             {
-                return registry->active ? std::make_unique<System>(registry) : nullptr;
+                return CreateSystem(AnimationWorldConfig{});
             }
+
+            std::unique_ptr<IWorldSubSystem> CreateSystem(const AnimationWorldConfig &config) override
+            {
+                auto sys = std::make_unique<AnimationWorldSystemImpl>(shared, config);
+                sys->SetHostQuery(this);
+                return sys;
+            }
+
+            void SetForceSerialEval(bool serial) override
+            {
+                shared->scheduler.SetForceSerial(serial);
+            }
+
             void Drain() override
             {
-                registry->active = false;
-                for (const auto &[world, system] : registry->systems) {
-                    system->Drain();
+                shared->scheduler.Drain();
+                for (auto &[w, sys] : shared->systems) {
+                    if (sys != nullptr) {
+                        sys->ClearInstances();
+                    }
                 }
-                registry->contributors.clear();
+                shared->programCache.clear();
             }
+
+            // -------- IAnimationInstanceControl --------
+            AnimationInstanceStatus Find(const World *world, const Uuid &actor) const override
+            {
+                AnimationInstanceStatus status;
+                auto *sys = FindSystem(world);
+                if (sys == nullptr) {
+                    status.state      = AnimationSourceState::Error;
+                    status.diagnostic = AnimationStatus::Error(AnimationError::MissingProvider, "world has no Animation subsystem");
+                    return status;
+                }
+                auto *inst = FindInstance(*sys, actor);
+                if (inst == nullptr) {
+                    status.state      = AnimationSourceState::Pending;
+                    status.diagnostic = AnimationStatus::Error(AnimationError::InvalidAsset, "actor has no Animation instance");
+                    return status;
+                }
+                return BuildStatus(*sys, *inst);
+            }
+
+            AnimationStatus Control(const AnimationInstanceHandle &handle, AnimationControlOp op, float value) override
+            {
+                if (!IsValidAnimationControlOp(static_cast<uint32_t>(op))) {
+                    return AnimationStatus::Error(AnimationError::InvalidPlayback, "invalid AnimationControlOp");
+                }
+                auto *sys = FindSystem(handle.world);
+                if (sys == nullptr || sys->worldEpoch != handle.worldEpoch) {
+                    return AnimationStatus::Error(AnimationError::StaleGeneration, "stale animation world epoch");
+                }
+                auto *inst = FindInstance(*sys, handle.actor);
+                if (inst == nullptr || inst->generation != handle.generation) {
+                    return AnimationStatus::Error(AnimationError::StaleGeneration, "stale animation instance generation");
+                }
+
+                switch (op) {
+                case AnimationControlOp::Play:
+                    inst->playingOverride = true;
+                    if (inst->bound) {
+                        inst->bound->player.SetPlaying(true);
+                        inst->bound->workspace.SetPlaying(true);
+                    }
+                    inst->dirtyEval = true;
+                    return AnimationStatus::Ok();
+                case AnimationControlOp::Pause:
+                    inst->playingOverride = false;
+                    if (inst->bound) {
+                        inst->bound->player.SetPlaying(false);
+                        inst->bound->workspace.SetPlaying(false);
+                    }
+                    return AnimationStatus::Ok();
+                case AnimationControlOp::Stop:
+                    inst->playingOverride = false;
+                    if (inst->bound) {
+                        inst->bound->player.Stop();
+                        inst->bound->workspace.SetPlaying(false);
+                        inst->bound->workspace.ResetToEntry(true);
+                    }
+                    inst->dirtyEval = true;
+                    EvaluateImmediate(*sys, *inst);
+                    return inst->diagnostic;
+                case AnimationControlOp::Seek:
+                    if (!std::isfinite(value)) {
+                        return AnimationStatus::Error(AnimationError::InvalidPlayback, "seek time must be finite");
+                    }
+                    if (inst->spec.mode == AnimationMode::Graph) {
+                        return AnimationStatus::Error(AnimationError::Unsupported, "Seek is unsupported for Graph mode");
+                    }
+                    if (!inst->bound || !inst->bound->clip) {
+                        return AnimationStatus::Error(AnimationError::MissingClip, "clip is not bound");
+                    }
+                    inst->bound->player.Seek(value);
+                    inst->dirtyEval = true;
+                    EvaluateImmediate(*sys, *inst);
+                    return inst->diagnostic;
+                case AnimationControlOp::SetRate:
+                    if (!std::isfinite(value) || value < 0.f) {
+                        return AnimationStatus::Error(AnimationError::InvalidPlayback, "playRate must be finite and non-negative");
+                    }
+                    inst->rateOverride = value;
+                    if (inst->bound) {
+                        inst->bound->player.SetPlayRate(value);
+                        inst->bound->workspace.SetPlayRate(value);
+                    }
+                    return AnimationStatus::Ok();
+                case AnimationControlOp::Reload:
+                    sys->StartRequests(*inst);
+                    return AnimationStatus::Ok();
+                case AnimationControlOp::EvaluateNow:
+                    inst->dirtyEval = true;
+                    EvaluateImmediate(*sys, *inst);
+                    return inst->diagnostic;
+                case AnimationControlOp::END:
+                    break;
+                }
+                return AnimationStatus::Error(AnimationError::Unsupported, "unsupported control op");
+            }
+
+            AnimationStatus SetParameter(const AnimationInstanceHandle &handle, const Uuid &parameter, const AnimationParam &value) override
+            {
+                auto *sys = FindSystem(handle.world);
+                if (sys == nullptr || sys->worldEpoch != handle.worldEpoch) {
+                    return AnimationStatus::Error(AnimationError::StaleGeneration, "stale animation world epoch");
+                }
+                auto *inst = FindInstance(*sys, handle.actor);
+                if (inst == nullptr || inst->generation != handle.generation) {
+                    return AnimationStatus::Error(AnimationError::StaleGeneration, "stale animation instance generation");
+                }
+                if (!inst->bound || !inst->bound->workspace.IsInitialized()) {
+                    return AnimationStatus::Error(AnimationError::InvalidGraph, "graph workspace not ready");
+                }
+                const auto s = inst->bound->workspace.SetParameter(parameter, value);
+                if (s) {
+                    inst->dirtyEval = true;
+                    // Defer to parallel Phase B while simulating & playing; evaluate immediately when paused or editing.
+                    if (!sys->simulating || !inst->bound->workspace.IsPlaying()) {
+                        EvaluateImmediate(*sys, *inst);
+                    }
+                }
+                return s;
+            }
+
+            AnimationStatus SetParameterByName(const AnimationInstanceHandle &handle, std::string_view name, const AnimationParam &value) override
+            {
+                auto *sys = FindSystem(handle.world);
+                if (sys == nullptr || sys->worldEpoch != handle.worldEpoch) {
+                    return AnimationStatus::Error(AnimationError::StaleGeneration, "stale animation world epoch");
+                }
+                auto *inst = FindInstance(*sys, handle.actor);
+                if (inst == nullptr || inst->generation != handle.generation) {
+                    return AnimationStatus::Error(AnimationError::StaleGeneration, "stale animation instance generation");
+                }
+                if (!inst->bound || !inst->bound->workspace.IsInitialized()) {
+                    return AnimationStatus::Error(AnimationError::InvalidGraph, "graph workspace not ready");
+                }
+                const auto s = inst->bound->workspace.SetParameterByName(name, value);
+                if (s) {
+                    inst->dirtyEval = true;
+                    // Defer to parallel Phase B while simulating & playing; evaluate immediately when paused or editing.
+                    if (!sys->simulating || !inst->bound->workspace.IsPlaying()) {
+                        EvaluateImmediate(*sys, *inst);
+                    }
+                }
+                return s;
+            }
+
+            AnimationStatus FireTrigger(const AnimationInstanceHandle &handle, std::string_view name) override
+            {
+                auto *sys = FindSystem(handle.world);
+                if (sys == nullptr || sys->worldEpoch != handle.worldEpoch) {
+                    return AnimationStatus::Error(AnimationError::StaleGeneration, "stale animation world epoch");
+                }
+                auto *inst = FindInstance(*sys, handle.actor);
+                if (inst == nullptr || inst->generation != handle.generation) {
+                    return AnimationStatus::Error(AnimationError::StaleGeneration, "stale animation instance generation");
+                }
+                if (!inst->bound || !inst->bound->workspace.IsInitialized()) {
+                    return AnimationStatus::Error(AnimationError::InvalidGraph, "graph workspace not ready");
+                }
+                const auto s = inst->bound->workspace.FireTriggerByName(name);
+                if (s) {
+                    inst->dirtyEval = true;
+                    if (!sys->simulating || !inst->bound->workspace.IsPlaying()) {
+                        EvaluateImmediate(*sys, *inst);
+                    }
+                }
+                return s;
+            }
+
+            AnimationWorldTelemetry CollectTelemetry(const World *world) const override
+            {
+                AnimationWorldTelemetry tel;
+                const auto             *sys = FindSystem(world);
+                if (sys == nullptr) {
+                    return tel;
+                }
+                tel.activeInstances = static_cast<uint32_t>(sys->instances.size());
+                tel.evaluatedCount  = sys->lastEvalStats.evaluatedCount;
+                tel.attachmentCount = sys->lastAttachmentCount;
+                tel.parallelChunks  = sys->lastEvalStats.parallelChunks;
+                tel.serialFallback  = sys->lastEvalStats.serialFallback;
+                tel.evalCpuMs       = sys->lastEvalStats.evalCpuMs;
+                tel.commitCpuMs     = sys->lastCommitCpuMs;
+                tel.instances.reserve(sys->instances.size());
+                for (const auto &[id, inst] : sys->instances) {
+                    tel.instances.push_back(BuildStatus(*sys, *inst));
+                }
+                return tel;
+            }
+
+            std::vector<AnimFiredEvent> ConsumeActorEvents(const World *world, const Uuid &actor) const override
+            {
+                auto *sys  = FindSystem(world);
+                auto *inst = sys ? FindInstance(*sys, actor) : nullptr;
+                return inst ? inst->lastEvents : std::vector<AnimFiredEvent>{};
+            }
+
+            // -------- IAnimationPoseQuery --------
+            AnimationSocketTransformResult QueryBoneTransform(const World *world, const Uuid &actor, const Name &boneName) const override
+            {
+                AnimationSocketTransformResult out;
+                auto                          *sys  = FindSystem(world);
+                auto                          *inst = sys ? FindInstance(*sys, actor) : nullptr;
+                if (inst == nullptr || !inst->bound || !inst->bound->skeleton) {
+                    out.status = AnimationStatus::Error(AnimationError::InvalidSkeleton, "actor has no bound skeleton");
+                    return out;
+                }
+                const BoneIndex bi = inst->bound->skeleton->FindBoneIndex(boneName);
+                if (bi == INVALID_BONE_ID) {
+                    out.status = AnimationStatus::Error(AnimationError::InvalidSkeleton, "bone not found: " + std::string(boneName.GetStr()));
+                    return out;
+                }
+                const std::vector<Matrix4> *models = &inst->frozenModels;
+                std::vector<Matrix4>        refFallback;
+                if (models->size() != inst->bound->skeleton->GetNumBones()) {
+                    inst->bound->skeleton->GetRefPos()->ToModelMatrices(refFallback, Transform::GetIdentity());
+                    models                = &refFallback;
+                    out.fromReferencePose = true;
+                }
+                out.modelMatrix  = (*models)[bi];
+                out.poseRevision = inst->poseRevision;
+                const Matrix4 wMat = ReadActorWorldMatrix(world, actor);
+                out.worldMatrix  = wMat * out.modelMatrix;
+                out.status       = AnimationStatus::Ok();
+                return out;
+            }
+
+            AnimationSocketTransformResult QuerySocketTransform(const World *world, const Uuid &actor, const Name &socketName) const override
+            {
+                AnimationSocketTransformResult out;
+                auto                          *sys  = FindSystem(world);
+                auto                          *inst = sys ? FindInstance(*sys, actor) : nullptr;
+                if (inst == nullptr || !inst->bound || !inst->bound->skeleton) {
+                    out.status = AnimationStatus::Error(AnimationError::InvalidSocket, "actor has no bound skeleton");
+                    return out;
+                }
+
+                const std::vector<Matrix4> *models = &inst->frozenModels;
+                std::vector<Matrix4>        refFallback;
+                if (models->size() != inst->bound->skeleton->GetNumBones()) {
+                    inst->bound->skeleton->GetRefPos()->ToModelMatrices(refFallback, Transform::GetIdentity());
+                    models                = &refFallback;
+                    out.fromReferencePose = true;
+                }
+
+                // Dynamic runtime sockets override authored skeleton sockets of the same name.
+                for (const auto &ds : inst->dynamicSockets) {
+                    if (ds.name == socketName && ds.boneIndex < models->size()) {
+                        ResolvedSocket rs{ds.name, ds.boneIndex, ds.localOffset, ds.scaleRule};
+                        out.modelMatrix  = Skeleton::EvaluateSocketMatrix(rs, *models);
+                        out.poseRevision = inst->poseRevision;
+                        out.worldMatrix  = ReadActorWorldMatrix(world, actor) * out.modelMatrix;
+                        out.status       = AnimationStatus::Ok();
+                        return out;
+                    }
+                }
+
+                const auto *sock = inst->bound->skeleton->FindSocket(socketName);
+                if (sock == nullptr) {
+                    out.status = AnimationStatus::Error(AnimationError::InvalidSocket, "socket not found: " + std::string(socketName.GetStr()));
+                    return out;
+                }
+                out.modelMatrix  = Skeleton::EvaluateSocketMatrix(*sock, *models);
+                out.poseRevision = inst->poseRevision;
+                out.worldMatrix  = ReadActorWorldMatrix(world, actor) * out.modelMatrix;
+                out.status       = AnimationStatus::Ok();
+                return out;
+            }
+
+            std::vector<std::string> ListBones(const World *world, const Uuid &actor) const override
+            {
+                std::vector<std::string> names;
+                auto                    *sys  = FindSystem(world);
+                auto                    *inst = sys ? FindInstance(*sys, actor) : nullptr;
+                if (inst == nullptr || !inst->bound || !inst->bound->skeleton) {
+                    return names;
+                }
+                const auto &skel = *inst->bound->skeleton;
+                names.reserve(skel.GetNumBones());
+                for (size_t i = 0; i < skel.GetNumBones(); ++i) {
+                    names.emplace_back(skel.GetBoneByIndex(static_cast<BoneIndex>(i))->name.GetStr());
+                }
+                return names;
+            }
+
+            std::vector<AnimationSocketSummary> ListSockets(const World *world, const Uuid &actor) const override
+            {
+                std::vector<AnimationSocketSummary> out;
+                auto                               *sys  = FindSystem(world);
+                auto                               *inst = sys ? FindInstance(*sys, actor) : nullptr;
+                if (inst == nullptr || !inst->bound || !inst->bound->skeleton) {
+                    return out;
+                }
+                const auto &skel = *inst->bound->skeleton;
+                for (const auto &s : skel.GetSockets()) {
+                    const auto *b = skel.GetBoneByIndex(s.boneIndex);
+                    out.push_back({std::string(s.name.GetStr()), b ? std::string(b->name.GetStr()) : std::string{}, s.localOffset, s.scaleRule,
+                                   false});
+                }
+                for (const auto &ds : inst->dynamicSockets) {
+                    out.push_back({std::string(ds.name.GetStr()), ds.boneName, ds.localOffset, ds.scaleRule, true});
+                }
+                return out;
+            }
+
+            AnimationStatus AddDynamicSocket(const World     *world,
+                                             const Uuid      &actor,
+                                             const Name      &socketName,
+                                             const Name      &boneName,
+                                             const Transform &localOffset,
+                                             SocketScaleRule  scaleRule) override
+            {
+                auto *sys  = FindSystem(world);
+                auto *inst = sys ? FindInstance(*sys, actor) : nullptr;
+                if (inst == nullptr || !inst->bound || !inst->bound->skeleton) {
+                    return AnimationStatus::Error(AnimationError::InvalidSkeleton, "actor has no bound skeleton");
+                }
+                const BoneIndex bi = inst->bound->skeleton->FindBoneIndex(boneName);
+                if (bi == INVALID_BONE_ID) {
+                    return AnimationStatus::Error(AnimationError::InvalidSocket, "unknown bone for dynamic socket");
+                }
+                for (auto &ds : inst->dynamicSockets) {
+                    if (ds.name == socketName) {
+                        ds.boneIndex   = bi;
+                        ds.boneName    = std::string(boneName.GetStr());
+                        ds.localOffset = localOffset;
+                        ds.scaleRule   = scaleRule;
+                        ++inst->dynamicSocketVersion;
+                        return AnimationStatus::Ok();
+                    }
+                }
+                inst->dynamicSockets.push_back({socketName, bi, std::string(boneName.GetStr()), localOffset, scaleRule});
+                ++inst->dynamicSocketVersion;
+                return AnimationStatus::Ok();
+            }
+
+            AnimationStatus RemoveDynamicSocket(const World *world, const Uuid &actor, const Name &socketName) override
+            {
+                auto *sys  = FindSystem(world);
+                auto *inst = sys ? FindInstance(*sys, actor) : nullptr;
+                if (inst == nullptr) {
+                    return AnimationStatus::Error(AnimationError::InvalidSocket, "actor instance not found");
+                }
+                const auto it = std::find_if(inst->dynamicSockets.begin(), inst->dynamicSockets.end(),
+                                             [&](const DynamicSocketEntry &e) { return e.name == socketName; });
+                if (it == inst->dynamicSockets.end()) {
+                    return AnimationStatus::Error(AnimationError::InvalidSocket, "dynamic socket not found");
+                }
+                inst->dynamicSockets.erase(it);
+                ++inst->dynamicSocketVersion;
+                return AnimationStatus::Ok();
+            }
+
+            // -------- IAnimationPoseContributionRegistry --------
             AnimationStatus RegisterPoseContributor(const AnimationPoseBinding                &binding,
                                                     std::shared_ptr<IAnimationPoseContributor> contributor,
                                                     AnimationPoseContributionToken            &out) override
             {
-                if (!contributor || !binding.instance.generation || !binding.skeleton.generation || !binding.skeleton.revision ||
-                    !FindBound(registry, binding)) {
-                    return {AnimationError::StaleGeneration, "Pose contributor requires a ready, current instance and Skeleton version"};
+                if (!contributor) {
+                    return AnimationStatus::Error(AnimationError::InvalidAsset, "pose contributor cannot be null");
                 }
-                if (registry->contributors.contains(binding.instance.generation)) {
-                    return {AnimationError::InvalidPlayback, "Animation instance already has a pose contributor"};
+                const auto stage = contributor->GetStage();
+                if (!IsValidPoseContributionStage(static_cast<uint32_t>(stage))) {
+                    return AnimationStatus::Error(AnimationError::InvalidAsset, "invalid pose contributor stage");
                 }
-                const auto entry = std::make_shared<Contributor>();
-                entry->token     = {Uuid::Create(), binding};
-                entry->provider  = std::move(contributor);
-                registry->contributors.emplace(binding.instance.generation, entry);
-                out = entry->token;
-                return {};
+                auto *sys = FindSystem(binding.instance.world);
+                if (sys == nullptr || sys->worldEpoch != binding.instance.worldEpoch) {
+                    return AnimationStatus::Error(AnimationError::StaleGeneration, "stale world epoch for pose contributor");
+                }
+                auto *inst = FindInstance(*sys, binding.instance.actor);
+                if (inst == nullptr || inst->generation != binding.instance.generation) {
+                    return AnimationStatus::Error(AnimationError::StaleGeneration, "stale instance generation for pose contributor");
+                }
+                if (!inst->bound || (binding.skeleton.asset && inst->bound->skeletonVersion != binding.skeleton)) {
+                    return AnimationStatus::Error(AnimationError::InvalidSkeleton, "pose contributor skeleton version mismatch");
+                }
+                auto &slot = inst->contributors[static_cast<size_t>(stage)];
+                if (slot.contributor != nullptr) {
+                    return AnimationStatus::Error(AnimationError::InvalidPlayback, "pose contributor stage slot already occupied");
+                }
+                slot.tokenId     = Uuid::Create();
+                slot.contributor = std::move(contributor);
+                RefreshContributorFlags(*inst);
+                shared->tokenOwners[slot.tokenId] = {binding.instance.world, binding.instance.actor};
+                out                               = AnimationPoseContributionToken{slot.tokenId, binding};
+                inst->dirtyEval                   = true;
+                return AnimationStatus::Ok();
             }
+
             AnimationStatus UnregisterPoseContributor(const AnimationPoseContributionToken &token) override
             {
-                const auto found = registry->contributors.find(token.binding.instance.generation);
-                if (found == registry->contributors.end() || found->second->token.id != token.id || found->second->token.binding != token.binding) {
-                    return Stale();
+                const auto ownerIt = shared->tokenOwners.find(token.id);
+                if (ownerIt == shared->tokenOwners.end()) {
+                    return AnimationStatus::Error(AnimationError::StaleGeneration, "pose contributor token not found");
                 }
-                registry->contributors.erase(found);
-                return {};
-            }
-            AnimationInstanceStatus Find(const World *world, const Uuid &actor) const override
-            {
-                const auto *system = Get(world);
-                if (system) {
-                    return system->Status(actor);
+                auto *sys  = FindSystem(ownerIt->second.first);
+                auto *inst = sys ? FindInstance(*sys, ownerIt->second.second) : nullptr;
+                shared->tokenOwners.erase(ownerIt);
+                if (inst != nullptr) {
+                    for (auto &slot : inst->contributors) {
+                        if (slot.tokenId == token.id) {
+                            slot.tokenId     = {};
+                            slot.contributor.reset();
+                            RefreshContributorFlags(*inst);
+                            inst->dirtyEval  = true;
+                            return AnimationStatus::Ok();
+                        }
+                    }
                 }
-                AnimationInstanceStatus result;
-                result.state      = AnimationSourceState::Error;
-                result.diagnostic = {AnimationError::MissingProvider, "World has no Animation subsystem"};
-                return result;
+                return AnimationStatus::Ok();
             }
-            AnimationStatus Control(const AnimationInstanceHandle &handle, AnimationControlOp op, float value) override
+
+            // -------- aurora::ISkeletalPoseSource (Zero Re-eval: Reads Frozen Snapshot Only!) --------
+            aurora::SkeletalPoseResult Describe(const void *worldPtr, const Uuid &actor) const override
             {
-                auto *system = Get(handle.world);
-                return system ? system->Control(handle, op, value) : Stale();
-            }
-            AnimationStatus SetParameter(const AnimationInstanceHandle &handle, const Uuid &id, const AnimationParam &value) override
-            {
-                auto *system = Get(handle.world);
-                return system ? system->SetParameter(handle, id, value) : Stale();
-            }
-            aurora::SkeletalPoseResult Describe(const void *world, const Uuid &actor) const override
-            {
-                const auto  owner  = registry;
-                const auto *system = Get(world);
-                if (system) {
-                    return ComposePose(owner, system->Describe(actor));
+                aurora::SkeletalPoseResult res;
+                auto                      *sys = FindSystem(static_cast<const World *>(worldPtr));
+                if (sys == nullptr) {
+                    res.state      = aurora::SkeletalPoseState::Error;
+                    res.diagnostic = "world has no Animation subsystem";
+                    return res;
                 }
-                aurora::SkeletalPoseResult result;
-                result.state      = aurora::SkeletalPoseState::Error;
-                result.diagnostic = "World has no Animation subsystem";
-                return result;
-            }
-            aurora::SkeletalPoseResult Query(const aurora::SkeletalPoseIdentity &identity, const aurora::SkeletalRigVersion &rig) const override
-            {
-                auto       result  = Describe(identity.world, identity.actor);
-                const bool current = result.instance.world == identity.world && result.instance.worldEpoch == identity.worldEpoch &&
-                                     result.instance.actor == identity.actor && result.instance.generation &&
-                                     result.instance.generation == identity.generation;
-                // A pending instance owns its identity before its Skeleton version is available.
-                if (!current || (result.state == aurora::SkeletalPoseState::Ready && result.skeleton != rig)) {
-                    result.state      = aurora::SkeletalPoseState::Error;
-                    result.diagnostic = "Animation instance or Skeleton version is stale";
-                    result.models.clear();
-                    result.modelNormals.clear();
+                auto *inst = FindInstance(*sys, actor);
+                if (inst == nullptr) {
+                    res.state      = aurora::SkeletalPoseState::Pending;
+                    res.diagnostic = "actor has no Animation instance";
+                    return res;
                 }
-                return result;
+                return BuildFrozenPoseResult(*sys, *inst);
+            }
+
+            aurora::SkeletalPoseResult Query(const aurora::SkeletalPoseIdentity &identity,
+                                             const aurora::SkeletalRigVersion   &expectedSkeleton) const override
+            {
+                aurora::SkeletalPoseResult res;
+                auto                      *sys = FindSystem(static_cast<const World *>(identity.world));
+                if (sys == nullptr || sys->worldEpoch != identity.worldEpoch) {
+                    res.state      = aurora::SkeletalPoseState::Error;
+                    res.diagnostic = "stale skeletal pose world identity";
+                    return res;
+                }
+                auto *inst = FindInstance(*sys, identity.actor);
+                if (inst == nullptr || inst->generation != identity.generation) {
+                    res.state      = aurora::SkeletalPoseState::Error;
+                    res.diagnostic = "stale skeletal pose instance identity";
+                    return res;
+                }
+                res = BuildFrozenPoseResult(*sys, *inst);
+                if (res.state == aurora::SkeletalPoseState::Ready && expectedSkeleton.asset && res.skeleton != expectedSkeleton) {
+                    res.state      = aurora::SkeletalPoseState::Error;
+                    res.diagnostic = "skeleton version mismatch between AnimationComponent and SkeletalMeshComponent";
+                }
+                return res;
             }
 
         private:
-            System *Get(const void *world) const
+            AnimationWorldSystemImpl *FindSystem(const World *world) const noexcept
             {
-                const auto found = registry->systems.find(world);
-                return registry->active && found != registry->systems.end() ? found->second : nullptr;
+                const auto it = shared->systems.find(world);
+                return it != shared->systems.end() ? it->second : nullptr;
             }
-            std::shared_ptr<Registry> registry;
+
+            static ActorInstance *FindInstance(AnimationWorldSystemImpl &sys, const Uuid &actor) noexcept
+            {
+                const auto it = sys.instances.find(actor);
+                return it != sys.instances.end() ? it->second.get() : nullptr;
+            }
+
+            static Matrix4 ReadActorWorldMatrix(const World *world, const Uuid &actorId)
+            {
+                if (world == nullptr) {
+                    return Matrix4::Identity();
+                }
+                auto *actor = const_cast<World *>(world)->GetActorByUuid(actorId);
+                if (actor == nullptr) {
+                    return Matrix4::Identity();
+                }
+                auto *tr = actor->GetComponent<TransformComponent>();
+                return tr ? tr->GetWorldMatrix() : Matrix4::Identity();
+            }
+
+            static aurora::SkeletalPoseResult BuildFrozenPoseResult(const AnimationWorldSystemImpl &sys, const ActorInstance &inst)
+            {
+                aurora::SkeletalPoseResult res;
+                res.instance = {sys.world, sys.worldEpoch, inst.actorId, inst.generation};
+                res.revision        = inst.poseRevision;
+                res.retainedVersion = inst.retainedVersion;
+                if (inst.bound) {
+                    res.skeleton = {inst.bound->skeletonVersion.asset, inst.bound->skeletonVersion.generation,
+                                    inst.bound->skeletonVersion.revision, inst.bound->skeletonVersion.layout};
+                }
+                if (inst.state == AnimationSourceState::Ready && !inst.frozenModels.empty()) {
+                    res.state        = aurora::SkeletalPoseState::Ready;
+                    res.models       = inst.frozenModels;
+                    res.modelNormals = inst.frozenNormals;
+                } else if (inst.state == AnimationSourceState::Error) {
+                    res.state      = aurora::SkeletalPoseState::Error;
+                    res.diagnostic = inst.diagnostic.message;
+                } else {
+                    res.state      = aurora::SkeletalPoseState::Pending;
+                    res.diagnostic = inst.diagnostic.message;
+                }
+                return res;
+            }
+
+            static AnimationInstanceStatus BuildStatus(const AnimationWorldSystemImpl &sys, const ActorInstance &inst)
+            {
+                AnimationInstanceStatus st;
+                st.handle          = {sys.world, sys.worldEpoch, inst.actorId, inst.generation};
+                st.state           = inst.state;
+                st.diagnostic      = inst.diagnostic;
+                st.poseRevision    = inst.poseRevision;
+                st.rate            = inst.rateOverride;
+                st.playing         = inst.playingOverride;
+                st.retainedVersion = inst.retainedVersion;
+                if (inst.bound) {
+                    st.skeleton      = inst.bound->skeletonVersion;
+                    st.animation     = inst.bound->animationVersion;
+                    st.lastRootDelta = inst.bound->lastRootDelta;
+                    if (inst.spec.mode == AnimationMode::Clip && inst.bound->clip) {
+                        st.time     = inst.bound->player.GetCurrentTime();
+                        st.duration = inst.bound->player.GetDuration();
+                        st.playing  = inst.bound->player.IsPlaying();
+                        st.rate     = inst.bound->player.GetPlayRate();
+                    } else if (inst.spec.mode == AnimationMode::Graph && inst.bound->workspace.IsInitialized()) {
+                        st.playing   = inst.bound->workspace.IsPlaying();
+                        st.rate      = inst.bound->workspace.GetPlayRate();
+                        const auto d = inst.bound->workspace.BuildDebugState();
+                        st.activeState        = d.activeState;
+                        st.destinationState   = d.destinationState;
+                        st.transition         = d.transition;
+                        st.transitionProgress = d.transitionProgress;
+                        for (const auto &[pid, pval] : d.parameters) {
+                            std::string pname;
+                            if (inst.bound->program) {
+                                const uint32_t pIdx = inst.bound->program->FindParameterIndex(pid);
+                                pname               = std::string(inst.bound->program->GetParameterName(pIdx));
+                            }
+                            st.parameters.push_back({pid, std::move(pname), pval});
+                        }
+                        for (const auto &nd : d.nodes) {
+                            st.nodes.push_back({nd.node, nd.time, nd.elapsed, nd.active});
+                        }
+                    }
+                }
+                return st;
+            }
+
+            void EvaluateImmediate(AnimationWorldSystemImpl &sys, ActorInstance &inst)
+            {
+                if (!inst.bound || !inst.bound->skeleton) {
+                    return;
+                }
+                AnimationWorkerScratch scratch;
+                scratch.Reserve(inst.bound->skeleton->GetNumBones());
+                const bool lockRoots = (inst.spec.rootPolicy == AnimationRootPolicy::LockToReference ||
+                                        inst.spec.rootPolicy == AnimationRootPolicy::ExtractDelta);
+                AnimationStatus status;
+                if (inst.spec.mode == AnimationMode::Clip) {
+                    EvaluateClipBound(*inst.bound, 0.f, false, lockRoots, inst.actorId, scratch, status);
+                } else if (inst.spec.mode == AnimationMode::Graph) {
+                    status = inst.bound->workspace.TickControl(0.f);
+                    if (status) {
+                        status = inst.bound->workspace.EvaluateData(scratch, inst.bound->baseModels, &inst.bound->lastRootDelta, lockRoots);
+                    }
+                } else {
+                    inst.bound->localPose = inst.bound->skeleton->GetRefPos()->transforms;
+                    status = AnimPose::ComputeModelMatrices(*inst.bound->skeleton, inst.bound->localPose, Transform::GetIdentity(),
+                                                            inst.bound->baseModels);
+                }
+                if (!status) {
+                    inst.diagnostic      = status;
+                    inst.retainedVersion = !inst.frozenModels.empty();
+                    inst.dirtyEval       = false;
+                    return;
+                }
+                std::vector<Matrix4> models = inst.bound->baseModels;
+                std::vector<Matrix4> normals;
+                AnimationStatus      cDiag;
+                if (ApplyContributorChainRange(inst, sys.world, sys.worldEpoch, 0, inst.contributors.size(), models, normals, cDiag)) {
+                    inst.frozenModels    = std::move(models);
+                    inst.frozenNormals   = std::move(normals);
+                    ++inst.poseRevision;
+                    inst.diagnostic      = AnimationStatus::Ok();
+                    inst.retainedVersion = false;
+                } else {
+                    inst.diagnostic      = cDiag;
+                    inst.retainedVersion = !inst.frozenModels.empty();
+                }
+                inst.dirtyEval = false;
+            }
+
+            std::shared_ptr<HostSharedState> shared;
         };
     } // namespace
+
+    Uuid AnimationWorldHost::GetComponentType() const
+    {
+        return TypeInfo<AnimationComponent>::RegisteredId();
+    }
+
     std::unique_ptr<AnimationWorldHost> CreateAnimationWorldHost()
     {
-        return std::make_unique<Host>();
+        return std::make_unique<AnimationWorldHostImpl>();
     }
+
 } // namespace sky::animation

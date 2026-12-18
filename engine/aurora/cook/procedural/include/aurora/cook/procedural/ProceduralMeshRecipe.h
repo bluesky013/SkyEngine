@@ -67,6 +67,8 @@ namespace sky::aurora::cook {
     };
 
     struct ProceduralMeshPart {
+        std::string     name;
+        std::string     boneTag;
         GeometryStreams streams;
         uint32_t        materialIndex = 0;
         Matrix4         transform     = Matrix4::Identity();

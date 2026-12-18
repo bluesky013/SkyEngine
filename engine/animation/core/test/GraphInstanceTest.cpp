@@ -1,278 +1,335 @@
-#include <algorithm>
-#include <animation/core/AnimationNodeChannel.h>
-#include <animation/graph/GraphInstance.h>
+#include <animation/core/AnimationClip.h>
+#include <animation/core/Skeleton.h>
+#include <animation/graph/CompiledProgram.h>
+
 #include <gtest/gtest.h>
+
+#include <cmath>
 #include <limits>
+#include <unordered_map>
+#include <vector>
 
 using namespace sky;
 using namespace sky::animation;
 
 namespace {
-    AnimClipPtr Constant(float x, uint32_t frames = 4)
+
+    SkeletonPtr MakeThreeBoneRig()
     {
-        AnimClipPtr clip = new AnimationClip(Name("constant"));
-        clip->SetFrameRate(1.f);
-        clip->SetNumFrame(frames);
-        AnimNodeChannelData channel;
-        channel.name           = "root";
-        channel.position.times = {0};
-        channel.position.keys  = {Vector3(x, 0.f, 0.f)};
-        EXPECT_TRUE(clip->AddChannel(new AnimationNodeChannel(channel)));
+        SkeletonData data;
+        data.boneData = {
+            {Name("root"), INVALID_BONE_ID},
+            {Name("spine"), 0},
+            {Name("arm"), 1},
+        };
+        data.refPos.resize(3);
+        data.refPos[1].translation = Vector3(0.f, 1.f, 0.f);
+        data.refPos[2].translation = Vector3(0.f, 1.f, 0.f);
+        return Skeleton::BuildSkeleton(data);
+    }
+
+    AnimClipPtr MakeConstantClip(const char *boneName, Vector3 pos, uint32_t frames = 4, float fps = 1.f)
+    {
+        AnimClipPtr clip = new AnimationClip(Name("Constant"));
+        clip->SetFrameRate(fps);
+        clip->SetSourceFrameCount(frames);
+        AnimBoneTrack track;
+        track.boneName        = Name(boneName);
+        track.position.times  = {0};
+        track.position.values = {pos};
+        EXPECT_TRUE(clip->AddTrack(std::move(track)));
         return clip;
     }
-    struct Fixture {
-        SkeletonPtr          rig;
-        GraphDefinition      graph;
-        GraphInstance::Clips clips;
-        Uuid                 left = Uuid::Create(), right = Uuid::Create();
-        Uuid                 a = Uuid::Create(), b = Uuid::Create();
-        Uuid                 leftNode = Uuid::Create(), rightNode = Uuid::Create();
-        Uuid                 moving = Uuid::Create(), weight = Uuid::Create();
-        Fixture()
+
+    struct StateMachineFixture {
+        SkeletonPtr                           rig;
+        GraphDefinition                       graph;
+        std::unordered_map<Uuid, AnimClipPtr> clips;
+        Uuid                                  leftClip = Uuid::Create(), rightClip = Uuid::Create();
+        Uuid                                  stateA = Uuid::Create(), stateB = Uuid::Create();
+        Uuid                                  leftNode = Uuid::Create(), rightNode = Uuid::Create();
+        Uuid                                  smNode = Uuid::Create(), outNode = Uuid::Create();
+        Uuid                                  movingParam = Uuid::Create(), weightParam = Uuid::Create();
+
+        StateMachineFixture()
         {
-            SkeletonData data;
-            data.boneData = {{Name("root"), INVALID_BONE_ID}, {Name("helper"), 0}};
-            data.refPos.resize(2);
-            data.refPos[1].translation = Vector3(0.f, 3.f, 0.f);
-            rig                        = Skeleton::BuildSkeleton(data);
-            graph.document             = Uuid::Create();
-            graph.skeleton             = Uuid::Create();
-            graph.parameters           = {{moving, "moving", GraphParameterType::Bool, false}, {weight, "weight", GraphParameterType::Float, 0.25f}};
+            rig              = MakeThreeBoneRig();
+            graph.document   = Uuid::Create();
+            graph.skeleton   = Uuid::Create();
+            graph.parameters = {
+                {movingParam, "moving", GraphParameterType::Bool, false},
+                {weightParam, "weight", GraphParameterType::Float, 0.25f},
+            };
+
             GraphNode idle;
             idle.id   = leftNode;
-            idle.clip = left;
+            idle.kind = GraphNodeKind::Clip;
+            idle.clip = leftClip;
             GraphNode walk;
             walk.id   = rightNode;
-            walk.clip = right;
-            GraphNode outputA;
-            outputA.id   = Uuid::Create();
-            outputA.kind = GraphNodeKind::Output;
-            GraphNode outputB;
-            outputB.id       = Uuid::Create();
-            outputB.kind     = GraphNodeKind::Output;
-            graph.nodes      = {idle, outputA, walk, outputB};
-            graph.links      = {{idle.id, GraphPin::Pose, outputA.id, GraphPin::InputA}, {walk.id, GraphPin::Pose, outputB.id, GraphPin::InputA}};
-            graph.states     = {{a, "Idle", outputA.id}, {b, "Walk", outputB.id}};
-            graph.entryState = a;
-            GraphTransition transition;
-            transition.id         = Uuid::Create();
-            transition.from       = a;
-            transition.to         = b;
-            transition.conditions = {{moving, GraphComparison::Equal, true}};
-            graph.transitions.push_back(transition);
-            transition.id                  = Uuid::Create();
-            transition.from                = b;
-            transition.to                  = a;
-            transition.conditions[0].value = false;
-            graph.transitions.push_back(transition);
-            clips.emplace(left, Constant(0.f));
-            clips.emplace(right, Constant(8.f));
+            walk.kind = GraphNodeKind::Clip;
+            walk.clip = rightClip;
+            GraphNode sm;
+            sm.id         = smNode;
+            sm.kind       = GraphNodeKind::StateMachine;
+            sm.entryState = stateA;
+            GraphNode out;
+            out.id   = outNode;
+            out.kind = GraphNodeKind::Output;
+
+            graph.nodes  = {idle, walk, sm, out};
+            graph.output = out.id;
+            graph.links  = {{Uuid::Create(), sm.id, GraphPin::Result, out.id, GraphPin::Pose}};
+            graph.states = {
+                {stateA, "Idle", sm.id, idle.id, "EnterIdle", "ExitIdle"},
+                {stateB, "Walk", sm.id, walk.id, "EnterWalk", "ExitWalk"},
+            };
+
+            GraphTransition toWalk;
+            toWalk.id            = Uuid::Create();
+            toWalk.ownerMachine  = sm.id;
+            toWalk.from          = stateA;
+            toWalk.to            = stateB;
+            toWalk.duration      = 0.f;
+            toWalk.interruptible = false;
+            toWalk.conditions    = {{movingParam, GraphComparison::Equal, true}};
+            graph.transitions.push_back(toWalk);
+
+            GraphTransition toIdle;
+            toIdle.id            = Uuid::Create();
+            toIdle.ownerMachine  = sm.id;
+            toIdle.from          = stateB;
+            toIdle.to            = stateA;
+            toIdle.duration      = 0.f;
+            toIdle.interruptible = false;
+            toIdle.conditions    = {{movingParam, GraphComparison::Equal, false}};
+            graph.transitions.push_back(toIdle);
+
+            clips.emplace(leftClip, MakeConstantClip("root", Vector3(0.f, 0.f, 0.f)));
+            clips.emplace(rightClip, MakeConstantClip("root", Vector3(8.f, 0.f, 0.f)));
         }
-        std::unique_ptr<GraphInstance> Create()
+
+        std::shared_ptr<const CompiledAnimationProgram> Compile() const
         {
             CookedGraph cooked;
-            EXPECT_TRUE(CompileGraphDefinition(graph, cooked));
+            const auto  val = CompileGraphDefinition(graph, cooked);
+            EXPECT_TRUE(val) << (val.diagnostics.empty() ? "" : val.diagnostics[0].message);
             AnimationStatus status;
-            auto            instance = GraphInstance::Create(cooked, rig, clips, status);
+            auto            program = CompiledAnimationProgram::Compile(
+                cooked, rig, [&](const Uuid &id) -> AnimClipPtr {
+                    const auto it = clips.find(id);
+                    return it != clips.end() ? it->second : AnimClipPtr{};
+                },
+                &status);
             EXPECT_TRUE(status) << status.message;
-            return instance;
+            return program;
         }
     };
-    GraphNodeDebug Clock(const GraphInstance &instance, const Uuid &node)
-    {
-        const auto debug = instance.Debug();
-        const auto found = std::find_if(debug.nodes.begin(), debug.nodes.end(), [&](const auto &clock) { return clock.node == node; });
-        EXPECT_NE(found, debug.nodes.end());
-        return found == debug.nodes.end() ? GraphNodeDebug{} : *found;
-    }
+
 } // namespace
 
-TEST(GraphInstance, InstancesOwnParametersPlansAndInactiveClocks)
+TEST(GraphInstanceV3, SharedProgramDrivesIndependentWorkspacesWithoutReallocating)
 {
-    Fixture f;
-    auto    first  = f.Create();
-    auto    second = f.Create();
-    ASSERT_TRUE(first && second);
-    first->SetPlaying(true);
-    second->SetPlaying(true);
-    EXPECT_TRUE(first->SetParameter(f.moving, true));
-    ASSERT_TRUE(first->Tick(1.f));
-    ASSERT_TRUE(second->Tick(0.5f));
-    EXPECT_EQ(first->Debug().activeState, f.b);
-    EXPECT_EQ(second->Debug().activeState, f.a);
-    EXPECT_DOUBLE_EQ(Clock(*first, f.leftNode).elapsed, 0.0);
-    EXPECT_DOUBLE_EQ(Clock(*first, f.rightNode).elapsed, 1.0);
-    EXPECT_DOUBLE_EQ(Clock(*second, f.rightNode).elapsed, 0.0);
-    AnimPose a, b;
-    first->Evaluate(a);
-    second->Evaluate(b);
-    EXPECT_FLOAT_EQ(a.transforms[0].translation.x, 8.f);
-    EXPECT_FLOAT_EQ(b.transforms[0].translation.x, 0.f);
-    EXPECT_FLOAT_EQ(a.transforms[1].translation.y, 3.f);
-    const auto *storage = a.transforms.data();
-    for (uint32_t i = 0; i < 100; ++i) {
-        ASSERT_TRUE(first->Tick(0.01f));
-        first->Evaluate(a);
+    StateMachineFixture f;
+    auto                program = f.Compile();
+    ASSERT_NE(program, nullptr);
+
+    AnimationInstanceWorkspace first;
+    AnimationInstanceWorkspace second;
+    ASSERT_TRUE(first.Initialize(program));
+    ASSERT_TRUE(second.Initialize(program));
+
+    first.SetPlaying(true);
+    second.SetPlaying(true);
+    ASSERT_TRUE(first.SetParameter(f.movingParam, true));
+    ASSERT_TRUE(first.TickControl(1.f));
+    ASSERT_TRUE(second.TickControl(0.5f));
+
+    EXPECT_EQ(first.BuildDebugState().activeState, f.stateB);
+    EXPECT_EQ(second.BuildDebugState().activeState, f.stateA);
+
+    AnimationWorkerScratch scratch;
+    scratch.Reserve(16);
+    std::vector<Matrix4> modelsA(3), modelsB(3);
+    ASSERT_TRUE(first.EvaluateData(scratch, modelsA));
+    ASSERT_TRUE(second.EvaluateData(scratch, modelsB));
+    EXPECT_FLOAT_EQ(modelsA[0][3].x, 8.f);
+    EXPECT_FLOAT_EQ(modelsB[0][3].x, 0.f);
+    EXPECT_FLOAT_EQ(modelsA[1][3].y, 1.f);
+
+    const Matrix4 *ptr = modelsA.data();
+    for (int i = 0; i < 64; ++i) {
+        ASSERT_TRUE(first.TickControl(0.01f));
+        ASSERT_TRUE(first.EvaluateData(scratch, modelsA));
     }
-    EXPECT_EQ(storage, a.transforms.data());
+    EXPECT_EQ(modelsA.data(), ptr);
 }
 
-TEST(GraphInstance, ExitTimeUsesUnwrappedSourceClockAndChecksAtTickStart)
+TEST(GraphInstanceV3, CrossfadeInertializationTriggerAndStateEventsWork)
 {
-    Fixture f;
-    f.graph.transitions[0].hasExitTime    = true;
-    f.graph.transitions[0].timeSourceNode = f.leftNode;
-    f.graph.transitions[0].exitTime       = 0.5f;
-    auto instance                         = f.Create();
-    ASSERT_TRUE(instance);
-    instance->SetPlaying(true);
-    ASSERT_TRUE(instance->SetParameter(f.moving, true));
-    ASSERT_TRUE(instance->Tick(2.f));
-    EXPECT_EQ(instance->Debug().activeState, f.a);
-    ASSERT_TRUE(instance->Tick(0.f));
-    EXPECT_EQ(instance->Debug().activeState, f.b);
-    instance->Stop();
-    ASSERT_TRUE(instance->SetParameter(f.moving, false));
-    instance->SetPlaying(true);
-    ASSERT_TRUE(instance->Tick(10.f));
-    EXPECT_FLOAT_EQ(Clock(*instance, f.leftNode).sampleTime, 2.f);
-    ASSERT_TRUE(instance->SetParameter(f.moving, true));
-    ASSERT_TRUE(instance->Tick(0.f));
-    EXPECT_EQ(instance->Debug().activeState, f.b);
+    StateMachineFixture f;
+    f.graph.transitions[0].duration      = 2.f;
+    f.graph.transitions[0].blendMode     = GraphTransitionBlendMode::Crossfade;
+    f.graph.transitions[0].interruptible = false;
+
+    AnimationInstanceWorkspace ws;
+    ASSERT_TRUE(ws.Initialize(f.Compile()));
+    ws.SetPlaying(true);
+    ASSERT_TRUE(ws.SetParameter(f.movingParam, true));
+
+    ASSERT_TRUE(ws.TickControl(0.5f));
+    const auto dbg = ws.BuildDebugState();
+    EXPECT_EQ(dbg.activeState, f.stateA);
+    EXPECT_EQ(dbg.destinationState, f.stateB);
+    EXPECT_NEAR(dbg.transitionProgress, 0.25f, 1e-4f);
+
+    AnimationWorkerScratch scratch;
+    std::vector<Matrix4>   models;
+    ASSERT_TRUE(ws.EvaluateData(scratch, models));
+    EXPECT_NEAR(models[0][3].x, 2.f, 1e-3f);
+
+    // Inertialization transition decays smoothly from old pose to new target pose.
+    StateMachineFixture fInert;
+    fInert.graph.transitions[0].duration  = 1.f;
+    fInert.graph.transitions[0].blendMode = GraphTransitionBlendMode::Inertialization;
+    AnimationInstanceWorkspace inertWs;
+    ASSERT_TRUE(inertWs.Initialize(fInert.Compile()));
+    inertWs.SetPlaying(true);
+    ASSERT_TRUE(inertWs.EvaluateData(scratch, models));
+    ASSERT_TRUE(inertWs.SetParameter(fInert.movingParam, true));
+    ASSERT_TRUE(inertWs.TickControl(0.5f));
+    ASSERT_TRUE(inertWs.EvaluateData(scratch, models));
+    EXPECT_GT(models[0][3].x, 0.1f);
+    EXPECT_LT(models[0][3].x, 7.9f);
+    ASSERT_TRUE(inertWs.TickControl(1.0f));
+    ASSERT_TRUE(inertWs.EvaluateData(scratch, models));
+    EXPECT_NEAR(models[0][3].x, 8.f, 1e-3f);
 }
 
-TEST(GraphInstance, CrossfadeIsUninterruptibleAndLargeDeltaAdvancesEachSideCorrectly)
+TEST(GraphInstanceV3, BlendSpace1DLayeredBoneBlendCachedPoseSlotAndIkEvaluate)
 {
-    Fixture f;
-    f.graph.transitions[0].duration = 2.f;
-    auto instance                   = f.Create();
-    ASSERT_TRUE(instance);
-    instance->SetPlaying(true);
-    ASSERT_TRUE(instance->SetParameter(f.moving, true));
-    ASSERT_TRUE(instance->Tick(0.5f));
-    auto debug = instance->Debug();
-    EXPECT_EQ(debug.activeState, f.a);
-    EXPECT_EQ(debug.destinationState, f.b);
-    EXPECT_FLOAT_EQ(debug.progress, 0.25f);
-    AnimPose pose;
-    instance->Evaluate(pose);
-    EXPECT_FLOAT_EQ(pose.transforms[0].translation.x, 2.f);
-    ASSERT_TRUE(instance->SetParameter(f.moving, false));
-    ASSERT_TRUE(instance->Tick(4.f));
-    EXPECT_EQ(instance->Debug().activeState, f.b);
-    EXPECT_FALSE(instance->Debug().transition);
-    EXPECT_DOUBLE_EQ(Clock(*instance, f.leftNode).elapsed, 2.0);
-    EXPECT_DOUBLE_EQ(Clock(*instance, f.rightNode).elapsed, 4.5);
-    ASSERT_TRUE(instance->Tick(0.f));
-    EXPECT_EQ(instance->Debug().activeState, f.a);
-    EXPECT_DOUBLE_EQ(Clock(*instance, f.leftNode).elapsed, 0.0);
-}
+    auto rig = MakeThreeBoneRig();
 
-TEST(GraphInstance, PauseRateZeroAndStopPreserveParameterContract)
-{
-    Fixture f;
-    auto    instance = f.Create();
-    ASSERT_TRUE(instance);
-    ASSERT_TRUE(instance->SetParameter(f.moving, true));
-    ASSERT_TRUE(instance->Tick(10.f));
-    EXPECT_EQ(instance->Debug().activeState, f.a);
-    instance->SetPlaying(true);
-    ASSERT_TRUE(instance->SetRate(0.f));
-    ASSERT_TRUE(instance->Tick(10.f));
-    EXPECT_EQ(instance->Debug().activeState, f.a);
-    ASSERT_TRUE(instance->SetRate(2.f));
-    ASSERT_TRUE(instance->Tick(0.5f));
-    EXPECT_DOUBLE_EQ(Clock(*instance, f.rightNode).elapsed, 1.0);
-    EXPECT_FALSE(instance->SetParameter(f.moving, 1.f));
-    EXPECT_FALSE(instance->SetParameter(f.weight, std::numeric_limits<float>::quiet_NaN()));
-    EXPECT_FALSE(instance->SetParameter(Uuid::Create(), true));
-    EXPECT_FALSE(instance->SetRate(-1.f));
-    EXPECT_FALSE(instance->Tick(-1.f));
-    instance->Stop();
-    EXPECT_EQ(instance->Debug().activeState, f.a);
-    EXPECT_FALSE(instance->IsPlaying());
-    instance->SetPlaying(true);
-    ASSERT_TRUE(instance->Tick(0.f));
-    EXPECT_EQ(instance->Debug().activeState, f.b);
-}
+    const Uuid clipIdle = Uuid::Create();
+    const Uuid clipRun  = Uuid::Create();
+    const Uuid clipArm  = Uuid::Create();
+    const Uuid clipHit  = Uuid::Create();
 
-TEST(GraphInstance, BlendParametersClampAndPartialChannelsAlwaysRefillReference)
-{
-    Fixture f;
-    f.graph.states.clear();
-    f.graph.transitions.clear();
-    f.graph.entryState = {};
-    const auto output  = f.graph.nodes[1];
-    f.graph.nodes.erase(f.graph.nodes.begin() + 3);
-    GraphNode blend;
-    blend.id             = Uuid::Create();
-    blend.kind           = GraphNodeKind::Blend2;
-    blend.alphaParameter = f.weight;
-    f.graph.nodes.push_back(blend);
-    f.graph.output = output.id;
-    f.graph.links  = {{f.leftNode, GraphPin::Pose, blend.id, GraphPin::InputA},
-                      {f.rightNode, GraphPin::Pose, blend.id, GraphPin::InputB},
-                      {blend.id, GraphPin::Pose, output.id, GraphPin::InputA}};
-    auto instance  = f.Create();
-    ASSERT_TRUE(instance);
-    AnimPose pose;
-    instance->Evaluate(pose);
-    EXPECT_FLOAT_EQ(pose.transforms[0].translation.x, 2.f);
-    ASSERT_TRUE(instance->SetParameter(f.weight, 10.f));
-    instance->Evaluate(pose);
-    EXPECT_FLOAT_EQ(pose.transforms[0].translation.x, 8.f);
-    pose.transforms[1].translation = Vector3(99.f);
-    ASSERT_TRUE(instance->SetParameter(f.weight, -10.f));
-    instance->Evaluate(pose);
-    EXPECT_FLOAT_EQ(pose.transforms[0].translation.x, 0.f);
-    EXPECT_FLOAT_EQ(pose.transforms[1].translation.y, 3.f);
-}
+    std::unordered_map<Uuid, AnimClipPtr> clips;
+    clips[clipIdle] = MakeConstantClip("root", Vector3(0.f, 0.f, 0.f));
+    clips[clipRun]  = MakeConstantClip("root", Vector3(10.f, 0.f, 0.f));
+    clips[clipArm]  = MakeConstantClip("arm", Vector3(0.f, 1.f, 5.f));
+    clips[clipHit]  = MakeConstantClip("spine", Vector3(0.f, 1.f, 3.f));
 
-TEST(GraphInstance, PriorityAndStableIdBreakTiesWithoutChainedTransitions)
-{
-    Fixture f;
-    auto    second  = f.graph.transitions[0];
-    second.id       = Uuid::Create();
-    second.priority = 2;
-    second.duration = 1.f;
-    f.graph.transitions.push_back(second);
-    f.graph.transitions[0].priority = 1;
-    auto instance                   = f.Create();
-    ASSERT_TRUE(instance);
-    instance->SetPlaying(true);
-    ASSERT_TRUE(instance->SetParameter(f.moving, true));
-    ASSERT_TRUE(instance->Tick(0.f));
-    EXPECT_EQ(instance->Debug().transition, second.id);
-    f.graph.transitions[0].priority = 2;
-    f.graph.transitions[0].duration = 1.f;
-    instance                        = f.Create();
-    ASSERT_TRUE(instance);
-    instance->SetPlaying(true);
-    ASSERT_TRUE(instance->SetParameter(f.moving, true));
-    ASSERT_TRUE(instance->Tick(0.f));
-    const auto expected = second.id.ToString() < f.graph.transitions[0].id.ToString() ? second.id : f.graph.transitions[0].id;
-    EXPECT_EQ(instance->Debug().transition, expected);
-}
+    const Uuid speedParam = Uuid::Create();
+    const Uuid upperMask  = Uuid::Create();
 
-TEST(GraphInstance, ZeroDurationExitClockOnlyAcceptsZeroThreshold)
-{
-    Fixture     f;
-    AnimClipPtr empty = new AnimationClip(Name("empty"));
-    empty->SetFrameRate(1.f);
-    f.clips[f.left]                       = empty;
-    f.graph.transitions[0].hasExitTime    = true;
-    f.graph.transitions[0].timeSourceNode = f.leftNode;
-    f.graph.transitions[0].exitTime       = 0.5f;
+    GraphDefinition g;
+    g.document   = Uuid::Create();
+    g.skeleton   = Uuid::Create();
+    g.parameters = {{speedParam, "Speed", GraphParameterType::Float, 0.5f}};
+    g.boneMasks  = {{upperMask, "ArmOnly", {"arm"}, true}};
+
+    GraphNode bs1d;
+    bs1d.id         = Uuid::Create();
+    bs1d.kind       = GraphNodeKind::BlendSpace1D;
+    bs1d.xParameter = speedParam;
+    bs1d.samples    = {{clipIdle, 0.f, 0.f, 1.f}, {clipRun, 1.f, 0.f, 1.f}};
+
+    GraphNode save;
+    save.id        = Uuid::Create();
+    save.kind      = GraphNodeKind::SaveCachedPose;
+    save.cacheName = "Base";
+
+    GraphNode use;
+    use.id        = Uuid::Create();
+    use.kind      = GraphNodeKind::UseCachedPose;
+    use.cacheName = "Base";
+
+    GraphNode armClip;
+    armClip.id   = Uuid::Create();
+    armClip.kind = GraphNodeKind::Clip;
+    armClip.clip = clipArm;
+
+    GraphNode layered;
+    layered.id       = Uuid::Create();
+    layered.kind     = GraphNodeKind::LayeredBoneBlend;
+    layered.alpha    = 1.f;
+    layered.boneMask = upperMask;
+
+    GraphNode slot;
+    slot.id       = Uuid::Create();
+    slot.kind     = GraphNodeKind::Slot;
+    slot.slotName = "UpperBody";
+
+    GraphNode mod;
+    mod.id                      = Uuid::Create();
+    mod.kind                    = GraphNodeKind::ModifyBone;
+    mod.boneName                = "spine";
+    mod.modifyDelta.translation = Vector3(0.f, 0.5f, 0.f);
+    mod.alpha                   = 1.f;
+
+    GraphNode out;
+    out.id   = Uuid::Create();
+    out.kind = GraphNodeKind::Output;
+
+    g.nodes  = {bs1d, save, use, armClip, layered, slot, mod, out};
+    g.output = out.id;
+    g.links  = {
+        {Uuid::Create(), bs1d.id, GraphPin::Result, save.id, GraphPin::Pose},
+        {Uuid::Create(), use.id, GraphPin::Result, layered.id, GraphPin::BasePose},
+        {Uuid::Create(), armClip.id, GraphPin::Result, layered.id, GraphPin::BlendPose},
+        {Uuid::Create(), layered.id, GraphPin::Result, slot.id, GraphPin::Pose},
+        {Uuid::Create(), slot.id, GraphPin::Result, mod.id, GraphPin::Pose},
+        {Uuid::Create(), mod.id, GraphPin::Result, out.id, GraphPin::Pose},
+    };
+
     CookedGraph cooked;
-    ASSERT_TRUE(CompileGraphDefinition(f.graph, cooked));
+    const auto  val = CompileGraphDefinition(g, cooked);
+    ASSERT_TRUE(val) << (val.diagnostics.empty() ? "" : val.diagnostics[0].message);
+
     AnimationStatus status;
-    EXPECT_EQ(GraphInstance::Create(cooked, f.rig, f.clips, status), nullptr);
-    EXPECT_FALSE(status);
-    f.graph.transitions[0].exitTime = 0.f;
-    auto instance                   = f.Create();
-    ASSERT_TRUE(instance);
-    instance->SetPlaying(true);
-    ASSERT_TRUE(instance->SetParameter(f.moving, true));
-    ASSERT_TRUE(instance->Tick(0.f));
-    EXPECT_EQ(instance->Debug().activeState, f.b);
+    auto            program = CompiledAnimationProgram::Compile(
+        cooked, rig, [&](const Uuid &id) -> AnimClipPtr { return clips.count(id) ? clips[id] : AnimClipPtr{}; }, &status);
+    ASSERT_NE(program, nullptr) << status.message;
+
+    AnimationInstanceWorkspace ws;
+    ASSERT_TRUE(ws.Initialize(program));
+    ws.SetPlaying(true);
+    AnimationWorkerScratch scratch;
+    std::vector<Matrix4>   models;
+    ASSERT_TRUE(ws.TickControl(0.1f));
+    ASSERT_TRUE(ws.EvaluateData(scratch, models));
+
+    EXPECT_NEAR(models[0][3].x, 5.f, 1e-3f);
+    EXPECT_NEAR(models[1][3].y, 1.5f, 1e-3f);
+    EXPECT_NEAR(models[2][3].z, 5.f, 1e-3f);
+
+    ASSERT_TRUE(ws.PlayMontageSlot("UpperBody", clips[clipHit], 0.f, 0.f, 1.f));
+    ASSERT_TRUE(ws.TickControl(0.1f));
+    ASSERT_TRUE(ws.EvaluateData(scratch, models));
+    EXPECT_NEAR(models[1][3].z, 3.f, 1e-3f);
+}
+
+TEST(GraphInstanceV3, RejectsInvalidParametersAndPreservesParametersOnStop)
+{
+    StateMachineFixture f;
+    AnimationInstanceWorkspace ws;
+    ASSERT_TRUE(ws.Initialize(f.Compile()));
+
+    EXPECT_FALSE(ws.SetParameter(f.movingParam, 1.f));
+    EXPECT_FALSE(ws.SetParameter(f.weightParam, std::numeric_limits<float>::quiet_NaN()));
+    EXPECT_FALSE(ws.SetParameter(Uuid::Create(), true));
+    EXPECT_FALSE(ws.SetPlayRate(-1.f));
+    EXPECT_FALSE(ws.TickControl(-1.f));
+
+    ASSERT_TRUE(ws.SetParameterByName("moving", true));
+    ws.SetPlaying(true);
+    ASSERT_TRUE(ws.TickControl(0.1f));
+    EXPECT_EQ(ws.BuildDebugState().activeState, f.stateB);
+
+    ws.SetPlaying(false);
+    ws.ResetToEntry(true);
+    EXPECT_FALSE(ws.IsPlaying());
+    EXPECT_EQ(ws.BuildDebugState().activeState, f.stateA);
 }

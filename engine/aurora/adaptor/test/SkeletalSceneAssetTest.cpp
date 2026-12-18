@@ -3,7 +3,7 @@
 #include "ShaderSourcesFixture.h"
 
 #include <aurora/adaptor/assets/MaterialAsset.h>
-#include <aurora/adaptor/assets/SkeletonAsset.h>
+#include <animation/assets/SkeletonAsset.h>
 #include <aurora/adaptor/assets/SkinAsset.h>
 #include <aurora/adaptor/renderer/SceneAssetSource.h>
 #include <aurora/pipeline/GlobalVariantLayout.h>

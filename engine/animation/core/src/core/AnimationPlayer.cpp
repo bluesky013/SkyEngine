@@ -1,108 +1,95 @@
-//
-// Created by blues on 2026/1/1.
-//
+#include <animation/core/AnimationPlayer.h>
 
 #include <algorithm>
-#include <animation/core/AnimationPlayer.h>
 #include <cmath>
 
 namespace sky {
 
-    AnimationStatus AnimationSequencePlayer::SetPlaying(bool play)
+    void AnimationSequencePlayer::SetClip(const AnimClipPtr &inClip)
     {
-        if (play && !clip) {
-            return {AnimationError::MissingClip, "player has no clip"};
-        }
-        playing = play;
-        return {};
+        clip        = inClip;
+        currentTime = 0.f;
+        elapsedTime = 0.0;
+        atStartZero = true;
     }
 
-    void AnimationSequencePlayer::SetLoop(bool loop)
-    {
-        looping = loop;
-    }
-
-    AnimationStatus AnimationSequencePlayer::SetClip(const AnimClipPtr &inClip)
-    {
-        if (inClip) {
-            const auto status = inClip->Validate();
-            if (!status) {
-                return status;
-            }
-        }
-        clip = inClip;
-        Reset();
-        return {};
-    }
-
-    AnimationStatus AnimationSequencePlayer::SetPlayRate(float rate)
+    bool AnimationSequencePlayer::SetPlayRate(float rate) noexcept
     {
         if (!std::isfinite(rate) || rate < 0.f) {
-            return {AnimationError::InvalidPlayback, "play rate must be finite and nonnegative"};
+            return false;
         }
         playRate = rate;
-        return {};
+        return true;
     }
 
-    AnimationStatus AnimationSequencePlayer::Seek(float time)
+    void AnimationSequencePlayer::Stop() noexcept
     {
-        if (!clip) {
-            return {AnimationError::MissingClip, "player has no clip"};
-        }
-        if (!std::isfinite(time)) {
-            return {AnimationError::InvalidPlayback, "seek time must be finite"};
-        }
-        currentTime = std::clamp(time, 0.f, clip->GetDuration());
-        return {};
-    }
-
-    void AnimationSequencePlayer::Stop()
-    {
-        currentTime = 0.f;
         playing     = false;
+        currentTime = 0.f;
+        elapsedTime = 0.0;
+        atStartZero = true;
     }
 
-    void AnimationSequencePlayer::Reset()
+    bool AnimationSequencePlayer::Seek(float timeSeconds) noexcept
     {
-        Stop();
-        playRate = 1.f;
+        if (!clip || !std::isfinite(timeSeconds)) {
+            return false;
+        }
+        const float duration = GetDuration();
+        currentTime          = std::clamp(timeSeconds, 0.f, duration);
+        elapsedTime          = static_cast<double>(currentTime);
+        atStartZero          = (currentTime == 0.f);
+        return true;
     }
 
-    AnimationStatus AnimationSequencePlayer::Tick(float deltaTime)
+    AnimPlaybackAdvanceResult AnimationSequencePlayer::Advance(float                      deltaTime,
+                                                               float                      weight,
+                                                               const Uuid                &sourceId,
+                                                               animation::AnimEventQueue *outEvents)
     {
-        return Advance(deltaTime);
-    }
+        AnimPlaybackAdvanceResult res;
+        res.prevTime = currentTime;
+        res.currTime = currentTime;
 
-    AnimationStatus AnimationSequencePlayer::Advance(float delta)
-    {
-        if (!std::isfinite(delta) || delta < 0.f) {
-            return {AnimationError::InvalidPlayback, "animation delta must be finite and nonnegative"};
+        if (!clip || !playing || !std::isfinite(deltaTime) || deltaTime <= 0.f) {
+            return res;
         }
-        if (!clip) {
-            return {AnimationError::MissingClip, "player has no clip"};
-        }
-        if (!playing || delta == 0.f || playRate == 0.f) {
-            return {};
-        }
+
         const float duration = clip->GetDuration();
         if (duration <= 0.f) {
-            currentTime = 0.f;
-            playing     = false;
-            return {};
+            playing        = false;
+            res.reachedEnd = true;
+            return res;
         }
-        const double next = static_cast<double>(currentTime) + static_cast<double>(playRate) * delta;
-        if (looping) {
-            currentTime = static_cast<float>(std::fmod(next, static_cast<double>(duration)));
-            if (currentTime >= duration) {
-                currentTime = 0.f;
-            }
+        if (playRate <= 0.f) {
+            return res;
+        }
+
+        const double step = static_cast<double>(deltaTime) * static_cast<double>(playRate);
+        elapsedTime += step;
+
+        const double rawNext = static_cast<double>(currentTime) + step;
+        if (loop) {
+            const double wrapped = std::fmod(rawNext, static_cast<double>(duration));
+            res.loopedWrap       = (rawNext >= static_cast<double>(duration));
+            currentTime          = static_cast<float>(wrapped < 0.0 ? wrapped + duration : wrapped);
         } else {
-            currentTime = static_cast<float>(std::min(next, static_cast<double>(duration)));
-            if (currentTime >= duration) {
-                playing = false;
+            if (rawNext >= static_cast<double>(duration)) {
+                currentTime    = duration;
+                playing        = false;
+                res.reachedEnd = true;
+            } else {
+                currentTime = static_cast<float>(rawNext);
             }
         }
-        return {};
+        res.currTime = currentTime;
+
+        if (outEvents != nullptr && !clip->GetEvents().empty()) {
+            animation::CollectCrossedClipMarkers(
+                clip->GetEvents(), res.prevTime, res.currTime, duration, res.loopedWrap, atStartZero, weight, sourceId, *outEvents);
+        }
+        atStartZero = false;
+        return res;
     }
 
 } // namespace sky

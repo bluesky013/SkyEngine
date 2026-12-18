@@ -5,7 +5,9 @@
 #include <aurora/cook/mesh/AuroraMeshBuilder.h>
 
 #include <aurora/adaptor/assets/MeshAsset.h>
-#include <aurora/adaptor/assets/SkeletonAsset.h>
+#include <animation/assets/AnimationAsset.h>
+#include <animation/assets/SkeletonAsset.h>
+#include <animation/authoring/AnimationClipCompressor.h>
 #include <aurora/adaptor/assets/SkinAsset.h>
 #include <aurora/cook/mesh/MeshAssembler.h>
 #include <aurora/cook/mesh/MeshAssetWriter.h>
@@ -192,6 +194,40 @@ namespace sky::aurora {
                 }
             }
         }
+        struct ExtractedClipEntry {
+            size_t      sourceIndex = 0;
+            std::string key;
+            AnimClipPtr clip;
+            SkeletonPtr skeleton;
+        };
+        std::vector<ExtractedClipEntry> extractedClips;
+        std::unordered_set<std::string> usedClipKeys;
+        for (size_t i = 0; i < sources.size(); ++i) {
+            if (!sources[i].Skinned()) {
+                continue;
+            }
+            animation::SkeletonAssetData tmpRig;
+            cook::WriteSkeletonAsset(sources[i], tmpRig);
+            const auto builtRig = Skeleton::BuildSkeleton(tmpRig);
+            if (!builtRig) {
+                continue;
+            }
+            std::vector<AnimClipPtr> clips;
+            if (cook::LoadMeshAnimationClips(bytes, request.assetInfo->ext, *builtRig, clips) && !clips.empty()) {
+                for (size_t ci = 0; ci < clips.size(); ++ci) {
+                    const std::string baseKey = "clip:" + sources[i].key + ":" + std::string(clips[ci]->GetName().GetStr());
+                    std::string       cKey    = baseKey;
+                    if (!usedClipKeys.insert(cKey).second) {
+                        size_t suffix = ci;
+                        do {
+                            cKey = baseKey + ":" + std::to_string(suffix++);
+                        } while (!usedClipKeys.insert(cKey).second);
+                    }
+                    descriptors.push_back({cKey, "AnimationClip"});
+                    extractedClips.push_back({i, cKey, std::move(clips[ci]), builtRig});
+                }
+            }
+        }
         defaults["mesh"]              = "$source";
         const auto             bundle = request.bundle.empty() ? bundleKey : request.bundle;
         GeneratedAssetManifest manifest;
@@ -207,12 +243,28 @@ namespace sky::aurora {
                 ids.emplace(record.key, record.uuid);
             }
         }
-        auto                    *manager = AssetManager::Get();
+        auto *manager = AssetManager::Get();
+        if (manager == nullptr) {
+            result.error = "AssetManager is unavailable";
+            return;
+        }
+        const auto lookupId = [&](const std::string &key, Uuid &outId) -> bool {
+            const auto it = ids.find(key);
+            if (it == ids.end()) {
+                result.error = "missing generated product id for " + key;
+                return false;
+            }
+            outId = it->second;
+            return true;
+        };
         std::vector<AssetPtr>    products;
         std::vector<Uuid>        dependencies;
         std::unordered_set<Uuid> meshes;
         for (size_t i = 0; i < sources.size(); ++i) {
-            const auto meshId = ids.at(meshKeys[i]);
+            Uuid meshId;
+            if (!lookupId(meshKeys[i], meshId)) {
+                return;
+            }
             if (meshes.insert(meshId).second) {
                 const auto product = manager->CreateBuildAsset(meshId, Name("AuroraMesh"));
                 if (!product) {
@@ -234,8 +286,13 @@ namespace sky::aurora {
             if (!sources[i].Skinned()) {
                 continue;
             }
-            const auto skinProduct = manager->CreateBuildAsset(ids.at("skin:" + sources[i].key), Name("AuroraSkin"));
-            const auto rigProduct  = manager->CreateBuildAsset(ids.at("skeleton:" + sources[i].key), Name("AuroraSkeleton"));
+            Uuid skinId;
+            Uuid rigId;
+            if (!lookupId("skin:" + sources[i].key, skinId) || !lookupId("skeleton:" + sources[i].key, rigId)) {
+                return;
+            }
+            const auto skinProduct = manager->CreateBuildAsset(skinId, Name("AuroraSkin"));
+            const auto rigProduct  = manager->CreateBuildAsset(rigId, Name("AuroraSkeleton"));
             if (!skinProduct || !rigProduct) {
                 result.error = "Skin or Skeleton handler unavailable";
                 return;
@@ -246,6 +303,41 @@ namespace sky::aurora {
             cook::WriteSkeletonAsset(sources[i], std::static_pointer_cast<Asset<sky::Skeleton>>(rigProduct)->Data());
             products.push_back(skinProduct);
             products.push_back(rigProduct);
+        }
+        for (const auto &ec : extractedClips) {
+            Uuid clipId;
+            Uuid rigUuid;
+            if (!lookupId(ec.key, clipId) || !lookupId("skeleton:" + sources[ec.sourceIndex].key, rigUuid)) {
+                return;
+            }
+            const auto clipProduct = manager->CreateBuildAsset(clipId, Name("AnimationClip"));
+            if (!clipProduct) {
+                result.error = "AnimationClip handler unavailable";
+                return;
+            }
+            auto                              clip = ec.clip;
+            animation::AclCompressionSettings aclSettings;
+            AnimationCompressedClip           compressed;
+            if (animation::AnimationClipCompressor::Compress(*clip, *ec.skeleton, aclSettings, compressed)) {
+                clip->GetCompressedPayloadMutable() = std::move(compressed);
+            }
+            clip->CompressAllPlateaus();
+            const auto clipAsset = std::static_pointer_cast<Asset<AnimationClip>>(clipProduct);
+            if (!clipAsset->Data().PopulateFromClip(*clip, rigUuid)) {
+                result.error = "failed to populate extracted AnimationClip product: " + ec.key;
+                return;
+            }
+            std::vector<uint8_t> bulk;
+            if (!clipAsset->Data().BuildBulk(bulk)) {
+                result.error = "failed to serialize extracted AnimationClip bulk: " + ec.key;
+                return;
+            }
+            if (!bulk.empty()) {
+                clipAsset->AddBulk(bulk.data(), bulk.size());
+            }
+            clipAsset->ResetDependencies();
+            clipAsset->AddDependencies(rigUuid);
+            products.push_back(clipProduct);
         }
         if (const auto status = manager->SaveProducts(products, bundle, request.publication); !status) {
             result.error = status.Describe();

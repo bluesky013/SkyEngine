@@ -21,7 +21,7 @@ namespace sky::aurora {
         bool receiveShadow = false;
     };
 
-    enum class SkeletalPoseMode : uint8_t { ReferencePose, SameActorAnimation };
+    enum class SkeletalPoseMode : uint8_t { ReferencePose, SameActorAnimation, FollowActorPose, END };
 
     struct SkeletalMeshComponentData {
         Uuid             mesh;
@@ -29,6 +29,8 @@ namespace sky::aurora {
         Uuid             skeleton;
         Uuid             material;
         SkeletalPoseMode pose                                                = SkeletalPoseMode::ReferencePose;
+        // Target leader actor UUID when pose == FollowActorPose (empty resolves to parent actor).
+        Uuid             poseTargetActor;
         bool             castShadow                                          = true;
         bool             receiveShadow                                       = true;
         bool             operator==(const SkeletalMeshComponentData &) const = default;

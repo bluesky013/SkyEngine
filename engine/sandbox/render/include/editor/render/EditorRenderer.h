@@ -66,6 +66,14 @@ namespace sky::editor {
             encodeWorkersOverride  = encodeWorkers;
             aliasingModeOverride   = aliasingMode;
         }
+        void ConfigureDescriptorBudgets(std::optional<uint32_t> resourceDescriptors,
+                                        std::optional<uint32_t> samplerDescriptors,
+                                        std::optional<uint32_t> descriptorSets)
+        {
+            resourceDescriptorsOverride = resourceDescriptors;
+            samplerDescriptorsOverride  = samplerDescriptors;
+            descriptorSetsOverride      = descriptorSets;
+        }
         bool SetGpuProfilingEnabled(bool enabled)
         {
             return host.Get() ? host.Get()->SetGpuProfilingEnabled(enabled) : false;
@@ -282,6 +290,9 @@ namespace sky::editor {
         std::optional<uint32_t>                       prepareWorkersOverride;
         std::optional<uint32_t>                       encodeWorkersOverride;
         std::optional<aurora::TransientAliasingMode>  aliasingModeOverride;
+        std::optional<uint32_t>                       resourceDescriptorsOverride;
+        std::optional<uint32_t>                       samplerDescriptorsOverride;
+        std::optional<uint32_t>                       descriptorSetsOverride;
         aurora::Extent2D                              sceneExtent{640, 360}, submittedSceneExtent{640, 360};
         uint64_t                                      sceneRevision = 0, viewRevision = 0;
         uint64_t                                      extensionEpoch = 1;

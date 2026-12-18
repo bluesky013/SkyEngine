@@ -4,6 +4,8 @@
 
 #include <memory>
 
-namespace sky::aurora {
+namespace sky::animation {
+
     std::unique_ptr<IAnimationSkeletonSource> CreateAnimationSkeletonSource();
-}
+
+} // namespace sky::animation

@@ -1,3 +1,4 @@
+#include <animation/assets/ClipAssetReflection.h>
 #include <animation/assets/SkeletonAssetReflection.h>
 #include <aurora/adaptor/assets/AuroraAssetReflection.h>
 #include <aurora/cook/image/ImageCookSettings.h>
@@ -8,9 +9,11 @@
 int main(int argc, char **argv)
 {
     testing::InitGoogleTest(&argc, argv);
-    sky::content::RegisterContentAssets(sky::SerializationContext::Get());
-    sky::animation::RegisterSkeletonAssetTypes(sky::SerializationContext::Get());
-    sky::aurora::RegisterAuroraAssetTypes(sky::SerializationContext::Get());
+    auto *ctx = sky::SerializationContext::Get();
+    sky::content::RegisterContentAssets(ctx);
+    sky::animation::RegisterClipAssetTypes(ctx);
+    sky::animation::RegisterSkeletonAssetTypes(ctx);
+    sky::aurora::RegisterAuroraAssetTypes(ctx);
     sky::aurora::cook::RegisterImageCookSettings();
     return RUN_ALL_TESTS();
 }

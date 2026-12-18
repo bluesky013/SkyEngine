@@ -52,6 +52,14 @@ namespace sky::aurora {
         {
             return data.pose;
         }
+        void SetPoseTargetActor(const Uuid &value)
+        {
+            data.poseTargetActor = value;
+        }
+        const Uuid &GetPoseTargetActor() const
+        {
+            return data.poseTargetActor;
+        }
         void SetCastShadow(bool value)
         {
             data.castShadow = value;

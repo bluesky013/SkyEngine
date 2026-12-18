@@ -1,6 +1,8 @@
 #include "animation/editor/CharacterPreview.h"
 
 #include <algorithm>
+#include <animation/core/AnimationClip.h>
+#include <animation/core/Skeleton.h>
 #include <aurora/renderer/ISkeletalPoseSource.h>
 #include <aurora/renderer/ImportedSkinBinding.h>
 #include <cmath>

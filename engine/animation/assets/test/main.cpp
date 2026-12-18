@@ -7,8 +7,9 @@
 int main(int argc, char **argv)
 {
     testing::InitGoogleTest(&argc, argv);
-    sky::ContentReflection(sky::SerializationContext::Get());
-    sky::animation::RegisterGraphAssets(sky::SerializationContext::Get());
-    sky::animation::RegisterSkeletonAssetTypes(sky::SerializationContext::Get());
+    auto *ctx = sky::SerializationContext::Get();
+    sky::animation::RegisterClipAssetTypes(ctx);
+    sky::animation::RegisterGraphAssets(ctx);
+    sky::animation::RegisterSkeletonAssetTypes(ctx);
     return RUN_ALL_TESTS();
 }

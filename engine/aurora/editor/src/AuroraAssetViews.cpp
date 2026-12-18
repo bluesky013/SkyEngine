@@ -12,7 +12,7 @@
 #include <aurora/adaptor/assets/MaterialAsset.h>
 #include <aurora/adaptor/assets/MaterialInstanceAsset.h>
 #include <aurora/adaptor/assets/MeshAsset.h>
-#include <aurora/adaptor/assets/SkeletonAsset.h>
+#include <animation/assets/SkeletonAsset.h>
 #include <aurora/adaptor/assets/SkinAsset.h>
 
 #include <core/math/Vector3.h>
