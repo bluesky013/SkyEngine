@@ -10,7 +10,6 @@
 
 namespace sky::aurora {
 
-    class PreparePlanBuilder;
     class FrameResourceTracking;
     struct FrameRenderTarget {
         FrameOutputInfo  output;
@@ -120,6 +119,7 @@ namespace sky::aurora {
         virtual std::optional<GraphImageHandle>             ResolveImage(const RenderResourceKey &) const        = 0;
         virtual std::variant<FrameError, ShaderPtr>         CreateShader(const RenderTechniqueData &)            = 0;
         virtual std::variant<FrameError, SamplerPtr>        CreateSampler(const Sampler::Descriptor &)           = 0;
+        // Suballocates a read-only GPU buffer slice from shared frame upload pages; never bind as writable storage.
         virtual std::variant<FrameError, RasterBufferRange> Upload(std::span<const std::byte>, BufferUsageFlags, uint64_t alignment = 0) = 0;
         virtual std::variant<FrameError, RasterUniformBinding>
         WriteUniform(uint32_t set, uint32_t binding, std::span<const std::byte>, ShaderResourceType type = ShaderResourceType::UNIFORM_BUFFER) = 0;
@@ -305,6 +305,16 @@ namespace sky::aurora {
         {
             return FrameError{FrameErrorCode::UNSUPPORTED, "Persistent feature buffers are unavailable"};
         }
+        bool HasTemporalResponseDemand() const noexcept
+        {
+            const auto &prepared = GetInputs().prepared;
+            if (!prepared)
+                return false;
+            for (const auto &payload : prepared->extensions)
+                if (payload.conservativeRasterVisibility)
+                    return true;
+            return false;
+        }
     };
 
     // Borrowed handles from the current frame graph, never persistent history.
@@ -378,14 +388,6 @@ namespace sky::aurora {
         virtual void OnRetired()
         {
         }
-    };
-
-    class IScenePrepareFeature {
-    public:
-        virtual ~IScenePrepareFeature()                                = default;
-        virtual Name GetName() const                                   = 0;
-        virtual void RegisterScenePrepare(PreparePlanBuilder &builder) = 0;
-        virtual void RegisterViewPrepare(PreparePlanBuilder &builder)  = 0;
     };
 
     // Registration/removal is coordinator-owned; unload waits for all plan CPU/GPU borrowers.

@@ -8,13 +8,15 @@
 
 namespace sky::aurora {
     class PassResourceBindings;
-    // Per-feature cache of immutable material-set reflection slices keyed by (shader pointer, parameter generation).
+    // Per-feature cache of immutable material-set reflection slices keyed by (shader, generation) per device epoch.
     class SceneMaterialReflectionCache {
     public:
-        const ShaderReflection *FindOrBuild(const Shader &shader);
+        const ShaderReflection *FindOrBuild(const ShaderPtr &shader, uint64_t deviceEpoch);
         void                    Clear() noexcept
         {
             entries.clear();
+            owner = nullptr;
+            epoch = 0;
         }
 
     private:
@@ -30,12 +32,18 @@ namespace sky::aurora {
                 return ptrHash ^ static_cast<size_t>(key.generation * 0x9e3779b97f4a7c15ull + (ptrHash << 6) + (ptrHash >> 2));
             }
         };
-        static constexpr size_t                           kMaxEntries = 256;
-        std::unordered_map<Key, ShaderReflection, KeyHash> entries;
+        struct Entry {
+            ShaderPtr        shader;
+            ShaderReflection reflection;
+        };
+        static constexpr size_t                    kMaxEntries = 256;
+        const Device                              *owner       = nullptr;
+        uint64_t                                   epoch       = 0;
+        std::unordered_map<Key, Entry, KeyHash>    entries;
     };
 
     std::variant<FrameError, ShaderReflection>       SceneMaterialSchema(const Shader &, const RenderMaterialParameters &);
     std::variant<FrameError, const ShaderReflection *>
-                         SceneMaterialSchemaRef(const Shader &, const RenderMaterialParameters &, SceneMaterialReflectionCache &);
+                         SceneMaterialSchemaRef(const ShaderPtr &, const RenderMaterialParameters &, SceneMaterialReflectionCache &, uint64_t deviceEpoch);
     FrameOperationResult BindSceneMaterial(FrameGraphBuildContext &, const RenderMaterialParameters &, PassResourceBindings &);
 } // namespace sky::aurora

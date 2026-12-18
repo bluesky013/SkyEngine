@@ -22,7 +22,15 @@
 
 namespace sky::aurora {
     namespace {
-        using Key = std::tuple<Uuid, Uuid, uint32_t>;
+        struct EntityKey {
+            SceneComponentKey owner;
+            uint32_t          part = 0;
+
+            bool operator<(const EntityKey &other) const noexcept
+            {
+                return std::tie(owner, part) < std::tie(other.owner, other.part);
+            }
+        };
         auto ResourceKey(const RenderResourceKey &key)
         {
             return std::tuple{key.product, key.revision, key.usageVariant, key.deviceEpoch};
@@ -63,7 +71,7 @@ namespace sky::aurora {
             std::shared_ptr<const RenderSkinningData>     skinning;
             Matrix4                                       world = RenderIdentityMatrix();
         };
-        std::map<std::pair<Uuid, Uuid>, SkeletalInstance> skeletal;
+        std::map<SceneComponentKey, SkeletalInstance> skeletal;
         struct Slot {
             RenderEntityRef    id;
             CreateRenderEntity state;
@@ -110,15 +118,24 @@ namespace sky::aurora {
             if (environmentActor == actor && (!component || *component == TypeInfo<EnvironmentComponent>::RegisteredId()))
                 retainedEnvironment.reset();
             ++geometryRevision;
-            instanceGenerations.erase(actor);
-            std::erase_if(skeletal, [&](const auto &item) { return item.first.first == actor && (!component || item.first.second == *component); });
+            const auto matches = [&](const SceneComponentKey &owner) { return owner.actor == actor && (!component || owner.component == *component); };
+            std::erase_if(instanceGenerations, [&](const auto &item) { return matches(item.first); });
+            std::erase_if(skeletal, [&](const auto &item) { return matches(item.first); });
             std::erase_if(active, [&](const auto &item) {
-                if (std::get<0>(item.first) != actor || (component && std::get<1>(item.first) != *component)) {
+                if (!matches(item.first.owner)) {
                     return false;
                 }
                 slots[item.second].retiring = true;
                 return true;
             });
+        }
+        void ResetRuntime()
+        {
+            Bind(nullptr);
+            slots.clear();
+            published.clear();
+            eventIssues.clear();
+            boundScene = {};
         }
         void OnActorAttached(Actor *actor) override
         {
@@ -155,6 +172,8 @@ namespace sky::aurora {
             skeletal.clear();
             snapshotIndex.clear();
             instanceGenerations.clear();
+            eventIssues.clear();
+            issues.clear();
             ++geometryRevision;
             watches.clear();
             for (const auto &[key, index] : active) {
@@ -170,7 +189,7 @@ namespace sky::aurora {
                 }
             }
         }
-        std::optional<RendererError> Upsert(FramePacket &packet, SceneId scene, const Key &key, CreateRenderEntity next)
+        std::optional<RendererError> Upsert(FramePacket &packet, SceneId scene, const EntityKey &key, CreateRenderEntity next)
         {
             if (!IsValidCreateRenderEntity(next)) {
                 return RendererError{.code = RendererErrorCode::INVALID_ARGUMENT, .message = "Scene component contains invalid render values"};
@@ -375,7 +394,8 @@ namespace sky::aurora {
         }
         std::optional<RendererError> Append(FramePacket &packet, SceneId scene, ViewportId output, std::span<Actor *const> extraActors)
         {
-            issues.clear();
+            issues = std::move(eventIssues);
+            eventIssues.clear();
             if (!scene.IsValid() || (packet.sequence == 0u) || (info.deviceEpoch == 0u) || !resources) {
                 return RendererError{.code    = RendererErrorCode::INVALID_ARGUMENT,
                                      .message = "Scene bridge requires a scene, packet sequence and resource source"};
@@ -385,9 +405,9 @@ namespace sky::aurora {
             }
             auto geometry = snapshotsEnabled ? std::make_shared<SceneGeometrySnapshot>() : nullptr;
             boundScene    = scene;
-            std::set<Key>                                          seen;
+            std::set<EntityKey>                                    seen;
             std::map<decltype(ResourceKey({})), RenderResourceKey> used;
-            const auto                                             add = [&](const Key &key, CreateRenderEntity next) {
+            const auto                                             add = [&](const EntityKey &key, CreateRenderEntity next) {
                 seen.insert(key);
                 if (const auto error = Upsert(packet, scene, key, std::move(next))) {
                     issues.push_back(*error);
@@ -433,11 +453,12 @@ namespace sky::aurora {
                             SceneGeometryInstance *instance = nullptr;
                             if (geometry && inWorld) {
                                 instance            = &geometry->instances.emplace_back();
-                                instance->actor     = actor->GetUuid();
-                                instance->component = type;
-                                auto identity       = instanceGenerations.find(instance->actor);
+                                instance->actor             = actor->GetUuid();
+                                instance->component         = type;
+                                const SceneComponentKey key = {instance->actor, instance->component};
+                                auto                    identity = instanceGenerations.find(key);
                                 if (identity == instanceGenerations.end())
-                                    identity = instanceGenerations.emplace(instance->actor, ++nextInstanceGeneration).first;
+                                    identity = instanceGenerations.emplace(key, ++nextInstanceGeneration).first;
                                 instance->generation = identity->second;
                                 instance->mesh       = data.mesh;
                                 instance->material   = data.material;
@@ -521,7 +542,7 @@ namespace sky::aurora {
                                                            .subMesh       = part.part,
                                                            .castShadow    = data.castShadow,
                                                            .receiveShadow = data.receiveShadow};
-                                if (!add({actor->GetUuid(), type, part.part}, std::move(next)) && instance) {
+                                if (!add({{actor->GetUuid(), type}, part.part}, std::move(next)) && instance) {
                                     instance->state   = SceneGeometryState::ERROR;
                                     instance->message = issues.back().message;
                                 }
@@ -562,7 +583,7 @@ namespace sky::aurora {
                                     auto input = provider->Evaluate(world->GetRuntimeId(), actor->GetUuid(), light);
                                     if (const auto *error = std::get_if<RendererError>(&input)) {
                                         issues.push_back(*error);
-                                        seen.insert({actor->GetUuid(), type, 0});
+                                        seen.insert({{actor->GetUuid(), type}, 0});
                                         continue;
                                     }
                                     if (const auto &overrideValue = std::get<std::optional<RenderLightDesc>>(input))
@@ -570,19 +591,20 @@ namespace sky::aurora {
                                 }
                             }
                             next.light = light;
-                            add({actor->GetUuid(), type, 0}, std::move(next));
+                            add({{actor->GetUuid(), type}, 0}, std::move(next));
                         }
                     }
                 }
             }
             if (geometry) {
-                const auto               sourceRevision  = resources->Revision();
-                bool                     semanticChanged = !snapshot || sourceRevision != resourceRevision;
-                std::map<Uuid, uint32_t> nextIndex;
+                const auto                            sourceRevision  = resources->Revision();
+                bool                                  semanticChanged = !snapshot || sourceRevision != resourceRevision;
+                std::map<SceneComponentKey, uint32_t> nextIndex;
                 for (uint32_t i = 0; i < geometry->instances.size(); ++i) {
-                    auto &current = geometry->instances[i];
-                    nextIndex.emplace(current.actor, i);
-                    const auto found = snapshotIndex.find(current.actor);
+                    auto                   &current     = geometry->instances[i];
+                    const SceneComponentKey instanceKey = {current.actor, current.component};
+                    nextIndex.emplace(instanceKey, i);
+                    const auto found = snapshotIndex.find(instanceKey);
                     if (!snapshot || found == snapshotIndex.end()) {
                         geometry->changed.push_back(i);
                         semanticChanged = true;
@@ -617,17 +639,16 @@ namespace sky::aurora {
                         geometry->changed.push_back(i);
                     semanticChanged |= transform || mesh || capability;
                 }
-                for (const auto &[actor, index] : snapshotIndex)
-                    if (!nextIndex.contains(actor)) {
-                        geometry->removed.push_back(actor);
+                for (const auto &[key, index] : snapshotIndex)
+                    if (!nextIndex.contains(key)) {
+                        geometry->removed.push_back(key);
                         semanticChanged = true;
                     }
                 if (semanticChanged)
                     ++geometryRevision;
                 resourceRevision   = sourceRevision;
                 geometry->revision = geometryRevision;
-                if (!snapshot || semanticChanged || !geometry->changed.empty() || !geometry->removed.empty() ||
-                    snapshot->revision != geometryRevision) {
+                if (!snapshot || semanticChanged || !geometry->changed.empty() || !geometry->removed.empty() || snapshot->revision != geometryRevision) {
                     geometry->baseVersion = snapshot ? snapshot->version : 0;
                     geometry->version     = ++snapshotVersion;
                     snapshot              = std::move(geometry);
@@ -751,15 +772,16 @@ namespace sky::aurora {
         bool                                                   snapshotsEnabled = false;
         uint64_t                                               geometryRevision = 0, resourceRevision = 0;
         std::shared_ptr<const SceneGeometrySnapshot>           snapshot;
-        std::map<Uuid, uint32_t>                               snapshotIndex;
-        std::map<Uuid, uint64_t>                               instanceGenerations;
+        std::map<SceneComponentKey, uint32_t>                  snapshotIndex;
+        std::map<SceneComponentKey, uint64_t>                  instanceGenerations;
         uint64_t                                               snapshotVersion = 0, nextInstanceGeneration = 0;
         SceneId                                                boundScene;
         std::map<Uuid, std::unique_ptr<TransformWatch>>        watches;
-        std::map<Key, uint32_t>                                active;
+        std::map<EntityKey, uint32_t>                          active;
         std::vector<Slot>                                      slots;
         std::map<decltype(ResourceKey({})), RenderResourceKey> published;
         std::vector<RendererError>                             issues;
+        std::vector<RendererError>                             eventIssues;
     };
 
     RenderSceneBridge::RenderSceneBridge(RendererInfo info, std::shared_ptr<ISceneResourceSource> resources)
@@ -784,27 +806,24 @@ namespace sky::aurora {
     {
         std::vector<RenderEntityRef> result;
         for (const auto &actor : actors) {
-            const SceneGeometryInstance *geometry = nullptr;
-            if (staticOpaqueOnly) {
-                const auto found = impl->snapshotIndex.find(actor);
-                if (!impl->snapshot || found == impl->snapshotIndex.end())
-                    continue;
-                geometry = &impl->snapshot->instances[found->second];
-                if (geometry->state != SceneGeometryState::READY || !geometry->resources)
-                    continue;
-            }
-            auto it = impl->active.lower_bound(Key{actor, {}, 0});
-            for (; it != impl->active.end() && std::get<0>(it->first) == actor; ++it) {
+            if (staticOpaqueOnly && !impl->snapshot)
+                continue;
+            auto it = impl->active.lower_bound(EntityKey{{actor, {}}, 0});
+            for (; it != impl->active.end() && it->first.owner.actor == actor; ++it) {
                 const auto &slot = impl->slots[it->second];
                 if (!slot.occupied || slot.retiring || slot.destroyQueued)
                     continue;
-                if (geometry) {
-                    if (std::get<1>(it->first) != geometry->component)
+                if (staticOpaqueOnly) {
+                    const auto found = impl->snapshotIndex.find(it->first.owner);
+                    if (found == impl->snapshotIndex.end())
                         continue;
-                    const auto part = std::ranges::find_if(geometry->resources->parts, [&](const auto &part) {
-                        return part.part == std::get<2>(it->first) && SupportsSceneHighlight(*geometry->resources, part);
+                    const auto &geometry = impl->snapshot->instances[found->second];
+                    if (geometry.state != SceneGeometryState::READY || !geometry.resources)
+                        continue;
+                    const auto part = std::ranges::find_if(geometry.resources->parts, [&](const auto &part) {
+                        return part.part == it->first.part && SupportsSceneHighlight(*geometry.resources, part);
                     });
-                    if (part == geometry->resources->parts.end())
+                    if (part == geometry.resources->parts.end())
                         continue;
                 }
                 if (std::ranges::find(result, slot.id) == result.end())
@@ -824,10 +843,7 @@ namespace sky::aurora {
     void RenderSceneBridge::OnEvent(const RendererEvent &event)
     {
         if (std::holds_alternative<RendererStopped>(event)) {
-            impl->Bind(nullptr);
-            impl->slots.clear();
-            impl->published.clear();
-            impl->boundScene = {};
+            impl->ResetRuntime();
             return;
         }
         if (const auto *destroyed = std::get_if<EntityDestroyed>(&event)) {
@@ -838,13 +854,21 @@ namespace sky::aurora {
             }
         }
         if (const auto *destroyed = std::get_if<SceneDestroyed>(&event); (destroyed != nullptr) && destroyed->scene == impl->boundScene) {
-            impl->Bind(nullptr);
-            impl->slots.clear();
-            impl->published.clear();
-            impl->boundScene = {};
+            impl->ResetRuntime();
         }
         if (const auto *failure = std::get_if<ResourceStateChanged>(&event); (failure != nullptr) && failure->state == RenderResourceState::FAILED) {
-            impl->issues.push_back(failure->error);
+            const auto found = impl->published.find(ResourceKey(failure->resource));
+            bool       owned = found != impl->published.end() && found->second == failure->resource;
+            if (!owned) {
+                owned = std::any_of(impl->slots.begin(), impl->slots.end(), [&](const Impl::Slot &slot) {
+                    return slot.occupied && slot.state.mesh.has_value() &&
+                           (slot.state.mesh->mesh.resource == failure->resource || slot.state.mesh->material.resource == failure->resource);
+                });
+            }
+            if (owned) {
+                impl->eventIssues.push_back(failure->error);
+                impl->issues.push_back(failure->error);
+            }
         }
     }
     std::optional<ViewDesc> RenderSceneBridge::Camera(SceneId scene, ViewportId output, Extent2D extent) const

@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <common/FrameEncodingDispatcher.h>
 #include <core/logger/Logger.h>
+#include <core/profile/Profiler.h>
 
 namespace sky::aurora {
     namespace {
@@ -134,6 +135,7 @@ namespace sky::aurora {
 
         bool Encode(VulkanDevice &device, EncodingSession &batch, uint32_t taskIndex, uint32_t worker)
         {
+            SKY_PROFILE_NAME("VkEncode::EncodeFragment")
             if (batch.cancelled.load(std::memory_order_acquire))
                 return true;
             const auto &lease     = batch.ticket.frame.lease;
@@ -407,6 +409,7 @@ namespace sky::aurora {
     }
     FrameRecordResult VulkanDeviceFrameContext::RecordPrimary(EncodingSession &session)
     {
+        SKY_PROFILE_NAME("VkEncode::RecordPrimary")
         auto &plan       = *session.plan;
         auto &profile    = session.profile;
         auto  allocation = AllocatePlanCommand(plan.reservation, 0);

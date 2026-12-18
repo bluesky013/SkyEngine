@@ -5,6 +5,7 @@
 #include "graph/FrameComposer.h"
 #include "frame/ViewportMapping.h"
 #include <algorithm>
+#include <array>
 #include <aurora/rdg/DeviceFrameContext.h>
 #include <aurora/rhi/Device.h>
 #include <bit>
@@ -12,6 +13,7 @@
 #include <cstring>
 #include <numeric>
 #include <set>
+#include <string_view>
 
 namespace sky::aurora {
     FrameOperationResult FrameComposer::CollectImageStatistics(FrameImageStatisticsRequest request)
@@ -227,12 +229,209 @@ namespace sky::aurora {
         epoch = 0;
     }
 
+    namespace {
+        void MixHash(uint64_t &hash, uint64_t value) noexcept
+        {
+            hash ^= value + 0x9e3779b97f4a7c15ull + (hash << 6) + (hash >> 2);
+        }
+
+        void HashBytes(uint64_t &hash, std::span<const uint8_t> bytes) noexcept
+        {
+            uint64_t fnv = 1469598103934665603ull;
+            for (const uint8_t b : bytes)
+                fnv = (fnv ^ b) * 1099511628211ull;
+            MixHash(hash, bytes.size());
+            MixHash(hash, fnv);
+        }
+
+        void HashStage(uint64_t &hash, const ShaderStageArtifactPtr &stage) noexcept
+        {
+            if (!stage) {
+                MixHash(hash, 0);
+                return;
+            }
+            MixHash(hash, stage->runtimeAbiVersion);
+            MixHash(hash, stage->artifactId);
+            MixHash(hash, static_cast<uint64_t>(stage->identity.stage));
+            MixHash(hash, stage->identity.sourceHash);
+            MixHash(hash, stage->identity.variantHash);
+            MixHash(hash, stage->data.size());
+            if (stage->artifactId == 0)
+                HashBytes(hash, stage->data);
+        }
+
+        bool SameReflection(const ShaderReflection &a, const ShaderReflection &b) noexcept;
+
+        ShaderStageArtifactPtr CloneStage(const ShaderStageArtifactPtr &stage)
+        {
+            return stage ? std::make_shared<const ShaderStageArtifact>(*stage) : ShaderStageArtifactPtr{};
+        }
+
+        bool SameStage(const ShaderStageArtifactPtr &a, const ShaderStageArtifactPtr &b) noexcept
+        {
+            if (a == b)
+                return true;
+            if (!a || !b)
+                return false;
+            return a->runtimeAbiVersion == b->runtimeAbiVersion && a->artifactId == b->artifactId && a->identity == b->identity &&
+                   a->data == b->data && a->variantBindings == b->variantBindings && SameReflection(a->reflection, b->reflection);
+        }
+
+        bool SameResource(const ShaderResource &a, const ShaderResource &b) noexcept
+        {
+            return a.name == b.name && a.type == b.type && a.set == b.set && a.binding == b.binding && a.count == b.count &&
+                   a.texture == b.texture && a.sampler == b.sampler && a.descriptorArray == b.descriptorArray && a.access == b.access &&
+                   a.bufferKind == b.bufferKind && a.elementStride == b.elementStride && a.stages == b.stages &&
+                   a.declarationOwner == b.declarationOwner && a.inputAttachmentIndex == b.inputAttachmentIndex;
+        }
+
+        bool SameBlock(const ShaderBlockLayout &a, const ShaderBlockLayout &b) noexcept
+        {
+            return a.name == b.name && a.structName == b.structName && a.set == b.set && a.binding == b.binding && a.size == b.size &&
+                   a.alignment == b.alignment && a.members == b.members;
+        }
+
+        bool SameReflection(const ShaderReflection &a, const ShaderReflection &b) noexcept
+        {
+            if (a.protocolVersion != b.protocolVersion || a.kind != b.kind || a.bindingModel != b.bindingModel || a.usage != b.usage ||
+                a.stages != b.stages || a.complete != b.complete || a.threadGroupSize[0] != b.threadGroupSize[0] ||
+                a.threadGroupSize[1] != b.threadGroupSize[1] || a.threadGroupSize[2] != b.threadGroupSize[2] ||
+                a.vertexInputs != b.vertexInputs || a.nativeBindings != b.nativeBindings || a.pushConstants.size() != b.pushConstants.size() ||
+                a.resources.size() != b.resources.size() || a.blocks.size() != b.blocks.size() ||
+                a.declarations.size() != b.declarations.size() || a.declaredBlocks.size() != b.declaredBlocks.size())
+                return false;
+            for (size_t i = 0; i < a.pushConstants.size(); ++i)
+                if (a.pushConstants[i].offset != b.pushConstants[i].offset || a.pushConstants[i].size != b.pushConstants[i].size ||
+                    a.pushConstants[i].stageFlags != b.pushConstants[i].stageFlags)
+                    return false;
+            for (size_t i = 0; i < a.resources.size(); ++i)
+                if (!SameResource(a.resources[i], b.resources[i]))
+                    return false;
+            for (size_t i = 0; i < a.blocks.size(); ++i)
+                if (!SameBlock(a.blocks[i], b.blocks[i]))
+                    return false;
+            for (size_t i = 0; i < a.declarations.size(); ++i)
+                if (!SameResource(a.declarations[i], b.declarations[i]))
+                    return false;
+            for (size_t i = 0; i < a.declaredBlocks.size(); ++i)
+                if (!SameBlock(a.declaredBlocks[i], b.declaredBlocks[i]))
+                    return false;
+            return true;
+        }
+
+        bool SamePolicies(const std::vector<ShaderBindingPolicy> &a, const std::vector<ShaderBindingPolicy> &b) noexcept
+        {
+            if (a.size() != b.size())
+                return false;
+            for (size_t i = 0; i < a.size(); ++i)
+                if (a[i].set != b[i].set || a[i].binding != b[i].binding || a[i].type != b[i].type)
+                    return false;
+            return true;
+        }
+
+        bool SameAliases(const std::vector<ShaderParameterAlias> &a, const std::vector<ShaderParameterAlias> &b) noexcept
+        {
+            if (a.size() != b.size())
+                return false;
+            for (size_t i = 0; i < a.size(); ++i)
+                if (a[i].alias != b[i].alias || a[i].target != b[i].target)
+                    return false;
+            return true;
+        }
+
+        uint64_t HashTechnique(const RenderTechniqueData &source) noexcept
+        {
+            uint64_t hash = 0x517cc1b727220a95ull;
+            MixHash(hash, static_cast<uint64_t>(source.backend));
+            HashStage(hash, source.vertex);
+            HashStage(hash, source.fragment);
+            HashStage(hash, source.compute);
+            MixHash(hash, ShaderReflectionFingerprint(source.reflection));
+            MixHash(hash, source.bindingPolicies.size());
+            for (const auto &p : source.bindingPolicies) {
+                MixHash(hash, p.set);
+                MixHash(hash, p.binding);
+                MixHash(hash, static_cast<uint64_t>(p.type));
+            }
+            MixHash(hash, source.parameterAliases.size());
+            for (const auto &alias : source.parameterAliases) {
+                MixHash(hash, std::hash<std::string_view>{}(alias.alias));
+                MixHash(hash, std::hash<std::string_view>{}(alias.target));
+            }
+            MixHash(hash, source.specialization.entries.size());
+            for (const auto &e : source.specialization.entries) {
+                MixHash(hash, e.id);
+                MixHash(hash, e.value);
+                MixHash(hash, static_cast<uint64_t>(e.stage));
+                MixHash(hash, static_cast<uint64_t>(e.type));
+                MixHash(hash, std::hash<std::string_view>{}(e.key));
+            }
+            return hash;
+        }
+    } // namespace
+
+    std::variant<FrameError, ShaderPtr> FrameShaderCache::Acquire(Device &device, uint64_t deviceEpoch, const RenderTechniqueData &source)
+    {
+        if (owner != &device || epoch != deviceEpoch) {
+            Clear();
+            owner = &device;
+            epoch = deviceEpoch;
+        }
+        const uint64_t hash = HashTechnique(source);
+        const auto [first, last] = index.equal_range(hash);
+        for (auto it = first; it != last; ++it) {
+            const auto &entry = *it->second;
+            if (entry.backend == source.backend && SameStage(entry.vertex, source.vertex) && SameStage(entry.fragment, source.fragment) &&
+                SameStage(entry.compute, source.compute) && SameReflection(entry.reflection, source.reflection) &&
+                SamePolicies(entry.bindingPolicies, source.bindingPolicies) && SameAliases(entry.parameterAliases, source.parameterAliases) &&
+                entry.specialization.entries == source.specialization.entries) {
+                lru.splice(lru.begin(), lru, it->second);
+                return entry.shader;
+            }
+        }
+        auto created = CreateFrameShader(device, source);
+        if (const auto *error = std::get_if<FrameError>(&created))
+            return *error;
+        auto shader = std::move(std::get<ShaderPtr>(created));
+        constexpr size_t kMaxEntries = 512;
+        if (lru.size() >= kMaxEntries) {
+            const auto tailIt = std::prev(lru.end());
+            const auto [rFirst, rLast] = index.equal_range(tailIt->hash);
+            for (auto it = rFirst; it != rLast; ++it) {
+                if (it->second == tailIt) {
+                    index.erase(it);
+                    break;
+                }
+            }
+            lru.pop_back();
+        }
+        lru.push_front(Entry{hash, source.backend, CloneStage(source.vertex), CloneStage(source.fragment), CloneStage(source.compute),
+                             source.reflection, source.bindingPolicies, source.parameterAliases, source.specialization, shader});
+        index.emplace(hash, lru.begin());
+        return shader;
+    }
+
+    void FrameShaderCache::Clear() noexcept
+    {
+        index.clear();
+        lru.clear();
+        owner = nullptr;
+        epoch = 0;
+    }
+
     FrameComposer::FrameComposer(Device                 &device,
                                  DeviceFrameContext     &context,
                                  FrameGraphBuilder      &builder,
                                  const FrameBuildInputs &inputs,
-                                 FrameSamplerCache      *samplers)
-        : device(device), context(context), builder(builder), inputs(inputs), externalSamplers(samplers)
+                                 FrameSamplerCache      *samplers,
+                                 FrameShaderCache       *shaders)
+        : device(device)
+        , context(context)
+        , builder(builder)
+        , inputs(inputs)
+        , cachedResetEpoch(builder.GetResetEpoch())
+        , externalSamplers(samplers)
+        , externalShaders(shaders)
     {
     }
     void FrameComposer::AddImage(RenderResourceKey key, GraphImageHandle image)
@@ -272,6 +471,8 @@ namespace sky::aurora {
     }
     std::variant<FrameError, ShaderPtr> FrameComposer::CreateShader(const RenderTechniqueData &source)
     {
+        if (externalShaders)
+            return externalShaders->Acquire(device, inputs.lease.context.deviceEpoch, source);
         return CreateFrameShader(device, source);
     }
     std::variant<FrameError, SamplerPtr> FrameComposer::CreateSampler(const Sampler::Descriptor &desc)
@@ -279,12 +480,35 @@ namespace sky::aurora {
         auto &cache = externalSamplers ? *externalSamplers : localSamplers;
         return cache.Acquire(device, inputs.lease.context.deviceEpoch, desc);
     }
+    void FrameComposer::SyncGraphCaches() noexcept
+    {
+        const uint64_t currentEpoch = builder.GetResetEpoch();
+        if (currentEpoch != cachedResetEpoch) {
+            activeUploadPage.reset();
+            uniformUploads.clear();
+            parameterGroups.clear();
+            internedGroups.clear();
+            lastUniformBuffer       = {};
+            lastUniformBufferHandle = {};
+            cachedResetEpoch        = currentEpoch;
+        }
+    }
+
     std::variant<FrameError, RasterBufferRange>
     FrameComposer::Upload(std::span<const std::byte> bytes, BufferUsageFlags usage, uint64_t requestedAlignment)
     {
+        constexpr uint64_t         kDefaultUploadPageSize = 512ull * 1024;
+        constexpr uint64_t         kLargePageGranularity  = 64ull * 1024;
+        constexpr BufferUsageFlags kUploadPageUsage       = BufferUsageFlagBit::VERTEX | BufferUsageFlagBit::INDEX | BufferUsageFlagBit::STORAGE |
+                                                            BufferUsageFlagBit::TRANSFER_DST | BufferUsageFlagBit::TRANSFER_SRC;
+
+        if (builder.IsSealed())
+            return FrameError{FrameErrorCode::INVALID_STATE, "Frame graph builder is already frozen"};
         if (bytes.empty() || bytes.size() % 4 ||
-            !(usage & (BufferUsageFlagBit::VERTEX | BufferUsageFlagBit::INDEX | BufferUsageFlagBit::STORAGE)) || requestedAlignment > 65536u)
+            !(usage & (BufferUsageFlagBit::VERTEX | BufferUsageFlagBit::INDEX | BufferUsageFlagBit::STORAGE)) ||
+            (usage & ~kUploadPageUsage) != BufferUsageFlags{} || requestedAlignment > 65536u)
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Feature uploads require aligned vertex/index/storage bytes"};
+        SyncGraphCaches();
 
         const uint64_t deviceStorageAlign = std::max<uint64_t>(4u, device.GetCapability().minStorageBufferOffsetAlignment);
         const uint64_t baseAlign          = usage.TestBit(BufferUsageFlagBit::STORAGE) ? std::max<uint64_t>(64u, deviceStorageAlign) : 16u;
@@ -307,11 +531,6 @@ namespace sky::aurora {
             return value + add;
         };
 
-        constexpr uint64_t         kDefaultUploadPageSize = 512ull * 1024;
-        constexpr uint64_t         kLargePageGranularity  = 64ull * 1024;
-        constexpr BufferUsageFlags kUploadPageUsage       = BufferUsageFlagBit::VERTEX | BufferUsageFlagBit::INDEX | BufferUsageFlagBit::STORAGE |
-                                                            BufferUsageFlagBit::TRANSFER_DST | BufferUsageFlagBit::TRANSFER_SRC;
-
         bool     reusePage        = false;
         uint64_t alignedGpuOffset = 0;
         if (activeUploadPage) {
@@ -328,15 +547,17 @@ namespace sky::aurora {
         uint64_t coalescePad = 0;
         if (canExtendTail && activeUploadPage->gpuOffset < alignedGpuOffset) {
             const uint64_t pad       = alignedGpuOffset - activeUploadPage->gpuOffset;
-            const auto     available = context.AvailableFrameBufferBytes(inputs.lease, FrameBufferKind::STAGING, 1);
-            if (const auto *availBytes = std::get_if<uint64_t>(&available); availBytes && pad <= 4096 && *availBytes >= pad + bytes.size()) {
+            const auto     available = context.AvailableFrameBufferBytes(inputs.lease, FrameBufferKind::STAGING, 4);
+            // Leave headroom for 4-byte fallback alignment if staging turns out non-contiguous.
+            if (const auto *availBytes = std::get_if<uint64_t>(&available);
+                availBytes && pad <= 4096 && pad + 4 <= *availBytes && bytes.size() <= *availBytes - pad - 4) {
                 constexpr std::array<std::byte, 256> kZeros{};
                 uint64_t                             remaining  = pad;
                 uint64_t                             expected   = activeUploadPage->lastStagingEnd;
                 bool                                 contiguous = true;
                 while (remaining > 0) {
                     const uint64_t chunk  = std::min<uint64_t>(remaining, kZeros.size());
-                    auto           padded = context.WriteFrameBuffer(inputs.lease, FrameBufferKind::STAGING, std::span{kZeros}.first(chunk), 1);
+                    auto           padded = context.WriteFrameBuffer(inputs.lease, FrameBufferKind::STAGING, std::span{kZeros}.first(chunk), 4);
                     if (const auto *error = std::get_if<FrameError>(&padded))
                         return *error;
                     const auto &padSlice = std::get<FrameBufferSlice>(padded);
@@ -352,7 +573,8 @@ namespace sky::aurora {
             }
         }
 
-        auto written = context.WriteFrameBuffer(inputs.lease, FrameBufferKind::STAGING, bytes, canExtendTail ? 1u : 4u);
+        const bool canCoalesce = canExtendTail && (activeUploadPage->gpuOffset + coalescePad == alignedGpuOffset);
+        auto       written     = context.WriteFrameBuffer(inputs.lease, FrameBufferKind::STAGING, bytes, 4u);
         if (const auto *error = std::get_if<FrameError>(&written))
             return *error;
         const auto &slice   = std::get<FrameBufferSlice>(written);
@@ -390,7 +612,7 @@ namespace sky::aurora {
             return RasterBufferRange{handle, 0, slice.size};
         }
 
-        const bool coalesced = canExtendTail && stagingHandle == activeUploadPage->stagingBuffer &&
+        const bool coalesced = canCoalesce && stagingHandle == activeUploadPage->stagingBuffer &&
                                slice.offset == activeUploadPage->lastStagingEnd + coalescePad &&
                                builder.TryExtendTailBufferCopy(activeUploadPage->stagingBuffer, activeUploadPage->gpuBuffer,
                                                                activeUploadPage->lastStagingEnd, activeUploadPage->gpuOffset,
@@ -411,16 +633,39 @@ namespace sky::aurora {
     std::variant<FrameError, RasterUniformBinding>
     FrameComposer::WriteUniform(uint32_t set, uint32_t binding, std::span<const std::byte> bytes, ShaderResourceType type)
     {
+        if (builder.IsSealed())
+            return FrameError{FrameErrorCode::INVALID_STATE, "Frame graph builder is already frozen"};
         if (set >= MAX_SHADER_SETS || binding >= 32 ||
             (type != ShaderResourceType::UNIFORM_BUFFER && type != ShaderResourceType::UNIFORM_BUFFER_DYNAMIC))
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Uniform allocation requires an explicit uniform binding type"};
+        if (bytes.empty())
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Uniform upload is empty"};
         const auto available = context.AvailableFrameBufferBytes(inputs.lease, FrameBufferKind::UNIFORM);
         if (const auto *error = std::get_if<FrameError>(&available))
             return *error;
-        if (const auto found = uniformUploads.find(UniformUploadView{set, binding, type, bytes}); found != uniformUploads.end())
-            return found->second;
-        if (bytes.empty())
-            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Uniform upload is empty"};
+        SyncGraphCaches();
+        uint64_t hash = 1469598103934665603ull;
+        MixHash(hash, (uint64_t(set) << 16) | (uint64_t(binding) << 8) | static_cast<uint64_t>(type));
+        MixHash(hash, bytes.size());
+        size_t offset = 0;
+        while (offset + sizeof(uint64_t) <= bytes.size()) {
+            uint64_t word = 0;
+            std::memcpy(&word, bytes.data() + offset, sizeof(uint64_t));
+            MixHash(hash, word);
+            offset += sizeof(uint64_t);
+        }
+        if (offset < bytes.size()) {
+            uint64_t tail = 0;
+            std::memcpy(&tail, bytes.data() + offset, bytes.size() - offset);
+            MixHash(hash, tail);
+        }
+        const auto [first, last] = uniformUploads.equal_range(hash);
+        for (auto it = first; it != last; ++it) {
+            const auto &entry = it->second;
+            if (entry.set == set && entry.binding == binding && entry.type == type && entry.bytes.size() == bytes.size() &&
+                std::memcmp(entry.bytes.data(), bytes.data(), bytes.size()) == 0)
+                return entry.result;
+        }
         if (bytes.size() > std::get<uint64_t>(available))
             return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Frame uniform allocation budget exhausted"};
         auto written = context.WriteFrameBuffer(inputs.lease, FrameBufferKind::UNIFORM, bytes);
@@ -430,15 +675,23 @@ namespace sky::aurora {
         const bool  dynamic = type == ShaderResourceType::UNIFORM_BUFFER_DYNAMIC;
         if (dynamic && slice.offset > UINT32_MAX)
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Uniform offset exceeds the dynamic offset range"};
-        auto imported = builder.Import(slice.buffer, CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, true);
-        if (const auto *error = std::get_if<FrameError>(&imported))
-            return *error;
+        GraphBufferHandle importedHandle;
+        if (slice.buffer.Get() == lastUniformBuffer.Get() && lastUniformBufferHandle.graph == builder.GetId()) {
+            importedHandle = lastUniformBufferHandle;
+        } else {
+            auto imported = builder.Import(slice.buffer, CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, true);
+            if (const auto *error = std::get_if<FrameError>(&imported))
+                return *error;
+            importedHandle          = std::get<GraphBufferHandle>(imported);
+            lastUniformBuffer       = slice.buffer;
+            lastUniformBufferHandle = importedHandle;
+        }
         RasterUniformBinding result{set,
                                     binding,
-                                    {std::get<GraphBufferHandle>(imported), dynamic ? 0 : slice.offset, bytes.size()},
+                                    {importedHandle, dynamic ? 0 : slice.offset, bytes.size()},
                                     dynamic ? static_cast<uint32_t>(slice.offset) : 0};
         if (uniformUploads.size() < 1024)
-            uniformUploads.emplace(UniformUploadKey{set, binding, type, {bytes.begin(), bytes.end()}}, result);
+            uniformUploads.emplace(hash, UniformUploadEntry{set, binding, type, {bytes.begin(), bytes.end()}, result});
         return result;
     }
     bool FrameComposer::ParameterGroupLess::operator()(const ParameterGroupKey &a, const ParameterGroupKey &b) const
@@ -454,11 +707,14 @@ namespace sky::aurora {
     std::variant<FrameError, FrameBindingGroupUse>
     FrameComposer::MaterializeParameters(ShaderPtr shader, uint32_t set, const ShaderParameterTransactionState &state, RasterBindingDraft resources)
     {
+        if (builder.IsSealed())
+            return FrameError{FrameErrorCode::INVALID_STATE, "Frame graph builder is already frozen"};
         if (!shader || shader->GetDevice() != &device || set >= MAX_SHADER_SETS)
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Invalid parameter group shader/set"};
         const auto available = context.AvailableFrameBufferBytes(inputs.lease, FrameBufferKind::UNIFORM);
         if (const auto *error = std::get_if<FrameError>(&available))
             return *error;
+        SyncGraphCaches();
         FrameBindingGroupUse resourceKey;
         if (auto error = ValidateParameterResources(shader, set, state, resources, &resourceKey))
             return *error;
@@ -507,6 +763,7 @@ namespace sky::aurora {
     {
         if (!shader || shader->GetDevice() != &device || set >= MAX_SHADER_SETS)
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Invalid binding group shader/set"};
+        SyncGraphCaches();
         auto built = FrameGraphServices::InternBindingGroup(std::move(shader), set, std::move(resources));
         if (const auto *error = std::get_if<FrameError>(&built))
             return *error;

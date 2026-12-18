@@ -1203,6 +1203,7 @@ namespace sky::aurora {
                             return *error;
                         }
                         auto program = std::get<RenderTechniqueData>(std::move(*compiled));
+                        PromoteSceneDynamicUniformBindings(authored.tag, program);
                         if (!MatchesSceneSkinningPalette(program.reflection, skeletal)) {
                             return RendererError{RendererErrorCode::UNSUPPORTED,
                                                  "Material technique does not match the component SkinningBatch palette contract: " + authored.tag};
@@ -1254,7 +1255,7 @@ namespace sky::aurora {
                         return Invalid(validation);
                     for (const auto &alias : authored.aliases) {
                         ShaderParameterHandle handle;
-                        const auto            status = table.Resolve(Name(alias.target.c_str()), 2, handle);
+                        const auto            status = table.Resolve(Name(alias.target.c_str()), GetSceneMaterialResourceSet(), handle);
                         if (!properties.contains(alias.alias) ||
                             (status != ShaderParameterLookup::READY && status != ShaderParameterLookup::INACTIVE))
                             return Invalid("Legacy material alias requires an existing value and exact Group 2 key: " + alias.alias);

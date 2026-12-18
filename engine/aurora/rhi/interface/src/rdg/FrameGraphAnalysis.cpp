@@ -369,22 +369,32 @@ namespace sky::aurora {
                 return use.access != FrameAccessMode::READ ||
                        (use.kind == FrameBufferUseKind::STORAGE && use.resourceAccess != ShaderResourceAccess::READ_ONLY);
             };
-            for (size_t i = 0; i < uses.buffers.size(); ++i) {
-                const auto &a      = uses.buffers[i];
-                const bool  aWrite = isWritable(a);
-                for (size_t j = 0; j < i; ++j) {
-                    const auto &b = uses.buffers[j];
-                    if (a.range.buffer.index != b.range.buffer.index)
-                        continue;
-                    const bool bWrite = isWritable(b);
-                    if (!aWrite && !bWrite)
-                        continue;
-                    if (a.kind != b.kind)
-                        return Invalid("A pass cannot combine writable storage with another buffer state");
-                    if (a.resourceAccess != b.resourceAccess)
-                        return Invalid("A pass cannot combine read-only and writable storage on one buffer");
-                    if (!allowOverlappingWrites && a.range.offset < b.range.offset + b.range.size && b.range.offset < a.range.offset + a.range.size)
-                        return Invalid("A pass has conflicting overlapping writable storage buffer accesses");
+            bool anyWritableBuffer = false;
+            for (const auto &buf : uses.buffers) {
+                if (isWritable(buf)) {
+                    anyWritableBuffer = true;
+                    break;
+                }
+            }
+            if (anyWritableBuffer) {
+                for (size_t i = 0; i < uses.buffers.size(); ++i) {
+                    const auto &a      = uses.buffers[i];
+                    const bool  aWrite = isWritable(a);
+                    for (size_t j = 0; j < i; ++j) {
+                        const auto &b = uses.buffers[j];
+                        if (a.range.buffer.index != b.range.buffer.index)
+                            continue;
+                        const bool bWrite = isWritable(b);
+                        if (!aWrite && !bWrite)
+                            continue;
+                        if (a.kind != b.kind)
+                            return Invalid("A pass cannot combine writable storage with another buffer state");
+                        if (a.resourceAccess != b.resourceAccess)
+                            return Invalid("A pass cannot combine read-only and writable storage on one buffer");
+                        if (!allowOverlappingWrites && a.range.offset < b.range.offset + b.range.size &&
+                            b.range.offset < a.range.offset + a.range.size)
+                            return Invalid("A pass has conflicting overlapping writable storage buffer accesses");
+                    }
                 }
             }
             struct ImageCellUse {
@@ -831,18 +841,93 @@ namespace sky::aurora {
                 return {};
             }
 
+            struct PassDrawCache {
+                struct DynamicSlot {
+                    uint32_t              set      = 0;
+                    uint32_t              binding  = 0;
+                    RasterBufferRange     range;
+                    ShaderStageFlags      stages;
+                    const ShaderResource *resource = nullptr;
+                };
+                struct ValidatedBindings {
+                    const Shader                                          *shader = nullptr;
+                    std::array<const FrameBindingGroup *, MAX_SHADER_SETS> groups{};
+                    std::array<uint32_t, MAX_SHADER_SETS>                  dynamicAllowedMask{};
+                    std::vector<DynamicSlot>                               dynamicSlots;
+                    uint64_t                                               workCharge   = 0;
+                    size_t                                                 bindingCount = 0;
+                };
+                std::vector<ValidatedBindings>                                           validatedBindings;
+                std::vector<std::pair<const Shader *, FrameBindingLookup<ShaderResource>>> shaderLookups;
+                const RasterDraw                                                        *lastStaticGeoDraw = nullptr;
+            };
+
             std::optional<FrameError> CollectDraw(const RasterDraw           &draw,
                                                   const FrameRasterPass      &raster,
                                                   const ResolvedRasterColors &colors,
                                                   Extent2D                    extent,
-                                                  Accesses                   &access)
+                                                  Accesses                   &access,
+                                                  PassDrawCache              &passCache)
             {
-                if (const auto error = ValidateBindingGroups(draw.shader.Get(), draw.groups))
-                    return *error;
-                const auto bindings = ResolveRasterBindings(draw);
-                if (const auto error = ChargeAccessWork(draw.vertices.size() + bindings.uniforms.size() + bindings.storage.size() +
-                                                        (draw.indexed ? 1 : 0) + (draw.indirect ? 1 : 0)))
-                    return *error;
+                bool cacheableBindings = draw.shader != nullptr;
+                for (size_t i = 0; cacheableBindings && i < MAX_SHADER_SETS; ++i) {
+                    const auto &use = draw.groups[i];
+                    if (!use.imageUses.empty() || (!use.group && !use.bufferUses.empty())) {
+                        cacheableBindings = false;
+                        break;
+                    }
+                    for (const auto &bu : use.bufferUses) {
+                        if (bu.access != FrameAccessMode::READ) {
+                            cacheableBindings = false;
+                            break;
+                        }
+                    }
+                }
+                std::array<const FrameBindingGroup *, MAX_SHADER_SETS> groupPtrs{};
+                if (cacheableBindings) {
+                    for (size_t i = 0; i < MAX_SHADER_SETS; ++i)
+                        groupPtrs[i] = draw.groups[i].group.get();
+                }
+                const PassDrawCache::ValidatedBindings *cachedBinding = nullptr;
+                if (cacheableBindings) {
+                    for (const auto &entry : passCache.validatedBindings) {
+                        if (entry.shader == draw.shader.Get() && entry.groups == groupPtrs) {
+                            bool overridesValid = true;
+                            for (size_t set = 0; set < MAX_SHADER_SETS && overridesValid; ++set) {
+                                uint32_t seen = 0;
+                                for (const auto &bu : draw.groups[set].bufferUses) {
+                                    if (bu.binding >= 32 || (seen & (1u << bu.binding)) != 0u ||
+                                        (entry.dynamicAllowedMask[set] & (1u << bu.binding)) == 0u) {
+                                        overridesValid = false;
+                                        break;
+                                    }
+                                    seen |= (1u << bu.binding);
+                                }
+                            }
+                            if (overridesValid) {
+                                cachedBinding = &entry;
+                                break;
+                            }
+                        }
+                    }
+                }
+                std::optional<RasterBindingDraft> bindingsOpt;
+                size_t                            bindingCount = 0;
+                if (cachedBinding) {
+                    bindingCount = cachedBinding->bindingCount;
+                    if (const auto error = ChargeAccessWork(draw.vertices.size() + cachedBinding->workCharge +
+                                                            (draw.indexed ? 1 : 0) + (draw.indirect ? 1 : 0)))
+                        return *error;
+                } else {
+                    if (const auto error = ValidateBindingGroups(draw.shader.Get(), draw.groups))
+                        return *error;
+                    bindingsOpt  = ResolveRasterBindings(draw);
+                    const auto &bindings = *bindingsOpt;
+                    bindingCount = bindings.uniforms.size() + bindings.storage.size() + bindings.images.size() + bindings.samplers.size();
+                    if (const auto error = ChargeAccessWork(draw.vertices.size() + bindings.uniforms.size() + bindings.storage.size() +
+                                                            (draw.indexed ? 1 : 0) + (draw.indirect ? 1 : 0)))
+                        return *error;
+                }
                 auto readBuffer = [&](const RasterBufferRange &range, FrameBufferUseKind kind, uint64_t extra = 0,
                                       ShaderStageFlags stages = ShaderStageFlagBit::VS, const ShaderResource *resource = nullptr) {
                     if (extra > UINT64_MAX - range.offset || !ValidBuffer(range.buffer, range.offset + extra, range.size))
@@ -865,8 +950,7 @@ namespace sky::aurora {
                 const bool  indirect = draw.indirect.has_value();
                 if (!draw.shader || (!indirect && !draw.indexed && (!draw.command.vertexCount || !draw.command.instanceCount)))
                     return Invalid("Invalid raster draw");
-                if (draw.vertices.size() > MAX_VERTEX_BINDINGS || draw.attributes.size() > 16 ||
-                    bindings.uniforms.size() + bindings.storage.size() + bindings.images.size() + bindings.samplers.size() > 32 ||
+                if (draw.vertices.size() > MAX_VERTEX_BINDINGS || draw.attributes.size() > 16 || bindingCount > 32 ||
                     draw.depth.compare > CompareOp::ALWAYS || (draw.depth.write && !draw.depth.test) ||
                     ((draw.depth.test || draw.depth.write) && !raster.depth))
                     return Invalid("Invalid raster input budget or depth state");
@@ -896,20 +980,45 @@ namespace sky::aurora {
                         return WithBuffer(Invalid("Invalid indirect draw argument range"), value.arguments.buffer, value.arguments.offset,
                                           value.arguments.size);
                 }
+                const bool sameStaticGeo = [&]() {
+                    if (indirect || !passCache.lastStaticGeoDraw)
+                        return false;
+                    const auto &prev = *passCache.lastStaticGeoDraw;
+                    if (prev.vertices.size() != draw.vertices.size() || prev.attributes.size() != draw.attributes.size() ||
+                        prev.indexed.has_value() != draw.indexed.has_value())
+                        return false;
+                    if (draw.indexed && (prev.indexed->type != draw.indexed->type || prev.indexed->range.buffer != draw.indexed->range.buffer ||
+                                         prev.indexed->range.offset != draw.indexed->range.offset || prev.indexed->range.size != draw.indexed->range.size))
+                        return false;
+                    for (size_t i = 0; i < draw.vertices.size(); ++i) {
+                        const auto &a = prev.vertices[i], &b = draw.vertices[i];
+                        if (a.range.buffer != b.range.buffer || a.range.offset != b.range.offset || a.range.size != b.range.size ||
+                            a.stride != b.stride || a.rate != b.rate)
+                            return false;
+                    }
+                    for (size_t i = 0; i < draw.attributes.size(); ++i) {
+                        const auto &a = prev.attributes[i], &b = draw.attributes[i];
+                        if (a.location != b.location || a.binding != b.binding || a.offset != b.offset || a.format != b.format ||
+                            a.semanticIndex != b.semanticIndex || a.semantic != b.semantic)
+                            return false;
+                    }
+                    return true;
+                }();
                 if (draw.indexed) {
                     const auto &indexed = *draw.indexed;
                     const auto  bytes   = indexed.type == IndexType::U16 ? 2u : 4u;
-                    if ((indexed.type != IndexType::U16 && indexed.type != IndexType::U32) || indexed.range.offset % bytes ||
-                        indexed.range.size < bytes || indexed.range.size > UINT32_MAX || !readBuffer(indexed.range, FrameBufferUseKind::INDEX))
+                    if (!sameStaticGeo && ((indexed.type != IndexType::U16 && indexed.type != IndexType::U32) || indexed.range.offset % bytes ||
+                                           indexed.range.size < bytes || indexed.range.size > UINT32_MAX ||
+                                           !readBuffer(indexed.range, FrameBufferUseKind::INDEX)))
                         return WithBuffer(Invalid("Invalid index input range"), indexed.range.buffer, indexed.range.offset, indexed.range.size);
                     if (!indirect && (!indexed.command.indexCount || !indexed.command.instanceCount ||
                                       (uint64_t(indexed.command.firstIndex) + indexed.command.indexCount) * bytes > indexed.range.size))
                         return WithBuffer(Invalid("Invalid index input range"), indexed.range.buffer, indexed.range.offset, indexed.range.size);
                 }
                 for (const auto &stream : draw.vertices) {
-                    if (!stream.stride || stream.stride > 2048 || stream.range.size > UINT32_MAX || stream.range.offset % 4 || stream.stride % 4 ||
-                        stream.rate > VertexInputRate::PER_INSTANCE || stream.range.size < stream.stride ||
-                        !readBuffer(stream.range, FrameBufferUseKind::VERTEX))
+                    if (!sameStaticGeo && (!stream.stride || stream.stride > 2048 || stream.range.size > UINT32_MAX || stream.range.offset % 4 ||
+                                           stream.stride % 4 || stream.rate > VertexInputRate::PER_INSTANCE || stream.range.size < stream.stride ||
+                                           !readBuffer(stream.range, FrameBufferUseKind::VERTEX)))
                         return WithBuffer(Invalid("Invalid vertex input range/stride"), stream.range.buffer, stream.range.offset, stream.range.size);
                     if (indirect)
                         continue;
@@ -921,108 +1030,171 @@ namespace sky::aurora {
                          (uint64_t(draw.command.firstVertex) + draw.command.vertexCount) * stream.stride > stream.range.size))
                         return WithBuffer(Invalid("Draw exceeds vertex/instance range"), stream.range.buffer, stream.range.offset, stream.range.size);
                 }
-                for (size_t a = 0; a < draw.attributes.size(); ++a) {
-                    const auto &attr         = draw.attributes[a];
-                    const bool  integerSlots = attr.format == Format::U_RGBA8;
-                    if (!integerSlots && (attr.format < Format::F_R32 || attr.format > Format::F_RGBA32))
-                        return FrameError{FrameErrorCode::UNSUPPORTED, "Raster supports float and U_RGBA8 vertex attributes"};
-                    const auto bytes = integerSlots ? 4u : static_cast<uint32_t>(attr.format) * 4;
-                    if (attr.binding >= draw.vertices.size() || attr.location >= 16 || attr.offset % 4 || attr.semantic.empty() ||
-                        attr.semantic.size() > 64 || attr.semantic.find('\0') != std::string::npos ||
-                        attr.offset > draw.vertices[attr.binding].stride || bytes > draw.vertices[attr.binding].stride - attr.offset)
-                        return Invalid("Invalid vertex attribute");
-                    for (size_t b = 0; b < a; ++b)
-                        if (draw.attributes[b].location == attr.location ||
-                            (draw.attributes[b].semantic == attr.semantic && draw.attributes[b].semanticIndex == attr.semanticIndex))
-                            return Invalid("Duplicate vertex attribute");
+                if (!sameStaticGeo) {
+                    for (size_t a = 0; a < draw.attributes.size(); ++a) {
+                        const auto &attr         = draw.attributes[a];
+                        const bool  integerSlots = attr.format == Format::U_RGBA8;
+                        if (!integerSlots && (attr.format < Format::F_R32 || attr.format > Format::F_RGBA32))
+                            return FrameError{FrameErrorCode::UNSUPPORTED, "Raster supports float and U_RGBA8 vertex attributes"};
+                        const auto bytes = integerSlots ? 4u : static_cast<uint32_t>(attr.format) * 4;
+                        if (attr.binding >= draw.vertices.size() || attr.location >= 16 || attr.offset % 4 || attr.semantic.empty() ||
+                            attr.semantic.size() > 64 || attr.semantic.find('\0') != std::string::npos ||
+                            attr.offset > draw.vertices[attr.binding].stride || bytes > draw.vertices[attr.binding].stride - attr.offset)
+                            return Invalid("Invalid vertex attribute");
+                        for (size_t b = 0; b < a; ++b)
+                            if (draw.attributes[b].location == attr.location ||
+                                (draw.attributes[b].semantic == attr.semantic && draw.attributes[b].semanticIndex == attr.semanticIndex))
+                                return Invalid("Duplicate vertex attribute");
+                    }
+                    if (!indirect)
+                        passCache.lastStaticGeoDraw = &draw;
                 }
-                bool occupied[MAX_SHADER_SETS][32]{};
-                auto bind = [&](uint32_t set, uint32_t binding) {
-                    if (set >= MAX_SHADER_SETS || binding >= 32 || occupied[set][binding])
-                        return false;
-                    occupied[set][binding] = true;
-                    return true;
-                };
-                const FrameBindingLookup<ShaderResource> reflection(draw.shader->GetReflection().resources);
-                for (const auto &binding : bindings.uniforms) {
-                    const auto *resource = reflection.Find(binding.set, binding.binding);
-                    if (!bind(binding.set, binding.binding) || binding.range.size > 65536 ||
-                        !readBuffer(binding.range, FrameBufferUseKind::UNIFORM, binding.dynamicOffset,
-                                    resource ? resource->stages : ShaderStageFlags{}, resource))
-                        return WithBuffer(Invalid("Invalid uniform input range/set"), binding.range.buffer, binding.range.offset, binding.range.size);
-                }
-                for (const auto &binding : bindings.storage) {
-                    const auto *resource = reflection.Find(binding.set, binding.binding);
-                    if (!bind(binding.set, binding.binding) || binding.dynamicOffset ||
-                        !readBuffer(binding.range, FrameBufferUseKind::STORAGE, 0, resource ? resource->stages : ShaderStageFlags{}, resource)) {
-                        return WithBuffer(Invalid("Invalid storage input range/set"), binding.range.buffer, binding.range.offset, binding.range.size);
+                if (cachedBinding) {
+                    // Re-validate and record pass read ranges for per-draw dynamic uniform offsets.
+                    for (const auto &slot : cachedBinding->dynamicSlots) {
+                        uint32_t dynOffset = 0;
+                        for (const auto &bu : draw.groups[slot.set].bufferUses) {
+                            if (bu.binding == slot.binding) {
+                                dynOffset = bu.dynamicOffset;
+                                break;
+                            }
+                        }
+                        if (!readBuffer(slot.range, FrameBufferUseKind::UNIFORM, dynOffset, slot.stages, slot.resource))
+                            return WithBuffer(Invalid("Invalid uniform input range/set"), slot.range.buffer, slot.range.offset, slot.range.size);
+                    }
+                } else {
+                    const auto &bindings = *bindingsOpt;
+                    bool        occupied[MAX_SHADER_SETS][32]{};
+                    auto bind = [&](uint32_t set, uint32_t binding) {
+                        if (set >= MAX_SHADER_SETS || binding >= 32 || occupied[set][binding])
+                            return false;
+                        occupied[set][binding] = true;
+                        return true;
+                    };
+                    auto lookupIt = std::ranges::find(passCache.shaderLookups, draw.shader.Get(),
+                                                      &std::pair<const Shader *, FrameBindingLookup<ShaderResource>>::first);
+                    if (lookupIt == passCache.shaderLookups.end()) {
+                        passCache.shaderLookups.emplace_back(draw.shader.Get(), FrameBindingLookup<ShaderResource>(draw.shader->GetReflection().resources));
+                        lookupIt = passCache.shaderLookups.end() - 1;
+                    }
+                    const auto &reflection = lookupIt->second;
+                    uint64_t    imageWork  = 0;
+                    for (const auto &binding : bindings.uniforms) {
+                        const auto *resource = reflection.Find(binding.set, binding.binding);
+                        if (!bind(binding.set, binding.binding) || binding.range.size > 65536 ||
+                            !readBuffer(binding.range, FrameBufferUseKind::UNIFORM, binding.dynamicOffset,
+                                        resource ? resource->stages : ShaderStageFlags{}, resource))
+                            return WithBuffer(Invalid("Invalid uniform input range/set"), binding.range.buffer, binding.range.offset, binding.range.size);
+                    }
+                    for (const auto &binding : bindings.storage) {
+                        const auto *resource = reflection.Find(binding.set, binding.binding);
+                        if (!bind(binding.set, binding.binding) || binding.dynamicOffset ||
+                            !readBuffer(binding.range, FrameBufferUseKind::STORAGE, 0, resource ? resource->stages : ShaderStageFlags{}, resource)) {
+                            return WithBuffer(Invalid("Invalid storage input range/set"), binding.range.buffer, binding.range.offset, binding.range.size);
+                        }
+                    }
+                    for (const auto &binding : bindings.images) {
+                        bool attachmentFeedback = !bind(binding.set, binding.binding) || !ValidImage(binding.image) ||
+                                                  (raster.depth && !raster.depth->readOnly && binding.image == raster.depth->image) ||
+                                                  (raster.depth && raster.depth->resolve && binding.image == raster.depth->resolve->image);
+                        for (uint32_t i = 0; !attachmentFeedback && i < colors.count; ++i)
+                            attachmentFeedback = binding.image == colors.attachments[i].image ||
+                                                 (colors.attachments[i].resolve && binding.image == colors.attachments[i].resolve->image);
+                        if (attachmentFeedback)
+                            return WithImage(Invalid("Invalid sampled image binding or attachment feedback"), binding.image, binding.view);
+                        const auto    &sampled            = data.images[binding.image.index].descriptor;
+                        const auto    *resource           = reflection.Find(binding.set, binding.binding);
+                        const uint32_t expectedComponents = GetImageFormatInfo(sampled.format).components;
+                        if (sampled.format == PixelFormat::D32) {
+                            if (!resource || resource->type != ShaderResourceType::SAMPLED_IMAGE ||
+                                resource->texture.scalarType != ShaderScalarType::FLOAT || resource->texture.components != 1)
+                                return Invalid("Depth sampling requires a float scalar texture binding");
+                        } else if (resource && (resource->texture.scalarType != ShaderScalarType::FLOAT ||
+                                                resource->texture.components != expectedComponents)) {
+                            return Invalid("Sampled image format component count does not match shader texture binding");
+                        }
+                        auto resolved = ResolveRasterImageView(binding.view, sampled);
+                        if (const auto *error = std::get_if<FrameError>(&resolved))
+                            return *error;
+                        const auto    &view  = std::get<RasterImageView>(resolved);
+                        const uint64_t units = uint64_t(view.layerCount) * view.mipCount;
+                        imageWork += units;
+                        if (const auto error = ChargeAccessWork(units))
+                            return WithImage(*error, binding.image, view);
+                        access.resources.images.push_back({binding.image,
+                                                           {view.baseMip, view.mipCount, view.baseLayer, view.layerCount},
+                                                           FrameImageUseKind::SAMPLED,
+                                                           FrameAccessMode::READ,
+                                                           resource ? resource->stages : ShaderStageFlags{}});
+                        for (uint32_t layer = view.baseLayer; layer < view.baseLayer + view.layerCount; ++layer) {
+                            const auto  first   = uint64_t(layer) * sampled.mipLevels + view.baseMip;
+                            const auto &offsets = imageOffsets[binding.image.index];
+                            access.reads.push_back({imageBase + binding.image.index, {offsets[first], offsets[first + view.mipCount]}});
+                        }
+                    }
+                    for (const auto &binding : bindings.inputAttachments) {
+                        if (!bind(binding.set, binding.binding) || !ValidImage(binding.image))
+                            return WithImage(Invalid("Invalid input attachment binding"), binding.image, binding.view);
+                        const auto *resource = reflection.Find(binding.set, binding.binding);
+                        if (!resource || resource->type != ShaderResourceType::INPUT_ATTACHMENT)
+                            return WithImage(Invalid("Input attachment binding requires INPUT_ATTACHMENT shader reflection"), binding.image,
+                                             binding.view);
+                        const auto passInput = std::ranges::find_if(
+                            raster.inputAttachments, [&](const RasterInputAttachment &item) { return item.slot == resource->inputAttachmentIndex; });
+                        if (passInput == raster.inputAttachments.end())
+                            return WithImage(Invalid("Shader input attachment index has no matching pass inputAttachment"), binding.image, binding.view);
+                        if (binding.image != passInput->image || binding.view.type != ImageViewType::VIEW_2D ||
+                            binding.view.baseMip != passInput->view.mip || (binding.view.mipCount && binding.view.mipCount != 1) ||
+                            binding.view.baseLayer != passInput->view.layer || binding.view.layerCount != 1)
+                            return WithImage(Invalid("Input attachment draw binding does not match pass inputAttachment"), binding.image, binding.view);
+                        const auto    &desc               = data.images[binding.image.index].descriptor;
+                        const uint32_t expectedComponents = GetImageFormatInfo(desc.format).components;
+                        if (resource->texture.multisampled != (desc.samples != SampleCount::X1) ||
+                            resource->texture.scalarType != ShaderScalarType::FLOAT ||
+                            (resource->texture.components != expectedComponents && resource->texture.components != 4))
+                            return WithImage(Invalid("Input attachment format or sample count does not match shader reflection"), binding.image,
+                                             binding.view);
+                    }
+                    for (const auto &binding : bindings.samplers)
+                        if (!bind(binding.set, binding.binding) || !binding.sampler)
+                            return Invalid("Invalid sampler binding");
+                    if (auto error = ValidateRasterBindingsImpl(draw, draw.shader->GetReflection(), bindings))
+                        return error;
+                    if (cacheableBindings && passCache.validatedBindings.size() < 256) {
+                        PassDrawCache::ValidatedBindings entry;
+                        entry.shader       = draw.shader.Get();
+                        entry.groups       = groupPtrs;
+                        entry.workCharge   = bindings.uniforms.size() + bindings.storage.size() + imageWork;
+                        entry.bindingCount = bindingCount;
+                        for (const auto &res : draw.shader->GetReflection().resources) {
+                            if (res.type == ShaderResourceType::UNIFORM_BUFFER_DYNAMIC && res.set < MAX_SHADER_SETS && res.binding < 32)
+                                entry.dynamicAllowedMask[res.set] |= (1u << res.binding);
+                        }
+                        bool allUsesDynamic = true;
+                        for (size_t set = 0; set < MAX_SHADER_SETS && allUsesDynamic; ++set) {
+                            for (const auto &bu : draw.groups[set].bufferUses) {
+                                if (bu.binding >= 32 || (entry.dynamicAllowedMask[set] & (1u << bu.binding)) == 0u) {
+                                    allUsesDynamic = false;
+                                    break;
+                                }
+                            }
+                        }
+                        const bool alreadyCached = std::ranges::any_of(passCache.validatedBindings, [&](const auto &existing) {
+                            return existing.shader == entry.shader && existing.groups == entry.groups;
+                        });
+                        if (allUsesDynamic && !alreadyCached) {
+                            for (const auto &binding : bindings.uniforms) {
+                                if (binding.set < MAX_SHADER_SETS && binding.binding < 32 &&
+                                    (entry.dynamicAllowedMask[binding.set] & (1u << binding.binding)) != 0u) {
+                                    const auto *resource = reflection.Find(binding.set, binding.binding);
+                                    entry.dynamicSlots.push_back({binding.set, binding.binding, binding.range,
+                                                                  resource ? resource->stages : ShaderStageFlags{}, resource});
+                                }
+                            }
+                            passCache.validatedBindings.push_back(std::move(entry));
+                        }
                     }
                 }
-                for (const auto &binding : bindings.images) {
-                    bool attachmentFeedback = !bind(binding.set, binding.binding) || !ValidImage(binding.image) ||
-                                              (raster.depth && !raster.depth->readOnly && binding.image == raster.depth->image) ||
-                                              (raster.depth && raster.depth->resolve && binding.image == raster.depth->resolve->image);
-                    for (uint32_t i = 0; !attachmentFeedback && i < colors.count; ++i)
-                        attachmentFeedback = binding.image == colors.attachments[i].image ||
-                                             (colors.attachments[i].resolve && binding.image == colors.attachments[i].resolve->image);
-                    if (attachmentFeedback)
-                        return WithImage(Invalid("Invalid sampled image binding or attachment feedback"), binding.image, binding.view);
-                    const auto    &sampled            = data.images[binding.image.index].descriptor;
-                    const auto    *resource           = reflection.Find(binding.set, binding.binding);
-                    const uint32_t expectedComponents = GetImageFormatInfo(sampled.format).components;
-                    if (sampled.format == PixelFormat::D32) {
-                        if (!resource || resource->type != ShaderResourceType::SAMPLED_IMAGE ||
-                            resource->texture.scalarType != ShaderScalarType::FLOAT || resource->texture.components != 1)
-                            return Invalid("Depth sampling requires a float scalar texture binding");
-                    } else if (resource && (resource->texture.scalarType != ShaderScalarType::FLOAT ||
-                                            resource->texture.components != expectedComponents)) {
-                        return Invalid("Sampled image format component count does not match shader texture binding");
-                    }
-                    auto resolved = ResolveRasterImageView(binding.view, sampled);
-                    if (const auto *error = std::get_if<FrameError>(&resolved))
-                        return *error;
-                    const auto &view = std::get<RasterImageView>(resolved);
-                    if (const auto error = ChargeAccessWork(uint64_t(view.layerCount) * view.mipCount))
-                        return WithImage(*error, binding.image, view);
-                    access.resources.images.push_back({binding.image,
-                                                       {view.baseMip, view.mipCount, view.baseLayer, view.layerCount},
-                                                       FrameImageUseKind::SAMPLED,
-                                                       FrameAccessMode::READ,
-                                                       resource ? resource->stages : ShaderStageFlags{}});
-                    for (uint32_t layer = view.baseLayer; layer < view.baseLayer + view.layerCount; ++layer) {
-                        const auto  first   = uint64_t(layer) * sampled.mipLevels + view.baseMip;
-                        const auto &offsets = imageOffsets[binding.image.index];
-                        access.reads.push_back({imageBase + binding.image.index, {offsets[first], offsets[first + view.mipCount]}});
-                    }
-                }
-                for (const auto &binding : bindings.inputAttachments) {
-                    if (!bind(binding.set, binding.binding) || !ValidImage(binding.image))
-                        return WithImage(Invalid("Invalid input attachment binding"), binding.image, binding.view);
-                    const auto *resource = reflection.Find(binding.set, binding.binding);
-                    if (!resource || resource->type != ShaderResourceType::INPUT_ATTACHMENT)
-                        return WithImage(Invalid("Input attachment binding requires INPUT_ATTACHMENT shader reflection"), binding.image,
-                                         binding.view);
-                    const auto passInput = std::ranges::find_if(
-                        raster.inputAttachments, [&](const RasterInputAttachment &item) { return item.slot == resource->inputAttachmentIndex; });
-                    if (passInput == raster.inputAttachments.end())
-                        return WithImage(Invalid("Shader input attachment index has no matching pass inputAttachment"), binding.image, binding.view);
-                    if (binding.image != passInput->image || binding.view.type != ImageViewType::VIEW_2D ||
-                        binding.view.baseMip != passInput->view.mip || (binding.view.mipCount && binding.view.mipCount != 1) ||
-                        binding.view.baseLayer != passInput->view.layer || binding.view.layerCount != 1)
-                        return WithImage(Invalid("Input attachment draw binding does not match pass inputAttachment"), binding.image, binding.view);
-                    const auto    &desc               = data.images[binding.image.index].descriptor;
-                    const uint32_t expectedComponents = GetImageFormatInfo(desc.format).components;
-                    if (resource->texture.multisampled != (desc.samples != SampleCount::X1) ||
-                        resource->texture.scalarType != ShaderScalarType::FLOAT ||
-                        (resource->texture.components != expectedComponents && resource->texture.components != 4))
-                        return WithImage(Invalid("Input attachment format or sample count does not match shader reflection"), binding.image,
-                                         binding.view);
-                }
-                for (const auto &binding : bindings.samplers)
-                    if (!bind(binding.set, binding.binding) || !binding.sampler)
-                        return Invalid("Invalid sampler binding");
-                if (auto error = ValidateRasterBindingsImpl(draw, draw.shader->GetReflection(), bindings))
-                    return error;
                 const auto validBlend = [](const BlendState &blend) {
                     return blend.writeMask <= 0xF && blend.srcColor <= BlendFactor::ONE_MINUS_SRC1_ALPHA &&
                            blend.dstColor <= BlendFactor::ONE_MINUS_SRC1_ALPHA && blend.srcAlpha <= BlendFactor::ONE_MINUS_SRC1_ALPHA &&
@@ -1433,8 +1605,9 @@ namespace sky::aurora {
                         {input.image, view.range, FrameImageUseKind::INPUT_ATTACHMENT, FrameAccessMode::READ, ShaderStageFlagBit::FS});
                 }
 
+                PassDrawCache passCache;
                 for (const auto &draw : raster.draws) {
-                    if (auto error = CollectDraw(draw, raster, colors, extent, access))
+                    if (auto error = CollectDraw(draw, raster, colors, extent, access, passCache))
                         return error;
                 }
 
@@ -1706,13 +1879,15 @@ namespace sky::aurora {
             const FrameBindingLookup<RasterImageBinding>   images(bindings.images);
             const FrameBindingLookup<RasterImageBinding>   inputAttachments(bindings.inputAttachments);
             const FrameBindingLookup<RasterSamplerBinding> samplers(bindings.samplers);
+            std::array<uint32_t, MAX_SHADER_SETS> seenBindings{};
             for (size_t i = 0; i < reflection.resources.size(); ++i) {
                 const auto &resource = reflection.resources[i];
                 if (!IsRasterResourceSupported(resource))
                     return FrameError{FrameErrorCode::UNSUPPORTED, "Unsupported raster descriptor shape/type/count/set"};
-                for (size_t j = 0; j < i; ++j)
-                    if (reflection.resources[j].set == resource.set && reflection.resources[j].binding == resource.binding)
-                        return Invalid("Duplicate reflected binding");
+                const uint32_t bit = 1u << resource.binding;
+                if ((seenBindings[resource.set] & bit) != 0u)
+                    return Invalid("Duplicate reflected binding");
+                seenBindings[resource.set] |= bit;
                 if (resource.type == ShaderResourceType::SAMPLED_IMAGE) {
                     const auto *binding = images.Find(resource.set, resource.binding);
                     if (!binding || resource.texture.arrayed != (binding->view.type == ImageViewType::VIEW_2D_ARRAY))

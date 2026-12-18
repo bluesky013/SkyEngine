@@ -182,6 +182,8 @@ namespace sky::aurora {
                 fn(scene->ExternalId(entities[i]), meshes[i]);
         }
         CpuPrepareSelection     SelectPrepareInputs() const;
+        uint64_t                StoreId() const noexcept;
+        uint64_t                MeshBindingVersion() const noexcept;
         bool                    IsFailed() const;
         std::shared_ptr<const FrozenCpuFrame> Freeze();
         bool                                  IsFrozen() const;

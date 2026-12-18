@@ -223,6 +223,7 @@ namespace sky::aurora {
 #endif
         data   = {};
         id     = 0;
+        ++resetEpoch;
         sealed = false;
         return FrameOperationComplete{};
     }

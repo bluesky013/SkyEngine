@@ -4,6 +4,7 @@
 #pragma once
 
 #include <aurora/adaptor/renderer/ISceneRenderExtensionSource.h>
+#include <aurora/adaptor/renderer/SceneExtensionRegistration.h>
 #include <memory>
 #include <unordered_map>
 #include <weather/EnvironmentFrame.h>
@@ -31,15 +32,10 @@ namespace sky::weather {
             Uuid             attachment;
             EnvironmentFrame frame;
         };
-        void                                       ReportIssues(std::vector<EnvironmentBindingIssue> next);
-        std::unordered_map<Uuid, WorldFrame>       worldFrames;
-        std::vector<EnvironmentBindingIssue>       issues;
-        std::shared_ptr<EnvironmentRenderFeature>  feature;
-        aurora::ShaderResources                    shaders;
-        std::shared_ptr<EnvironmentFrameEvaluator> evaluator;
-        aurora::RenderFeatureId                    id;
-        aurora::RenderFeatureId                    registeredScene;
-        uint64_t                                   hostEpoch   = 0;
-        uint64_t                                   deviceEpoch = 0;
+        void                                                         ReportIssues(std::vector<EnvironmentBindingIssue> next);
+        std::unordered_map<Uuid, WorldFrame>                         worldFrames;
+        std::vector<EnvironmentBindingIssue>                         issues;
+        std::shared_ptr<EnvironmentFrameEvaluator>                   evaluator;
+        aurora::SceneExtensionRegistration<EnvironmentRenderFeature> registration;
     };
 } // namespace sky::weather

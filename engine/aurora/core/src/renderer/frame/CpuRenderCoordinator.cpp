@@ -1,6 +1,7 @@
 #include "frame/CpuRenderCoordinator.h"
 
 #include <atomic>
+#include <core/profile/Profiler.h>
 #include <thread>
 #include <type_traits>
 
@@ -121,26 +122,37 @@ namespace sky::aurora {
                     if (failure)
                         Close();
                 }
-                auto packet = runtime ? input->WaitPopFor(std::chrono::milliseconds(1)) : input->WaitPop();
+                auto packet = [&] {
+                    SKY_PROFILE_NAME("Coordinator::WaitPopFor")
+                    return runtime ? input->WaitPopFor(std::chrono::milliseconds(1)) : input->WaitPop();
+                }();
                 if (!packet) {
                     if (input->IsClosed())
                         break;
                     continue;
                 }
+                SKY_PROFILE_NAME("Coordinator::ApplyAndPrepare")
                 CpuPacketCompleted result;
                 result.application.sequence = packet->sequence;
                 if (failure) {
                     result.application.error = RendererError{RendererErrorCode::NOT_READY, {}};
                 } else {
-                    if (runtime)
+                    if (runtime) {
+                        SKY_PROFILE_NAME("Coordinator::Validate")
                         result.application.error = runtime->Validate(*packet);
-                    if (!result.application.error)
+                    }
+                    if (!result.application.error) {
+                        SKY_PROFILE_NAME("Coordinator::StoreApply")
                         result.application = store->Apply(*packet, pendingDeferred ? &pendingDeferred->deferred : nullptr, runtime != nullptr);
+                    }
                     if (result.application.Succeeded()) {
                         pendingDeferred.reset();
-                        if (runtime)
+                        if (runtime) {
+                            SKY_PROFILE_NAME("Coordinator::RuntimeApplied")
                             failure = runtime->Applied(*store, *packet, result.application);
+                        }
                         if (!failure) {
+                            SKY_PROFILE_NAME("Coordinator::Prepare")
                             result.preparationAttempted = true;
                             failure                     = Prepare(*store, result);
                             if (failure && runtime && runtime->RecoverPrepareFailure(result))
@@ -152,9 +164,13 @@ namespace sky::aurora {
                     if (failure) {
                         Close();
                     }
-                    // Prepare returning (including failure) does not prove that captured contexts/read views have drained.
-                    store->WaitUntilUnfrozen();
+                    {
+                        SKY_PROFILE_NAME("Coordinator::WaitUnfrozen")
+                        // Prepare returning (including failure) does not prove that captured contexts/read views have drained.
+                        store->WaitUntilUnfrozen();
+                    }
                     if (runtime && result.application.Succeeded()) {
+                        SKY_PROFILE_NAME("Coordinator::RuntimePrepared")
                         auto execution = runtime->Prepared(*store, result);
                         if (execution && !failure)
                             failure = std::move(execution);

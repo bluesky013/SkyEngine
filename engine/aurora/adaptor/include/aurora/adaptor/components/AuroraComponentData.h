@@ -21,7 +21,7 @@ namespace sky::aurora {
         bool receiveShadow = false;
     };
 
-    enum class SkeletalPoseMode : uint8_t { ReferencePose, SameActorAnimation };
+    enum class SkeletalPoseMode : uint8_t { ReferencePose, SameActorAnimation, END };
 
     struct SkeletalMeshComponentData {
         Uuid             mesh;

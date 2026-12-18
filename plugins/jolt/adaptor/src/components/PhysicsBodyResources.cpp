@@ -119,7 +119,7 @@ namespace sky::phy {
         desc.transform.scale = scale;
         desc.linearDamping   = Vector3(data.linearDamping, data.linearDamping, data.linearDamping);
         desc.angularDamping  = Vector3(data.angularDamping, data.angularDamping, data.angularDamping);
-        if (data.shapeSource > PhysicsShapeSource::Asset)
+        if (data.shapeSource >= PhysicsShapeSource::END)
             return fail({PhysicsError::InvalidArgument, "Unknown shape source"});
         if (!ValidateBodyDesc(desc, &error))
             return fail({PhysicsError::InvalidArgument, error});

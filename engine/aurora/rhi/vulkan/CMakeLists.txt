@@ -8,11 +8,6 @@ elseif(${CMAKE_SYSTEM_NAME} STREQUAL "Darwin")
     # Aurora.Vulkan compiles with VK_NO_PROTOTYPES against 3rdParty::vulkan_headers
     # and dlopen()s libvulkan/MoltenVK at runtime; Vulkan SDK is optional at build time.
     find_package(Vulkan QUIET)
-    if (Vulkan_FOUND)
-        add_library(MoltenVk INTERFACE IMPORTED GLOBAL)
-        target_link_libraries(MoltenVk INTERFACE ${Vulkan_LIBRARIES})
-        target_include_directories(MoltenVk INTERFACE ${Vulkan_INCLUDE_DIRS})
-    endif()
 
 elseif(ANDROID)
     file(GLOB_RECURSE PLATFORM_SRC platform/android/*)
@@ -36,7 +31,6 @@ sky_add_library(TARGET Aurora.Vulkan SHARED
         Aurora.FrameBackend.Static
         3rdParty::vulkan_headers
         3rdParty::vma
-        ${MoltenVk}
 )
 
 target_compile_definitions(Aurora.Vulkan PUBLIC VK_NO_PROTOTYPES)

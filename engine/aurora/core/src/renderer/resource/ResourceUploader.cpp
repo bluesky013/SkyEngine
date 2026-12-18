@@ -650,4 +650,8 @@ namespace sky::aurora {
     {
         return state->resourceBytes;
     }
+    bool ResourceUploader::HasPendingWork() const noexcept
+    {
+        return state->terminal.has_value() || !state->resources.empty() || !state->batches.empty();
+    }
 } // namespace sky::aurora

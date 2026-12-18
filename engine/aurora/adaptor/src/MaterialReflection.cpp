@@ -26,103 +26,115 @@ namespace sky::aurora {
 
     namespace {
 
-        void LoadPropertyValueJson(MaterialPropertyValue &out, uint32_t index, const rapidjson::Value &v)
+        template <typename E>
+        bool LoadOptionalJsonEnum(const rapidjson::Value &obj, const char *key, E &out)
         {
-            Sampler::Descriptor invalid;
-            invalid.minFilter  = static_cast<Filter>(UINT32_MAX);
-            out                = invalid;
-            const auto numbers = [&](rapidjson::SizeType count) {
-                return v.IsArray() && v.Size() == count && std::all_of(v.Begin(), v.End(), [](const auto &item) { return item.IsNumber(); });
-            };
-            if (index == 0 && v.IsNumber()) {
-                out = v.IsNumber() ? static_cast<float>(v.GetDouble()) : 0.0f;
-            } else if (index == 1 && numbers(2)) {
-                Vector2 x{};
-                for (int i = 0; i < 2; ++i) {
-                    x.v[i] = static_cast<float>(v[static_cast<rapidjson::SizeType>(i)].GetDouble());
-                }
-                out = x;
-            } else if (index == 2 && numbers(3)) {
-                Vector3 x{};
-                for (int i = 0; i < 3; ++i) {
-                    x.v[i] = static_cast<float>(v[static_cast<rapidjson::SizeType>(i)].GetDouble());
-                }
-                out = x;
-            } else if (index == 3 && numbers(4)) {
-                Vector4 x{};
-                for (int i = 0; i < 4; ++i) {
-                    x.v[i] = static_cast<float>(v[static_cast<rapidjson::SizeType>(i)].GetDouble());
-                }
-                out = x;
-            } else if (index == 4 && numbers(16)) {
-                Matrix4 x{};
-                for (int i = 0; i < 16; ++i) {
-                    x.v[i] = static_cast<float>(v[static_cast<rapidjson::SizeType>(i)].GetDouble());
-                }
-                out = x;
-            } else if (index == 5 && v.IsInt()) {
-                out = v.IsInt() ? v.GetInt() : 0;
-            } else if (index == 6 && v.IsUint()) {
-                out = v.IsUint() ? v.GetUint() : 0u;
-            } else if (index == 7 && v.IsBool()) {
-                out = v.IsBool() ? v.GetBool() : false;
-            } else if (index == 8 && v.IsString()) {
-                out = v.IsString() ? Uuid::CreateFromString(v.GetString()) : Uuid{};
-            } else if (index == 9) {
-                Sampler::Descriptor sampler;
-                bool                valid = v.IsObject();
-                if (valid) {
-                    const auto integer = [&](const char *key, auto &field) {
-                        if (!v.HasMember(key))
-                            return;
-                        if (!v[key].IsUint()) {
-                            valid = false;
-                            return;
-                        }
-                        field = static_cast<std::decay_t<decltype(field)>>(v[key].GetUint());
-                    };
-                    integer("magFilter", sampler.magFilter);
-                    integer("minFilter", sampler.minFilter);
-                    integer("mipmapMode", sampler.mipmapMode);
-                    integer("addressModeU", sampler.addressModeU);
-                    integer("addressModeV", sampler.addressModeV);
-                    integer("addressModeW", sampler.addressModeW);
-                    for (const auto &[name, field] :
-                         {std::pair{"minLod", &sampler.minLod}, {"maxLod", &sampler.maxLod}, {"maxAnisotropy", &sampler.maxAnisotropy}})
-                        if (v.HasMember(name)) {
-                            if (v[name].IsNumber())
-                                *field = static_cast<float>(v[name].GetDouble());
-                            else
-                                valid = false;
-                        }
-                    if (v.HasMember("anisotropyEnable")) {
-                        if (v["anisotropyEnable"].IsBool())
-                            sampler.anisotropyEnable = v["anisotropyEnable"].GetBool();
-                        else
-                            valid = false;
-                    }
-                }
-                if (!valid)
-                    sampler.minFilter = static_cast<Filter>(UINT32_MAX);
-                out = sampler;
-            }
+            if (!obj.HasMember(key))
+                return true;
+            if (!obj[key].IsUint())
+                return false;
+            const uint32_t raw = obj[key].GetUint();
+            if (raw >= static_cast<uint32_t>(E::END))
+                return false;
+            out = static_cast<E>(raw);
+            return true;
         }
 
-        void LoadPropertyEntryJson(const rapidjson::Value &v, MaterialPropertyData &out)
+        template <typename T, std::size_t N>
+        bool LoadFloatArrayJson(const rapidjson::Value &v, MaterialPropertyValue &out)
         {
-            if (v.HasMember("name") && v["name"].IsString()) {
-                out.name = v["name"].GetString();
+            if (!v.IsArray() || v.Size() != N)
+                return false;
+            T value{};
+            for (std::size_t i = 0; i < N; ++i) {
+                const auto &item = v[static_cast<rapidjson::SizeType>(i)];
+                if (!item.IsNumber())
+                    return false;
+                value.v[i] = static_cast<float>(item.GetDouble());
             }
-            if (v.HasMember("type") && v["type"].IsUint()) {
-                out.type = static_cast<MaterialPropertyType>(v["type"].GetUint());
+            out = value;
+            return true;
+        }
+
+        bool LoadPropertyValueJson(MaterialPropertyValue &out, uint32_t index, const rapidjson::Value &v)
+        {
+            if (index == 0 && v.IsNumber()) {
+                out = static_cast<float>(v.GetDouble());
+                return true;
+            }
+            if (index == 1)
+                return LoadFloatArrayJson<Vector2, 2>(v, out);
+            if (index == 2)
+                return LoadFloatArrayJson<Vector3, 3>(v, out);
+            if (index == 3)
+                return LoadFloatArrayJson<Vector4, 4>(v, out);
+            if (index == 4)
+                return LoadFloatArrayJson<Matrix4, 16>(v, out);
+            if (index == 5 && v.IsInt()) {
+                out = v.GetInt();
+                return true;
+            }
+            if (index == 6 && v.IsUint()) {
+                out = v.GetUint();
+                return true;
+            }
+            if (index == 7 && v.IsBool()) {
+                out = v.GetBool();
+                return true;
+            }
+            if (index == 8 && v.IsString()) {
+                out = Uuid::CreateFromString(v.GetString());
+                return true;
+            }
+            if (index == 9 && v.IsObject()) {
+                Sampler::Descriptor sampler;
+                if (!LoadOptionalJsonEnum(v, "magFilter", sampler.magFilter) || !LoadOptionalJsonEnum(v, "minFilter", sampler.minFilter) ||
+                    !LoadOptionalJsonEnum(v, "mipmapMode", sampler.mipmapMode) || !LoadOptionalJsonEnum(v, "addressModeU", sampler.addressModeU) ||
+                    !LoadOptionalJsonEnum(v, "addressModeV", sampler.addressModeV) || !LoadOptionalJsonEnum(v, "addressModeW", sampler.addressModeW))
+                    return false;
+                for (const auto &[name, field] :
+                     {std::pair{"minLod", &sampler.minLod}, {"maxLod", &sampler.maxLod}, {"maxAnisotropy", &sampler.maxAnisotropy}}) {
+                    if (!v.HasMember(name))
+                        continue;
+                    if (!v[name].IsNumber())
+                        return false;
+                    *field = static_cast<float>(v[name].GetDouble());
+                }
+                if (v.HasMember("anisotropyEnable")) {
+                    if (!v["anisotropyEnable"].IsBool())
+                        return false;
+                    sampler.anisotropyEnable = v["anisotropyEnable"].GetBool();
+                }
+                out = sampler;
+                return true;
+            }
+            return false;
+        }
+
+        bool LoadPropertyEntryJson(const rapidjson::Value &v, MaterialPropertyData &out)
+        {
+            MaterialPropertyData loaded;
+            if (v.HasMember("name") && v["name"].IsString()) {
+                loaded.name = v["name"].GetString();
+            }
+            if (!LoadOptionalJsonEnum(v, "type", loaded.type)) {
+                return false;
             }
             if (v.HasMember("value") && v["value"].IsObject()) {
                 const rapidjson::Value &value = v["value"];
-                const uint32_t          index = value.HasMember("index") && value["index"].IsUint() ? value["index"].GetUint() : 0u;
-                if (value.HasMember("value")) {
-                    LoadPropertyValueJson(out.value, index, value["value"]);
+                uint32_t                index = 0u;
+                if (value.HasMember("index")) {
+                    if (!value["index"].IsUint()) {
+                        return false;
+                    }
+                    index = value["index"].GetUint();
+                }
+                if (value.HasMember("value") && !LoadPropertyValueJson(loaded.value, index, value["value"])) {
+                    return false;
                 }
             }
+            out = std::move(loaded);
+            return true;
         }
 
         bool LoadRenderStateJson(const rapidjson::Value &v, MaterialRenderState &out)
@@ -593,12 +605,16 @@ namespace sky::aurora {
                     value.techniques.push_back(std::move(technique));
                 } else {
                     MaterialPropertyData property;
-                    LoadPropertyEntryJson(item, property);
-                    value.properties.push_back(std::move(property));
+                    if (!LoadPropertyEntryJson(item, property)) {
+                        value.version = 0;
+                    } else {
+                        value.properties.push_back(std::move(property));
+                    }
                 }
             }
         });
         if (value.version == 0) {
+            archive.SetError("Invalid material asset JSON");
             value.clear();
         }
     }
@@ -623,19 +639,31 @@ namespace sky::aurora {
 
     void JsonLoadMaterialInstanceSource(MaterialInstanceSource &value, sky::JsonInputArchive &archive)
     {
-        archive.ForEachMember([&value](const std::string &name, const rapidjson::Value &member) {
+        MaterialInstanceSource loaded;
+        bool                   valid = true;
+        archive.ForEachMember([&](const std::string &name, const rapidjson::Value &member) {
             if (name == "material" && member.IsString()) {
-                value.material = Uuid::CreateFromString(member.GetString());
+                loaded.material = Uuid::CreateFromString(member.GetString());
             } else if (name == "properties" && member.IsArray()) {
                 for (const auto &p : member.GetArray()) {
-                    if (p.IsObject()) {
-                        MaterialPropertyData property;
-                        LoadPropertyEntryJson(p, property);
-                        value.properties.push_back(std::move(property));
+                    if (!p.IsObject()) {
+                        valid = false;
+                        continue;
                     }
+                    MaterialPropertyData property;
+                    if (!LoadPropertyEntryJson(p, property)) {
+                        valid = false;
+                        continue;
+                    }
+                    loaded.properties.push_back(std::move(property));
                 }
             }
         });
+        if (!valid) {
+            archive.SetError("Invalid material instance property");
+            return;
+        }
+        value = std::move(loaded);
     }
 
     void JsonSaveMaterialInstanceSource(const MaterialInstanceSource &value, sky::JsonOutputArchive &archive)

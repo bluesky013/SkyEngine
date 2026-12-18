@@ -63,6 +63,10 @@ namespace sky::aurora {
                                                                            std::span<const PreparedMeshLayout>,
                                                                            std::span<const PreparedMaterialTechniques>,
                                                                            std::span<const PreparedGraphBuffer> = {});
+    std::variant<FrameError, PreparedRasterIndex> BuildPreparedRasterIndex(const FrozenResourceCatalog &,
+                                                                           std::span<const std::shared_ptr<const PreparedMeshLayout>>,
+                                                                           std::span<const std::shared_ptr<const PreparedMaterialTechniques>>,
+                                                                           std::span<const PreparedGraphBuffer> = {});
 
     std::variant<FrameError, std::vector<RasterVertexAttribute>>
     ResolveVertexInputs(std::span<const RasterVertexAttribute>, const ShaderReflection &);

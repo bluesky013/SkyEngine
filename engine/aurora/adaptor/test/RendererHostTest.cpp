@@ -12,15 +12,19 @@
 #include <aurora/adaptor/components/CameraComponent.h>
 #include <aurora/adaptor/components/PointLightComponent.h>
 #include <aurora/adaptor/renderer/IRuntimeSceneSource.h>
+#include <aurora/adaptor/renderer/ISceneRenderExtensionSource.h>
 #include <aurora/adaptor/renderer/RenderSceneBridge.h>
 #include <aurora/adaptor/renderer/RenderSceneProxy.h>
 #include <aurora/adaptor/renderer/RendererHost.h>
+#include <aurora/adaptor/renderer/SceneExtensionRetirementQueue.h>
 #include <aurora/adaptor/renderer/UiRenderFeature.h>
 #include <aurora/shader/ShaderCacheStore.h>
+#include "SceneExtensionTestSupport.h"
 #include <chrono>
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <limits>
 #include <framework/application/ModuleManager.h>
 #include <framework/interface/ISystem.h>
 #include <framework/interface/Interface.h>
@@ -1321,6 +1325,98 @@ TEST(UiRenderFeature, MetalDx12AndVulkanKeepTopAndBottomClipsInTheSamePhysicalRo
     }
 }
 
+TEST(UiRenderFeature, RejectsNonFiniteUvsAndCoalescesAdjacentCompatibleDraws)
+{
+    constexpr std::string_view     source = R"MSL(
+        #include <metal_stdlib>
+        using namespace metal;
+        struct UiInput { float2 position [[attribute(0)]]; float2 uv [[attribute(1)]]; float4 color [[attribute(2)]]; };
+        struct UiVarying { float4 position [[position]]; float2 uv; float4 color; };
+        vertex UiVarying VSMain(UiInput input [[stage_in]]) { return {float4(input.position, 0, 1), input.uv, input.color}; }
+        fragment float4 FSMain(UiVarying input [[stage_in]], texture2d<float> image [[texture(0)]], sampler imageSampler [[sampler(1)]]) {
+            return image.sample(imageSampler, input.uv) * input.color;
+        }
+    )MSL";
+    std::vector<uint8_t> bytes(source.size());
+    std::memcpy(bytes.data(), source.data(), source.size());
+    ShaderResource image{"image", ShaderResourceType::SAMPLED_IMAGE, 3, 0, 1};
+    image.texture          = {ShaderTextureDimension::D2, ShaderScalarType::FLOAT, 4, false, false};
+    image.stages           = ShaderStageFlagBit::FS;
+    image.declarationOwner = "adaptor-test/UiCoalesce.metal";
+    ShaderResource sampler{"imageSampler", ShaderResourceType::SAMPLER, 3, 1, 1};
+    sampler.sampler          = ShaderSamplerType::REGULAR;
+    sampler.stages           = ShaderStageFlagBit::FS;
+    sampler.declarationOwner = image.declarationOwner;
+    ShaderReflection vsRefl, fsRefl;
+    vsRefl.declarations = fsRefl.declarations = {image, sampler};
+    fsRefl.resources                          = {image, sampler};
+    fsRefl.nativeBindings                     = {{3, 0, ShaderStageFlagBit::FS, 0}, {3, 1, ShaderStageFlagBit::FS, 1}};
+    fsRefl.nativeBindings[0].category         = ShaderNativeCategory::METAL_TEXTURE;
+    fsRefl.nativeBindings[1].category         = ShaderNativeCategory::METAL_SAMPLER;
+    RenderTechniqueData program;
+    program.backend = API::METAL;
+    program.vertex   = test::MakeTestShaderArtifact(ShaderTarget::MSL, ShaderStageFlagBit::VS, bytes, "VSMain", std::move(vsRefl), image.declarationOwner);
+    program.fragment = test::MakeTestShaderArtifact(ShaderTarget::MSL, ShaderStageFlagBit::FS, bytes, "FSMain", std::move(fsRefl), image.declarationOwner);
+    ASSERT_TRUE(program.vertex);
+    ASSERT_TRUE(program.fragment);
+    std::string error;
+    ASSERT_TRUE(MergeShaderReflections(program.vertex->reflection, program.reflection, error)) << error;
+    ASSERT_TRUE(MergeShaderReflections(program.fragment->reflection, program.reflection, error)) << error;
+
+    auto created = CreateUiRenderFeature(Name("ui.coalesce"), program);
+    ASSERT_TRUE(std::holds_alternative<std::shared_ptr<IFrameGraphFeature>>(created));
+    auto feature = std::get<std::shared_ptr<IFrameGraphFeature>>(created);
+
+    const RenderResourceKey texA{Uuid::CreateWithSeed(9101), 1, 0, 1};
+    const RenderResourceKey texB{Uuid::CreateWithSeed(9102), 1, 0, 1};
+
+    // Non-finite UVs (NaN, +Inf, -Inf) must be rejected by both EncodeRenderUiSnapshot and Validate.
+    for (const float badUv : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()}) {
+        RenderUiSnapshot bad;
+        bad.output   = {0, 1};
+        bad.vertices = {{0, 0, badUv, 0}, {1, 0}, {0, 1}};
+        bad.indices  = {0, 1, 2};
+        bad.draws    = {{.firstIndex = 0, .indexCount = 3, .clip = {0.f, 0.f, 1.f, 1.f}, .image = texA}};
+        EXPECT_TRUE(std::holds_alternative<RendererError>(EncodeRenderUiSnapshot(Name("ui.coalesce"), bad)));
+    }
+
+    // 3 adjacent compatible draws coalesce into 1 RasterDraw; a 4th with a different clip stays separate.
+    RenderUiSnapshot snapshot;
+    snapshot.output   = {0, 1};
+    snapshot.vertices = {{0, 0}, {1, 0}, {0, 1}};
+    snapshot.indices  = {0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2};
+    const std::array<float, 4> clipA{0.f, 0.f, 1.f, 1.f};
+    const std::array<float, 4> clipB{0.f, 0.f, 0.5f, 0.5f};
+    snapshot.draws = {
+        {.firstIndex = 0, .indexCount = 3, .clip = clipA, .image = texA},
+        {.firstIndex = 3, .indexCount = 3, .clip = clipA, .image = texA},
+        {.firstIndex = 6, .indexCount = 3, .clip = clipA, .image = texA},
+        {.firstIndex = 9, .indexCount = 3, .clip = clipB, .image = texB},
+    };
+    const auto encoded = EncodeRenderUiSnapshot(Name("ui.coalesce"), snapshot);
+    ASSERT_TRUE(std::holds_alternative<FrameExtensionPayload>(encoded));
+    const auto &payload = std::get<FrameExtensionPayload>(encoded);
+    EXPECT_FALSE(feature->Validate(payload));
+
+    // Mutate serialized vertex u in payload directly to NaN and verify Validate rejects it.
+    auto        tampered = payload;
+    const float nanVal   = std::numeric_limits<float>::quiet_NaN();
+    std::memcpy(tampered.bytes.data() + 16 + offsetof(RenderUiVertex, u), &nanVal, sizeof(float));
+    EXPECT_TRUE(feature->Validate(tampered).has_value());
+
+    UiBuildCapture ctx(API::VULKAN);
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(feature->BuildFrame(ctx, payload)));
+    ASSERT_EQ(ctx.rasters.size(), 1u);
+    ASSERT_EQ(ctx.rasters.front().draws.size(), 2u);
+    ASSERT_TRUE(ctx.rasters.front().draws[0].indexed.has_value());
+    ASSERT_TRUE(ctx.rasters.front().draws[1].indexed.has_value());
+    EXPECT_EQ(ctx.rasters.front().draws[0].indexed->command.indexCount, 9u);
+    EXPECT_EQ(ctx.rasters.front().draws[0].indexed->command.firstIndex, 0u);
+    EXPECT_EQ(ctx.rasters.front().draws[1].indexed->command.indexCount, 3u);
+    EXPECT_EQ(ctx.rasters.front().draws[1].indexed->command.firstIndex, 9u);
+    feature->OnRetired();
+}
+
 TEST(RendererWorkerDefaults, BoundedHeuristicScalesWithCoreCount)
 {
     const auto autoDetected = ResolveDefaultRendererWorkers(0);
@@ -1403,4 +1499,70 @@ TEST_F(AuroraModuleLifecycleTest, DefaultWorkersAndCliOverridesForWorkersAndAlia
         EXPECT_FALSE(module.Init(args));
         module.Shutdown();
     }
+}
+
+TEST(SceneExtensionRetirementQueueTest, FiltersBySessionEpochDeduplicatesAndIsolatesScenes)
+{
+    aurora::test::SceneExtensionRetirementScope scope;
+    auto *queue = SceneExtensionRetirementQueue::Get();
+    std::vector<SceneExtensionRetirement> scratch;
+    queue->Drain(scratch);
+
+    const RenderFeatureId sceneA{BuiltinRenderFeatureIndex::RUNTIME_SCENE, 1};
+    const RenderFeatureId sceneB{BuiltinRenderFeatureIndex::EDITOR_SCENE, 1};
+    const RenderFeatureId extParticle{BuiltinRenderFeatureIndex::PARTICLE, 1};
+    const RenderFeatureId extWeather{BuiltinRenderFeatureIndex::WEATHER, 2};
+
+    queue->Request(extParticle, sceneA, 1, 10);
+    queue->Request(extParticle, sceneA, 2, 10);
+    queue->Request(extParticle, sceneA, 2, 10); // duplicate must be ignored
+    queue->Request(extWeather, sceneB, 2, 20);
+
+    std::vector<SceneExtensionRetirement> drained;
+    queue->DrainForSession(sceneA, 2, 10, drained);
+    ASSERT_EQ(drained.size(), 1u);
+    EXPECT_EQ(drained.front().extension, extParticle);
+    EXPECT_EQ(drained.front().hostEpoch, 2u);
+    EXPECT_EQ(drained.front().deviceEpoch, 10u);
+
+    // Other scene's retirement must stay intact; stale epoch 1 for sceneA must have been pruned.
+    std::vector<SceneExtensionRetirement> remaining;
+    queue->DrainForSession(sceneB, 2, 20, remaining);
+    ASSERT_EQ(remaining.size(), 1u);
+    EXPECT_EQ(remaining.front().extension, extWeather);
+
+    queue->Request(extParticle, sceneA, 3, 11);
+    queue->ClearForSession(sceneA, 3, 11);
+    scratch.clear();
+    queue->Drain(scratch);
+    EXPECT_TRUE(scratch.empty());
+}
+
+TEST_F(LauncherSurfaceTest, GameWorldReleaseImmediatelyDropsDefaultWorldSessionReference)
+{
+    PublishedGameWorld game;
+    game.world  = World::CreateWorld();
+    auto *light = game.world->CreateActor("Light");
+    light->AddComponent<PointLightComponent>();
+    game.world->CreateActor("Camera")->AddComponent<CameraComponent>();
+
+    bool detached = false;
+    class DetachProbe final : public IWorldSubSystem {
+    public:
+        explicit DetachProbe(bool &flag) : detached(flag) {}
+        void OnDetachFromWorld(World &) override { detached = true; }
+        bool &detached;
+    };
+    game.world->AddSubSystem(Name("detach_probe"), new DetachProbe(detached));
+
+    module->Tick(0.016f);
+    EXPECT_FALSE(detached);
+
+    // Simulating GameApplication::ReleaseWorld() must release the World before AuroraModule::Shutdown().
+    WorldPtr local = game.world;
+    game.world     = nullptr;
+    GameWorldEvent::BroadCast(&IGameWorldEvent::OnGameWorldChanged, nullptr);
+    local = nullptr;
+    EXPECT_TRUE(detached);
+    EXPECT_FALSE(failed);
 }

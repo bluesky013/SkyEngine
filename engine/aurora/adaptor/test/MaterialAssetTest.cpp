@@ -5,6 +5,8 @@
 #include <aurora/adaptor/assets/MaterialAsset.h>
 #include <aurora/adaptor/assets/MaterialInstanceAsset.h>
 #include <aurora/adaptor/assets/MaterialReflection.h>
+#include <aurora/adaptor/components/AuroraComponentData.h>
+#include <aurora/renderer/RenderRasterData.h>
 
 #include <core/archive/MemoryStreamArchive.h>
 #include <framework/serialization/BinaryArchive.h>
@@ -13,6 +15,7 @@
 
 #include <cstring>
 #include <limits>
+#include <sstream>
 #include <string>
 
 #include <gtest/gtest.h>
@@ -529,4 +532,101 @@ TEST(MaterialAssetTest, RejectsInvalidEnumsAndOversizedCountsWithoutClobbering)
         EXPECT_FALSE(reader.IsValid());
         EXPECT_EQ(existing.material, Uuid::CreateWithSeed(77));
     }
+}
+
+TEST(MaterialAssetTest, MaterialSamplerValidationRejectsEndOutOfRangeAndNonFinite)
+{
+    using namespace aurora;
+
+    Sampler::Descriptor sampler;
+    sampler.magFilter        = Filter::LINEAR;
+    sampler.minFilter        = Filter::LINEAR;
+    sampler.mipmapMode       = MipFilter::LINEAR;
+    sampler.addressModeU     = WrapMode::REPEAT;
+    sampler.addressModeV     = WrapMode::REPEAT;
+    sampler.addressModeW     = WrapMode::REPEAT;
+    sampler.minLod           = 0.f;
+    sampler.maxLod           = 1000.f;
+    sampler.maxAnisotropy    = 1.f;
+    sampler.anisotropyEnable = false;
+    EXPECT_TRUE(IsValidMaterialSampler(sampler));
+
+    const auto expectInvalid = [&](auto mutate) {
+        Sampler::Descriptor candidate = sampler;
+        mutate(candidate);
+        EXPECT_FALSE(IsValidMaterialSampler(candidate));
+    };
+    expectInvalid([](Sampler::Descriptor &s) { s.magFilter = static_cast<Filter>(static_cast<uint32_t>(Filter::END)); });
+    expectInvalid([](Sampler::Descriptor &s) { s.minFilter = static_cast<Filter>(static_cast<uint32_t>(Filter::END) + 1u); });
+    expectInvalid([](Sampler::Descriptor &s) { s.mipmapMode = static_cast<MipFilter>(static_cast<uint32_t>(MipFilter::END)); });
+    expectInvalid([](Sampler::Descriptor &s) { s.addressModeU = static_cast<WrapMode>(static_cast<uint32_t>(WrapMode::END)); });
+    expectInvalid([](Sampler::Descriptor &s) { s.addressModeV = static_cast<WrapMode>(static_cast<uint32_t>(WrapMode::END) + 1u); });
+    expectInvalid([](Sampler::Descriptor &s) { s.addressModeW = static_cast<WrapMode>(static_cast<uint32_t>(WrapMode::END)); });
+    expectInvalid([](Sampler::Descriptor &s) { s.minLod = std::numeric_limits<float>::quiet_NaN(); });
+    expectInvalid([](Sampler::Descriptor &s) { s.maxLod = 0.f; s.minLod = 1.f; });
+}
+
+TEST(MaterialAssetTest, MaterialPropertyLoadRejectsOutOfRangeDiscriminantBeforeNarrowing)
+{
+    using namespace aurora;
+
+    // MaterialPropertyData::Load must check uint32_t bounds BEFORE narrowing to uint8_t (e.g. 256 -> 0).
+    const uint32_t       badType = 256u;
+    std::stringstream    stream;
+    OStreamArchive       outRaw(stream);
+    BinaryOutputArchive  out(outRaw);
+    out.SaveValue(std::string("corrupt"));
+    out.SaveValue(badType);
+    out.SaveValue(uint32_t{0});
+    out.SaveValue(9.0f);
+
+    IStreamArchive       inRaw(stream);
+    BinaryInputArchive   in(inRaw);
+    MaterialPropertyData target{"tint", MaterialPropertyType::FLOAT, 3.5f};
+    target.Load(in);
+    EXPECT_FALSE(in.IsValid());
+    EXPECT_EQ(target.type, MaterialPropertyType::FLOAT);
+    EXPECT_FLOAT_EQ(std::get<float>(target.value), 3.5f);
+}
+
+TEST(MaterialAssetTest, ReflectedEnumRangeEnforcedInJsonAndBinaryArchives)
+{
+    using namespace aurora;
+
+    // SkeletalPoseMode relies on TypeNode::enumRange without custom JsonLoad.
+    for (const char *badJson : {"{\"pose\":2}", "{\"pose\":256}", "{\"pose\":-1}"}) {
+        IMemoryArchive   input(badJson, std::strlen(badJson));
+        JsonInputArchive reader(input);
+        auto             pose = SkeletalPoseMode::SameActorAnimation;
+        reader.LoadKeyValue("pose", pose);
+        EXPECT_FALSE(reader.GetError().empty());
+        EXPECT_EQ(pose, SkeletalPoseMode::SameActorAnimation);
+    }
+
+    const char      *goodJson = "{\"pose\":1}";
+    IMemoryArchive   goodInput(goodJson, std::strlen(goodJson));
+    JsonInputArchive goodReader(goodInput);
+    auto             loadedJson = SkeletalPoseMode::ReferencePose;
+    goodReader.LoadKeyValue("pose", loadedJson);
+    EXPECT_TRUE(goodReader.GetError().empty());
+    EXPECT_EQ(loadedJson, SkeletalPoseMode::SameActorAnimation);
+
+    OMemoryArchive encoded;
+    encoded.Save(static_cast<uint8_t>(SkeletalPoseMode::END));
+    IMemoryArchive     binInput(encoded.Data(), encoded.Size());
+    BinaryInputArchive binReader(binInput);
+    auto               loadedBin = SkeletalPoseMode::SameActorAnimation;
+    binReader.LoadObject(&loadedBin, TypeInfo<SkeletalPoseMode>::RegisteredId());
+    EXPECT_FALSE(binReader.IsValid());
+    EXPECT_EQ(loadedBin, SkeletalPoseMode::SameActorAnimation);
+
+    OMemoryArchive goodEncoded;
+    goodEncoded.Save(static_cast<uint8_t>(SkeletalPoseMode::SameActorAnimation));
+    IMemoryArchive     goodBinInput(goodEncoded.Data(), goodEncoded.Size());
+    BinaryInputArchive goodBinReader(goodBinInput);
+    auto               goodLoaded = SkeletalPoseMode::ReferencePose;
+    goodBinReader.LoadObject(&goodLoaded, TypeInfo<SkeletalPoseMode>::RegisteredId());
+    EXPECT_TRUE(goodBinReader.IsValid());
+    EXPECT_EQ(goodLoaded, SkeletalPoseMode::SameActorAnimation);
+    EXPECT_EQ(loadedBin, SkeletalPoseMode::SameActorAnimation);
 }

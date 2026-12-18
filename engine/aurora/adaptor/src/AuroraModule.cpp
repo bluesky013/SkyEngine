@@ -4,9 +4,6 @@
 
 #include <aurora/adaptor/AuroraModule.h>
 #include <aurora/adaptor/renderer/ISceneLightInputProvider.h>
-#include <aurora/adaptor/renderer/ISceneRenderExtensionSource.h>
-#include <aurora/adaptor/renderer/SceneExtensionRetirementQueue.h>
-#include <aurora/adaptor/renderer/SceneRenderExtensionSourceRegistry.h>
 
 #include <algorithm>
 #include <array>
@@ -30,7 +27,6 @@
 #include <framework/platform/PlatformBase.h>
 #include <framework/serialization/SerializationContext.h>
 #include <framework/window/NativeWindowManager.h>
-#include <framework/world/IGameWorld.h>
 #include <framework/world/World.h>
 #include <limits>
 #include <string_view>
@@ -97,9 +93,9 @@ namespace sky::aurora {
         class DefaultWorldSession final : public ILauncherSceneSession {
         public:
             DefaultWorldSession(World *world, RendererInfo info, std::shared_ptr<ISceneResourceSource> resources)
-                : world(world), bridge(info, std::move(resources))
+                : bridge(info, std::move(resources))
             {
-                bridge.SetWorld(this->world.Get());
+                bridge.SetWorld(world);
             }
             std::optional<RendererError> Append(FramePacket &packet, const LauncherSceneContext &context) override
             {
@@ -121,7 +117,6 @@ namespace sky::aurora {
             }
 
         private:
-            WorldPtr          world;
             RenderSceneBridge bridge;
         };
 
@@ -245,22 +240,10 @@ namespace sky::aurora {
         }
         if (!world)
             return {};
-        auto root = bundle;
-        if (!root && Platform::Get()->GetImpl())
-            root = Platform::Get()->GetBundleFileSystem();
-        if (!root)
-            return RendererError{RendererErrorCode::NOT_READY, "Default World shader bundle is unavailable"};
-#if SKY_DEVELOP
-        constexpr auto mode = ShaderResourceMode::DEVELOPMENT;
-#else
-        constexpr auto mode = ShaderResourceMode::PRODUCTS;
-#endif
-        auto resources = LoadShaderResources(*root, host.Get()->GetInfo().backend, mode);
-        if (const auto *error = std::get_if<std::string>(&resources))
-            return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Default World shader resources are unavailable: " + *error};
-        auto &shaders = std::get<ShaderResources>(resources);
-        auto  source  = CreateSceneAssetSource(
-            std::move(shaders), [](const Uuid &id) { return AssetManager::Get()->LoadAsset(id, AssetLoadPolicy::ProductsOnly); });
+        if (!shaderResources.IsReady())
+            return RendererError{RendererErrorCode::NOT_READY, "Default World shader resources are unavailable"};
+        auto source = CreateSceneAssetSource(
+            shaderResources, [](const Uuid &id) { return AssetManager::Get()->LoadAsset(id, AssetLoadPolicy::ProductsOnly); });
         if (!source)
             return RendererError{RendererErrorCode::NOT_READY, "Default World asset source is unavailable"};
         const auto registered = RegisterSceneSession(std::make_shared<DefaultWorldSession>(world, host.Get()->GetInfo(), source));
@@ -319,6 +302,7 @@ namespace sky::aurora {
               active.transientAliasingMode == TransientAliasingMode::HEAP ? "heap" : "object");
         service->Register(*provider);
         sceneThread = std::this_thread::get_id();
+        GameWorldEvent::Connect(this);
         sceneService->Register(*this);
         return true;
     }
@@ -375,7 +359,7 @@ namespace sky::aurora {
             return;
         }
         UpdateOutput(*pending);
-        ++hostEpoch;
+        extensionHost.Begin(RUNTIME_SCENE_FEATURE_ID);
         started = true;
     }
 
@@ -406,6 +390,7 @@ namespace sky::aurora {
                     return;
                 if (const auto *failure = std::get_if<RendererFailure>(&event))
                     Fail(failure->error);
+                extensionHost.OnEvent(event);
                 if (const auto *failure = std::get_if<ViewportFailed>(&event); failure && failure->viewport == viewport) {
                     if (failure->requiresReplacement)
                         replaceOutput = true;
@@ -540,6 +525,7 @@ namespace sky::aurora {
         pending->sequence      = ++sequence;
         pending->timeSeconds   = elapsedSeconds;
         pending->deltaSeconds  = frameDelta;
+        extensionHost.DrainRetirements(*pending, host.Get()->GetInfo().deviceEpoch);
         std::unique_ptr<ISceneLightInputExtraction> lightExtraction;
         if (auto *provider = Interface<ISceneLightInputProvider>::Get()->GetApi()) {
             auto extraction = provider->BeginExtraction(pending->timeSeconds);
@@ -606,13 +592,12 @@ namespace sky::aurora {
             pending->commands.push_back(ResizeViewport{viewport, extent, ++revision});
             submittedExtent = extent;
         }
-        auto *extensionSources = SceneRenderExtensionSourceRegistry::Get();
-        if (!extensionSources->Empty()) {
+        if (extensionHost.HasSources()) {
             std::vector<SceneExtensionSourceView> extensionViews;
-            if (!closed && outputState == OutputState::LIVE && active && active->defaultWorld)
+            if (!closed && outputState == OutputState::LIVE && active && sceneSession == active && active->defaultWorld)
                 extensionViews.push_back({active->defaultWorld->GetRuntimeId(), viewport, viewDescription.cameraPosition});
-            if (const auto error = extensionSources->Append(*pending, {RUNTIME_SCENE_FEATURE_ID, hostEpoch, host.Get()->GetInfo(),
-                                                                       active ? active->resources : nullptr, extensionViews, shaderResources})) {
+            if (const auto error = extensionHost.AppendSources(
+                    *pending, host.Get()->GetInfo(), (active && sceneSession == active) ? active->resources : nullptr, extensionViews, shaderResources)) {
                 Fail(*error);
                 return;
             }
@@ -650,8 +635,19 @@ namespace sky::aurora {
         Pump(0, false);
     }
 
+    void AuroraModule::OnGameWorldChanged(World *world)
+    {
+        if (std::this_thread::get_id() != sceneThread)
+            return;
+        if (sceneSession && sceneSession->defaultWorld && sceneSession->defaultWorld != world) {
+            sceneSession.reset();
+            resetScene = started;
+        }
+    }
+
     void AuroraModule::Shutdown()
     {
+        GameWorldEvent::DisConnect(this);
         auto *sceneService = Interface<ILauncherSceneSource>::Get();
         if (sceneService->GetApi() == this)
             sceneService->UnRegister();
@@ -660,6 +656,8 @@ namespace sky::aurora {
             shutdownRequested = true;
             return;
         }
+        const uint64_t deviceEpoch = host.Get() ? host.Get()->GetInfo().deviceEpoch : 0;
+        extensionHost.Reset(deviceEpoch);
         const bool active = provider || host.Get();
         Event<IWindowEvent>::DisConnect(this);
         pending.reset();

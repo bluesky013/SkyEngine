@@ -753,14 +753,18 @@ TEST_P(ResourceUploads, CompileAndEncodeFailureRollbackAfterDrain)
 {
     const auto ticket = Supply();
     {
-        const auto        lease = Begin();
+        const auto        resBeforeQueue = catalog->ResidentVersion();
+        const auto        lease          = Begin();
         FrameGraphBuilder builder;
-        const auto        batch = Prepare(lease, builder, {ticket});
+        const auto        batch          = Prepare(lease, builder, {ticket});
+        const auto        resAfterQueue  = catalog->ResidentVersion();
+        EXPECT_GT(resAfterQueue, resBeforeQueue);
         ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy(BufferCopyPass{})));
         EXPECT_TRUE(std::holds_alternative<FrameError>(context->Compile(lease, Freeze(builder))));
         ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(uploader->Discard(batch.id)));
         ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
         EXPECT_EQ(Status(ticket).state, RenderResourceState::CPU_READY);
+        EXPECT_GT(catalog->ResidentVersion(), resAfterQueue);
     }
     const auto        lease = Begin();
     FrameGraphBuilder builder;

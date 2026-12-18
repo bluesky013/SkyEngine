@@ -1,6 +1,7 @@
 #pragma once
 
 #include <aurora/adaptor/renderer/ISceneRenderExtensionSource.h>
+#include <aurora/adaptor/renderer/SceneExtensionRegistration.h>
 #include <aurora/renderer/IRenderFeature.h>
 #include <aurora/shader/ShaderFileSystem.h>
 #include <particle/ParticleGpuContract.h>
@@ -66,8 +67,9 @@ namespace sky::particle {
                                        public IParticleViewProvider,
                                        public IParticleGpuCapabilityProvider {
     public:
-        explicit ParticleRenderSource(aurora::RenderFeatureId id) : id(id) {}
-
+        explicit ParticleRenderSource(aurora::RenderFeatureId id) : registration(id)
+        {
+        }
         void                                 Submit(std::shared_ptr<const ParticleRenderFrame>) override;
         void                                 RequestRetire();
         void                                 RemoveWorld(const Uuid &) override;
@@ -101,12 +103,7 @@ namespace sky::particle {
                                                             std::vector<Uuid> &);
         void                                 MergeAdditions(aurora::FramePacket &, aurora::FramePacket &&);
 
-        std::shared_ptr<ParticleRenderFeature>                               feature;
-        aurora::ShaderResources                                              shaders;
-        aurora::RenderFeatureId                                              id;
-        aurora::RenderFeatureId                                              registeredScene;
-        uint64_t                                                             registeredEpoch       = 0u;
-        uint64_t                                                             registeredDeviceEpoch = 0u;
+        aurora::SceneExtensionRegistration<ParticleRenderFeature>            registration;
         std::unordered_map<Uuid, std::shared_ptr<const ParticleRenderFrame>> frames;
         std::unordered_map<Uuid, std::unordered_map<Uuid, PendingGpuAccum>>  pendingGpuByWorld;
         std::unordered_map<Uuid, uint64_t>                                   consumedGpuRevisionByWorld;

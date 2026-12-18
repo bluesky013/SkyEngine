@@ -31,6 +31,7 @@ if (SKY_BUILD_TEST)
         INCS
             ${CMAKE_CURRENT_SOURCE_DIR}/decl
             ${CMAKE_CURRENT_SOURCE_DIR}/../../../aurora/rhi/test
+            ${CMAKE_CURRENT_SOURCE_DIR}/../../../aurora/adaptor/test
         LIBS
             Particle.Render.Static
             Aurora.ShaderCompiler.Static

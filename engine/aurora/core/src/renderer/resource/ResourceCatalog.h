@@ -74,6 +74,7 @@ namespace sky::aurora {
         static std::variant<RendererError, std::unique_ptr<ResourceCatalog>> Create(const ResourceCatalogInit &);
         ~ResourceCatalog();
         std::variant<RendererError, ResourceRequest>       Request(const CpuSceneStore &, const ResourceSubscriber &, bool retry = false);
+        // Standalone ownership is paired with Release(key) when no ECS subscriber owns the key.
         std::variant<RendererError, ResourceRequest>       Request(const RenderResourceKey &, bool retry = false);
         ResourceCatalogResult                              Cancel(const ResourceSubscriber &);
         ResourceCatalogResult                              Supply(const ResourceTicket &, RenderResourcePayload &);
@@ -87,6 +88,15 @@ namespace sky::aurora {
         std::shared_ptr<const ResourceVersionLease> ResolveResident(const RenderResourceKey &) const;
         // Live external dependencies must be retained independently of transient frame pins.
         size_t   Prune(const CpuSceneStore &, std::span<const RenderResourceKey> external = {});
+        void     PinExternal(FrozenResourceCatalog &, std::span<const RenderResourceKey> external, bool includeCandidates = false) const;
+        void     CollectCpuReadyTickets(std::vector<ResourceTicket> &out) const;
+        // Returns false if dirty tracking overflowed and a full scan is required.
+        bool     DrainDirtyKeys(std::vector<RenderResourceKey> &out);
+        uint64_t MutationVersion() const noexcept;
+        // Advances on residency, CPU_READY availability, subscription, or Release changes; ignores no-op requestSequence refreshes.
+        uint64_t ResidentVersion() const noexcept;
+        uint64_t FailureVersion() const noexcept;
+        bool     HasPendingUploads() const noexcept;
         uint64_t CpuBytes() const noexcept;
         uint64_t DeviceEpoch() const noexcept;
 

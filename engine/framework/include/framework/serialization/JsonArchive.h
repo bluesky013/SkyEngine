@@ -274,11 +274,13 @@ namespace sky {
             if (!Start(name))
                 return;
             if constexpr (std::is_enum_v<T>) {
-                using UType = std::underlying_type_t<T>;
-                UType v     = 0;
-                LoadValueObject(v);
-                if (error.empty())
-                    value = static_cast<T>(v);
+                if (!TryLoadRegisteredEnum(&value, TypeInfo<T>::RegisteredId())) {
+                    using UType = std::underlying_type_t<T>;
+                    UType v     = 0;
+                    LoadValueObject(v);
+                    if (error.empty())
+                        value = static_cast<T>(v);
+                }
             } else {
                 LoadValueObject(value);
             }
@@ -287,6 +289,7 @@ namespace sky {
         }
 
     private:
+        bool         TryLoadRegisteredEnum(void *ptr, const Uuid &typeId);
         const Value *ScalarValue();
         template <typename T>
         bool LoadScalarValue(T &value);

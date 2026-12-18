@@ -4,6 +4,7 @@
 
 #include "AuroraTestHelper.h"
 #include "RendererRuntime.h"
+#include "ShaderArtifactTestHelper.h"
 #include "graph/FrameComposer.h"
 #include "graph/FrameFeatureRegistry.h"
 #include "resource/ResourceCatalog.h"
@@ -12,6 +13,7 @@
 #include <aurora/rdg/DeviceFrameContext.h>
 #include <aurora/renderer/PassResourceBindings.h>
 #include <aurora/renderer/RendererProvider.h>
+#include <cstring>
 #include <deque>
 #include <type_traits>
 
@@ -962,3 +964,202 @@ TEST_F(FrameGraphComposition, ImportPersistentImageHonorsCustomFinalLayoutAndRej
     EXPECT_TRUE(std::holds_alternative<FrameGraphAnalysis>(AnalyzeFrameGraph(graph)));
 }
 
+TEST_F(FrameGraphComposition, ShaderCacheDeduplicatesAndDistinguishesStageReflectionAndMetadata)
+{
+    ShaderReflection stageRefl;
+    stageRefl.threadGroupSize[0] = stageRefl.threadGroupSize[1] = stageRefl.threadGroupSize[2] = 1u;
+    ShaderStageArtifactPtr stage;
+    if (device->GetAPI() == API::METAL) {
+        constexpr std::string_view msl = "#include <metal_stdlib>\nusing namespace metal;\nkernel void main() {}\n";
+        std::vector<uint8_t>       mslBytes(msl.size());
+        std::memcpy(mslBytes.data(), msl.data(), msl.size());
+        stage = test::MakeTestShaderArtifact(ShaderTarget::MSL, ShaderStageFlagBit::CS, mslBytes, "main", stageRefl, "test/cache-cs.metal");
+    } else {
+        constexpr uint32_t spirv[] = {
+            0x07230203, 0x00010500, 0x00000000, 0x00000005, 0x00000000, 0x00020011, 0x00000001, 0x0003000E, 0x00000000,
+            0x00000001, 0x0005000F, 0x00000005, 0x00000001, 0x6E69616D, 0x00000000, 0x00060010, 0x00000001, 0x00000011,
+            0x00000001, 0x00000001, 0x00000001, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00050036,
+            0x00000002, 0x00000001, 0x00000000, 0x00000003, 0x000200F8, 0x00000004, 0x000100FD, 0x00010038,
+        };
+        std::vector<uint8_t> spirvBytes(sizeof(spirv));
+        std::memcpy(spirvBytes.data(), spirv, sizeof(spirv));
+        stage = test::MakeTestShaderArtifact(ShaderTarget::SPIRV, ShaderStageFlagBit::CS, spirvBytes, "main", stageRefl, "test/cache-cs.slang");
+    }
+    ASSERT_TRUE(stage);
+
+    // Keep a mutable alias to verify FrameShaderCache snapshots stages instead of aliasing caller storage.
+    auto mutableStage = std::make_shared<ShaderStageArtifact>(*stage);
+    RenderTechniqueData tech;
+    tech.backend = device->GetAPI();
+    tech.compute = mutableStage;
+    std::string mergeError;
+    ASSERT_TRUE(MergeShaderReflections(stage->reflection, tech.reflection, mergeError)) << mergeError;
+
+    FrameShaderCache  shaderCache;
+    FrameGraphBuilder builder;
+    FrameComposer     composer(*device, *context, builder, inputs, nullptr, &shaderCache);
+
+    const auto s1 = composer.CreateShader(tech);
+    const auto s2 = composer.CreateShader(tech);
+    ASSERT_TRUE(std::holds_alternative<ShaderPtr>(s1));
+    ASSERT_TRUE(std::holds_alternative<ShaderPtr>(s2));
+    EXPECT_EQ(std::get<ShaderPtr>(s1).Get(), std::get<ShaderPtr>(s2).Get());
+
+    // Mutating the caller-owned stage in place must miss cache and fail validation.
+    mutableStage->reflection.threadGroupSize[0] = 2u;
+    EXPECT_TRUE(std::holds_alternative<FrameError>(composer.CreateShader(tech)));
+    mutableStage->reflection.threadGroupSize[0] = 1u;
+
+    // Unsealed stage (artifactId == 0) must not collide with the cached sealed shader.
+    auto unsealedStage        = std::make_shared<ShaderStageArtifact>(*stage);
+    unsealedStage->artifactId = 0;
+    auto unsealedTech         = tech;
+    unsealedTech.compute      = unsealedStage;
+    EXPECT_TRUE(std::holds_alternative<FrameError>(composer.CreateShader(unsealedTech)));
+
+    // Differing specialization entries must miss cache rather than returning the unspecialized shader.
+    auto specialized = tech;
+    specialized.specialization.entries.push_back({1u, 1u, ShaderStageFlagBit::CS, ShaderVariantType::BOOL, "SPEC_FLAG"});
+    EXPECT_TRUE(std::holds_alternative<FrameError>(composer.CreateShader(specialized)));
+}
+
+TEST_F(FrameGraphComposition, UploadLargeAlignmentSkipsBadCoalescingAndRejectsUnsupportedUsage)
+{
+    FrameGraphBuilder         builder;
+    FrameComposer             composer(*device, *context, builder, inputs);
+    std::array<std::byte, 48> firstBytes{};
+    std::array<std::byte, 64> secondBytes{};
+    firstBytes.fill(std::byte{0x11});
+    secondBytes.fill(std::byte{0x22});
+
+    // Unsupported extra usage bits (e.g. INDIRECT) must be rejected instead of silently dropped.
+    const auto badUsage = composer.Upload(firstBytes, BufferUsageFlagBit::STORAGE | BufferUsageFlagBit::INDIRECT);
+    ASSERT_TRUE(std::holds_alternative<FrameError>(badUsage));
+    EXPECT_EQ(std::get<FrameError>(badUsage).code, FrameErrorCode::INVALID_ARGUMENT);
+
+    // 48B upload followed by 8192B-aligned upload (pad=8144 > 4096) must emit a separate copy at dstOffset=8192.
+    const auto r1 = composer.Upload(firstBytes, BufferUsageFlagBit::VERTEX);
+    const auto r2 = composer.Upload(secondBytes, BufferUsageFlagBit::STORAGE, 8192u);
+    ASSERT_TRUE(std::holds_alternative<RasterBufferRange>(r1));
+    ASSERT_TRUE(std::holds_alternative<RasterBufferRange>(r2));
+    const auto range1 = std::get<RasterBufferRange>(r1);
+    const auto range2 = std::get<RasterBufferRange>(r2);
+    EXPECT_EQ(range1.buffer, range2.buffer);
+    EXPECT_EQ(range1.offset, 0u);
+    EXPECT_EQ(range2.offset, 8192u);
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(composer.Export(GraphBufferExport{range2.buffer, range2.offset, range2.size})));
+
+    const auto frozen = builder.Freeze();
+    ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const FrozenFrameGraph>>(frozen));
+    const auto &graph = *std::get<std::shared_ptr<const FrozenFrameGraph>>(frozen);
+    ASSERT_EQ(graph.GetData().passes.size(), 2u);
+    const auto &copy1 = std::get<BufferCopyPass>(graph.GetData().passes[0]);
+    const auto &copy2 = std::get<BufferCopyPass>(graph.GetData().passes[1]);
+    EXPECT_EQ(copy1.destinationOffset, 0u);
+    EXPECT_EQ(copy1.size, firstBytes.size());
+    EXPECT_EQ(copy2.destinationOffset, 8192u);
+    EXPECT_EQ(copy2.size, secondBytes.size());
+    EXPECT_TRUE(std::holds_alternative<FrameGraphAnalysis>(AnalyzeFrameGraph(graph)));
+}
+
+TEST_F(FrameGraphComposition, WriteUniformAndUploadRejectFrozenBuilderAndInvalidateOnReset)
+{
+    DeviceFrameContextInitInfo twoSlotInfo;
+    twoSlotInfo.allocations.uniformBytes = device->GetCapability().minUniformBufferOffsetAlignment * 2;
+    std::unique_ptr<DeviceFrameContext> twoSlotCtx(device->CreateFrameContext(twoSlotInfo));
+    ASSERT_TRUE(twoSlotCtx);
+    const auto begun = twoSlotCtx->TryBeginSlot();
+    ASSERT_TRUE(std::holds_alternative<DeviceFrameLease>(begun));
+    FrameBuildInputs twoSlotInputs;
+    twoSlotInputs.lease = std::get<DeviceFrameLease>(begun);
+
+    FrameGraphBuilder         builder;
+    FrameComposer             composer(*device, *twoSlotCtx, builder, twoSlotInputs);
+    std::array<std::byte, 16> payload{};
+    payload.fill(std::byte{0x5A});
+
+    const auto u1 = composer.WriteUniform(0, 0, payload, ShaderResourceType::UNIFORM_BUFFER_DYNAMIC);
+    ASSERT_TRUE(std::holds_alternative<RasterUniformBinding>(u1));
+    const auto firstGraphId = std::get<RasterUniformBinding>(u1).range.buffer.graph;
+    EXPECT_EQ(firstGraphId, builder.GetId());
+
+    {
+        const auto frozen = builder.Freeze();
+        ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const FrozenFrameGraph>>(frozen));
+        const auto uFrozen = composer.WriteUniform(0, 0, payload, ShaderResourceType::UNIFORM_BUFFER_DYNAMIC);
+        ASSERT_TRUE(std::holds_alternative<FrameError>(uFrozen));
+        EXPECT_EQ(std::get<FrameError>(uFrozen).code, FrameErrorCode::INVALID_STATE);
+        const auto upFrozen = composer.Upload(payload, BufferUsageFlagBit::VERTEX);
+        ASSERT_TRUE(std::holds_alternative<FrameError>(upFrozen));
+        EXPECT_EQ(std::get<FrameError>(upFrozen).code, FrameErrorCode::INVALID_STATE);
+    }
+
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Reset()));
+    const auto u2 = composer.WriteUniform(0, 0, payload, ShaderResourceType::UNIFORM_BUFFER_DYNAMIC);
+    ASSERT_TRUE(std::holds_alternative<RasterUniformBinding>(u2));
+    EXPECT_NE(std::get<RasterUniformBinding>(u2).range.buffer.graph, firstGraphId);
+    EXPECT_EQ(std::get<RasterUniformBinding>(u2).range.buffer.graph, builder.GetId());
+
+    const auto up2 = composer.Upload(payload, BufferUsageFlagBit::VERTEX);
+    ASSERT_TRUE(std::holds_alternative<RasterBufferRange>(up2));
+    EXPECT_EQ(std::get<RasterBufferRange>(up2).buffer.graph, builder.GetId());
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(
+        composer.Export(GraphBufferExport{std::get<RasterBufferRange>(up2).buffer, 0, payload.size()})));
+    const auto frozen2 = builder.Freeze();
+    ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const FrozenFrameGraph>>(frozen2));
+    EXPECT_TRUE(std::holds_alternative<FrameGraphAnalysis>(AnalyzeFrameGraph(*std::get<std::shared_ptr<const FrozenFrameGraph>>(frozen2))));
+}
+
+TEST_F(PreparedRasterResolution, DuplicateVariantKeysFailSymmetricallyAndDrawsReuseImportedBuffer)
+{
+    // Equal-size duplicate variant keys must be rejected by SameVariant on both sides.
+    auto dupLayout = Layout(false, false);
+    dupLayout.pipeline.entries = {{Name("A"), 1}, {Name("A"), 1}};
+    const std::array dupLayouts{dupLayout};
+    ShaderVariant    dupQuery;
+    dupQuery.entries = {{Name("A"), 1}, {Name("A"), 1}};
+    EXPECT_EQ(FindMaterialVariant(dupLayouts, materialKey, false, dupQuery, dupLayout.vertexMask), nullptr);
+
+    auto validTwo = Layout(false, false);
+    validTwo.pipeline.entries = {{Name("A"), 1}, {Name("B"), 2}};
+    const std::array validLayouts{validTwo};
+    EXPECT_EQ(FindMaterialVariant(validLayouts, materialKey, false, dupQuery, validTwo.vertexMask), nullptr);
+    ShaderVariant cleanTwo;
+    cleanTwo.entries = {{Name("B"), 2}, {Name("A"), 1}};
+    EXPECT_EQ(FindMaterialVariant(dupLayouts, materialKey, false, cleanTwo, dupLayout.vertexMask), nullptr);
+    EXPECT_NE(FindMaterialVariant(validLayouts, materialKey, false, cleanTwo, validTwo.vertexMask), nullptr);
+
+    // 10 distinct (mesh, material) combos + 10 repeated draws exercise the hash-backed combo lookup and buffer import dedup.
+    std::vector<PreparedMaterialTechniques> materials;
+    view.draws.clear();
+    const auto epoch = inputs.lease.context.deviceEpoch;
+    for (uint32_t i = 0; i < 10; ++i) {
+        const RenderResourceKey matKey{Uuid::CreateWithSeed(4300 + i), 1, 1, epoch};
+        auto                    matCpu = std::make_shared<ResourceVersionData>();
+        matCpu->resource               = matKey;
+        catalog.pins.push_back(std::make_shared<ResourceVersionLease>(
+            ResourceVersionLease{matCpu, std::make_shared<const ResourceBacking>(ResourceBufferBacking{})}));
+        auto layout     = Layout(false, false);
+        layout.resource = matKey;
+        materials.push_back(PreparedMaterialTechniques{matKey, {{Name("opaque"), std::move(layout)}}});
+
+        for (uint32_t rep = 0; rep < 2; ++rep) {
+            PreparedDrawPacket pkt;
+            pkt.entity.scene      = view.view.scene;
+            pkt.entity.entity     = {i * 2 + rep + 1, 1};
+            pkt.mesh.resource     = meshKey;
+            pkt.material.resource = matKey;
+            view.draws.push_back(pkt);
+        }
+    }
+    const auto indexed = BuildPreparedRasterIndex(catalog, meshes, materials);
+    ASSERT_TRUE(std::holds_alternative<PreparedRasterIndex>(indexed));
+    const auto resolved = Resolve(std::get<PreparedRasterIndex>(indexed));
+    ASSERT_TRUE(std::holds_alternative<PreparedRasterView>(resolved));
+    const auto &draws = std::get<PreparedRasterView>(resolved).draws;
+    ASSERT_EQ(draws.size(), 20u);
+    const auto sharedBuffer = draws.front().draw.vertices.front().range.buffer;
+    for (const auto &d : draws) {
+        EXPECT_EQ(d.draw.vertices.front().range.buffer, sharedBuffer);
+    }
+}

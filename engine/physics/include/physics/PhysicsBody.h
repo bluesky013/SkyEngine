@@ -12,11 +12,13 @@
 #include <core/math/Transform.h>
 #include <core/math/Vector3.h>
 
+#include <cstdint>
+#include <memory>
 #include <string>
 
 namespace sky::phy {
 
-    enum class BodyKind : uint8_t { Static = 0, Dynamic, Kinematic };
+    enum class BodyKind : uint8_t { Static = 0, Dynamic, Kinematic, END };
 
     // Backend-neutral body description. The world owns the created body; the caller keeps only the
     // returned PhysicsObjectId.

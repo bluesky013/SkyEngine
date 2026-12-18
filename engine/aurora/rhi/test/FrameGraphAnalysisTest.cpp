@@ -1311,3 +1311,69 @@ TEST(FrameGraphExpressiveness, ClearImagePassCullingAndExpandedFormats)
     msaaRg32.images[2].descriptor.samples = SampleCount::X4;
     EXPECT_TRUE(std::holds_alternative<FrameError>(AnalyzeFrameGraph(FrozenFrameGraph(1, msaaRg32))));
 }
+
+TEST(FrameResourceUses, StaticUniformReadsDoNotExhaustDynamicBindingValidationCache)
+{
+    FrameGraphData data;
+    constexpr uint64_t dynBufferSize = 64u * 300u;
+    data.buffers.push_back(
+        {BufferPtr(new AnalysisBuffer(BufferUsageFlagBit::UNIFORM, 64u)), 64u, CopyBufferState::COMMON, CopyBufferState::COMMON, true});
+    data.buffers.push_back(
+        {BufferPtr(new AnalysisBuffer(BufferUsageFlagBit::UNIFORM, dynBufferSize)), dynBufferSize, CopyBufferState::COMMON, CopyBufferState::COMMON, true});
+    data.images.push_back(ColorTarget());
+
+    ShaderReflection refl;
+    ShaderResource   staticUbo{"StaticUbo", ShaderResourceType::UNIFORM_BUFFER, 0, 0, 1};
+    staticUbo.stages           = ShaderStageFlagBit::VS | ShaderStageFlagBit::FS;
+    staticUbo.declarationOwner = "rhi-test/static-dyn-cache";
+    ShaderResource dynUbo{"DynUbo", ShaderResourceType::UNIFORM_BUFFER_DYNAMIC, 1, 0, 1};
+    dynUbo.stages           = ShaderStageFlagBit::VS | ShaderStageFlagBit::FS;
+    dynUbo.declarationOwner = "rhi-test/static-dyn-cache";
+    refl.resources          = {staticUbo, dynUbo};
+    refl.declarations       = refl.resources;
+    ShaderBlockMember member;
+    member.name       = "value";
+    member.size       = 16;
+    member.alignment  = 16;
+    member.scalarType = ShaderScalarType::FLOAT;
+    member.kind       = ShaderTypeKind::VECTOR;
+    member.cols       = 4;
+    refl.blocks       = {{"StaticUbo", "StaticData", 0, 0, 64, {member}, 16}, {"DynUbo", "DynData", 1, 0, 64, {member}, 16}};
+    refl.declaredBlocks = refl.blocks;
+    const ShaderPtr shader(new AnalysisShader(std::move(refl)));
+
+    // Build shared FrameBindingGroups so draws reuse identical group pointers while carrying static + dynamic bufferUses.
+    RasterDraw templateDraw;
+    templateDraw.shader  = shader;
+    templateDraw.command = {3, 1, 0, 0};
+    {
+        RasterBindingDraft draft;
+        draft.uniforms.push_back({0, 0, {{1, 0}, 0, 64}, 0});
+        draft.uniforms.push_back({1, 0, {{1, 1}, 0, 64}, 0});
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(templateDraw, std::move(draft))));
+        templateDraw.groups[0].bufferUses.push_back({.binding = 0, .dynamicOffset = 0, .access = FrameAccessMode::READ});
+    }
+
+    FrameRasterPass pass;
+    pass.color      = {1, 0};
+    pass.load       = LoadOp::CLEAR;
+    pass.sideEffect = true;
+    pass.draws.reserve(270);
+    for (uint32_t i = 0; i < 270; ++i) {
+        RasterDraw draw = templateDraw;
+        draw.groups[1].bufferUses = {{.binding = 0, .dynamicOffset = i * 64u, .access = FrameAccessMode::READ}};
+        pass.draws.push_back(std::move(draw));
+    }
+    data.passes.push_back(std::move(pass));
+    data.imageExports.push_back({1, 0});
+
+    const auto analyzed = AnalyzeFrameGraph(FrozenFrameGraph(1, data));
+    if (const auto *error = std::get_if<FrameError>(&analyzed))
+        ADD_FAILURE() << error->message;
+    ASSERT_TRUE(std::holds_alternative<FrameGraphAnalysis>(analyzed));
+
+    // Out-of-bounds dynamic offset on draw #269 must still be caught after >256 preceding draws.
+    std::get<FrameRasterPass>(data.passes[0]).draws.back().groups[1].bufferUses = {
+        {.binding = 0, .dynamicOffset = static_cast<uint32_t>(dynBufferSize), .access = FrameAccessMode::READ}};
+    EXPECT_TRUE(std::holds_alternative<FrameError>(AnalyzeFrameGraph(FrozenFrameGraph(1, data))));
+}

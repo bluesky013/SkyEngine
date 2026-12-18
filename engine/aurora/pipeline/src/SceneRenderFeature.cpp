@@ -29,11 +29,16 @@
 #include <aurora/rhi/Device.h>
 #include <aurora/shader/ShaderFileSystem.h>
 #include <aurora/shader/ShaderTechnique.h>
+#include <bit>
 #include <cmath>
+#include <core/platform/Platform.h>
+#include <core/profile/Profiler.h>
 #include <cstring>
 #include <limits>
+#include <list>
 #include <set>
 #include <tuple>
+#include <unordered_map>
 
 namespace sky::aurora {
     namespace {
@@ -83,15 +88,21 @@ namespace sky::aurora {
         }
     } // namespace
 
-    const ShaderReflection *SceneMaterialReflectionCache::FindOrBuild(const Shader &shader)
+    const ShaderReflection *SceneMaterialReflectionCache::FindOrBuild(const ShaderPtr &shader, uint64_t deviceEpoch)
     {
-        const Key key{&shader, shader.GetParameterTable().generation};
+        const auto *device = shader->GetDevice();
+        if (owner != device || epoch != deviceEpoch) {
+            Clear();
+            owner = device;
+            epoch = deviceEpoch;
+        }
+        const Key key{shader.Get(), shader->GetParameterTable().generation};
         if (const auto found = entries.find(key); found != entries.end())
-            return &found->second;
+            return &found->second.reflection;
         if (entries.size() >= kMaxEntries)
             entries.clear();
-        const auto [inserted, _] = entries.emplace(key, BuildMaterialReflection(shader));
-        return &inserted->second;
+        const auto [inserted, _] = entries.emplace(key, Entry{shader, BuildMaterialReflection(*shader)});
+        return &inserted->second.reflection;
     }
 
     std::variant<FrameError, ShaderReflection> SceneMaterialSchema(const Shader &shader, const RenderMaterialParameters &parameters)
@@ -102,11 +113,11 @@ namespace sky::aurora {
     }
 
     std::variant<FrameError, const ShaderReflection *>
-    SceneMaterialSchemaRef(const Shader &shader, const RenderMaterialParameters &parameters, SceneMaterialReflectionCache &cache)
+    SceneMaterialSchemaRef(const ShaderPtr &shader, const RenderMaterialParameters &parameters, SceneMaterialReflectionCache &cache, uint64_t deviceEpoch)
     {
-        if (const auto error = ValidateMaterialParameters(shader, parameters))
+        if (const auto error = ValidateMaterialParameters(*shader, parameters))
             return *error;
-        return cache.FindOrBuild(shader);
+        return cache.FindOrBuild(shader, deviceEpoch);
     }
     FrameOperationResult
     BindSceneMaterial(FrameGraphBuildContext &context, const RenderMaterialParameters &parameters, PassResourceBindings &bindings)
@@ -133,6 +144,331 @@ namespace sky::aurora {
     }
 
     namespace {
+        bool SameSamplerDescriptor(const Sampler::Descriptor &a, const Sampler::Descriptor &b) noexcept
+        {
+            const auto bits = [](float v) { return std::bit_cast<uint32_t>(v == 0.f ? 0.f : v); };
+            return a.magFilter == b.magFilter && a.minFilter == b.minFilter && a.mipmapMode == b.mipmapMode &&
+                   a.addressModeU == b.addressModeU && a.addressModeV == b.addressModeV && a.addressModeW == b.addressModeW &&
+                   a.anisotropyEnable == b.anisotropyEnable && bits(a.minLod) == bits(b.minLod) && bits(a.maxLod) == bits(b.maxLod) &&
+                   (!a.anisotropyEnable || bits(a.maxAnisotropy) == bits(b.maxAnisotropy));
+        }
+
+        std::span<const std::byte> EncodeUniformWithPlan(const UniformUploadPlan   &plan,
+                                                         std::span<const std::byte> source,
+                                                         std::vector<std::byte>    &scratch)
+        {
+            SKY_ASSERT(source.size() == plan.sourceSize && (!plan.wholeCopy || plan.targetSize == plan.sourceSize));
+            if (plan.wholeCopy)
+                return source;
+            scratch.assign(plan.targetSize, std::byte{0});
+            for (const auto &segment : plan.segments)
+                std::memcpy(scratch.data() + segment.target, source.data() + segment.source, segment.size);
+            return scratch;
+        }
+
+        bool SameMaterialParams(const RenderMaterialParameters &a, const RenderMaterialParameters &b) noexcept
+        {
+            if (a.set != b.set || a.values.size() != b.values.size() || a.images.size() != b.images.size() ||
+                a.samplers.size() != b.samplers.size())
+                return false;
+            for (size_t i = 0; i < a.values.size(); ++i)
+                if (a.values[i].name != b.values[i].name || a.values[i].value != b.values[i].value)
+                    return false;
+            for (size_t i = 0; i < a.images.size(); ++i)
+                if (a.images[i].name != b.images[i].name || a.images[i].resource != b.images[i].resource)
+                    return false;
+            for (size_t i = 0; i < a.samplers.size(); ++i)
+                if (a.samplers[i].name != b.samplers[i].name || !SameSamplerDescriptor(a.samplers[i].descriptor, b.samplers[i].descriptor))
+                    return false;
+            return true;
+        }
+
+        void MixMaterialHash(uint64_t &hash, uint64_t value) noexcept
+        {
+            hash ^= value + 0x9e3779b97f4a7c15ull + (hash << 6) + (hash >> 2);
+        }
+
+        uint64_t HashMaterialBindingKey(const Shader &shader, const RenderMaterialParameters &params) noexcept
+        {
+            uint64_t hash = 0x517cc1b727220a95ull;
+            MixMaterialHash(hash, std::hash<const Shader *>{}(&shader));
+            MixMaterialHash(hash, shader.GetParameterTable().generation);
+            MixMaterialHash(hash, params.set);
+            MixMaterialHash(hash, params.values.size());
+            for (const auto &v : params.values) {
+                MixMaterialHash(hash, std::hash<std::string_view>{}(v.name.GetStr()));
+                MixMaterialHash(hash, static_cast<uint64_t>(v.value.type));
+                MixMaterialHash(hash, v.value.count);
+                MixMaterialHash(hash, static_cast<uint64_t>(v.value.matrixLayout));
+                MixMaterialHash(hash, v.value.bytes.size());
+                uint64_t word = 0;
+                size_t   off  = 0;
+                while (off + sizeof(uint64_t) <= v.value.bytes.size()) {
+                    std::memcpy(&word, v.value.bytes.data() + off, sizeof(uint64_t));
+                    MixMaterialHash(hash, word);
+                    off += sizeof(uint64_t);
+                }
+                if (off < v.value.bytes.size()) {
+                    word = 0;
+                    std::memcpy(&word, v.value.bytes.data() + off, v.value.bytes.size() - off);
+                    MixMaterialHash(hash, word);
+                }
+            }
+            MixMaterialHash(hash, params.images.size());
+            for (const auto &img : params.images) {
+                MixMaterialHash(hash, std::hash<std::string_view>{}(img.name.GetStr()));
+                MixMaterialHash(hash, img.resource.product.word[0]);
+                MixMaterialHash(hash, img.resource.product.word[1]);
+                MixMaterialHash(hash, img.resource.revision);
+                MixMaterialHash(hash, img.resource.usageVariant);
+                MixMaterialHash(hash, img.resource.deviceEpoch);
+            }
+            MixMaterialHash(hash, params.samplers.size());
+            const auto floatBits = [](float f) { return std::bit_cast<uint32_t>(f == 0.f ? 0.f : f); };
+            for (const auto &s : params.samplers) {
+                MixMaterialHash(hash, std::hash<std::string_view>{}(s.name.GetStr()));
+                MixMaterialHash(hash, (static_cast<uint64_t>(s.descriptor.magFilter) << 24) | (static_cast<uint64_t>(s.descriptor.minFilter) << 16) |
+                                          (static_cast<uint64_t>(s.descriptor.mipmapMode) << 8) | static_cast<uint64_t>(s.descriptor.addressModeU));
+                MixMaterialHash(hash, (static_cast<uint64_t>(s.descriptor.addressModeV) << 16) |
+                                          (static_cast<uint64_t>(s.descriptor.addressModeW) << 8) |
+                                          static_cast<uint64_t>(s.descriptor.anisotropyEnable));
+                MixMaterialHash(hash, (static_cast<uint64_t>(floatBits(s.descriptor.minLod)) << 32) | floatBits(s.descriptor.maxLod));
+                if (s.descriptor.anisotropyEnable)
+                    MixMaterialHash(hash, floatBits(s.descriptor.maxAnisotropy));
+            }
+            return hash;
+        }
+
+        // Cross-frame cache of validated, pre-packed material Set 2 uniforms and resource slot mappings.
+        class SceneMaterialBindingCache {
+        public:
+            struct CachedUniform {
+                uint32_t               binding = 0;
+                ShaderResourceType     type    = ShaderResourceType::UNIFORM_BUFFER;
+                std::vector<std::byte> bytes;
+            };
+            struct CachedImage {
+                uint32_t          binding = 0;
+                RenderResourceKey resource;
+                bool              active = false;
+            };
+            struct CachedSampler {
+                uint32_t            binding = 0;
+                Sampler::Descriptor descriptor;
+                bool                active = false;
+            };
+            struct CompiledMaterial {
+                std::vector<CachedUniform> uniforms;
+                std::vector<CachedImage>   images;
+                std::vector<CachedSampler> samplers;
+                bool                       hasActiveResources = false;
+            };
+
+            const CompiledMaterial *Find(const Shader &shader, uint64_t deviceEpoch, const RenderMaterialParameters &params)
+            {
+                const auto generation = shader.GetParameterTable().generation;
+                if (owner != nullptr && (owner != shader.GetDevice() || epoch != deviceEpoch)) {
+                    Clear();
+                    return nullptr;
+                }
+                if (!generation || owner != shader.GetDevice() || epoch != deviceEpoch)
+                    return nullptr;
+                const uint64_t hash        = HashMaterialBindingKey(shader, params);
+                const auto [first, last]   = index.equal_range(hash);
+                for (auto it = first; it != last; ++it) {
+                    const auto &entry = *it->second;
+                    if (entry.shader.Get() == &shader && entry.generation == generation && SameMaterialParams(entry.params, params)) {
+                        lru.splice(lru.begin(), lru, it->second);
+                        return &entry.compiled;
+                    }
+                }
+                return nullptr;
+            }
+
+            void Insert(ShaderPtr shader, uint64_t deviceEpoch, const RenderMaterialParameters &params, CompiledMaterial compiled)
+            {
+                if (!shader || !shader->GetParameterTable().generation)
+                    return;
+                const auto *device = shader->GetDevice();
+                if (owner != device || epoch != deviceEpoch) {
+                    Clear();
+                    owner = device;
+                    epoch = deviceEpoch;
+                }
+                const uint64_t hash       = HashMaterialBindingKey(*shader, params);
+                const uint64_t generation = shader->GetParameterTable().generation;
+                constexpr size_t kMaxEntries = 512;
+                if (lru.size() >= kMaxEntries) {
+                    const auto tailIt        = std::prev(lru.end());
+                    const auto [rFirst, rLast] = index.equal_range(tailIt->hash);
+                    for (auto it = rFirst; it != rLast; ++it) {
+                        if (it->second == tailIt) {
+                            index.erase(it);
+                            break;
+                        }
+                    }
+                    lru.pop_back();
+                }
+                lru.push_front(Entry{hash, std::move(shader), generation, params, std::move(compiled)});
+                index.emplace(hash, lru.begin());
+            }
+
+            void Clear() noexcept
+            {
+                index.clear();
+                lru.clear();
+                owner = nullptr;
+                epoch = 0;
+            }
+
+        private:
+            struct Entry {
+                uint64_t                 hash       = 0;
+                ShaderPtr                shader;
+                uint64_t                 generation = 0;
+                RenderMaterialParameters params;
+                CompiledMaterial         compiled;
+            };
+            using LruList = std::list<Entry>;
+            const Device                                        *owner = nullptr;
+            uint64_t                                             epoch = 0;
+            LruList                                              lru;
+            std::unordered_multimap<uint64_t, LruList::iterator> index;
+        };
+
+        std::optional<SceneMaterialBindingCache::CompiledMaterial>
+        CompileMaterialForCache(const Shader &shader, const RenderMaterialParameters &params)
+        {
+            constexpr uint32_t kMaterialSet = shared::MaterialBlockBindings::gMaterial.set;
+            if (params.set != kMaterialSet || !shader.GetParameterTable().generation)
+                return std::nullopt;
+            for (const auto &res : shader.GetReflection().resources) {
+                if (res.set != kMaterialSet)
+                    continue;
+                if (res.type != ShaderResourceType::UNIFORM_BUFFER && res.type != ShaderResourceType::UNIFORM_BUFFER_DYNAMIC &&
+                    res.type != ShaderResourceType::SAMPLED_IMAGE && res.type != ShaderResourceType::SAMPLER)
+                    return std::nullopt;
+            }
+            ShaderParameterTransaction                  tx(shader, kMaterialSet);
+            SceneMaterialBindingCache::CompiledMaterial compiled;
+            for (const auto &v : params.values) {
+                if (!tx.WriteData(v.name, v.value))
+                    return std::nullopt;
+            }
+            uint32_t token = 0;
+            for (const auto &img : params.images) {
+                ShaderParameterHandle       handle;
+                const auto                  status = shader.GetParameterTable().Resolve(img.name, kMaterialSet, handle);
+                const ShaderParameterEntry *entry  = nullptr;
+                if ((status != ShaderParameterLookup::READY && status != ShaderParameterLookup::INACTIVE) ||
+                    shader.GetParameterTable().Resolve(handle, entry) != status || !entry || entry->kind != ShaderParameterKind::RESOURCE ||
+                    entry->resourceType != ShaderResourceType::SAMPLED_IMAGE)
+                    return std::nullopt;
+                if (!tx.WriteResource(img.name, ShaderResourceType::SAMPLED_IMAGE, token++))
+                    return std::nullopt;
+                compiled.images.push_back({entry->binding, img.resource, entry->active});
+                compiled.hasActiveResources = compiled.hasActiveResources || entry->active;
+            }
+            for (const auto &samp : params.samplers) {
+                ShaderParameterHandle       handle;
+                const auto                  status = shader.GetParameterTable().Resolve(samp.name, kMaterialSet, handle);
+                const ShaderParameterEntry *entry  = nullptr;
+                if ((status != ShaderParameterLookup::READY && status != ShaderParameterLookup::INACTIVE) ||
+                    shader.GetParameterTable().Resolve(handle, entry) != status || !entry || entry->kind != ShaderParameterKind::RESOURCE ||
+                    entry->resourceType != ShaderResourceType::SAMPLER)
+                    return std::nullopt;
+                if (!tx.WriteResource(samp.name, ShaderResourceType::SAMPLER, token++))
+                    return std::nullopt;
+                compiled.samplers.push_back({entry->binding, samp.descriptor, entry->active});
+                compiled.hasActiveResources = compiled.hasActiveResources || entry->active;
+            }
+            std::shared_ptr<const ShaderParameterPacket> packet;
+            if (!tx.Finalize(packet))
+                return std::nullopt;
+            compiled.uniforms.reserve(packet->uniforms.size());
+            for (const auto &u : packet->uniforms) {
+                compiled.uniforms.push_back({u.binding, u.type, u.bytes});
+                compiled.hasActiveResources = true;
+            }
+            return compiled;
+        }
+
+        std::variant<FrameError, FrameBindingGroupUse> ResolveMaterialSet(FrameGraphBuildContext         &context,
+                                                                          const ShaderPtr                &shader,
+                                                                          const RenderMaterialParameters &params,
+                                                                          SceneMaterialReflectionCache   &materialSchemaCache,
+                                                                          SceneMaterialBindingCache      &materialBindingCache,
+                                                                          bool                            wrapApplyError)
+        {
+            constexpr uint32_t kMaterialSet     = shared::MaterialBlockBindings::gMaterial.set;
+            constexpr uint32_t kMaterialSetMask = (1u << kMaterialSet);
+            const uint64_t     deviceEpoch      = context.GetInputs().lease.context.deviceEpoch;
+            if (const auto *cached = materialBindingCache.Find(*shader, deviceEpoch, params)) {
+                auto validateSampler = [&](const Sampler::Descriptor &desc) -> std::variant<FrameError, SamplerPtr> {
+                    auto created = context.CreateSampler(desc);
+                    if (const auto *error = std::get_if<FrameError>(&created))
+                        return *error;
+                    auto sampler = std::move(std::get<SamplerPtr>(created));
+                    if (!sampler || (shader->GetDevice() && sampler->GetDevice() != shader->GetDevice()))
+                        return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Material sampler does not match shader device"};
+                    return sampler;
+                };
+                if (!cached->hasActiveResources) {
+                    for (const auto &img : cached->images)
+                        if (!context.ResolveImage(img.resource))
+                            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Material image version is not available in this graph"};
+                    for (const auto &samp : cached->samplers) {
+                        if (const auto checked = validateSampler(samp.descriptor); const auto *error = std::get_if<FrameError>(&checked))
+                            return *error;
+                    }
+                    return FrameBindingGroupUse{};
+                }
+                RasterBindingDraft draft;
+                draft.images.reserve(cached->images.size());
+                draft.samplers.reserve(cached->samplers.size());
+                draft.uniforms.reserve(cached->uniforms.size());
+                // Validate images and samplers before allocating uniform buffer space.
+                for (const auto &img : cached->images) {
+                    const auto resolved = context.ResolveImage(img.resource);
+                    if (!resolved)
+                        return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Material image version is not available in this graph"};
+                    if (img.active)
+                        draft.images.push_back({kMaterialSet, img.binding, *resolved});
+                }
+                for (const auto &samp : cached->samplers) {
+                    auto checked = validateSampler(samp.descriptor);
+                    if (const auto *error = std::get_if<FrameError>(&checked))
+                        return *error;
+                    if (samp.active)
+                        draft.samplers.push_back({kMaterialSet, samp.binding, std::move(std::get<SamplerPtr>(checked))});
+                }
+                for (const auto &u : cached->uniforms) {
+                    auto uploaded = context.WriteUniform(kMaterialSet, u.binding, u.bytes, u.type);
+                    if (const auto *error = std::get_if<FrameError>(&uploaded))
+                        return *error;
+                    draft.uniforms.push_back(std::get<RasterUniformBinding>(uploaded));
+                }
+                return context.InternBindingGroup(shader, kMaterialSet, std::move(draft));
+            }
+            const auto materialSchema = SceneMaterialSchemaRef(shader, params, materialSchemaCache, deviceEpoch);
+            if (const auto *error = std::get_if<FrameError>(&materialSchema))
+                return *error;
+            PassResourceBindings material(*std::get<const ShaderReflection *>(materialSchema));
+            if (const auto result = BindSceneMaterial(context, params, material); const auto *error = std::get_if<FrameError>(&result))
+                return *error;
+            const PassResourceBindings *materialGroups[]{&material};
+            FrameBindingGroups          resolvedMat{};
+            if (const auto result = PassResourceBindings::ApplySets(context, shader, kMaterialSetMask, materialGroups, resolvedMat);
+                const auto *error = std::get_if<FrameError>(&result)) {
+                if (wrapApplyError)
+                    return FrameError{.code = error->code, .message = "Shader does not match the scene pass declarations: " + error->message};
+                return *error;
+            }
+            if (auto compiled = CompileMaterialForCache(*shader, params))
+                materialBindingCache.Insert(shader, deviceEpoch, params, std::move(*compiled));
+            return std::move(resolvedMat[kMaterialSet]);
+        }
+
         bool MatchesViewExtension(const FrameExtensionPayload &payload, Name feature, ViewportId output)
         {
             return payload.feature == feature && std::ranges::find(payload.outputs, output) != payload.outputs.end();
@@ -266,8 +602,8 @@ namespace sky::aurora {
                                                               const char                 *path,
                                                               const char                 *fragment = "FSMain")
         {
-            if (shaders.mode == ShaderResourceMode::DEVELOPMENT && !shaders.sources) {
-                return FrameError{.code = FrameErrorCode::INVALID_ARGUMENT, .message = "Scene feature has no shader source provider"};
+            if (!shaders.IsReady()) {
+                return FrameError{.code = FrameErrorCode::INVALID_ARGUMENT, .message = "Scene feature has no shader resource provider"};
             }
             const ShaderTechnique technique{.vertex   = {.relativePath = path, .entry = "VSMain"},
                                             .fragment = {.relativePath = path, .entry = fragment}};
@@ -679,6 +1015,7 @@ namespace sky::aurora {
             }
             FrameOperationResult BuildView(FrameGraphBuildContext &context, const PreparedViewData &view) override
             {
+                SKY_PROFILE_NAME("Scene::BuildView")
                 const auto target = context.GetOutput(view.view.output);
                 if (!target) {
                     return FrameError{.code = FrameErrorCode::INVALID_ARGUMENT, .message = "Scene pass requires its view output"};
@@ -711,8 +1048,11 @@ namespace sky::aurora {
                 const bool dynamicSky =
                     settings.environmentEnabled && medium && medium->volume.steps && !environmentImages[0] && !environmentImages[1];
                 const auto pipelineValues = PipelineValues(settings, environmentImages, view, dynamicSky);
-                auto       resolved       = context.ResolveDraws(Name("opaque"), {.offset = {.x = 0, .y = 0}, .extent = target->output.extent},
-                                                                 PreparedDrawList::VISIBLE, &pipelineValues);
+                auto       resolved       = [&] {
+                    SKY_PROFILE_NAME("Scene::ResolveDraws")
+                    return context.ResolveDraws(Name("opaque"), {.offset = {.x = 0, .y = 0}, .extent = target->output.extent},
+                                                PreparedDrawList::VISIBLE, &pipelineValues);
+                }();
                 if (const auto *error = std::get_if<FrameError>(&resolved)) {
                     return *error;
                 }
@@ -820,17 +1160,23 @@ namespace sky::aurora {
                     }
                     pass.color = std::get<GraphImageHandle>(image);
                 }
-                const auto lightingResources = environmentRenderer.BuildLightingResources(context, medium);
+                const auto lightingResources = [&] {
+                    SKY_PROFILE_NAME("Scene::BuildLightingResources")
+                    return environmentRenderer.BuildLightingResources(context, medium);
+                }();
                 if (const auto *error = std::get_if<FrameError>(&lightingResources))
                     return *error;
                 const auto          &mediumLighting = std::get<SceneMediumLightingResources>(lightingResources);
                 PassResourceBindings lighting(shared::GetSceneLightingPassReflection());
                 PassResourceBindings environment(shared::GetSceneEnvironmentPassReflection());
                 PassResourceBindings gi(shared::GetSceneGiPassReflection());
-                if (const auto result =
-                        giRenderer.Build(context, view, settings.gi, mediumLighting.transmittance, gi, !draws.empty() || !transparentDraws.empty());
-                    std::holds_alternative<FrameError>(result))
-                    return result;
+                {
+                    SKY_PROFILE_NAME("Scene::GiBuild")
+                    if (const auto result =
+                            giRenderer.Build(context, view, settings.gi, mediumLighting.transmittance, gi, !draws.empty() || !transparentDraws.empty());
+                        std::holds_alternative<FrameError>(result))
+                        return result;
+                }
                 const auto isLitDraw = [&](const ResolvedRasterDraw &draw) {
                     return shaderDeclaresSlot(*draw.draw.shader, shared::SceneLightingPassBindings::gSceneLighting);
                 };
@@ -850,6 +1196,7 @@ namespace sky::aurora {
                     }
                 }
                 if (litDraw != nullptr) {
+                    SKY_PROFILE_NAME("Scene::LightingAndEnv")
                     const auto result = BuildLighting(context, view, litDraw->draw.shader->GetDevice()->GetAPI(), lighting, pipelineValues);
                     if (std::holds_alternative<FrameError>(result)) {
                         return result;
@@ -859,8 +1206,11 @@ namespace sky::aurora {
                         return bound;
                     }
                 }
-                const auto bound =
-                    BindDraws(context, params, draws, lighting, environment, gi, skinningCache, materialSchemaCache, pointClampSampler, pass.draws);
+                auto bound = [&] {
+                    SKY_PROFILE_NAME("Scene::BindDraws")
+                    return BindDraws(context, params, draws, lighting, environment, gi, skinningCache, materialSchemaCache, pointClampSampler,
+                                     materialBindingCache, pass.draws);
+                }();
                 if (std::holds_alternative<FrameError>(bound)) {
                     return bound;
                 }
@@ -888,6 +1238,7 @@ namespace sky::aurora {
                 GraphImageHandle temporalResponse;
                 bool             unknownResponse = false;
                 if (temporalSession) {
+                    SKY_PROFILE_NAME("Scene::TsaaMotion")
                     auto motion = tsaaRenderer.Motion(context, view, *temporalSession, sceneDepth, temporalDraws, &skinningCache, &materialSchemaCache);
                     if (const auto *error = std::get_if<FrameError>(&motion))
                         return *error;
@@ -916,10 +1267,13 @@ namespace sky::aurora {
                     }
                 }
                 const auto &extensionView = temporalSession ? jitteredView : view;
-                if (const auto extensions = BuildSceneExtensions(context, extensionView, color, sceneDepth, target->output.extent, medium,
-                                                                 mediumLighting, settings.referenceMedium != 0, temporalResponse);
-                    std::holds_alternative<FrameError>(extensions)) {
-                    return extensions;
+                {
+                    SKY_PROFILE_NAME("Scene::Extensions")
+                    if (const auto extensions = BuildSceneExtensions(context, extensionView, color, sceneDepth, target->output.extent, medium,
+                                                                     mediumLighting, settings.referenceMedium != 0, temporalResponse);
+                        std::holds_alternative<FrameError>(extensions)) {
+                        return extensions;
+                    }
                 }
                 auto       overlayDepth      = sceneDepth;
                 bool       overlayDepthBuilt = false;
@@ -963,14 +1317,14 @@ namespace sky::aurora {
                     }
                     if (!depthOnlyDraws.empty()) {
                         const auto boundDepth = BindShadowDraws(context, depthOnlyDraws, stableProjection, skinningCache, materialSchemaCache,
-                                                                pointClampSampler, stable.draws);
+                                                                pointClampSampler, materialBindingCache, stable.draws);
                         if (const auto *error = std::get_if<FrameError>(&boundDepth))
                             return *error;
                     }
                     if (!fallbackDraws.empty()) {
                         params.viewProjection = stableProjection;
                         const auto boundDepth = BindDraws(context, params, fallbackDraws, lighting, environment, gi, skinningCache,
-                                                          materialSchemaCache, pointClampSampler, stable.draws);
+                                                          materialSchemaCache, pointClampSampler, materialBindingCache, stable.draws);
                         if (const auto *error = std::get_if<FrameError>(&boundDepth))
                             return *error;
                     }
@@ -1120,6 +1474,8 @@ namespace sky::aurora {
             {
                 skinningCache.clear();
                 skinningCacheGraph = 0;
+                materialSchemaCache.Clear();
+                materialBindingCache.Clear();
                 tsaaRenderer.Reset();
             }
             void OnRetired() override
@@ -1127,6 +1483,7 @@ namespace sky::aurora {
                 skinningCache.clear();
                 skinningCacheGraph = 0;
                 materialSchemaCache.Clear();
+                materialBindingCache.Clear();
                 highlights.Reset();
                 preparedInfo.reset();
                 shadowSampler.Reset(nullptr);
@@ -1199,7 +1556,8 @@ namespace sky::aurora {
                         return result;
                     }
                 }
-                const auto materialSchema = SceneMaterialSchemaRef(*draw.shader, resolvedDraw.material, materialSchemaCache);
+                const auto materialSchema =
+                    SceneMaterialSchemaRef(draw.shader, resolvedDraw.material, materialSchemaCache, context.GetInputs().lease.context.deviceEpoch);
                 if (const auto *error = std::get_if<FrameError>(&materialSchema))
                     return *error;
                 PassResourceBindings material(*std::get<const ShaderReflection *>(materialSchema));
@@ -1239,6 +1597,7 @@ namespace sky::aurora {
                                                   SceneTsaaRenderer::SkinningUploadCache &skinningCache,
                                                   SceneMaterialReflectionCache           &materialSchemaCache,
                                                   SamplerPtr                             &pointClampSampler,
+                                                  SceneMaterialBindingCache              &materialBindingCache,
                                                   std::vector<RasterDraw>                &boundDraws)
             {
                 struct PassBindings {
@@ -1246,20 +1605,41 @@ namespace sky::aurora {
                     bool                 ready = false;
                 };
                 struct HoistedPassSets {
-                    const Shader        *shader = nullptr;
-                    FrameBindingGroupUse set0, set1;
+                    const Shader                            *shader = nullptr;
+                    FrameBindingGroupUse                     set0, set1;
+                    bool                                     batchSetValidated = false;
+                    bool                                     batchSetFastPath  = false;
+                    bool                                     hasBatch          = false;
+                    bool                                     hasSurface        = false;
+                    ShaderResourceType                       batchType         = ShaderResourceType::UNIFORM_BUFFER;
+                    ShaderResourceType                       surfaceType       = ShaderResourceType::UNIFORM_BUFFER;
+                    std::shared_ptr<const UniformUploadPlan> batchPlan;
+                    std::shared_ptr<const UniformUploadPlan> surfacePlan;
+                    std::array<std::optional<RasterUniformBinding>, 2> surfaceBindings;
                 };
-                std::array<PassBindings, 2>  passes;
-                std::vector<HoistedPassSets> hoistedSets;
-                PassResourceBindings         global(shared::GetGlobalBlockReflection());
-                const bool                   needsPointSampler = AnyDrawUsesSlot(
+                struct HoistedMaterialSet {
+                    uint64_t                        hash   = 0;
+                    const Shader                   *shader = nullptr;
+                    const RenderMaterialParameters *params = nullptr;
+                    FrameBindingGroupUse            group;
+                };
+                std::array<PassBindings, 2>     passes;
+                std::vector<HoistedPassSets>    hoistedSets;
+                std::vector<HoistedMaterialSet> hoistedMaterials;
+                std::vector<std::byte>          encodedScratch;
+                PassResourceBindings            global(shared::GetGlobalBlockReflection());
+                const bool                      needsPointSampler = AnyDrawUsesSlot(
                     draws, shared::GlobalBlockBindings::gPointClampSampler.set, shared::GlobalBlockBindings::gPointClampSampler.binding);
                 if (const auto result = BindGlobal(context, global, pointClampSampler, needsPointSampler);
                     std::holds_alternative<FrameError>(result)) {
                     return result;
                 }
-                boundDraws.reserve(draws.size());
+                boundDraws.reserve(boundDraws.size() + draws.size());
                 constexpr uint32_t kInvariantSetMask = (1u << 0) | (1u << 1);
+                constexpr uint32_t kBatchSet         = shared::SceneBatchBindings::gSceneBatch.set;
+                constexpr uint32_t kBatchSetMask     = (1u << kBatchSet);
+                const uint64_t     batchFp           = ShaderCpuSchemaFingerprint(shared::SceneBatchParams::Schema());
+                const uint64_t     surfaceFp         = ShaderCpuSchemaFingerprint(shared::SceneSurfaceParams::Schema());
                 for (auto &resolvedDraw : draws) {
                     const auto &reflection = resolvedDraw.draw.shader->GetReflection();
                     const auto  find       = [&](auto slot) {
@@ -1268,6 +1648,7 @@ namespace sky::aurora {
                     };
                     auto hoistedIt = std::ranges::find(hoistedSets, resolvedDraw.draw.shader.Get(), &HoistedPassSets::shader);
                     if (hoistedIt == hoistedSets.end()) {
+                        SKY_PROFILE_NAME("BindDraws::HoistPass")
                         const auto passResource = find(shared::OpaquePassBindings::gOpaquePass);
                         const auto passIndex    = static_cast<size_t>(passResource != reflection.resources.end() &&
                                                                    passResource->type == ShaderResourceType::UNIFORM_BUFFER_DYNAMIC);
@@ -1289,12 +1670,118 @@ namespace sky::aurora {
                         hoistedSets.push_back({resolvedDraw.draw.shader.Get(), std::move(groups[0]), std::move(groups[1])});
                         hoistedIt = hoistedSets.end() - 1;
                     }
-                    if (const auto result = BindPerDrawSets(context, resolvedDraw, hoistedIt->set0, hoistedIt->set1, skinningCache,
-                                                            materialSchemaCache, "Shader does not match the scene pass declarations: ");
-                        std::holds_alternative<FrameError>(result)) {
-                        return result;
+                    auto &draw = resolvedDraw.draw;
+                    draw.groups[0] = hoistedIt->set0;
+                    draw.groups[1] = hoistedIt->set1;
+
+                    // Hoist material set per unique (shader, RenderMaterialParameters) within the pass.
+                    constexpr uint32_t kMaterialSet = shared::MaterialBlockBindings::gMaterial.set;
+                    const uint64_t     matHash      = HashMaterialBindingKey(*draw.shader, resolvedDraw.material);
+                    auto               matIt        = std::ranges::find_if(hoistedMaterials, [&](const HoistedMaterialSet &entry) {
+                        return entry.hash == matHash && entry.shader == draw.shader.Get() && SameMaterialParams(*entry.params, resolvedDraw.material);
+                    });
+                    if (matIt == hoistedMaterials.end()) {
+                        SKY_PROFILE_NAME("BindDraws::HoistMaterial")
+                        auto resolvedMat = ResolveMaterialSet(context, draw.shader, resolvedDraw.material, materialSchemaCache, materialBindingCache, true);
+                        if (const auto *error = std::get_if<FrameError>(&resolvedMat))
+                            return *error;
+                        hoistedMaterials.push_back(
+                            {matHash, draw.shader.Get(), &resolvedDraw.material, std::move(std::get<FrameBindingGroupUse>(resolvedMat))});
+                        matIt = hoistedMaterials.end() - 1;
                     }
-                    boundDraws.push_back(std::move(resolvedDraw.draw));
+                    draw.groups[kMaterialSet] = matIt->group;
+
+                    // Per-draw batch set: validate full schema on first draw per shader, then fast-path non-skinned draws with cached uniform plans.
+                    const shared::SceneBatchParams batch{.world = resolvedDraw.world};
+                    if (hoistedIt->batchSetFastPath && !resolvedDraw.skinning) {
+                        SKY_PROFILE_NAME("BindDraws::BatchFast")
+                        RasterBindingDraft batchDraft;
+                        if (hoistedIt->hasBatch) {
+                            const auto encoded  = EncodeUniformWithPlan(*hoistedIt->batchPlan, std::as_bytes(std::span{&batch, 1}), encodedScratch);
+                            auto       uploaded = context.WriteUniform(shared::SceneBatchBindings::gSceneBatch.set,
+                                                                 shared::SceneBatchBindings::gSceneBatch.binding, encoded, hoistedIt->batchType);
+                            if (const auto *error = std::get_if<FrameError>(&uploaded))
+                                return *error;
+                            batchDraft.uniforms.push_back(std::get<RasterUniformBinding>(uploaded));
+                        }
+                        if (hoistedIt->hasSurface) {
+                            const size_t idx = resolvedDraw.receiveShadow ? 1u : 0u;
+                            if (!hoistedIt->surfaceBindings[idx]) {
+                                const shared::SceneSurfaceParams surfaceParams{{static_cast<float>(resolvedDraw.receiveShadow), 0, 0, 0}};
+                                const auto encoded =
+                                    EncodeUniformWithPlan(*hoistedIt->surfacePlan, std::as_bytes(std::span{&surfaceParams, 1}), encodedScratch);
+                                auto uploaded = context.WriteUniform(shared::SceneSurfaceBatchBindings::gSceneSurface.set,
+                                                                     shared::SceneSurfaceBatchBindings::gSceneSurface.binding, encoded,
+                                                                     hoistedIt->surfaceType);
+                                if (const auto *error = std::get_if<FrameError>(&uploaded))
+                                    return *error;
+                                hoistedIt->surfaceBindings[idx] = std::get<RasterUniformBinding>(uploaded);
+                            }
+                            batchDraft.uniforms.push_back(*hoistedIt->surfaceBindings[idx]);
+                        }
+                        if (!batchDraft.uniforms.empty()) {
+                            auto interned = context.InternBindingGroup(draw.shader, kBatchSet, std::move(batchDraft));
+                            if (const auto *error = std::get_if<FrameError>(&interned))
+                                return *error;
+                            draw.groups[kBatchSet] = std::move(std::get<FrameBindingGroupUse>(interned));
+                        }
+                    } else {
+                        SKY_PROFILE_NAME("BindDraws::BatchSlow")
+                        const auto           batchResource = find(shared::SceneBatchBindings::gSceneBatch);
+                        PassResourceBindings batchBindings(shared::GetSceneBatchReflection());
+                        if (batchResource != reflection.resources.end()) {
+                            if (const auto result = batchBindings.UniformData(shared::SceneBatchBindings::gSceneBatch, batch, batchResource->type);
+                                std::holds_alternative<FrameError>(result)) {
+                                return result;
+                            }
+                        }
+                        PassResourceBindings surface(shared::GetSceneSurfaceBatchReflection());
+                        const auto           surfaceResource = find(shared::SceneSurfaceBatchBindings::gSceneSurface);
+                        if (surfaceResource != reflection.resources.end()) {
+                            const shared::SceneSurfaceParams surfaceParams{{static_cast<float>(resolvedDraw.receiveShadow), 0, 0, 0}};
+                            const auto                       result =
+                                surface.UniformData(shared::SceneSurfaceBatchBindings::gSceneSurface, surfaceParams, surfaceResource->type);
+                            if (std::holds_alternative<FrameError>(result)) {
+                                return result;
+                            }
+                        }
+                        PassResourceBindings skinning(shared::GetSkinningBatchReflection());
+                        if (const auto result = BindSkinning(context, resolvedDraw, skinning, skinningCache); std::holds_alternative<FrameError>(result)) {
+                            return result;
+                        }
+                        const PassResourceBindings *perDrawGroups[]{&batchBindings, &surface, &skinning};
+                        if (const auto  result = PassResourceBindings::ApplySets(context, draw.shader, kBatchSetMask, perDrawGroups, draw.groups);
+                            const auto *error  = std::get_if<FrameError>(&result)) {
+                            return FrameError{.code = error->code, .message = "Shader does not match the scene pass declarations: " + error->message};
+                        }
+                        if (!hoistedIt->batchSetValidated) {
+                            hoistedIt->batchSetValidated = true;
+                            bool eligible                = true;
+                            for (const auto &res : reflection.resources) {
+                                if (res.set != kBatchSet)
+                                    continue;
+                                if (res.binding == shared::SceneBatchBindings::gSceneBatch.binding) {
+                                    hoistedIt->hasBatch  = true;
+                                    hoistedIt->batchType = res.type;
+                                    std::string err;
+                                    hoistedIt->batchPlan =
+                                        draw.shader->GetUniformPlan(res.set, res.binding, shared::SceneBatchParams::Schema(), batchFp, err);
+                                    eligible = eligible && static_cast<bool>(hoistedIt->batchPlan);
+                                } else if (res.binding == shared::SceneSurfaceBatchBindings::gSceneSurface.binding) {
+                                    hoistedIt->hasSurface  = true;
+                                    hoistedIt->surfaceType = res.type;
+                                    std::string err;
+                                    hoistedIt->surfacePlan =
+                                        draw.shader->GetUniformPlan(res.set, res.binding, shared::SceneSurfaceParams::Schema(), surfaceFp, err);
+                                    eligible = eligible && static_cast<bool>(hoistedIt->surfacePlan);
+                                } else {
+                                    eligible = false;
+                                }
+                            }
+                            hoistedIt->batchSetFastPath = eligible;
+                        }
+                    }
+                    boundDraws.push_back(std::move(draw));
                 }
                 return FrameOperationComplete{};
             }
@@ -1452,16 +1939,30 @@ namespace sky::aurora {
                                                         SceneTsaaRenderer::SkinningUploadCache &skinningCache,
                                                         SceneMaterialReflectionCache           &materialSchemaCache,
                                                         SamplerPtr                             &pointClampSampler,
+                                                        SceneMaterialBindingCache              &materialBindingCache,
                                                         std::vector<RasterDraw>                &draws)
             {
                 struct HoistedPassSets {
-                    const Shader        *shader = nullptr;
-                    FrameBindingGroupUse set0, set1;
+                    const Shader                            *shader = nullptr;
+                    FrameBindingGroupUse                     set0, set1;
+                    bool                                     batchSetValidated = false;
+                    bool                                     batchSetFastPath  = false;
+                    bool                                     hasBatch          = false;
+                    ShaderResourceType                       batchType         = ShaderResourceType::UNIFORM_BUFFER;
+                    std::shared_ptr<const UniformUploadPlan> batchPlan;
                 };
-                std::vector<HoistedPassSets> hoistedSets;
-                PassResourceBindings         pass(shared::GetShadowPassReflection());
-                PassResourceBindings         global(shared::GetGlobalBlockReflection());
-                const bool                   needsPointSampler = AnyDrawUsesSlot(
+                struct HoistedMaterialSet {
+                    uint64_t                        hash   = 0;
+                    const Shader                   *shader = nullptr;
+                    const RenderMaterialParameters *params = nullptr;
+                    FrameBindingGroupUse            group;
+                };
+                std::vector<HoistedPassSets>    hoistedSets;
+                std::vector<HoistedMaterialSet> hoistedMaterials;
+                std::vector<std::byte>          encodedScratch;
+                PassResourceBindings            pass(shared::GetShadowPassReflection());
+                PassResourceBindings            global(shared::GetGlobalBlockReflection());
+                const bool                      needsPointSampler = AnyDrawUsesSlot(
                     casters, shared::GlobalBlockBindings::gPointClampSampler.set, shared::GlobalBlockBindings::gPointClampSampler.binding);
                 if (const auto result = BindGlobal(context, global, pointClampSampler, needsPointSampler);
                     std::holds_alternative<FrameError>(result)) {
@@ -1471,8 +1972,10 @@ namespace sky::aurora {
                 if (std::holds_alternative<FrameError>(written)) {
                     return written;
                 }
-                constexpr uint32_t kInvariantSetMask = (1u << 0) | (1u << 1);
-                constexpr uint32_t kPerDrawSetMask   = (1u << 2) | (1u << 3);
+                constexpr uint32_t          kInvariantSetMask = (1u << 0) | (1u << 1);
+                constexpr uint32_t          kBatchSet         = shared::SceneBatchBindings::gSceneBatch.set;
+                constexpr uint32_t          kBatchSetMask     = (1u << kBatchSet);
+                const uint64_t              batchFp           = ShaderCpuSchemaFingerprint(shared::SceneBatchParams::Schema());
                 const PassResourceBindings *invariantGroups[]{&global, &pass};
                 draws.reserve(draws.size() + casters.size());
                 for (auto &caster : casters) {
@@ -1487,28 +1990,81 @@ namespace sky::aurora {
                         hoistedSets.push_back({draw.shader.Get(), std::move(groups[0]), std::move(groups[1])});
                         hoistedIt = hoistedSets.end() - 1;
                     }
-                    PassResourceBindings batch(shared::GetSceneBatchReflection());
-                    const auto result = batch.UniformData(shared::SceneBatchBindings::gSceneBatch, shared::SceneBatchParams{.world = caster.world});
-                    if (std::holds_alternative<FrameError>(result)) {
-                        return result;
-                    }
-                    const auto materialSchema = SceneMaterialSchemaRef(*draw.shader, caster.material, materialSchemaCache);
-                    if (const auto *error = std::get_if<FrameError>(&materialSchema))
-                        return *error;
-                    PassResourceBindings material(*std::get<const ShaderReflection *>(materialSchema));
-                    if (const auto result = BindSceneMaterial(context, caster.material, material); std::holds_alternative<FrameError>(result)) {
-                        return result;
-                    }
-                    PassResourceBindings skinning(shared::GetSkinningBatchReflection());
-                    if (const auto result = BindSkinning(context, caster, skinning, skinningCache); std::holds_alternative<FrameError>(result)) {
-                        return result;
-                    }
                     draw.groups[0] = hoistedIt->set0;
                     draw.groups[1] = hoistedIt->set1;
-                    const PassResourceBindings *perDrawGroups[]{&batch, &material, &skinning};
-                    const auto                  applied = PassResourceBindings::ApplySets(context, draw.shader, kPerDrawSetMask, perDrawGroups, draw.groups);
-                    if (std::holds_alternative<FrameError>(applied)) {
-                        return applied;
+
+                    constexpr uint32_t kMaterialSet = shared::MaterialBlockBindings::gMaterial.set;
+                    const uint64_t     matHash      = HashMaterialBindingKey(*draw.shader, caster.material);
+                    auto               matIt        = std::ranges::find_if(hoistedMaterials, [&](const HoistedMaterialSet &entry) {
+                        return entry.hash == matHash && entry.shader == draw.shader.Get() && SameMaterialParams(*entry.params, caster.material);
+                    });
+                    if (matIt == hoistedMaterials.end()) {
+                        auto resolvedMat = ResolveMaterialSet(context, draw.shader, caster.material, materialSchemaCache, materialBindingCache, false);
+                        if (const auto *error = std::get_if<FrameError>(&resolvedMat))
+                            return *error;
+                        hoistedMaterials.push_back(
+                            {matHash, draw.shader.Get(), &caster.material, std::move(std::get<FrameBindingGroupUse>(resolvedMat))});
+                        matIt = hoistedMaterials.end() - 1;
+                    }
+                    draw.groups[kMaterialSet] = matIt->group;
+
+                    const shared::SceneBatchParams batchData{.world = caster.world};
+                    if (hoistedIt->batchSetFastPath && !caster.skinning) {
+                        if (hoistedIt->hasBatch) {
+                            const auto encoded  = EncodeUniformWithPlan(*hoistedIt->batchPlan, std::as_bytes(std::span{&batchData, 1}), encodedScratch);
+                            auto       uploaded = context.WriteUniform(shared::SceneBatchBindings::gSceneBatch.set,
+                                                                 shared::SceneBatchBindings::gSceneBatch.binding, encoded, hoistedIt->batchType);
+                            if (const auto *error = std::get_if<FrameError>(&uploaded))
+                                return *error;
+                            RasterBindingDraft batchDraft;
+                            batchDraft.uniforms.push_back(std::get<RasterUniformBinding>(uploaded));
+                            auto interned = context.InternBindingGroup(draw.shader, kBatchSet, std::move(batchDraft));
+                            if (const auto *error = std::get_if<FrameError>(&interned))
+                                return *error;
+                            draw.groups[kBatchSet] = std::move(std::get<FrameBindingGroupUse>(interned));
+                        }
+                    } else {
+                        const auto &reflection    = draw.shader->GetReflection();
+                        const auto  batchResource = std::ranges::find_if(reflection.resources, [](const auto &res) {
+                            return res.set == shared::SceneBatchBindings::gSceneBatch.set &&
+                                   res.binding == shared::SceneBatchBindings::gSceneBatch.binding;
+                        });
+                        PassResourceBindings batch(shared::GetSceneBatchReflection());
+                        if (batchResource != reflection.resources.end()) {
+                            const auto result = batch.UniformData(shared::SceneBatchBindings::gSceneBatch, batchData, batchResource->type);
+                            if (std::holds_alternative<FrameError>(result)) {
+                                return result;
+                            }
+                        }
+                        PassResourceBindings skinning(shared::GetSkinningBatchReflection());
+                        if (const auto skinResult = BindSkinning(context, caster, skinning, skinningCache);
+                            std::holds_alternative<FrameError>(skinResult)) {
+                            return skinResult;
+                        }
+                        const PassResourceBindings *perDrawGroups[]{&batch, &skinning};
+                        const auto                  applied = PassResourceBindings::ApplySets(context, draw.shader, kBatchSetMask, perDrawGroups, draw.groups);
+                        if (std::holds_alternative<FrameError>(applied)) {
+                            return applied;
+                        }
+                        if (!hoistedIt->batchSetValidated) {
+                            hoistedIt->batchSetValidated = true;
+                            bool eligible                = true;
+                            for (const auto &res : draw.shader->GetReflection().resources) {
+                                if (res.set != kBatchSet)
+                                    continue;
+                                if (res.binding == shared::SceneBatchBindings::gSceneBatch.binding) {
+                                    hoistedIt->hasBatch  = true;
+                                    hoistedIt->batchType = res.type;
+                                    std::string err;
+                                    hoistedIt->batchPlan =
+                                        draw.shader->GetUniformPlan(res.set, res.binding, shared::SceneBatchParams::Schema(), batchFp, err);
+                                    eligible = eligible && static_cast<bool>(hoistedIt->batchPlan);
+                                } else {
+                                    eligible = false;
+                                }
+                            }
+                            hoistedIt->batchSetFastPath = eligible;
+                        }
                     }
                     draws.push_back(std::move(draw));
                 }
@@ -1622,7 +2178,7 @@ namespace sky::aurora {
                         return *error;
                     }
                     if (const auto result = BindShadowDraws(context, std::get<std::vector<ResolvedRasterDraw>>(resolved), params.shadowViewProjection,
-                                                            skinningCache, materialSchemaCache, pointClampSampler, shadow.draws);
+                                                            skinningCache, materialSchemaCache, pointClampSampler, materialBindingCache, shadow.draws);
                         std::holds_alternative<FrameError>(result)) {
                         return result;
                     }
@@ -1678,6 +2234,7 @@ namespace sky::aurora {
             uint64_t                               skinningCacheGraph = 0;
             SceneTsaaRenderer::SkinningUploadCache skinningCache;
             SceneMaterialReflectionCache           materialSchemaCache;
+            SceneMaterialBindingCache              materialBindingCache;
             GlobalVariantLayout                    pipelineLayout;
             bool                              pipelineReady = false;
             std::string                       pipelineError;

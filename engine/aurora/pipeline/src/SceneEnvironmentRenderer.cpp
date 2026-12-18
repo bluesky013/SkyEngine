@@ -186,8 +186,8 @@ namespace sky::aurora {
                     continue;
                 if (probes[i])
                     continue;
-                if (shaders.mode == ShaderResourceMode::DEVELOPMENT && !shaders.sources)
-                    return FrameError{.code = FrameErrorCode::INVALID_ARGUMENT, .message = "Scene feature has no shader source provider"};
+                if (!shaders.IsReady())
+                    return FrameError{.code = FrameErrorCode::INVALID_ARGUMENT, .message = "Scene feature has no shader resource provider"};
                 const ShaderTechnique technique{.vertex   = {.relativePath = "aurora/pipeline/SceneSkyEnvironment.slang", .entry = "VSMain"},
                                                 .fragment = {.relativePath = "aurora/pipeline/SceneSkyEnvironment.slang", .entry = entries[i]}};
                 const auto            compiled = CompileShaderTechnique(shaders, context.GetRendererInfo().backend, technique);

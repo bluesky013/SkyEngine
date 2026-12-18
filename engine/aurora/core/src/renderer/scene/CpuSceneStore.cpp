@@ -2,9 +2,11 @@
 #include "scene/FrozenCpuFrame.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <compare>
 #include <condition_variable>
+#include <core/environment/Singleton.h>
 #include <mutex>
 #include <set>
 #include <type_traits>
@@ -308,6 +310,8 @@ namespace sky::aurora {
         std::map<uint32_t, std::unique_ptr<CpuSceneState>> scenes;
         std::map<uint32_t, CpuViewState>                   views;
         std::map<uint32_t, CpuViewportState>               viewports;
+        uint64_t                                           storeId             = 0;
+        uint64_t                                           meshBindingVersion  = 1;
         uint64_t                                           lastSequence        = 0;
         uint64_t                                           lastAppliedSequence = 0;
         bool                                               failed              = false;
@@ -318,6 +322,7 @@ namespace sky::aurora {
                 [&](const auto &cmd) -> bool {
                     using T = std::decay_t<decltype(cmd)>;
                     if constexpr (std::is_same_v<T, CreateScene>) {
+                        ++meshBindingVersion;
                         auto scene                 = std::make_unique<CpuSceneState>();
                         scene->id                  = cmd.id;
                         scene->desc                = cmd.desc;
@@ -331,6 +336,7 @@ namespace sky::aurora {
                         scene->registry.Pool<PreparedLight>();
                         scenes.emplace(cmd.id.index, std::move(scene));
                     } else if constexpr (std::is_same_v<T, DestroyScene>) {
+                        ++meshBindingVersion;
                         scenes.erase(cmd.id.index);
                     } else if constexpr (IsEntityCommand<T>) {
                         CpuSceneState &scene = *scenes.at(cmd.id.scene.index);
@@ -362,8 +368,10 @@ namespace sky::aurora {
                             scene.entityToExternal[ecsIndex] = cmd.id.entity;
                             ++scene.liveEntityCount;
                             scene.allDirty = true;
-                            if (cmd.mesh)
+                            if (cmd.mesh) {
                                 scene.meshDirty = true;
+                                ++meshBindingVersion;
+                            }
                             if (cmd.skinning)
                                 scene.skinningDirty = true;
                             if (cmd.light)
@@ -371,8 +379,10 @@ namespace sky::aurora {
                         } else {
                             auto &slot = scene.entitySlots[cmd.id.entity.index];
                             if constexpr (std::is_same_v<T, DestroyRenderEntity>) {
-                                if (scene.registry.Pool<PreparedMesh>().Contains(slot.entity))
+                                if (scene.registry.Pool<PreparedMesh>().Contains(slot.entity)) {
                                     scene.meshDirty = true;
+                                    ++meshBindingVersion;
+                                }
                                 if (scene.registry.Pool<PreparedLight>().Contains(slot.entity))
                                     scene.lightDirty = true;
                                 if (scene.registry.Pool<RenderSkinning>().Contains(slot.entity))
@@ -409,12 +419,14 @@ namespace sky::aurora {
                                     scene.meshDirty = true;
                                 }
                                 slot.revision = cmd.revision;
+                                ++meshBindingVersion;
                                 InvalidateDerived(scene, slot.entity, true, false);
                             } else if constexpr (std::is_same_v<T, RemoveRenderMesh>) {
                                 if (scene.registry.Pool<RenderMesh>().Contains(slot.entity)) {
                                     scene.registry.Remove<RenderMesh>(slot.entity);
                                     scene.registry.Remove<PreparedMesh>(slot.entity);
                                     scene.meshDirty = true;
+                                    ++meshBindingVersion;
                                 }
                                 if (scene.registry.Pool<RenderSkinning>().Contains(slot.entity)) {
                                     scene.registry.Remove<RenderSkinning>(slot.entity);
@@ -478,8 +490,20 @@ namespace sky::aurora {
         }
     };
 
+    class CpuSceneStoreIds : public Singleton<CpuSceneStoreIds> {
+    public:
+        uint64_t Next() noexcept
+        {
+            return last.fetch_add(1, std::memory_order_relaxed) + 1;
+        }
+
+    private:
+        std::atomic<uint64_t> last{0};
+    };
+
     CpuSceneStore::CpuSceneStore() : storage(std::make_shared<Storage>())
     {
+        storage->storeId = CpuSceneStoreIds::Get()->Next();
     }
     CpuSceneStore::~CpuSceneStore() = default;
 
@@ -534,6 +558,7 @@ namespace sky::aurora {
             if (storage->ApplyCommand(command, packet.sequence))
                 return true;
             storage->failed = true;
+            ++storage->meshBindingVersion;
             result.error    = RendererError{RendererErrorCode::INTERNAL_ERROR, "Scene entity capacity exhausted"};
             result.retirements.clear();
             result.changedScenes.clear();
@@ -649,6 +674,16 @@ namespace sky::aurora {
             return false;
         found->second.surface = surface;
         return true;
+    }
+
+    uint64_t CpuSceneStore::StoreId() const noexcept
+    {
+        return storage->storeId;
+    }
+
+    uint64_t CpuSceneStore::MeshBindingVersion() const noexcept
+    {
+        return storage->meshBindingVersion;
     }
 
     bool CpuSceneStore::IsFailed() const

@@ -31,13 +31,12 @@ namespace sky::particle {
     {
         if (payload.feature != GetName())
             return aurora::RendererError{aurora::RendererErrorCode::INVALID_PACKET, "Invalid particle render payload"};
-        return ValidateParticleRenderPayload(payload);
+        return ValidateParticleRenderPayload(payload, true);
     }
 
     aurora::FrameOperationResult ParticleRenderFeature::Prepare(aurora::FrameFeaturePrepareContext &context)
     {
-        const bool needReactive =
-            std::ranges::any_of(context.GetInputs().prepared->extensions, [](const auto &p) { return p.conservativeRasterVisibility; });
+        const bool needReactive = context.HasTemporalResponseDemand();
 
         for (auto &backend : backends) {
             if (!backend)
@@ -48,16 +47,18 @@ namespace sky::particle {
 
         // Gather all GPU emitter records in this frame's payloads to allocate persistent RHI buffers during Prepare.
         std::vector<DecodedGpuEmitterRecord> gpuRecords;
-        for (const auto &ext : context.GetInputs().prepared->extensions) {
-            if (ext.feature != GetName())
-                continue;
-            ParticleRenderPayloadReader reader(std::as_bytes(std::span{ext.bytes}));
-            DecodedCpuEmitterRecord     cpuSkip;
-            while (reader.NextCpu(cpuSkip)) {
+        if (const auto &prepared = context.GetInputs().prepared) {
+            for (const auto &ext : prepared->extensions) {
+                if (ext.feature != GetName())
+                    continue;
+                ParticleRenderPayloadReader reader(std::as_bytes(std::span{ext.bytes}));
+                DecodedCpuEmitterRecord     cpuSkip;
+                while (reader.NextCpu(cpuSkip)) {
+                }
+                DecodedGpuEmitterRecord gpuRec;
+                while (reader.NextGpu(gpuRec))
+                    gpuRecords.push_back(std::move(gpuRec));
             }
-            DecodedGpuEmitterRecord gpuRec;
-            while (reader.NextGpu(gpuRec))
-                gpuRecords.push_back(std::move(gpuRec));
         }
 
         if (gpuSimulator) {

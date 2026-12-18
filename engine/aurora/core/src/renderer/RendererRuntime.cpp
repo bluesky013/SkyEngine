@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <core/profile/Profiler.h>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -101,10 +102,10 @@ namespace sky::aurora {
             FrozenResourceCatalog                              resources;
             std::vector<OutputSnapshot>                        outputs;
             std::vector<ViewportId>                            readbacks;
-            std::map<uint32_t, std::shared_ptr<RuntimeOutput>> outputVersions;
-            std::vector<PreparedMeshLayout>                    meshes;
-            std::vector<PreparedMaterialTechniques>            materials;
-            std::vector<FrameFeatureUse>                       features;
+            std::map<uint32_t, std::shared_ptr<RuntimeOutput>>         outputVersions;
+            std::vector<std::shared_ptr<const PreparedMeshLayout>>     meshes;
+            std::vector<std::shared_ptr<const PreparedMaterialTechniques>> materials;
+            std::vector<FrameFeatureUse>                               features;
             std::vector<SceneExtensionUse>                     sceneExtensions;
             FrameCpuTelemetry                                  cpuTelemetry;
         };
@@ -171,14 +172,31 @@ namespace sky::aurora {
             std::optional<RendererError> Applied(CpuSceneStore &store, FramePacket &packet, const PacketApplyResult &applied) override
             {
                 const auto applyStart = Clock::now();
-                ApplyPacketEffects(store, packet, applied);
-                SynchronizeSceneResources(store, packet.sequence, applied.changedScenes);
-                SupplyCpuResources(packet);
-                FreezePrepareResources(store);
+                {
+                    SKY_PROFILE_NAME("Renderer::ApplyPacketEffects")
+                    ApplyPacketEffects(store, packet, applied);
+                }
+                {
+                    SKY_PROFILE_NAME("Renderer::SyncResources")
+                    SynchronizeSceneResources(store, packet.sequence, applied.changedScenes);
+                }
+                {
+                    SKY_PROFILE_NAME("Renderer::SupplyResources")
+                    SupplyCpuResources(packet);
+                }
+                {
+                    SKY_PROFILE_NAME("Renderer::FreezePrepareResources")
+                    FreezePrepareResources(store);
+                }
                 for (const auto &key : packet.releasedResources)
                     catalog->Release(key);
+                if (!packet.releasedResources.empty())
+                    InvalidateFreezeCache();
                 RefreshResources(store);
-                SnapshotOutputs(store);
+                {
+                    SKY_PROFILE_NAME("Renderer::SnapshotOutputs")
+                    SnapshotOutputs(store);
+                }
                 pendingCpuTelemetry         = {};
                 pendingCpuTelemetry.applyMs = ElapsedMs(applyStart, Clock::now());
                 return terminal;
@@ -229,9 +247,13 @@ namespace sky::aurora {
                 if (!scenePreparation || !result.preparation.Succeeded()) {
                     scenePreparation.reset();
                     prepareResources = {};
+                    InvalidateFreezeCache();
                     return {};
                 }
-                auto collected = CollectPreparedScene(*scenePreparation, result.preparation);
+                auto collected = [&] {
+                    SKY_PROFILE_NAME("Renderer::CollectPreparedScene")
+                    return CollectPreparedScene(*scenePreparation, result.preparation);
+                }();
                 scenePreparation.reset();
                 if (const auto *error = std::get_if<RendererError>(&collected))
                     return *error;
@@ -248,6 +270,7 @@ namespace sky::aurora {
                         terminal = std::move(error);
                         events->Push(RendererFailure{result.application.sequence, *terminal});
                         prepareResources = {};
+                        InvalidateFreezeCache();
                         return {};
                     }
                     if (pending.size() < init.maxPendingPackets || stopping)
@@ -255,7 +278,10 @@ namespace sky::aurora {
                     std::unique_lock lock(backpressureMutex);
                     backpressureCv.wait_for(lock, std::chrono::milliseconds(1), [&] { return backpressureEpoch != seen || stopping; });
                 }
-                QueuePreparedFrame(std::move(std::get<std::shared_ptr<const PreparedFrame>>(collected)));
+                {
+                    SKY_PROFILE_NAME("Renderer::QueuePreparedFrame")
+                    QueuePreparedFrame(std::move(std::get<std::shared_ptr<const PreparedFrame>>(collected)));
+                }
                 // GPU work owns the frame's final result; the CPU acknowledgement must not duplicate it.
                 if (auto error = Pump(store))
                     terminal = std::move(error);
@@ -267,8 +293,8 @@ namespace sky::aurora {
                     return {};
                 PollSubmissions();
                 PumpOutputs();
-                if (!terminal)
-                    SubmitEncodedFrames();
+                if (!terminal && SubmitEncodedFrames() && !terminal)
+                    PumpOutputs();
                 RefreshResources(store);
                 if (terminal)
                     return terminal;
@@ -286,7 +312,7 @@ namespace sky::aurora {
             void                         UpdateOutput(const CpuViewportState &viewport);
             std::optional<RendererError> CacheRaster(const RenderResourcePayload &payload);
             bool                         HasUploads() const;
-            void                         PublishResources();
+            void                         PublishResources(bool force = false);
             void                         Acknowledge(CpuSceneStore &store, const CpuRetirement &retired);
             void                         Retire(CpuSceneStore &store);
             void                         Discard(const EncodingFrame &frame, const FrameError &error);
@@ -296,11 +322,18 @@ namespace sky::aurora {
             void                         SynchronizeSceneResources(CpuSceneStore &store, uint64_t sequence, std::span<const SceneId> changedScenes);
             void                         SupplyCpuResources(FramePacket &packet);
             void                         FreezePrepareResources(CpuSceneStore &store);
+            void                         InvalidateFreezeCache() noexcept
+            {
+                cachedFreezeValid = false;
+                cachedFreezeResult = {};
+                cachedFreezeExternalInput.clear();
+                cachedFreezeExternalDeps.clear();
+            }
             void                         SnapshotOutputs(CpuSceneStore &store);
             void                         QueuePreparedFrame(std::shared_ptr<const PreparedFrame> prepared);
             void                         PollSubmissions();
             void                         PumpOutputs();
-            void                         SubmitEncodedFrames();
+            bool                         SubmitEncodedFrames();
             void                         RefreshResources(CpuSceneStore &store);
             std::optional<RendererError> StartPendingFrame();
             std::optional<FrameError>    PrepareFrameFeatures(PreparedRenderFrame &frame);
@@ -326,21 +359,37 @@ namespace sky::aurora {
             std::unique_ptr<ResourceUploader>                  uploader;
             std::unique_ptr<FrameScheduler>                    scheduler;
             FrameSamplerCache                                  samplerCache;
+            FrameShaderCache                                   shaderCache;
             std::map<uint32_t, std::shared_ptr<RuntimeOutput>> outputs;
             std::map<uint32_t, OutputFailureDisposition>       failedOutputs;
             std::map<ResourceKey, ResourceTicket>              tickets;
             std::map<ResourceKey, RenderResourceState>         resourceStates;
-            SceneGeometryCache                                 sceneGeometry;
-            std::map<ResourceKey, PreparedMeshLayout>          meshes;
-            std::map<ResourceKey, PreparedMaterialTechniques>  materials;
-            FrameFeatureRegistry                               features;
-            std::vector<FrameExtensionPayload>                 pendingExtensions;
-            double                                             pendingTime  = 0;
-            float                                              pendingDelta = 0;
-            std::optional<PreparedSceneProgram>                scenePreparation;
-            std::vector<SceneId>                               pausedScenes;
-            FrozenResourceCatalog                              prepareResources;
-            std::vector<RenderResourceKey>                     externalDependencies;
+            SceneGeometryCache                                              sceneGeometry;
+            std::map<ResourceKey, std::shared_ptr<const PreparedMeshLayout>>     meshes;
+            std::map<ResourceKey, std::shared_ptr<const PreparedMaterialTechniques>> materials;
+            FrameFeatureRegistry                                            features;
+            std::vector<FrameExtensionPayload>                              pendingExtensions;
+            double                                                          pendingTime  = 0;
+            float                                                           pendingDelta = 0;
+            std::optional<PreparedSceneProgram>                             scenePreparation;
+            std::vector<SceneId>                                            pausedScenes;
+            FrozenResourceCatalog                                           prepareResources;
+            std::vector<RenderResourceKey>                                  externalDependencies;
+            uint64_t                                                        syncedStoreId               = 0;
+            uint64_t                                                        syncedMeshVersion           = 0;
+            uint64_t                                                        syncedCatalogVersion        = 0;
+            std::vector<SceneId>                                            syncedScenes;
+            bool                                                            syncHadFailure              = true;
+            uint64_t                                                        lastPublishedCatalogVersion = 0;
+            bool                                                            ticketsFullScan             = true;
+            std::vector<RenderResourceKey>                                  dirtyTicketKeys;
+            bool                                                            cachedFreezeValid           = false;
+            uint64_t                                                        cachedFreezeStoreId         = 0;
+            uint64_t                                                        cachedFreezeMeshVersion     = 0;
+            uint64_t                                                        cachedFreezeResidentVersion = 0;
+            std::vector<RenderResourceKey>                                  cachedFreezeExternalInput;
+            std::vector<RenderResourceKey>                                  cachedFreezeExternalDeps;
+            FrozenResourceCatalog                                           cachedFreezeResult;
             std::vector<OutputSnapshot>                        snapshots;
             std::vector<ViewportId>                            requestedReadbacks;
             std::deque<PreparedRenderFrame>                    pending;
@@ -494,9 +543,10 @@ namespace sky::aurora {
                         };
                         if (const auto error = validate(technique.program))
                             return error;
+                        const auto                                                     baseFingerprint = RenderMaterialInterfaceFingerprint(technique.program, technique.parameters.set);
                         std::set<std::tuple<bool, uint16_t, std::map<Name, uint32_t>>> selections;
                         for (const auto &variant : technique.variants) {
-                            if (RenderMaterialInterfaceFingerprint(variant.program, 2) != RenderMaterialInterfaceFingerprint(technique.program, 2))
+                            if (RenderMaterialInterfaceFingerprint(variant.program, technique.parameters.set) != baseFingerprint)
                                 return RendererError{RendererErrorCode::INVALID_PACKET,
                                                      "Material declaration changes across Pipeline or Vertex variants"};
                             std::map<Name, uint32_t> pipeline;
@@ -566,6 +616,13 @@ namespace sky::aurora {
             for (const auto id : changedScenes)
                 if (std::find(resourceScenes.begin(), resourceScenes.end(), id) == resourceScenes.end())
                     resourceScenes.push_back(id);
+            const uint64_t storeId        = store.StoreId();
+            const uint64_t meshVersion    = store.MeshBindingVersion();
+            const uint64_t failureVersion = catalog->FailureVersion();
+            if (!syncHadFailure && syncedStoreId == storeId && syncedMeshVersion == meshVersion && syncedCatalogVersion == failureVersion &&
+                syncedScenes == resourceScenes)
+                return;
+            bool hadFailure = false;
             for (const auto id : resourceScenes) {
                 store.ForEachMeshEntity(id, [&](RenderEntityId extId, const RenderMesh &mesh) {
                     for (const auto slot : {ResourceBindingSlot::MESH, ResourceBindingSlot::MATERIAL}) {
@@ -573,13 +630,25 @@ namespace sky::aurora {
                         if (!binding.resource.product)
                             continue;
                         const auto requested = catalog->Request(store, {{id, extId}, slot, binding.bindingRevision, sequence});
-                        if (const auto *request = std::get_if<ResourceRequest>(&requested))
-                            tickets[Key(request->ticket.resource)] = request->ticket;
-                        else
+                        if (const auto *request = std::get_if<ResourceRequest>(&requested)) {
+                            const auto key = Key(request->ticket.resource);
+                            auto      &slotTicket = tickets[key];
+                            if (slotTicket != request->ticket) {
+                                slotTicket = request->ticket;
+                                dirtyTicketKeys.push_back(request->ticket.resource);
+                            }
+                        } else {
+                            hadFailure = true;
                             events->Push(ResourceStateChanged{binding.resource, RenderResourceState::FAILED, 0, std::get<RendererError>(requested)});
+                        }
                     }
                 });
             }
+            syncedStoreId        = storeId;
+            syncedMeshVersion    = meshVersion;
+            syncedCatalogVersion = catalog->FailureVersion();
+            syncedScenes         = std::move(resourceScenes);
+            syncHadFailure       = hadFailure;
         }
 
         void RendererRuntime::SupplyCpuResources(FramePacket &packet)
@@ -597,6 +666,7 @@ namespace sky::aurora {
                 }
                 const auto request = std::get<ResourceRequest>(requested);
                 tickets[Key(key)]  = request.ticket;
+                dirtyTicketKeys.push_back(key);
                 if (!request.needsCpuData) {
                     if (sceneGeometry.NeedsRetry(key))
                         sceneGeometry.Store(std::make_shared<const RenderResourcePayload>(std::move(payload)), init.maxPendingResourceBytes);
@@ -606,13 +676,17 @@ namespace sky::aurora {
                 if (auto error = CacheRaster(payload)) {
                     catalog->Fail(request.ticket, *error);
                 } else if (auto error = catalog->Supply(request.ticket, payload)) {
+                    meshes.erase(Key(key));
+                    materials.erase(Key(key));
                     catalog->Fail(request.ticket, *error);
                 } else {
                     sceneGeometry.Store(catalog->BorrowPayload(request.ticket), init.maxPendingResourceBytes);
                     if (material) {
                         if (auto error =
-                                catalog->AdoptResident(request.ticket, key, std::make_shared<const ResourceBacking>(ResourceBufferBacking{})))
+                                catalog->AdoptResident(request.ticket, key, std::make_shared<const ResourceBacking>(ResourceBufferBacking{}))) {
+                            materials.erase(Key(key));
                             catalog->Fail(request.ticket, *error);
+                        }
                     }
                 }
             }
@@ -624,23 +698,47 @@ namespace sky::aurora {
             std::vector<RenderResourceKey> external;
             for (const auto &payload : pendingExtensions)
                 external.insert(external.end(), payload.resources.begin(), payload.resources.end());
+            const uint64_t storeId         = store.StoreId();
+            const uint64_t meshVersion     = store.MeshBindingVersion();
+            const uint64_t residentVersion = catalog->ResidentVersion();
+            if (cachedFreezeValid && cachedFreezeStoreId == storeId && cachedFreezeMeshVersion == meshVersion &&
+                cachedFreezeResidentVersion == residentVersion && cachedFreezeExternalInput == external) {
+                prepareResources     = cachedFreezeResult;
+                externalDependencies = cachedFreezeExternalDeps;
+                return;
+            }
+            const auto externalInput = external;
             prepareResources         = catalog->Freeze(store, true, external);
             const auto originalCount = external.size();
             for (const auto &pin : prepareResources.pins) {
                 const auto material = materials.find(Key(pin->cpu->resource));
                 if (material == materials.end())
                     continue;
-                for (const auto &[tag, technique] : material->second.techniques)
+                for (const auto &[tag, technique] : material->second->techniques)
                     for (const auto &image : technique.parameters.images) {
                         ShaderParameterHandle handle;
-                        if (technique.shader->GetParameterTable().Resolve(image.name, 2, handle) == ShaderParameterLookup::READY &&
+                        if (technique.shader->GetParameterTable().Resolve(image.name, technique.parameters.set, handle) ==
+                                ShaderParameterLookup::READY &&
                             std::find(external.begin(), external.end(), image.resource) == external.end())
                             external.push_back(image.resource);
                     }
             }
             if (external.size() != originalCount)
-                prepareResources = catalog->Freeze(store, true, external);
+                catalog->PinExternal(prepareResources, std::span(external).subspan(originalCount), true);
             externalDependencies = std::move(external);
+            const bool allBacked = std::all_of(prepareResources.pins.begin(), prepareResources.pins.end(),
+                                               [](const auto &pin) { return pin && pin->backing != nullptr; });
+            if (allBacked) {
+                cachedFreezeValid           = true;
+                cachedFreezeStoreId         = storeId;
+                cachedFreezeMeshVersion     = meshVersion;
+                cachedFreezeResidentVersion = catalog->ResidentVersion();
+                cachedFreezeExternalInput   = externalInput;
+                cachedFreezeExternalDeps    = externalDependencies;
+                cachedFreezeResult          = prepareResources;
+            } else {
+                InvalidateFreezeCache();
+            }
         }
 
         void RendererRuntime::SnapshotOutputs(CpuSceneStore &store)
@@ -706,18 +804,23 @@ namespace sky::aurora {
             frame.sceneExtensions = features.SnapshotExtensions();
             frame.cpuTelemetry    = pendingCpuTelemetry;
             pendingCpuTelemetry   = {};
+            frame.meshes.reserve(std::min(frame.resources.pins.size(), meshes.size()));
+            frame.materials.reserve(std::min(frame.resources.pins.size(), materials.size()));
             for (const auto &pin : frame.resources.pins) {
                 const auto key = Key(pin->cpu->resource);
-                if (const auto found = meshes.find(key); found != meshes.end())
+                if (const auto found = meshes.find(key); found != meshes.end()) {
                     frame.meshes.push_back(found->second);
-                if (const auto found = materials.find(key); found != materials.end())
-                    frame.materials.push_back(found->second);
+                } else if (const auto matFound = materials.find(key); matFound != materials.end()) {
+                    frame.materials.push_back(matFound->second);
+                }
             }
             pending.push_back(std::move(frame));
         }
 
         void RendererRuntime::BuildFrame(PreparedRenderFrame frame)
         {
+            SKY_FRAME_MARK("Render")
+            SKY_PROFILE_NAME("Renderer::BuildFrame")
             const auto     buildStart = Clock::now();
             FrameGraphWork graph;
             graph.encoding.sequence     = frame.inputs.prepared->packetSequence;
@@ -730,19 +833,28 @@ namespace sky::aurora {
                 graph.builder.Reset();
                 Discard(graph.encoding, error);
             };
-            if (auto error = PrepareFrameFeatures(frame)) {
-                fail(*error);
-                return;
+            {
+                SKY_PROFILE_NAME("Renderer::PrepareFrameFeatures")
+                if (auto error = PrepareFrameFeatures(frame)) {
+                    fail(*error);
+                    return;
+                }
             }
-            if (auto error = PrepareGraphResources(frame, graph)) {
-                fail(*error);
-                return;
+            {
+                SKY_PROFILE_NAME("Renderer::PrepareGraphResources")
+                if (auto error = PrepareGraphResources(frame, graph)) {
+                    fail(*error);
+                    return;
+                }
             }
-            if (auto error = AcquireFrameOutputs(frame, graph)) {
-                fail(*error);
-                return;
+            {
+                SKY_PROFILE_NAME("Renderer::AcquireFrameOutputs")
+                if (auto error = AcquireFrameOutputs(frame, graph)) {
+                    fail(*error);
+                    return;
+                }
             }
-            FrameComposer composer(*device, *context, graph.builder, frame.inputs, &samplerCache);
+            FrameComposer composer(*device, *context, graph.builder, frame.inputs, &samplerCache, &shaderCache);
             if (auto error = ImportResourceImages(frame, graph, composer)) {
                 fail(*error);
                 return;
@@ -751,9 +863,12 @@ namespace sky::aurora {
                 fail(*error);
                 return;
             }
-            if (auto error = BuildFeaturePasses(frame, graph, composer)) {
-                fail(*error);
-                return;
+            {
+                SKY_PROFILE_NAME("Renderer::BuildFeaturePasses")
+                if (auto error = BuildFeaturePasses(frame, graph, composer)) {
+                    fail(*error);
+                    return;
+                }
             }
             FinalizeFrameOutputs(frame, graph, composer);
             graph.encoding.statistics = composer.TakeImageStatistics();
@@ -776,7 +891,8 @@ namespace sky::aurora {
         {
             class FeaturePreparation final : public FrameFeaturePrepareContext {
             public:
-                FeaturePreparation(Device &device, RendererInfo info, const FrameBuildInputs &inputs) : device(device), info(info), inputs(inputs)
+                FeaturePreparation(Device &device, FrameShaderCache &shaderCache, RendererInfo info, const FrameBuildInputs &inputs)
+                    : device(device), shaderCache(shaderCache), info(info), inputs(inputs)
                 {
                 }
                 RendererInfo GetRendererInfo() const override
@@ -789,7 +905,7 @@ namespace sky::aurora {
                 }
                 std::variant<FrameError, ShaderPtr> CreateShader(const RenderTechniqueData &source) override
                 {
-                    return CreateFrameShader(device, source);
+                    return shaderCache.Acquire(device, info.deviceEpoch, source);
                 }
                 std::variant<FrameError, BufferPtr> CreatePersistentBuffer(const Buffer::Descriptor &desc) override
                 {
@@ -803,9 +919,10 @@ namespace sky::aurora {
 
             private:
                 Device                 &device;
+                FrameShaderCache       &shaderCache;
                 RendererInfo            info;
                 const FrameBuildInputs &inputs;
-            } preparation(*device, events->SnapshotInfo(), frame.inputs);
+            } preparation(*device, shaderCache, events->SnapshotInfo(), frame.inputs);
             std::erase_if(frame.features, [](const auto &feature) { return !feature.CanBuild(); });
             std::erase_if(frame.sceneExtensions, [](const auto &extension) { return !extension.CanBuild(); });
             for (const auto &use : frame.sceneExtensions) {
@@ -828,14 +945,15 @@ namespace sky::aurora {
 
         std::optional<FrameError> RendererRuntime::PrepareGraphResources(PreparedRenderFrame &frame, FrameGraphWork &graph)
         {
-            std::vector<ResourceTicket> requested;
-            for (const auto &[key, ticket] : tickets)
-                requested.push_back(ticket);
-            auto uploaded = uploader->Prepare(graph.encoding.lease, graph.builder, requested);
-            if (const auto *error = std::get_if<FrameError>(&uploaded)) {
-                return *error;
+            if (catalog->HasPendingUploads() || uploader->HasPendingWork()) {
+                std::vector<ResourceTicket> requested;
+                catalog->CollectCpuReadyTickets(requested);
+                auto uploaded = uploader->Prepare(graph.encoding.lease, graph.builder, requested);
+                if (const auto *error = std::get_if<FrameError>(&uploaded)) {
+                    return *error;
+                }
+                graph.encoding.upload = std::get<ResourceUploadBatch>(uploaded).id;
             }
-            graph.encoding.upload = std::get<ResourceUploadBatch>(uploaded).id;
             for (auto &pin : frame.resources.pins) {
                 if (pin->backing)
                     continue;
@@ -843,6 +961,8 @@ namespace sky::aurora {
                     pin = std::move(resident);
                     continue;
                 }
+                if (!graph.encoding.upload)
+                    continue;
                 const auto found = tickets.find(Key(pin->cpu->resource));
                 if (found == tickets.end())
                     continue;
@@ -980,7 +1100,10 @@ namespace sky::aurora {
         RendererRuntime::BuildFeaturePasses(const PreparedRenderFrame &frame, FrameGraphWork &graph, FrameComposer &composer)
         {
             graph.encoding.features = frame.features;
-            auto indexed            = BuildPreparedRasterIndex(frame.resources, frame.meshes, frame.materials, graph.localBuffers);
+            auto indexed            = [&] {
+                SKY_PROFILE_NAME("Renderer::BuildPreparedRasterIndex")
+                return BuildPreparedRasterIndex(frame.resources, frame.meshes, frame.materials, graph.localBuffers);
+            }();
             if (const auto *error = std::get_if<FrameError>(&indexed))
                 return *error;
             const auto &index = std::get<PreparedRasterIndex>(indexed);
@@ -993,6 +1116,7 @@ namespace sky::aurora {
                 std::erase_if(view.shadowCasters, unavailable);
                 composer.SetPreparedView(&view, &index);
                 for (const auto &feature : frame.features) {
+                    SKY_PROFILE_NAME("Renderer::FeatureBuildView")
                     const auto built = feature.lease->registration.feature->BuildView(composer, view);
                     if (const auto *error = std::get_if<FrameError>(&built)) {
                         composer.SetPreparedView(nullptr, nullptr);
@@ -1006,6 +1130,7 @@ namespace sky::aurora {
                                                   [&](const auto &entry) { return entry.lease->registration.name == payload.feature; });
                 if (feature == frame.features.end())
                     continue;
+                SKY_PROFILE_NAME("Renderer::FeatureBuildFrame")
                 const auto built = feature->lease->registration.feature->BuildFrame(composer, payload);
                 if (const auto *error = std::get_if<FrameError>(&built)) {
                     return *error;
@@ -1088,6 +1213,7 @@ namespace sky::aurora {
 
         std::optional<FrameError> RendererRuntime::DispatchFrame(PreparedRenderFrame &frame, FrameGraphWork &graph)
         {
+            SKY_PROFILE_NAME("Renderer::DispatchFrame")
             const auto retained = graph.builder.KeepAlive(std::make_shared<const std::pair<FrozenResourceCatalog, decltype(graph.featureOwners)>>(
                 std::move(frame.resources), std::move(graph.featureOwners)));
             if (const auto *error = std::get_if<FrameError>(&retained)) {
@@ -1098,7 +1224,10 @@ namespace sky::aurora {
                 return *error;
             }
             const auto compileStart = Clock::now();
-            auto       compiled     = context->Compile(graph.encoding.lease, std::move(std::get<std::shared_ptr<const FrozenFrameGraph>>(frozen)));
+            auto       compiled = [&] {
+                SKY_PROFILE_NAME("Renderer::CompileGraph")
+                return context->Compile(graph.encoding.lease, std::move(std::get<std::shared_ptr<const FrozenFrameGraph>>(frozen)));
+            }();
             graph.encoding.cpuTelemetry.compileMs = ElapsedMs(compileStart, Clock::now());
             if (std::holds_alternative<FrameNoWork>(compiled)) {
                 for (const auto &feature : graph.encoding.features)
@@ -1150,6 +1279,7 @@ namespace sky::aurora {
 
         void RendererRuntime::PollSubmissions()
         {
+            SKY_PROFILE_NAME("Renderer::PollSubmissions")
             std::array<FrameCompletion, 16> completions;
             const auto                      completed = uploader->PollCompleted(completions);
             scheduler->OnCompleted(std::span(completions).first(completed));
@@ -1218,6 +1348,7 @@ namespace sky::aurora {
 
         void RendererRuntime::PumpOutputs()
         {
+            SKY_PROFILE_NAME("Renderer::PumpOutputs")
             std::array<OutputProgress, 64> progress;
             const auto                     count = scheduler->Pump(progress);
             for (const auto &output : std::span(progress).first(count)) {
@@ -1227,8 +1358,10 @@ namespace sky::aurora {
             }
         }
 
-        void RendererRuntime::SubmitEncodedFrames()
+        bool RendererRuntime::SubmitEncodedFrames()
         {
+            SKY_PROFILE_NAME("Renderer::SubmitEncodedFrames")
+            bool submittedAny = false;
             for (auto it = encoding.begin(); it != encoding.end();) {
                 auto result = context->TryCollect(it->ticket);
                 if (std::holds_alternative<FramePending>(result)) {
@@ -1241,6 +1374,7 @@ namespace sky::aurora {
                     auto submitted            = scheduler->Submit(*recording, it->upload ? uploader.get() : nullptr, it->upload);
                     it->cpuTelemetry.submitMs = ElapsedMs(collectedTime, Clock::now());
                     if (const auto *accepted = std::get_if<SubmissionAccepted>(&submitted)) {
+                        submittedAny = true;
                         for (const auto &feature : it->features)
                             feature.lease->registration.feature->OnFrameSubmitted(it->sequence);
                         submissions[accepted->token.serial] = {it->sequence, std::move(it->readbacks), std::move(it->statistics), it->cpuTelemetry};
@@ -1265,17 +1399,34 @@ namespace sky::aurora {
                 if (terminal)
                     break;
             }
+            return submittedAny;
         }
 
         void RendererRuntime::RefreshResources(CpuSceneStore &store)
         {
-            PublishResources();
-            if (catalog->Prune(store, externalDependencies))
+            SKY_PROFILE_NAME("Renderer::RefreshResources")
+            if (cachedFreezeValid && (cachedFreezeStoreId != store.StoreId() || cachedFreezeMeshVersion != store.MeshBindingVersion() ||
+                                      cachedFreezeResidentVersion != catalog->ResidentVersion())) {
+                InvalidateFreezeCache();
+            }
+            {
+                SKY_PROFILE_NAME("Renderer::PublishResources")
                 PublishResources();
+            }
+            size_t pruned = 0;
+            {
+                SKY_PROFILE_NAME("Renderer::PruneResources")
+                pruned = catalog->Prune(store, externalDependencies);
+            }
+            if (pruned) {
+                InvalidateFreezeCache();
+                PublishResources();
+            }
         }
 
         std::optional<RendererError> RendererRuntime::StartPendingFrame()
         {
+            SKY_PROFILE_NAME("Renderer::StartPendingFrame")
             if (encoding.empty()) {
                 const bool wantProfile = events->desiredGpuProfiling.load(std::memory_order_acquire);
                 if (wantProfile != context->IsGpuProfilingEnabled()) {
@@ -1367,6 +1518,7 @@ namespace sky::aurora {
             encoding.clear();
             submissions.clear();
             prepareResources = {};
+            InvalidateFreezeCache();
             scenePreparation.reset();
             outputs.clear();
             materials.clear();
@@ -1382,10 +1534,11 @@ namespace sky::aurora {
                         catalog->Fail(ticket,
                                       terminal.value_or(RendererError{RendererErrorCode::NOT_READY, "Renderer stopped before resource completion"}));
                 }
-                PublishResources();
+                PublishResources(true);
             }
             catalog.reset();
             scheduler.reset();
+            shaderCache.Clear();
             samplerCache.Clear();
             if (context)
                 context->SetEncodingWakeup({});
@@ -1416,8 +1569,10 @@ namespace sky::aurora {
                 failedOutputs[progress.viewport.index] = progress.disposition;
             }
             if (error.code == RendererErrorCode::DEVICE_LOST || error.code == RendererErrorCode::UNSUPPORTED ||
-                progress.disposition == OutputFailureDisposition::SHUTDOWN)
-                terminal = error;
+                progress.disposition == OutputFailureDisposition::SHUTDOWN) {
+                if (!terminal || (terminal->code != RendererErrorCode::DEVICE_LOST && error.code == RendererErrorCode::DEVICE_LOST))
+                    terminal = error;
+            }
         }
 
         void RendererRuntime::UpdateOutput(const CpuViewportState &viewport)
@@ -1463,14 +1618,17 @@ namespace sky::aurora {
         {
             const auto key = Key(payload.resource);
             if (payload.mesh) {
-                meshes[key] = {payload.resource, payload.mesh->streams, payload.mesh->attributes, payload.mesh->lods};
+                materials.erase(key);
+                meshes[key] = std::make_shared<const PreparedMeshLayout>(
+                    PreparedMeshLayout{payload.resource, payload.mesh->streams, payload.mesh->attributes, payload.mesh->lods});
             }
             if (payload.material) {
-                PreparedMaterialTechniques material;
-                material.resource = payload.resource;
-                const auto add    = [&](const RenderTechniqueData &source, const ShaderVariant &pipeline, bool skinned, bool pipelineAgnostic,
+                meshes.erase(key);
+                auto material      = std::make_shared<PreparedMaterialTechniques>();
+                material->resource = payload.resource;
+                const auto add     = [&](const RenderTechniqueData &source, const ShaderVariant &pipeline, bool skinned, bool pipelineAgnostic,
                                      uint16_t vertexMask, Name tag, const RenderMaterialParameters &parameters) -> std::optional<RendererError> {
-                    auto created = CreateFrameShader(*device, source);
+                    auto created = shaderCache.Acquire(*device, events->info.deviceEpoch, source);
                     if (const auto *error = std::get_if<FrameError>(&created))
                         return Error(*error);
                     PreparedMaterialLayout layout;
@@ -1483,7 +1641,7 @@ namespace sky::aurora {
                     layout.blend            = source.blend;
                     layout.depth            = source.depth;
                     layout.parameters       = parameters;
-                    material.techniques.emplace_back(tag, std::move(layout));
+                    material->techniques.emplace_back(tag, std::move(layout));
                     return {};
                 };
                 for (const auto &technique : payload.material->techniques) {
@@ -1503,17 +1661,15 @@ namespace sky::aurora {
 
         bool RendererRuntime::HasUploads() const
         {
-            for (const auto &[key, ticket] : tickets) {
-                const auto status = catalog->GetStatus(ticket);
-                if (const auto *current = std::get_if<ResourceCatalogStatus>(&status); current && current->state == RenderResourceState::CPU_READY)
-                    return true;
-            }
-            return false;
+            return catalog->HasPendingUploads();
         }
 
-        void RendererRuntime::PublishResources()
+        void RendererRuntime::PublishResources(bool force)
         {
-            for (auto it = tickets.begin(); it != tickets.end();) {
+            const uint64_t catalogVersion = catalog->MutationVersion();
+            if (!force && !ticketsFullScan && dirtyTicketKeys.empty() && catalogVersion == lastPublishedCatalogVersion)
+                return;
+            const auto publishEntry = [&](auto it) {
                 const auto  status  = catalog->GetStatus(it->second);
                 const auto *current = std::get_if<ResourceCatalogStatus>(&status);
                 if (!current) {
@@ -1521,8 +1677,7 @@ namespace sky::aurora {
                     materials.erase(it->first);
                     meshes.erase(it->first);
                     sceneGeometry.Erase(it->second.resource);
-                    it = tickets.erase(it);
-                    continue;
+                    return tickets.erase(it);
                 }
                 const auto found = resourceStates.find(it->first);
                 if (found == resourceStates.end() || found->second != current->state) {
@@ -1534,8 +1689,26 @@ namespace sky::aurora {
                     meshes.erase(it->first);
                     sceneGeometry.Erase(it->second.resource);
                 }
-                ++it;
+                return ++it;
+            };
+            std::vector<RenderResourceKey> dirtyKeys;
+            const bool                     incremental = catalog->DrainDirtyKeys(dirtyKeys);
+            if (!force && !ticketsFullScan && incremental) {
+                for (const auto &k : dirtyTicketKeys)
+                    dirtyKeys.push_back(k);
+                dirtyTicketKeys.clear();
+                for (const auto &dirty : dirtyKeys) {
+                    const auto it = tickets.find(Key(dirty));
+                    if (it != tickets.end())
+                        publishEntry(it);
+                }
+            } else {
+                dirtyTicketKeys.clear();
+                for (auto it = tickets.begin(); it != tickets.end();)
+                    it = publishEntry(it);
             }
+            lastPublishedCatalogVersion = catalogVersion;
+            ticketsFullScan             = false;
         }
 
         void RendererRuntime::Acknowledge(CpuSceneStore &store, const CpuRetirement &retired)

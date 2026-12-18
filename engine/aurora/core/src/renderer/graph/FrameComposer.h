@@ -6,11 +6,10 @@
 
 #include "graph/FrameGraphBuilder.h"
 #include "graph/PreparedRaster.h"
-#include <algorithm>
 #include <aurora/renderer/IRenderFeature.h>
 #include <list>
+#include <map>
 #include <optional>
-#include <tuple>
 #include <unordered_map>
 
 namespace sky::aurora {
@@ -49,9 +48,39 @@ namespace sky::aurora {
         std::map<Key, LruList::iterator>    entries;
     };
 
+    class FrameShaderCache {
+    public:
+        std::variant<FrameError, ShaderPtr> Acquire(Device &device, uint64_t deviceEpoch, const RenderTechniqueData &source);
+        void                                Clear() noexcept;
+
+    private:
+        struct Entry {
+            uint64_t                          hash    = 0;
+            API                               backend = API::VULKAN;
+            ShaderStageArtifactPtr            vertex;
+            ShaderStageArtifactPtr            fragment;
+            ShaderStageArtifactPtr            compute;
+            ShaderReflection                  reflection;
+            std::vector<ShaderBindingPolicy>  bindingPolicies;
+            std::vector<ShaderParameterAlias> parameterAliases;
+            ShaderSpecialization              specialization;
+            ShaderPtr                         shader;
+        };
+        using LruList = std::list<Entry>;
+        const Device                                        *owner = nullptr;
+        uint64_t                                             epoch = 0;
+        LruList                                              lru;
+        std::unordered_multimap<uint64_t, LruList::iterator> index;
+    };
+
     class FrameComposer final : public FrameGraphBuildContext {
     public:
-        FrameComposer(Device &, DeviceFrameContext &, FrameGraphBuilder &, const FrameBuildInputs &, FrameSamplerCache * = nullptr);
+        FrameComposer(Device &,
+                      DeviceFrameContext &,
+                      FrameGraphBuilder &,
+                      const FrameBuildInputs &,
+                      FrameSamplerCache * = nullptr,
+                      FrameShaderCache  * = nullptr);
         void                                        AddImage(RenderResourceKey, GraphImageHandle);
         std::optional<GraphImageHandle>             ResolveImage(const RenderResourceKey &) const override;
         void                                        AddOutput(FrameRenderTarget, bool sampleable);
@@ -109,33 +138,12 @@ namespace sky::aurora {
         struct ParameterGroupLess {
             bool operator()(const ParameterGroupKey &, const ParameterGroupKey &) const;
         };
-        struct UniformUploadView {
-            uint32_t                   set = 0, binding = 0;
-            ShaderResourceType         type = ShaderResourceType::UNIFORM_BUFFER;
-            std::span<const std::byte> bytes;
-            UniformUploadView          View() const
-            {
-                return *this;
-            }
-        };
-        struct UniformUploadKey {
-            uint32_t               set = 0, binding = 0;
+        struct UniformUploadEntry {
+            uint32_t               set  = 0;
+            uint32_t               binding = 0;
             ShaderResourceType     type = ShaderResourceType::UNIFORM_BUFFER;
             std::vector<std::byte> bytes;
-            UniformUploadView      View() const
-            {
-                return {set, binding, type, bytes};
-            }
-        };
-        struct UniformUploadLess {
-            using is_transparent = void;
-            template <class A, class B>
-            bool operator()(const A &left, const B &right) const
-            {
-                const auto a = left.View(), b = right.View();
-                const auto ak = std::tuple{a.set, a.binding, a.type}, bk = std::tuple{b.set, b.binding, b.type};
-                return ak != bk ? ak < bk : std::lexicographical_compare(a.bytes.begin(), a.bytes.end(), b.bytes.begin(), b.bytes.end());
-            }
+            RasterUniformBinding   result;
         };
         struct Output {
             FrameRenderTarget target;
@@ -159,12 +167,16 @@ namespace sky::aurora {
             uint64_t          gpuOffset      = 0;
             uint64_t          lastStagingEnd = 0;
         };
+        void SyncGraphCaches() noexcept;
+
         Device                                                               &device;
         DeviceFrameContext                                                   &context;
         FrameGraphBuilder                                                    &builder;
         const FrameBuildInputs                                               &inputs;
+        uint64_t                                                              cachedResetEpoch = 0;
         FrameSamplerCache                                                    *externalSamplers = nullptr;
         FrameSamplerCache                                                     localSamplers;
+        FrameShaderCache                                                     *externalShaders = nullptr;
         std::vector<Output>                                                   outputs;
         std::unordered_map<RenderResourceKey, GraphImageHandle, RenderResourceKeyHash> images;
         std::optional<UploadPage>                                             activeUploadPage;
@@ -178,7 +190,9 @@ namespace sky::aurora {
         };
         std::map<ParameterGroupKey, FrameBindingGroupUse, ParameterGroupLess>                   parameterGroups;
         std::map<std::shared_ptr<const FrameBindingGroup>, std::shared_ptr<const FrameBindingGroup>, InternedGroupLess> internedGroups;
-        std::map<UniformUploadKey, RasterUniformBinding, UniformUploadLess>   uniformUploads;
+        std::unordered_multimap<uint64_t, UniformUploadEntry>                 uniformUploads;
+        BufferPtr                                                             lastUniformBuffer;
+        GraphBufferHandle                                                     lastUniformBufferHandle{};
         std::vector<PendingImageStatistics>                                   imageStatistics;
         uint64_t                                                              statisticsBytes  = 0;
         uint32_t                                                              uploadPagesCount = 0;

@@ -1,3 +1,11 @@
+add_library(Aurora.Adaptor.Interface INTERFACE)
+target_compile_features(Aurora.Adaptor.Interface INTERFACE cxx_std_20)
+target_include_directories(Aurora.Adaptor.Interface INTERFACE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>)
+target_link_libraries(Aurora.Adaptor.Interface INTERFACE Aurora.Renderer.Interface Aurora.Pipeline.Interface Framework Core)
+install(TARGETS Aurora.Adaptor.Interface EXPORT SkyEngineExport)
+
 file(GLOB_RECURSE SRC_FILES src/*)
 file(GLOB_RECURSE INC_FILES include/*)
 
@@ -13,9 +21,8 @@ list(REMOVE_ITEM SRC_FILES ${ASSET_SRC_FILES})
 sky_add_library(TARGET Aurora.Assets.Static STATIC
     SOURCES
         ${ASSET_SRC_FILES}
-    PUBLIC_INC
-        include
     LINK_LIBS
+        Aurora.Adaptor.Interface
         Aurora.Core.Static
         Aurora.Pipeline.Static
         Animation.Assets.Static
@@ -28,9 +35,8 @@ sky_add_library(TARGET Aurora.Adaptor.Static STATIC
     SOURCES
         ${SRC_FILES}
         ${INC_FILES}
-    PUBLIC_INC
-        include
     LINK_LIBS
+        Aurora.Adaptor.Interface
         Aurora.Assets.Static
         Aurora.Core.Static
         Aurora.Pipeline.Static

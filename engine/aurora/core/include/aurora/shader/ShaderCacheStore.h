@@ -96,7 +96,7 @@ namespace sky::aurora {
 
     class ShaderBlobStore : public ShaderCache {
     public:
-        ShaderBlobStore(sky::IFileSystem *readRoot, sky::IFileSystem *writeRoot, uint64_t layoutFp = 0, uint64_t toolchainFp = 0);
+        ShaderBlobStore(sky::IFileSystem *readRoot, sky::IFileSystem *writeRoot);
         bool               Load(const ShaderCacheKey &key, ShaderCompileResult &out) override;
         bool               LoadArtifact(const ShaderCacheArtifact &record, ShaderCompileResult &out);
         bool               Store(const ShaderCacheKey &key, const ShaderCompileResult &result) override;

@@ -441,7 +441,7 @@ namespace sky::editor {
         };
         std::deque<Instance>                                 instances;
         std::vector<uint32_t>                                freeInstances;
-        std::map<Uuid, uint32_t>                             instanceMap;
+        std::map<aurora::SceneComponentKey, uint32_t>        instanceMap;
         std::map<Key, uint32_t>                              geometryUsers;
         std::set<uint32_t>                                   unknown;
         std::vector<uint32_t>                                unknownList;
@@ -522,7 +522,7 @@ namespace sky::editor {
             if (instance.leaf != ViewportPickIndex::NONE)
                 index.Remove(instance.leaf);
             unknown.erase(id);
-            instanceMap.erase(instance.source.actor);
+            instanceMap.erase({instance.source.actor, instance.source.component});
             instanceMessageBytes -= instance.source.message.capacity();
             instance = {};
             freeInstances.push_back(id);
@@ -545,7 +545,8 @@ namespace sky::editor {
                 indexReason = ViewportPickReason::RESOURCE_LIMIT;
                 return;
             }
-            auto found = instanceMap.find(source.actor);
+            const aurora::SceneComponentKey instanceKey = {source.actor, source.component};
+            auto                            found       = instanceMap.find(instanceKey);
             if (found == instanceMap.end()) {
                 uint32_t id = 0;
                 if (freeInstances.empty()) {
@@ -560,7 +561,7 @@ namespace sky::editor {
                     id = freeInstances.back();
                     freeInstances.pop_back();
                 }
-                found = instanceMap.emplace(source.actor, id).first;
+                found = instanceMap.emplace(instanceKey, id).first;
             }
             const auto id       = found->second;
             auto      &instance = instances[id];
@@ -924,22 +925,34 @@ namespace sky::editor {
             if (ValidBounds(bounds))
                 result.bounds = result.bounds ? Merge(*result.bounds, bounds) : bounds;
         };
-        const auto found = impl->instanceMap.find(actor);
-        if (found != impl->instanceMap.end()) {
-            const auto &source = impl->instances[found->second].source;
-            if (source.bounds)
-                merge(AABB::Transform(*source.bounds, source.world));
+        bool anySurface = false;
+        bool allSurface = true;
+        for (auto it = impl->instanceMap.lower_bound({actor, {}}); it != impl->instanceMap.end() && it->first.actor == actor; ++it) {
+            const auto &source             = impl->instances[it->second].source;
+            bool        hasComponentBounds = false;
+            if (source.bounds) {
+                const AABB transformed = AABB::Transform(*source.bounds, source.world);
+                if (ValidBounds(transformed)) {
+                    merge(transformed);
+                    hasComponentBounds = true;
+                }
+            }
             if (source.resources) {
+                anySurface     = true;
                 bool supported = source.state == aurora::SceneGeometryState::READY && !source.resources->parts.empty();
                 for (const auto &part : source.resources->parts)
                     supported &= aurora::SupportsSceneHighlight(*source.resources, part);
-                result.surface = supported;
-                if (!result.bounds)
+                allSurface &= supported;
+                if (!hasComponentBounds)
                     for (const auto &payload : source.resources->payloads)
                         if (payload && payload->mesh && payload->metadata.bounds)
                             merge(AABB::Transform(*payload->metadata.bounds, source.world));
+            } else {
+                allSurface = false;
             }
         }
+        if (anySurface)
+            result.surface = allSurface;
         if (impl->preparedProviders == impl->providers->generation && impl->proxyStatus == ViewportPickStatus::HIT) {
             for (const auto &owned : impl->customGeometries)
                 if (owned.source.target.actor == actor && owned.source.bounds) {

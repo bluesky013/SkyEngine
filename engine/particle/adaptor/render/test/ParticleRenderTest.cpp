@@ -11,6 +11,7 @@
 #include <particle/render/ParticleRenderFeature.h>
 #include <particle/render/ParticleRenderPayload.h>
 
+#include "SceneExtensionTestSupport.h"
 #include <array>
 #include <cstring>
 #include <limits>
@@ -354,6 +355,7 @@ TEST(ParticleRender, FailedAppendPreservesPacketAndCanRetryRegistration)
 
 TEST(ParticleRender, ModuleRetirementRequestsHostFlush)
 {
+    aurora::test::SceneExtensionRetirementScope scope;
     ParticleRenderSource source({BuiltinRenderFeatureIndex::PARTICLE, 42});
     auto                 images = std::make_shared<Images>();
     const auto           world  = Uuid::Create();
@@ -363,8 +365,6 @@ TEST(ParticleRender, ModuleRetirementRequestsHostFlush)
     FramePacket                                   packet;
     ASSERT_FALSE(source.Append(packet, context));
     std::vector<SceneExtensionRetirement> pending;
-    SceneExtensionRetirementQueue::Get()->Drain(pending);
-    pending.clear();
     source.RequestRetire();
     EXPECT_FALSE(source.GetCapabilities().SupportsGpuParticles());
     SceneExtensionRetirementQueue::Get()->Drain(pending);
@@ -758,3 +758,15 @@ TEST(ParticleShaders, CompilesUnifiedRenderAndGpuComputeShadersForAllBackends)
     }
 }
 #endif
+
+TEST(ParticleRender, RequestRetireIsIdempotentCapturesEpochsAndDefersWhileRetiring)
+{
+    ParticleRenderSource source({BuiltinRenderFeatureIndex::PARTICLE, 7});
+    aurora::test::ExpectSceneExtensionRetirementContract(source, BuiltinRenderFeatureIndex::PARTICLE, 4, 9);
+}
+
+TEST(ParticleRender, ProductsShaderModeWorksWithoutSourceBundle)
+{
+    ParticleRenderSource source({BuiltinRenderFeatureIndex::PARTICLE, 8});
+    aurora::test::ExpectProductsModeWithoutSourceBundle(source);
+}

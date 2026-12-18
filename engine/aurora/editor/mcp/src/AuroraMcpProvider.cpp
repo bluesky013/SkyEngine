@@ -1174,6 +1174,11 @@ namespace {
                     }
                     MaterialAssetData data;
                     ar.LoadValueObject(data);
+                    if (!ar.GetError().empty()) {
+                        done(McpToolResult::FromError(
+                            McpStatus::Error(McpErrorCode::INVALID_REQUEST, "corrupted or invalid .mat source: " + ar.GetError())));
+                        return;
+                    }
                     std::string valErr;
                     if (!ValidateMaterialAssetData(data, valErr)) {
                         done(McpToolResult::FromError(
@@ -1221,6 +1226,11 @@ namespace {
                 }
                 MaterialInstanceSource src;
                 ar.LoadValueObject(src);
+                if (!ar.GetError().empty()) {
+                    done(McpToolResult::FromError(McpStatus::Error(
+                        McpErrorCode::INVALID_REQUEST, "corrupted or invalid .mati source: " + ar.GetError())));
+                    return;
+                }
                 for (const auto &p : src.properties) {
                     if (p.name.empty() || !MaterialPropertyValueMatches(p.type, p.value)) {
                         done(McpToolResult::FromError(McpStatus::Error(

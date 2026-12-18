@@ -71,6 +71,17 @@ namespace sky::aurora {
         std::shared_ptr<ShaderFileSystem> sources;
         FileSystemPtr                     products;
         std::shared_ptr<ShaderLocalCache> localCache;
+
+        bool IsReady() const noexcept
+        {
+            return (mode == ShaderResourceMode::DEVELOPMENT && sources != nullptr) ||
+                   (mode == ShaderResourceMode::PRODUCTS && products.Get() != nullptr);
+        }
+
+        bool HasSameProviders(const ShaderResources &other) const noexcept
+        {
+            return mode == other.mode && sources == other.sources && products.Get() == other.products.Get();
+        }
     };
 
     bool LoadShaderProductEnvironment(IFileSystem &products, ShaderTarget target, ShaderTargetEnvironment &out, std::string &error);

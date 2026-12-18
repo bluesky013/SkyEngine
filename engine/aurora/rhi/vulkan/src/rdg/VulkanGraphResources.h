@@ -5,11 +5,17 @@
 #include <VulkanImage.h>
 #include <VulkanPipelineState.h>
 #include <algorithm>
+#include <array>
 #include <aurora/rdg/FrameBindings.h>
 #include <common/FrameEncodingDispatcher.h>
+#include <core/platform/Platform.h>
 #include <map>
+#include <memory>
 #include <optional>
+#include <span>
 #include <tuple>
+#include <unordered_map>
+#include <vector>
 
 namespace sky::aurora {
     class VulkanShader;
@@ -37,30 +43,96 @@ namespace sky::aurora {
         uint32_t          profilePass = UINT32_MAX;
         void              Encode(const VulkanDeviceFunctions &, VkCommandBuffer, VkQueryPool = VK_NULL_HANDLE, uint32_t querySlot = UINT32_MAX) const noexcept;
     };
+    // Compile-thread-only COW mutation on overflowOffsets; encode workers read offsets only.
     struct VulkanDescriptorSet {
-        uint32_t              set        = 0;
-        VkDescriptorSet       descriptor = VK_NULL_HANDLE;
-        std::vector<uint32_t> offsets;
+        static constexpr uint32_t MAX_INLINE_OFFSETS = 8;
+        uint32_t                                 set         = 0;
+        VkDescriptorSet                          descriptor  = VK_NULL_HANDLE;
+        uint32_t                                 offsetCount = 0;
+        std::array<uint32_t, MAX_INLINE_OFFSETS> inlineOffsets{};
+        std::shared_ptr<std::vector<uint32_t>>   overflowOffsets;
+
+        void PushOffset(uint32_t offset)
+        {
+            if (!overflowOffsets && offsetCount < MAX_INLINE_OFFSETS) {
+                inlineOffsets[offsetCount++] = offset;
+                return;
+            }
+            if (!overflowOffsets)
+                overflowOffsets = std::make_shared<std::vector<uint32_t>>(inlineOffsets.begin(), inlineOffsets.begin() + offsetCount);
+            else if (overflowOffsets.use_count() > 1)
+                overflowOffsets = std::make_shared<std::vector<uint32_t>>(*overflowOffsets);
+            overflowOffsets->push_back(offset);
+            offsetCount = static_cast<uint32_t>(overflowOffsets->size());
+        }
+        void SetOffset(uint32_t index, uint32_t offset)
+        {
+            SKY_ASSERT(index < offsetCount);
+            if (overflowOffsets) {
+                if (overflowOffsets.use_count() > 1)
+                    overflowOffsets = std::make_shared<std::vector<uint32_t>>(*overflowOffsets);
+                (*overflowOffsets)[index] = offset;
+            } else {
+                inlineOffsets[index] = offset;
+            }
+        }
+        const uint32_t *OffsetsData() const noexcept
+        {
+            return overflowOffsets ? overflowOffsets->data() : inlineOffsets.data();
+        }
+        uint32_t OffsetsCount() const noexcept
+        {
+            return offsetCount;
+        }
+    };
+    struct VulkanDynamicOffsetPatch {
+        uint32_t     setIndex       = 0;
+        uint32_t     offsetIndex    = 0;
+        uint32_t     logicalSet     = 0;
+        uint32_t     logicalBinding = 0;
+        VkDeviceSize alignment      = 1;
     };
     struct VulkanFrameBindings {
         std::vector<VulkanDescriptorSet> sets;
     };
     struct VulkanDraw {
-        CounterPtr<VulkanGraphicsPipeline> pipeline;
-        CmdDrawLinear                      command;
-        VkRect2D                           scissor{};
-        std::vector<VkBuffer>              vertices;
-        std::vector<VkDeviceSize>          vertexOffsets;
-        VkBuffer                           index       = VK_NULL_HANDLE;
-        VkDeviceSize                       indexOffset = 0;
-        VkIndexType                        indexType   = VK_INDEX_TYPE_UINT32;
-        CmdDrawIndexed                     indexed;
-        VkBuffer                           indirect          = VK_NULL_HANDLE;
-        VkDeviceSize                       indirectOffset    = 0;
-        uint32_t                           indirectDrawCount = 0;
-        uint32_t                           indirectStride    = 0;
-        VkPipelineLayout                   layout            = VK_NULL_HANDLE;
-        std::vector<VulkanDescriptorSet>   sets;
+        static constexpr uint32_t MAX_INLINE_SETS = MAX_SHADER_SETS;
+        CounterPtr<VulkanGraphicsPipeline>         pipeline;
+        CmdDrawLinear                              command;
+        VkRect2D                                   scissor{};
+        std::array<VkBuffer, MAX_VERTEX_BINDINGS>  vertices{};
+        std::array<VkDeviceSize, MAX_VERTEX_BINDINGS> vertexOffsets{};
+        uint32_t                                   vertexCount       = 0;
+        VkBuffer                                   index             = VK_NULL_HANDLE;
+        VkDeviceSize                               indexOffset       = 0;
+        VkIndexType                                indexType         = VK_INDEX_TYPE_UINT32;
+        CmdDrawIndexed                             indexed;
+        VkBuffer                                   indirect          = VK_NULL_HANDLE;
+        VkDeviceSize                               indirectOffset    = 0;
+        uint32_t                                   indirectDrawCount = 0;
+        uint32_t                                   indirectStride    = 0;
+        VkPipelineLayout                           layout            = VK_NULL_HANDLE;
+        std::array<VulkanDescriptorSet, MAX_INLINE_SETS> inlineSets{};
+        uint32_t                                   setCount          = 0;
+        std::shared_ptr<std::vector<VulkanDescriptorSet>> overflowSets;
+
+        void SetBindings(std::span<const VulkanDescriptorSet> resolved)
+        {
+            setCount = static_cast<uint32_t>(resolved.size());
+            if (resolved.size() <= MAX_INLINE_SETS) {
+                overflowSets.reset();
+                for (size_t i = 0; i < resolved.size(); ++i)
+                    inlineSets[i] = resolved[i];
+            } else {
+                overflowSets = std::make_shared<std::vector<VulkanDescriptorSet>>(resolved.begin(), resolved.end());
+            }
+        }
+        std::span<const VulkanDescriptorSet> SetsSpan() const noexcept
+        {
+            if (overflowSets)
+                return *overflowSets;
+            return {inlineSets.data(), setCount};
+        }
     };
     struct VulkanComputeStep {
         VulkanBarriers                    before;
@@ -140,8 +212,9 @@ namespace sky::aurora {
                         const DeviceFrameLease &,
                         VulkanShader &,
                         const FrameBindingGroups &,
-                        std::optional<uint32_t>             readOnlyDepthPhysical = {},
-                        const VulkanInputAttachmentContext *inputCtx              = nullptr);
+                        std::optional<uint32_t>                readOnlyDepthPhysical = {},
+                        const VulkanInputAttachmentContext    *inputCtx              = nullptr,
+                        std::vector<VulkanDynamicOffsetPatch> *outDynamicPatches     = nullptr);
         std::variant<FrameError, RasterImageView> ResolveDeclaredView(const FrameImageBinding &, bool storage = false) const;
         // Views are cached inside VulkanImage and kept alive by FrameResourceBindings through GPU retirement.
         std::variant<FrameError, VkImageView> ImageView(uint32_t, const RasterImageView &, VulkanImageViewKey *outKey = nullptr);
@@ -181,6 +254,16 @@ namespace sky::aurora {
             const FrameBindingGroup *group          = nullptr;
             uint32_t                 depthOverride  = UINT32_MAX;
             uint64_t                 inputLayoutKey = 0;
+            bool                     operator==(const BindingGroupKey &) const noexcept = default;
+        };
+        struct BindingGroupKeyHash {
+            size_t operator()(const BindingGroupKey &key) const noexcept
+            {
+                const size_t ptrHash = std::hash<const FrameBindingGroup *>{}(key.group);
+                const size_t mix     = static_cast<size_t>(key.depthOverride) * 0x9e3779b97f4a7c15ull ^
+                                   static_cast<size_t>(key.inputLayoutKey) * 0xbf58476d1ce4e5b9ull;
+                return ptrHash ^ (mix + (ptrHash << 6) + (ptrHash >> 2));
+            }
         };
         struct BindingGroupKeyLess {
             bool operator()(const BindingGroupKey &a, const BindingGroupKey &b) const noexcept
@@ -189,10 +272,22 @@ namespace sky::aurora {
                     return a.depthOverride < b.depthOverride;
                 if (a.inputLayoutKey != b.inputLayoutKey)
                     return a.inputLayoutKey < b.inputLayoutKey;
+                if (a.group == b.group)
+                    return false;
                 return FrameBindingGroupLess{}(a.group, b.group);
             }
         };
-        std::map<BindingGroupKey, VulkanFrameBindings, BindingGroupKeyLess> bindingGroups;
+        struct DynamicOffsetSlot {
+            uint32_t     setIndex       = 0;
+            uint32_t     logicalBinding = 0;
+            VkDeviceSize alignment      = 1;
+        };
+        struct CachedBindingGroup {
+            VulkanFrameBindings            bindings;
+            std::vector<DynamicOffsetSlot> dynamicSlots;
+        };
+        std::map<BindingGroupKey, CachedBindingGroup, BindingGroupKeyLess>              bindingGroups;
+        std::unordered_map<BindingGroupKey, const CachedBindingGroup *, BindingGroupKeyHash> bindingGroupsByPtr;
     };
 
     template <class StepVariant>

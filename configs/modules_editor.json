@@ -132,7 +132,9 @@
     },
     {
       "name": "JoltPhysicsRenderModule",
-      "dependencies": [],
+      "dependencies": [
+        "Aurora.Metadata"
+      ],
       "buildOption": "SKY_BUILD_JOLT"
     },
     {

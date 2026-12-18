@@ -304,8 +304,8 @@ namespace sky::aurora::editor {
 
         std::string CullModeText(CullingModeFlags c)
         {
-            const bool front = c == CullingModeFlags(CullModeFlagBits::FRONT);
-            const bool back  = c == CullingModeFlags(CullModeFlagBits::BACK);
+            const bool front = c.TestBit(CullModeFlagBits::FRONT);
+            const bool back  = c.TestBit(CullModeFlagBits::BACK);
             if (front && back) {
                 return "both";
             }

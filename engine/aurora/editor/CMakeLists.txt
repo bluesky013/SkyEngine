@@ -1,3 +1,11 @@
+add_library(Aurora.Render.Editor.Interface INTERFACE)
+target_compile_features(Aurora.Render.Editor.Interface INTERFACE cxx_std_20)
+target_include_directories(Aurora.Render.Editor.Interface INTERFACE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>)
+target_link_libraries(Aurora.Render.Editor.Interface INTERFACE EditorCore Physics.SoftBody.Interface)
+install(TARGETS Aurora.Render.Editor.Interface EXPORT SkyEngineExport)
+
 file(GLOB_RECURSE SRC_FILES src/*)
 file(GLOB_RECURSE INC_FILES include/*)
 
@@ -32,20 +40,17 @@ sky_add_library(TARGET Aurora.Render.Editor SHARED
     SOURCES
         ${SRC_FILES}
         ${INC_FILES}
-    PUBLIC_INC
-        include
     PRIVATE_DEFS
         AURORA_EDITOR_IMPLEMENTATION
         ${AURORA_EDITOR_EXTRA_DEFS}
     LINK_LIBS
+        Aurora.Render.Editor.Interface
         Aurora.Adaptor.Static
-        EditorCore
         EditorUi
         EditorWidgets
         UI
         Framework
         Core
-        Physics.SoftBody.Interface
         ${AURORA_EDITOR_EXTRA_LIBS}
 )
 
