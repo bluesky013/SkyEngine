@@ -2,6 +2,7 @@
 
 #include <animation/assets/AnimationAsset.h>
 #include <animation/assets/GraphAsset.h>
+#include <animation/assets/SkeletonAsset.h>
 #include <editor/core/asset/AssetViewData.h>
 #include <framework/asset/AssetManager.h>
 #include <framework/serialization/PropertyCommon.h>
@@ -12,6 +13,11 @@
 namespace sky::animation::editor {
 
     namespace {
+        struct AnimationSkeletonView {
+            uint32_t boneCount   = 0;
+            uint32_t socketCount = 0;
+        };
+
         struct AnimationClipView {
             uint32_t channelCount  = 0;
             uint32_t eventCount    = 0;
@@ -90,6 +96,34 @@ namespace sky::animation::editor {
             }
         };
 
+        class SkeletonViewProvider final : public sky::editor::IAssetViewDataProvider {
+        public:
+            sky::editor::AssetViewData Build(const Uuid &uuid, const std::string &) override
+            {
+                auto *mgr = AssetManager::Get();
+                if (mgr == nullptr) {
+                    return {};
+                }
+                const auto asset = mgr->LoadAsset<Skeleton>(uuid);
+                if (asset == nullptr) {
+                    return {};
+                }
+                asset->BlockUntilLoaded();
+                if (!asset->IsLoaded() || !asset->Data().IsLoadValid()) {
+                    return {};
+                }
+                const auto &data = asset->Data();
+
+                AnimationSkeletonView view;
+                view.boneCount   = static_cast<uint32_t>(data.boneData.size());
+                view.socketCount = static_cast<uint32_t>(data.sockets.size());
+
+                Any any(view);
+                return sky::editor::AssetViewData{std::move(any), GetTypeNode(any)};
+            }
+        };
+
+        SkeletonViewProvider     g_skeletonView;
         ClipViewProvider         g_clipView;
         GraphSummaryViewProvider g_graphView;
     } // namespace
@@ -97,6 +131,12 @@ namespace sky::animation::editor {
     void ReflectAnimationAssetViews(SerializationContext *context)
     {
         constexpr uint32_t kReadOnly = static_cast<uint32_t>(CommonPropertyKey::READONLY);
+        context->Register<AnimationSkeletonView>("AnimationSkeletonView")
+            .Member<&AnimationSkeletonView::boneCount>("boneCount")
+            .Property(kReadOnly, Any(true))
+            .Member<&AnimationSkeletonView::socketCount>("socketCount")
+            .Property(kReadOnly, Any(true));
+
         context->Register<AnimationClipView>("AnimationClipView")
             .Member<&AnimationClipView::channelCount>("channelCount")
             .Property(kReadOnly, Any(true))
@@ -127,6 +167,7 @@ namespace sky::animation::editor {
     void RegisterAnimationAssetViews()
     {
         auto *registry = sky::editor::AssetViewDataRegistry::Get();
+        registry->Register(std::string(AssetTraits<Skeleton>::ASSET_TYPE), &g_skeletonView);
         registry->Register(std::string(AssetTraits<AnimationClip>::ASSET_TYPE), &g_clipView);
         registry->Register(std::string(AssetTraits<GraphAsset>::ASSET_TYPE), &g_graphView);
     }
@@ -134,6 +175,7 @@ namespace sky::animation::editor {
     void UnregisterAnimationAssetViews()
     {
         auto *registry = sky::editor::AssetViewDataRegistry::Get();
+        registry->Unregister(std::string(AssetTraits<Skeleton>::ASSET_TYPE), &g_skeletonView);
         registry->Unregister(std::string(AssetTraits<AnimationClip>::ASSET_TYPE), &g_clipView);
         registry->Unregister(std::string(AssetTraits<GraphAsset>::ASSET_TYPE), &g_graphView);
     }

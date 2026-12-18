@@ -11,6 +11,7 @@
 #include <animation/world/SocketAttachmentComponent.h>
 #include <aurora/renderer/IRenderer.h>
 #include <aurora/renderer/ISkeletalPoseSource.h>
+#include <aurora/renderer/ISkeletalRigSource.h>
 #include <core/archive/MemoryStreamArchive.h>
 #include <filesystem>
 #include <framework/application/ModuleManager.h>
@@ -171,11 +172,13 @@ TEST(AnimationModules, CpuWorldEvaluatesProductAssetsWithoutRendererAndRetainsRe
     ASSERT_TRUE(products.Init());
     ASSERT_NO_FATAL_FAILURE(products.CreateProducts());
 
-    auto *clips = Interface<IAnimationClipSource>::Get()->GetApi();
-    auto *rigs  = Interface<IAnimationSkeletonSource>::Get()->GetApi();
-    auto *query = Interface<IAnimationPoseQuery>::Get()->GetApi();
+    auto *clips     = Interface<IAnimationClipSource>::Get()->GetApi();
+    auto *rigs      = Interface<IAnimationSkeletonSource>::Get()->GetApi();
+    auto *rigSource = Interface<aurora::ISkeletalRigSource>::Get()->GetApi();
+    auto *query     = Interface<IAnimationPoseQuery>::Get()->GetApi();
     ASSERT_NE(clips, nullptr);
     ASSERT_NE(rigs, nullptr);
+    ASSERT_NE(rigSource, nullptr);
     ASSERT_NE(query, nullptr);
 
     auto clipRequest = clips->Request(products.clipId);
@@ -185,6 +188,9 @@ TEST(AnimationModules, CpuWorldEvaluatesProductAssetsWithoutRendererAndRetainsRe
     auto rigResult  = rigRequest.Poll();
     ASSERT_EQ(clipResult.state, AnimationSourceState::Ready) << clipResult.status.message;
     ASSERT_EQ(rigResult.state, AnimationSourceState::Ready) << rigResult.status.message;
+    const auto rigLayout = rigSource->ResolveRig(products.skeletonId);
+    ASSERT_EQ(rigLayout.state, aurora::SkeletalPoseState::Ready) << rigLayout.diagnostic;
+    EXPECT_EQ(rigLayout.version.layout, rigResult.version.layout);
 
     WorldPtr  world = World::CreateWorld();
     WorldDesc desc;
@@ -226,6 +232,7 @@ TEST(AnimationModules, CpuWorldEvaluatesProductAssetsWithoutRendererAndRetainsRe
     session.manager.reset();
     EXPECT_EQ(Interface<IAnimationClipSource>::Get()->GetApi(), nullptr);
     EXPECT_EQ(Interface<IAnimationSkeletonSource>::Get()->GetApi(), nullptr);
+    EXPECT_EQ(Interface<aurora::ISkeletalRigSource>::Get()->GetApi(), nullptr);
     EXPECT_EQ(Interface<IAnimationInstanceControl>::Get()->GetApi(), nullptr);
     EXPECT_EQ(Interface<IAnimationPoseQuery>::Get()->GetApi(), nullptr);
     EXPECT_EQ(Interface<aurora::ISkeletalPoseSource>::Get()->GetApi(), nullptr);

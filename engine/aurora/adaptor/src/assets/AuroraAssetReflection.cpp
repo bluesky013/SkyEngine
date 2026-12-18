@@ -10,10 +10,10 @@
 #include <aurora/adaptor/assets/MaterialInstanceAsset.h>
 #include <aurora/adaptor/assets/MaterialReflection.h>
 #include <aurora/adaptor/assets/MeshAsset.h>
-#include <animation/assets/SkeletonAsset.h>
 #include <aurora/adaptor/assets/SkinAsset.h>
 #include <aurora/adaptor/components/AuroraComponentData.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
+#include <aurora/renderer/ISkeletalRigSource.h>
 #include <core/shapes/Bounds.h>
 #include <framework/asset/AssetManager.h>
 #include <framework/serialization/PropertyCommon.h>
@@ -226,7 +226,7 @@ namespace sky::aurora {
             .Member<&SkeletalMeshComponentData::skin>("skin")
             .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<Skin>::ASSET_TYPE))
             .Member<&SkeletalMeshComponentData::skeleton>("skeleton")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<Skeleton>::ASSET_TYPE))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(SKELETON_ASSET_TYPE))
             .Member<&SkeletalMeshComponentData::material>("material")
             .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<Material>::ASSET_TYPE))
             .Member<&SkeletalMeshComponentData::pose>("pose")

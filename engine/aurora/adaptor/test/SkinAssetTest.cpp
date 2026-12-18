@@ -1,4 +1,3 @@
-#include <animation/core/Skeleton.h>
 #include <aurora/adaptor/assets/SkinResource.h>
 #include <core/archive/MemoryStreamArchive.h>
 #include <gtest/gtest.h>
@@ -28,12 +27,10 @@ TEST(SkinAsset, BindingRoundTripAndSkeletonBridge)
     ASSERT_NE(skin, nullptr);
     EXPECT_EQ(skin.Get(), FetchOrCreateSkinByAsset(asset).Get());
 
-    SkeletonData rig;
-    rig.boneData = {{Name("root"), INVALID_BONE_ID}};
-    rig.refPos.resize(1);
-    const auto       skeleton = Skeleton::BuildSkeleton(rig);
     SkinTargetLayout target;
-    ASSERT_TRUE(MakeSkinTargetLayout(*skeleton, target));
+    target.signature       = 99u;
+    target.paths           = {"root"};
+    target.referenceModels = {Matrix4::Identity()};
     const SkinBindingKey   key{Uuid::CreateWithSeed(1), Uuid::CreateWithSeed(2), Uuid::CreateWithSeed(3), 1, 1, 1, target.signature,
                              Uuid::CreateWithSeed(4), Uuid::CreateWithSeed(5), Uuid::CreateWithSeed(6)};
     ResolvedSkinBindingPtr binding;

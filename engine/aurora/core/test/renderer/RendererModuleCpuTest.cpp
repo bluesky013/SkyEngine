@@ -2,7 +2,7 @@
 
 TEST(RendererModule, DoesNotPublishAnimationSources)
 {
-    auto *skeletons = Interface<IAnimationSkeletonSource>::Get();
+    auto *skeletons = Interface<ISkeletalRigSource>::Get();
     ASSERT_EQ(skeletons->GetApi(), nullptr);
     ASSERT_EQ(Interface<ISystemNotify>::Get()->GetApi(), nullptr);
     {
@@ -20,7 +20,7 @@ TEST(RendererModule, DoesNotPublishAnimationSources)
 TEST(RendererModule, RendererRegistrationFailurePreservesExternalProvider)
 {
     ASSERT_EQ(ProviderService::Get()->GetApi(), nullptr);
-    ASSERT_EQ(Interface<IAnimationSkeletonSource>::Get()->GetApi(), nullptr);
+    ASSERT_EQ(Interface<ISkeletalRigSource>::Get()->GetApi(), nullptr);
     auto provider = CreateRendererProvider();
     ASSERT_TRUE(provider);
     ProviderService::Get()->Register(*provider);
@@ -29,28 +29,28 @@ TEST(RendererModule, RendererRegistrationFailurePreservesExternalProvider)
         LoadedProvider loaded(true);
         EXPECT_FALSE(loaded.succeeded);
         EXPECT_EQ(ProviderService::Get()->GetApi(), provider.get());
-        EXPECT_EQ(Interface<IAnimationSkeletonSource>::Get()->GetApi(), nullptr);
+        EXPECT_EQ(Interface<ISkeletalRigSource>::Get()->GetApi(), nullptr);
         loaded.manager.UnLoadModules();
         EXPECT_EQ(ProviderService::Get()->GetApi(), provider.get());
-        EXPECT_EQ(Interface<IAnimationSkeletonSource>::Get()->GetApi(), nullptr);
+        EXPECT_EQ(Interface<ISkeletalRigSource>::Get()->GetApi(), nullptr);
     }
 }
 
 TEST(RendererModule, ExternalSkeletonSourceSurvivesRendererSessionsAndFailure)
 {
-    struct ExternalSkeletonSource final : IAnimationSkeletonSource {
-        AnimationSourceRequest<Skeleton> Request(const Uuid &) override
+    struct ExternalSkeletonSource final : ISkeletalRigSource {
+        SkeletalRigLayoutResult ResolveRig(const Uuid &) const override
         {
             return {};
         }
         ~ExternalSkeletonSource() override
         {
-            auto *service = Interface<IAnimationSkeletonSource>::Get();
+            auto *service = Interface<ISkeletalRigSource>::Get();
             if (service->GetApi() == this)
                 service->UnRegister();
         }
     } skeleton;
-    auto *skeletons = Interface<IAnimationSkeletonSource>::Get();
+    auto *skeletons = Interface<ISkeletalRigSource>::Get();
     ASSERT_EQ(skeletons->GetApi(), nullptr);
     skeletons->Register(skeleton);
     {
@@ -237,7 +237,7 @@ TEST(RendererModule, ModuleCodeStaysResidentWhileSessionsStopAndRestart)
             loaded.manager.UnLoadModules();
             EXPECT_FALSE(loaded.manager.IsModuleInitialized("Aurora.Render"));
             EXPECT_EQ(ProviderService::Get()->GetApi(), nullptr);
-            EXPECT_EQ(Interface<IAnimationSkeletonSource>::Get()->GetApi(), nullptr);
+            EXPECT_EQ(Interface<ISkeletalRigSource>::Get()->GetApi(), nullptr);
         }
 #if defined(_WIN32) && !defined(AURORA_RENDERER_STATIC_FIXTURE) && !defined(AURORA_RENDERER_PACKAGED_STATIC)
         const auto current = GetModuleHandleA("Aurora.Render.dll");
@@ -267,20 +267,20 @@ TEST(RendererModule, DuplicateRegistrationDoesNotReplaceOrUnregisterOwner)
     ASSERT_TRUE(manager.LoadModules(args));
     auto *provider = ProviderService::Get()->GetApi();
     ASSERT_NE(provider, nullptr);
-    auto *skeletons = Interface<IAnimationSkeletonSource>::Get()->GetApi();
+    auto *skeletons = Interface<ISkeletalRigSource>::Get()->GetApi();
     ASSERT_EQ(skeletons, nullptr);
     EXPECT_TRUE(owner->Init(args));
-    EXPECT_EQ(Interface<IAnimationSkeletonSource>::Get()->GetApi(), skeletons);
+    EXPECT_EQ(Interface<ISkeletalRigSource>::Get()->GetApi(), skeletons);
     EXPECT_FALSE(duplicate->Init(args));
     duplicate->Shutdown();
     EXPECT_EQ(ProviderService::Get()->GetApi(), provider);
-    EXPECT_EQ(Interface<IAnimationSkeletonSource>::Get()->GetApi(), skeletons);
+    EXPECT_EQ(Interface<ISkeletalRigSource>::Get()->GetApi(), skeletons);
     owner->Shutdown();
     EXPECT_EQ(ProviderService::Get()->GetApi(), nullptr);
-    EXPECT_EQ(Interface<IAnimationSkeletonSource>::Get()->GetApi(), nullptr);
+    EXPECT_EQ(Interface<ISkeletalRigSource>::Get()->GetApi(), nullptr);
     owner->Shutdown();
     EXPECT_EQ(ProviderService::Get()->GetApi(), nullptr);
-    EXPECT_EQ(Interface<IAnimationSkeletonSource>::Get()->GetApi(), nullptr);
+    EXPECT_EQ(Interface<ISkeletalRigSource>::Get()->GetApi(), nullptr);
     manager.UnLoadModules();
 }
 #endif

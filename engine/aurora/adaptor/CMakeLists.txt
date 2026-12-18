@@ -18,7 +18,6 @@ sky_add_library(TARGET Aurora.Assets.Static STATIC
     LINK_LIBS
         Aurora.Core.Static
         Aurora.Pipeline.Static
-        Animation.Assets.Static
         Framework
         Core
 )
@@ -35,7 +34,6 @@ sky_add_library(TARGET Aurora.Adaptor.Static STATIC
         Aurora.Core.Static
         Aurora.Pipeline.Static
         Aurora.RHI.Static
-        Animation
         Framework
         Core
 )

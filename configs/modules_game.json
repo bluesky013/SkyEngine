@@ -12,9 +12,7 @@
     },
     {
       "name": "Aurora.Metadata",
-      "dependencies": [
-        "Animation.GraphAssets"
-      ]
+      "dependencies": []
     },
     {
       "name": "SoftBody.Assets",
