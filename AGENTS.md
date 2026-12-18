@@ -15,7 +15,7 @@
 ## GitHub 提交与 PR 监控规范
 
 - **统一分支命名与基线**：发起 GitHub 提交 / PR（MR）时，必须先 `git fetch origin main`，从最新 `origin/main` 新建 `<type>/<kebab-case-topic>` 分支（`<type>` 取 `feat|fix|refactor|build|doc|ci|3rd|tool|perf`，如 `feat/network-stack-v2`、`fix/network-msvc-includes`），再向 `main` 发起 PR；不得把无关新改动堆到已合入的历史分支。
-- **PR 标题与 Rebase 线性合入**：仓库对 `main` 仅允许 **Rebase and merge**（禁用 merge commit 与 squash）。发起 PR 时标题默认复用分支主 commit 标题（`<prefix>(<scope>): <summary>`，单 commit 可直接 `gh pr create --fill`）；同步主线必须使用 `git rebase origin/main`（不得向 PR 分支 `git merge main` 产生 merge commit），合入前保持提交历史线性、原子、清晰。
+- **PR 标题、Rebase 线性合入与自动删分支**：仓库对 `main` 仅允许 **Rebase and merge**（禁用 merge commit 与 squash）。通过 `skyengine-github-pr` 发起 PR 时标题默认复用分支主 commit 标题（`<prefix>(<scope>): <summary>`，单 commit 可直接 `gh pr create --fill`）并默认附加 `--label auto-delete-branch`（合入后由 `.github/workflows/pr-auto-delete-branch.yml` 自动删除远程源分支；若需保留可移除该标签）；同步主线必须使用 `git rebase origin/main`（不得向 PR 分支 `git merge main` 产生 merge commit），合入前保持提交历史线性、原子、清晰。
 - **PR 状态监控与 Fail-Fast 止损修复**：创建或更新 PR 后，使用 `.agents/skills/skyengine-github-pr/scripts/pr_watch.py watch --pr <num>` 后台监控 GitHub Actions；任一检查失败时立即自动 `gh run cancel` 停止同 commit 仍在运行的其他 workflow 并拉取 `--log-failed`，本地修复并验证后重新提交推送触发新一轮 CI，直至全绿（单轮最多自动重试 3 次，超限上报用户）。
 - 完整操作流程见 `.agents/skills/skyengine-github-pr/SKILL.md`。仓库所有 Agent Skills 统一维护在 `.agents/skills/`（单份真源，Antigravity / OpenCode / GitHub Copilot 等原生发现），不得在 `.opencode/skills/` 或 `.github/skills/` 下重复创建副本。
 
