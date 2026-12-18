@@ -17,6 +17,7 @@ or monitor and fix GitHub Actions checks on a PR.
 
 - **Always base new submission branches on the latest `origin/main`** (`git fetch origin main`).
   Never push unrelated new work onto an already-merged branch.
+- **Linear history & Rebase-only merge**: `main` only allows **Rebase and merge** (merge commits and squash merges are disabled in GitHub repository settings and the `main` ruleset). When updating an in-progress PR branch with upstream `main`, always use `git fetch origin main && git rebase origin/main` (then `git push --force-with-lease`) — **never** run `git merge origin/main` into a PR branch, because merge commits break Rebase and merge.
 - **Branch format**: `<type>/<kebab-case-topic>`
   - `<type>` MUST be one of the repository prefixes (aligned with `skyengine-commit-format`):
     `feat`, `fix`, `refactor`, `build`, `doc`, `ci`, `3rd`, `tool`, `perf`.
@@ -39,12 +40,13 @@ or monitor and fix GitHub Actions checks on a PR.
    ```
    *(If changes are already committed on an older branch, cherry-pick onto `<type>/<topic>` and verify tests on top of `origin/main` before pushing.)*
 2. Stage only intended files (code + archived OpenSpec + updated `openspec/specs/` together per `AGENTS.md`) and commit using `skyengine-commit-format`.
-3. Push and open the PR targeting `main`:
+3. Push and open the PR targeting `main` (default the PR title to the branch's primary commit subject in `<prefix>(<scope>): <summary>` form — for a single-commit branch you can reuse it directly via `gh pr create --fill` or pass the exact commit subject to `--title`):
    ```bash
    git push -u origin <type>/<topic>
-   gh pr create --base main --head <type>/<topic> --title "<prefix>(<scope>): <summary>" --body "<summary + verification>"
+   gh pr create --base main --head <type>/<topic> --title "<primary commit subject>" --body "<summary + verification>"
    ```
    *(If an open PR already exists for `<type>/<topic>`, pushing automatically updates it and triggers new CI runs.)*
+4. Merge via **Rebase and merge** (or `gh pr merge --rebase`) so `main` keeps linear history and original commit subjects without `Merge pull request #... from ...` commits.
 
 ## 3. Monitor PR Checks with Fail-Fast Cancel & Repair Loop
 
@@ -68,7 +70,7 @@ python3 .agents/skills/skyengine-github-pr/scripts/pr_watch.py watch --pr <PR_NU
 1. Read the failure log printed by `pr_watch.py` (or `gh run view <run_id> --log-failed`).
 2. Fix the root cause cleanly (for cross-platform build errors like missing STL headers on MSVC/AppleClang, audit sibling modified files for the same issue so the next push stays green across all OS jobs).
 3. Run the relevant local build and unit tests (plus `python3 python/tests/test_cmake_source_ownership.py` if CMake changed).
-4. Commit the fix on the same `<type>/<topic>` branch (use a clear `fix(<scope>): ...` commit; avoid force-push unless the user explicitly asks to amend/squash) and push:
+4. Commit the fix on the same `<type>/<topic>` branch (use a clear `fix(<scope>): ...` commit since Rebase and merge preserves each commit on `main`; avoid history rewrites/force-push unless rebasing onto `origin/main` or the user explicitly asks to amend/squash, in which case use `git push --force-with-lease`) and push:
    ```bash
    git push origin <type>/<topic>
    ```
