@@ -1,0 +1,61 @@
+// Generated from aurora/pipeline/PbrMaterialBlock.h; do not edit.
+// Inputs: 03114339c07d7e0524b496d2659f6c001076ccca199852ab26cf09fca331c5b7; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
+#pragma once
+
+#ifndef AURORA_DECLARATION_ATTRIBUTES
+#define AURORA_DECLARATION_ATTRIBUTES
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraResourceAttribute { int logicalSet; int logicalBinding; string owner; };
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraFieldAttribute { string path; };
+#endif
+
+struct PbrMaterialParams
+{
+    [AuroraField("baseColorFactor")] float4 baseColorFactor;
+    [AuroraField("surfaceFactors")] float4 surfaceFactors;
+    [AuroraField("emissiveFactor")] float4 emissiveFactor;
+    [AuroraField("uvAndDetail")] float4 uvAndDetail;
+    [AuroraField("mapFlags")] float4 mapFlags;
+};
+[AuroraResource(2, 0, "aurora/pipeline/PbrMaterialBlock.h")]
+[[vk::binding(0, 2)]] ConstantBuffer<PbrMaterialParams> gPbrMaterial
+#if !AURORA_TARGET_MSL
+    : register(b0, space2)
+#endif
+;
+
+[AuroraResource(2, 1, "aurora/pipeline/PbrMaterialBlock.h")]
+[[vk::binding(1, 2)]] Texture2D<float4> gBaseColorMap
+#if !AURORA_TARGET_MSL
+    : register(t1, space2)
+#endif
+;
+
+[AuroraResource(2, 2, "aurora/pipeline/PbrMaterialBlock.h")]
+[[vk::binding(2, 2)]] Texture2D<float4> gNormalMap
+#if !AURORA_TARGET_MSL
+    : register(t2, space2)
+#endif
+;
+
+[AuroraResource(2, 3, "aurora/pipeline/PbrMaterialBlock.h")]
+[[vk::binding(3, 2)]] Texture2D<float4> gOrmMap
+#if !AURORA_TARGET_MSL
+    : register(t3, space2)
+#endif
+;
+
+[AuroraResource(2, 4, "aurora/pipeline/PbrMaterialBlock.h")]
+[[vk::binding(4, 2)]] Texture2D<float4> gEmissiveMap
+#if !AURORA_TARGET_MSL
+    : register(t4, space2)
+#endif
+;
+
+[AuroraResource(2, 5, "aurora/pipeline/PbrMaterialBlock.h")]
+[[vk::binding(5, 2)]] SamplerState gPbrSampler
+#if !AURORA_TARGET_MSL
+    : register(s5, space2)
+#endif
+;

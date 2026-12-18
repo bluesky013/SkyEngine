@@ -112,7 +112,7 @@ class ShaderHeaderExportTest(unittest.TestCase):
         self.assertIn('[AuroraResource(1, 2, "aurora/pipeline/SceneLightingPass.h")]', lighting)
         self.assertEqual(lighting.count('struct AuroraResourceAttribute'), 1)
         self.assertIn('struct AuroraFieldAttribute { string path; };', lighting)
-        self.assertIn('[[vk::binding(2, 1)]] Texture2D<float> gShadowImage', lighting)
+        self.assertIn('[[vk::binding(2, 1)]] Texture2DArray<float> gShadowImage', lighting)
         self.assertIn('#if !AURORA_TARGET_MSL\n    : register(t2, space1)\n#endif\n;', lighting)
         self.assertNotIn('AURORA_SHADER_PASS', lighting)
         self.assertNotIn('#include', lighting)

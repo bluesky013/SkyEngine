@@ -1,0 +1,37 @@
+// Generated from aurora/pipeline/HiZPass.h; do not edit.
+// Inputs: 50f679dced5207ba0f041ef4201dbedc191e19f3aa9d6981275399a21aea3d28; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
+#pragma once
+
+#ifndef AURORA_DECLARATION_ATTRIBUTES
+#define AURORA_DECLARATION_ATTRIBUTES
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraResourceAttribute { int logicalSet; int logicalBinding; string owner; };
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraFieldAttribute { string path; };
+#endif
+
+struct HiZParams
+{
+    [AuroraField("sourceExtent")] float4 sourceExtent;
+    [AuroraField("control")] float4 control;
+};
+[AuroraResource(1, 0, "aurora/pipeline/HiZPass.h")]
+[[vk::binding(0, 1)]] ConstantBuffer<HiZParams> gHiZ
+#if !AURORA_TARGET_MSL
+    : register(b0, space1)
+#endif
+;
+
+[AuroraResource(1, 1, "aurora/pipeline/HiZPass.h")]
+[[vk::binding(1, 1)]] Texture2D<float> gHiZSource
+#if !AURORA_TARGET_MSL
+    : register(t1, space1)
+#endif
+;
+
+[AuroraResource(1, 2, "aurora/pipeline/HiZPass.h")]
+[[vk::binding(2, 1)]] RWTexture2D<float> gHiZDest
+#if !AURORA_TARGET_MSL
+    : register(u2, space1)
+#endif
+;

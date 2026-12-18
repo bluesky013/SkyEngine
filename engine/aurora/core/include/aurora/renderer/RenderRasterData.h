@@ -75,6 +75,7 @@ namespace sky::aurora {
         ShaderVariantSchema variantSchema;
         BlendState       blend;
         RasterDepthState depth;
+        CullingModeFlags cullMode = CullModeFlagBits::NONE;
     };
     struct RenderMaterialValue {
         Name            name;

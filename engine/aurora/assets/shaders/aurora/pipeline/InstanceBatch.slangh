@@ -1,0 +1,18 @@
+// Generated from aurora/pipeline/InstanceBatch.h; do not edit.
+// Inputs: 872c8e45850e8d308f59a2dee6915834eee53a187d7a61d8ad6e342862e56521; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
+#pragma once
+
+#ifndef AURORA_DECLARATION_ATTRIBUTES
+#define AURORA_DECLARATION_ATTRIBUTES
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraResourceAttribute { int logicalSet; int logicalBinding; string owner; };
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraFieldAttribute { string path; };
+#endif
+
+[AuroraResource(3, 2, "aurora/pipeline/InstanceBatch.h")]
+[[vk::binding(2, 3)]] StructuredBuffer<float4> gInstanceTransforms
+#if !AURORA_TARGET_MSL
+    : register(t2, space3)
+#endif
+;

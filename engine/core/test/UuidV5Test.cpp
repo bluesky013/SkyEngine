@@ -94,9 +94,21 @@ TEST(UuidV5Test, RepeatedCallsKeepIndependentState)
 TEST(UuidV5Test, MatchesCityLabIdentityVectors)
 {
     constexpr auto nameSpace = sky::Uuid::CreateFromString("57700DED-127D-4350-89E8-F3DAC4BC67B0");
+    constexpr auto lowerCase = sky::Uuid::CreateFromString("57700ded-127d-4350-89e8-f3dac4bc67b0");
+    EXPECT_EQ(lowerCase, nameSpace);
+    ExpectNameUuid(lowerCase, "collision/ground", "55155C07-0674-5F18-ABAB-8EDEE84E8D01");
     ExpectNameUuid(nameSpace, "city.world", "CA6BDC8F-5AC4-50BC-AABB-6A5AF91F9BBB");
     ExpectNameUuid(nameSpace, "city-cell--1-0.glb", "7AF3FD02-EA50-5563-A3F1-D818AE79AC6C");
     ExpectNameUuid(nameSpace, "city-cell--2--2.glb", "067D45E6-AEFE-502D-A0FB-0605B94C3985");
     ExpectNameUuid(nameSpace, "city-cell--2--2", "82D5C7F5-FBA3-5079-9653-00E6F5A947E6");
     ExpectNameUuid(nameSpace, "collision/block-0-0", "328DBB2F-640B-5BF6-BF05-A5B9C1ABBC53");
+}
+
+TEST(UuidV5Test, ParsesEveryHexDigitInEitherCase)
+{
+    constexpr auto upper = sky::Uuid::CreateFromString("01234567-89AB-CDEF-ABCD-EF0123456789");
+    constexpr auto lower = sky::Uuid::CreateFromString("01234567-89ab-cdef-abcd-ef0123456789");
+    EXPECT_EQ(upper, lower);
+    EXPECT_EQ(lower.ToString(), "01234567-89AB-CDEF-ABCD-EF0123456789");
+    EXPECT_EQ(sky::GetDigit('g'), std::string::npos);
 }

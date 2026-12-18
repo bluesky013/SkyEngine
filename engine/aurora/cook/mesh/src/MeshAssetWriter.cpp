@@ -34,6 +34,11 @@ namespace sky::aurora::cook {
         WriteMeshAssetHeader(mesh, out);
         out.vertexData = mesh.vertexData;
         out.indexData  = mesh.indexData;
+        out.extraLodIndexData.clear();
+        out.extraLodIndexData.reserve(mesh.extraLods.size());
+        for (const auto &lod : mesh.extraLods) {
+            out.extraLodIndexData.push_back(lod.indexData);
+        }
     }
 
     void WriteMeshAssetHeader(const CookedMesh &mesh, MeshAssetData &out)
@@ -56,6 +61,18 @@ namespace sky::aurora::cook {
         out.vertexSize   = mesh.vertexData.size();
         out.indexOffset  = out.vertexSize;
         out.indexSize    = mesh.indexData.size();
+        uint64_t cursor  = out.indexOffset + out.indexSize;
+        out.extraLods.reserve(mesh.extraLods.size());
+        for (const auto &lod : mesh.extraLods) {
+            MeshLodData dst{};
+            dst.distance    = lod.distance;
+            dst.indexOffset = cursor;
+            dst.indexSize   = lod.indexData.size();
+            dst.indexCount  = lod.indexCount;
+            dst.subMeshes   = lod.subMeshes;
+            cursor += dst.indexSize;
+            out.extraLods.push_back(std::move(dst));
+        }
     }
 
     void WriteSkeletonAsset(const CookMeshSource &source, animation::SkeletonAssetData &out)

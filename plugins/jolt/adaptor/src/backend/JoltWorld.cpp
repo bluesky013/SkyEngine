@@ -325,6 +325,7 @@ namespace sky::phy {
             native->GetBodyInterface().AddBody(entry.body, desc.startsAsleep || desc.kind == BodyKind::Static ? JPH::EActivation::DontActivate
                                                                                                               : JPH::EActivation::Activate);
             entry.added = true;
+            ++unoptimizedBodyAdds;
             collisionStepDelta = 0.f;
         }
         ++stats.bodyCount;

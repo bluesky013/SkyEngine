@@ -44,8 +44,14 @@ namespace sky::aurora {
             if (!data.indexData.empty()) {
                 asset.AddBulk(data.indexData.data(), data.indexData.size());
             }
+            for (const auto &lodBytes : data.extraLodIndexData) {
+                if (!lodBytes.empty()) {
+                    asset.AddBulk(lodBytes.data(), lodBytes.size());
+                }
+            }
             data.vertexData.clear();
             data.indexData.clear();
+            data.extraLodIndexData.clear();
         }
 
     } // namespace
@@ -123,25 +129,21 @@ namespace sky::aurora {
                 result.error = status.message;
                 return;
             }
-            if (config->optimize) {
-                if (const auto status = cook::MeshOptimizer({&cooked[i]}).DoWork(); !status) {
+            if (config->optimize || config->lodLevels > 1) {
+                if (const auto status = cook::MeshOptimizer({&cooked[i], config}).DoWork(); !status) {
                     result.error = status.message;
                     return;
                 }
             }
         }
-        uint32_t slotCount = 0;
-        for (const auto &mesh : cooked) {
-            for (const auto &part : mesh.subMeshes) {
-                if (part.materialIndex >= 8192) {
-                    result.error = "Mesh material slot exceeds the product limit";
-                    return;
-                }
-                slotCount = std::max(slotCount, part.materialIndex + 1);
-            }
+        const auto bindingSetting = request.settings.find("materialBindings");
+        if (bindingSetting != request.settings.end() && bindingSetting->second.empty()) {
+            result.error = "materialBindings must not be empty when supplied";
+            return;
         }
-        std::vector<Uuid> materials;
-        if (const auto status = cook::ResolveMeshMaterials(*config, slotCount, {}, materials); !status) {
+        const std::string_view         bindingJson = bindingSetting == request.settings.end() ? std::string_view{} : bindingSetting->second;
+        std::vector<std::vector<Uuid>> materials;
+        if (const auto status = cook::ResolveMeshSourceMaterials(*config, sources, bindingJson, materials); !status) {
             result.error = status.message;
             return;
         }
@@ -150,8 +152,14 @@ namespace sky::aurora {
         std::vector<std::string>              meshKeys(sources.size());
         const auto                            sameGeometry = [](const cook::CookedMesh &a, const cook::CookedMesh &b) {
             if (a.vertexStride != b.vertexStride || a.indexType != b.indexType || a.vertexData != b.vertexData || a.indexData != b.indexData ||
-                a.skinInput != b.skinInput || a.attributes.size() != b.attributes.size() || a.subMeshes.size() != b.subMeshes.size()) {
+                a.skinInput != b.skinInput || a.attributes.size() != b.attributes.size() || a.subMeshes.size() != b.subMeshes.size() ||
+                a.extraLods.size() != b.extraLods.size()) {
                 return false;
+            }
+            for (size_t i = 0; i < a.extraLods.size(); ++i) {
+                if (a.extraLods[i].distance != b.extraLods[i].distance || a.extraLods[i].indexData != b.extraLods[i].indexData) {
+                    return false;
+                }
             }
             for (size_t i = 0; i < a.attributes.size(); ++i) {
                 const auto &x = a.attributes[i];
@@ -273,7 +281,7 @@ namespace sky::aurora {
                 }
                 const auto asset = std::static_pointer_cast<Asset<Mesh>>(product);
                 cook::WriteMeshAsset(cooked[i], asset->Data());
-                if (const auto status = cook::BindMeshMaterials(*asset, materials); !status) {
+                if (const auto status = cook::BindMeshMaterials(*asset, materials[i]); !status) {
                     result.error = status.message;
                     return;
                 }

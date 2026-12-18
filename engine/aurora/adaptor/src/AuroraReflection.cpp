@@ -8,6 +8,7 @@
 #include <aurora/adaptor/components/CameraComponent.h>
 #include <aurora/adaptor/components/DirectLightComponent.h>
 #include <aurora/adaptor/components/EnvironmentComponent.h>
+#include <aurora/adaptor/components/InstancedStaticMeshComponent.h>
 #include <aurora/adaptor/components/LodGroupComponent.h>
 #include <aurora/adaptor/components/PointLightComponent.h>
 #include <aurora/adaptor/components/SkeletalMeshComponent.h>
@@ -33,6 +34,11 @@ namespace sky {
     void aurora::StaticMeshComponent::Reflect(SerializationContext *context)
     {
         context->Register<aurora::StaticMeshComponent>("StaticMeshComponent");
+    }
+
+    void aurora::InstancedStaticMeshComponent::Reflect(SerializationContext *context)
+    {
+        context->Register<aurora::InstancedStaticMeshComponent>("InstancedStaticMeshComponent");
     }
 
     void aurora::LodGroupComponent::Reflect(SerializationContext *context)
@@ -67,6 +73,7 @@ namespace sky {
             auto             *factory = ComponentFactory::Get();
             const std::string group   = "Aurora";
             factory->RegisterComponent<sky::aurora::StaticMeshComponent>(group);
+            factory->RegisterComponent<sky::aurora::InstancedStaticMeshComponent>(group);
             factory->RegisterComponent<sky::aurora::SkeletalMeshComponent>(group);
             factory->RegisterComponent<sky::aurora::LodGroupComponent>(group);
             factory->RegisterComponent<sky::aurora::DirectLightComponent>(group);
@@ -79,6 +86,7 @@ namespace sky {
         void RegisterAuroraRuntimeTypes(sky::SerializationContext *context)
         {
             sky::aurora::StaticMeshComponent::Reflect(context);
+            sky::aurora::InstancedStaticMeshComponent::Reflect(context);
             sky::aurora::SkeletalMeshComponent::Reflect(context);
             sky::aurora::LodGroupComponent::Reflect(context);
             sky::aurora::DirectLightComponent::Reflect(context);

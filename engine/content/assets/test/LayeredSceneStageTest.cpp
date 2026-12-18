@@ -298,3 +298,193 @@ TEST(LayeredSceneStageTest, ReferenceListOpNonDestructiveDeleteAcrossSublayers)
     ASSERT_TRUE(SceneStage::Open(scenePath.string(), reopened));
     EXPECT_FALSE(reopened->ReadPrim(instPath + "/Badge", badge));
 }
+
+TEST(LayeredSceneStageTest, PayloadArcLazyLoadUnloadAndOverrides)
+{
+    TempDir tmp;
+
+    const fs::path              payloadPath = tmp.path / "payloads/block_0_0.payload.world";
+    std::unique_ptr<SceneStage> payloadStage;
+    ASSERT_TRUE(SceneStage::CreatePrefab(payloadPath.string(), "CellRoot", payloadStage));
+    std::string towerPath;
+    ASSERT_TRUE(payloadStage->CreatePrim("/CellRoot", "Tower", "Actor", Uuid::Create(), towerPath));
+    ASSERT_TRUE(payloadStage->SetTranslate(towerPath, Vector3(12.0F, 0.0F, 24.0F)));
+    ASSERT_TRUE(payloadStage->SetComponentPresent(towerPath, "SimpleRotateComponent", true));
+    ASSERT_TRUE(payloadStage->SetComponentField(towerPath, "SimpleRotateComponent", "speed", SceneValue(2.0)));
+    ASSERT_TRUE(payloadStage->Save());
+
+    const fs::path              scenePath = tmp.path / "levels/city.world";
+    std::unique_ptr<SceneStage> stage;
+    ASSERT_TRUE(SceneStage::Create(scenePath.string(), stage));
+
+    std::string cellPath;
+    ASSERT_TRUE(stage->CreatePrim("", "Block_0_0", "Scope", Uuid::Create(), cellPath));
+    ASSERT_TRUE(stage->AddPayload(cellPath, "../../../payloads/block_0_0.payload.world", "/CellRoot"));
+    // Local layer sparse override must win over Payload opinion (LIVRPS L > R > P).
+    ASSERT_TRUE(stage->SetComponentField(cellPath + "/Tower", "SimpleRotateComponent", "speed", SceneValue(9.5)));
+    ASSERT_TRUE(stage->Save());
+
+    // Open with LOAD_NONE: container prim exists with unloaded payload; payload children are NOT composed yet.
+    std::unique_ptr<SceneStage> lazyStage;
+    ASSERT_TRUE(SceneStage::Open(scenePath.string(), lazyStage, SceneLoadPolicy::LOAD_NONE));
+    EXPECT_EQ(lazyStage->GetLoadPolicy(), SceneLoadPolicy::LOAD_NONE);
+    EXPECT_FALSE(lazyStage->IsPayloadLoaded(cellPath));
+    const auto payloadPrims = lazyStage->CollectPayloadPrimPaths();
+    ASSERT_EQ(payloadPrims.size(), 1u);
+    EXPECT_EQ(payloadPrims.front(), cellPath);
+
+    ComposedPrim container;
+    ASSERT_TRUE(lazyStage->ReadPrim(cellPath, container));
+    EXPECT_TRUE(container.hasPayloads);
+    EXPECT_FALSE(container.payloadLoaded);
+
+    ComposedPrim tower;
+    EXPECT_FALSE(lazyStage->ReadPrim(cellPath + "/Tower", tower));
+
+    // Auxiliary dependency discovery still includes unloaded payloads so CookCache hashes them.
+    std::vector<std::string> auxPaths;
+    lazyStage->CollectAuxiliaryFilePaths(auxPaths);
+    const bool hasPayloadAux = std::any_of(auxPaths.begin(), auxPaths.end(), [](const std::string &p) {
+        return p.find("block_0_0.payload.world") != std::string::npos;
+    });
+    EXPECT_TRUE(hasPayloadAux);
+
+    // LoadPayload emits incremental addedPrims without fullResync and preserves local sparse override.
+    SceneChangeList captured;
+    lazyStage->SetChangeCallback([&](const SceneChangeList &c) { captured = c; });
+    ASSERT_TRUE(lazyStage->LoadPayload(cellPath));
+    EXPECT_TRUE(lazyStage->IsPayloadLoaded(cellPath));
+    EXPECT_FALSE(captured.fullResync);
+    ASSERT_NE(std::find(captured.addedPrims.begin(), captured.addedPrims.end(), cellPath + "/Tower"), captured.addedPrims.end());
+
+    ASSERT_TRUE(lazyStage->ReadPrim(cellPath + "/Tower", tower));
+    EXPECT_TRUE(tower.fromPayload);
+    EXPECT_FLOAT_EQ(tower.transform.local.translation.x, 12.0F);
+    ASSERT_TRUE(tower.components.contains("SimpleRotateComponent"));
+    const auto &speedVal = tower.components.at("SimpleRotateComponent").at("speed");
+    ASSERT_TRUE(speedVal.IsDouble());
+    EXPECT_DOUBLE_EQ(std::get<double>(speedVal.data), 9.5);
+
+    // UnloadPayload emits incremental removedPrims without fullResync.
+    captured = {};
+    ASSERT_TRUE(lazyStage->UnloadPayload(cellPath));
+    EXPECT_FALSE(lazyStage->IsPayloadLoaded(cellPath));
+    EXPECT_FALSE(captured.fullResync);
+    ASSERT_NE(std::find(captured.removedPrims.begin(), captured.removedPrims.end(), cellPath + "/Tower"), captured.removedPrims.end());
+    EXPECT_FALSE(lazyStage->ReadPrim(cellPath + "/Tower", tower));
+
+    EXPECT_TRUE(IsAuxiliarySceneLayerPath("payloads/block_0_0.payload.world"));
+    EXPECT_TRUE(IsAuxiliarySceneLayerPath("city.Cell_0.payload.world"));
+}
+
+TEST(LayeredSceneStageTest, StreamingCellMetadataCompilesToWorldCellsAndLazyInstantiation)
+{
+    TempDir tmp;
+
+    const fs::path              l0Payload = tmp.path / "payloads/l0.payload.world";
+    const fs::path              l1Payload = tmp.path / "payloads/l1.payload.world";
+    std::unique_ptr<SceneStage> pStage;
+    ASSERT_TRUE(SceneStage::CreatePrefab(l0Payload.string(), "CellRoot", pStage));
+    std::string bldgPath;
+    ASSERT_TRUE(pStage->CreatePrim("/CellRoot", "BuildingA", "Actor", Uuid::Create(), bldgPath));
+    ASSERT_TRUE(pStage->SetTranslate(bldgPath, Vector3(10.0F, 0.0F, 10.0F)));
+    ASSERT_TRUE(pStage->Save());
+
+    ASSERT_TRUE(SceneStage::CreatePrefab(l1Payload.string(), "CellRoot", pStage));
+    std::string hlodMeshPath;
+    ASSERT_TRUE(pStage->CreatePrim("/CellRoot", "HlodProxy", "Actor", Uuid::Create(), hlodMeshPath));
+    ASSERT_TRUE(pStage->Save());
+
+    const fs::path              scenePath = tmp.path / "levels/metro.world";
+    std::unique_ptr<SceneStage> stage;
+    ASSERT_TRUE(SceneStage::Create(scenePath.string(), stage));
+
+    // Persistent sun actor + L1 HLOD cell + L0 detail cell linked by hlodCellPrimPath.
+    std::string sunPath;
+    ASSERT_TRUE(stage->CreatePrim("", "Sun", "Actor", Uuid::Create(), sunPath));
+
+    const Uuid  l1Id = Uuid::Create();
+    std::string l1Path;
+    ASSERT_TRUE(stage->CreatePrim("", "HLOD_L1", "Scope", l1Id, l1Path));
+    ASSERT_TRUE(stage->AddPayload(l1Path, "../../../payloads/l1.payload.world", "/CellRoot"));
+    SceneCellMetadata l1Meta;
+    l1Meta.hasBounds    = true;
+    l1Meta.boundsMin    = Vector3(0.0F, 0.0F, 0.0F);
+    l1Meta.boundsMax    = Vector3(512.0F, 100.0F, 512.0F);
+    l1Meta.loadRadius   = 1500.0F;
+    l1Meta.unloadRadius = 2000.0F;
+    ASSERT_TRUE(stage->SetPrimStreamingCell(l1Path, l1Meta));
+
+    const Uuid  l0Id = Uuid::Create();
+    std::string l0Path;
+    ASSERT_TRUE(stage->CreatePrim("", "Detail_L0", "Scope", l0Id, l0Path));
+    ASSERT_TRUE(stage->AddPayload(l0Path, "../../../payloads/l0.payload.world", "/CellRoot"));
+    SceneCellMetadata l0Meta;
+    l0Meta.hasBounds        = true;
+    l0Meta.boundsMin        = Vector3(0.0F, 0.0F, 0.0F);
+    l0Meta.boundsMax        = Vector3(256.0F, 100.0F, 256.0F);
+    l0Meta.loadRadius       = 400.0F;
+    l0Meta.unloadRadius     = 550.0F;
+    l0Meta.hlodCellPrimPath = l1Path;
+    ASSERT_TRUE(stage->SetPrimStreamingCell(l0Path, l0Meta));
+    ASSERT_TRUE(stage->Save());
+
+    // Reopen from disk to verify streamingCell JSON round-trip and WorldAssetData::cells compilation.
+    std::unique_ptr<SceneStage> reopened;
+    ASSERT_TRUE(SceneStage::Open(scenePath.string(), reopened));
+
+    WorldAssetData cooked;
+    std::string    error;
+    ASSERT_TRUE(CompileSceneStageToWorld(*reopened, cooked, error)) << error;
+    EXPECT_EQ(cooked.actors.size(), 1u);
+    ASSERT_EQ(cooked.cells.size(), 2u);
+
+    const WorldCellAsset *cookedL0 = nullptr;
+    const WorldCellAsset *cookedL1 = nullptr;
+    for (const auto &c : cooked.cells) {
+        if (c.id == l0Id) {
+            cookedL0 = &c;
+        } else if (c.id == l1Id) {
+            cookedL1 = &c;
+        }
+    }
+    ASSERT_NE(cookedL0, nullptr);
+    ASSERT_NE(cookedL1, nullptr);
+    EXPECT_EQ(cookedL0->desc.hlodCell, l1Id);
+    EXPECT_FLOAT_EQ(cookedL0->desc.loadRadius, 400.0F);
+    EXPECT_FLOAT_EQ(cookedL0->desc.unloadRadius, 550.0F);
+    EXPECT_EQ(cookedL0->actors.size(), 2u); // Detail_L0 root + BuildingA child
+    EXPECT_EQ(cookedL1->actors.size(), 2u); // HLOD_L1 root + HlodProxy child
+
+    // InstantiateWorldAsset uses lazy cells: unloaded cells allocate zero Actor instances upfront.
+    WorldPtr world;
+    ASSERT_TRUE(InstantiateWorldAsset(cooked, world, error)) << error;
+    auto &streaming = world->GetStreaming();
+    EXPECT_EQ(streaming.GetCellCount(), 2u);
+    EXPECT_FALSE(streaming.IsCellMaterialized(l0Id));
+    EXPECT_FALSE(streaming.IsCellMaterialized(l1Id));
+
+    WorldStreamingPolicy policy;
+    policy.loadRadius   = 400.0F;
+    policy.readyRadius  = 480.0F;
+    policy.unloadRadius = 550.0F;
+
+    for (int i = 0; i < 6; ++i) {
+        streaming.UpdateSpatial(Vector3(100.0F, 0.0F, 100.0F), policy);
+        streaming.Tick();
+    }
+    EXPECT_EQ(streaming.GetState(l0Id), WorldCellState::Active);
+    EXPECT_TRUE(streaming.IsCellMaterialized(l0Id));
+    EXPECT_EQ(streaming.GetState(l1Id), WorldCellState::Unloaded);
+    EXPECT_FALSE(streaming.IsCellMaterialized(l1Id));
+
+    // Move out of L0 range into L1 HLOD range: L0 retires and frees definitions, L1 materializes & activates.
+    for (int i = 0; i < 6; ++i) {
+        streaming.UpdateSpatial(Vector3(1200.0F, 0.0F, 100.0F), policy);
+        streaming.Tick();
+    }
+    EXPECT_EQ(streaming.GetState(l0Id), WorldCellState::Unloaded);
+    EXPECT_FALSE(streaming.IsCellMaterialized(l0Id));
+    EXPECT_EQ(streaming.GetState(l1Id), WorldCellState::Active);
+    EXPECT_TRUE(streaming.IsCellMaterialized(l1Id));
+}

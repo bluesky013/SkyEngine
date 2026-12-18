@@ -104,14 +104,97 @@ namespace sky::scene {
 
         const Uuid transformType = ResolveComponentTypeByName("TransformComponent");
 
-        WorldCookInput              cookInput;
-        std::map<Uuid, std::string> rootTypes;
+        // Identify top-level spatial streaming cell roots; reject nested streamingCell declarations.
+        std::map<std::string, Uuid> cellRootUuids;
+        for (const auto &prim : prims) {
+            if (!prim.streamingCell.has_value()) {
+                continue;
+            }
+            for (const auto &[existingRoot, existingId] : cellRootUuids) {
+                (void)existingId;
+                if (IsPrimPathDescendantOf(prim.path, existingRoot)) {
+                    error = "Nested streamingCell '" + prim.path + "' inside streamingCell '" + existingRoot + "' is unsupported";
+                    return false;
+                }
+            }
+            cellRootUuids.emplace(prim.path, pathToUuid.at(prim.path));
+        }
+
+        const auto findOwningCellRoot = [&](const std::string &primPath) -> std::string {
+            if (cellRootUuids.contains(primPath)) {
+                return primPath;
+            }
+            std::string cur = ParentPrimPath(primPath);
+            while (!cur.empty()) {
+                if (cellRootUuids.contains(cur)) {
+                    return cur;
+                }
+                cur = ParentPrimPath(cur);
+            }
+            return {};
+        };
+
+        WorldCookInput                          cookInput;
+        std::map<Uuid, std::string>             rootTypes;
+        std::map<std::string, WorldCookCell>    cookedCellsByRoot;
         cookInput.actors.reserve(prims.size());
 
+        // Pre-initialize each streaming cell's metadata and validate HLOD parent references.
         for (const auto &prim : prims) {
-            const Uuid actorId = pathToUuid.at(prim.path);
-            Uuid       parentId;
-            if (!prim.parentPath.empty()) {
+            if (!prim.streamingCell.has_value()) {
+                continue;
+            }
+            const auto   &meta = *prim.streamingCell;
+            WorldCookCell cell;
+            cell.id             = pathToUuid.at(prim.path);
+            cell.desc.hasBounds = meta.hasBounds;
+            if (meta.hasBounds) {
+                cell.desc.bounds = AABB{meta.boundsMin, meta.boundsMax};
+            }
+            cell.desc.loadRadius   = meta.loadRadius;
+            cell.desc.unloadRadius = meta.unloadRadius;
+            switch (meta.initialTarget) {
+            case SceneCellInitialTarget::UNLOADED: cell.desc.initialTarget = WorldCellTarget::Unloaded; break;
+            case SceneCellInitialTarget::READY: cell.desc.initialTarget = WorldCellTarget::Ready; break;
+            case SceneCellInitialTarget::ACTIVE: cell.desc.initialTarget = WorldCellTarget::Active; break;
+            default:
+                error = "Invalid streamingCell initialTarget on prim " + prim.path;
+                return false;
+            }
+            if (meta.hlodCell) {
+                cell.desc.hlodCell = meta.hlodCell;
+            } else if (!meta.hlodCellPrimPath.empty()) {
+                const auto hit = cellRootUuids.find(meta.hlodCellPrimPath);
+                if (hit == cellRootUuids.end()) {
+                    error = "streamingCell hlodCellPrimPath '" + meta.hlodCellPrimPath + "' on prim " + prim.path +
+                            " does not resolve to a streamingCell prim";
+                    return false;
+                }
+                cell.desc.hlodCell = hit->second;
+            }
+            if (cell.desc.hlodCell == cell.id) {
+                error = "streamingCell '" + prim.path + "' cannot reference itself as hlodCell";
+                return false;
+            }
+            cookedCellsByRoot.emplace(prim.path, std::move(cell));
+        }
+
+        for (const auto &prim : prims) {
+            const Uuid        actorId    = pathToUuid.at(prim.path);
+            const std::string owningCell = findOwningCellRoot(prim.path);
+            const bool        isCellRoot = !owningCell.empty() && owningCell == prim.path;
+
+            Uuid      parentId;
+            Transform actorLocal = prim.transform.local;
+            if (isCellRoot) {
+                // Keep streaming cells self-contained by baking any persistent ancestor transform into the cell root.
+                if (!prim.parentPath.empty()) {
+                    Transform worldTr;
+                    if (stage.ReadWorldTransform(prim.path, worldTr)) {
+                        actorLocal = worldTr;
+                    }
+                }
+            } else if (!prim.parentPath.empty()) {
                 if (const auto found = pathToUuid.find(prim.parentPath); found != pathToUuid.end()) {
                     parentId = found->second;
                 }
@@ -122,8 +205,8 @@ namespace sky::scene {
             actor.name = prim.name;
 
             TransformData transformData;
-            transformData.local  = prim.transform.local;
-            transformData.global = prim.transform.local;
+            transformData.local  = actorLocal;
+            transformData.global = actorLocal;
             transformData.parent = parentId;
             actor.components.push_back({transformType, Any(transformData)});
 
@@ -151,7 +234,17 @@ namespace sky::scene {
                 actor.components.push_back(std::move(comp));
             }
 
-            cookInput.actors.push_back(std::move(actor));
+            if (!owningCell.empty()) {
+                cookedCellsByRoot.at(owningCell).actors.push_back(std::move(actor));
+            } else {
+                cookInput.actors.push_back(std::move(actor));
+            }
+        }
+
+        cookInput.cells.reserve(cookedCellsByRoot.size());
+        for (auto &[rootPath, cell] : cookedCellsByRoot) {
+            (void)rootPath;
+            cookInput.cells.push_back(std::move(cell));
         }
 
         for (const auto &cfg : stage.CollectWorldConfigs()) {

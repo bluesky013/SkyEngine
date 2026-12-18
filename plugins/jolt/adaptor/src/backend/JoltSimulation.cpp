@@ -191,6 +191,10 @@ namespace sky::phy {
         }
         const auto      begin = std::chrono::steady_clock::now();
         std::lock_guard updateLock(executor->updateMutex);
+        if (unoptimizedBodyAdds >= 32u) {
+            native->OptimizeBroadPhase();
+            unoptimizedBodyAdds = 0;
+        }
         for (auto &entry : slots) {
             if (entry) {
                 entry->previous = entry->current;

@@ -68,6 +68,38 @@ namespace sky::scene {
         END
     };
 
+    enum class SceneLoadPolicy : uint32_t {
+        LOAD_ALL,
+        LOAD_NONE,
+        END
+    };
+
+    enum class SceneCellInitialTarget : uint32_t {
+        UNLOADED,
+        READY,
+        ACTIVE,
+        END
+    };
+
+    struct SceneCellMetadata {
+        bool                   hasBounds        = false;
+        Vector3                boundsMin        = VEC3_ZERO;
+        Vector3                boundsMax        = VEC3_ZERO;
+        float                  loadRadius       = 0.0F;
+        float                  unloadRadius     = 0.0F;
+        Uuid                   hlodCell;
+        std::string            hlodCellPrimPath;
+        SceneCellInitialTarget initialTarget    = SceneCellInitialTarget::UNLOADED;
+
+        bool operator==(const SceneCellMetadata &other) const
+        {
+            return hasBounds == other.hasBounds && boundsMin.x == other.boundsMin.x && boundsMin.y == other.boundsMin.y &&
+                   boundsMin.z == other.boundsMin.z && boundsMax.x == other.boundsMax.x && boundsMax.y == other.boundsMax.y &&
+                   boundsMax.z == other.boundsMax.z && loadRadius == other.loadRadius && unloadRadius == other.unloadRadius &&
+                   hlodCell == other.hlodCell && hlodCellPrimPath == other.hlodCellPrimPath && initialTarget == other.initialTarget;
+        }
+    };
+
     struct SceneAssetRef {
         std::string path;
         bool        operator==(const SceneAssetRef &) const = default;
@@ -192,8 +224,9 @@ namespace sky::scene {
         std::optional<std::string>           displayName;
         std::optional<bool>                  active;
         SceneReferenceListOp                 references;
-        // Reserved slots for Payloads and VariantSets (preserved across load/save).
+        // LIVRPS P arc (Payloads) and reserved VariantSets slots.
         SceneReferenceListOp                 payloads;
+        std::optional<SceneCellMetadata>     streamingCell;
         SceneValueObject                     variantSets;
         std::map<std::string, std::string>   variantSelections;
         SceneTransformSpec                   transform;
@@ -202,7 +235,7 @@ namespace sky::scene {
         bool Empty() const
         {
             return specifier == PrimSpecifier::OVER && typeName.empty() && !uuid.has_value() && !displayName.has_value() &&
-                   !active.has_value() && references.Empty() && payloads.Empty() && variantSets.empty() &&
+                   !active.has_value() && references.Empty() && payloads.Empty() && !streamingCell.has_value() && variantSets.empty() &&
                    variantSelections.empty() && transform.Empty() && components.empty();
         }
         bool operator==(const ScenePrimSpec &) const = default;
@@ -254,8 +287,13 @@ namespace sky::scene {
         Uuid                                     uuid;
         bool                                     active        = true;
         bool                                     fromReference = false;
+        bool                                     fromPayload   = false;
+        bool                                     hasPayloads   = false;
+        bool                                     payloadLoaded = false;
         std::string                              definingLayerPath;
         std::vector<SceneReference>              references;
+        std::vector<SceneReference>              payloads;
+        std::optional<SceneCellMetadata>         streamingCell;
         ComposedTransform                        transform;
         std::map<std::string, SceneValueObject>  components;
     };
@@ -308,5 +346,7 @@ namespace sky::scene {
     bool        ParseLayerRole(std::string_view text, LayerRole &out);
     const char *PrimSpecifierName(PrimSpecifier spec);
     bool        ParsePrimSpecifier(std::string_view text, PrimSpecifier &out);
+    const char *SceneCellInitialTargetName(SceneCellInitialTarget target);
+    bool        ParseSceneCellInitialTarget(std::string_view text, SceneCellInitialTarget &out);
 
 } // namespace sky::scene

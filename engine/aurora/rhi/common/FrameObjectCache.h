@@ -133,6 +133,7 @@ namespace sky::aurora {
         {
             draw.shader     = source.shader;
             draw.depth      = source.depth;
+            draw.cullMode   = source.cullMode;
             draw.attributes = source.attributes;
             for (const auto &stream : source.vertices)
                 draw.vertices.push_back({{}, stream.stride, stream.rate});
@@ -159,7 +160,7 @@ namespace sky::aurora {
                                                            (uint64_t(b.alphaBlendOp) << 41) | (uint64_t(b.writeMask) << 49));
             }
             h = detail::MixHash64(h, (uint64_t(draw.depth.test) << 0) | (uint64_t(draw.depth.write) << 1) |
-                                         (uint64_t(draw.depth.compare) << 2));
+                                         (uint64_t(draw.depth.compare) << 2) | (uint64_t(draw.cullMode.value) << 16));
             h = detail::MixHash64(h, draw.vertices.size());
             for (const auto &stream : draw.vertices)
                 h = detail::MixHash64(h, (uint64_t(stream.stride) << 8) | static_cast<uint64_t>(stream.rate));

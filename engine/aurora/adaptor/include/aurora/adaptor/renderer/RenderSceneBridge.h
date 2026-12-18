@@ -106,6 +106,10 @@ namespace sky::aurora {
         }
         // Pending is explicit; successful results own all CPU data and exact versions.
         virtual SceneResourceResult ResolveMesh(const Uuid &mesh, const Uuid &material, RendererInfo info) = 0;
+        virtual SceneResourceResult ResolveInstancedMesh(const Uuid &mesh, const Uuid &material, RendererInfo info)
+        {
+            return ResolveMesh(mesh, material, info);
+        }
         virtual SceneMaterialResult ResolveMaterial(const Uuid &, RendererInfo, VertexSemanticMask, bool skeletal = false)
         {
             return RendererError{RendererErrorCode::UNSUPPORTED, "Scene source does not provide independent materials"};
@@ -150,6 +154,8 @@ namespace sky::aurora {
         std::optional<ViewDesc>      Camera(SceneId scene, ViewportId output, Extent2D extent) const;
         void                         OnEvent(const RendererEvent &event);
         const std::vector<RendererError> &GetIssues() const;
+        // Number of actors evaluated during the most recent Append (0 on steady-state incremental frames).
+        uint64_t LastAppendEvaluatedActorCount() const;
 
     private:
         struct Impl;

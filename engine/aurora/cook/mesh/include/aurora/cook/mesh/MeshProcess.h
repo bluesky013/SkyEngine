@@ -75,6 +75,13 @@ namespace sky::aurora::cook {
 
     // ---- cooked representation (single interleaved stream) ----
 
+    struct CookedMeshLod {
+        float                        distance   = 0.f;
+        uint32_t                     indexCount = 0;
+        std::vector<uint8_t>         indexData;
+        std::vector<MeshSubMeshData> subMeshes;
+    };
+
     struct CookedMesh {
         uint32_t vertexStride = 0;
         uint32_t vertexCount  = 0;
@@ -85,6 +92,7 @@ namespace sky::aurora::cook {
         std::vector<uint8_t>                 vertexData;
         std::vector<uint8_t>                 indexData;
         std::vector<MeshSubMeshData>         subMeshes;
+        std::vector<CookedMeshLod>           extraLods;
         AABB                                 bounds;
         SkinInputLayout                      skinInput;
         std::vector<MeshSkinSlotBounds>      slotBounds;

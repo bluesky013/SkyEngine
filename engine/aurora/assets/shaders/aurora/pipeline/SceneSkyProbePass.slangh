@@ -1,5 +1,5 @@
 // Generated from aurora/pipeline/SceneSkyProbePass.h; do not edit.
-// Inputs: 97f21440050c132e66496556389d3487b9d3beb697289f0b1d907959525fa9fc; exporter: ee42e0a2c193b06c9b0503fea4a45b1fe22818f0143090d748b907c5ae7d1a91
+// Inputs: 97f21440050c132e66496556389d3487b9d3beb697289f0b1d907959525fa9fc; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
 #pragma once
 
 #ifndef AURORA_DECLARATION_ATTRIBUTES

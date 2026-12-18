@@ -19,10 +19,12 @@ namespace sky::aurora {
         uint64_t revision = 0;
     };
     struct RenderVisibility {
-        uint64_t mask          = ~uint64_t{0};
-        uint64_t tags          = 1;
-        uint64_t temporalReset = 0;
-        uint64_t revision      = 0;
+        uint64_t mask            = ~uint64_t{0};
+        uint64_t tags            = 1;
+        uint64_t temporalReset   = 0;
+        float    minDrawDistance = 0.f;
+        float    maxDrawDistance = 0.f;
+        uint64_t revision        = 0;
     };
 
     // Archetype source components (attached only to entities carrying that capability).
@@ -36,6 +38,10 @@ namespace sky::aurora {
     };
     struct RenderSkinning {
         std::shared_ptr<const RenderSkinningData> data;
+        uint64_t                                  revision = 0;
+    };
+    struct RenderInstances {
+        std::shared_ptr<const RenderInstanceData> data;
         uint64_t                                  revision = 0;
     };
     struct RenderLight {
@@ -54,8 +60,11 @@ namespace sky::aurora {
             uint32_t                                   subMesh        = 0;
             bool                                       castShadow     = false;
             bool                                       receiveShadow  = false;
-            uint64_t                                   temporalReset  = 0;
+            uint64_t                                   temporalReset   = 0;
+            float                                      minDrawDistance = 0.f;
+            float                                      maxDrawDistance = 0.f;
             std::shared_ptr<const RenderSkinningData>  skinning;
+            std::shared_ptr<const RenderInstanceData>  instances;
             std::shared_ptr<const ResourceVersionData> selectedMesh;
             std::shared_ptr<const ResourceVersionData> selectedMaterial;
             std::optional<AABB>                        worldBounds;
@@ -98,10 +107,12 @@ namespace sky::aurora {
         std::vector<EntityId> orderedMeshes;
         std::vector<EntityId> orderedLights;
         std::vector<EntityId> orderedSkinned;
-        bool                  allDirty      = false;
-        bool                  meshDirty     = false;
-        bool                  lightDirty    = false;
-        bool                  skinningDirty = false;
+        std::vector<EntityId> orderedInstanced;
+        bool                  allDirty       = false;
+        bool                  meshDirty      = false;
+        bool                  lightDirty     = false;
+        bool                  skinningDirty  = false;
+        bool                  instancesDirty = false;
 
         const RenderEntitySlot *FindEntity(RenderEntityId entity) const;
         RenderEntityId          ExternalId(EntityId entity) const;
@@ -198,6 +209,7 @@ SKY_TYPE_TAG(sky::aurora::RenderTransform, "sky.aurora.renderer.RenderTransform"
 SKY_TYPE_TAG(sky::aurora::RenderVisibility, "sky.aurora.renderer.RenderVisibility")
 SKY_TYPE_TAG(sky::aurora::RenderMesh, "sky.aurora.renderer.RenderMesh")
 SKY_TYPE_TAG(sky::aurora::RenderSkinning, "sky.aurora.renderer.RenderSkinning")
+SKY_TYPE_TAG(sky::aurora::RenderInstances, "sky.aurora.renderer.RenderInstances")
 SKY_TYPE_TAG(sky::aurora::RenderLight, "sky.aurora.renderer.RenderLight")
 SKY_TYPE_TAG(sky::aurora::PreparedMesh, "sky.aurora.renderer.PreparedMesh")
 SKY_TYPE_TAG(sky::aurora::PreparedLight, "sky.aurora.renderer.PreparedLight")

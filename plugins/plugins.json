@@ -72,6 +72,12 @@
             "dir": "mcp",
             "cmake_var": "SKY_BUILD_MCP",
             "enabled": false
+        },
+        {
+            "name": "pcg-city",
+            "dir": "pcg/city",
+            "cmake_var": "SKY_BUILD_PCG_CITY",
+            "enabled": true
         }
     ]
 }

@@ -5,6 +5,7 @@
 #pragma once
 
 #include <aurora/renderer/RendererTypes.h>
+#include <cmath>
 #include <optional>
 
 namespace sky::aurora {
@@ -30,7 +31,19 @@ namespace sky::aurora {
         uint32_t      vctConeCount                              = 4;
         uint32_t      vctResolution                             = 64;
         uint32_t      vctForceFullUpdate                        = 0;
+        // When nonzero, snaps GI volume origin to voxel-aligned clipmap coordinates centered on the active camera.
+        uint32_t      followCamera                              = 0;
         bool          operator==(const SceneGiSettings &) const = default;
     };
+    inline Vector3 ComputeClipmapGiOrigin(const Vector3 &cameraPosition, const SceneGiSettings &settings)
+    {
+        const float spacing = settings.spacing > 1e-4f ? settings.spacing : 1.f;
+        const float halfX   = 0.5f * static_cast<float>(settings.countX > 0 ? settings.countX - 1 : 0) * spacing;
+        const float halfY   = 0.5f * static_cast<float>(settings.countY > 0 ? settings.countY - 1 : 0) * spacing;
+        const float halfZ   = 0.5f * static_cast<float>(settings.countZ > 0 ? settings.countZ - 1 : 0) * spacing;
+        return {std::floor((cameraPosition.x - halfX) / spacing) * spacing,
+                std::floor((cameraPosition.y - halfY) / spacing) * spacing,
+                std::floor((cameraPosition.z - halfZ) / spacing) * spacing};
+    }
     std::optional<RendererError> ValidateSceneGi(const SceneGiSettings &);
 } // namespace sky::aurora

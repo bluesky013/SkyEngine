@@ -6,7 +6,9 @@
 #include <navigation/NaviMeshFactory.h>
 #include <navigation/NaviMeshTypes.h>
 #include <navigation/NavigationSystem.h>
+#include <recast/RecastCrowd.h>
 #include <recast/RecastNaviMesh.h>
+#include <recast/RecastQueryFilter.h>
 #include <recast/RecastNaviMeshGenerator.h>
 #include <recast/RecastQueryFilter.h>
 
@@ -478,4 +480,49 @@ TEST_F(RecastNavigationTest, ConcurrentQueriesSurviveUnrelatedTileReplacement)
         EXPECT_TRUE(reader.get());
     }
     EXPECT_TRUE(writer.get());
+}
+
+TEST_F(RecastNavigationTest, UrbanAreaFiltersAndDetourCrowdSteerMultipleAgents)
+{
+    const auto generator = Build();
+    ASSERT_TRUE(generator->HasSucceeded()) << generator->GetError();
+
+    NaviQueryFilterPtr pedFilter = new RecastQueryFilter();
+    ConfigurePedestrianFilter(*pedFilter);
+    EXPECT_FLOAT_EQ(pedFilter->GetAreaCost(static_cast<AreaId>(NaviArea::SIDEWALK)), 1.0f);
+    EXPECT_GT(pedFilter->GetAreaCost(static_cast<AreaId>(NaviArea::ROAD)),
+              pedFilter->GetAreaCost(static_cast<AreaId>(NaviArea::SIDEWALK)));
+    EXPECT_NE(pedFilter->GetExcludeFlags() & NaviAreaFlags::WATER, 0u);
+
+    NaviQueryFilterPtr vehFilter = new RecastQueryFilter();
+    ConfigureVehicleFilter(*vehFilter);
+    EXPECT_NE(vehFilter->GetExcludeFlags() & NaviAreaFlags::SIDEWALK, 0u);
+    EXPECT_NE(vehFilter->GetIncludeFlags() & NaviAreaFlags::ROAD, 0u);
+
+    RecastCrowd crowd;
+    ASSERT_TRUE(crowd.Init(static_cast<const RecastNaviMesh &>(*mesh), NaviCrowdConfig{.maxAgents = 16, .maxAgentRadius = 0.6f}));
+    EXPECT_TRUE(crowd.IsValid());
+
+    NaviCrowdAgentDesc desc;
+    desc.radius   = 0.4f;
+    desc.maxSpeed = 4.0f;
+    const int32_t a0 = crowd.AddAgent({-10.f, 0.f, 0.f}, desc);
+    const int32_t a1 = crowd.AddAgent({10.f, 0.f, 0.5f}, desc);
+    ASSERT_GE(a0, 0);
+    ASSERT_GE(a1, 0);
+    EXPECT_EQ(crowd.GetActiveAgentCount(), 2u);
+    ASSERT_TRUE(crowd.SetAgentTarget(a0, {10.f, 0.f, 0.f}));
+    ASSERT_TRUE(crowd.SetAgentTarget(a1, {-10.f, 0.f, 0.5f}));
+
+    for (int step = 0; step < 60; ++step) {
+        crowd.Update(1.f / 30.f);
+    }
+    NaviCrowdAgentState s0, s1;
+    ASSERT_TRUE(crowd.GetAgentState(a0, s0));
+    ASSERT_TRUE(crowd.GetAgentState(a1, s1));
+    EXPECT_GT(s0.position.x, -8.f);
+    EXPECT_LT(s1.position.x, 8.f);
+
+    crowd.RemoveAgent(a0);
+    EXPECT_EQ(crowd.GetActiveAgentCount(), 1u);
 }

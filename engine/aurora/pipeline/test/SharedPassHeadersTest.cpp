@@ -1,9 +1,17 @@
 #include "BloomPass.h"
+#include "FacadeMaterialBlock.h"
 #include "GlobalBlock.h"
+#include "GpuCullPass.h"
+#include "GtaoPass.h"
+#include "HiZPass.h"
 #include "MaterialBlock.h"
 #include "OpaquePass.h"
+#include "PbrMaterialBlock.h"
 #include "SceneBatch.h"
 #include "SceneCopyPass.h"
+#include "SceneDecalPass.h"
+#include "SsrPass.h"
+#include "WaterMaterialBlock.h"
 #include "SceneEnvironmentPass.h"
 #include "SceneGiPass.h"
 #include "SceneLightingPass.h"
@@ -15,6 +23,7 @@
 #include "ShaderSourcesFixture.h"
 #include "ShadowPass.h"
 #include "SharedShaderFixture.h"
+#include "InstanceBatch.h"
 #include "SkinningBatch.h"
 #include "TextureToScreenPass.h"
 #include "ToneMapPass.h"
@@ -113,7 +122,7 @@ TEST_P(SharedPassHeaders, EveryDeclarationMatchesNativeCppLayoutAndResourceShape
          .expression = "gSourceTexture.Sample(gSourceSampler, uv) * gTextureToScreen.Misc"},
         {.header     = "SceneLightingPass.h",
          .schema     = shared::GetSceneLightingPassReflection(),
-         .expression = "gSceneLighting.positions[uint(uv.x) % 8] + gShadowImage.Sample(gShadowSampler, uv)"},
+         .expression = "gSceneLighting.positions[uint(uv.x) % 8] + gShadowImage.Sample(gShadowSampler, float3(uv, 0)) + gSceneLights[0] + gLightClusters[0]"},
         {.header = "SceneEnvironmentPass.h",
          .schema = shared::GetSceneEnvironmentPassReflection(),
          .expression =
@@ -122,6 +131,7 @@ TEST_P(SharedPassHeaders, EveryDeclarationMatchesNativeCppLayoutAndResourceShape
              "0, 0)) + gCloudOpticalDepth.Load(int3(0, 0, 0))"},
         {.header = "SceneSurfaceBatch.h", .schema = shared::GetSceneSurfaceBatchReflection(), .expression = "gSceneSurface.surface"},
         {.header = "SkinningBatch.h", .schema = shared::GetSkinningBatchReflection(), .expression = "gSkinningPalette[uint(uv.x) % 8]"},
+        {.header = "InstanceBatch.h", .schema = shared::GetInstanceBatchReflection(), .expression = "gInstanceTransforms[uint(uv.x) % 8]"},
         {.header     = "ShadowPass.h",
          .schema     = shared::GetShadowPassReflection(),
          .expression = "mul(gShadowPass.lightViewProjection, float4(uv, 0, 1))"},
@@ -146,6 +156,30 @@ TEST_P(SharedPassHeaders, EveryDeclarationMatchesNativeCppLayoutAndResourceShape
         {.header     = "SelectionOutlinePass.h",
          .schema     = shared::GetSelectionOutlinePassReflection(),
          .expression = "gSelectionOutline.visible + gSelectionOutline.occluded + gSelectionOutline.metrics + gSelectionImage.Load(int3(0, 0, 0))"},
+        {.header     = "SceneDecalPass.h",
+         .schema     = shared::GetSceneDecalPassReflection(),
+         .expression = "mul(gSceneDecal.inverseViewProjection, mul(gSceneDecal.worldToDecal, gSceneDecal.baseColor)) + gSceneDecal.surface + "
+                       "gSceneDecal.control * gDecalSceneDepth.Load(int3(0, 0, 0))"},
+        {.header     = "PbrMaterialBlock.h",
+         .schema     = shared::GetPbrMaterialBlockReflection(),
+         .expression = "gPbrMaterial.baseColorFactor + gPbrMaterial.surfaceFactors + gPbrMaterial.emissiveFactor + gPbrMaterial.uvAndDetail + "
+                       "gPbrMaterial.mapFlags + gBaseColorMap.Sample(gPbrSampler, uv) + gNormalMap.Sample(gPbrSampler, uv) + "
+                       "gOrmMap.Sample(gPbrSampler, uv) + gEmissiveMap.Sample(gPbrSampler, uv)"},
+        {.header     = "FacadeMaterialBlock.h",
+         .schema     = shared::GetFacadeMaterialBlockReflection(),
+         .expression = "gFacadeMaterial.glassTint + gFacadeMaterial.mullionColor + gFacadeMaterial.layout + gFacadeMaterial.interior + "
+                       "gFacadeMaterial.surface"},
+        {.header     = "WaterMaterialBlock.h",
+         .schema     = shared::GetWaterMaterialBlockReflection(),
+         .expression = "gWaterMaterial.shallowColor + gWaterMaterial.deepColor + gWaterMaterial.waveParams + gWaterMaterial.surfaceParams"},
+        {.header     = "GtaoPass.h",
+         .schema     = shared::GetGtaoPassReflection(),
+         .expression = "mul(gGtao.inverseProjection, gGtao.viewport) + gGtao.params + gGtao.sampling + gGtaoDepth.Load(int3(0, 0, 0)) + "
+                       "gGtaoColor.Load(int3(0, 0, 0)) + gGtaoAo.Load(int3(0, 0, 0))"},
+        {.header     = "SsrPass.h",
+         .schema     = shared::GetSsrPassReflection(),
+         .expression = "mul(gSsr.viewProjection, mul(gSsr.inverseViewProjection, gSsr.cameraPosition)) + gSsr.viewport + gSsr.tuning + "
+                       "gSsrColor.Sample(gSsrSampler, uv) + gSsrHiZ.Sample(gSsrSampler, uv)"},
     };
     ShaderFileSystem files;
     files.AddSearchPath(AURORA_SHADER_ASSET_DIR);
@@ -182,20 +216,24 @@ TEST_P(SharedPassHeaders, PackagedSourcesCompileWithoutFilesystemSearchPaths)
     for (const char *file :
          {"aurora/materials/Unlit.slang", "aurora/materials/Lit.slang", "aurora/materials/Shadow.slang", "aurora/materials/Motion.slang",
           "aurora/pipeline/ToneMap.slang", "aurora/pipeline/SceneCopy.slang", "aurora/pipeline/SelectionMask.slang",
-          "aurora/pipeline/SelectionOutline.slang"}) {
+          "aurora/pipeline/SelectionOutline.slang", "aurora/pipeline/Decal.slang"}) {
         const bool material = std::string_view(file).starts_with("aurora/materials/");
-        for (const bool skinned : {false, true}) {
-            if (!material && skinned)
+        for (const int mode : {0, 1, 2}) { // 0 = static, 1 = skinned, 2 = instanced
+            const bool skinned   = mode == 1;
+            const bool instanced = mode == 2;
+            if (!material && mode != 0)
                 continue;
             for (const bool vertex : {true, false}) {
                 SCOPED_TRACE(file);
                 SCOPED_TRACE(vertex);
-                SCOPED_TRACE(skinned);
+                SCOPED_TRACE(mode);
                 ShaderCompileDesc desc;
                 ASSERT_TRUE(files->ReadFile(file, desc.source));
                 ShaderVariant variant;
                 if (skinned)
                     variant.entries.push_back({Name("SKINNED"), 1});
+                if (instanced)
+                    variant.entries.push_back({Name("INSTANCED"), 1});
                 desc.sourcePath = file;
                 desc.entry      = vertex ? "VSMain" : "FSMain";
                 desc.stage      = vertex ? ShaderStageFlagBit::VS : ShaderStageFlagBit::FS;
@@ -212,6 +250,16 @@ TEST_P(SharedPassHeaders, PackagedSourcesCompileWithoutFilesystemSearchPaths)
                     const auto joint = lit ? 2u : 1u;
                     EXPECT_EQ(inputs[joint], (ShaderVertexInput{"JOINTS", 0, joint, ShaderScalarType::UINT, 4}));
                     EXPECT_EQ(inputs[joint + 1], (ShaderVertexInput{"WEIGHTS", 0, joint + 1, ShaderScalarType::FLOAT, 4}));
+                }
+                if (vertex && instanced) {
+                    const auto &inputs = result.reflection.vertexInputs;
+                    ASSERT_EQ(inputs.size(), 1u);
+                    EXPECT_EQ(inputs[0], (ShaderVertexInput{"POSITION", 0, 0, ShaderScalarType::FLOAT, 3}));
+                    const auto found = std::ranges::find_if(result.reflection.resources, [](const auto &res) {
+                        return res.set == shared::InstanceBatchBindings::gInstanceTransforms.set &&
+                               res.binding == shared::InstanceBatchBindings::gInstanceTransforms.binding;
+                    });
+                    EXPECT_NE(found, result.reflection.resources.end());
                 }
             }
         }

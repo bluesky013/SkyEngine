@@ -34,7 +34,7 @@ namespace sky::aurora {
     SkinStatus MeshAssetData::Validate() const
     {
         if (version != CURRENT_VERSION) {
-            return {SkinError::UnsupportedVersion, "Mesh v5 or older requires recook for independent Skin products"};
+            return {SkinError::UnsupportedVersion, "Mesh product requires recook for v7 multi-LOD format"};
         }
         if (!vertexCount || vertexCount > 16U * 1024U * 1024U || !vertexStride || vertexStride > 256 ||
             vertexSize != uint64_t(vertexCount) * vertexStride || vertexOffset > UINT64_MAX - vertexSize || !indexCount || indexCount % 3 ||
@@ -82,6 +82,31 @@ namespace sky::aurora {
         if (end != indexCount) {
             return {SkinError::InvalidData, "Mesh submeshes do not cover the index stream"};
         }
+        if (extraLods.size() > MAX_EXTRA_LODS) {
+            return {SkinError::InvalidData, "Mesh extra LOD count exceeds maximum"};
+        }
+        const uint64_t indexElemSize = indexType == uint32_t(IndexType::U16) ? 2 : 4;
+        float          prevDistance  = 0.f;
+        for (const auto &lod : extraLods) {
+            if (!std::isfinite(lod.distance) || lod.distance <= prevDistance || !lod.indexCount || lod.indexCount % 3 ||
+                lod.indexSize != uint64_t(lod.indexCount) * indexElemSize || lod.indexOffset > UINT64_MAX - lod.indexSize ||
+                lod.subMeshes.size() != subMeshes.size()) {
+                return {SkinError::InvalidData, "Mesh extra LOD header ranges or distances are invalid"};
+            }
+            prevDistance    = lod.distance;
+            uint64_t lodEnd = 0;
+            for (size_t s = 0; s < lod.subMeshes.size(); ++s) {
+                const auto &sub = lod.subMeshes[s];
+                if (sub.indexOffset != lodEnd || !sub.indexCount || sub.indexCount % 3 || sub.indexCount > lod.indexCount - lodEnd ||
+                    sub.materialIndex != subMeshes[s].materialIndex) {
+                    return {SkinError::InvalidData, "Mesh extra LOD submesh ranges are invalid"};
+                }
+                lodEnd += sub.indexCount;
+            }
+            if (lodEnd != lod.indexCount) {
+                return {SkinError::InvalidData, "Mesh extra LOD submeshes do not cover its index stream"};
+            }
+        }
         return {};
     }
     void MeshAssetData::Save(BinaryOutputArchive &ar) const
@@ -124,14 +149,27 @@ namespace sky::aurora {
         ar.SaveValue(bounds.center);
         ar.SaveValue(bounds.extent);
         ar.SaveValue(bounds.radius);
+        ar.SaveValue(uint32_t(extraLods.size()));
+        for (const auto &lod : extraLods) {
+            ar.SaveValue(lod.distance);
+            ar.SaveValue(lod.indexOffset);
+            ar.SaveValue(lod.indexSize);
+            ar.SaveValue(lod.indexCount);
+            ar.SaveValue(uint32_t(lod.subMeshes.size()));
+            for (const auto &sub : lod.subMeshes) {
+                ar.SaveValue(sub.indexOffset);
+                ar.SaveValue(sub.indexCount);
+                ar.SaveValue(sub.materialIndex);
+            }
+        }
     }
     void MeshAssetData::Load(BinaryInputArchive &ar)
     {
         clear();
-        validation = {SkinError::InvalidData, "truncated or invalid Mesh v6 header"};
+        validation = {SkinError::InvalidData, "truncated or invalid Mesh v7 header"};
         ar.LoadValue(version);
         if (!ar.IsValid() || version != CURRENT_VERSION) {
-            validation = {SkinError::UnsupportedVersion, "Mesh product requires recook: expected v6 with independent Skin assets"};
+            validation = {SkinError::UnsupportedVersion, "Mesh product requires recook: expected v7 multi-LOD format"};
             LOG_E("AuroraMeshAsset", "%s", validation.message.c_str());
             return;
         }
@@ -196,6 +234,28 @@ namespace sky::aurora {
         ar.LoadValue(bounds.center);
         ar.LoadValue(bounds.extent);
         ar.LoadValue(bounds.radius);
+        ar.LoadValue(count);
+        if (!ar.IsValid() || count > MAX_EXTRA_LODS) {
+            return;
+        }
+        extraLods.resize(count);
+        for (auto &lod : extraLods) {
+            ar.LoadValue(lod.distance);
+            ar.LoadValue(lod.indexOffset);
+            ar.LoadValue(lod.indexSize);
+            ar.LoadValue(lod.indexCount);
+            uint32_t subCount = 0;
+            ar.LoadValue(subCount);
+            if (!ar.IsValid() || subCount > 8192) {
+                return;
+            }
+            lod.subMeshes.resize(subCount);
+            for (auto &sub : lod.subMeshes) {
+                ar.LoadValue(sub.indexOffset);
+                ar.LoadValue(sub.indexCount);
+                ar.LoadValue(sub.materialIndex);
+            }
+        }
         if (ar.IsValid()) {
             validation = Validate();
         }
@@ -245,17 +305,28 @@ namespace sky {
                 }
             }
         }
-        for (uint32_t i = 0; i < data.indexCount; ++i) {
-            uint32_t index = 0;
-            if (data.indexType == uint32_t(IndexType::U16)) {
-                uint16_t value = 0;
-                std::memcpy(&value, bulk.data() + data.indexOffset + uint64_t(i) * sizeof(value), sizeof(value));
-                index = value;
-            } else {
-                std::memcpy(&index, bulk.data() + data.indexOffset + uint64_t(i) * sizeof(index), sizeof(index));
+        const auto validateIndices = [&](uint64_t offset, uint32_t count) -> ProductStatus {
+            for (uint32_t i = 0; i < count; ++i) {
+                uint32_t index = 0;
+                if (data.indexType == uint32_t(IndexType::U16)) {
+                    uint16_t value = 0;
+                    std::memcpy(&value, bulk.data() + offset + uint64_t(i) * sizeof(value), sizeof(value));
+                    index = value;
+                } else {
+                    std::memcpy(&index, bulk.data() + offset + uint64_t(i) * sizeof(index), sizeof(index));
+                }
+                if (index >= data.vertexCount) {
+                    return {ProductError::InvalidData, "Transient Mesh index exceeds the vertex count"};
+                }
             }
-            if (index >= data.vertexCount) {
-                return {ProductError::InvalidData, "Transient Mesh index exceeds the vertex count"};
+            return {};
+        };
+        if (const auto status = validateIndices(data.indexOffset, data.indexCount); !status) {
+            return status;
+        }
+        for (const auto &lod : data.extraLods) {
+            if (const auto status = validateIndices(lod.indexOffset, lod.indexCount); !status) {
+                return status;
             }
         }
         references = std::move(candidate);
@@ -271,10 +342,21 @@ namespace sky {
         if (data.HasSkinInputs()) {
             return {ProductError::Unsupported, "Transient Mesh currently supports static geometry only"};
         }
-        if (data.vertexOffset > bulkSize || data.vertexSize > bulkSize - data.vertexOffset || data.indexOffset > bulkSize ||
-            data.indexSize > bulkSize - data.indexOffset ||
-            (data.vertexOffset < data.indexOffset + data.indexSize && data.indexOffset < data.vertexOffset + data.vertexSize)) {
-            return {ProductError::InvalidData, "Transient Mesh vertex/index ranges exceed or overlap the owned bulk"};
+        std::vector<std::pair<uint64_t, uint64_t>> ranges{{data.vertexOffset, data.vertexSize}, {data.indexOffset, data.indexSize}};
+        for (const auto &lod : data.extraLods) {
+            ranges.emplace_back(lod.indexOffset, lod.indexSize);
+        }
+        for (size_t i = 0; i < ranges.size(); ++i) {
+            const auto [off, sz] = ranges[i];
+            if (off > bulkSize || sz > bulkSize - off) {
+                return {ProductError::InvalidData, "Transient Mesh vertex/index ranges exceed the owned bulk"};
+            }
+            for (size_t j = i + 1; j < ranges.size(); ++j) {
+                const auto [off2, sz2] = ranges[j];
+                if (off < off2 + sz2 && off2 < off + sz) {
+                    return {ProductError::InvalidData, "Transient Mesh vertex/index ranges overlap in the owned bulk"};
+                }
+            }
         }
         bool position = false;
         for (const auto &attribute : data.attributes) {
@@ -309,7 +391,7 @@ namespace sky {
     }
     ProductStatus AssetTraits<aurora::Mesh>::TransientBulkKey(const DataType &data, std::vector<uint8_t> &out)
     {
-        if (!data.vertexData.empty() || !data.indexData.empty())
+        if (!data.vertexData.empty() || !data.indexData.empty() || !data.extraLodIndexData.empty())
             return {ProductError::Unsupported, "Unpacked Mesh scratch cannot reuse bulk validation"};
         if (const auto status = data.Validate(); !status)
             return {ProductError::InvalidData, status.message};

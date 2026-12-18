@@ -1,5 +1,5 @@
 // Generated from weather/EnvironmentPass.h; do not edit.
-// Inputs: b26779ef387bb4a242211afb16d99a1eb2b7485be1fd167bcb81c69fdeffeee2; exporter: ee42e0a2c193b06c9b0503fea4a45b1fe22818f0143090d748b907c5ae7d1a91
+// Inputs: b26779ef387bb4a242211afb16d99a1eb2b7485be1fd167bcb81c69fdeffeee2; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
 #pragma once
 
 #ifndef AURORA_DECLARATION_ATTRIBUTES

@@ -133,6 +133,9 @@ namespace sky::vegetation {
                 const float worldZ = bounds.min.z + (static_cast<float>(iz) + jz) / static_cast<float>(pointsPerAxis) * cellSize;
 
                 Vector3 pos(worldX, 0.f, worldZ);
+                if (config.exclusion.IsExcluded(pos)) {
+                    continue;
+                }
                 VegetationSurfaceSample sample;
                 if (!provider.SampleSurface(pos, sample) || !sample.valid) {
                     continue;

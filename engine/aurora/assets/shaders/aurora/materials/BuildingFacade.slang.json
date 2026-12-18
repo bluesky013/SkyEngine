@@ -1,0 +1,1 @@
+{"entries":["VSMain","FSMain"],"sources":[{"name":"feature","width":1}],"variants":[{"key":"INSTANCED","source":"feature","width":1,"default":0}],"vertex":[{"name":"INSTANCED","semantics":["INSTANCE"]}]}

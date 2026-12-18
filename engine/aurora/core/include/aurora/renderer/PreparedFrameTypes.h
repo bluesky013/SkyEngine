@@ -20,6 +20,7 @@ namespace sky::aurora {
         std::optional<AABB>   worldBounds;
         bool                  receiveShadow = true;
         uint32_t              skinning      = UINT32_MAX;
+        uint32_t              instances     = UINT32_MAX;
         uint64_t              temporalReset = 0;
     };
 
@@ -37,6 +38,7 @@ namespace sky::aurora {
         std::vector<PreparedPointLight>                                               lights;
         std::vector<PreparedDrawPacket>                                               shadowCasters;
         std::shared_ptr<const std::vector<std::shared_ptr<const RenderSkinningData>>> skinning;
+        std::shared_ptr<const std::vector<std::shared_ptr<const RenderInstanceData>>> instances;
         std::vector<PreparedDrawPacket>                                               sceneGeometry;
         std::vector<PreparedPointLight>                                               sceneLights;
     };
@@ -51,7 +53,9 @@ namespace sky::aurora {
         bool                                      receiveShadow = true;
         RenderEntityRef                           entity;
         std::shared_ptr<const RenderSkinningData> skinning;
+        std::shared_ptr<const RenderInstanceData> instances;
         uint32_t                                  subMesh = 0;
+        std::optional<AABB>                       worldBounds;
     };
 
     struct PreparedFrame {

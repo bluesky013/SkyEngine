@@ -18,6 +18,8 @@ namespace sky::aurora {
                                               RemoveRenderMesh,
                                               SetRenderSkinning,
                                               RemoveRenderSkinning,
+                                              SetRenderInstances,
+                                              RemoveRenderInstances,
                                               SetRenderLight,
                                               RemoveRenderLight,
                                               DestroyRenderEntity>;
@@ -35,8 +37,12 @@ namespace sky::aurora {
             return IsValidCreateRenderEntity(cmd);
         } else if constexpr (std::is_same_v<T, SetRenderTransform>) {
             return IsValidRenderTransform(cmd.world);
+        } else if constexpr (std::is_same_v<T, SetRenderVisibility>) {
+            return IsValidRenderVisibility(cmd.visibility);
         } else if constexpr (std::is_same_v<T, SetRenderSkinning>) {
             return cmd.skinning != nullptr && IsValidRenderSkinning(*cmd.skinning);
+        } else if constexpr (std::is_same_v<T, SetRenderInstances>) {
+            return cmd.instances != nullptr && IsValidRenderInstances(*cmd.instances);
         } else if constexpr (std::is_same_v<T, SetRenderLight>) {
             return IsValidRenderLight(cmd.light);
         }

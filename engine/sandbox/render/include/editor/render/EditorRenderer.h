@@ -136,6 +136,9 @@ namespace sky::editor {
         {
             fallbackCamera = std::move(camera);
         }
+        // Returns the active viewport/PIE camera world position for spatial streaming queries.
+        std::optional<Vector3> GetActiveCameraPosition() const;
+        uint64_t               LastSceneBridgeEvaluatedActors() const;
 
         std::shared_ptr<IViewportPicker> GetViewportPicker() const
         {

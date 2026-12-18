@@ -71,7 +71,8 @@ namespace sky::aurora {
         constexpr bool IsEntityCommand = std::is_same_v<T, CreateRenderEntity> || std::is_same_v<T, SetRenderTransform> ||
                                          std::is_same_v<T, SetRenderVisibility> || std::is_same_v<T, SetRenderMesh> ||
                                          std::is_same_v<T, RemoveRenderMesh> || std::is_same_v<T, SetRenderSkinning> ||
-                                         std::is_same_v<T, RemoveRenderSkinning> || std::is_same_v<T, SetRenderLight> ||
+                                         std::is_same_v<T, RemoveRenderSkinning> || std::is_same_v<T, SetRenderInstances> ||
+                                         std::is_same_v<T, RemoveRenderInstances> || std::is_same_v<T, SetRenderLight> ||
                                          std::is_same_v<T, RemoveRenderLight> || std::is_same_v<T, DestroyRenderEntity>;
 
         template <typename T>
@@ -298,6 +299,10 @@ namespace sky::aurora {
             sortPool.template operator()<RenderSkinning>(orderedSkinned);
             skinningDirty = false;
         }
+        if (instancesDirty) {
+            sortPool.template operator()<RenderInstances>(orderedInstanced);
+            instancesDirty = false;
+        }
     }
 
     struct CpuSceneStore::Storage {
@@ -326,6 +331,7 @@ namespace sky::aurora {
                         scene->registry.Pool<RenderVisibility>();
                         scene->registry.Pool<RenderMesh>();
                         scene->registry.Pool<RenderSkinning>();
+                        scene->registry.Pool<RenderInstances>();
                         scene->registry.Pool<RenderLight>();
                         scene->registry.Pool<PreparedMesh>();
                         scene->registry.Pool<PreparedLight>();
@@ -342,11 +348,13 @@ namespace sky::aurora {
                             const bool ok =
                                 scene.registry.Add<RenderTransform>(entity, {cmd.world, 0}) != nullptr &&
                                 scene.registry.Add<RenderVisibility>(
-                                    entity, {cmd.visibility.mask, cmd.visibility.tags, cmd.visibility.temporalReset, 0}) != nullptr &&
+                                    entity, {cmd.visibility.mask, cmd.visibility.tags, cmd.visibility.temporalReset,
+                                             cmd.visibility.minDrawDistance, cmd.visibility.maxDrawDistance, 0}) != nullptr &&
                                 (!cmd.mesh || (scene.registry.Add<RenderMesh>(entity, {cmd.mesh->mesh, cmd.mesh->material, cmd.mesh->subMesh,
                                                                                        cmd.mesh->castShadow, cmd.mesh->receiveShadow, 0}) != nullptr &&
                                                scene.registry.Add<PreparedMesh>(entity, {}) != nullptr)) &&
                                 (!cmd.skinning || scene.registry.Add<RenderSkinning>(entity, {cmd.skinning, 0}) != nullptr) &&
+                                (!cmd.instances || scene.registry.Add<RenderInstances>(entity, {cmd.instances, 0}) != nullptr) &&
                                 (!cmd.light || (scene.registry.Add<RenderLight>(entity, {*cmd.light, 0}) != nullptr &&
                                                 scene.registry.Add<PreparedLight>(entity, {}) != nullptr));
                             if (!ok) {
@@ -366,6 +374,8 @@ namespace sky::aurora {
                                 scene.meshDirty = true;
                             if (cmd.skinning)
                                 scene.skinningDirty = true;
+                            if (cmd.instances)
+                                scene.instancesDirty = true;
                             if (cmd.light)
                                 scene.lightDirty = true;
                         } else {
@@ -377,6 +387,8 @@ namespace sky::aurora {
                                     scene.lightDirty = true;
                                 if (scene.registry.Pool<RenderSkinning>().Contains(slot.entity))
                                     scene.skinningDirty = true;
+                                if (scene.registry.Pool<RenderInstances>().Contains(slot.entity))
+                                    scene.instancesDirty = true;
                                 scene.allDirty = true;
                                 const uint32_t ecsIndex = GetEntityIndex(slot.entity);
                                 if (ecsIndex < scene.entityToExternal.size())
@@ -391,11 +403,13 @@ namespace sky::aurora {
                                 slot.revision       = cmd.revision;
                                 InvalidateDerived(scene, slot.entity, true, true);
                             } else if constexpr (std::is_same_v<T, SetRenderVisibility>) {
-                                auto *visibility          = scene.registry.Get<RenderVisibility>(slot.entity);
-                                visibility->mask          = cmd.visibility.mask;
-                                visibility->tags          = cmd.visibility.tags;
-                                visibility->temporalReset = cmd.visibility.temporalReset;
-                                visibility->revision      = cmd.revision;
+                                auto *visibility            = scene.registry.Get<RenderVisibility>(slot.entity);
+                                visibility->mask            = cmd.visibility.mask;
+                                visibility->tags            = cmd.visibility.tags;
+                                visibility->temporalReset   = cmd.visibility.temporalReset;
+                                visibility->minDrawDistance = cmd.visibility.minDrawDistance;
+                                visibility->maxDrawDistance = cmd.visibility.maxDrawDistance;
+                                visibility->revision        = cmd.revision;
                                 slot.revision             = cmd.revision;
                                 InvalidateDerived(scene, slot.entity, true, true);
                             } else if constexpr (std::is_same_v<T, SetRenderMesh>) {
@@ -420,6 +434,10 @@ namespace sky::aurora {
                                     scene.registry.Remove<RenderSkinning>(slot.entity);
                                     scene.skinningDirty = true;
                                 }
+                                if (scene.registry.Pool<RenderInstances>().Contains(slot.entity)) {
+                                    scene.registry.Remove<RenderInstances>(slot.entity);
+                                    scene.instancesDirty = true;
+                                }
                                 slot.revision = cmd.revision;
                             } else if constexpr (std::is_same_v<T, SetRenderSkinning>) {
                                 const bool existed = scene.registry.Pool<RenderSkinning>().Contains(slot.entity);
@@ -433,6 +451,21 @@ namespace sky::aurora {
                                 if (scene.registry.Pool<RenderSkinning>().Contains(slot.entity)) {
                                     scene.registry.Remove<RenderSkinning>(slot.entity);
                                     scene.skinningDirty = true;
+                                }
+                                slot.revision = cmd.revision;
+                                InvalidateDerived(scene, slot.entity, true, false);
+                            } else if constexpr (std::is_same_v<T, SetRenderInstances>) {
+                                const bool existed = scene.registry.Pool<RenderInstances>().Contains(slot.entity);
+                                if (!scene.registry.Add<RenderInstances>(slot.entity, {cmd.instances, cmd.revision}))
+                                    return false;
+                                if (!existed)
+                                    scene.instancesDirty = true;
+                                slot.revision = cmd.revision;
+                                InvalidateDerived(scene, slot.entity, true, false);
+                            } else if constexpr (std::is_same_v<T, RemoveRenderInstances>) {
+                                if (scene.registry.Pool<RenderInstances>().Contains(slot.entity)) {
+                                    scene.registry.Remove<RenderInstances>(slot.entity);
+                                    scene.instancesDirty = true;
                                 }
                                 slot.revision = cmd.revision;
                                 InvalidateDerived(scene, slot.entity, true, false);
@@ -666,6 +699,7 @@ namespace sky::aurora {
         frame->sequence  = storage->lastAppliedSequence;
         frame->selection = SelectPrepareInputs();
         auto skinning    = std::make_shared<std::vector<std::shared_ptr<const RenderSkinningData>>>();
+        auto instances   = std::make_shared<std::vector<std::shared_ptr<const RenderInstanceData>>>();
         for (const auto &[index, scene] : storage->scenes) {
             scene->RebuildOrderedCaches();
             frame->scenes.push_back(scene.get());
@@ -676,8 +710,16 @@ namespace sky::aurora {
                     }
                 }
             }
+            if (const auto *instPool = scene->registry.TryPool<RenderInstances>()) {
+                for (const auto &entry : instPool->DataArray()) {
+                    if (entry.data && std::find(instances->begin(), instances->end(), entry.data) == instances->end()) {
+                        instances->push_back(entry.data);
+                    }
+                }
+            }
         }
-        frame->skinning = std::move(skinning);
+        frame->skinning  = std::move(skinning);
+        frame->instances = std::move(instances);
         for (auto id : frame->selection.views) {
             const auto &view     = *FindView(id);
             const auto &output   = *FindViewport(view.desc.output);

@@ -214,8 +214,9 @@ namespace sky::scene {
         };
 
         struct PrimDraft {
-            bool                                                        defined = false;
+            bool                                                        defined       = false;
             bool                                                        fromReference = false;
+            bool                                                        fromPayload   = false;
             std::string                                                 definingLayerPath;
             std::string                                                 typeName;
             std::optional<Uuid>                                         uuid;
@@ -224,6 +225,10 @@ namespace sky::scene {
             std::vector<std::pair<SceneReferenceListOp, std::string>>   referenceListOps;
             std::vector<SceneReference>                                 references;
             std::vector<std::string>                                    referenceOwnerLayers;
+            std::vector<std::pair<SceneReferenceListOp, std::string>>   payloadListOps;
+            std::vector<SceneReference>                                 payloads;
+            std::vector<std::string>                                    payloadOwnerLayers;
+            std::optional<SceneCellMetadata>                            streamingCell;
             std::optional<Vector3>                                      translate;
             std::optional<Quaternion>                                   orient;
             std::optional<Vector3>                                      scale;
@@ -271,6 +276,12 @@ namespace sky::scene {
             if (!spec.references.Empty()) {
                 draft.referenceListOps.emplace_back(spec.references, layerPath);
             }
+            if (!spec.payloads.Empty()) {
+                draft.payloadListOps.emplace_back(spec.payloads, layerPath);
+            }
+            if (!draft.streamingCell.has_value() && spec.streamingCell.has_value()) {
+                draft.streamingCell = spec.streamingCell;
+            }
             if (!draft.translate.has_value() && spec.transform.translate.has_value()) {
                 draft.translate        = spec.transform.translate;
                 draft.translateLayer   = layerPath;
@@ -310,15 +321,19 @@ namespace sky::scene {
             }
         }
 
-        void MergeComposedPrimWeaker(PrimDraft &dst, const ComposedPrim &src, bool isFromReference)
+        void MergeComposedPrimWeaker(PrimDraft &dst, const ComposedPrim &src, bool isFromReference, bool isFromPayload = false)
         {
             if (!dst.defined) {
                 dst.defined           = true;
                 dst.definingLayerPath = src.definingLayerPath;
                 dst.fromReference     = isFromReference;
+                dst.fromPayload       = isFromPayload;
             }
             if (dst.typeName.empty() && !src.typeName.empty()) {
                 dst.typeName = src.typeName;
+            }
+            if (!dst.streamingCell.has_value() && src.streamingCell.has_value()) {
+                dst.streamingCell = src.streamingCell;
             }
             if (!dst.displayName.has_value() && !src.name.empty() && src.name != PrimLeafName(src.path)) {
                 dst.displayName = src.name;
@@ -358,6 +373,8 @@ namespace sky::scene {
 
         std::string                                        rootLayerPath;
         std::string                                        editLayerPath;
+        SceneLoadPolicy                                    loadPolicy = SceneLoadPolicy::LOAD_ALL;
+        std::map<std::string, bool>                        payloadLoadRules;
         SceneLayerData                                     sessionLayer;
         std::unordered_set<std::string>                    sessionMutedLayers;
         std::map<std::string, LayerRecord>                 localLayers;
@@ -383,11 +400,25 @@ namespace sky::scene {
             return NormalizePathKey((baseDir / parsed).string());
         }
 
-        void ResolveDraftReferences(PrimDraft &draft) const
+        bool IsPrimPayloadLoaded(const std::string &primPath) const
         {
-            draft.references.clear();
-            draft.referenceOwnerLayers.clear();
-            if (draft.referenceListOps.empty()) {
+            std::string cur = primPath;
+            while (!cur.empty()) {
+                if (const auto it = payloadLoadRules.find(cur); it != payloadLoadRules.end()) {
+                    return it->second;
+                }
+                cur = ParentPrimPath(cur);
+            }
+            return loadPolicy == SceneLoadPolicy::LOAD_ALL;
+        }
+
+        void ResolveListOps(const std::vector<std::pair<SceneReferenceListOp, std::string>> &listOps,
+                            std::vector<SceneReference>                                     &outRefs,
+                            std::vector<std::string>                                        &outOwnerLayers) const
+        {
+            outRefs.clear();
+            outOwnerLayers.clear();
+            if (listOps.empty()) {
                 return;
             }
             struct RefEntry {
@@ -400,7 +431,7 @@ namespace sky::scene {
             };
             std::vector<RefEntry> composed;
             // Apply ListOps weakest -> strongest per OpenUSD SdfListOp semantics.
-            for (auto it = draft.referenceListOps.rbegin(); it != draft.referenceListOps.rend(); ++it) {
+            for (auto it = listOps.rbegin(); it != listOps.rend(); ++it) {
                 const auto &[op, owner] = *it;
                 if (op.explicitMode) {
                     composed.clear();
@@ -437,12 +468,18 @@ namespace sky::scene {
                     }
                 }
             }
-            draft.references.reserve(composed.size());
-            draft.referenceOwnerLayers.reserve(composed.size());
+            outRefs.reserve(composed.size());
+            outOwnerLayers.reserve(composed.size());
             for (auto &e : composed) {
-                draft.references.push_back(std::move(e.ref));
-                draft.referenceOwnerLayers.push_back(std::move(e.ownerLayer));
+                outRefs.push_back(std::move(e.ref));
+                outOwnerLayers.push_back(std::move(e.ownerLayer));
             }
+        }
+
+        void ResolveDraftReferences(PrimDraft &draft) const
+        {
+            ResolveListOps(draft.referenceListOps, draft.references, draft.referenceOwnerLayers);
+            ResolveListOps(draft.payloadListOps, draft.payloads, draft.payloadOwnerLayers);
         }
 
         LayerRecord *FindLocalLayer(const std::string &pathOrRel)
@@ -627,24 +664,30 @@ namespace sky::scene {
                 }
             }
 
-            // Evaluate reference ListOps and expand LIVRPS References (Prefabs) in deterministic path order.
+            // Evaluate reference and payload ListOps, then expand LIVRPS References (R) followed by loaded Payloads (P).
             std::vector<std::string> pathsWithRefs;
+            std::vector<std::string> pathsWithPayloads;
             for (auto &[primPath, draft] : drafts) {
                 ResolveDraftReferences(draft);
                 if (!draft.references.empty()) {
                     pathsWithRefs.push_back(primPath);
                 }
+                if (!draft.payloads.empty()) {
+                    pathsWithPayloads.push_back(primPath);
+                }
             }
-            for (const auto &refPrimPath : pathsWithRefs) {
-                const auto refs   = drafts[refPrimPath].references;
-                const auto owners = drafts[refPrimPath].referenceOwnerLayers;
-                for (size_t i = 0; i < refs.size(); ++i) {
-                    const auto       &ref        = refs[i];
+
+            const auto expandArcs = [&](const std::string                 &arcPrimPath,
+                                        const std::vector<SceneReference> &arcs,
+                                        const std::vector<std::string>    &owners,
+                                        bool                               isPayloadArc) -> SceneStatus {
+                for (size_t i = 0; i < arcs.size(); ++i) {
+                    const auto       &ref        = arcs[i];
                     const std::string ownerLayer = i < owners.size() ? owners[i] : rootPath;
                     const std::string refAbs     = ResolveRelative(ownerLayer, ref.asset);
                     if (refAbs.empty()) {
-                        activeRefChain.erase(rootPath);
-                        return {SceneError::NOT_FOUND, ref.asset, "Referenced Prefab path could not be resolved"};
+                        return {SceneError::NOT_FOUND, ref.asset,
+                                isPayloadArc ? "Payload asset path could not be resolved" : "Referenced Prefab path could not be resolved"};
                     }
                     std::vector<std::string>                       refStack;
                     std::map<std::string, PrimDraft>               refDrafts;
@@ -653,18 +696,16 @@ namespace sky::scene {
                     if (const auto status =
                             ComposeStageFile(refAbs, false, refDepth + 1, activeRefChain, composeCache, refStack, refDrafts, refPrims, refConfigs);
                         !status) {
-                        activeRefChain.erase(rootPath);
                         return status;
                     }
                     const auto       *refRootLayer = LookupLoadedLayer(refAbs);
                     const std::string targetRoot =
                         !ref.primPath.empty() ? ref.primPath : (refRootLayer && !refRootLayer->defaultPrim.empty() ? refRootLayer->defaultPrim : WORLD_ROOT_PATH);
 
-                    // Target prim itself maps onto refPrimPath; its descendants remap under refPrimPath.
                     if (const auto rootIt = refPrims.find(targetRoot); rootIt != refPrims.end()) {
-                        MergeComposedPrimWeaker(drafts[refPrimPath], rootIt->second, true);
+                        MergeComposedPrimWeaker(drafts[arcPrimPath], rootIt->second, !isPayloadArc, isPayloadArc);
                     } else if (const auto draftIt = refDrafts.find(targetRoot); draftIt != refDrafts.end() && draftIt->second.defined) {
-                        drafts[refPrimPath].defined = true;
+                        drafts[arcPrimPath].defined = true;
                     }
 
                     bool matchedAny = refPrims.contains(targetRoot) || refDrafts.contains(targetRoot);
@@ -674,13 +715,34 @@ namespace sky::scene {
                         }
                         matchedAny = true;
                         const std::string suffix     = childPath.substr(targetRoot.size());
-                        const std::string mappedPath = refPrimPath + suffix;
-                        MergeComposedPrimWeaker(drafts[mappedPath], childPrim, true);
+                        const std::string mappedPath = arcPrimPath + suffix;
+                        MergeComposedPrimWeaker(drafts[mappedPath], childPrim, !isPayloadArc, isPayloadArc);
                     }
                     if (!matchedAny) {
-                        activeRefChain.erase(rootPath);
-                        return {SceneError::NOT_FOUND, ref.asset + ":" + targetRoot, "Referenced target prim does not exist in Prefab"};
+                        return {SceneError::NOT_FOUND, ref.asset + ":" + targetRoot,
+                                isPayloadArc ? "Payload target prim does not exist" : "Referenced target prim does not exist in Prefab"};
                     }
+                }
+                return {};
+            };
+
+            for (const auto &refPrimPath : pathsWithRefs) {
+                const auto refs   = drafts[refPrimPath].references;
+                const auto owners = drafts[refPrimPath].referenceOwnerLayers;
+                if (const auto status = expandArcs(refPrimPath, refs, owners, false); !status) {
+                    activeRefChain.erase(rootPath);
+                    return status;
+                }
+            }
+            for (const auto &payloadPrimPath : pathsWithPayloads) {
+                if (isLocal && !IsPrimPayloadLoaded(payloadPrimPath)) {
+                    continue;
+                }
+                const auto payloads = drafts[payloadPrimPath].payloads;
+                const auto owners   = drafts[payloadPrimPath].payloadOwnerLayers;
+                if (const auto status = expandArcs(payloadPrimPath, payloads, owners, true); !status) {
+                    activeRefChain.erase(rootPath);
+                    return status;
                 }
             }
 
@@ -718,8 +780,13 @@ namespace sky::scene {
                 prim.uuid              = (draft.uuid.has_value() && *draft.uuid) ? *draft.uuid : DeriveDeterministicPrimUuid(primPath);
                 prim.active            = true;
                 prim.fromReference     = draft.fromReference;
+                prim.fromPayload       = draft.fromPayload;
+                prim.hasPayloads       = !draft.payloads.empty();
+                prim.payloadLoaded     = !draft.payloads.empty() && (!isLocal || IsPrimPayloadLoaded(primPath));
                 prim.definingLayerPath = draft.definingLayerPath;
                 prim.references        = draft.references;
+                prim.payloads          = draft.payloads;
+                prim.streamingCell     = draft.streamingCell;
 
                 prim.transform.hasTranslate = draft.translate.has_value();
                 prim.transform.hasOrient    = draft.orient.has_value();
@@ -919,6 +986,9 @@ namespace sky::scene {
             }
             const auto *layer = LookupLoadedLayer(layerPath);
             if (!layer) {
+                if (layerPath != rootLayerPath) {
+                    outPaths.push_back(layerPath);
+                }
                 return;
             }
             if (layerPath != rootLayerPath) {
@@ -943,6 +1013,9 @@ namespace sky::scene {
                 visitList(spec.references.explicitItems);
                 visitList(spec.references.prependItems);
                 visitList(spec.references.appendItems);
+                visitList(spec.payloads.explicitItems);
+                visitList(spec.payloads.prependItems);
+                visitList(spec.payloads.appendItems);
             }
         }
     };
@@ -1040,10 +1113,13 @@ namespace sky::scene {
         return {};
     }
 
-    SceneStatus SceneStage::Open(const std::string &filePath, std::unique_ptr<SceneStage> &out)
+    SceneStatus SceneStage::Open(const std::string &filePath, std::unique_ptr<SceneStage> &out, SceneLoadPolicy loadPolicy)
     {
         if (filePath.empty()) {
             return {SceneError::INVALID_INPUT, {}, "Scene file path is empty"};
+        }
+        if (static_cast<uint32_t>(loadPolicy) >= static_cast<uint32_t>(SceneLoadPolicy::END)) {
+            return {SceneError::INVALID_INPUT, filePath, "Invalid scene load policy"};
         }
         std::error_code ec;
         if (!fs::is_regular_file(filePath, ec) || ec) {
@@ -1052,17 +1128,29 @@ namespace sky::scene {
         const std::string rootNorm = NormalizePathKey(filePath);
         auto              state    = std::make_unique<Impl>();
         state->rootLayerPath       = rootNorm;
+        state->loadPolicy          = loadPolicy;
         const SceneLayerData *loaded = nullptr;
         if (const auto s = state->EnsureLayerLoaded(rootNorm, true, loaded); !s) {
             return s;
         }
+        // Pre-select default edit layer before the initial compose so Open composes once instead of twice.
+        if (loaded && loaded->role == LayerRole::ASSEMBLY && !loaded->subLayers.empty() && loaded->prims.empty()) {
+            const std::string firstSub = state->ResolveRelative(rootNorm, loaded->subLayers.front());
+            if (!firstSub.empty()) {
+                const SceneLayerData *subLoaded = nullptr;
+                (void)state->EnsureLayerLoaded(firstSub, true, subLoaded);
+            }
+        }
+        state->editLayerPath = state->SelectDefaultEditLayer();
         if (const auto s = state->Recompose(true, false); !s) {
             return s;
         }
-        state->editLayerPath = state->SelectDefaultEditLayer();
-        // Re-evaluate edit-layer authorship flags now that default editLayerPath is selected.
-        if (const auto s = state->Recompose(true, false); !s) {
-            return s;
+        const std::string resolvedEdit = state->SelectDefaultEditLayer();
+        if (resolvedEdit != state->editLayerPath) {
+            state->editLayerPath = resolvedEdit;
+            if (const auto s = state->Recompose(true, false); !s) {
+                return s;
+            }
         }
         out = std::unique_ptr<SceneStage>(new SceneStage(std::move(state)));
         return {};
@@ -1430,6 +1518,19 @@ namespace sky::scene {
         return result;
     }
 
+    std::vector<SceneStage::ComposedPrimSummary> SceneStage::CollectPrimSummaries() const
+    {
+        std::vector<ComposedPrimSummary> result;
+        result.reserve(impl->composedPrims.size());
+        for (const auto &[path, prim] : impl->composedPrims) {
+            if (path == WORLD_ROOT_PATH) {
+                continue;
+            }
+            result.push_back({prim.path, prim.name, prim.uuid});
+        }
+        return result;
+    }
+
     SceneStatus SceneStage::ReadPrim(const std::string &primPath, ComposedPrim &out) const
     {
         const auto it = impl->composedPrims.find(primPath);
@@ -1452,7 +1553,7 @@ namespace sky::scene {
     bool SceneStage::HasPrimInWeakerOrReferencedLayers(const std::string &primPath) const
     {
         const auto it = impl->composedDrafts.find(primPath);
-        if (it != impl->composedDrafts.end() && it->second.fromReference) {
+        if (it != impl->composedDrafts.end() && (it->second.fromReference || it->second.fromPayload)) {
             return true;
         }
         const auto *edit = impl->EditLayer();
@@ -2099,6 +2200,235 @@ namespace sky::scene {
             return impl->Recompose(true, true);
         }
         return {};
+    }
+
+    SceneStatus SceneStage::AddPayload(const std::string &primPath, const std::string &relativePayloadPath, const std::string &targetPrimPath)
+    {
+        if (!IsValidPrimPath(primPath) || relativePayloadPath.empty()) {
+            return {SceneError::INVALID_INPUT, primPath, "Invalid prim path or Payload path"};
+        }
+        if (!targetPrimPath.empty() && !IsValidPrimPath(targetPrimPath)) {
+            return {SceneError::INVALID_INPUT, targetPrimPath, "Invalid target prim path"};
+        }
+        auto *edit = impl->EditLayer();
+        if (!edit) {
+            return {SceneError::NOT_FOUND, {}, "Active edit layer is unavailable"};
+        }
+        const SceneLayerData backup = edit->data;
+        auto                &spec   = edit->data.prims[primPath];
+        SceneReference       ref{relativePayloadPath, targetPrimPath};
+        std::erase_if(spec.payloads.deleteItems, [&](const SceneReference &d) {
+            return d.asset == ref.asset && (d.primPath.empty() || d.primPath == ref.primPath);
+        });
+        auto &targetList = spec.payloads.explicitMode ? spec.payloads.explicitItems : spec.payloads.prependItems;
+        if (std::find(targetList.begin(), targetList.end(), ref) == targetList.end()) {
+            targetList.insert(targetList.begin(), std::move(ref));
+        }
+        if (const auto status = impl->Recompose(false, true); !status) {
+            edit->data = backup;
+            impl->Recompose(false, false);
+            return status;
+        }
+        edit->dirty = true;
+        return {};
+    }
+
+    SceneStatus SceneStage::RemovePayload(const std::string &primPath, const std::string &relativePayloadPath, const std::string &targetPrimPath)
+    {
+        auto *edit = impl->EditLayer();
+        if (!edit) {
+            return {SceneError::NOT_FOUND, {}, "Active edit layer is unavailable"};
+        }
+        const auto matchRef = [&](const SceneReference &r) {
+            return r.asset == relativePayloadPath && (targetPrimPath.empty() || r.primPath == targetPrimPath);
+        };
+        size_t removedLocal = 0;
+        if (const auto it = edit->data.prims.find(primPath); it != edit->data.prims.end()) {
+            removedLocal += std::erase_if(it->second.payloads.prependItems, matchRef);
+            removedLocal += std::erase_if(it->second.payloads.appendItems, matchRef);
+            removedLocal += std::erase_if(it->second.payloads.explicitItems, matchRef);
+        }
+        const auto composedIt = impl->composedPrims.find(primPath);
+        const bool existsComposed =
+            composedIt != impl->composedPrims.end() &&
+            std::any_of(composedIt->second.payloads.begin(), composedIt->second.payloads.end(), matchRef);
+        if (removedLocal == 0 && !existsComposed) {
+            return {SceneError::NOT_FOUND, relativePayloadPath, "Payload not found on prim"};
+        }
+        if (existsComposed && removedLocal == 0) {
+            auto          &spec = edit->data.prims[primPath];
+            SceneReference delRef{relativePayloadPath, targetPrimPath};
+            if (std::find(spec.payloads.deleteItems.begin(), spec.payloads.deleteItems.end(), delRef) == spec.payloads.deleteItems.end()) {
+                spec.payloads.deleteItems.push_back(std::move(delRef));
+            }
+        }
+        PrunePrimSpec(edit->data, primPath);
+        edit->dirty = true;
+        return impl->Recompose(false, true);
+    }
+
+    SceneStatus SceneStage::LoadPayload(const std::string &primPath, bool recursive)
+    {
+        if (!IsValidPrimPath(primPath)) {
+            return {SceneError::INVALID_INPUT, primPath, "Invalid prim path"};
+        }
+        const auto prevRules = impl->payloadLoadRules;
+        if (recursive) {
+            for (auto it = impl->payloadLoadRules.begin(); it != impl->payloadLoadRules.end();) {
+                if (IsPrimPathDescendantOf(it->first, primPath)) {
+                    it = impl->payloadLoadRules.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        impl->payloadLoadRules[primPath] = true;
+        if (const auto status = impl->Recompose(false, true); !status) {
+            impl->payloadLoadRules = prevRules;
+            impl->Recompose(false, false);
+            return status;
+        }
+        return {};
+    }
+
+    SceneStatus SceneStage::UnloadPayload(const std::string &primPath)
+    {
+        if (!IsValidPrimPath(primPath)) {
+            return {SceneError::INVALID_INPUT, primPath, "Invalid prim path"};
+        }
+        for (auto it = impl->payloadLoadRules.begin(); it != impl->payloadLoadRules.end();) {
+            if (IsPrimPathDescendantOf(it->first, primPath)) {
+                it = impl->payloadLoadRules.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        impl->payloadLoadRules[primPath] = false;
+        const auto status = impl->Recompose(false, true);
+        if (status) {
+            std::unordered_set<std::string> stillUsed;
+            for (const auto &[p, prim] : impl->composedPrims) {
+                (void)p;
+                if (!prim.definingLayerPath.empty()) {
+                    stillUsed.insert(prim.definingLayerPath);
+                }
+            }
+            for (auto it = impl->referencedLayers.begin(); it != impl->referencedLayers.end();) {
+                if (!stillUsed.contains(it->first)) {
+                    it = impl->referencedLayers.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        return status;
+    }
+
+    SceneStatus SceneStage::LoadAllPayloads()
+    {
+        const auto prevPolicy = impl->loadPolicy;
+        const auto prevRules  = impl->payloadLoadRules;
+        impl->loadPolicy      = SceneLoadPolicy::LOAD_ALL;
+        impl->payloadLoadRules.clear();
+        if (const auto status = impl->Recompose(false, true); !status) {
+            impl->loadPolicy       = prevPolicy;
+            impl->payloadLoadRules = prevRules;
+            impl->Recompose(false, false);
+            return status;
+        }
+        return {};
+    }
+
+    SceneStatus SceneStage::UnloadAllPayloads()
+    {
+        impl->loadPolicy = SceneLoadPolicy::LOAD_NONE;
+        impl->payloadLoadRules.clear();
+        const auto status = impl->Recompose(false, true);
+        if (status) {
+            std::unordered_set<std::string> stillUsed;
+            for (const auto &[p, prim] : impl->composedPrims) {
+                (void)p;
+                if (!prim.definingLayerPath.empty()) {
+                    stillUsed.insert(prim.definingLayerPath);
+                }
+            }
+            for (auto it = impl->referencedLayers.begin(); it != impl->referencedLayers.end();) {
+                if (!stillUsed.contains(it->first)) {
+                    it = impl->referencedLayers.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        return status;
+    }
+
+    bool SceneStage::IsPayloadLoaded(const std::string &primPath) const
+    {
+        return impl->IsPrimPayloadLoaded(primPath);
+    }
+
+    std::vector<std::string> SceneStage::CollectPayloadPrimPaths() const
+    {
+        std::vector<std::string> paths;
+        for (const auto &[path, prim] : impl->composedPrims) {
+            if (prim.hasPayloads) {
+                paths.push_back(path);
+            }
+        }
+        return paths;
+    }
+
+    SceneLoadPolicy SceneStage::GetLoadPolicy() const
+    {
+        return impl->loadPolicy;
+    }
+
+    SceneStatus SceneStage::SetPrimStreamingCell(const std::string &primPath, const SceneCellMetadata &cell)
+    {
+        if (!IsValidPrimPath(primPath)) {
+            return {SceneError::INVALID_INPUT, primPath, "Invalid prim path"};
+        }
+        if (static_cast<uint32_t>(cell.initialTarget) >= static_cast<uint32_t>(SceneCellInitialTarget::END)) {
+            return {SceneError::INVALID_INPUT, primPath, "Invalid streamingCell initialTarget"};
+        }
+        if (!std::isfinite(cell.loadRadius) || !std::isfinite(cell.unloadRadius) || cell.loadRadius < 0.0F || cell.unloadRadius < 0.0F) {
+            return {SceneError::INVALID_INPUT, primPath, "Invalid streamingCell radii"};
+        }
+        if (cell.unloadRadius > 0.0F && cell.loadRadius > 0.0F && cell.unloadRadius < cell.loadRadius) {
+            return {SceneError::INVALID_INPUT, primPath, "streamingCell unloadRadius cannot be smaller than loadRadius"};
+        }
+        if (cell.hasBounds) {
+            const auto finiteVec = [](const Vector3 &v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); };
+            if (!finiteVec(cell.boundsMin) || !finiteVec(cell.boundsMax) || cell.boundsMin.x > cell.boundsMax.x ||
+                cell.boundsMin.y > cell.boundsMax.y || cell.boundsMin.z > cell.boundsMax.z) {
+                return {SceneError::INVALID_INPUT, primPath, "Invalid streamingCell bounds"};
+            }
+        }
+        if (!cell.hlodCellPrimPath.empty() && !IsValidPrimPath(cell.hlodCellPrimPath)) {
+            return {SceneError::INVALID_INPUT, cell.hlodCellPrimPath, "Invalid streamingCell hlodCellPrimPath"};
+        }
+        auto *edit = impl->EditLayer();
+        if (!edit) {
+            return {SceneError::NOT_FOUND, {}, "Active edit layer is unavailable"};
+        }
+        edit->data.prims[primPath].streamingCell = cell;
+        edit->dirty                              = true;
+        return impl->Recompose(false, true);
+    }
+
+    SceneStatus SceneStage::ClearPrimStreamingCell(const std::string &primPath)
+    {
+        auto *edit = impl->EditLayer();
+        if (!edit) {
+            return {SceneError::NOT_FOUND, {}, "Active edit layer is unavailable"};
+        }
+        if (const auto it = edit->data.prims.find(primPath); it != edit->data.prims.end()) {
+            it->second.streamingCell.reset();
+            PrunePrimSpec(edit->data, primPath);
+            edit->dirty = true;
+        }
+        return impl->Recompose(false, true);
     }
 
     SceneStatus SceneStage::SetTransform(const std::string &primPath, const Transform &local)

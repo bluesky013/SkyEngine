@@ -204,6 +204,11 @@ def render_declaration(source, logical, helper_bytes=b'', imports=None):
             if value not in TYPES:
                 return None, f'Unsupported structured buffer element: {value}'
             resource_type, register = f'StructuredBuffer<{TYPES[value]}>', 't'
+        elif kind == 'RW_STRUCTURED' and len(args) == 5:
+            value, variable, space, binding = args[1:]
+            if value not in TYPES:
+                return None, f'Unsupported structured buffer element: {value}'
+            resource_type, register = f'RWStructuredBuffer<{TYPES[value]}>', 'u'
         elif kind == 'SAMPLER' and len(args) == 5:
             sampler, variable, space, binding = args[1:]
             if sampler not in SAMPLERS:

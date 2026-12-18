@@ -108,10 +108,11 @@ namespace sky::editor {
         init.prepareWorkers                        = prepareWorkersOverride.value_or(defaultPrepare);
         init.encodeWorkers                         = encodeWorkersOverride.value_or(defaultEncode);
         init.transientAliasingMode                 = aliasingModeOverride.value_or(aurora::TransientAliasingMode::HEAP);
-        // Editor scenes routinely exceed 100+ skinned/static drawables across shadow + opaque passes.
-        init.resourceDescriptors                   = resourceDescriptorsOverride.value_or(8192u);
-        init.samplerDescriptors                    = samplerDescriptorsOverride.value_or(512u);
-        init.descriptorSets                        = descriptorSetsOverride.value_or(2048u);
+        // Large streamed worlds with multi-cascade CSM easily exceed smaller descriptor budgets.
+        init.resourceDescriptors                   = resourceDescriptorsOverride.value_or(16384u);
+        init.samplerDescriptors                    = samplerDescriptorsOverride.value_or(2048u);
+        init.descriptorSets                        = descriptorSetsOverride.value_or(8192u);
+        init.maxUploadBytesPerFrame                = 32ull * 1024 * 1024;
         init.backend                               = api;
         init.vulkan                                = vulkan;
 #if SKY_ENABLE_GPU_VALIDATION
@@ -584,6 +585,22 @@ namespace sky::editor {
             sceneWorldBound = world != nullptr;
             sceneBridge->SetWorld(world);
         }
+    }
+    std::optional<Vector3> EditorRenderer::GetActiveCameraPosition() const
+    {
+        if (editorCamera)
+            return editorCamera->position;
+        if (sceneWorldBound && sceneBridge) {
+            if (const auto camera = sceneBridge->Camera(scene.GetSceneId(), {0, 1}, sceneExtent))
+                return camera->cameraPosition;
+        }
+        if (fallbackCamera)
+            return fallbackCamera->position;
+        return std::nullopt;
+    }
+    uint64_t EditorRenderer::LastSceneBridgeEvaluatedActors() const
+    {
+        return sceneBridge ? sceneBridge->LastAppendEvaluatedActorCount() : 0u;
     }
     std::string EditorRenderer::GetScenePreparationStatus() const
     {

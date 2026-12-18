@@ -33,11 +33,8 @@ namespace sky::aurora {
         {
             return {.code = RendererErrorCode::INVALID_ARGUMENT, .message = std::move(message)};
         }
-        constexpr size_t   MAX_SCENE_ASSETS         = 1024;
-        constexpr size_t   MAX_RESOURCE_ENTRIES     = 128;
-        constexpr size_t   MAX_PROGRAM_ENTRIES      = 4096;
-        constexpr uint64_t MAX_CACHED_PAYLOAD_BYTES = 256ull * 1024 * 1024;
-        constexpr uint64_t MAX_MESH_BYTES           = 64ull * 1024 * 1024;
+        constexpr size_t   MAX_PROGRAM_ENTRIES = 4096;
+        constexpr uint64_t MAX_MESH_BYTES      = 64ull * 1024 * 1024;
     } // namespace
     std::variant<RendererError, RenderResourcePayload> ConvertSceneMesh(const Asset<Mesh> &asset, RendererInfo info)
     {
@@ -170,27 +167,65 @@ namespace sky::aurora {
                 }
             }
         }
-        for (uint32_t i = 0; i < data.indexCount; ++i) {
-            uint32_t index = 0;
-            std::memcpy(&index, indices.data() + (uint64_t(i) * indexSize), indexSize);
-            if (index >= data.vertexCount) {
-                return Invalid("Scene mesh index exceeds its vertex range");
+        const auto validateIndices = [&](const std::vector<uint8_t> &buf, uint32_t count) -> bool {
+            for (uint32_t i = 0; i < count; ++i) {
+                uint32_t index = 0;
+                std::memcpy(&index, buf.data() + (uint64_t(i) * indexSize), indexSize);
+                if (index >= data.vertexCount) {
+                    return false;
+                }
             }
+            return true;
+        };
+        if (!validateIndices(indices, data.indexCount)) {
+            return Invalid("Scene mesh index exceeds its vertex range");
         }
-        const auto indexOffset = (vertices.size() + 3ull) & ~3ull;
-        result.bytes           = std::move(vertices);
-        result.bytes.resize(indexOffset);
-        result.bytes.insert(result.bytes.end(), indices.begin(), indices.end());
-        // Buffer uploads require four-byte size alignment, including odd U16 index counts.
-        result.bytes.resize((result.bytes.size() + 3ull) & ~3ull);
-        RenderMeshLod lod{.offset = indexOffset, .size = data.indexSize, .type = indexType, .command = {.indexCount = data.indexCount}};
-        for (const auto &section : data.subMeshes) {
-            if ((section.indexCount == 0u) || section.indexOffset > data.indexCount || section.indexCount > data.indexCount - section.indexOffset) {
-                return Invalid("Scene mesh section exceeds its index range");
+        const auto appendLod = [&](const std::vector<uint8_t> &lodBytes, uint32_t lodIndexCount,
+                                   const std::vector<MeshSubMeshData> &lodSubMeshes) -> std::optional<RendererError> {
+            const auto alignedOffset = (result.bytes.size() + 3ull) & ~3ull;
+            if (alignedOffset > MAX_MESH_BYTES || lodBytes.size() > MAX_MESH_BYTES - alignedOffset) {
+                return Invalid("Scene mesh LOD payload exceeds buffer limit");
             }
-            lod.sections.push_back({.indexCount = section.indexCount, .instanceCount = 1, .firstIndex = section.indexOffset});
+            result.bytes.resize(alignedOffset);
+            result.bytes.insert(result.bytes.end(), lodBytes.begin(), lodBytes.end());
+            // Buffer uploads require four-byte size alignment, including odd U16 index counts.
+            result.bytes.resize((result.bytes.size() + 3ull) & ~3ull);
+            RenderMeshLod lod{.offset = alignedOffset, .size = lodBytes.size(), .type = indexType, .command = {.indexCount = lodIndexCount}};
+            for (const auto &section : lodSubMeshes) {
+                if ((section.indexCount == 0u) || section.indexOffset > lodIndexCount || section.indexCount > lodIndexCount - section.indexOffset) {
+                    return Invalid("Scene mesh section exceeds its index range");
+                }
+                lod.sections.push_back({.indexCount = section.indexCount, .instanceCount = 1, .firstIndex = section.indexOffset});
+            }
+            mesh.lods.push_back(std::move(lod));
+            return {};
+        };
+        result.bytes = std::move(vertices);
+        if (const auto err = appendLod(indices, data.indexCount, data.subMeshes)) {
+            return *err;
         }
-        mesh.lods.push_back(std::move(lod));
+        if (data.extraLods.size() > MeshAssetData::MAX_EXTRA_LODS) {
+            return Invalid("Scene mesh extra LOD count exceeds maximum");
+        }
+        float prevDistance = 0.f;
+        for (size_t lodIdx = 0; lodIdx < data.extraLods.size(); ++lodIdx) {
+            const auto &extra = data.extraLods[lodIdx];
+            if (!std::isfinite(extra.distance) || extra.distance <= prevDistance || (extra.indexCount == 0u) ||
+                extra.indexSize != uint64_t(extra.indexCount) * indexSize || extra.subMeshes.size() != data.subMeshes.size()) {
+                return Invalid("Scene mesh extra LOD has invalid ranges");
+            }
+            prevDistance = extra.distance;
+            auto lodIndices = (lodIdx < data.extraLodIndexData.size() && !data.extraLodIndexData[lodIdx].empty())
+                                  ? data.extraLodIndexData[lodIdx]
+                                  : asset.ReadBulk(extra.indexOffset, extra.indexSize);
+            if (lodIndices.size() != extra.indexSize || !validateIndices(lodIndices, extra.indexCount)) {
+                return Invalid("Scene mesh extra LOD indices are missing or out of range");
+            }
+            if (const auto err = appendLod(lodIndices, extra.indexCount, extra.subMeshes)) {
+                return *err;
+            }
+            result.metadata.lodDistances.push_back(extra.distance);
+        }
         return result;
     }
 
@@ -392,8 +427,9 @@ namespace sky::aurora {
             SceneAssetSource(ShaderResources                                      inShaders,
                              std::function<AssetPtr(const Uuid &)>                load,
                              std::shared_ptr<const SceneMaterialCapabilitySource> capabilities,
-                             SceneMaterialCompilation                             compilation)
-                : shaders(std::move(inShaders)), loader(std::move(load)), capabilities(std::move(capabilities))
+                             SceneMaterialCompilation                             compilation,
+                             SceneAssetSourceLimits                               inLimits)
+                : shaders(std::move(inShaders)), loader(std::move(load)), capabilities(std::move(capabilities)), limits(inLimits)
             {
                 if (!shaders.sources) {
                     shaders.sources = std::make_shared<ShaderFileSystem>();
@@ -409,7 +445,11 @@ namespace sky::aurora {
             }
             SceneResourceResult ResolveMesh(const Uuid &id, const Uuid &overrideMaterial, RendererInfo info) override
             {
-                return ResolveGeometry(id, overrideMaterial, info, false);
+                return ResolveGeometry(id, overrideMaterial, info, false, false);
+            }
+            SceneResourceResult ResolveInstancedMesh(const Uuid &id, const Uuid &overrideMaterial, RendererInfo info) override
+            {
+                return ResolveGeometry(id, overrideMaterial, info, false, true);
             }
             SceneMaterialResult ResolveMaterial(const Uuid &id, RendererInfo info, VertexSemanticMask vertexMask, bool skeletal) override
             {
@@ -426,7 +466,7 @@ namespace sky::aurora {
                     found->second.used = Touch();
                     return found->second.value;
                 }
-                if (materialCache.size() >= MAX_RESOURCE_ENTRIES)
+                if (limits.maxResourceEntries != 0 && materialCache.size() >= limits.maxResourceEntries)
                     EvictLeastUsed(materialCache);
                 const MaterialAssetData *material = nullptr;
                 AssetPtr                 loaded;
@@ -515,12 +555,13 @@ namespace sky::aurora {
                 Refresh();
                 const auto key = std::tuple{id, material, skinId, rigId, info.backend, info.deviceEpoch};
                 if (const auto found = skeletalCache.find(key); found != skeletalCache.end()) {
-                    return found->second;
+                    found->second.used = Touch();
+                    return found->second.value;
                 }
-                if (skeletalCache.size() >= MAX_RESOURCE_ENTRIES) {
+                if (limits.maxResourceEntries != 0 && skeletalCache.size() >= limits.maxResourceEntries) {
                     return RendererError{RendererErrorCode::OUT_OF_MEMORY, "Scene skeletal binding budget exceeded"};
                 }
-                const auto geometry = ResolveGeometry(id, material, info, true);
+                const auto geometry = ResolveGeometry(id, material, info, true, false);
                 if (const auto *error = std::get_if<RendererError>(&geometry)) {
                     return *error;
                 }
@@ -577,18 +618,21 @@ namespace sky::aurora {
                 result->slotBounds      = data.slotBounds;
                 if (Revision() != loadedRevision)
                     return {};
-                skeletalCache.emplace(key, result);
+                skeletalCache.emplace(key, CacheEntry<SceneSkeletalResources>{result, Touch()});
                 return std::shared_ptr<const SceneSkeletalResources>(std::move(result));
             }
-            SceneResourceResult ResolveGeometry(const Uuid &id, const Uuid &overrideMaterial, RendererInfo info, bool skeletal)
+            SceneResourceResult ResolveGeometry(const Uuid &id, const Uuid &overrideMaterial, RendererInfo info, bool skeletal, bool instanced)
             {
                 ResolveScope resolving(*this, id);
                 Refresh();
-                const auto key = std::tuple{id, overrideMaterial, info.backend, info.deviceEpoch, skeletal};
+                const auto key = std::tuple{id, overrideMaterial, info.backend, info.deviceEpoch, skeletal, instanced};
                 if (const auto found = cache.find(key); found != cache.end()) {
                     found->second.used = Touch();
                     const auto &mesh   = *found->second.value->payloads.front()->mesh;
-                    const auto  mask   = RenderVertexMask(mesh.streams, mesh.attributes);
+                    auto        mask   = RenderVertexMask(mesh.streams, mesh.attributes);
+                    if (instanced) {
+                        mask.Set(VertexSemantic::INSTANCE);
+                    }
                     for (const auto &part : found->second.value->parts) {
                         const auto material =
                             materialCache.find(std::tuple{part.material.resource.product, info.backend, info.deviceEpoch, mask.mask, skeletal});
@@ -597,7 +641,7 @@ namespace sky::aurora {
                     }
                     return found->second.value;
                 }
-                if (cache.size() >= MAX_RESOURCE_ENTRIES)
+                if (limits.maxResourceEntries != 0 && cache.size() >= limits.maxResourceEntries)
                     EvictLeastUsed(cache);
                 auto asset = Load(id);
                 if (!asset) {
@@ -632,10 +676,10 @@ namespace sky::aurora {
                         meshPayloads.erase(foundPayload);
                         RecountPayloads();
                     }
-                    if (meshPayloads.size() >= MAX_RESOURCE_ENTRIES) {
+                    if (limits.maxResourceEntries != 0 && meshPayloads.size() >= limits.maxResourceEntries) {
                         PruneUnusedMeshPayloads();
                         RecountPayloads();
-                        if (meshPayloads.size() >= MAX_RESOURCE_ENTRIES)
+                        if (meshPayloads.size() >= limits.maxResourceEntries)
                             return RendererError{RendererErrorCode::OUT_OF_MEMORY, "Scene geometry cache capacity exceeded"};
                     }
                     auto converted = ConvertSceneMesh(*meshAsset, info);
@@ -675,9 +719,11 @@ namespace sky::aurora {
                     if (!materialId)
                         return Invalid("Scene mesh requires cooked material slots or an explicit override; recook this asset");
                     if (!materials.contains(materialId)) {
-                        const auto resolved = ResolveMaterialData(
-                            materialId, info, RenderVertexMask(result->payloads.front()->mesh->streams, result->payloads.front()->mesh->attributes),
-                            skeletal);
+                        auto mask = RenderVertexMask(result->payloads.front()->mesh->streams, result->payloads.front()->mesh->attributes);
+                        if (instanced) {
+                            mask.Set(VertexSemantic::INSTANCE);
+                        }
+                        const auto resolved = ResolveMaterialData(materialId, info, mask, skeletal);
                         if (const auto *error = std::get_if<RendererError>(&resolved))
                             return *error;
                         const auto *ready = std::get_if<std::shared_ptr<const SceneMaterialResources>>(&resolved);
@@ -713,9 +759,10 @@ namespace sky::aurora {
                 Refresh();
                 const auto key = std::tuple{id, info.backend, info.deviceEpoch, usage};
                 if (const auto found = imageCache.find(key); found != imageCache.end()) {
-                    return found->second;
+                    found->second.used = Touch();
+                    return found->second.value;
                 }
-                if (imageCache.size() >= MAX_RESOURCE_ENTRIES) {
+                if (limits.maxResourceEntries != 0 && imageCache.size() >= limits.maxResourceEntries) {
                     return RendererError{.code = RendererErrorCode::OUT_OF_MEMORY, .message = "Environment asset cache budget exceeded"};
                 }
                 const auto asset = Load(id);
@@ -743,7 +790,7 @@ namespace sky::aurora {
                     return {};
                 cachedBytes += bytes;
                 chargedArtifacts = std::move(artifacts);
-                imageCache.emplace(key, result);
+                imageCache.emplace(key, CacheEntry<RenderResourcePayload>{result, Touch()});
                 return result;
             }
 
@@ -755,6 +802,10 @@ namespace sky::aurora {
                     for (auto &[key, entry] : cache)
                         uses.push_back(&entry.used);
                     for (auto &[key, entry] : materialCache)
+                        uses.push_back(&entry.used);
+                    for (auto &[key, entry] : imageCache)
+                        uses.push_back(&entry.used);
+                    for (auto &[key, entry] : skeletalCache)
                         uses.push_back(&entry.used);
                     std::sort(uses.begin(), uses.end(), [](const auto *a, const auto *b) { return *a < *b; });
                     useClock = 0;
@@ -778,12 +829,36 @@ namespace sky::aurora {
                 const auto older    = [](const auto &a, const auto &b) { return a.second.used < b.second.used; };
                 const auto mesh     = std::min_element(cache.begin(), cache.end(), older);
                 const auto material = std::min_element(materialCache.begin(), materialCache.end(), older);
-                if (mesh == cache.end() && material == materialCache.end())
+                const auto image    = std::min_element(imageCache.begin(), imageCache.end(), older);
+                const auto skeletal = std::min_element(skeletalCache.begin(), skeletalCache.end(), older);
+                uint64_t   oldest   = std::numeric_limits<uint64_t>::max();
+                int        winner   = -1;
+                if (mesh != cache.end() && mesh->second.used <= oldest) {
+                    oldest = mesh->second.used;
+                    winner = 0;
+                }
+                if (material != materialCache.end() && material->second.used < oldest) {
+                    oldest = material->second.used;
+                    winner = 1;
+                }
+                if (image != imageCache.end() && image->second.used < oldest) {
+                    oldest = image->second.used;
+                    winner = 2;
+                }
+                if (skeletal != skeletalCache.end() && skeletal->second.used < oldest) {
+                    oldest = skeletal->second.used;
+                    winner = 3;
+                }
+                if (winner < 0)
                     return false;
-                if (material == materialCache.end() || (mesh != cache.end() && mesh->second.used <= material->second.used))
+                if (winner == 0)
                     cache.erase(mesh);
-                else
+                else if (winner == 1)
                     materialCache.erase(material);
+                else if (winner == 2)
+                    imageCache.erase(image);
+                else
+                    skeletalCache.erase(skeletal);
                 pruneAssets = true;
                 PruneUnusedMeshPayloads();
                 RecountPayloads();
@@ -796,7 +871,7 @@ namespace sky::aurora {
                     for (const auto &payload : entry.value->payloads)
                         retained.insert(payload.get());
                 for (const auto &[key, entry] : skeletalCache)
-                    for (const auto &payload : entry->geometry->payloads)
+                    for (const auto &payload : entry.value->geometry->payloads)
                         retained.insert(payload.get());
                 // Nested material resolution may evict tuples before the current mesh is installed.
                 const auto removed = std::erase_if(meshPayloads, [&](const auto &entry) {
@@ -810,8 +885,8 @@ namespace sky::aurora {
             {
                 for (const auto &[key, payload] : meshPayloads)
                     visit(*payload);
-                for (const auto &[key, payload] : imageCache)
-                    visit(*payload);
+                for (const auto &[key, entry] : imageCache)
+                    visit(*entry.value);
                 for (const auto &[key, entry] : materialCache) {
                     visit(entry.value->material);
                     for (const auto &payload : entry.value->dependencies)
@@ -821,7 +896,7 @@ namespace sky::aurora {
                     for (const auto &payload : entry.value->payloads)
                         visit(*payload);
                 for (const auto &[key, entry] : skeletalCache)
-                    for (const auto &payload : entry->geometry->payloads)
+                    for (const auto &payload : entry.value->geometry->payloads)
                         visit(*payload);
             }
             void
@@ -849,7 +924,7 @@ namespace sky::aurora {
             {
                 do {
                     MeasurePayloads(&candidate, bytes, artifacts);
-                    if (bytes <= MAX_CACHED_PAYLOAD_BYTES)
+                    if (limits.maxCachedPayloadBytes == 0 || bytes <= limits.maxCachedPayloadBytes)
                         return true;
                 } while (EvictOldest());
                 return false;
@@ -859,7 +934,8 @@ namespace sky::aurora {
                 do {
                     artifacts = chargedArtifacts;
                     bytes     = RenderResourceCpuBytes(payload, &artifacts);
-                    if (cachedBytes <= MAX_CACHED_PAYLOAD_BYTES && bytes <= MAX_CACHED_PAYLOAD_BYTES - cachedBytes)
+                    if (limits.maxCachedPayloadBytes == 0 ||
+                        (cachedBytes <= limits.maxCachedPayloadBytes && bytes <= limits.maxCachedPayloadBytes - cachedBytes))
                         return true;
                 } while (EvictOldest());
                 return false;
@@ -892,7 +968,8 @@ namespace sky::aurora {
                             keep(material);
                 }
                 std::erase_if(assets, [&](const auto &entry) {
-                    if (retained.contains(entry.first))
+                    if (retained.contains(entry.first) ||
+                        (entry.second && !entry.second->IsLoaded() && entry.second->GetStatus() != AssetBase::Status::FAILED))
                         return false;
                     watches.erase(entry.first);
                     bounds.erase(entry.first);
@@ -902,7 +979,7 @@ namespace sky::aurora {
             }
             RendererError LoadFailure(const Uuid &id, const char *message) const
             {
-                if (!assets.contains(id) && assets.size() >= MAX_SCENE_ASSETS)
+                if (limits.maxSceneAssets != 0 && !assets.contains(id) && assets.size() >= limits.maxSceneAssets)
                     return {RendererErrorCode::OUT_OF_MEMORY, "Scene asset cache budget exceeded"};
                 return Invalid(message);
             }
@@ -911,7 +988,7 @@ namespace sky::aurora {
                 if (const auto found = assets.find(id); found != assets.end()) {
                     return found->second;
                 }
-                if (assets.size() >= MAX_SCENE_ASSETS)
+                if (limits.maxSceneAssets != 0 && assets.size() >= limits.maxSceneAssets)
                     return {};
                 auto result = loader(id);
                 if (result) {
@@ -1223,18 +1300,24 @@ namespace sky::aurora {
                             return RendererError{RendererErrorCode::UNSUPPORTED,
                                                  "Material technique does not match the component SkinningBatch palette contract: " + authored.tag};
                         }
-                        const auto &state  = authored.renderState;
-                        const auto &raster = state.rasterState;
+                        if (!MatchesSceneInstanceBuffer(program.reflection, vertexMask.Test(VertexSemantic::INSTANCE))) {
+                            return RendererError{RendererErrorCode::UNSUPPORTED,
+                                                 "Material technique does not match the component InstanceBatch buffer contract: " + authored.tag};
+                        }
+                        const auto &state     = authored.renderState;
+                        const auto &raster    = state.rasterState;
+                        const bool  validCull = raster.cullMode == CullModeFlagBits::NONE || raster.cullMode == CullModeFlagBits::BACK ||
+                                                raster.cullMode == CullModeFlagBits::FRONT;
                         if (state.alphaToCoverage || state.depthStencil.stencilTest || state.depthStencil.minDepth != 0 ||
                             state.depthStencil.maxDepth != 1 || raster.depthClampEnable || raster.rasterizerDiscardEnable || raster.depthBiasEnable ||
-                            raster.depthClipEnable || raster.lineWidth != 1 || raster.cullMode != CullModeFlagBits::NONE ||
-                            raster.polygonMode != PolygonMode::FILL) {
+                            raster.depthClipEnable || raster.lineWidth != 1 || !validCull || raster.polygonMode != PolygonMode::FILL) {
                             return RendererError{.code    = RendererErrorCode::UNSUPPORTED,
                                                  .message = "Scene material raster/stencil state is unsupported"};
                         }
-                        program.depth = {.test    = bool(state.depthStencil.depthTest),
-                                         .write   = bool(state.depthStencil.depthWrite),
-                                         .compare = state.depthStencil.compareOp};
+                        program.cullMode = raster.cullMode;
+                        program.depth    = {.test    = bool(state.depthStencil.depthTest),
+                                            .write   = bool(state.depthStencil.depthWrite),
+                                            .compare = state.depthStencil.compareOp};
                         if (state.blendStates.size() > 1) {
                             return RendererError{.code = RendererErrorCode::UNSUPPORTED, .message = "Scene material has multiple blend targets"};
                         }
@@ -1309,14 +1392,14 @@ namespace sky::aurora {
             ShaderResources                                                                                            shaders;
             std::function<AssetPtr(const Uuid &)>                                                                      loader;
             std::map<Uuid, AssetPtr>                                                                                   assets;
-            std::map<std::tuple<Uuid, Uuid, API, uint64_t, bool>, CacheEntry<SceneMeshResources>>                      cache;
-            std::map<std::tuple<Uuid, Uuid, Uuid, Uuid, API, uint64_t>, std::shared_ptr<const SceneSkeletalResources>> skeletalCache;
+            std::map<std::tuple<Uuid, Uuid, API, uint64_t, bool, bool>, CacheEntry<SceneMeshResources>>                cache;
+            std::map<std::tuple<Uuid, Uuid, Uuid, Uuid, API, uint64_t>, CacheEntry<SceneSkeletalResources>>             skeletalCache;
             std::map<std::tuple<Uuid, API, uint64_t, uint16_t, bool>, CacheEntry<SceneMaterialResources>>              materialCache;
             std::vector<Uuid>                                                                                          resolvingGeometry;
             std::map<std::tuple<Uuid, API, uint64_t, bool>, std::shared_ptr<const RenderResourcePayload>>              meshPayloads;
             std::unordered_set<const ShaderStageArtifact *>                                                            chargedArtifacts;
             SkinBindingCache                                                                                           skinBindings;
-            std::map<std::tuple<Uuid, API, uint64_t, SceneImageUsage>, std::shared_ptr<const RenderResourcePayload>>   imageCache;
+            std::map<std::tuple<Uuid, API, uint64_t, SceneImageUsage>, CacheEntry<RenderResourcePayload>>              imageCache;
             std::atomic<uint64_t>                                                                                      revision{1};
             std::atomic<uint64_t>                                                                                      watchedSerial{0};
             std::mutex                                                                                                 watchMutex;
@@ -1333,6 +1416,7 @@ namespace sky::aurora {
             uint32_t                                                                                                   resolveDepth = 0;
             bool                                                                                                       pruneAssets  = false;
             std::shared_ptr<const SceneMaterialCapabilitySource>                                                       capabilities;
+            SceneAssetSourceLimits                                                                                     limits;
             GlobalVariantLayout                                                                                        pipelineLayout;
             bool                                                                                                       pipelineLayoutReady = false;
             std::string                                                                                                pipelineError;
@@ -1343,7 +1427,8 @@ namespace sky::aurora {
     std::shared_ptr<ISceneResourceSource> CreateSceneAssetSource(ShaderResources                                      shaders,
                                                                  std::function<AssetPtr(const Uuid &)>                loader,
                                                                  std::shared_ptr<const SceneMaterialCapabilitySource> capabilities,
-                                                                 SceneMaterialCompilation                             compilation)
+                                                                 SceneMaterialCompilation                             compilation,
+                                                                 SceneAssetSourceLimits                               limits)
     {
         if (!shaders.sources) {
             shaders.sources = std::make_shared<ShaderFileSystem>();
@@ -1351,18 +1436,19 @@ namespace sky::aurora {
         if (!loader) {
             loader = [](const Uuid &id) { return AssetManager::Get()->LoadAsset(id); };
         }
-        return std::make_shared<SceneAssetSource>(std::move(shaders), std::move(loader), std::move(capabilities), compilation);
+        return std::make_shared<SceneAssetSource>(std::move(shaders), std::move(loader), std::move(capabilities), compilation, limits);
     }
     std::shared_ptr<ISceneResourceSource> CreateSceneAssetSource(std::shared_ptr<ShaderFileSystem>                    files,
                                                                  std::function<AssetPtr(const Uuid &)>                loader,
                                                                  FileSystemPtr                                        products,
                                                                  std::shared_ptr<const SceneMaterialCapabilitySource> capabilities,
-                                                                 SceneMaterialCompilation                             compilation)
+                                                                 SceneMaterialCompilation                             compilation,
+                                                                 SceneAssetSourceLimits                               limits)
     {
         ShaderResources shaders;
         shaders.mode     = products ? ShaderResourceMode::PRODUCTS : ShaderResourceMode::DEVELOPMENT;
         shaders.sources  = std::move(files);
         shaders.products = std::move(products);
-        return CreateSceneAssetSource(std::move(shaders), std::move(loader), std::move(capabilities), compilation);
+        return CreateSceneAssetSource(std::move(shaders), std::move(loader), std::move(capabilities), compilation, limits);
     }
 } // namespace sky::aurora

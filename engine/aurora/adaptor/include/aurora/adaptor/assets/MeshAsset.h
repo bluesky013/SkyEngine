@@ -35,10 +35,19 @@ namespace sky::aurora {
         uint32_t offset        = 0;
     };
 
+    struct MeshLodData {
+        float                        distance    = 0.f; // switch to this LOD when camera distance >= distance
+        uint64_t                     indexOffset = 0;   // byte offset in bulk
+        uint64_t                     indexSize   = 0;   // byte size in bulk
+        uint32_t                     indexCount  = 0;
+        std::vector<MeshSubMeshData> subMeshes;         // matches LOD0 submesh count and materialIndex order
+    };
+
     using MeshSkinSlotBounds = SkinSlotBounds;
 
     struct MeshAssetData {
-        static constexpr uint32_t CURRENT_VERSION = 6;
+        static constexpr uint32_t CURRENT_VERSION = 7;
+        static constexpr uint32_t MAX_EXTRA_LODS  = 7;
 
         uint32_t version = CURRENT_VERSION;
 
@@ -61,11 +70,13 @@ namespace sky::aurora {
         std::vector<MeshSubMeshData> subMeshes;
         std::vector<Uuid>            materials; // material slot table indexed by MeshSubMeshData::materialIndex
         BoundingBoxSphere            bounds;
+        std::vector<MeshLodData>     extraLods; // LOD1..N sharing the single vertex stream
 
         // Build-side scratch (not serialized); moved into the product bulk via
         // AssetBase::AddBulk before Save.
-        std::vector<uint8_t> vertexData;
-        std::vector<uint8_t> indexData;
+        std::vector<uint8_t>              vertexData;
+        std::vector<uint8_t>              indexData;
+        std::vector<std::vector<uint8_t>> extraLodIndexData;
 
         // Returns null when there is no slot table; an out-of-range index falls
         // back to slot 0. Only slot 0 is a valid fallback because sub-meshes with

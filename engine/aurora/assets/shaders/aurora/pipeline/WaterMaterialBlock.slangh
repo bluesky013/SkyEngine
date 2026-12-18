@@ -1,0 +1,25 @@
+// Generated from aurora/pipeline/WaterMaterialBlock.h; do not edit.
+// Inputs: 0c5764f0d66035a8f19ba9679346d865c4f755b301dad82626bc3eb3d7fff9c8; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
+#pragma once
+
+#ifndef AURORA_DECLARATION_ATTRIBUTES
+#define AURORA_DECLARATION_ATTRIBUTES
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraResourceAttribute { int logicalSet; int logicalBinding; string owner; };
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraFieldAttribute { string path; };
+#endif
+
+struct WaterMaterialParams
+{
+    [AuroraField("shallowColor")] float4 shallowColor;
+    [AuroraField("deepColor")] float4 deepColor;
+    [AuroraField("waveParams")] float4 waveParams;
+    [AuroraField("surfaceParams")] float4 surfaceParams;
+};
+[AuroraResource(2, 0, "aurora/pipeline/WaterMaterialBlock.h")]
+[[vk::binding(0, 2)]] ConstantBuffer<WaterMaterialParams> gWaterMaterial
+#if !AURORA_TARGET_MSL
+    : register(b0, space2)
+#endif
+;

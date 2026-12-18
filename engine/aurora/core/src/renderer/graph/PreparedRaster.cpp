@@ -128,17 +128,18 @@ namespace sky::aurora {
         return index;
     }
 
-    std::variant<FrameError, PreparedRasterView> ResolvePreparedRaster(Device                                                    &device,
-                                                                       DeviceFrameContext                                        &context,
-                                                                       const DeviceFrameLease                                    &lease,
-                                                                       FrameGraphBuilder                                         &builder,
-                                                                       SceneId                                                    scene,
-                                                                       std::span<const PreparedDrawPacket>                        packets,
-                                                                       std::span<const std::shared_ptr<const RenderSkinningData>> skinning,
-                                                                       const PreparedRasterIndex                                 &index,
-                                                                       Name                                                       tag,
-                                                                       Rect2D                                                     scissor,
-                                                                       const ShaderVariant                                       &pipelineValues)
+    std::variant<FrameError, PreparedRasterView> ResolvePreparedRaster(Device                                                     &device,
+                                                                       DeviceFrameContext                                         &context,
+                                                                       const DeviceFrameLease                                     &lease,
+                                                                       FrameGraphBuilder                                          &builder,
+                                                                       SceneId                                                     scene,
+                                                                       std::span<const PreparedDrawPacket>                         packets,
+                                                                       std::span<const std::shared_ptr<const RenderSkinningData>>  skinning,
+                                                                       const PreparedRasterIndex                                  &index,
+                                                                       Name                                                        tag,
+                                                                       Rect2D                                                      scissor,
+                                                                       const ShaderVariant                                        &pipelineValues,
+                                                                       std::span<const std::shared_ptr<const RenderInstanceData>>  instances)
     {
         if (lease.context != context.GetIdentity() || lease.context.backend != device.GetAPI())
             return Invalid("Prepared raster requires the active device context lease");
@@ -161,6 +162,11 @@ namespace sky::aurora {
                 continue;
             if (draw.skinning != UINT32_MAX && (draw.skinning >= skinning.size() || !skinning[draw.skinning]))
                 return Invalid("Prepared draw has an invalid skinning snapshot index");
+            if (draw.instances != UINT32_MAX &&
+                (draw.instances >= instances.size() || !instances[draw.instances] || instances[draw.instances]->transforms.empty()))
+                return Invalid("Prepared draw has an invalid instance snapshot index");
+            if (draw.skinning != UINT32_MAX && draw.instances != UINT32_MAX)
+                return Invalid("Prepared draw cannot combine skinning and instancing");
             const auto meshEntry   = index.meshes.find(PreparedRasterIndex::Key(draw.mesh.resource));
             const auto meshPin     = index.pins.find(PreparedRasterIndex::Key(draw.mesh.resource));
             const auto materialPin = index.pins.find(PreparedRasterIndex::Key(draw.material.resource));
@@ -168,8 +174,12 @@ namespace sky::aurora {
                 draw.entity.scene != scene || meshEntry == index.meshes.end() || meshPin == index.pins.end() || materialPin == index.pins.end() ||
                 draw.lod >= meshEntry->second->lods.size())
                 return Invalid("Draw requires its exact prepared mesh, material and LOD");
-            const auto                   &mesh       = *meshEntry->second;
-            const auto                    vertexMask = RenderVertexMask(mesh.streams, mesh.attributes).mask;
+            const auto                   &mesh = *meshEntry->second;
+            auto                          mask = RenderVertexMask(mesh.streams, mesh.attributes);
+            if (draw.instances != UINT32_MAX) {
+                mask.Set(VertexSemantic::INSTANCE);
+            }
+            const auto                    vertexMask = mask.mask;
             const PreparedMaterialLayout *material   = nullptr;
             for (const auto *candidate : queue->second)
                 if (MatchesVariant(*candidate, draw.skinning != UINT32_MAX, pipelineValues, vertexMask)) {
@@ -260,17 +270,25 @@ namespace sky::aurora {
             draw.shader       = material->shader;
             draw.blend        = material->blend;
             draw.depth        = material->depth;
+            draw.cullMode     = material->cullMode;
             draw.scissor      = scissor;
             draw.attributes   = std::move(attributes);
             const auto handle = std::get<GraphBufferHandle>(buffer);
             for (const auto &stream : mesh->streams)
                 draw.vertices.push_back({{handle, stream.offset, stream.size}, stream.stride, stream.rate});
             const auto &lod = mesh->lods[packet->lod];
-            draw.indexed =
-                RasterIndexedDraw{{handle, lod.offset, lod.size}, lod.type, lod.sections.empty() ? lod.command : lod.sections[packet->subMesh]};
-            result.draws.push_back({std::move(draw), packet->world, material->parameters, packet->receiveShadow, packet->entity, {}, packet->subMesh});
+            auto        cmd = lod.sections.empty() ? lod.command : lod.sections[packet->subMesh];
+            if (packet->instances != UINT32_MAX) {
+                cmd.instanceCount = static_cast<uint32_t>(instances[packet->instances]->transforms.size());
+                cmd.firstInstance = 0;
+            }
+            draw.indexed = RasterIndexedDraw{{handle, lod.offset, lod.size}, lod.type, cmd};
+            result.draws.push_back(
+                {std::move(draw), packet->world, material->parameters, packet->receiveShadow, packet->entity, {}, {}, packet->subMesh, packet->worldBounds});
             if (packet->skinning != UINT32_MAX)
                 result.draws.back().skinning = skinning[packet->skinning];
+            if (packet->instances != UINT32_MAX)
+                result.draws.back().instances = instances[packet->instances];
         }
         return result;
     }

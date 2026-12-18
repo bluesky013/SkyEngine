@@ -24,6 +24,10 @@ namespace sky::aurora {
         {
             Notify(true);
         }
+        void OnSerialized() override
+        {
+            Notify(true);
+        }
 
     private:
         void Notify(bool attached)

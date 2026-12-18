@@ -307,3 +307,113 @@ TEST(FrameChannelTest, CleanEofClearsRunningFlag)
     EXPECT_FALSE(channel.IsFailed());
     channel.Stop();
 }
+
+TEST(CookCacheTest, SharedDdcReadThroughWriteBackAndBatchedIndex)
+{
+    const auto          wsARoot   = MakeTempDir("sky-ddc-wsa");
+    const auto          wsBRoot   = MakeTempDir("sky-ddc-wsb");
+    const auto          sharedDir = MakeTempDir("sky-ddc-shared");
+    NativeFileSystemPtr wsA       = new NativeFileSystem(FilePath(wsARoot));
+    NativeFileSystemPtr wsB       = new NativeFileSystem(FilePath(wsBRoot));
+    NativeFileSystemPtr sharedFs  = new NativeFileSystem(FilePath(sharedDir));
+
+    FileSystemPtr bundleA  = wsA->CreateSubSystem("products/tex_pc", true);
+    FileSystemPtr bundleB  = wsB->CreateSubSystem("products/tex_pc", true);
+    FileSystemPtr bundleB2 = wsB->CreateSubSystem("products/tex_pc_alt", true);
+
+    const Uuid texId = Uuid::Create();
+    ASSERT_TRUE(WriteValidSprdV2Product(bundleA, texId, "bc7-platform-texture-bytes"));
+
+    CookKeyInput keyIn;
+    keyIn.sourceUuid          = texId;
+    keyIn.builderId           = ".png";
+    keyIn.builderVersion      = 1;
+    keyIn.isPlatformDependent = true;
+    keyIn.target              = "windows";
+    const std::string data    = "raw-png";
+    keyIn.sourceBytes         = {reinterpret_cast<const uint8_t *>(data.data()), data.size()};
+    const std::string cookKey = CookCache::ComputeCookKey(keyIn);
+
+    // Workspace A stores platform-dependent object -> populates both local A and shared DDC.
+    CookCache cacheA(wsA, sharedFs);
+    ASSERT_TRUE(cacheA.StoreObjects(cookKey, {texId}, bundleA));
+
+    // Fresh Workspace B misses local cache and hits shared DDC with deferred index batching + read-through.
+    CookCache                                 cacheB(wsB, sharedFs);
+    std::vector<Uuid>                         reused;
+    CookCacheHitTier                          tier = CookCacheHitTier::NONE;
+    std::vector<std::pair<std::string, Uuid>> batch;
+    ASSERT_TRUE(cacheB.TryReuseObjects(cookKey, bundleB, reused, "textures/facade.png", texId, &tier, &batch));
+    EXPECT_EQ(tier, CookCacheHitTier::SHARED);
+    ASSERT_EQ(reused.size(), 1u);
+    EXPECT_EQ(reused.front(), texId);
+    EXPECT_TRUE(bundleB->FileExist(ProductFilePath(texId)));
+    ASSERT_EQ(batch.size(), 1u);
+
+    // Commit batched index once and verify lookup.
+    ASSERT_TRUE(CookCache::CommitIndexBatch(bundleB, batch));
+    ProductIndex idxB;
+    ASSERT_TRUE(ProductIndex::Load(bundleB, idxB));
+    EXPECT_EQ(idxB.Find("textures/facade.png"), texId);
+
+    // Read-through populated wsB local cache, so a subsequent lookup in wsB hits LOCAL even without shared DDC.
+    CookCache cacheBLocalOnly(wsB, {});
+    tier = CookCacheHitTier::NONE;
+    ASSERT_TRUE(cacheBLocalOnly.TryReuseObjects(cookKey, bundleB2, reused, "textures/facade.png", texId, &tier));
+    EXPECT_EQ(tier, CookCacheHitTier::LOCAL);
+
+    std::error_code ec;
+    std::filesystem::remove_all(wsARoot, ec);
+    std::filesystem::remove_all(wsBRoot, ec);
+    std::filesystem::remove_all(sharedDir, ec);
+}
+
+TEST(CookCacheTest, LocalCacheLruEvictsOldestEntriesWithinQuota)
+{
+    const auto          wsRoot = MakeTempDir("sky-ddc-lru");
+    NativeFileSystemPtr ws     = new NativeFileSystem(FilePath(wsRoot));
+    FileSystemPtr       bundle = ws->CreateSubSystem("products/common", true);
+
+    const std::string payload(4096, 'X');
+    const Uuid        idOld = Uuid::Create();
+    const Uuid        idMid = Uuid::Create();
+    const Uuid        idNew = Uuid::Create();
+    ASSERT_TRUE(WriteValidSprdV2Product(bundle, idOld, payload));
+    ASSERT_TRUE(WriteValidSprdV2Product(bundle, idMid, payload));
+    ASSERT_TRUE(WriteValidSprdV2Product(bundle, idNew, payload));
+
+    const std::string keyOld = CookCache::Sha256Hex({reinterpret_cast<const uint8_t *>("old"), 3});
+    const std::string keyMid = CookCache::Sha256Hex({reinterpret_cast<const uint8_t *>("mid"), 3});
+    const std::string keyNew = CookCache::Sha256Hex({reinterpret_cast<const uint8_t *>("new"), 3});
+
+    CookCache cache(ws);
+    ASSERT_TRUE(cache.StoreObjects(keyOld, {idOld}, bundle));
+    ASSERT_TRUE(cache.StoreObjects(keyMid, {idMid}, bundle));
+    ASSERT_TRUE(cache.StoreObjects(keyNew, {idNew}, bundle));
+
+    // Deterministic mtime ordering: keyOld < keyMid < keyNew.
+    const auto now = std::filesystem::file_time_type::clock::now();
+    std::error_code ec;
+    const auto      manifestOf = [&](const std::string &k) {
+        return wsRoot / "cache" / "cook_objects" / k.substr(0, 2) / (k + ".manifest");
+    };
+    std::filesystem::last_write_time(manifestOf(keyOld), now - std::chrono::seconds(30), ec);
+    std::filesystem::last_write_time(manifestOf(keyMid), now - std::chrono::seconds(15), ec);
+    std::filesystem::last_write_time(manifestOf(keyNew), now, ec);
+    ASSERT_FALSE(ec);
+
+    // Measure total size of 3 entries and set quota so exactly the oldest 1 entry must be evicted.
+    const auto probe = cache.PruneLocalCacheLru(0);
+    ASSERT_GT(probe.remainingBytes, 0u);
+    const uint64_t quotaTwo = (probe.remainingBytes * 2u) / 3u + 64u;
+
+    const auto pruned = cache.PruneLocalCacheLru(quotaTwo);
+    EXPECT_TRUE(pruned.succeeded);
+    EXPECT_EQ(pruned.removedEntries, 1u);
+    EXPECT_LE(pruned.remainingBytes, quotaTwo);
+    EXPECT_FALSE(std::filesystem::exists(manifestOf(keyOld)));
+    EXPECT_TRUE(std::filesystem::exists(manifestOf(keyMid)));
+    EXPECT_TRUE(std::filesystem::exists(manifestOf(keyNew)));
+
+    std::filesystem::remove_all(wsRoot, ec);
+}

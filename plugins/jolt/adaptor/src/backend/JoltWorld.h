@@ -269,6 +269,7 @@ namespace sky::phy {
         mutable PhysicsStatus                    status;
         bool                                     activation = false;
         std::vector<PhysicsObjectId>             staged;
+        uint32_t                                 unoptimizedBodyAdds = 0;
         bool                                     faulted            = false;
         float                                    interpolationAlpha = 0.f;
         uint32_t                                 worldTag           = 0;

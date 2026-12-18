@@ -157,6 +157,8 @@ namespace sky {
         }
         ProductStatus CheckSource(const Uuid &owner, const FileSystemPtr &fs, const FilePath &sourcePath) const override
         {
+            if (filesystem->FileExist(path.Parent() / FilePath(SOURCE_GROUP_PENDING)))
+                return {ProductError::Busy, "Source group publication is pending recovery"};
             if (owner != uuid || fs.Get() != filesystem.Get() || sourcePath != path)
                 return {ProductError::Stale, "Cook source transaction does not match its captured owner"};
             const auto     cancelled = [this] { return revision->load(std::memory_order_acquire) != expectedRevision; };

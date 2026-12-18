@@ -318,3 +318,35 @@ TEST(PhysicsComponentTest, LoadedActorsBindWhenPhysicsSubsystemIsBuilt)
     EXPECT_LT(transform->GetWorldTransform().translation.y, 4.5f);
     registry.Unregister();
 }
+
+TEST(JoltBackendTest, BatchActivationAndBroadPhaseOptimizationHandlesManyBodies)
+{
+    JoltBackend backend;
+    ASSERT_TRUE(backend.Init());
+    PhysicsWorldDesc desc;
+    desc.limits.bodies             = 2048;
+    desc.limits.bodyPairs          = 4096;
+    desc.limits.contactConstraints = 2048;
+    IPhysicsWorld *world           = backend.CreateWorld(desc);
+    ASSERT_NE(world, nullptr);
+
+    ASSERT_TRUE(world->BeginActivation(64));
+    for (int i = 0; i < 64; ++i) {
+        PhysicsBodyDesc bd;
+        bd.kind                  = (i < 48) ? BodyKind::Static : BodyKind::Dynamic;
+        bd.transform.translation = {static_cast<float>(i % 8) * 6.f, (i < 48) ? 0.f : 8.f, static_cast<float>(i / 8) * 6.f};
+        bd.shape                 = MakeBox(Vector3(1.f, 1.f, 1.f));
+        bd.filter                = CollisionFilter{1u, 0xFFFFFFFFu};
+        EXPECT_TRUE(IsValid(world->CreateBody(bd)));
+    }
+    world->EndActivation(true);
+    EXPECT_EQ(world->GetStats().bodyCount, 64u);
+
+    PhysicsQueryHit    hit;
+    PhysicsQueryFilter filter;
+    ASSERT_TRUE(world->Raycast(Vector3(0.f, 5.f, 0.f), Vector3(0.f, -1.f, 0.f), 10.f, filter, hit));
+    EXPECT_NEAR(hit.position.y, 1.f, 0.05f);
+
+    StepFor(*world, 10);
+    backend.DestroyWorld(world);
+}

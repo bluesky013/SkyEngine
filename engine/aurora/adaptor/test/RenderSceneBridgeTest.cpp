@@ -5,11 +5,13 @@
 #include <aurora/adaptor/components/CameraComponent.h>
 #include <aurora/adaptor/components/DirectLightComponent.h>
 #include <aurora/adaptor/components/EnvironmentComponent.h>
+#include <aurora/adaptor/components/InstancedStaticMeshComponent.h>
 #include <aurora/adaptor/components/LodGroupComponent.h>
 #include <aurora/adaptor/components/SkeletalMeshComponent.h>
 #include <aurora/adaptor/components/StaticMeshComponent.h>
 #include <aurora/adaptor/renderer/RenderSceneBridge.h>
 #include <aurora/adaptor/renderer/SceneAssetSource.h>
+#include <aurora/pipeline/ScenePostProcess.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
 #include <aurora/renderer/IRenderer.h>
 #include <aurora/renderer/ISkeletalPoseSource.h>
@@ -45,6 +47,10 @@ namespace {
         bool             pending       = false;
         bool             staticOpaque  = false;
         uint64_t         imageRevision = 1;
+        uint64_t         Revision() const override
+        {
+            return staticOpaque ? 2u : 1u;
+        }
         SceneImageResult ResolveImage(const Uuid &id, RendererInfo info, SceneImageUsage) override
         {
             if (pending)
@@ -814,6 +820,38 @@ TEST_F(SceneBridgeTest, InitialInvalidGroundAlbedoNeverPublishesSceneSettings)
     ASSERT_EQ(valid.extensions.size(), 1u);
     const SceneViewSettings expected{.hdr = 1, .cloudMultipleScattering = 0, .groundAlbedo = {0.f, 0.5f, 1.f}};
     EXPECT_EQ(valid.extensions.front().bytes, SceneViewInput(Name("aurora.scene"), {0, 1}, expected).bytes);
+}
+
+TEST_F(SceneBridgeTest, EnvironmentPostProcessSettingsEmitValidatedExtension)
+{
+    auto *environment = world->CreateActor()->AddComponent<EnvironmentComponent>();
+    bridge.SetWorld(world.Get());
+    const auto sync = [&] {
+        FramePacket packet;
+        packet.sequence = ++sequence;
+        EXPECT_FALSE(bridge.Append(packet, SCENE, {0, 1}));
+        return packet;
+    };
+    EXPECT_EQ(sync().extensions.size(), 1u);
+
+    ScenePostProcessSettings post;
+    post.gtao.enabled   = true;
+    post.gtao.radius    = 2.5f;
+    post.gtao.intensity = 0.75f;
+    post.ssr.enabled    = true;
+    post.ssr.intensity  = 0.6f;
+    EXPECT_TRUE(environment->SetPostProcessSettings(post));
+
+    const auto enabled = sync();
+    ASSERT_EQ(enabled.extensions.size(), 2u);
+    EXPECT_EQ(enabled.extensions[1].bytes, ScenePostProcessInput(Name("aurora.scene"), {0, 1}, post).bytes);
+
+    ScenePostProcessSettings invalid = post;
+    invalid.gtao.directions          = 0u;
+    EXPECT_FALSE(environment->SetPostProcessSettings(invalid));
+
+    EXPECT_TRUE(environment->SetHdr(false));
+    EXPECT_EQ(sync().extensions.size(), 1u);
 }
 
 TEST(SceneMeshConversion, SharedSectionsValidateIndicesAndOwnedBacking)
@@ -1633,4 +1671,195 @@ TEST_F(SceneBridgeTest, LodGroupComponentResolvesLevelZeroMeshAndEmitsIncrementa
     EXPECT_FLOAT_EQ(moved.front().world.v[14], 4.0f);
 
     std::filesystem::remove_all(root, error);
+}
+
+TEST_F(SceneBridgeTest, LodGroupComponentEmitsAllLevelsWithNonOverlappingDistanceBands)
+{
+    std::error_code error;
+    const auto      root = std::filesystem::temp_directory_path(error) / ("sky-lod-multi-" + Uuid::Create().ToString());
+    ASSERT_FALSE(error);
+    auto               *manager    = AssetManager::Get();
+    const auto          bundle     = "lod-multi-" + Uuid::Create().ToString();
+    NativeFileSystemPtr filesystem = new NativeFileSystem(FilePath(root));
+    manager->AddAssetProductBundle(new HashedAssetBundle(filesystem, bundle));
+
+    const Uuid lodUuid   = Uuid::Create();
+    const Uuid mesh0Uuid = Uuid::CreateWithSeed(910);
+    const Uuid mesh1Uuid = Uuid::CreateWithSeed(911);
+    const Uuid mesh2Uuid = Uuid::CreateWithSeed(912);
+    {
+        auto asset = std::static_pointer_cast<Asset<aurora::LodGroup>>(
+            manager->CreateBuildAsset(lodUuid, Name(AssetTraits<aurora::LodGroup>::ASSET_TYPE.data())));
+        ASSERT_NE(asset, nullptr);
+        asset->Data().levels.push_back({1.0f, mesh0Uuid});
+        asset->Data().levels.push_back({0.25f, mesh1Uuid});
+        asset->Data().levels.push_back({0.1f, mesh2Uuid});
+        ASSERT_TRUE(manager->SaveAsset(asset, bundle));
+    }
+
+    auto *actor = world->CreateActor();
+    auto *lod   = actor->AddComponent<LodGroupComponent>();
+    lod->SetCastShadow(true);
+    lod->SetLodGroupUuid(lodUuid);
+    ASSERT_NE(lod->GetLodGroupAsset(), nullptr);
+    lod->GetLodGroupAsset()->BlockUntilLoaded();
+    ASSERT_TRUE(lod->IsLodGroupLoaded());
+
+    bridge.SetWorld(world.Get());
+    const auto packet  = Sync();
+    const auto created = Commands<CreateRenderEntity>(packet);
+    ASSERT_EQ(created.size(), 3u);
+    EXPECT_EQ(created[0].mesh->mesh.resource.product, mesh0Uuid);
+    EXPECT_EQ(created[1].mesh->mesh.resource.product, mesh1Uuid);
+    EXPECT_EQ(created[2].mesh->mesh.resource.product, mesh2Uuid);
+
+    EXPECT_FLOAT_EQ(created[0].visibility.minDrawDistance, 0.f);
+    EXPECT_GT(created[0].visibility.maxDrawDistance, 0.f);
+    EXPECT_FLOAT_EQ(created[1].visibility.minDrawDistance, created[0].visibility.maxDrawDistance);
+    EXPECT_GT(created[1].visibility.maxDrawDistance, created[1].visibility.minDrawDistance);
+    EXPECT_FLOAT_EQ(created[2].visibility.minDrawDistance, created[1].visibility.maxDrawDistance);
+    EXPECT_FLOAT_EQ(created[2].visibility.maxDrawDistance, 0.f);
+
+    std::filesystem::remove_all(root, error);
+}
+
+TEST_F(SceneBridgeTest, InstancedStaticMeshComponentSubmitsSingleEntityAndUpdatesBatch)
+{
+    const Uuid meshUuid = Uuid::CreateWithSeed(950);
+    auto      *actor    = world->CreateActor();
+    auto      *inst     = actor->AddComponent<InstancedStaticMeshComponent>();
+    inst->SetMeshUuid(meshUuid);
+    inst->SetCastShadow(true);
+    inst->SetReceiveShadow(true);
+    inst->SetDrawDistanceRange(0.f, 250.f);
+    for (int i = 0; i < 50; ++i) {
+        Matrix4 m = RenderIdentityMatrix();
+        m.v[12]   = static_cast<float>(i) * 4.f;
+        inst->AddInstance(m);
+    }
+
+    bridge.SetWorld(world.Get());
+    const auto first   = Sync();
+    const auto created = Commands<CreateRenderEntity>(first);
+    ASSERT_EQ(created.size(), 1u);
+    ASSERT_TRUE(created.front().mesh.has_value());
+    EXPECT_EQ(created.front().mesh->mesh.resource.product, meshUuid);
+    EXPECT_TRUE(created.front().mesh->castShadow);
+    EXPECT_FLOAT_EQ(created.front().visibility.maxDrawDistance, 250.f);
+    ASSERT_NE(created.front().instances, nullptr);
+    EXPECT_EQ(created.front().instances->transforms.size(), 50u);
+
+    // Unchanged frame emits zero commands.
+    const auto unchanged = Sync();
+    EXPECT_TRUE(Commands<CreateRenderEntity>(unchanged).empty());
+    EXPECT_TRUE(Commands<SetRenderInstances>(unchanged).empty());
+
+    // Adding an instance updates via SetRenderInstances without recreating the entity.
+    Matrix4 extra = RenderIdentityMatrix();
+    extra.v[12]   = 200.f;
+    inst->AddInstance(extra);
+    const auto updated = Sync();
+    EXPECT_TRUE(Commands<CreateRenderEntity>(updated).empty());
+    const auto setInst = Commands<SetRenderInstances>(updated);
+    ASSERT_EQ(setInst.size(), 1u);
+    ASSERT_NE(setInst.front().instances, nullptr);
+    EXPECT_EQ(setInst.front().instances->transforms.size(), 51u);
+    EXPECT_GT(setInst.front().instances->revision, created.front().instances->revision);
+}
+
+TEST_F(SceneBridgeTest, IncrementalDirtySyncSkipsUntouchedActorsAndPatchesSnapshot)
+{
+    constexpr size_t COUNT = 64;
+    std::vector<Actor *> actors;
+    actors.reserve(COUNT);
+    for (size_t i = 0; i < COUNT; ++i) {
+        auto *actor = world->CreateActor();
+        actor->GetComponent<TransformComponent>()->SetLocalTranslation({static_cast<float>(i), 0.f, 0.f});
+        actor->AddComponent<StaticMeshComponent>()->SetMeshUuid(Uuid::CreateWithSeed(1000 + static_cast<uint32_t>(i)));
+        actors.push_back(actor);
+    }
+
+    bridge.EnableGeometrySnapshots(true);
+    bridge.SetWorld(world.Get());
+
+    const auto initialPacket = Sync();
+    EXPECT_EQ(bridge.LastAppendEvaluatedActorCount(), COUNT);
+    EXPECT_EQ(Commands<CreateRenderEntity>(initialPacket).size(), COUNT);
+    const auto initialSnapshot = bridge.GeometrySnapshot();
+    ASSERT_NE(initialSnapshot, nullptr);
+    ASSERT_EQ(initialSnapshot->instances.size(), COUNT);
+
+    // Steady-state frame evaluates zero actors and preserves the immutable snapshot instance.
+    const auto steadyPacket = Sync();
+    EXPECT_EQ(bridge.LastAppendEvaluatedActorCount(), 0u);
+    EXPECT_TRUE(steadyPacket.commands.empty());
+    EXPECT_TRUE(steadyPacket.releasedResources.empty());
+    EXPECT_EQ(bridge.GeometrySnapshot(), initialSnapshot);
+
+    // Moving a single actor evaluates only that actor and emits an incremental snapshot delta.
+    Actor *movedActor = actors[17];
+    movedActor->GetComponent<TransformComponent>()->SetLocalTranslation({100.f, 20.f, -5.f});
+    const auto movePacket = Sync();
+    EXPECT_EQ(bridge.LastAppendEvaluatedActorCount(), 1u);
+    const auto transformUpdates = Commands<SetRenderTransform>(movePacket);
+    ASSERT_EQ(transformUpdates.size(), 1u);
+    EXPECT_FLOAT_EQ(transformUpdates.front().world.v[12], 100.f);
+    EXPECT_FLOAT_EQ(transformUpdates.front().world.v[13], 20.f);
+    EXPECT_FLOAT_EQ(transformUpdates.front().world.v[14], -5.f);
+    const auto movedSnapshot = bridge.GeometrySnapshot();
+    ASSERT_NE(movedSnapshot, nullptr);
+    EXPECT_EQ(movedSnapshot->baseVersion, initialSnapshot->version);
+    EXPECT_EQ(movedSnapshot->instances.size(), COUNT);
+    ASSERT_EQ(movedSnapshot->changed.size(), 1u);
+    EXPECT_TRUE(movedSnapshot->removed.empty());
+    EXPECT_EQ(movedSnapshot->instances[movedSnapshot->changed.front()].actor, movedActor->GetUuid());
+    EXPECT_FLOAT_EQ(movedSnapshot->instances[movedSnapshot->changed.front()].world.v[12], 100.f);
+
+    // Updating a render component setter marks only that actor dirty.
+    Actor *editedActor = actors[5];
+    editedActor->GetComponent<StaticMeshComponent>()->SetMaterialUuid(Uuid::CreateWithSeed(5555));
+    const auto editPacket = Sync();
+    EXPECT_EQ(bridge.LastAppendEvaluatedActorCount(), 1u);
+    const auto editedSnapshot = bridge.GeometrySnapshot();
+    ASSERT_NE(editedSnapshot, nullptr);
+    EXPECT_EQ(editedSnapshot->baseVersion, movedSnapshot->version);
+    ASSERT_EQ(editedSnapshot->changed.size(), 1u);
+    EXPECT_EQ(editedSnapshot->instances[editedSnapshot->changed.front()].actor, editedActor->GetUuid());
+    EXPECT_EQ(editedSnapshot->instances[editedSnapshot->changed.front()].material, Uuid::CreateWithSeed(5555));
+
+    // Detaching one actor destroys only its entity and releases only its unique mesh resource without scanning peers.
+    const Uuid detachedId = actors[3]->GetUuid();
+    auto       detached   = world->DetachFromWorld(actors[3]);
+    ASSERT_NE(detached, nullptr);
+    const auto detachPacket = Sync();
+    EXPECT_EQ(bridge.LastAppendEvaluatedActorCount(), 0u);
+    EXPECT_EQ(Commands<DestroyRenderEntity>(detachPacket).size(), 1u);
+    EXPECT_EQ(detachPacket.releasedResources.size(), 1u);
+    const auto detachedSnapshot = bridge.GeometrySnapshot();
+    ASSERT_NE(detachedSnapshot, nullptr);
+    EXPECT_EQ(detachedSnapshot->baseVersion, editedSnapshot->version);
+    EXPECT_EQ(detachedSnapshot->instances.size(), COUNT - 1u);
+    EXPECT_TRUE(detachedSnapshot->changed.empty());
+    ASSERT_EQ(detachedSnapshot->removed.size(), 1u);
+    EXPECT_EQ(detachedSnapshot->removed.front(), detachedId);
+
+    // Re-attaching an actor evaluates only the newly attached actor.
+    Actor *reattached = world->AttachToWorld(std::move(detached));
+    ASSERT_NE(reattached, nullptr);
+    const auto attachPacket = Sync();
+    EXPECT_EQ(bridge.LastAppendEvaluatedActorCount(), 1u);
+    EXPECT_EQ(Commands<CreateRenderEntity>(attachPacket).size(), 1u);
+    const auto reattachedSnapshot = bridge.GeometrySnapshot();
+    ASSERT_NE(reattachedSnapshot, nullptr);
+    EXPECT_EQ(reattachedSnapshot->baseVersion, detachedSnapshot->version);
+    EXPECT_EQ(reattachedSnapshot->instances.size(), COUNT);
+    ASSERT_EQ(reattachedSnapshot->changed.size(), 1u);
+    EXPECT_EQ(reattachedSnapshot->instances[reattachedSnapshot->changed.front()].actor, detachedId);
+    EXPECT_TRUE(reattachedSnapshot->removed.empty());
+
+    // Final steady-state frame is back to O(1) zero-actor evaluation.
+    const auto finalSteady = Sync();
+    EXPECT_EQ(bridge.LastAppendEvaluatedActorCount(), 0u);
+    EXPECT_TRUE(finalSteady.commands.empty());
+    EXPECT_EQ(bridge.GeometrySnapshot(), reattachedSnapshot);
 }

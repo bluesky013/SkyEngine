@@ -3,6 +3,7 @@
 // asset writer round-trips, config presets.
 //
 
+#include <aurora/cook/lodgroup/HlodClusterBuilder.h>
 #include <aurora/cook/mesh/MeshAssembler.h>
 #include <aurora/cook/mesh/MeshAssetWriter.h>
 #include <aurora/cook/mesh/MeshBuildConfig.h>
@@ -98,6 +99,33 @@ TEST(MeshCookSourceTest, RejectGarbage)
 {
     CookMeshSource source;
     EXPECT_FALSE(LoadMeshSource(ToBytes("not a mesh"), ".obj", source));
+}
+
+TEST(MeshCookSourceTest, NamedMaterialsResolvePerBindingAndPreserveOutputOnFailure)
+{
+    std::vector<CookMeshSource> sources(2);
+    sources[0].materialNames             = {"stone", "glass"};
+    sources[1].materialNames             = {"glass", "stone"};
+    const std::string              stone = "10000000-0000-0000-0000-000000000001";
+    const std::string              glass = "10000000-0000-0000-0000-000000000002";
+    const std::string              valid = "{\"stone\":\"" + stone + "\",\"glass\":\"" + glass + "\"}";
+    std::vector<std::vector<Uuid>> slots;
+    ASSERT_TRUE(ResolveMeshSourceMaterials({}, sources, valid, slots));
+    ASSERT_EQ(slots.size(), 2U);
+    EXPECT_EQ(slots[0], (std::vector<Uuid>{Uuid::CreateFromString(stone), Uuid::CreateFromString(glass)}));
+    EXPECT_EQ(slots[1], (std::vector<Uuid>{Uuid::CreateFromString(glass), Uuid::CreateFromString(stone)}));
+    const auto previous = slots;
+    for (const auto &invalid :
+         {std::string("[]"), std::string("{}"), std::string("{\"stone\":4}"), "{\"stone\":\"" + stone + "\"}",
+          "{\"stone\":\"" + stone + "\",\"stone\":\"" + glass + "\"}", valid.substr(0, valid.size() - 1) + ",\"unused\":\"" + stone + "\"}",
+          std::string("{\"stone\":\"g0000000-0000-0000-0000-000000000001\"}"), std::string("{\"stone\":\"00000000-0000-0000-0000-000000000000\"}")}) {
+        EXPECT_FALSE(ResolveMeshSourceMaterials({}, sources, invalid, slots)) << invalid;
+        EXPECT_EQ(slots, previous);
+    }
+    MeshBuildConfig fallback;
+    fallback.defaultMaterial = Uuid::CreateFromString(stone);
+    ASSERT_TRUE(ResolveMeshSourceMaterials(fallback, sources, {}, slots));
+    EXPECT_EQ(slots[0], (std::vector<Uuid>(2, fallback.defaultMaterial)));
 }
 
 TEST(MeshCookAssembleTest, InterleavedStreamLayout)
@@ -293,4 +321,171 @@ TEST(MeshCookConfigTest, CommonOverridesDefaultsAndReloadKeepsOnlyDeclaredBundle
     EXPECT_EQ(key, "custom");
     EXPECT_FALSE(config->optimize);
     EXPECT_FALSE(config->defaultMaterial);
+}
+
+TEST(MeshCookConfigTest, LoadJsonParsesAndValidatesLodSettings)
+{
+    MeshBuildPresets presets;
+    ASSERT_TRUE(presets.LoadJson(
+        R"({"bundles":{"city":{"lodLevels":4,"lodTargetRatio":0.45,"lodTargetError":0.03,"lodDistanceScale":5.0}}})"));
+    std::string key;
+    const auto *cfg = presets.Resolve("city", key);
+    ASSERT_NE(cfg, nullptr);
+    EXPECT_EQ(cfg->lodLevels, 4u);
+    EXPECT_FLOAT_EQ(cfg->lodTargetRatio, 0.45f);
+    EXPECT_FLOAT_EQ(cfg->lodTargetError, 0.03f);
+    EXPECT_FLOAT_EQ(cfg->lodDistanceScale, 5.0f);
+
+    EXPECT_FALSE(presets.LoadJson(R"({"bundles":{"bad":{"lodLevels":0}}})"));
+    EXPECT_FALSE(presets.LoadJson(R"({"bundles":{"bad":{"lodLevels":9}}})"));
+    EXPECT_FALSE(presets.LoadJson(R"({"bundles":{"bad":{"lodTargetRatio":1.0}}})"));
+    EXPECT_FALSE(presets.LoadJson(R"({"bundles":{"bad":{"lodTargetError":0.0}}})"));
+    EXPECT_FALSE(presets.LoadJson(R"({"bundles":{"bad":{"lodDistanceScale":0.0}}})"));
+}
+
+TEST(MeshCookWriterTest, MeshOptimizerGeneratesSimplifiedExtraLodsAndRoundTripsV7)
+{
+    // Build a 16x16 subdivided terrain-like patch (512 triangles) so meshopt_simplify produces multiple LODs.
+    constexpr uint32_t  kGrid = 16;
+    CookMeshSource      source;
+    MeshSourcePrimitive prim;
+    prim.transform = Matrix4::Identity();
+    for (uint32_t z = 0; z <= kGrid; ++z) {
+        for (uint32_t x = 0; x <= kGrid; ++x) {
+            const float fx = static_cast<float>(x);
+            const float fz = static_cast<float>(z);
+            const float fy = 0.25f * std::sin(fx * 0.5f) * std::cos(fz * 0.5f);
+            prim.positions.push_back({fx, fy, fz});
+            prim.normals.push_back({0.f, 1.f, 0.f});
+            prim.uvs.push_back({fx / float(kGrid), fz / float(kGrid)});
+        }
+    }
+    for (uint32_t z = 0; z < kGrid; ++z) {
+        for (uint32_t x = 0; x < kGrid; ++x) {
+            const uint32_t i0 = z * (kGrid + 1) + x;
+            const uint32_t i1 = i0 + 1;
+            const uint32_t i2 = i0 + (kGrid + 1);
+            const uint32_t i3 = i2 + 1;
+            prim.indices.insert(prim.indices.end(), {i0, i2, i1, i1, i2, i3});
+        }
+    }
+    source.primitives.push_back(std::move(prim));
+    source.materialNames = {"surface"};
+
+    MeshBuildConfig cfg;
+    cfg.lodLevels        = 3;
+    cfg.lodTargetRatio   = 0.5f;
+    cfg.lodTargetError   = 0.05f;
+    cfg.lodDistanceScale = 4.0f;
+
+    CookedMesh cooked;
+    ASSERT_TRUE(MeshAssembler({&source, &cfg, &cooked}).DoWork());
+    ASSERT_TRUE(MeshOptimizer({&cooked, &cfg}).DoWork());
+    ASSERT_EQ(cooked.extraLods.size(), 2u);
+    EXPECT_GT(cooked.indexCount, cooked.extraLods[0].indexCount);
+    EXPECT_GT(cooked.extraLods[0].indexCount, cooked.extraLods[1].indexCount);
+    EXPECT_GT(cooked.extraLods[0].distance, 0.f);
+    EXPECT_GT(cooked.extraLods[1].distance, cooked.extraLods[0].distance);
+
+    MeshAssetData written;
+    WriteMeshAsset(cooked, written);
+    ASSERT_EQ(written.extraLods.size(), 2u);
+    ASSERT_EQ(written.extraLodIndexData.size(), 2u);
+
+    MeshAssetData loaded;
+    RoundTrip(written, loaded);
+    EXPECT_TRUE(loaded.IsLoadValid()) << loaded.validation.message;
+    ASSERT_EQ(loaded.extraLods.size(), 2u);
+    EXPECT_FLOAT_EQ(loaded.extraLods[0].distance, written.extraLods[0].distance);
+    EXPECT_FLOAT_EQ(loaded.extraLods[1].distance, written.extraLods[1].distance);
+    EXPECT_EQ(loaded.extraLods[0].indexCount, written.extraLods[0].indexCount);
+    EXPECT_EQ(loaded.extraLods[1].indexCount, written.extraLods[1].indexCount);
+    EXPECT_EQ(loaded.extraLods[0].indexOffset, written.indexOffset + written.indexSize);
+    EXPECT_EQ(loaded.extraLods[1].indexOffset, written.extraLods[0].indexOffset + written.extraLods[0].indexSize);
+}
+
+TEST(HlodClusterBuilderTest, GroupsBySpatialGridMergesAndSimplifiesToValidV7Proxy)
+{
+    auto makeSubdividedPatch = [](float ox, float oz, const Vector4 &color, const Uuid &mat) {
+        constexpr uint32_t kGrid = 8;
+        HlodSourceMesh     src;
+        src.worldTransform = Matrix4::Identity();
+        src.worldTransform.v[12] = ox;
+        src.worldTransform.v[14] = oz;
+        src.baseColor = color;
+        src.material  = mat;
+        for (uint32_t z = 0; z <= kGrid; ++z) {
+            for (uint32_t x = 0; x <= kGrid; ++x) {
+                const float fx = static_cast<float>(x) * 4.f;
+                const float fz = static_cast<float>(z) * 4.f;
+                const float fy = 0.5f * std::sin(fx * 0.25f) * std::cos(fz * 0.25f);
+                src.positions.push_back({fx, fy, fz});
+                src.normals.push_back({0.f, 1.f, 0.f});
+                src.uvs.push_back({float(x) / float(kGrid), float(z) / float(kGrid)});
+            }
+        }
+        for (uint32_t z = 0; z < kGrid; ++z) {
+            for (uint32_t x = 0; x < kGrid; ++x) {
+                const uint32_t i0 = z * (kGrid + 1) + x;
+                const uint32_t i1 = i0 + 1;
+                const uint32_t i2 = i0 + (kGrid + 1);
+                const uint32_t i3 = i2 + 1;
+                src.indices.insert(src.indices.end(), {i0, i2, i1, i1, i2, i3});
+            }
+        }
+        return src;
+    };
+
+    const Uuid matA = Uuid::CreateWithSeed(1001);
+    const Uuid matB = Uuid::CreateWithSeed(1002);
+    const Uuid proxyMat = Uuid::CreateWithSeed(1003);
+
+    // 2 buildings in cluster (0, 0), 1 building in cluster (1, 0) at 512m grid size.
+    std::vector<HlodSourceMesh> items;
+    items.push_back(makeSubdividedPatch(50.f, 50.f, {0.8f, 0.7f, 0.6f, 1.f}, matA));
+    items.push_back(makeSubdividedPatch(200.f, 120.f, {0.5f, 0.6f, 0.7f, 1.f}, matB));
+    items.push_back(makeSubdividedPatch(600.f, 100.f, {0.4f, 0.4f, 0.5f, 1.f}, matA));
+
+    HlodBuildConfig cfg;
+    cfg.clusterSize         = 512.f;
+    cfg.targetRatio         = 0.25f;
+    cfg.maxClusterTriangles = 1024;
+    cfg.targetError         = 0.1f;
+    cfg.mergeMaterials      = true;
+    cfg.proxyMaterial       = proxyMat;
+
+    std::vector<HlodClusterProxy> clusters;
+    const auto status = BuildHlodClusters(items, cfg, clusters);
+    ASSERT_TRUE(status) << status.message;
+    ASSERT_EQ(clusters.size(), 2u);
+
+    // Cluster (0, 0) merged 2 items (256 tris) and simplified significantly.
+    EXPECT_EQ(clusters[0].gridX, 0);
+    EXPECT_EQ(clusters[0].gridZ, 0);
+    EXPECT_EQ(clusters[0].sourceItemCount, 2u);
+    EXPECT_EQ(clusters[0].sourceTriangleCount, 256u);
+    EXPECT_GT(clusters[0].proxyTriangleCount, 0u);
+    EXPECT_LT(clusters[0].proxyTriangleCount, clusters[0].sourceTriangleCount);
+    ASSERT_EQ(clusters[0].asset.materials.size(), 1u);
+    EXPECT_EQ(clusters[0].asset.materials[0], proxyMat);
+
+    // Cluster (1, 0) has 1 item (128 tris).
+    EXPECT_EQ(clusters[1].gridX, 1);
+    EXPECT_EQ(clusters[1].gridZ, 0);
+    EXPECT_EQ(clusters[1].sourceItemCount, 1u);
+    EXPECT_LT(clusters[1].proxyTriangleCount, clusters[1].sourceTriangleCount);
+
+    // Verify generated proxy MeshAssetData round-trips cleanly as valid v7 asset.
+    MeshAssetData loaded;
+    RoundTrip(clusters[0].asset, loaded);
+    EXPECT_TRUE(loaded.IsLoadValid()) << loaded.validation.message;
+    EXPECT_EQ(loaded.indexCount, clusters[0].proxyTriangleCount * 3u);
+    EXPECT_EQ(loaded.materials, clusters[0].asset.materials);
+
+    // Also verify ExtractHlodSourceFromCooked round-trips a CookedMesh into HLOD input.
+    HlodSourceMesh extracted;
+    const auto     extractStatus = ExtractHlodSourceFromCooked(clusters[0].cooked, Matrix4::Identity(), {1.f, 1.f, 1.f, 1.f}, proxyMat, extracted);
+    ASSERT_TRUE(extractStatus) << extractStatus.message;
+    EXPECT_EQ(extracted.indices.size(), clusters[0].cooked.indexCount);
+    EXPECT_EQ(extracted.positions.size(), clusters[0].cooked.vertexCount);
 }

@@ -145,6 +145,7 @@ namespace sky::editor {
         std::unique_ptr<scene::SceneStage>    stage;
         WorldPtr                              world;
         std::unordered_map<Uuid, std::string> uuidToPath;
+        std::vector<EditorOutlineItem>        outlineCache;
         std::unordered_map<std::string, Any>  configCache;
         std::string                           lastError;
         uint64_t                              editRevision         = 0;
@@ -171,13 +172,23 @@ namespace sky::editor {
         void RefreshIndex()
         {
             uuidToPath.clear();
+            outlineCache.clear();
             if (!stage) {
                 return;
             }
-            for (const auto &prim : stage->CollectPrims()) {
+            const auto summaries = stage->CollectPrimSummaries();
+            outlineCache.reserve(summaries.size());
+            for (const auto &prim : summaries) {
                 if (prim.uuid) {
                     uuidToPath.emplace(prim.uuid, prim.path);
                 }
+                uint32_t depth = 0;
+                for (const char c : prim.path) {
+                    if (c == '/') {
+                        ++depth;
+                    }
+                }
+                outlineCache.push_back({prim.uuid, prim.name, depth > 2 ? depth - 2 : 0});
             }
         }
 
@@ -242,15 +253,18 @@ namespace sky::editor {
                 return false;
             }
 
-            // 1. Detach removed prims.
+            // 1. Detach removed prims (deepest children first so transform hierarchies detach cleanly).
             if (!changes.removedPrims.empty()) {
-                std::vector<Uuid> toRemove;
+                std::vector<std::pair<std::string, Uuid>> toRemove;
                 for (const auto &[id, p] : uuidToPath) {
                     if (std::find(changes.removedPrims.begin(), changes.removedPrims.end(), p) != changes.removedPrims.end()) {
-                        toRemove.push_back(id);
+                        toRemove.emplace_back(p, id);
                     }
                 }
-                for (const auto &id : toRemove) {
+                std::sort(toRemove.begin(), toRemove.end(),
+                          [](const auto &a, const auto &b) { return a.first.size() > b.first.size(); });
+                for (const auto &[path, id] : toRemove) {
+                    (void)path;
                     if (auto *actor = world->GetActorByUuid(id)) {
                         if (!world->DetachFromWorld(actor)) {
                             return false;
@@ -324,14 +338,17 @@ namespace sky::editor {
             }
 
             // 3. Display renames (O(1)).
-            for (const auto &path : changes.renamedPrims) {
-                scene::ComposedPrim prim;
-                if (!stage->ReadPrim(path, prim)) {
-                    return false;
+            if (!changes.renamedPrims.empty()) {
+                for (const auto &path : changes.renamedPrims) {
+                    scene::ComposedPrim prim;
+                    if (!stage->ReadPrim(path, prim)) {
+                        return false;
+                    }
+                    if (auto *actor = world->GetActorByUuid(prim.uuid)) {
+                        actor->SetName(prim.name);
+                    }
                 }
-                if (auto *actor = world->GetActorByUuid(prim.uuid)) {
-                    actor->SetName(prim.name);
-                }
+                RefreshIndex();
             }
 
             // 4. Local transform updates (O(1)).
@@ -508,6 +525,11 @@ namespace sky::editor {
 
     bool LayeredSceneDocument::Load()
     {
+        return LoadWithPolicy(scene::SceneLoadPolicy::LOAD_ALL);
+    }
+
+    bool LayeredSceneDocument::LoadWithPolicy(scene::SceneLoadPolicy policy)
+    {
         std::string content;
         if (!ReadString(FilePath(impl->context.path), content)) {
             return impl->Fail("Cannot read scene file: " + impl->context.path);
@@ -518,7 +540,7 @@ namespace sky::editor {
         }
 
         std::unique_ptr<scene::SceneStage> opened;
-        if (!impl->Check(scene::SceneStage::Open(impl->context.path, opened))) {
+        if (!impl->Check(scene::SceneStage::Open(impl->context.path, opened, policy))) {
             return false;
         }
         impl->stage = std::move(opened);
@@ -707,6 +729,58 @@ namespace sky::editor {
         return impl->CommitLayerEdit(*this, targetLayer, [&]() {
             return impl->Check(impl->stage->SaveSubtreeAsPrefab(path, prefabAbsolutePath, replaceWithReference));
         });
+    }
+
+    bool LayeredSceneDocument::LoadPayload(const std::string &primPath, bool recursive)
+    {
+        if (!impl->stage) {
+            return impl->Fail("Scene stage is not open");
+        }
+        impl->capturedChanges = {};
+        if (!impl->Check(impl->stage->LoadPayload(primPath, recursive))) {
+            return false;
+        }
+        if (!impl->capturedChanges.Empty()) {
+            bool validationFailed = false;
+            if (!impl->TryApplyIncrementalSync(impl->capturedChanges, validationFailed)) {
+                if (validationFailed || !impl->RebuildWorldProjection()) {
+                    return false;
+                }
+            }
+        }
+        ++impl->editRevision;
+        return true;
+    }
+
+    bool LayeredSceneDocument::UnloadPayload(const std::string &primPath)
+    {
+        if (!impl->stage) {
+            return impl->Fail("Scene stage is not open");
+        }
+        impl->capturedChanges = {};
+        if (!impl->Check(impl->stage->UnloadPayload(primPath))) {
+            return false;
+        }
+        if (!impl->capturedChanges.Empty()) {
+            bool validationFailed = false;
+            if (!impl->TryApplyIncrementalSync(impl->capturedChanges, validationFailed)) {
+                if (validationFailed || !impl->RebuildWorldProjection()) {
+                    return false;
+                }
+            }
+        }
+        ++impl->editRevision;
+        return true;
+    }
+
+    bool LayeredSceneDocument::IsPayloadLoaded(const std::string &primPath) const
+    {
+        return impl->stage && impl->stage->IsPayloadLoaded(primPath);
+    }
+
+    std::vector<std::string> LayeredSceneDocument::CollectPayloadPrimPaths() const
+    {
+        return impl->stage ? impl->stage->CollectPayloadPrimPaths() : std::vector<std::string>{};
     }
 
     SceneExportDocumentResult LayeredSceneDocument::ExportScene(const SceneExportDocumentRequest &request) const
@@ -1342,20 +1416,7 @@ namespace sky::editor {
 
     std::vector<EditorOutlineItem> LayeredSceneDocument::Outline() const
     {
-        std::vector<EditorOutlineItem> items;
-        if (!impl->stage) {
-            return items;
-        }
-        for (const auto &prim : impl->stage->CollectPrims()) {
-            uint32_t depth = 0;
-            for (const char c : prim.path) {
-                if (c == '/') {
-                    ++depth;
-                }
-            }
-            items.push_back({prim.uuid, prim.name, depth > 2 ? depth - 2 : 0});
-        }
-        return items;
+        return impl->outlineCache;
     }
 
     bool LayeredSceneDocument::CanEditProperty(const Uuid &entity, const PropertyDescriptor &property) const

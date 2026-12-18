@@ -1,5 +1,5 @@
 // Generated from aurora/pipeline/BloomPass.h; do not edit.
-// Inputs: d9455f0a12829bda54aa1415731f634ec84ed48e55d25800ee4bc235a707292f; exporter: ee42e0a2c193b06c9b0503fea4a45b1fe22818f0143090d748b907c5ae7d1a91
+// Inputs: d9455f0a12829bda54aa1415731f634ec84ed48e55d25800ee4bc235a707292f; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
 #pragma once
 
 #ifndef AURORA_DECLARATION_ATTRIBUTES

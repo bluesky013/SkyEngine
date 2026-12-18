@@ -41,6 +41,10 @@
                         "include": "aurora/pipeline/SkinningBatch.h"
                     },
                     {
+                        "source": "pipeline/shaders/InstanceBatch.h",
+                        "include": "aurora/pipeline/InstanceBatch.h"
+                    },
+                    {
                         "source": "pipeline/shaders/SceneBatch.h",
                         "include": "aurora/pipeline/SceneBatch.h"
                     },
@@ -95,6 +99,38 @@
                     {
                         "source": "pipeline/shaders/SelectionOutlinePass.h",
                         "include": "aurora/pipeline/SelectionOutlinePass.h"
+                    },
+                    {
+                        "source": "pipeline/shaders/HiZPass.h",
+                        "include": "aurora/pipeline/HiZPass.h"
+                    },
+                    {
+                        "source": "pipeline/shaders/GpuCullPass.h",
+                        "include": "aurora/pipeline/GpuCullPass.h"
+                    },
+                    {
+                        "source": "pipeline/shaders/SceneDecalPass.h",
+                        "include": "aurora/pipeline/SceneDecalPass.h"
+                    },
+                    {
+                        "source": "pipeline/shaders/PbrMaterialBlock.h",
+                        "include": "aurora/pipeline/PbrMaterialBlock.h"
+                    },
+                    {
+                        "source": "pipeline/shaders/FacadeMaterialBlock.h",
+                        "include": "aurora/pipeline/FacadeMaterialBlock.h"
+                    },
+                    {
+                        "source": "pipeline/shaders/WaterMaterialBlock.h",
+                        "include": "aurora/pipeline/WaterMaterialBlock.h"
+                    },
+                    {
+                        "source": "pipeline/shaders/GtaoPass.h",
+                        "include": "aurora/pipeline/GtaoPass.h"
+                    },
+                    {
+                        "source": "pipeline/shaders/SsrPass.h",
+                        "include": "aurora/pipeline/SsrPass.h"
                     }
                 ],
                 "programs": [
@@ -143,6 +179,26 @@
                                 "SHADOWS": 1,
                                 "IBL": 1,
                                 "SKINNED": 1
+                            },
+                            {
+                                "SKINNED": 0,
+                                "INSTANCED": 1
+                            },
+                            {
+                                "SHADOWS": 1,
+                                "SKINNED": 0,
+                                "INSTANCED": 1
+                            },
+                            {
+                                "IBL": 1,
+                                "SKINNED": 0,
+                                "INSTANCED": 1
+                            },
+                            {
+                                "SHADOWS": 1,
+                                "IBL": 1,
+                                "SKINNED": 0,
+                                "INSTANCED": 1
                             }
                         ]
                     },
@@ -209,6 +265,26 @@
                                 "SHADOWS": 1,
                                 "IBL": 1,
                                 "SKINNED": 1
+                            },
+                            {
+                                "SKINNED": 0,
+                                "INSTANCED": 1
+                            },
+                            {
+                                "SHADOWS": 1,
+                                "SKINNED": 0,
+                                "INSTANCED": 1
+                            },
+                            {
+                                "IBL": 1,
+                                "SKINNED": 0,
+                                "INSTANCED": 1
+                            },
+                            {
+                                "SHADOWS": 1,
+                                "IBL": 1,
+                                "SKINNED": 0,
+                                "INSTANCED": 1
                             }
                         ]
                     },
@@ -256,6 +332,26 @@
                                 "SHADOWS": 1,
                                 "IBL": 1,
                                 "SKINNED": 1
+                            },
+                            {
+                                "SKINNED": 0,
+                                "INSTANCED": 1
+                            },
+                            {
+                                "SHADOWS": 1,
+                                "SKINNED": 0,
+                                "INSTANCED": 1
+                            },
+                            {
+                                "IBL": 1,
+                                "SKINNED": 0,
+                                "INSTANCED": 1
+                            },
+                            {
+                                "SHADOWS": 1,
+                                "IBL": 1,
+                                "SKINNED": 0,
+                                "INSTANCED": 1
                             }
                         ]
                     },
@@ -303,6 +399,26 @@
                                 "SHADOWS": 1,
                                 "IBL": 1,
                                 "SKINNED": 1
+                            },
+                            {
+                                "SKINNED": 0,
+                                "INSTANCED": 1
+                            },
+                            {
+                                "SHADOWS": 1,
+                                "SKINNED": 0,
+                                "INSTANCED": 1
+                            },
+                            {
+                                "IBL": 1,
+                                "SKINNED": 0,
+                                "INSTANCED": 1
+                            },
+                            {
+                                "SHADOWS": 1,
+                                "IBL": 1,
+                                "SKINNED": 0,
+                                "INSTANCED": 1
                             }
                         ]
                     },
@@ -378,6 +494,118 @@
                                 "stage": "fragment",
                                 "name": "FSMain"
                             }
+                        ]
+                    },
+                    {
+                        "path": "aurora/pipeline/HiZDownsample.slang",
+                        "entries": [
+                            {
+                                "stage": "compute",
+                                "name": "CSMain"
+                            }
+                        ]
+                    },
+                    {
+                        "path": "aurora/pipeline/GpuCull.slang",
+                        "entries": [
+                            {
+                                "stage": "compute",
+                                "name": "CSMain"
+                            }
+                        ]
+                    },
+                    {
+                        "path": "aurora/pipeline/Decal.slang",
+                        "entries": [
+                            {
+                                "stage": "vertex",
+                                "name": "VSMain"
+                            },
+                            {
+                                "stage": "fragment",
+                                "name": "FSMain"
+                            }
+                        ]
+                    },
+                    {
+                        "path": "aurora/materials/Transparent.slang",
+                        "entries": [
+                            {
+                                "stage": "vertex",
+                                "name": "VSMain"
+                            },
+                            {
+                                "stage": "fragment",
+                                "name": "FSTransparent"
+                            }
+                        ],
+                        "variants": [
+                            {"SKINNED": 0},
+                            {"SHADOWS": 1, "SKINNED": 0},
+                            {"IBL": 1, "SKINNED": 0},
+                            {"SHADOWS": 1, "IBL": 1, "SKINNED": 0},
+                            {"SKINNED": 1},
+                            {"SHADOWS": 1, "SKINNED": 1},
+                            {"IBL": 1, "SKINNED": 1},
+                            {"SHADOWS": 1, "IBL": 1, "SKINNED": 1},
+                            {"SKINNED": 0, "INSTANCED": 1},
+                            {"SHADOWS": 1, "SKINNED": 0, "INSTANCED": 1},
+                            {"IBL": 1, "SKINNED": 0, "INSTANCED": 1},
+                            {"SHADOWS": 1, "IBL": 1, "SKINNED": 0, "INSTANCED": 1}
+                        ]
+                    },
+                    {
+                        "path": "aurora/materials/LitPbr.slang",
+                        "entries": [
+                            {"stage": "vertex", "name": "VSMain"},
+                            {"stage": "fragment", "name": "FSMain"}
+                        ],
+                        "variants": [
+                            {"SKINNED": 0},
+                            {"SHADOWS": 1, "SKINNED": 0},
+                            {"IBL": 1, "SKINNED": 0},
+                            {"SHADOWS": 1, "IBL": 1, "SKINNED": 0},
+                            {"SKINNED": 1},
+                            {"SHADOWS": 1, "SKINNED": 1},
+                            {"IBL": 1, "SKINNED": 1},
+                            {"SHADOWS": 1, "IBL": 1, "SKINNED": 1},
+                            {"SKINNED": 0, "INSTANCED": 1},
+                            {"SHADOWS": 1, "SKINNED": 0, "INSTANCED": 1},
+                            {"IBL": 1, "SKINNED": 0, "INSTANCED": 1},
+                            {"SHADOWS": 1, "IBL": 1, "SKINNED": 0, "INSTANCED": 1}
+                        ]
+                    },
+                    {
+                        "path": "aurora/materials/BuildingFacade.slang",
+                        "entries": [
+                            {"stage": "vertex", "name": "VSMain"},
+                            {"stage": "fragment", "name": "FSMain"}
+                        ],
+                        "variants": [
+                            {"INSTANCED": 0},
+                            {"INSTANCED": 1}
+                        ]
+                    },
+                    {
+                        "path": "aurora/materials/Water.slang",
+                        "entries": [
+                            {"stage": "vertex", "name": "VSMain"},
+                            {"stage": "fragment", "name": "FSMain"}
+                        ]
+                    },
+                    {
+                        "path": "aurora/pipeline/Gtao.slang",
+                        "entries": [
+                            {"stage": "vertex", "name": "VSMain"},
+                            {"stage": "fragment", "name": "FSGtao"},
+                            {"stage": "fragment", "name": "FSComposite"}
+                        ]
+                    },
+                    {
+                        "path": "aurora/pipeline/Ssr.slang",
+                        "entries": [
+                            {"stage": "vertex", "name": "VSMain"},
+                            {"stage": "fragment", "name": "FSSsr"}
                         ]
                     }
                 ]

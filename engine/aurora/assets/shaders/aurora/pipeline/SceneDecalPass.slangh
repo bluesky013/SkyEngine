@@ -1,0 +1,33 @@
+// Generated from aurora/pipeline/SceneDecalPass.h; do not edit.
+// Inputs: 930c1ee60c1f0474a3aeec885f7db95f3f4938e271aaeca34179ca408ed44fed; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
+#pragma once
+
+#ifndef AURORA_DECLARATION_ATTRIBUTES
+#define AURORA_DECLARATION_ATTRIBUTES
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraResourceAttribute { int logicalSet; int logicalBinding; string owner; };
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraFieldAttribute { string path; };
+#endif
+
+struct SceneDecalParams
+{
+    [AuroraField("inverseViewProjection")] column_major float4x4 inverseViewProjection;
+    [AuroraField("worldToDecal")] column_major float4x4 worldToDecal;
+    [AuroraField("baseColor")] float4 baseColor;
+    [AuroraField("surface")] float4 surface;
+    [AuroraField("control")] float4 control;
+};
+[AuroraResource(1, 0, "aurora/pipeline/SceneDecalPass.h")]
+[[vk::binding(0, 1)]] ConstantBuffer<SceneDecalParams> gSceneDecal
+#if !AURORA_TARGET_MSL
+    : register(b0, space1)
+#endif
+;
+
+[AuroraResource(1, 1, "aurora/pipeline/SceneDecalPass.h")]
+[[vk::binding(1, 1)]] Texture2D<float> gDecalSceneDepth
+#if !AURORA_TARGET_MSL
+    : register(t1, space1)
+#endif
+;
