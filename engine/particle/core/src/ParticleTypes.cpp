@@ -1,26 +1,12 @@
 #include <particle/ParticleTypes.h>
 #include <particle/ParticleSystemDesc.h>
 
+#include <core/math/MathUtil.h>
 #include <algorithm>
 #include <cmath>
 
 namespace sky::particle {
     namespace {
-        bool Finite(float v) noexcept
-        {
-            return std::isfinite(v);
-        }
-
-        bool Finite(const Vector3 &v) noexcept
-        {
-            return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
-        }
-
-        bool Finite(const Color &c) noexcept
-        {
-            return std::isfinite(c.r) && std::isfinite(c.g) && std::isfinite(c.b) && std::isfinite(c.a);
-        }
-
         bool Fail(std::string &error, const char *message)
         {
             error = message;
@@ -30,7 +16,7 @@ namespace sky::particle {
 
     bool ParticleBounds::Valid() const noexcept
     {
-        return Finite(min) && Finite(max) && min.x <= max.x && min.y <= max.y && min.z <= max.z;
+        return IsFinite(min) && IsFinite(max) && min.x <= max.x && min.y <= max.y && min.z <= max.z;
     }
 
     bool ParticleBounds::NonEmpty() const noexcept
@@ -104,7 +90,7 @@ namespace sky::particle {
             return Fail(error, "FloatCurve exceeds maximum key count");
         float prev = -1.f;
         for (const auto &key : curve.keys) {
-            if (!Finite(key.time) || key.time < 0.f || key.time > 1.f || key.time <= prev || !Finite(key.value))
+            if (!IsFinite(key.time) || key.time < 0.f || key.time > 1.f || key.time <= prev || !IsFinite(key.value))
                 return Fail(error, "FloatCurve keys must be finite and strictly ordered in [0, 1]");
             prev = key.time;
         }
@@ -117,7 +103,7 @@ namespace sky::particle {
             return Fail(error, "Vec3Curve exceeds maximum key count");
         float prev = -1.f;
         for (const auto &key : curve.keys) {
-            if (!Finite(key.time) || key.time < 0.f || key.time > 1.f || key.time <= prev || !Finite(key.value))
+            if (!IsFinite(key.time) || key.time < 0.f || key.time > 1.f || key.time <= prev || !IsFinite(key.value))
                 return Fail(error, "Vec3Curve keys must be finite and strictly ordered in [0, 1]");
             prev = key.time;
         }
@@ -130,7 +116,7 @@ namespace sky::particle {
             return Fail(error, "ColorGradient exceeds maximum key count");
         float prev = -1.f;
         for (const auto &key : gradient.keys) {
-            if (!Finite(key.time) || key.time < 0.f || key.time > 1.f || key.time <= prev || !Finite(key.color))
+            if (!IsFinite(key.time) || key.time < 0.f || key.time > 1.f || key.time <= prev || !IsFinite(key.color))
                 return Fail(error, "ColorGradient keys must be finite and strictly ordered in [0, 1]");
             prev = key.time;
         }
@@ -139,8 +125,8 @@ namespace sky::particle {
 
     bool ValidateFloatParam(const FloatParam &param, std::string &error)
     {
-        if (!IsValidParticleEnum(param.mode) || !Finite(param.constant) || !Finite(param.min) || !Finite(param.max) ||
-            !Finite(param.scale) || !Finite(param.bias))
+        if (!IsValidParticleEnum(param.mode) || !IsFinite(param.constant) || !IsFinite(param.min) || !IsFinite(param.max) ||
+            !IsFinite(param.scale) || !IsFinite(param.bias))
             return Fail(error, "FloatParam contains invalid mode or non-finite values");
         if (param.mode == ParticleParamMode::RANGE && param.min > param.max)
             return Fail(error, "FloatParam range min exceeds max");
@@ -155,8 +141,8 @@ namespace sky::particle {
 
     bool ValidateVec3Param(const Vec3Param &param, std::string &error)
     {
-        if (!IsValidParticleEnum(param.mode) || !Finite(param.constant) || !Finite(param.min) || !Finite(param.max) ||
-            !Finite(param.scale) || !Finite(param.bias))
+        if (!IsValidParticleEnum(param.mode) || !IsFinite(param.constant) || !IsFinite(param.min) || !IsFinite(param.max) ||
+            !IsFinite(param.scale) || !IsFinite(param.bias))
             return Fail(error, "Vec3Param contains invalid mode or non-finite values");
         if (param.mode == ParticleParamMode::RANGE &&
             (param.min.x > param.max.x || param.min.y > param.max.y || param.min.z > param.max.z))
@@ -172,7 +158,7 @@ namespace sky::particle {
 
     bool ValidateColorParam(const ColorParam &param, std::string &error)
     {
-        if (!IsValidParticleEnum(param.mode) || !Finite(param.constant) || !Finite(param.min) || !Finite(param.max))
+        if (!IsValidParticleEnum(param.mode) || !IsFinite(param.constant) || !IsFinite(param.min) || !IsFinite(param.max))
             return Fail(error, "ColorParam contains invalid mode or non-finite values");
         if (!ValidateColorGradient(param.gradient, error))
             return false;
@@ -185,7 +171,7 @@ namespace sky::particle {
 
     bool ValidateLodPolicy(const ParticleLodPolicy &lod, std::string &error)
     {
-        if (!Finite(lod.startDistance) || !Finite(lod.endDistance) || !Finite(lod.minRateScale) || !Finite(lod.cullDistance) ||
+        if (!IsFinite(lod.startDistance) || !IsFinite(lod.endDistance) || !IsFinite(lod.minRateScale) || !IsFinite(lod.cullDistance) ||
             lod.startDistance < 0.f || lod.endDistance < lod.startDistance || lod.cullDistance < lod.endDistance ||
             lod.minRateScale < 0.f || lod.minRateScale > 1.f)
             return Fail(error, "ParticleLodPolicy distances or rate scale are invalid");

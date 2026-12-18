@@ -1,5 +1,6 @@
 #pragma once
 
+#include <core/hash/Fnv1a.h>
 #include <core/util/Uuid.h>
 #include <particle/ParticleGpuLayout.h>
 #include <particle/ParticleTypes.h>
@@ -97,12 +98,11 @@ namespace sky::particle {
 
     inline uint32_t ComputeRendererVariantKey(const CompiledRenderer &r) noexcept
     {
-        uint32_t   key = 2166136261u;
-        const auto mix = [&](uint32_t v) { key = (key ^ v) * 16777619u; };
-        mix(static_cast<uint32_t>(r.type));
-        mix(static_cast<uint32_t>(r.blend));
-        mix(r.texture ? 1u : 0u);
-        mix(r.mesh ? 1u : 0u);
+        uint32_t key = FNVOffsetBias32;
+        key          = Fnv1a32Step(key, static_cast<uint32_t>(r.type));
+        key          = Fnv1a32Step(key, static_cast<uint32_t>(r.blend));
+        key          = Fnv1a32Step(key, r.texture ? 1u : 0u);
+        key          = Fnv1a32Step(key, r.mesh ? 1u : 0u);
         return key;
     }
 

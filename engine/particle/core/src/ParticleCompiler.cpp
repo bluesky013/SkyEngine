@@ -1,6 +1,7 @@
 #include <particle/ParticleCompiler.h>
 
 #include <core/hash/Fnv1a.h>
+#include <core/math/MathUtil.h>
 #include <core/math/Quaternion.h>
 #include <particle/ParticleState.h>
 #include <particle/ParticleSystemDesc.h>
@@ -16,26 +17,6 @@
 namespace sky::particle {
     namespace {
         constexpr float kDegToRad = 3.14159265358979323846f / 180.f;
-
-        bool Finite(float v) noexcept
-        {
-            return std::isfinite(v);
-        }
-
-        bool Finite(const Vector2 &v) noexcept
-        {
-            return std::isfinite(v.x) && std::isfinite(v.y);
-        }
-
-        bool Finite(const Vector3 &v) noexcept
-        {
-            return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
-        }
-
-        bool Finite(const Vector4 &v) noexcept
-        {
-            return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z) && std::isfinite(v.w);
-        }
 
         Matrix4 BuildLocalTransform(const Vector3 &offset, const Vector3 &rotationEulerDeg)
         {
@@ -60,12 +41,7 @@ namespace sky::particle {
 
         uint64_t HashBytes(uint64_t hash, const void *data, size_t size) noexcept
         {
-            const auto *bytes = static_cast<const uint8_t *>(data);
-            for (size_t i = 0; i < size; ++i) {
-                hash ^= bytes[i];
-                hash *= 1099511628211ull;
-            }
-            return hash;
+            return Fnv1a64(std::span<const uint8_t>(static_cast<const uint8_t *>(data), size), hash);
         }
 
         struct LutBaker {
@@ -347,28 +323,28 @@ namespace sky::particle {
             program.subUvRows > MAX_PARTICLE_SUB_UV_DIMENSION)
             return error = "Compiled emitter SubUV grid is invalid", false;
         const auto &c = program.control;
-        if (!Finite(c.duration) || c.duration <= 0.f || !Finite(c.startDelay) || c.startDelay < 0.f ||
+        if (!IsFinite(c.duration) || c.duration <= 0.f || !IsFinite(c.startDelay) || c.startDelay < 0.f ||
             !IsValidParticleEnum(c.loopMode) || (c.loopMode == ParticleLoopMode::COUNT && c.loopCount == 0u) ||
-            !IsValidParticleEnum(c.completionMode) || !Finite(c.warmupSeconds) || c.warmupSeconds < 0.f ||
+            !IsValidParticleEnum(c.completionMode) || !IsFinite(c.warmupSeconds) || c.warmupSeconds < 0.f ||
             c.warmupSeconds > MAX_PARTICLE_WARMUP_SECONDS || !IsValidParticleEnum(c.seedMode) || !c.localBounds.Valid() ||
-            !Finite(c.spawnRateConstant) || c.spawnRateConstant < 0.f || !Finite(c.spawnRateScale) || !Finite(c.spawnRateBias) ||
-            !Finite(c.rateScaleConstant) || c.rateScaleConstant < 0.f || !Finite(c.rateScaleScale) || !Finite(c.rateScaleBias) ||
-            !Finite(c.spawnPerUnitRate) || c.spawnPerUnitRate < 0.f || !Finite(c.spawnPerUnitMinSpeed) || c.spawnPerUnitMinSpeed < 0.f ||
-            !Finite(c.spawnPerUnitScale) || !Finite(c.spawnPerUnitBias))
+            !IsFinite(c.spawnRateConstant) || c.spawnRateConstant < 0.f || !IsFinite(c.spawnRateScale) || !IsFinite(c.spawnRateBias) ||
+            !IsFinite(c.rateScaleConstant) || c.rateScaleConstant < 0.f || !IsFinite(c.rateScaleScale) || !IsFinite(c.rateScaleBias) ||
+            !IsFinite(c.spawnPerUnitRate) || c.spawnPerUnitRate < 0.f || !IsFinite(c.spawnPerUnitMinSpeed) || c.spawnPerUnitMinSpeed < 0.f ||
+            !IsFinite(c.spawnPerUnitScale) || !IsFinite(c.spawnPerUnitBias))
             return error = "Compiled emitter control parameters are invalid", false;
         for (const auto &b : c.bursts) {
-            if (!Finite(b.time) || b.time < 0.f || b.countMin > b.countMax || b.countMax > MAX_PARTICLE_CAPACITY ||
-                !Finite(b.interval) || b.interval < 0.f || (b.interval > 0.f && b.interval < 1e-4f) || !Finite(b.probability) ||
+            if (!IsFinite(b.time) || b.time < 0.f || b.countMin > b.countMax || b.countMax > MAX_PARTICLE_CAPACITY ||
+                !IsFinite(b.interval) || b.interval < 0.f || (b.interval > 0.f && b.interval < 1e-4f) || !IsFinite(b.probability) ||
                 b.probability < 0.f || b.probability > 1.f)
                 return error = "Compiled emitter burst schedule is invalid", false;
         }
         if (c.spawnRateLutRow != INVALID_PARTICLE_SLOT && c.spawnRateLutRow >= program.lutAtlas.rowCount)
             return error = "Compiled spawnRate LUT row is out of bounds", false;
         for (const auto &v : program.paramArena)
-            if (!Finite(v))
+            if (!IsFinite(v))
                 return error = "Compiled paramArena contains non-finite value", false;
         for (const auto &t : program.lutAtlas.texels)
-            if (!Finite(t))
+            if (!IsFinite(t))
                 return error = "Compiled LUT atlas contains non-finite value", false;
         for (const auto &op : program.opStream) {
             const auto code = static_cast<ParticleOpCode>(op.opCode);
@@ -382,8 +358,8 @@ namespace sky::particle {
             }
         }
         for (const auto &b : program.dynamicBindings) {
-            if (!IsValidParticleEnum(b.kind) || b.dynamicFloat4Index >= program.dynamicFloat4Count || b.channel >= 4u || !Finite(b.scale) ||
-                !Finite(b.bias))
+            if (!IsValidParticleEnum(b.kind) || b.dynamicFloat4Index >= program.dynamicFloat4Count || b.channel >= 4u || !IsFinite(b.scale) ||
+                !IsFinite(b.bias))
                 return error = "Compiled dynamic binding is out of bounds", false;
             if (b.kind == DynamicBindingKind::CURVE_SCALAR &&
                 (b.lutRow >= program.lutAtlas.rowCount || b.lutChannel >= 4u))
@@ -392,8 +368,8 @@ namespace sky::particle {
         if (program.subEmitters.size() > MAX_PARTICLE_SUB_EMITTERS)
             return error = "Compiled emitter exceeds maximum sub-emitter rules", false;
         for (const auto &s : program.subEmitters) {
-            if (!IsValidParticleEnum(s.trigger) || s.spawnCount == 0u || s.spawnCount > MAX_PARTICLE_CAPACITY || !Finite(s.probability) ||
-                s.probability < 0.f || s.probability > 1.f || !Finite(s.inheritVelocity) || !Finite(s.inheritSizeScale) ||
+            if (!IsValidParticleEnum(s.trigger) || s.spawnCount == 0u || s.spawnCount > MAX_PARTICLE_CAPACITY || !IsFinite(s.probability) ||
+                s.probability < 0.f || s.probability > 1.f || !IsFinite(s.inheritVelocity) || !IsFinite(s.inheritSizeScale) ||
                 s.inheritSizeScale < 0.f)
                 return error = "Compiled sub-emitter rule is invalid", false;
         }
@@ -401,7 +377,7 @@ namespace sky::particle {
             if (!IsValidParticleEnum(r.type) || !IsValidParticleEnum(r.blend))
                 return error = "Compiled renderer enum is invalid", false;
             for (const auto &slot : r.paramBlock)
-                if (!Finite(slot))
+                if (!IsFinite(slot))
                     return error = "Compiled renderer paramBlock contains non-finite value", false;
         }
         return true;
@@ -476,9 +452,9 @@ namespace sky::particle {
         for (uint32_t i = 0; i < desc.userParameters.size(); ++i) {
             const auto &up   = desc.userParameters[i];
             const auto  name = up.name.GetStr();
-            if (name.empty() || name.size() > 256u || !IsValidParticleEnum(up.type) || !Finite(up.floatDefault) ||
-                !Finite(up.vec3Default) || !Finite(up.colorDefault.r) || !Finite(up.colorDefault.g) || !Finite(up.colorDefault.b) ||
-                !Finite(up.colorDefault.a)) {
+            if (name.empty() || name.size() > 256u || !IsValidParticleEnum(up.type) || !IsFinite(up.floatDefault) ||
+                !IsFinite(up.vec3Default) || !IsFinite(up.colorDefault.r) || !IsFinite(up.colorDefault.g) || !IsFinite(up.colorDefault.b) ||
+                !IsFinite(up.colorDefault.a)) {
                 addDiag(0u, ParticleStage::EMITTER_INIT, i, "Invalid user parameter descriptor");
                 continue;
             }
@@ -624,7 +600,7 @@ namespace sky::particle {
                     [&](const auto &cfg) {
                         using T = std::decay_t<decltype(cfg)>;
                         if constexpr (std::is_same_v<T, EmitterLifecycleOp>) {
-                            if (!Finite(cfg.duration) || cfg.duration <= 0.f || !Finite(cfg.startDelay) || cfg.startDelay < 0.f ||
+                            if (!IsFinite(cfg.duration) || cfg.duration <= 0.f || !IsFinite(cfg.startDelay) || cfg.startDelay < 0.f ||
                                 !IsValidParticleEnum(cfg.loopMode) || (cfg.loopMode == ParticleLoopMode::COUNT && cfg.loopCount == 0u) ||
                                 !IsValidParticleEnum(cfg.completionMode)) {
                                 addDiag(emIdx, ParticleStage::EMITTER_INIT, opIdx, "EmitterLifecycleOp has invalid values");
@@ -636,7 +612,7 @@ namespace sky::particle {
                             program.control.loopCount      = cfg.loopCount;
                             program.control.completionMode = cfg.completionMode;
                         } else if constexpr (std::is_same_v<T, EmitterWarmupOp>) {
-                            if (!Finite(cfg.warmupSeconds) || cfg.warmupSeconds < 0.f || cfg.warmupSeconds > MAX_PARTICLE_WARMUP_SECONDS) {
+                            if (!IsFinite(cfg.warmupSeconds) || cfg.warmupSeconds < 0.f || cfg.warmupSeconds > MAX_PARTICLE_WARMUP_SECONDS) {
                                 addDiag(emIdx, ParticleStage::EMITTER_INIT, opIdx, "EmitterWarmupOp warmupSeconds out of [0, 60]");
                                 return;
                             }
@@ -701,9 +677,9 @@ namespace sky::particle {
                                 addDiag(emIdx, ParticleStage::EMITTER_UPDATE, opIdx, "SpawnRateOp does not support RANGE mode");
                             }
                         } else if constexpr (std::is_same_v<T, SpawnBurstOp>) {
-                            if (!Finite(cfg.time) || cfg.time < 0.f || cfg.countMin > cfg.countMax || cfg.countMax > MAX_PARTICLE_CAPACITY ||
-                                !Finite(cfg.interval) || cfg.interval < 0.f || (cfg.interval > 0.f && cfg.interval < 1e-4f) ||
-                                !Finite(cfg.probability) || cfg.probability < 0.f || cfg.probability > 1.f) {
+                            if (!IsFinite(cfg.time) || cfg.time < 0.f || cfg.countMin > cfg.countMax || cfg.countMax > MAX_PARTICLE_CAPACITY ||
+                                !IsFinite(cfg.interval) || cfg.interval < 0.f || (cfg.interval > 0.f && cfg.interval < 1e-4f) ||
+                                !IsFinite(cfg.probability) || cfg.probability < 0.f || cfg.probability > 1.f) {
                                 addDiag(emIdx, ParticleStage::EMITTER_UPDATE, opIdx, "SpawnBurstOp has invalid values");
                                 return;
                             }
@@ -711,7 +687,7 @@ namespace sky::particle {
                                 {cfg.time, cfg.countMin, cfg.countMax, cfg.cycles, cfg.interval, cfg.probability});
                         } else if constexpr (std::is_same_v<T, SpawnPerUnitOp>) {
                             std::string err;
-                            if (!ValidateFloatParam(cfg.ratePerMeter, err) || !Finite(cfg.minSpeed) || cfg.minSpeed < 0.f) {
+                            if (!ValidateFloatParam(cfg.ratePerMeter, err) || !IsFinite(cfg.minSpeed) || cfg.minSpeed < 0.f) {
                                 addDiag(emIdx, ParticleStage::EMITTER_UPDATE, opIdx, "SpawnPerUnitOp has invalid values");
                                 return;
                             }
@@ -793,7 +769,7 @@ namespace sky::particle {
                                                       p.lifetimeSizeRange.z, p.lifetimeSizeRange.w, true);
                             std::string err;
                             if (!ValidateFloatParam(cfg.rotation, err) || !ValidateFloatParam(cfg.angularVelocity, err) ||
-                                !ValidateFloatParam(cfg.initialSubUv, err) || !ValidateColorParam(cfg.color, err) || !Finite(cfg.sizeScale2D) ||
+                                !ValidateFloatParam(cfg.initialSubUv, err) || !ValidateColorParam(cfg.color, err) || !IsFinite(cfg.sizeScale2D) ||
                                 cfg.sizeScale2D.x < 0.f || cfg.sizeScale2D.y < 0.f) {
                                 addDiag(emIdx, ParticleStage::PARTICLE_SPAWN, opIdx, err.empty() ? "InitAttributesOp invalid parameter" : err);
                                 return;
@@ -849,7 +825,7 @@ namespace sky::particle {
                             gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
                             program.opStream.push_back(gpuOp);
                         } else if constexpr (std::is_same_v<T, SpawnShapePointOp>) {
-                            if (!Finite(cfg.offset)) {
+                            if (!IsFinite(cfg.offset)) {
                                 addDiag(emIdx, ParticleStage::PARTICLE_SPAWN, opIdx, "SpawnShapePointOp offset non-finite");
                                 return;
                             }
@@ -857,7 +833,7 @@ namespace sky::particle {
                             gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
                             program.opStream.push_back(gpuOp);
                         } else if constexpr (std::is_same_v<T, SpawnShapeBoxOp>) {
-                            if (!Finite(cfg.offset) || !Finite(cfg.rotationEuler) || !Finite(cfg.halfExtent) || cfg.halfExtent.x < 0.f ||
+                            if (!IsFinite(cfg.offset) || !IsFinite(cfg.rotationEuler) || !IsFinite(cfg.halfExtent) || cfg.halfExtent.x < 0.f ||
                                 cfg.halfExtent.y < 0.f || cfg.halfExtent.z < 0.f) {
                                 addDiag(emIdx, ParticleStage::PARTICLE_SPAWN, opIdx, "SpawnShapeBoxOp invalid values");
                                 return;
@@ -869,7 +845,7 @@ namespace sky::particle {
                             gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
                             program.opStream.push_back(gpuOp);
                         } else if constexpr (std::is_same_v<T, SpawnShapeSphereOp>) {
-                            if (!Finite(cfg.offset) || !Finite(cfg.radius) || cfg.radius < 0.f || !Finite(cfg.shellThickness) ||
+                            if (!IsFinite(cfg.offset) || !IsFinite(cfg.radius) || cfg.radius < 0.f || !IsFinite(cfg.shellThickness) ||
                                 cfg.shellThickness < 0.f || cfg.shellThickness > 1.f) {
                                 addDiag(emIdx, ParticleStage::PARTICLE_SPAWN, opIdx, "SpawnShapeSphereOp invalid values");
                                 return;
@@ -882,8 +858,8 @@ namespace sky::particle {
                             gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
                             program.opStream.push_back(gpuOp);
                         } else if constexpr (std::is_same_v<T, SpawnShapeConeOp>) {
-                            if (!Finite(cfg.offset) || !Finite(cfg.rotationEuler) || !Finite(cfg.radius) || cfg.radius < 0.f ||
-                                !Finite(cfg.coneAngleDeg) || cfg.coneAngleDeg < 0.f || cfg.coneAngleDeg > 89.5f || !Finite(cfg.height) ||
+                            if (!IsFinite(cfg.offset) || !IsFinite(cfg.rotationEuler) || !IsFinite(cfg.radius) || cfg.radius < 0.f ||
+                                !IsFinite(cfg.coneAngleDeg) || cfg.coneAngleDeg < 0.f || cfg.coneAngleDeg > 89.5f || !IsFinite(cfg.height) ||
                                 cfg.height < 0.f) {
                                 addDiag(emIdx, ParticleStage::PARTICLE_SPAWN, opIdx, "SpawnShapeConeOp invalid values");
                                 return;
@@ -895,8 +871,8 @@ namespace sky::particle {
                             gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
                             program.opStream.push_back(gpuOp);
                         } else if constexpr (std::is_same_v<T, SpawnShapeCylinderOp>) {
-                            if (!Finite(cfg.offset) || !Finite(cfg.rotationEuler) || !Finite(cfg.radius) || cfg.radius < 0.f ||
-                                !Finite(cfg.height) || cfg.height < 0.f) {
+                            if (!IsFinite(cfg.offset) || !IsFinite(cfg.rotationEuler) || !IsFinite(cfg.radius) || cfg.radius < 0.f ||
+                                !IsFinite(cfg.height) || cfg.height < 0.f) {
                                 addDiag(emIdx, ParticleStage::PARTICLE_SPAWN, opIdx, "SpawnShapeCylinderOp invalid values");
                                 return;
                             }
@@ -906,9 +882,9 @@ namespace sky::particle {
                             gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
                             program.opStream.push_back(gpuOp);
                         } else if constexpr (std::is_same_v<T, SpawnShapeRingOp>) {
-                            if (!Finite(cfg.offset) || !Finite(cfg.rotationEuler) || !Finite(cfg.innerRadius) || !Finite(cfg.outerRadius) ||
-                                cfg.innerRadius < 0.f || cfg.outerRadius < cfg.innerRadius || !Finite(cfg.arcAngleDeg) || cfg.arcAngleDeg <= 0.f ||
-                                cfg.arcAngleDeg > 360.f || !Finite(cfg.startAngleDeg) || !IsValidParticleEnum(cfg.distribution)) {
+                            if (!IsFinite(cfg.offset) || !IsFinite(cfg.rotationEuler) || !IsFinite(cfg.innerRadius) || !IsFinite(cfg.outerRadius) ||
+                                cfg.innerRadius < 0.f || cfg.outerRadius < cfg.innerRadius || !IsFinite(cfg.arcAngleDeg) || cfg.arcAngleDeg <= 0.f ||
+                                cfg.arcAngleDeg > 360.f || !IsFinite(cfg.startAngleDeg) || !IsValidParticleEnum(cfg.distribution)) {
                                 addDiag(emIdx, ParticleStage::PARTICLE_SPAWN, opIdx, "SpawnShapeRingOp invalid values");
                                 return;
                             }
@@ -932,7 +908,7 @@ namespace sky::particle {
                             gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
                             program.opStream.push_back(gpuOp);
                         } else if constexpr (std::is_same_v<T, SpawnShapeLineOp>) {
-                            if (!Finite(cfg.start) || !Finite(cfg.end)) {
+                            if (!IsFinite(cfg.start) || !IsFinite(cfg.end)) {
                                 addDiag(emIdx, ParticleStage::PARTICLE_SPAWN, opIdx, "SpawnShapeLineOp non-finite endpoints");
                                 return;
                             }
@@ -940,8 +916,8 @@ namespace sky::particle {
                             gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
                             program.opStream.push_back(gpuOp);
                         } else if constexpr (std::is_same_v<T, SpawnShapeTorusOp>) {
-                            if (!Finite(cfg.offset) || !Finite(cfg.rotationEuler) || !Finite(cfg.majorRadius) || cfg.majorRadius < 0.f ||
-                                !Finite(cfg.minorRadius) || cfg.minorRadius < 0.f || !Finite(cfg.arcAngleDeg) || cfg.arcAngleDeg <= 0.f ||
+                            if (!IsFinite(cfg.offset) || !IsFinite(cfg.rotationEuler) || !IsFinite(cfg.majorRadius) || cfg.majorRadius < 0.f ||
+                                !IsFinite(cfg.minorRadius) || cfg.minorRadius < 0.f || !IsFinite(cfg.arcAngleDeg) || cfg.arcAngleDeg <= 0.f ||
                                 cfg.arcAngleDeg > 360.f) {
                                 addDiag(emIdx, ParticleStage::PARTICLE_SPAWN, opIdx, "SpawnShapeTorusOp invalid values");
                                 return;
@@ -967,7 +943,7 @@ namespace sky::particle {
                             gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
                             program.opStream.push_back(gpuOp);
                         } else if constexpr (std::is_same_v<T, InitVelocityRadialOp>) {
-                            if (!Finite(cfg.originOffset)) {
+                            if (!IsFinite(cfg.originOffset)) {
                                 addDiag(emIdx, ParticleStage::PARTICLE_SPAWN, opIdx, "InitVelocityRadialOp originOffset non-finite");
                                 return;
                             }
@@ -984,7 +960,7 @@ namespace sky::particle {
                             gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
                             program.opStream.push_back(gpuOp);
                         } else if constexpr (std::is_same_v<T, InitVelocityConeOp>) {
-                            if (!Finite(cfg.axis) || !Finite(cfg.coneAngleDeg) || cfg.coneAngleDeg < 0.f || cfg.coneAngleDeg > 180.f) {
+                            if (!IsFinite(cfg.axis) || !IsFinite(cfg.coneAngleDeg) || cfg.coneAngleDeg < 0.f || cfg.coneAngleDeg > 180.f) {
                                 addDiag(emIdx, ParticleStage::PARTICLE_SPAWN, opIdx, "InitVelocityConeOp invalid axis or angle");
                                 return;
                             }
@@ -1002,7 +978,7 @@ namespace sky::particle {
                             gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
                             program.opStream.push_back(gpuOp);
                         } else if constexpr (std::is_same_v<T, InheritEmitterVelocityOp>) {
-                            if (!Finite(cfg.ratio) || cfg.ratio < 0.f || cfg.ratio > 10.f) {
+                            if (!IsFinite(cfg.ratio) || cfg.ratio < 0.f || cfg.ratio > 10.f) {
                                 addDiag(emIdx, ParticleStage::PARTICLE_SPAWN, opIdx, "InheritEmitterVelocityOp ratio out of [0, 10]");
                                 return;
                             }
@@ -1010,7 +986,7 @@ namespace sky::particle {
                             gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
                             program.opStream.push_back(gpuOp);
                         } else if constexpr (std::is_same_v<T, InitVelocityTangentialOp>) {
-                            if (!Finite(cfg.origin) || !Finite(cfg.axis)) {
+                            if (!IsFinite(cfg.origin) || !IsFinite(cfg.axis)) {
                                 addDiag(emIdx, ParticleStage::PARTICLE_SPAWN, opIdx, "InitVelocityTangentialOp non-finite origin or axis");
                                 return;
                             }
@@ -1088,8 +1064,8 @@ namespace sky::particle {
                             gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
                             program.opStream.push_back(gpuOp);
                         } else if constexpr (std::is_same_v<T, PointAttractorForceOp>) {
-                            if (!IsValidParticleEnum(cfg.space) || !Finite(cfg.center) || !Finite(cfg.radius) || cfg.radius <= 0.f ||
-                                !Finite(cfg.falloff) || cfg.falloff < 0.f || !Finite(cfg.killRadius) || cfg.killRadius < 0.f) {
+                            if (!IsValidParticleEnum(cfg.space) || !IsFinite(cfg.center) || !IsFinite(cfg.radius) || cfg.radius <= 0.f ||
+                                !IsFinite(cfg.falloff) || cfg.falloff < 0.f || !IsFinite(cfg.killRadius) || cfg.killRadius < 0.f) {
                                 addDiag(emIdx, ParticleStage::SOLVER_UPDATE, opIdx, "PointAttractorForceOp invalid values");
                                 return;
                             }
@@ -1109,7 +1085,7 @@ namespace sky::particle {
                             gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
                             program.opStream.push_back(gpuOp);
                         } else if constexpr (std::is_same_v<T, VortexForceOp>) {
-                            if (!IsValidParticleEnum(cfg.space) || !Finite(cfg.origin) || !Finite(cfg.axis) || !Finite(cfg.radius) ||
+                            if (!IsValidParticleEnum(cfg.space) || !IsFinite(cfg.origin) || !IsFinite(cfg.axis) || !IsFinite(cfg.radius) ||
                                 cfg.radius <= 0.f) {
                                 addDiag(emIdx, ParticleStage::SOLVER_UPDATE, opIdx, "VortexForceOp invalid values");
                                 return;
@@ -1134,7 +1110,7 @@ namespace sky::particle {
                             gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
                             program.opStream.push_back(gpuOp);
                         } else if constexpr (std::is_same_v<T, CurlNoiseForceOp>) {
-                            if (!IsValidParticleEnum(cfg.space) || !Finite(cfg.frequency) || cfg.frequency <= 0.f || !Finite(cfg.scrollSpeed) ||
+                            if (!IsValidParticleEnum(cfg.space) || !IsFinite(cfg.frequency) || cfg.frequency <= 0.f || !IsFinite(cfg.scrollSpeed) ||
                                 cfg.octaves < 1u || cfg.octaves > 3u) {
                                 addDiag(emIdx, ParticleStage::SOLVER_UPDATE, opIdx, "CurlNoiseForceOp invalid values");
                                 return;
@@ -1155,8 +1131,8 @@ namespace sky::particle {
                             gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
                             program.opStream.push_back(gpuOp);
                         } else if constexpr (std::is_same_v<T, RadialSpringForceOp>) {
-                            if (!IsValidParticleEnum(cfg.space) || !Finite(cfg.origin) || !Finite(cfg.axis) || !Finite(cfg.damping) ||
-                                cfg.damping < 0.f || !Finite(cfg.axialStiffness) || cfg.axialStiffness < 0.f) {
+                            if (!IsValidParticleEnum(cfg.space) || !IsFinite(cfg.origin) || !IsFinite(cfg.axis) || !IsFinite(cfg.damping) ||
+                                cfg.damping < 0.f || !IsFinite(cfg.axialStiffness) || cfg.axialStiffness < 0.f) {
                                 addDiag(emIdx, ParticleStage::SOLVER_UPDATE, opIdx, "RadialSpringForceOp invalid values");
                                 return;
                             }
@@ -1184,8 +1160,8 @@ namespace sky::particle {
                             gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
                             program.opStream.push_back(gpuOp);
                         } else if constexpr (std::is_same_v<T, SolveForcesOp>) {
-                            if (!Finite(cfg.quadraticDrag) || cfg.quadraticDrag < 0.f || !Finite(cfg.angularDrag) || cfg.angularDrag < 0.f ||
-                                !Finite(cfg.maxSpeed) || cfg.maxSpeed < 0.f) {
+                            if (!IsFinite(cfg.quadraticDrag) || cfg.quadraticDrag < 0.f || !IsFinite(cfg.angularDrag) || cfg.angularDrag < 0.f ||
+                                !IsFinite(cfg.maxSpeed) || cfg.maxSpeed < 0.f) {
                                 addDiag(emIdx, ParticleStage::SOLVER_UPDATE, opIdx, "SolveForcesOp invalid drag or maxSpeed");
                                 return;
                             }
@@ -1246,7 +1222,7 @@ namespace sky::particle {
                             program.opStream.push_back(gpuOp);
                         } else if constexpr (std::is_same_v<T, ColorBySpeedOp>) {
                             std::string err;
-                            if (!IsValidParticleEnum(cfg.mode) || !Finite(cfg.minSpeed) || !Finite(cfg.maxSpeed) || cfg.minSpeed < 0.f ||
+                            if (!IsValidParticleEnum(cfg.mode) || !IsFinite(cfg.minSpeed) || !IsFinite(cfg.maxSpeed) || cfg.minSpeed < 0.f ||
                                 cfg.maxSpeed <= cfg.minSpeed || !ValidateColorGradient(cfg.gradient, err) || cfg.gradient.keys.empty()) {
                                 addDiag(emIdx, ParticleStage::SOLVER_UPDATE, opIdx, err.empty() ? "ColorBySpeedOp invalid" : err);
                                 return;
@@ -1261,7 +1237,7 @@ namespace sky::particle {
                         } else if constexpr (std::is_same_v<T, SubUvAnimationOp>) {
                             std::string err;
                             if (!IsValidParticleEnum(cfg.mode) || cfg.columns < 1u || cfg.columns > MAX_PARTICLE_SUB_UV_DIMENSION || cfg.rows < 1u ||
-                                cfg.rows > MAX_PARTICLE_SUB_UV_DIMENSION || !Finite(cfg.fps) || cfg.fps < 0.f ||
+                                cfg.rows > MAX_PARTICLE_SUB_UV_DIMENSION || !IsFinite(cfg.fps) || cfg.fps < 0.f ||
                                 !ValidateFloatCurve(cfg.frameCurve, err)) {
                                 addDiag(emIdx, ParticleStage::SOLVER_UPDATE, opIdx, err.empty() ? "SubUvAnimationOp invalid" : err);
                                 return;
@@ -1287,8 +1263,8 @@ namespace sky::particle {
                             gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
                             program.opStream.push_back(gpuOp);
                         } else if constexpr (std::is_same_v<T, FlickerOverLifeOp>) {
-                            if (!Finite(cfg.frequency) || cfg.frequency < 0.f || !Finite(cfg.amplitude) || cfg.amplitude < 0.f ||
-                                cfg.amplitude > 1.f || !Finite(cfg.phaseJitter) || cfg.phaseJitter < 0.f) {
+                            if (!IsFinite(cfg.frequency) || cfg.frequency < 0.f || !IsFinite(cfg.amplitude) || cfg.amplitude < 0.f ||
+                                cfg.amplitude > 1.f || !IsFinite(cfg.phaseJitter) || cfg.phaseJitter < 0.f) {
                                 addDiag(emIdx, ParticleStage::SOLVER_UPDATE, opIdx, "FlickerOverLifeOp invalid values");
                                 return;
                             }
@@ -1299,7 +1275,7 @@ namespace sky::particle {
                             gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
                             program.opStream.push_back(gpuOp);
                         } else if constexpr (std::is_same_v<T, KillBoxConstraintOp>) {
-                            if (!IsValidParticleEnum(cfg.space) || !Finite(cfg.min) || !Finite(cfg.max) || cfg.min.x > cfg.max.x ||
+                            if (!IsValidParticleEnum(cfg.space) || !IsFinite(cfg.min) || !IsFinite(cfg.max) || cfg.min.x > cfg.max.x ||
                                 cfg.min.y > cfg.max.y || cfg.min.z > cfg.max.z) {
                                 addDiag(emIdx, ParticleStage::SOLVER_UPDATE, opIdx, "KillBoxConstraintOp invalid bounds");
                                 return;
@@ -1309,7 +1285,7 @@ namespace sky::particle {
                             gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
                             program.opStream.push_back(gpuOp);
                         } else if constexpr (std::is_same_v<T, KillSphereConstraintOp>) {
-                            if (!IsValidParticleEnum(cfg.space) || !Finite(cfg.center) || !Finite(cfg.radius) || cfg.radius < 0.f) {
+                            if (!IsValidParticleEnum(cfg.space) || !IsFinite(cfg.center) || !IsFinite(cfg.radius) || cfg.radius < 0.f) {
                                 addDiag(emIdx, ParticleStage::SOLVER_UPDATE, opIdx, "KillSphereConstraintOp invalid center or radius");
                                 return;
                             }
@@ -1318,9 +1294,9 @@ namespace sky::particle {
                             gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
                             program.opStream.push_back(gpuOp);
                         } else if constexpr (std::is_same_v<T, PlanarCollisionConstraintOp>) {
-                            if (!IsValidParticleEnum(cfg.space) || !Finite(cfg.planeNormal) || !Finite(cfg.planeDistance) ||
-                                !Finite(cfg.bounce) || cfg.bounce < 0.f || cfg.bounce > 2.f || !Finite(cfg.friction) || cfg.friction < 0.f ||
-                                cfg.friction > 1.f || !Finite(cfg.particleRadius) || cfg.particleRadius < 0.f) {
+                            if (!IsValidParticleEnum(cfg.space) || !IsFinite(cfg.planeNormal) || !IsFinite(cfg.planeDistance) ||
+                                !IsFinite(cfg.bounce) || cfg.bounce < 0.f || cfg.bounce > 2.f || !IsFinite(cfg.friction) || cfg.friction < 0.f ||
+                                cfg.friction > 1.f || !IsFinite(cfg.particleRadius) || cfg.particleRadius < 0.f) {
                                 addDiag(emIdx, ParticleStage::SOLVER_UPDATE, opIdx, "PlanarCollisionConstraintOp invalid values");
                                 return;
                             }
@@ -1330,9 +1306,9 @@ namespace sky::particle {
                             gpuOp.paramOffset = AppendGpuParamBlock(program.paramArena, p);
                             program.opStream.push_back(gpuOp);
                         } else if constexpr (std::is_same_v<T, SphereCollisionConstraintOp>) {
-                            if (!IsValidParticleEnum(cfg.space) || !Finite(cfg.center) || !Finite(cfg.radius) || cfg.radius <= 0.f ||
-                                !Finite(cfg.bounce) || cfg.bounce < 0.f || cfg.bounce > 2.f || !Finite(cfg.friction) || cfg.friction < 0.f ||
-                                cfg.friction > 1.f || !Finite(cfg.particleRadius) || cfg.particleRadius < 0.f) {
+                            if (!IsValidParticleEnum(cfg.space) || !IsFinite(cfg.center) || !IsFinite(cfg.radius) || cfg.radius <= 0.f ||
+                                !IsFinite(cfg.bounce) || cfg.bounce < 0.f || cfg.bounce > 2.f || !IsFinite(cfg.friction) || cfg.friction < 0.f ||
+                                cfg.friction > 1.f || !IsFinite(cfg.particleRadius) || cfg.particleRadius < 0.f) {
                                 addDiag(emIdx, ParticleStage::SOLVER_UPDATE, opIdx, "SphereCollisionConstraintOp invalid values");
                                 return;
                             }
@@ -1357,11 +1333,11 @@ namespace sky::particle {
                     [&](const auto &r) {
                         using T = std::decay_t<decltype(r)>;
                         if constexpr (std::is_same_v<T, SpriteRendererConfig>) {
-                            if (!IsValidParticleEnum(r.alignment) || !IsValidParticleEnum(r.blend) || !Finite(r.pivotOffset) ||
-                                !Finite(r.facingAxis) || !Finite(r.velocityStretch) || r.velocityStretch < 0.f || r.velocityStretch > 10.f ||
-                                !Finite(r.stretchMinLength) || r.stretchMinLength < 0.f || !Finite(r.stretchMaxLength) || r.stretchMaxLength < 0.f ||
-                                (r.stretchMaxLength > 0.f && r.stretchMinLength > r.stretchMaxLength) || !Finite(r.emissiveScale) ||
-                                r.emissiveScale < 0.f || !Finite(r.softFadeDistance) || (r.softParticles && r.softFadeDistance <= 0.f)) {
+                            if (!IsValidParticleEnum(r.alignment) || !IsValidParticleEnum(r.blend) || !IsFinite(r.pivotOffset) ||
+                                !IsFinite(r.facingAxis) || !IsFinite(r.velocityStretch) || r.velocityStretch < 0.f || r.velocityStretch > 10.f ||
+                                !IsFinite(r.stretchMinLength) || r.stretchMinLength < 0.f || !IsFinite(r.stretchMaxLength) || r.stretchMaxLength < 0.f ||
+                                (r.stretchMaxLength > 0.f && r.stretchMinLength > r.stretchMaxLength) || !IsFinite(r.emissiveScale) ||
+                                r.emissiveScale < 0.f || !IsFinite(r.softFadeDistance) || (r.softParticles && r.softFadeDistance <= 0.f)) {
                                 addDiag(emIdx, ParticleStage::RENDER, rIdx, "SpriteRendererConfig is invalid");
                                 return;
                             }
@@ -1381,10 +1357,10 @@ namespace sky::particle {
                             cr.variantKey = ComputeRendererVariantKey(cr);
                             program.renderers.push_back(std::move(cr));
                         } else if constexpr (std::is_same_v<T, RibbonRendererConfig>) {
-                            if (!IsValidParticleEnum(r.blend) || !IsValidParticleEnum(r.uvMode) || !Finite(r.width) || r.width <= 0.f ||
-                                r.tessellation == 0u || r.tessellation > 32u || !Finite(r.uvTileLength) || r.uvTileLength <= 0.f ||
-                                !Finite(r.uvScrollSpeed) || !Finite(r.widthTaper) || r.widthTaper < 0.f || !Finite(r.alphaTaper) ||
-                                r.alphaTaper < 0.f || !Finite(r.minSegmentDistance) || r.minSegmentDistance < 0.f || !Finite(r.emissiveScale) ||
+                            if (!IsValidParticleEnum(r.blend) || !IsValidParticleEnum(r.uvMode) || !IsFinite(r.width) || r.width <= 0.f ||
+                                r.tessellation == 0u || r.tessellation > 32u || !IsFinite(r.uvTileLength) || r.uvTileLength <= 0.f ||
+                                !IsFinite(r.uvScrollSpeed) || !IsFinite(r.widthTaper) || r.widthTaper < 0.f || !IsFinite(r.alphaTaper) ||
+                                r.alphaTaper < 0.f || !IsFinite(r.minSegmentDistance) || r.minSegmentDistance < 0.f || !IsFinite(r.emissiveScale) ||
                                 r.emissiveScale < 0.f) {
                                 addDiag(emIdx, ParticleStage::RENDER, rIdx, "RibbonRendererConfig parameters are invalid");
                                 return;
@@ -1403,8 +1379,8 @@ namespace sky::particle {
                             cr.variantKey = ComputeRendererVariantKey(cr);
                             program.renderers.push_back(std::move(cr));
                         } else if constexpr (std::is_same_v<T, MeshRendererConfig>) {
-                            if (!IsValidParticleEnum(r.primitive) || !IsValidParticleEnum(r.blend) || !Finite(r.meshScale) || r.meshScale.x <= 0.f ||
-                                r.meshScale.y <= 0.f || r.meshScale.z <= 0.f || !Finite(r.emissiveScale) || r.emissiveScale < 0.f) {
+                            if (!IsValidParticleEnum(r.primitive) || !IsValidParticleEnum(r.blend) || !IsFinite(r.meshScale) || r.meshScale.x <= 0.f ||
+                                r.meshScale.y <= 0.f || r.meshScale.z <= 0.f || !IsFinite(r.emissiveScale) || r.emissiveScale < 0.f) {
                                 addDiag(emIdx, ParticleStage::RENDER, rIdx, "MeshRendererConfig parameters are invalid");
                                 return;
                             }
@@ -1471,8 +1447,8 @@ namespace sky::particle {
                         continue;
                     }
                     if (!IsValidParticleEnum(rule.trigger) || rule.spawnCount == 0u || rule.spawnCount > MAX_PARTICLE_CAPACITY ||
-                        !Finite(rule.probability) || rule.probability < 0.f || rule.probability > 1.f || !Finite(rule.inheritVelocity) ||
-                        !Finite(rule.inheritSizeScale) || rule.inheritSizeScale < 0.f) {
+                        !IsFinite(rule.probability) || rule.probability < 0.f || rule.probability > 1.f || !IsFinite(rule.inheritVelocity) ||
+                        !IsFinite(rule.inheritSizeScale) || rule.inheritSizeScale < 0.f) {
                         addDiag(emIdx, ParticleStage::EMITTER_UPDATE, rIdx, "Sub-emitter rule has invalid values");
                         continue;
                     }

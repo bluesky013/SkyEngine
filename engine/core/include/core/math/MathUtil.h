@@ -3,8 +3,9 @@
 //
 
 #pragma once
-#include "core/platform/Platform.h"
+#include <core/platform/Platform.h>
 
+#include <cmath>
 #include <core/math/Color.h>
 #include <core/math/Math.h>
 #include <core/math/Matrix3.h>
@@ -343,6 +344,31 @@ namespace sky {
     FORCEINLINE typename T::Type ScalerVisit(const T &t, uint32_t index)
     {
         return t.v[index];
+    }
+
+    FORCEINLINE bool IsFinite(float v) noexcept
+    {
+        return std::isfinite(v);
+    }
+
+    FORCEINLINE bool IsFinite(const Vector2 &v) noexcept
+    {
+        return std::isfinite(v.x) && std::isfinite(v.y);
+    }
+
+    FORCEINLINE bool IsFinite(const Vector3 &v) noexcept
+    {
+        return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+    }
+
+    FORCEINLINE bool IsFinite(const Vector4 &v) noexcept
+    {
+        return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z) && std::isfinite(v.w);
+    }
+
+    FORCEINLINE bool IsFinite(const Color &c) noexcept
+    {
+        return std::isfinite(c.r) && std::isfinite(c.g) && std::isfinite(c.b) && std::isfinite(c.a);
     }
 
     uint8_t CeilLog2(uint32_t x);

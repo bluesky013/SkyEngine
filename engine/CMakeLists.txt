@@ -63,6 +63,12 @@ if (SKY_BUILD_SANDBOX OR SKY_BUILD_TEST)
     add_subdirectory(content/editor)
 endif ()
 
+# Configure sandbox tests after feature editor modules (e.g. particle/editor)
+# so optional authoring integration tests see those targets.
+if (SKY_BUILD_TEST)
+    add_subdirectory(sandbox/test)
+endif ()
+
 if (SKY_BUILD_SANDBOX)
     sky_set_dependency(TARGET SandboxEditor)
 endif()
