@@ -2,15 +2,13 @@
 // RgBlockDesc CPU field layout.
 //
 
-#include "AuroraTestHelper.h"
-
 #include <aurora/shader/RgBlockDesc.h>
+#include <gtest/gtest.h>
 
 using namespace sky;
 using namespace sky::aurora;
-using namespace sky::aurora::test;
 
-TEST_F(AuroraVulkanTest, RgBlockDescFieldOffsets)
+TEST(RgBlockDesc, FieldOffsets)
 {
     RgBlockDesc desc{};
     desc.fields = {

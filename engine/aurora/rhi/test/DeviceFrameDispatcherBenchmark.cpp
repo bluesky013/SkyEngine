@@ -9,6 +9,8 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <vector>
 
 namespace sky::aurora::test {
@@ -76,6 +78,10 @@ namespace sky::aurora::test {
 
     TEST(DeviceFrameDispatcherBenchmark, DependencyGraphCompare)
     {
+        const char *enabled = std::getenv("SKY_DISPATCHER_BENCHMARK");
+        if (enabled == nullptr || enabled[0] == '\0' || std::strcmp(enabled, "0") == 0)
+            GTEST_SKIP() << "Set SKY_DISPATCHER_BENCHMARK=1 to run dispatcher benchmarks";
+
         constexpr uint32_t LAYERS = 32;
         constexpr uint32_t NODES  = 64;
         constexpr int      ITERS  = 50;
