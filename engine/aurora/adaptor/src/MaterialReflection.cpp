@@ -764,7 +764,12 @@ namespace sky {
                 }
             }
             for (const auto &blend : value.blendStates) {
-                if (!aurora::detail::IsValidBlendState(blend)) {
+                if ((blend.writeMask & ~0xFU) != 0u || static_cast<uint32_t>(blend.srcColor) >= static_cast<uint32_t>(BlendFactor::END) ||
+                    static_cast<uint32_t>(blend.dstColor) >= static_cast<uint32_t>(BlendFactor::END) ||
+                    static_cast<uint32_t>(blend.srcAlpha) >= static_cast<uint32_t>(BlendFactor::END) ||
+                    static_cast<uint32_t>(blend.dstAlpha) >= static_cast<uint32_t>(BlendFactor::END) ||
+                    static_cast<uint32_t>(blend.colorBlendOp) >= static_cast<uint32_t>(BlendOp::END) ||
+                    static_cast<uint32_t>(blend.alphaBlendOp) >= static_cast<uint32_t>(BlendOp::END)) {
                     return false;
                 }
             }

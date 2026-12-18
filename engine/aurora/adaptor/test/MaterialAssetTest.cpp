@@ -308,22 +308,6 @@ TEST(MaterialAssetTest, SourceJsonCodec)
         badAr.LoadValueObject(badData);
         EXPECT_TRUE(badData.techniques.empty()) << "Expected rejection for renderState: " << rs;
     }
-
-    // Binary LoadBlendState rejects writeMask > 0xF without mutating caller state.
-    aurora::BlendState invalidBinaryBlend;
-    invalidBinaryBlend.writeMask = 0x10u;
-    OMemoryArchive binOut;
-    {
-        BinaryOutputArchive writer(binOut);
-        aurora::detail::SaveBlendState(writer, invalidBinaryBlend);
-    }
-    IMemoryArchive     binIn(binOut.Data(), binOut.Size());
-    BinaryInputArchive binReader(binIn);
-    aurora::BlendState preserved;
-    preserved.writeMask = 0x5u;
-    aurora::detail::LoadBlendState(binReader, preserved);
-    EXPECT_FALSE(binReader.IsValid());
-    EXPECT_EQ(preserved.writeMask, 0x5u);
 }
 
 TEST(MaterialAssetTest, MalformedTechniqueCannotSilentlyUseDefaults)

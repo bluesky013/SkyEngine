@@ -73,48 +73,31 @@ namespace sky::aurora {
             ar.SaveValue(static_cast<uint32_t>(s.alphaBlendOp));
         }
 
-        inline bool IsValidBlendState(const BlendState &s)
-        {
-            return (s.writeMask & ~0xFU) == 0u &&
-                   static_cast<uint32_t>(s.srcColor) < static_cast<uint32_t>(BlendFactor::END) &&
-                   static_cast<uint32_t>(s.dstColor) < static_cast<uint32_t>(BlendFactor::END) &&
-                   static_cast<uint32_t>(s.srcAlpha) < static_cast<uint32_t>(BlendFactor::END) &&
-                   static_cast<uint32_t>(s.dstAlpha) < static_cast<uint32_t>(BlendFactor::END) &&
-                   static_cast<uint32_t>(s.colorBlendOp) < static_cast<uint32_t>(BlendOp::END) &&
-                   static_cast<uint32_t>(s.alphaBlendOp) < static_cast<uint32_t>(BlendOp::END);
-        }
-
         inline void LoadBlendState(BinaryInputArchive &ar, BlendState &s)
         {
-            BlendState candidate;
-            uint32_t   srcColor     = 0;
-            uint32_t   dstColor     = 0;
-            uint32_t   srcAlpha     = 0;
-            uint32_t   dstAlpha     = 0;
-            uint32_t   colorBlendOp = 0;
-            uint32_t   alphaBlendOp = 0;
-            ar.LoadValue(candidate.blendEn);
-            ar.LoadValue(candidate.writeMask);
+            uint32_t srcColor     = 0;
+            uint32_t dstColor     = 0;
+            uint32_t srcAlpha     = 0;
+            uint32_t dstAlpha     = 0;
+            uint32_t colorBlendOp = 0;
+            uint32_t alphaBlendOp = 0;
+            ar.LoadValue(s.blendEn);
+            ar.LoadValue(s.writeMask);
             ar.LoadValue(srcColor);
             ar.LoadValue(dstColor);
             ar.LoadValue(srcAlpha);
             ar.LoadValue(dstAlpha);
             ar.LoadValue(colorBlendOp);
             ar.LoadValue(alphaBlendOp);
-            if (!ar.IsValid() || (candidate.writeMask & ~0xFU) != 0u || srcColor >= static_cast<uint32_t>(BlendFactor::END) ||
-                dstColor >= static_cast<uint32_t>(BlendFactor::END) || srcAlpha >= static_cast<uint32_t>(BlendFactor::END) ||
-                dstAlpha >= static_cast<uint32_t>(BlendFactor::END) || colorBlendOp >= static_cast<uint32_t>(BlendOp::END) ||
-                alphaBlendOp >= static_cast<uint32_t>(BlendOp::END)) {
-                ar.Invalidate();
+            if (!ar.IsValid()) {
                 return;
             }
-            candidate.srcColor     = static_cast<BlendFactor>(srcColor);
-            candidate.dstColor     = static_cast<BlendFactor>(dstColor);
-            candidate.srcAlpha     = static_cast<BlendFactor>(srcAlpha);
-            candidate.dstAlpha     = static_cast<BlendFactor>(dstAlpha);
-            candidate.colorBlendOp = static_cast<BlendOp>(colorBlendOp);
-            candidate.alphaBlendOp = static_cast<BlendOp>(alphaBlendOp);
-            s                      = candidate;
+            s.srcColor     = static_cast<BlendFactor>(srcColor);
+            s.dstColor     = static_cast<BlendFactor>(dstColor);
+            s.srcAlpha     = static_cast<BlendFactor>(srcAlpha);
+            s.dstAlpha     = static_cast<BlendFactor>(dstAlpha);
+            s.colorBlendOp = static_cast<BlendOp>(colorBlendOp);
+            s.alphaBlendOp = static_cast<BlendOp>(alphaBlendOp);
         }
 
         inline void SaveRenderState(BinaryOutputArchive &ar, const MaterialRenderState &rs)
@@ -541,22 +524,6 @@ namespace sky::aurora {
                 technique.aliases.size() > 1024 || technique.renderState.blendStates.size() > MAX_COLOR_ATTACHMENTS) {
                 error = "Material requires unique graphics techniques";
                 return false;
-            }
-            constexpr uint32_t kValidCullMask =
-                static_cast<uint32_t>(CullModeFlagBits::FRONT) | static_cast<uint32_t>(CullModeFlagBits::BACK);
-            const auto &ds = technique.renderState.depthStencil;
-            const auto &rs = technique.renderState.rasterState;
-            if (static_cast<uint32_t>(ds.compareOp) >= static_cast<uint32_t>(CompareOp::END) || (rs.cullMode.value & ~kValidCullMask) != 0u ||
-                static_cast<uint32_t>(rs.frontFace) >= static_cast<uint32_t>(FrontFace::END) ||
-                static_cast<uint32_t>(rs.polygonMode) >= static_cast<uint32_t>(PolygonMode::END)) {
-                error = "Material depth or raster state contains an out-of-range enum";
-                return false;
-            }
-            for (const auto &blend : technique.renderState.blendStates) {
-                if (!detail::IsValidBlendState(blend)) {
-                    error = "Material blend state contains an out-of-range enum or write mask";
-                    return false;
-                }
             }
             std::set<std::string> aliases, targets;
             for (const auto &alias : technique.aliases)

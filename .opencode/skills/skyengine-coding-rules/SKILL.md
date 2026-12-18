@@ -500,7 +500,7 @@ that re-implemented `AssetTool`'s project bootstrap and ignored its IPC path.)
 When adding a tool/target/file, if something similar already exists, flag it and reuse it. Re-implementing bootstrap,
 registration, or serialization that another component already performs is a red flag.
 
-## Rule 10 - Enum bounds must use a dedicated sentinel
+## Rule 10 - Enum bounds and asset validation boundaries
 
 ### Requirement
 
@@ -508,10 +508,18 @@ registration, or serialization that another component already performs is a red 
   `value <= ShaderPlatform::HARMONYOS` or `ReadEnum(value, ShaderTarget::DXIL)`.
 - Contiguous enums use an exclusive `END` / `COUNT` sentinel. Check the lower bound as needed and reject
   the sentinel itself. Keep existing serialized values unchanged when adding it.
-- Validate an external integer before casting to the enum, particularly before narrowing to an 8-bit
-  underlying type. Treat `UNKNOWN` / `UNDEFINED` according to the separate domain contract.
-- Sparse enums and bit flags require an explicit membership check or valid-bit mask. A supported subset
-  uses explicit members; enum range validity does not establish backend capability support.
+- Separate **untrusted external inputs** from **trusted cooked binary products**:
+  - **Untrusted external boundaries** (JSON/text source assets, Editor/MCP/CLI inputs, network messages,
+    external plugin APIs, and cook/builder validation): validate every external integer before casting to
+    the enum (especially before narrowing to an 8-bit underlying type) and preserve the caller's valid output
+    on decode failure. Treat `UNKNOWN` / `UNDEFINED` according to the separate domain contract.
+  - **Trusted cooked binary products** (`.bin` / `.pkg` emitted by engine builders/cookers): keep binary
+    `Load()` focused on structural and memory safety (schema version, stream truncation, bounded container
+    allocation counts against OOM, and variant/table discriminators). Do **not** layer redundant per-field
+    business/enum validation (such as `BlendState` or `StencilState` fields) in cooked binary deserializers
+    or downstream runtime consumers (`SceneAssetSource`, render bridges); validate once at authoring/cook.
+- Sparse enums and bit flags require an explicit membership check or valid-bit mask at untrusted boundaries.
+  A supported subset uses explicit members; enum range validity does not establish backend capability support.
 - Do not replace the last member with a literal or `END - 1`. Use the exclusive boundary directly.
 
 ### Review checks
@@ -519,9 +527,10 @@ registration, or serialization that another component already performs is a red 
 1. Inspect enum comparisons (`<`, `<=`, `>`, `>=`), reader bounds, loop limits and enum-indexed array sizes.
    A concrete enumerator used as a range limit is a review finding; comparisons with business meaning
    must be distinguished from whole-enum bounds.
-2. Follow each changed enum through binary/JSON decoding, normalization and validation. Reject invalid
-   values before narrowing and preserve the caller's valid output on decode failure.
-3. Verify the last valid member, `END` / `COUNT`, a value above it and the input integer's maximum value.
-   Preserve explicit subset restrictions and sparse/flag validation instead of widening them mechanically.
+2. Follow each changed enum through untrusted external decoding (JSON/CLI/MCP/network) and cook-time
+   validation. Reject invalid values before narrowing and preserve the caller's valid output on failure.
+3. Verify the last valid member, `END` / `COUNT`, a value above it and the input integer's maximum value at
+   the authoring/cook boundary. Avoid duplicating per-field render-state checks in cooked binary `Load()` or
+   runtime consumption paths.
 
 <!-- Future rules go here as ## Rule N sections -->
