@@ -51,7 +51,7 @@ def main(argv=None):
         shutil.copy2(Path(__file__).with_name('fixtures') / 'cube_plane.world', destination)
         descriptor['defaultScene'] = world_path
         descriptor_path.write_text(json.dumps(descriptor, indent=2) + '\n', encoding='utf-8')
-    disabled = ('JOLT', 'RECAST', 'TERRAIN', 'VEGETATION', 'AUDIO', 'NETWORK_ENET',
+    disabled = ('JOLT', 'RECAST', 'TERRAIN', 'VEGETATION', 'AUDIO', 'NETWORK_PLUGIN',
                 'PVS', 'COMPRESSION', 'ANIMATION', 'CONSOLE', 'SANDBOX', 'TEST', 'TOOL')
     for preset in presets:
         preset['cacheVariables'] = {'SKY_BUILD_' + name: 'OFF' for name in disabled}

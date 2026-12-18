@@ -15,7 +15,7 @@
         "SKY_BUILD_SANDBOX": "OFF",
         "SKY_BUILD_TOOL": "OFF",
         "SKY_BUILD_TEST": "OFF",
-        "SKY_BUILD_NETWORK_ENET": "OFF",
+        "SKY_BUILD_NETWORK_PLUGIN": "OFF",
         "SKY_BUILD_AUDIO": "OFF"
       }
     },

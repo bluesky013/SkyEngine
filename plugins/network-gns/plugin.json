@@ -1,8 +1,0 @@
-{
-    "targets": [
-        {
-            "name": "GnsNetwork",
-            "dependencies": ["Launcher"]
-        }
-    ]
-}

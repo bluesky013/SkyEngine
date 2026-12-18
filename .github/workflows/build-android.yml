@@ -116,7 +116,7 @@ jobs:
                   'SKY_BUILD_SANDBOX': False,
                   'SKY_BUILD_TOOL': False,
                   'SKY_BUILD_TEST': False,
-                  'SKY_BUILD_NETWORK_ENET': False,
+                  'SKY_BUILD_NETWORK_PLUGIN': False,
                   'SKY_BUILD_AUDIO': False,
                   'SKY_BUILD_USD': False,
                   'SKY_BUILD_PYTHON': False,

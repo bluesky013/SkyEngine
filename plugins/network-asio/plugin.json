@@ -1,8 +1,0 @@
-{
-    "targets": [
-        {
-            "name": "AsioNetwork",
-            "dependencies": ["Launcher"]
-        }
-    ]
-}

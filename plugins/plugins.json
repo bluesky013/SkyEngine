@@ -49,21 +49,9 @@
             "enabled": true
         },
         {
-            "name": "network-enet",
-            "dir": "network-enet",
-            "cmake_var": "SKY_BUILD_NETWORK_ENET",
-            "enabled": true
-        },
-        {
-            "name": "network-asio",
-            "dir": "network-asio",
-            "cmake_var": "SKY_BUILD_NETWORK_ASIO",
-            "enabled": true
-        },
-        {
-            "name": "network-gns",
-            "dir": "network-gns",
-            "cmake_var": "SKY_BUILD_NETWORK_GNS",
+            "name": "network",
+            "dir": "network",
+            "cmake_var": "SKY_BUILD_NETWORK_PLUGIN",
             "enabled": true
         },
         {

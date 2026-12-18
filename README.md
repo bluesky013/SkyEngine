@@ -194,7 +194,9 @@ Common CMake switches:
 | `-DSKY_BUILD_PVS=ON/OFF` | Toggle PVS plugin |
 | `-DSKY_BUILD_AUDIO=ON/OFF` | Toggle Audio plugin |
 | `-DSKY_BUILD_CONSOLE=ON/OFF` | Toggle Console plugin |
-| `-DSKY_BUILD_NETWORK_ENET=ON/OFF` | Toggle ENet network plugin |
+| `-DSKY_BUILD_NETWORK=ON/OFF` | Toggle Network World integration and `SkyDedicatedServer` |
+| `-DSKY_BUILD_NETWORK_PLUGIN=ON/OFF` | Toggle consolidated `plugins/network` transport plugin |
+| `-DSKY_BUILD_NETWORK_STREAM=ON/OFF` | Toggle optional Asio TCP/mTLS + WebSocket transport and HTTP control plane |
 | `-DSKY_BUILD_PYTHON=ON/OFF` | Toggle Python plugin |
 | `-DSKY_BUILD_FREETYPE=ON/OFF` | Toggle the FreeType UI font provider |
 | `-DSKY_USE_TRACY=ON` | Enable Tracy profiling hooks |
@@ -272,7 +274,7 @@ Current repository defaults (see `plugins/plugins.json`):
 - `SKY_BUILD_PVS=ON`
 - `SKY_BUILD_AUDIO=ON`
 - `SKY_BUILD_CONSOLE=ON`
-- `SKY_BUILD_NETWORK_ENET=ON`
+- `SKY_BUILD_NETWORK_PLUGIN=ON`
 - `SKY_BUILD_PYTHON=OFF`
 
 This compile-time selection is separate from runtime module loading.

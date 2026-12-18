@@ -61,7 +61,6 @@ endif ()
 
 if (SKY_BUILD_SANDBOX OR SKY_BUILD_TEST)
     add_subdirectory(content/editor)
-    add_subdirectory(network/editor)
 endif ()
 
 if (SKY_BUILD_SANDBOX)
