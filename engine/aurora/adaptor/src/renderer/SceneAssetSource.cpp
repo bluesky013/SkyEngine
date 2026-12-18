@@ -4,12 +4,12 @@
 #include <atomic>
 #include <aurora/adaptor/assets/MaterialAsset.h>
 #include <aurora/adaptor/assets/MaterialInstanceAsset.h>
-#include <animation/assets/SkeletonAsset.h>
 #include <aurora/adaptor/assets/SkinResource.h>
 #include <aurora/pipeline/GlobalVariantLayout.h>
 #include <aurora/pipeline/SceneMaterialContract.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
 #include <aurora/pipeline/ShaderVariantAssembler.h>
+#include <aurora/renderer/ISkeletalRigSource.h>
 #include <aurora/rhi/ShaderParameters.h>
 #include <aurora/rhi/VertexSemantic.h>
 #include <aurora/shader/ShaderCompanion.h>
@@ -21,6 +21,7 @@
 #include <cstring>
 #include <framework/asset/AssetEvent.h>
 #include <framework/asset/AssetManager.h>
+#include <framework/interface/Interface.h>
 #include <limits>
 #include <map>
 #include <set>
@@ -243,9 +244,14 @@ namespace sky::aurora {
             {
                 return cachedBytes;
             }
+            static uint64_t CurrentRigSerial()
+            {
+                const auto *rigSource = Interface<ISkeletalRigSource>::Get()->GetApi();
+                return rigSource ? rigSource->GetChangeSerial() : 0u;
+            }
             uint64_t Revision() const override
             {
-                return revision.load() + watchedSerial.load() + AssetManager::Get()->GetProductChangeSerial();
+                return revision.load() + watchedSerial.load() + AssetManager::Get()->GetProductChangeSerial() + CurrentRigSerial();
             }
             void MarkWatchedReload(const Uuid &id)
             {
@@ -267,10 +273,19 @@ namespace sky::aurora {
             }
             void Refresh()
             {
+                const auto *rigSource    = Interface<ISkeletalRigSource>::Get()->GetApi();
+                const auto  rigSerial    = rigSource ? rigSource->GetChangeSerial() : 0u;
+                const bool  rigChanged   = rigSource != lastRigSource || rigSerial != lastRigSerial;
+                if (rigChanged) {
+                    skeletalCache.clear();
+                    skinBindings.PruneExpired();
+                    lastRigSource = rigSource;
+                    lastRigSerial = rigSerial;
+                }
                 const auto manual        = revision.load();
                 const auto watched       = watchedSerial.load();
                 const auto productSerial = AssetManager::Get()->GetProductChangeSerial();
-                const auto current       = manual + watched + productSerial;
+                const auto current       = manual + watched + productSerial + rigSerial;
                 if (current == loadedRevision) {
                     return;
                 }
@@ -315,9 +330,9 @@ namespace sky::aurora {
                         }
                         for (auto it = skeletalCache.begin(); it != skeletalCache.end();) {
                             const auto &meshId = std::get<0>(it->first);
-                            const auto &skinId = std::get<1>(it->first);
-                            const auto &rigId  = std::get<2>(it->first);
-                            const auto &matId  = std::get<3>(it->first);
+                            const auto &matId  = std::get<1>(it->first);
+                            const auto &skinId = std::get<2>(it->first);
+                            const auto &rigId  = std::get<3>(it->first);
                             if (anyImageOrMaterial || dirty.contains(meshId) || dirty.contains(skinId) || dirty.contains(rigId) ||
                                 dirty.contains(matId)) {
                                 dirty.insert(meshId);
@@ -352,7 +367,7 @@ namespace sky::aurora {
                         skinBindings.PruneExpired();
                         RecountPayloads();
                     }
-                    loadedRevision = manual + watched + lastProductSerial;
+                    loadedRevision = manual + watched + lastProductSerial + lastRigSerial;
                     return;
                 }
                 cache.clear();
@@ -370,7 +385,9 @@ namespace sky::aurora {
                 pruneAssets        = false;
                 lastManualRevision = manual;
                 lastProductSerial  = AssetManager::Get()->GetProductChangeSerial();
-                loadedRevision     = manual + watched + lastProductSerial;
+                lastRigSource      = Interface<ISkeletalRigSource>::Get()->GetApi();
+                lastRigSerial      = lastRigSource ? lastRigSource->GetChangeSerial() : 0u;
+                loadedRevision     = manual + watched + lastProductSerial + lastRigSerial;
             }
             SceneAssetSource(ShaderResources                                      inShaders,
                              std::function<AssetPtr(const Uuid &)>                load,
@@ -512,30 +529,30 @@ namespace sky::aurora {
                     return {};
                 }
                 const auto skinAsset = Load(skinId);
-                const auto rigAsset  = Load(rigId);
-                if (!skinAsset || !rigAsset || skinAsset->GetType() != Name("AuroraSkin") || rigAsset->GetType() != Name("AuroraSkeleton")) {
-                    return LoadFailure(!skinAsset ? skinId : rigId, "Skeletal mesh requires explicit Skin and Skeleton assets of the correct type");
+                if (!skinAsset || skinAsset->GetType() != Name("AuroraSkin")) {
+                    return LoadFailure(skinId, "Skeletal mesh requires an explicit AuroraSkin asset");
                 }
-                if (skinAsset->GetStatus() == AssetBase::Status::FAILED || rigAsset->GetStatus() == AssetBase::Status::FAILED) {
-                    return Invalid("Skeletal mesh Skin or Skeleton failed to load");
+                if (skinAsset->GetStatus() == AssetBase::Status::FAILED) {
+                    return Invalid("Skeletal mesh Skin failed to load");
                 }
-                if (!skinAsset->IsLoaded() || !rigAsset->IsLoaded()) {
+                if (!skinAsset->IsLoaded()) {
                     return {};
+                }
+                const auto *rigSource = Interface<ISkeletalRigSource>::Get()->GetApi();
+                if (!rigSource) {
+                    return RendererError{RendererErrorCode::UNSUPPORTED, "Skeletal mesh requires an ISkeletalRigSource provider"};
+                }
+                auto rig = rigSource->ResolveRig(rigId);
+                if (rig.state == SkeletalPoseState::Pending) {
+                    return {};
+                }
+                if (rig.state != SkeletalPoseState::Ready) {
+                    return Invalid(rig.diagnostic.empty() ? "Skeletal mesh Skeleton failed to resolve" : rig.diagnostic);
                 }
                 const auto mesh = std::static_pointer_cast<Asset<Mesh>>(assets.at(id));
                 SkinStatus skinStatus;
                 const auto skin = FetchOrCreateSkinByAsset(std::static_pointer_cast<Asset<Skin>>(skinAsset), &skinStatus);
                 if (!skin) {
-                    return Invalid(skinStatus.message);
-                }
-                AnimationStatus rigStatus;
-                const auto      rig = animation::FetchOrCreateSkeletonByAsset(std::static_pointer_cast<Asset<Skeleton>>(rigAsset), &rigStatus);
-                if (!rig) {
-                    return Invalid(rigStatus.message);
-                }
-                SkinTargetLayout target;
-                skinStatus = MakeSkinTargetLayout(*rig, target);
-                if (!skinStatus) {
                     return Invalid(skinStatus.message);
                 }
                 const auto    &data   = mesh->Data();
@@ -545,18 +562,18 @@ namespace sky::aurora {
                                           rigId,
                                           mesh->GetRevision(),
                                           skinAsset->GetRevision(),
-                                          rigAsset->GetRevision(),
-                                          target.signature,
+                                          rig.version.revision,
+                                          rig.targetLayout.signature,
                                           mesh->GetInstanceId(),
                                           skinAsset->GetInstanceId(),
-                                          rigAsset->GetInstanceId()};
-                skinStatus = skinBindings.Resolve(data.skinInput, *skin, target, bindingKey, result->binding);
+                                          rig.version.generation};
+                skinStatus = skinBindings.Resolve(data.skinInput, *skin, rig.targetLayout, bindingKey, result->binding);
                 if (!skinStatus) {
                     return Invalid(skinStatus.message);
                 }
                 result->geometry        = *ready;
-                result->skeleton        = {rigId, bindingKey.skeletonGeneration, bindingKey.skeletonRevision, target.signature};
-                result->referenceModels = std::move(target.referenceModels);
+                result->skeleton        = {rigId, rig.version.generation, rig.version.revision, rig.targetLayout.signature};
+                result->referenceModels = std::move(rig.targetLayout.referenceModels);
                 result->slotBounds      = data.slotBounds;
                 if (Revision() != loadedRevision)
                     return {};
@@ -859,7 +876,6 @@ namespace sky::aurora {
                 VisitPayloads([&](const auto &payload) { keep(payload.resource.product); });
                 for (const auto &[key, entry] : skeletalCache) {
                     keep(std::get<2>(key));
-                    keep(std::get<3>(key));
                 }
                 while (!pending.empty()) {
                     const auto id = pending.back();
@@ -1307,7 +1323,9 @@ namespace sky::aurora {
             std::unordered_set<Uuid>                                                                                   watchedDirty;
             uint64_t                                                                                                   lastManualRevision = 1;
             uint64_t                                                                                                   lastProductSerial  = AssetManager::Get()->GetProductChangeSerial();
-            uint64_t                                                                                                   loadedRevision     = 1 + lastProductSerial;
+            const ISkeletalRigSource                                                                                  *lastRigSource      = Interface<ISkeletalRigSource>::Get()->GetApi();
+            uint64_t                                                                                                   lastRigSerial      = lastRigSource ? lastRigSource->GetChangeSerial() : 0u;
+            uint64_t                                                                                                   loadedRevision     = 1 + lastProductSerial + lastRigSerial;
             std::map<Uuid, std::optional<AABB>>                                                                        bounds;
             std::map<Uuid, std::unique_ptr<AssetWatch>>                                                                watches;
             uint64_t                                                                                                   cachedBytes  = 0;

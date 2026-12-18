@@ -4,7 +4,6 @@ sky_add_module(TARGET Aurora.Metadata
     LINK_LIBS Aurora.Assets.Static Framework
 )
 sky_add_dependency(TARGET Aurora.Metadata DEPENDENCIES Launcher SandboxEditor AssetTool)
-add_dependencies(Aurora.Metadata Animation.GraphAssets)
 
 sky_add_module(TARGET Aurora.Render
     SOURCES
@@ -37,7 +36,7 @@ if (SKY_BUILD_TEST)
         LABELS gpu)
     if (SKY_MODULE_PACKAGING STREQUAL "static")
         target_compile_definitions(Aurora.Renderer.ModuleTest PRIVATE AURORA_RENDERER_PACKAGED_STATIC)
-        target_link_libraries(Aurora.Renderer.ModuleTest Aurora.Render Aurora.Metadata Animation.GraphAssets)
+        target_link_libraries(Aurora.Renderer.ModuleTest Aurora.Render Aurora.Metadata)
     else()
         add_dependencies(Aurora.Renderer.ModuleTest Aurora.Render Aurora.Metadata)
     endif()
@@ -50,7 +49,7 @@ if (SKY_BUILD_TEST)
         WORKING_DIR $<TARGET_FILE_DIR:Aurora.Renderer.ModuleCpuTest>)
     if (SKY_MODULE_PACKAGING STREQUAL "static")
         target_compile_definitions(Aurora.Renderer.ModuleCpuTest PRIVATE AURORA_RENDERER_PACKAGED_STATIC)
-        target_link_libraries(Aurora.Renderer.ModuleCpuTest Aurora.Render Aurora.Metadata Animation.GraphAssets)
+        target_link_libraries(Aurora.Renderer.ModuleCpuTest Aurora.Render Aurora.Metadata)
     else()
         add_dependencies(Aurora.Renderer.ModuleCpuTest Aurora.Render Aurora.Metadata)
         if (TARGET Aurora.ShaderCompiler)

@@ -9,6 +9,7 @@
 #include <animation/world/AnimationWorldHost.h>
 #include <animation/world/SocketAttachmentComponent.h>
 #include <aurora/renderer/ISkeletalPoseSource.h>
+#include <aurora/renderer/ISkeletalRigSource.h>
 #include <framework/interface/IModule.h>
 #include <framework/interface/Interface.h>
 #include <framework/serialization/SerializationContext.h>
@@ -38,16 +39,19 @@ namespace sky::animation {
                 Interface<IAnimationPoseQuery>::Get()->GetApi() != nullptr ||
                 Interface<IAnimationPoseContributionRegistry>::Get()->GetApi() != nullptr ||
                 Interface<aurora::ISkeletalPoseSource>::Get()->GetApi() != nullptr ||
+                Interface<aurora::ISkeletalRigSource>::Get()->GetApi() != nullptr ||
                 WorldSubSystemRegistry::Get().IsRegistered(Name(ANIMATION_WORLD_SYSTEM))) {
                 return false;
             }
 
             clipSource     = CreateAnimationClipSource();
             skeletonSource = CreateAnimationSkeletonSource();
+            rigSource      = CreateSkeletalRigSource();
             host           = CreateAnimationWorldHost();
-            if (!clipSource || !skeletonSource || !host) {
+            if (!clipSource || !skeletonSource || !rigSource || !host) {
                 clipSource.reset();
                 skeletonSource.reset();
+                rigSource.reset();
                 host.reset();
                 return false;
             }
@@ -87,12 +91,14 @@ namespace sky::animation {
             if (!registeredSub) {
                 clipSource.reset();
                 skeletonSource.reset();
+                rigSource.reset();
                 host.reset();
                 return false;
             }
 
             Interface<IAnimationClipSource>::Get()->Register(*clipSource);
             Interface<IAnimationSkeletonSource>::Get()->Register(*skeletonSource);
+            Interface<aurora::ISkeletalRigSource>::Get()->Register(*rigSource);
             Interface<IAnimationInstanceControl>::Get()->Register(*host);
             Interface<IAnimationPoseQuery>::Get()->Register(*host);
             Interface<IAnimationPoseContributionRegistry>::Get()->Register(*host);
@@ -115,6 +121,9 @@ namespace sky::animation {
             if (Interface<IAnimationSkeletonSource>::Get()->GetApi() == skeletonSource.get()) {
                 Interface<IAnimationSkeletonSource>::Get()->UnRegister();
             }
+            if (Interface<aurora::ISkeletalRigSource>::Get()->GetApi() == rigSource.get()) {
+                Interface<aurora::ISkeletalRigSource>::Get()->UnRegister();
+            }
             if (Interface<IAnimationInstanceControl>::Get()->GetApi() == host.get()) {
                 Interface<IAnimationInstanceControl>::Get()->UnRegister();
             }
@@ -132,15 +141,17 @@ namespace sky::animation {
                 host->Drain();
             }
             host.reset();
+            rigSource.reset();
             skeletonSource.reset();
             clipSource.reset();
         }
 
     private:
-        std::unique_ptr<IAnimationClipSource>     clipSource;
-        std::unique_ptr<IAnimationSkeletonSource> skeletonSource;
-        std::unique_ptr<AnimationWorldHost>       host;
-        bool                                      initialized = false;
+        std::unique_ptr<IAnimationClipSource>       clipSource;
+        std::unique_ptr<IAnimationSkeletonSource>   skeletonSource;
+        std::unique_ptr<aurora::ISkeletalRigSource> rigSource;
+        std::unique_ptr<AnimationWorldHost>         host;
+        bool                                        initialized = false;
     };
 
 } // namespace sky::animation

@@ -98,7 +98,7 @@ sky_add_test(TARGET EditorShellTest
         3rdParty::googletest
 )
 target_compile_definitions(EditorShellTest PRIVATE SKY_TEST_CONTENT_EDITOR=1)
-add_dependencies(EditorShellTest Aurora.Metadata Aurora.Render Aurora.Cook)
+add_dependencies(EditorShellTest Animation.GraphAssets Aurora.Metadata Aurora.Render Aurora.Cook)
 if (TARGET Weather.RenderAdaptor.Static)
     target_sources(EditorShellTest PRIVATE WeatherAuthoringTest.cpp)
     target_link_libraries(EditorShellTest Weather.RenderAdaptor.Static Weather.Adaptor.Static Weather.Assets.Static)
@@ -151,7 +151,7 @@ if (SKY_BUILD_SANDBOX AND SKY_BUILD_TEST)
             WorldEditorStateTest.cpp
             main.cpp
         WORKING_DIR ${CMAKE_SOURCE_DIR}
-        LIBS SandboxModule.Static Aurora.Render.Editor 3rdParty::googletest
+        LIBS SandboxModule.Static Aurora.Render.Editor Animation.Assets.Static 3rdParty::googletest
     )
     target_compile_definitions(SandboxProjectTest PRIVATE SKY_TEST_CONTENT_EDITOR=1)
     target_include_directories(SandboxProjectTest PRIVATE ../module/src)
@@ -165,7 +165,7 @@ if (SKY_BUILD_SANDBOX AND SKY_BUILD_TEST)
             SandboxProjectLocaleTest.cpp
             main.cpp
         WORKING_DIR ${CMAKE_SOURCE_DIR}
-        LIBS SandboxModule.Static Aurora.Render.Editor 3rdParty::googletest
+        LIBS SandboxModule.Static Aurora.Render.Editor Animation.Assets.Static 3rdParty::googletest
         LABELS locale
     )
     target_compile_definitions(SandboxProject.LocaleTest PRIVATE SKY_TEST_CONTENT_EDITOR=1)

@@ -33,7 +33,7 @@ Define SkyEngine's unified animation subsystem architecture: Core-only runtime (
 
 ### Requirement: Rigid Socket Attachments & Multi-Part Follower Pose Sharing
 
-`SocketAttachmentComponent` SHALL bind child or referenced Actors to a target Actor's `Socket` or `Bone` with `localOffset` and `SocketScaleRule`, resolved in acyclic topological order (covering socket targets and transform ancestors) during Phase C and committed via `PreparedTransformUpdates` without dirtying edit-mode USD opinions. `IAnimationPoseQuery` SHALL expose evaluated bone/socket transforms to non-renderer consumers, and `SkeletalMeshComponent` SHALL support `SkeletalPoseMode::FollowActorPose` with `poseTargetActor` to share a leader Actor's evaluated pose across multi-part follower meshes.
+`SocketAttachmentComponent` SHALL bind child or referenced Actors to a target Actor's `Socket` or `Bone` with `localOffset` and `SocketScaleRule`, resolved in acyclic topological order (covering socket targets and transform ancestors) during Phase C and committed via `PreparedTransformUpdates` without dirtying edit-mode USD opinions. `IAnimationPoseQuery` SHALL expose evaluated bone/socket transforms to non-renderer consumers, `SkeletalMeshComponent` SHALL support `SkeletalPoseMode::FollowActorPose` with `poseTargetActor` to share a leader Actor's evaluated pose across multi-part follower meshes, and Aurora runtime/adaptor targets (`Aurora.Core`, `Aurora.Assets`, `Aurora.Adaptor`, `Aurora.Metadata`, `Aurora.Render`) SHALL remain zero-dependency on `Animation` by consuming `ISkeletalRigSource` and `ISkeletalPoseSource` defined in `Aurora.Renderer.Interface` and implemented by `Animation.World`.
 
 #### Scenario: Chained socket attachments and follower armor meshes update on the same frame
 

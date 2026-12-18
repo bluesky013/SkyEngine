@@ -6,7 +6,7 @@
 #include "RendererShutdown.h"
 #include "ShaderArtifactTestHelper.h"
 #include <algorithm>
-#include <animation/IAnimationSkeletonSource.h>
+#include <aurora/renderer/ISkeletalRigSource.h>
 #include <array>
 #include <aurora/adaptor/AuroraModule.h>
 #include <aurora/adaptor/components/CameraComponent.h>
@@ -109,9 +109,9 @@ namespace {
         RendererInitInfo configuration;
         bool             fail = false;
     };
-    class ExternalSkeletonSource final : public IAnimationSkeletonSource {
+    class ExternalRigSource final : public ISkeletalRigSource {
     public:
-        AnimationSourceRequest<Skeleton> Request(const Uuid &) override
+        SkeletalRigLayoutResult ResolveRig(const Uuid &) const override
         {
             return {};
         }
@@ -122,19 +122,19 @@ namespace {
         {
             ASSERT_EQ(Interface<IRendererProvider>::Get()->GetApi(), nullptr);
             ASSERT_EQ(Interface<IRenderer>::Get()->GetApi(), nullptr);
-            ASSERT_EQ(Interface<IAnimationSkeletonSource>::Get()->GetApi(), nullptr);
+            ASSERT_EQ(Interface<ISkeletalRigSource>::Get()->GetApi(), nullptr);
             ASSERT_EQ(Interface<ISystemNotify>::Get()->GetApi(), nullptr);
         }
         void TearDown() override
         {
-            auto *service = Interface<IAnimationSkeletonSource>::Get();
+            auto *service = Interface<ISkeletalRigSource>::Get();
             if (service->GetApi() == &skeleton)
                 service->UnRegister();
             EXPECT_EQ(Interface<IRendererProvider>::Get()->GetApi(), nullptr);
             EXPECT_EQ(Interface<IRenderer>::Get()->GetApi(), nullptr);
         }
 
-        ExternalSkeletonSource skeleton;
+        ExternalRigSource skeleton;
     };
 } // namespace
 
@@ -214,7 +214,7 @@ TEST_F(AuroraModuleLifecycleTest, ProviderOnlyInitializesWithoutSkeletonOrModule
     ASSERT_TRUE(module.Init(arguments));
     EXPECT_EQ(Interface<IRendererProvider>::Get()->GetApi(), source);
     EXPECT_EQ(Interface<IRenderer>::Get()->GetApi(), nullptr);
-    EXPECT_EQ(Interface<IAnimationSkeletonSource>::Get()->GetApi(), nullptr);
+    EXPECT_EQ(Interface<ISkeletalRigSource>::Get()->GetApi(), nullptr);
     EXPECT_EQ(source->trace.creates, 0u);
     module.Shutdown();
     EXPECT_EQ(Interface<IRendererProvider>::Get()->GetApi(), nullptr);
@@ -228,7 +228,7 @@ TEST_F(AuroraModuleLifecycleTest, RendererHostInitializesWithoutSkeletonOrModule
     ASSERT_TRUE(module.Init({}));
     EXPECT_EQ(Interface<IRendererProvider>::Get()->GetApi(), source);
     EXPECT_NE(Interface<IRenderer>::Get()->GetApi(), nullptr);
-    EXPECT_EQ(Interface<IAnimationSkeletonSource>::Get()->GetApi(), nullptr);
+    EXPECT_EQ(Interface<ISkeletalRigSource>::Get()->GetApi(), nullptr);
     EXPECT_EQ(source->trace.creates, 1u);
     module.Shutdown();
     EXPECT_EQ(Interface<IRendererProvider>::Get()->GetApi(), nullptr);
@@ -306,26 +306,26 @@ TEST_F(AuroraModuleLifecycleTest, InvalidDescriptorCapacityArgumentsFailBeforePr
 
 TEST_F(AuroraModuleLifecycleTest, RendererHostPreservesExternalSkeletonSourceThroughShutdown)
 {
-    Interface<IAnimationSkeletonSource>::Get()->Register(skeleton);
+    Interface<ISkeletalRigSource>::Get()->Register(skeleton);
     AuroraModule module(std::make_unique<HostProvider>(), {});
     ASSERT_TRUE(module.Init({}));
-    EXPECT_EQ(Interface<IAnimationSkeletonSource>::Get()->GetApi(), &skeleton);
+    EXPECT_EQ(Interface<ISkeletalRigSource>::Get()->GetApi(), &skeleton);
     module.Shutdown();
-    EXPECT_EQ(Interface<IAnimationSkeletonSource>::Get()->GetApi(), &skeleton);
+    EXPECT_EQ(Interface<ISkeletalRigSource>::Get()->GetApi(), &skeleton);
 }
 
 TEST_F(AuroraModuleLifecycleTest, FailedHostCreationPreservesExternalSkeletonSource)
 {
-    Interface<IAnimationSkeletonSource>::Get()->Register(skeleton);
+    Interface<ISkeletalRigSource>::Get()->Register(skeleton);
     auto provider  = std::make_unique<HostProvider>();
     provider->fail = true;
     AuroraModule module(std::move(provider), {});
     EXPECT_FALSE(module.Init({}));
     EXPECT_EQ(Interface<IRendererProvider>::Get()->GetApi(), nullptr);
     EXPECT_EQ(Interface<IRenderer>::Get()->GetApi(), nullptr);
-    EXPECT_EQ(Interface<IAnimationSkeletonSource>::Get()->GetApi(), &skeleton);
+    EXPECT_EQ(Interface<ISkeletalRigSource>::Get()->GetApi(), &skeleton);
     module.Shutdown();
-    EXPECT_EQ(Interface<IAnimationSkeletonSource>::Get()->GetApi(), &skeleton);
+    EXPECT_EQ(Interface<ISkeletalRigSource>::Get()->GetApi(), &skeleton);
 }
 
 TEST(RenderSceneProxy, RetirementAcknowledgementGuardsReuseAndDoesNotBorrowSceneStorage)

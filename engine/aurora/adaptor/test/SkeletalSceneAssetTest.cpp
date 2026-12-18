@@ -3,10 +3,10 @@
 #include "ShaderSourcesFixture.h"
 
 #include <aurora/adaptor/assets/MaterialAsset.h>
-#include <animation/assets/SkeletonAsset.h>
 #include <aurora/adaptor/assets/SkinAsset.h>
 #include <aurora/adaptor/renderer/SceneAssetSource.h>
 #include <aurora/pipeline/GlobalVariantLayout.h>
+#include <aurora/renderer/ISkeletalRigSource.h>
 #include <aurora/rhi/VertexSemantic.h>
 #include <aurora/shader/ShaderCompilerSlang.h>
 #include <aurora/shader/ShaderResolver.h>
@@ -14,6 +14,7 @@
 #include <cstring>
 #include <filesystem>
 #include <framework/asset/AssetManager.h>
+#include <framework/interface/Interface.h>
 #include <map>
 
 using namespace sky;
@@ -29,12 +30,36 @@ namespace {
             this->status = AssetBase::Status::LOADED;
         }
     };
+    struct MockRigSource final : ISkeletalRigSource {
+        std::map<Uuid, SkeletalRigLayoutResult> rigs;
+        uint64_t                                changeSerial = 0;
+        SkeletalRigLayoutResult                 ResolveRig(const Uuid &id) const override
+        {
+            if (const auto it = rigs.find(id); it != rigs.end()) {
+                return it->second;
+            }
+            SkeletalRigLayoutResult missing;
+            missing.state         = SkeletalPoseState::Error;
+            missing.version.asset = id;
+            missing.diagnostic    = "Mock rig not found";
+            return missing;
+        }
+        uint64_t GetChangeSerial() const override
+        {
+            return changeSerial;
+        }
+    };
     class SkeletalSceneAssets : public testing::Test {
     protected:
         void SetUp() override
         {
             previous = ShaderCompilerFactory::Get().GetCompiler();
             ShaderCompilerFactory::Get().Register(&compiler);
+            previousRigSource = Interface<ISkeletalRigSource>::Get()->GetApi();
+            if (previousRigSource) {
+                Interface<ISkeletalRigSource>::Get()->UnRegister();
+            }
+            Interface<ISkeletalRigSource>::Get()->Register(rigSource);
             files = TestShaderSources();
             ASSERT_NE(files, nullptr);
             auto &data           = mesh->Data();
@@ -55,9 +80,14 @@ namespace {
             }
             skin->Data().binding.input = data.skinInput;
             skin->Data().binding.binds = {{Matrix4::Identity(), "root", 0}};
-            rig->Data().boneData       = {{Name("root"), INVALID_BONE_ID}};
-            rig->Data().refPos.resize(1);
-            assets = {{mesh->GetUuid(), mesh}, {skin->GetUuid(), skin}, {rig->GetUuid(), rig}};
+            SkeletalRigLayoutResult rigLayout;
+            rigLayout.state                        = SkeletalPoseState::Ready;
+            rigLayout.version                      = {rigId, rigGeneration, 1u, 777u};
+            rigLayout.targetLayout.signature       = 777u;
+            rigLayout.targetLayout.paths           = {"root"};
+            rigLayout.targetLayout.referenceModels = {Matrix4::Identity()};
+            rigSource.rigs[rigId]                  = std::move(rigLayout);
+            assets                                 = {{mesh->GetUuid(), mesh}, {skin->GetUuid(), skin}};
             source = CreateTestSceneAssetSource(files, [this](const Uuid &id) -> AssetPtr {
                 const auto found = assets.find(id);
                 return found == assets.end() ? nullptr : found->second;
@@ -66,19 +96,28 @@ namespace {
         void TearDown() override
         {
             source.reset();
+            if (Interface<ISkeletalRigSource>::Get()->GetApi() == &rigSource) {
+                Interface<ISkeletalRigSource>::Get()->UnRegister();
+            }
+            if (previousRigSource) {
+                Interface<ISkeletalRigSource>::Get()->Register(*previousRigSource);
+            }
             ShaderCompilerFactory::Get().Register(previous);
         }
         SceneSkeletalResult Resolve(const Uuid &material = {})
         {
-            return source->ResolveSkeletal(mesh->GetUuid(), material, skin->GetUuid(), rig->GetUuid(), {API::VULKAN, 1});
+            return source->ResolveSkeletal(mesh->GetUuid(), material, skin->GetUuid(), rigId, {API::VULKAN, 1});
         }
-        IShaderCompiler                      *previous = nullptr;
-        ShaderCompilerSlang                   compiler;
-        std::shared_ptr<ShaderFileSystem>     files;
-        std::shared_ptr<ReadyAsset<Mesh>>     mesh = std::make_shared<ReadyAsset<Mesh>>();
-        std::shared_ptr<ReadyAsset<Skin>>     skin = std::make_shared<ReadyAsset<Skin>>();
-        std::shared_ptr<ReadyAsset<Skeleton>> rig  = std::make_shared<ReadyAsset<Skeleton>>();
-        std::map<Uuid, AssetPtr>              assets;
+        IShaderCompiler                  *previous          = nullptr;
+        ISkeletalRigSource               *previousRigSource = nullptr;
+        ShaderCompilerSlang               compiler;
+        MockRigSource                     rigSource;
+        std::shared_ptr<ShaderFileSystem> files;
+        std::shared_ptr<ReadyAsset<Mesh>> mesh          = std::make_shared<ReadyAsset<Mesh>>();
+        std::shared_ptr<ReadyAsset<Skin>> skin          = std::make_shared<ReadyAsset<Skin>>();
+        Uuid                              rigId         = Uuid::Create();
+        Uuid                              rigGeneration = Uuid::Create();
+        std::map<Uuid, AssetPtr>          assets;
         std::shared_ptr<ISceneResourceSource> source;
     };
 } // namespace
@@ -110,7 +149,7 @@ TEST_F(SkeletalSceneAssets, ProductionMaterialAndReferenceBindingNeedNoAnimation
     assets.clear();
     mesh.reset();
     skin.reset();
-    rig.reset();
+    rigSource.rigs.clear();
     EXPECT_EQ(ready->binding->inverseBindMatrices.size(), 1u);
 }
 
@@ -203,19 +242,21 @@ TEST_F(SkeletalSceneAssets, ProductChangeRefreshesTheWholeTupleAndRetainsPreviou
     const auto first = Resolve();
     ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneSkeletalResources>>(first));
     const auto previous = std::get<std::shared_ptr<const SceneSkeletalResources>>(first);
-    auto       nextMesh = std::make_shared<ReadyAsset<Mesh>>();
-    auto       nextSkin = std::make_shared<ReadyAsset<Skin>>();
-    auto       nextRig  = std::make_shared<ReadyAsset<Skeleton>>();
+    auto       nextMesh      = std::make_shared<ReadyAsset<Mesh>>();
+    auto       nextSkin      = std::make_shared<ReadyAsset<Skin>>();
+    const Uuid nextRigGen    = Uuid::Create();
     nextMesh->SetUuid(mesh->GetUuid());
     nextSkin->SetUuid(skin->GetUuid());
-    nextRig->SetUuid(rig->GetUuid());
     nextMesh->Data()                                         = mesh->Data();
     nextSkin->Data()                                         = skin->Data();
-    nextRig->Data()                                          = rig->Data();
     nextSkin->Data().binding.binds.front().inverseBind.v[12] = 1;
-    nextRig->Data().refPos.front().translation.x             = -1;
-    assets            = {{nextMesh->GetUuid(), nextMesh}, {nextSkin->GetUuid(), nextSkin}, {nextRig->GetUuid(), nextRig}};
-    const auto cached = Resolve();
+    auto nextRigLayout                                       = rigSource.rigs.at(rigId);
+    nextRigLayout.version.generation                         = nextRigGen;
+    nextRigLayout.version.revision                           = 2u;
+    nextRigLayout.targetLayout.referenceModels.front().v[12] = -1;
+    rigSource.rigs[rigId]                                    = nextRigLayout;
+    assets                                                   = {{nextMesh->GetUuid(), nextMesh}, {nextSkin->GetUuid(), nextSkin}};
+    const auto cached                                        = Resolve();
     ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneSkeletalResources>>(cached));
     EXPECT_EQ(std::get<std::shared_ptr<const SceneSkeletalResources>>(cached), previous);
 
@@ -226,9 +267,9 @@ TEST_F(SkeletalSceneAssets, ProductChangeRefreshesTheWholeTupleAndRetainsPreviou
     const auto          bundle     = "skeletal-refresh-" + Uuid::Create().ToString();
     NativeFileSystemPtr filesystem = new NativeFileSystem(FilePath(root));
     manager->AddAssetProductBundle(new HashedAssetBundle(filesystem, bundle));
-    const auto marker = std::static_pointer_cast<Asset<Skeleton>>(manager->CreateBuildAsset(rig->GetUuid(), Name("AuroraSkeleton")));
+    const auto marker = std::static_pointer_cast<Asset<Skin>>(manager->CreateBuildAsset(skin->GetUuid(), Name("AuroraSkin")));
     ASSERT_NE(marker, nullptr);
-    marker->Data()    = rig->Data();
+    marker->Data()    = nextSkin->Data();
     const auto serial = manager->GetProductChangeSerial();
     ASSERT_TRUE(manager->SaveAsset(marker, bundle));
     EXPECT_GT(manager->GetProductChangeSerial(), serial);
@@ -239,10 +280,11 @@ TEST_F(SkeletalSceneAssets, ProductChangeRefreshesTheWholeTupleAndRetainsPreviou
     EXPECT_NE(ready, previous);
     EXPECT_EQ(ready->binding->key.meshGeneration, nextMesh->GetInstanceId());
     EXPECT_EQ(ready->binding->key.skinGeneration, nextSkin->GetInstanceId());
-    EXPECT_EQ(ready->binding->key.skeletonGeneration, nextRig->GetInstanceId());
+    EXPECT_EQ(ready->binding->key.skeletonGeneration, nextRigGen);
     EXPECT_EQ(previous->binding->key.meshGeneration, mesh->GetInstanceId());
     EXPECT_FLOAT_EQ(previous->binding->inverseBindMatrices.front().v[12], 0);
     EXPECT_FLOAT_EQ(ready->binding->inverseBindMatrices.front().v[12], 1);
+    EXPECT_FLOAT_EQ(ready->referenceModels.front().v[12], -1);
     source.reset();
     std::filesystem::remove_all(root, error);
     EXPECT_FALSE(error) << error.message();

@@ -39,6 +39,7 @@ sky_add_library(TARGET Aurora.Render.Editor SHARED
         ${AURORA_EDITOR_EXTRA_DEFS}
     LINK_LIBS
         Aurora.Adaptor.Static
+        Animation
         EditorCore
         EditorUi
         EditorWidgets

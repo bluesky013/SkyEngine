@@ -123,7 +123,7 @@ namespace {
         {
             SerializationContext::Get()->Register<MeshTestSettings>("MeshDocumentTestSettings").Member<&MeshTestSettings::version>("version");
             modules = std::make_unique<ModuleManager>();
-            ASSERT_TRUE(modules->RegisterModule({"Aurora.Metadata", {"Animation.GraphAssets"}}));
+            ASSERT_TRUE(modules->RegisterModule({"Aurora.Metadata", {}}));
             ASSERT_TRUE(modules->RegisterModule({"Aurora.Render", {"Aurora.Metadata"}}));
             ASSERT_TRUE(modules->RegisterModule({"Aurora.Render.Editor", {"Aurora.Metadata", "Aurora.Render"}}));
             ASSERT_TRUE(modules->TopoSort());
@@ -922,8 +922,9 @@ TEST_F(MeshDocumentTest, ProjectDefaultsAcceptCatalogMaterialAndRejectOtherAsset
 TEST(EngineSceneAssets, LegacyIdentitiesAreRepositoryAssetsWithPathsHintsAndDependencies)
 {
     ModuleManager cookModules;
-    ASSERT_TRUE(cookModules.RegisterModule({"Aurora.Metadata", {"Animation.GraphAssets"}}));
-    cookModules.RegisterModule({"Aurora.Cook", {"Aurora.Metadata"}});
+    ASSERT_TRUE(cookModules.RegisterModule({"Animation.GraphAssets", {}}));
+    ASSERT_TRUE(cookModules.RegisterModule({"Aurora.Metadata", {}}));
+    cookModules.RegisterModule({"Aurora.Cook", {"Aurora.Metadata", "Animation.GraphAssets"}});
     ASSERT_TRUE(cookModules.TopoSort());
     ASSERT_TRUE(cookModules.LoadModules({}));
     ASSERT_TRUE(cookModules.StartModules());

@@ -18,9 +18,7 @@
     },
     {
       "name": "Aurora.Metadata",
-      "dependencies": [
-        "Animation.GraphAssets"
-      ]
+      "dependencies": []
     },
     {
       "name": "SkyUsd.Metadata",
@@ -32,7 +30,8 @@
       "dependencies": [
         "SkyUsd.Metadata",
         "Content.Metadata",
-        "Aurora.Metadata"
+        "Aurora.Metadata",
+        "Animation.GraphAssets"
       ],
       "buildOption": "SKY_BUILD_USD"
     },
@@ -99,7 +98,8 @@
     {
       "name": "Aurora.Cook",
       "dependencies": [
-        "Aurora.Metadata"
+        "Aurora.Metadata",
+        "Animation.GraphAssets"
       ]
     },
     {

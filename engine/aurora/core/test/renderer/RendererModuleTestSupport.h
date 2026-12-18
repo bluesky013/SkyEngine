@@ -1,9 +1,8 @@
 #pragma once
 
 #include "SceneAssetFixtures.h"
-#include <animation/IAnimationSkeletonSource.h>
-#include <animation/assets/SkeletonAssetReflection.h>
 #include <array>
+#include <aurora/renderer/ISkeletalRigSource.h>
 
 #include <aurora/adaptor/assets/AuroraAssetReflection.h>
 #include <aurora/adaptor/assets/MaterialAsset.h>
@@ -63,7 +62,6 @@ extern "C" IModule *sky_module_create_Aurora_Render_Contract();
 #elif defined(AURORA_RENDERER_PACKAGED_STATIC)
 extern "C" IModule *sky_module_create_Aurora_Render();
 extern "C" IModule *sky_module_create_Aurora_Metadata();
-extern "C" IModule *sky_module_create_Animation_GraphAssets();
 #endif
 
 namespace {
@@ -73,7 +71,6 @@ namespace {
     class MetadataFixture final : public IModule {
         void RegisterMeta() override
         {
-            animation::RegisterSkeletonAssetTypes(SerializationContext::Get());
             RegisterAuroraAssetTypes(SerializationContext::Get());
         }
     };
@@ -83,11 +80,10 @@ namespace {
 #if defined(AURORA_RENDERER_STATIC_FIXTURE)
         manager.AddStaticModule("Aurora.Metadata", [] { return std::make_unique<MetadataFixture>(); });
 #elif defined(AURORA_RENDERER_PACKAGED_STATIC)
-        manager.AddStaticModule("Animation.GraphAssets", [] { return std::unique_ptr<IModule>(sky_module_create_Animation_GraphAssets()); });
         manager.AddStaticModule("Aurora.Metadata", [] { return std::unique_ptr<IModule>(sky_module_create_Aurora_Metadata()); });
-        manager.RegisterModule({"Aurora.Metadata", {"Animation.GraphAssets"}});
+        manager.RegisterModule({"Aurora.Metadata", {}});
 #else
-        manager.RegisterModule({"Aurora.Metadata", {"Animation.GraphAssets"}});
+        manager.RegisterModule({"Aurora.Metadata", {}});
 #endif
         manager.RegisterModule({"Aurora.Render", {"Aurora.Metadata"}});
     }

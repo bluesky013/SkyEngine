@@ -146,7 +146,7 @@ namespace sky::editor::sandbox {
         modules = {
             {"Content.Metadata", {}},
             {"Content.Editor", {"Content.Metadata"}},
-            {"Aurora.Metadata", {"Animation.GraphAssets"}},
+            {"Aurora.Metadata", {}},
             {"Aurora.Render", {"Aurora.Metadata"}},
             {"SandboxModule", {"Aurora.Render", "Aurora.ShaderCompiler", "Content.Editor"}},
         };

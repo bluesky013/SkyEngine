@@ -48,6 +48,19 @@ TEST(AnimationSkeletonSource, PollPinsRigInstanceAndLayoutWithoutBlocking)
         EXPECT_EQ(ready.version.layout, ready.resource->GetLayoutSignature());
         ready = {};
         EXPECT_EQ(AnimationSourceRequest<Skeleton>{}.Poll().state, AnimationSourceState::Error);
+
+        auto rigSource = CreateSkeletalRigSource();
+        ASSERT_NE(rigSource, nullptr);
+        EXPECT_EQ(rigSource->ResolveRig({}).state, aurora::SkeletalPoseState::Error);
+        const auto resolved = rigSource->ResolveRig(id);
+        ASSERT_EQ(resolved.state, aurora::SkeletalPoseState::Ready) << resolved.diagnostic;
+        EXPECT_EQ(resolved.version.asset, id);
+        EXPECT_EQ(resolved.version.generation, loaded->GetInstanceId());
+        EXPECT_EQ(resolved.version.revision, loaded->GetRevision());
+        ASSERT_EQ(resolved.targetLayout.paths.size(), 1u);
+        EXPECT_EQ(resolved.targetLayout.paths[0], "root");
+        EXPECT_EQ(resolved.targetLayout.referenceModels.size(), 1u);
+        rigSource.reset();
         AssetExecutor::Get()->WaitForAll();
     }
     std::filesystem::remove_all(root, error);

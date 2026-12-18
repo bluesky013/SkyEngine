@@ -12,7 +12,6 @@
 #include <aurora/adaptor/assets/MaterialAsset.h>
 #include <aurora/adaptor/assets/MaterialInstanceAsset.h>
 #include <aurora/adaptor/assets/MeshAsset.h>
-#include <animation/assets/SkeletonAsset.h>
 #include <aurora/adaptor/assets/SkinAsset.h>
 
 #include <core/math/Vector3.h>
@@ -52,10 +51,6 @@ namespace sky::aurora::editor {
             Vector3  boundsCenter;
             Vector3  boundsExtent;
             float    boundsRadius = 0.0f;
-        };
-
-        struct SkeletonView {
-            uint32_t boneCount = 0;
         };
 
         struct SkinView {
@@ -129,25 +124,6 @@ namespace sky::aurora::editor {
             }
         };
 
-        class SkeletonViewProvider : public sky::editor::IAssetViewDataProvider {
-        public:
-            sky::editor::AssetViewData Build(const Uuid &uuid, const std::string &) override
-            {
-                auto asset = AssetManager::Get()->LoadAsset<Skeleton>(uuid);
-                if (asset == nullptr) {
-                    return {};
-                }
-                asset->BlockUntilLoaded();
-
-                SkeletonView view;
-                view.boneCount = static_cast<uint32_t>(asset->Data().boneData.size());
-
-                sky::Any any(view);
-                auto     node = sky::GetTypeNode(any);
-                return sky::editor::AssetViewData{std::move(any), node};
-            }
-        };
-
         class LodGroupViewProvider : public sky::editor::IAssetViewDataProvider {
         public:
             sky::editor::AssetViewData Build(const Uuid &uuid, const std::string &) override
@@ -189,7 +165,6 @@ namespace sky::aurora::editor {
 
         ImageViewProvider    g_imageView;
         MeshViewProvider     g_meshView;
-        SkeletonViewProvider g_skeletonView;
         SkinViewProvider     g_skinView;
         LodGroupViewProvider g_lodGroupView;
 
@@ -244,8 +219,6 @@ namespace sky::aurora::editor {
             .Member<&MeshView::boundsRadius>("boundsRadius")
             .Property(kReadOnly, Any(true));
 
-        context->Register<SkeletonView>("SkeletonView").Member<&SkeletonView::boneCount>("boneCount").Property(kReadOnly, Any(true));
-
         context->Register<SkinView>("SkinView")
             .Member<&SkinView::sourceOwner>("sourceOwner")
             .Property(kReadOnly, Any(true))
@@ -266,7 +239,6 @@ namespace sky::aurora::editor {
         auto *registry = sky::editor::AssetViewDataRegistry::Get();
         registry->Register(std::string(AssetTraits<Texture>::ASSET_TYPE), &g_imageView);
         registry->Register(std::string(AssetTraits<Mesh>::ASSET_TYPE), &g_meshView);
-        registry->Register(std::string(AssetTraits<Skeleton>::ASSET_TYPE), &g_skeletonView);
         registry->Register(std::string(AssetTraits<Skin>::ASSET_TYPE), &g_skinView);
         registry->Register(std::string(AssetTraits<LodGroup>::ASSET_TYPE), &g_lodGroupView);
 
@@ -280,7 +252,6 @@ namespace sky::aurora::editor {
         auto *registry = sky::editor::AssetViewDataRegistry::Get();
         registry->Unregister(std::string(AssetTraits<Texture>::ASSET_TYPE), &g_imageView);
         registry->Unregister(std::string(AssetTraits<Mesh>::ASSET_TYPE), &g_meshView);
-        registry->Unregister(std::string(AssetTraits<Skeleton>::ASSET_TYPE), &g_skeletonView);
         registry->Unregister(std::string(AssetTraits<Skin>::ASSET_TYPE), &g_skinView);
         registry->Unregister(std::string(AssetTraits<LodGroup>::ASSET_TYPE), &g_lodGroupView);
         UnregisterMaterialEditorProvider();
