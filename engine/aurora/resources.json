@@ -73,6 +73,18 @@
                         "include": "aurora/pipeline/ToneMapPass.h"
                     },
                     {
+                        "source": "pipeline/shaders/BloomPass.h",
+                        "include": "aurora/pipeline/BloomPass.h"
+                    },
+                    {
+                        "source": "pipeline/shaders/SceneCopyPass.h",
+                        "include": "aurora/pipeline/SceneCopyPass.h"
+                    },
+                    {
+                        "source": "pipeline/shaders/TransparentPass.h",
+                        "include": "aurora/pipeline/TransparentPass.h"
+                    },
+                    {
                         "source": "pipeline/shaders/MaterialBlock.h",
                         "include": "aurora/pipeline/MaterialBlock.h"
                     },
@@ -319,6 +331,27 @@
                                 "stage": "fragment",
                                 "name": "FSMain"
                             }
+                        ]
+                    },
+                    {
+                        "path": "aurora/pipeline/Bloom.slang",
+                        "entries": [
+                            {"stage": "vertex", "name": "VSMain"},
+                            {"stage": "fragment", "name": "FSPrefilter"},
+                            {"stage": "fragment", "name": "FSPrefilter32F"},
+                            {"stage": "fragment", "name": "FSDownsample"},
+                            {"stage": "fragment", "name": "FSAnamorphicBlur"},
+                            {"stage": "fragment", "name": "FSAnamorphicCombine"},
+                            {"stage": "fragment", "name": "FSUpsample"},
+                            {"stage": "fragment", "name": "FSComposite"},
+                            {"stage": "fragment", "name": "FSComposite32F"}
+                        ]
+                    },
+                    {
+                        "path": "aurora/pipeline/SceneCopy.slang",
+                        "entries": [
+                            {"stage": "vertex", "name": "VSMain"},
+                            {"stage": "fragment", "name": "FSMain"}
                         ]
                     },
                     {

@@ -1,0 +1,48 @@
+// Generated from aurora/pipeline/TransparentPass.h; do not edit.
+// Inputs: 65d368a29a2b619db2367184c3cfc2dd35e61eb5545a4fdc757dd9e1f6897f39; exporter: ee42e0a2c193b06c9b0503fea4a45b1fe22818f0143090d748b907c5ae7d1a91
+#pragma once
+
+#ifndef AURORA_DECLARATION_ATTRIBUTES
+#define AURORA_DECLARATION_ATTRIBUTES
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraResourceAttribute { int logicalSet; int logicalBinding; string owner; };
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraFieldAttribute { string path; };
+#endif
+
+struct TransparentPassParams
+{
+    [AuroraField("viewProjection")] column_major float4x4 viewProjection;
+    [AuroraField("uvViewProjection")] column_major float4x4 uvViewProjection;
+    [AuroraField("invViewProjection")] column_major float4x4 invViewProjection;
+    [AuroraField("cameraPosition")] float4 cameraPosition;
+    [AuroraField("screenParams")] float4 screenParams;
+    [AuroraField("projParams")] float4 projParams;
+};
+[AuroraResource(1, 0, "aurora/pipeline/TransparentPass.h")]
+[[vk::binding(0, 1)]] ConstantBuffer<TransparentPassParams> gTransparentPass
+#if !AURORA_TARGET_MSL
+    : register(b0, space1)
+#endif
+;
+
+[AuroraResource(1, 29, "aurora/pipeline/TransparentPass.h")]
+[[vk::binding(29, 1)]] Texture2D<float4> gSceneColor
+#if !AURORA_TARGET_MSL
+    : register(t29, space1)
+#endif
+;
+
+[AuroraResource(1, 30, "aurora/pipeline/TransparentPass.h")]
+[[vk::binding(30, 1)]] Texture2D<float> gSceneDepth
+#if !AURORA_TARGET_MSL
+    : register(t30, space1)
+#endif
+;
+
+[AuroraResource(1, 31, "aurora/pipeline/TransparentPass.h")]
+[[vk::binding(31, 1)]] SamplerState gSceneColorSampler
+#if !AURORA_TARGET_MSL
+    : register(s31, space1)
+#endif
+;

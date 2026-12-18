@@ -264,7 +264,9 @@ namespace sky::editor {
         std::unique_ptr<EditorPreviewSessions>        previewSessions;
         std::shared_ptr<aurora::IFrameGraphFeature>   feature;
         std::vector<std::unique_ptr<Surface>>         surfaces;
-        uint64_t                                      sequence       = 0;
+        uint64_t                                      sequence            = 0;
+        double                                        elapsedSeconds      = 0.0;
+        double                                        pendingDeltaSeconds = 0.0;
         uint32_t                                      nextSurfaceId  = 1;
         uint32_t                                      nextViewportId = 1024;
         bool                                          started = false, withPreview = false;

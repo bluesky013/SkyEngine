@@ -1223,6 +1223,10 @@ namespace sky::aurora {
                             return RendererError{.code = RendererErrorCode::UNSUPPORTED, .message = "Scene material has multiple blend targets"};
                         }
                         if (!state.blendStates.empty()) {
+                            if (!detail::IsValidBlendState(state.blendStates.front())) {
+                                return RendererError{.code    = RendererErrorCode::INVALID_ARGUMENT,
+                                                     .message = "Scene material blend state is invalid"};
+                            }
                             program.blend = state.blendStates.front();
                         }
                         ShaderVariant pipeline;

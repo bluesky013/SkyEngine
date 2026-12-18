@@ -654,45 +654,41 @@ namespace sky::aurora {
                 }
                 if (!retainedOwnerPresent)
                     retainedEnvironment.reset();
+                const auto makeViewSettings = [](const EnvironmentData &data) {
+                    return SceneViewSettings{.hdr                          = data.hdr ? 1u : 0u,
+                                             .exposure                     = data.exposure,
+                                             .environmentIntensity         = data.enabled ? data.intensity : 0.f,
+                                             .exposureMode                 = data.exposureMode,
+                                             .lensTransmittance            = data.lensTransmittance,
+                                             .toneMap                      = data.toneMap,
+                                             .atmosphereMultipleScattering = data.atmosphereMultipleScattering ? 1u : 0u,
+                                             .cloudMultipleScattering      = data.cloudMultipleScattering ? 1u : 0u,
+                                             .groundAlbedo                 = data.groundAlbedo,
+                                             .environmentEnabled           = data.enabled ? 1u : 0u,
+                                             .gi                           = data.gi,
+                                             .tsaa                         = data.tsaa,
+                                             .bloom                        = data.bloom};
+                };
                 if (count > 1) {
                     issues.push_back({.code = RendererErrorCode::INVALID_ARGUMENT, .message = "World requires at most one environment component"});
                 } else if (environment != nullptr) {
-                    const auto             &data = environment->GetData();
-                    const SceneViewSettings viewSettings{.hdr                          = data.hdr ? 1u : 0u,
-                                                         .exposure                     = data.exposure,
-                                                         .environmentIntensity         = data.enabled ? data.intensity : 0.f,
-                                                         .exposureMode                 = data.exposureMode,
-                                                         .lensTransmittance            = data.lensTransmittance,
-                                                         .toneMap                      = data.toneMap,
-                                                         .atmosphereMultipleScattering = data.atmosphereMultipleScattering ? 1u : 0u,
-                                                         .cloudMultipleScattering      = data.cloudMultipleScattering ? 1u : 0u,
-                                                         .groundAlbedo                 = data.groundAlbedo,
-                                                         .environmentEnabled           = data.enabled ? 1u : 0u,
-                                                         .gi                           = data.gi,
-                                                         .tsaa                         = data.tsaa};
-                    if (ValidateSceneExposure(viewSettings) || ValidateSceneGi(data.gi) || !std::isfinite(data.intensity) || data.intensity < 0 ||
-                        data.intensity > 64) {
+                    const auto             &data         = environment->GetData();
+                    const SceneViewSettings viewSettings = makeViewSettings(data);
+                    if (const auto exposureIssue = ValidateSceneExposure(viewSettings)) {
+                        issues.push_back(*exposureIssue);
+                    } else if (const auto giIssue = ValidateSceneGi(data.gi)) {
+                        issues.push_back(*giIssue);
+                    } else if (!std::isfinite(data.intensity) || data.intensity < 0.f || data.intensity > 64.f) {
                         issues.push_back({.code    = RendererErrorCode::INVALID_ARGUMENT,
-                                          .message = "Environment display, medium lighting or intensity is outside its supported range"});
+                                          .message = "Environment intensity must be finite and between 0 and 64"});
                     } else {
                         retainedEnvironment = data;
                         environmentActor    = actorId;
                     }
                 }
                 if (retainedEnvironment) {
-                    const auto             &data = *retainedEnvironment;
-                    const SceneViewSettings viewSettings{.hdr                          = data.hdr ? 1u : 0u,
-                                                         .exposure                     = data.exposure,
-                                                         .environmentIntensity         = data.enabled ? data.intensity : 0.f,
-                                                         .exposureMode                 = data.exposureMode,
-                                                         .lensTransmittance            = data.lensTransmittance,
-                                                         .toneMap                      = data.toneMap,
-                                                         .atmosphereMultipleScattering = data.atmosphereMultipleScattering ? 1u : 0u,
-                                                         .cloudMultipleScattering      = data.cloudMultipleScattering ? 1u : 0u,
-                                                         .groundAlbedo                 = data.groundAlbedo,
-                                                         .environmentEnabled           = data.enabled ? 1u : 0u,
-                                                         .gi                           = data.gi,
-                                                         .tsaa                         = data.tsaa};
+                    const auto             &data         = *retainedEnvironment;
+                    const SceneViewSettings viewSettings = makeViewSettings(data);
                     const std::array        ids{data.diffuseIrradiance, data.specularEnvironment, data.brdfIntegration};
                     SceneEnvironmentInputs  images;
                     for (size_t i = 0; i < ids.size(); ++i) {

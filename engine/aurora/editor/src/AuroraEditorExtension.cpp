@@ -11,6 +11,7 @@
 #include <aurora/adaptor/components/PointLightComponent.h>
 #include <aurora/adaptor/components/StaticMeshComponent.h>
 #include <aurora/editor/AuroraAssetViews.h>
+#include <aurora/pipeline/SceneBloom.h>
 #include <core/logger/Logger.h>
 #include <editor/core/actor/EditorActorCreation.h>
 #include <editor/core/asset/AssetPreviewProvider.h>
@@ -122,7 +123,19 @@ namespace sky::aurora::editor {
             .Member("atmosphereMultipleScattering", PropertyUiMeta{.label = "Atmosphere Multiple Scattering"})
             .Member("cloudMultipleScattering", PropertyUiMeta{.label = "Cloud Multiple Scattering"})
             .Member("groundAlbedo", PropertyUiMeta{.label = "Average Ground Albedo", .rangeMin = 0.0, .rangeMax = 1.0})
+            .Member("bloom", PropertyUiMeta{.label = "Bloom"})
             .Member("gi", PropertyUiMeta{.label = "Dynamic Diffuse GI"});
+
+        sky::editor::PropertyUiMetaRegistry::Get()
+            ->ForType<SceneBloomSettings>()
+            .Member("enabled", PropertyUiMeta{.label = "Enabled"})
+            .Member("threshold", PropertyUiMeta{.label = "Threshold", .rangeMin = 0.0, .rangeMax = 64.0})
+            .Member("softKnee", PropertyUiMeta{.label = "Soft Knee", .rangeMin = 0.0, .rangeMax = 1.0})
+            .Member("intensity", PropertyUiMeta{.label = "Intensity", .rangeMin = 0.0, .rangeMax = 8.0})
+            .Member("scatter", PropertyUiMeta{.label = "Scatter", .rangeMin = 0.05, .rangeMax = 0.95})
+            .Member("clamp", PropertyUiMeta{.label = "Clamp", .rangeMin = 0.0, .rangeMax = 1024.0})
+            .Member("anamorphicRatio", PropertyUiMeta{.label = "Anamorphic Ratio", .rangeMin = 0.0, .rangeMax = 1.0})
+            .Member("anamorphicTint", PropertyUiMeta{.label = "Anamorphic Tint", .rangeMin = 0.0, .rangeMax = 4.0});
 
         auto      *compRegistry = sky::editor::ComponentEditorRegistry::Get();
         const auto registerComp = [&](std::string_view name, int32_t order) {
@@ -150,6 +163,7 @@ namespace sky::aurora::editor {
             compRegistry->Unregister(id);
         }
         registeredComponentEditors.clear();
+        sky::editor::PropertyUiMetaRegistry::Get()->UnregisterType(TypeInfo<SceneBloomSettings>::RegisteredId());
         sky::editor::PropertyUiMetaRegistry::Get()->UnregisterType(TypeInfo<EnvironmentData>::RegisteredId());
 
         sky::editor::AssetPreviewProviderRegistry::Get()->SetGroundAssets({}, {});

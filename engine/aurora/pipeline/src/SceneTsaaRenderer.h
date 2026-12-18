@@ -47,8 +47,13 @@ namespace sky::aurora {
                                     std::span<const ResolvedRasterDraw> opaque,
                                     SkinningUploadCache                *skinningCache       = nullptr,
                                     SceneMaterialReflectionCache       *materialSchemaCache = nullptr);
-        std::variant<FrameError, GraphImageHandle>
-        Resolve(FrameGraphBuildContext &, Session &, GraphImageHandle color, GraphImageHandle depth, GraphImageHandle reactive, bool unknownResponse);
+        std::variant<FrameError, GraphImageHandle> Resolve(FrameGraphBuildContext &,
+                                                           Session &,
+                                                           GraphImageHandle color,
+                                                           GraphImageHandle depth,
+                                                           GraphImageHandle reactive,
+                                                           bool             unknownResponse,
+                                                           bool             detachDisplayOutput = false);
         void Disable(uint64_t sequence, ViewId);
         void OnFrameSubmitted(uint64_t);
         void OnFrameDiscarded(uint64_t);
@@ -96,6 +101,7 @@ namespace sky::aurora {
         std::map<ViewKey, uint64_t>                                      published;
         std::vector<std::shared_ptr<Storage>>                            pool;
         ShaderPtr                                                        resolve, sharpen, debug, statistics;
+        SamplerPtr                                                       pointClampSampler;
         RendererInfo                                                     info;
         std::optional<FrameContextIdentity>                              activeContext;
         uint64_t                                                         poolBytes = 0;

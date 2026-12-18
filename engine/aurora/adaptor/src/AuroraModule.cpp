@@ -8,6 +8,7 @@
 #include <aurora/adaptor/renderer/SceneExtensionRetirementQueue.h>
 #include <aurora/adaptor/renderer/SceneRenderExtensionSourceRegistry.h>
 
+#include <algorithm>
 #include <array>
 #include <aurora/adaptor/renderer/IRuntimeSceneSource.h>
 #include <aurora/adaptor/renderer/RenderSceneBridge.h>
@@ -18,6 +19,7 @@
 #include <aurora/shader/ShaderFileSystem.h>
 #include <aurora/shader/ShaderUsage.h>
 #include <charconv>
+#include <cmath>
 #include <core/cmdline/CmdParser.h>
 #include <core/logger/Logger.h>
 #include <core/name/Name.h>
@@ -30,6 +32,7 @@
 #include <framework/window/NativeWindowManager.h>
 #include <framework/world/IGameWorld.h>
 #include <framework/world/World.h>
+#include <limits>
 #include <string_view>
 #include <utility>
 
@@ -507,6 +510,13 @@ namespace sky::aurora {
         PollEvents();
         if (shutdownRequested || !started || host.Get()->GetState() != RendererState::RUNNING)
             return;
+        constexpr double kMaxFloatSeconds = static_cast<double>(std::numeric_limits<float>::max());
+        // Accumulate sanitized delta before backpressure early-returns so elapsed time never drifts.
+        if (!retiring) {
+            const double safeDelta = (std::isfinite(delta) && delta > 0.f) ? static_cast<double>(delta) : 0.0;
+            pendingDeltaSeconds =
+                (safeDelta <= kMaxFloatSeconds - pendingDeltaSeconds) ? (pendingDeltaSeconds + safeDelta) : kMaxFloatSeconds;
+        }
         if (pending) {
             const auto result = host.Get()->TrySubmit(pending);
             if (result.status == PacketSubmitStatus::REJECTED)
@@ -522,9 +532,14 @@ namespace sky::aurora {
                 return;
             }
         }
-        pending               = std::make_unique<FramePacket>();
-        pending->sequence     = ++sequence;
-        pending->deltaSeconds = delta;
+        const double step = std::min(pendingDeltaSeconds, kMaxFloatSeconds - elapsedSeconds);
+        elapsedSeconds += step;
+        const float frameDelta = static_cast<float>(step);
+        pendingDeltaSeconds    = 0.0;
+        pending                = std::make_unique<FramePacket>();
+        pending->sequence      = ++sequence;
+        pending->timeSeconds   = elapsedSeconds;
+        pending->deltaSeconds  = frameDelta;
         std::unique_ptr<ISceneLightInputExtraction> lightExtraction;
         if (auto *provider = Interface<ISceneLightInputProvider>::Get()->GetApi()) {
             auto extraction = provider->BeginExtraction(pending->timeSeconds);
@@ -671,6 +686,8 @@ namespace sky::aurora {
         viewRevision                = 0;
         viewDescription             = {};
         sequence = revision = 0;
+        elapsedSeconds      = 0.0;
+        pendingDeltaSeconds = 0.0;
         if (!shaderUsagePath.empty()) {
             if (!ShaderUsageStore::Flush(shaderUsagePath)) {
                 LOG_E(TAG, "Failed to write shader usage: %s", shaderUsagePath.c_str());

@@ -253,12 +253,13 @@ namespace sky::aurora {
         }
 
         // Attempts to append `raster` as a subpass into `group`. Leaves `group` untouched on failure.
-        bool TryAppendSubpass(const FrameGraphData      &data,
-                              const FrameRasterPass     &raster,
-                              const RasterSignature     &sig,
-                              uint32_t                   logicalPass,
+        bool TryAppendSubpass(const FrameGraphData        &data,
+                              const FrameGraphAnalysis    &analysis,
+                              const FrameRasterPass       &raster,
+                              const RasterSignature       &sig,
+                              uint32_t                     logicalPass,
                               const RenderPassMergePolicy &policy,
-                              PlannedRenderPass         &group)
+                              PlannedRenderPass           &group)
         {
             const bool isFirst = group.subpasses.empty();
             if (!isFirst) {
@@ -279,6 +280,28 @@ namespace sky::aurora {
                 for (const uint32_t sampledImg : sig.sampledImageIndices) {
                     for (const auto &att : group.attachments) {
                         if (att.image != GraphImageHandle{} && att.image.index == sampledImg && !att.isReadOnly)
+                            return false;
+                    }
+                }
+                // Reject merging if an earlier subpass sampled/storage-read an image this subpass adds as an attachment.
+                const auto attachmentMatches = [&](uint32_t imgIndex) {
+                    for (uint32_t i = 0; i < sig.colors.count; ++i) {
+                        const auto &c = sig.colors.attachments[i];
+                        if ((c.image != GraphImageHandle{} && c.image.index == imgIndex) ||
+                            (c.resolve && c.resolve->image != GraphImageHandle{} && c.resolve->image.index == imgIndex))
+                            return true;
+                    }
+                    if (sig.hasDepth &&
+                        ((raster.depth->image != GraphImageHandle{} && raster.depth->image.index == imgIndex) ||
+                         (raster.depth->resolve && raster.depth->resolve->image != GraphImageHandle{} &&
+                          raster.depth->resolve->image.index == imgIndex)))
+                        return true;
+                    return false;
+                };
+                for (const auto &earlier : group.subpasses) {
+                    for (const auto &use : analysis.passResourceUses[earlier.logicalPass].images) {
+                        if ((use.kind == FrameImageUseKind::SAMPLED || use.kind == FrameImageUseKind::STORAGE) &&
+                            attachmentMatches(use.image.index))
                             return false;
                     }
                 }
@@ -729,12 +752,12 @@ namespace sky::aurora {
                 continue;
             }
             const auto sig = ExtractRasterSignature(data, analysis, logical);
-            if (!openGroup.subpasses.empty() && TryAppendSubpass(data, *raster, sig, logical, policy, openGroup)) {
+            if (!openGroup.subpasses.empty() && TryAppendSubpass(data, analysis, *raster, sig, logical, policy, openGroup)) {
                 slotRenderPass[slot] = static_cast<uint32_t>(plan.renderPasses.size());
                 continue;
             }
             flushOpenGroup();
-            if (!TryAppendSubpass(data, *raster, sig, logical, policy, openGroup))
+            if (!TryAppendSubpass(data, analysis, *raster, sig, logical, policy, openGroup))
                 return FrameError{FrameErrorCode::UNSUPPORTED, "Raster pass cannot fit backend render pass attachment constraints"};
             slotRenderPass[slot] = static_cast<uint32_t>(plan.renderPasses.size());
         }

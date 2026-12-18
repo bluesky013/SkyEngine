@@ -7,6 +7,7 @@
 #include "EditorPreviewSessions.h"
 #include "EditorViewportState.h"
 
+#include <algorithm>
 #include <array>
 #include <aurora/adaptor/renderer/ISceneLightInputProvider.h>
 #include <aurora/adaptor/renderer/ISceneRenderExtensionSource.h>
@@ -31,6 +32,7 @@
 #include <framework/platform/PlatformBase.h>
 #include <framework/window/NativeWindowManager.h>
 #include <framework/world/World.h>
+#include <limits>
 
 namespace sky::editor {
     using namespace aurora;
@@ -390,13 +392,23 @@ namespace sky::editor {
                                                                            : "GPU profiling received no completed World frame within 600 seconds"});
             return;
         }
-        if (host.Get()->GetState() != RendererState::RUNNING || !Submit())
+        if (host.Get()->GetState() != RendererState::RUNNING)
             return;
-        if (!framePacer->CanBuild())
+        constexpr double kMaxFloatSeconds = static_cast<double>(std::numeric_limits<float>::max());
+        // Accumulate sanitized delta before pacing early-returns so elapsed time never drifts.
+        const double safeDelta = (std::isfinite(delta) && delta > 0.f) ? static_cast<double>(delta) : 0.0;
+        pendingDeltaSeconds =
+            (safeDelta <= kMaxFloatSeconds - pendingDeltaSeconds) ? (pendingDeltaSeconds + safeDelta) : kMaxFloatSeconds;
+        if (!Submit() || !framePacer->CanBuild())
             return;
-        pending               = std::make_unique<FramePacket>();
-        pending->sequence     = ++sequence;
-        pending->deltaSeconds = delta;
+        const double step = std::min(pendingDeltaSeconds, kMaxFloatSeconds - elapsedSeconds);
+        elapsedSeconds += step;
+        const float frameDelta = static_cast<float>(step);
+        pendingDeltaSeconds    = 0.0;
+        pending                = std::make_unique<FramePacket>();
+        pending->sequence      = ++sequence;
+        pending->timeSeconds   = elapsedSeconds;
+        pending->deltaSeconds  = frameDelta;
         std::unique_ptr<ISceneLightInputExtraction> lightExtraction;
         if (auto *provider = Interface<ISceneLightInputProvider>::Get()->GetApi()) {
             auto extraction = provider->BeginExtraction(pending->timeSeconds);
@@ -628,7 +640,9 @@ namespace sky::editor {
         for (auto &surface : surfaces)
             surface->window->SetCloseDeferred(false);
         surfaces.clear();
-        sequence       = 0;
+        sequence            = 0;
+        elapsedSeconds      = 0.0;
+        pendingDeltaSeconds = 0.0;
         nextSurfaceId  = 1;
         nextViewportId = 1024;
         sceneRevision = viewRevision = 0;
