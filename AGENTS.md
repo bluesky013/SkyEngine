@@ -15,8 +15,9 @@
 ## GitHub 提交与 PR 监控规范
 
 - **统一分支命名与基线**：发起 GitHub 提交 / PR（MR）时，必须先 `git fetch origin main`，从最新 `origin/main` 新建 `<type>/<kebab-case-topic>` 分支（`<type>` 取 `feat|fix|refactor|build|doc|ci|3rd|tool|perf`，如 `feat/network-stack-v2`、`fix/network-msvc-includes`），再向 `main` 发起 PR；不得把无关新改动堆到已合入的历史分支。
+- **PR 标题与 Rebase 线性合入**：仓库对 `main` 仅允许 **Rebase and merge**（禁用 merge commit 与 squash）。发起 PR 时标题默认复用分支主 commit 标题（`<prefix>(<scope>): <summary>`，单 commit 可直接 `gh pr create --fill`）；同步主线必须使用 `git rebase origin/main`（不得向 PR 分支 `git merge main` 产生 merge commit），合入前保持提交历史线性、原子、清晰。
 - **PR 状态监控与 Fail-Fast 止损修复**：创建或更新 PR 后，使用 `.agents/skills/skyengine-github-pr/scripts/pr_watch.py watch --pr <num>` 后台监控 GitHub Actions；任一检查失败时立即自动 `gh run cancel` 停止同 commit 仍在运行的其他 workflow 并拉取 `--log-failed`，本地修复并验证后重新提交推送触发新一轮 CI，直至全绿（单轮最多自动重试 3 次，超限上报用户）。
-- 完整操作流程见 `.agents/skills/skyengine-github-pr/SKILL.md`（同步镜像至 `.opencode/skills/` 与 `.github/skills/`）。
+- 完整操作流程见 `.agents/skills/skyengine-github-pr/SKILL.md`。仓库所有 Agent Skills 统一维护在 `.agents/skills/`（单份真源，Antigravity / OpenCode / GitHub Copilot 等原生发现），不得在 `.opencode/skills/` 或 `.github/skills/` 下重复创建副本。
 
 ## Review 与目录调整
 
@@ -42,7 +43,7 @@
 - **避免 `dynamic_cast`**：新增及本次修改的代码不使用 RTTI 下转型；优先虚接口、visitor、已有类型标识或明确的对象归属契约。
 - 只有具体类型已由契约保证时才使用 `static_cast`。外部对象须先验证 owner/type；未知归属或类型不匹配返回显式错误，禁止机械替换或用 `reinterpret_cast` 绕过检查。
 - 后端原生对象先验证 `GetDevice()` 与目标 device 一致；该 owner 契约须保证对象来自对应 device 的实现。不要增加与既有归属接口重复的 `BelongsTo`，也不要只凭 backend 枚举跨 device 转型。
-- 仅迁移本次涉及的调用链；不扩大到无关历史代码。完整规则见 `.opencode/skills/skyengine-coding-rules/SKILL.md`。
+- 仅迁移本次涉及的调用链；不扩大到无关历史代码。完整规则见 `.agents/skills/skyengine-coding-rules/SKILL.md`。
 
 ## 枚举边界检查与资产校验分层
 
@@ -50,7 +51,7 @@
 - **区分不可信外部输入与受信任的 Cooked 二进制产物**：
   - **不可信外部边界**（JSON/文本源资产、Editor/MCP/CLI 入参、网络协议、插件外部接口、Cook/Builder 入口校验）：读取外部整数时须先检查范围再转型（不得先窄化到 `uint8_t` 再检查），位标志/稀疏枚举使用合法位掩码或成员白名单；失败不得覆盖已有有效输出。`UNKNOWN` / `UNDEFINED` 是否允许按业务契约处理。
   - **内部 Cooked 二进制产物**（`.bin` / `.pkg`）：业务合法性由源资产导入与 Cook 入口把关、文件完整性由包头版本与校验保障；二进制反序列化仅保留**结构与内存安全防护**（版本号、流截断 `IsValid()`、容器长度防 OOM、`variant`/查表判别子越界），**不要**对 `BlendState`、`StencilState` 等 POD 渲染状态在二进制 `Load()` 或运行期消费侧（如 `SceneAssetSource`）堆叠重复的逐字段业务枚举校验。
-- 新增 `END` 边界不改变既有枚举数值；业务只支持部分成员时显式列出，不得把范围边界当作能力支持判断。完整规则见 `.opencode/skills/skyengine-coding-rules/SKILL.md`。
+- 新增 `END` 边界不改变既有枚举数值；业务只支持部分成员时显式列出，不得把范围边界当作能力支持判断。完整规则见 `.agents/skills/skyengine-coding-rules/SKILL.md`。
 
 ## 代码注释规范
 
@@ -62,7 +63,7 @@
 
 - 标准库、系统/三方库及通过 target include 接口暴露的工程头使用 `<>`，保留领域路径（如 `<aurora/rdg/FrozenFrameGraph.h>`）；同 target 也遵循此规则。
 - 实现私有头、测试辅助头及私有生成头使用 `""`；加入 PRIVATE include 路径或供测试访问，不改变其私有性质。源文件优先包含对应头；不得用 `../` 绕过公开模块路径或依赖边界。
-- 完整规则见 [skyengine-coding-rules](.opencode/skills/skyengine-coding-rules/SKILL.md#include-delimiters-and-paths)；clang-format 仅负责排序/格式，不能代替可见性检查。
+- 完整规则见 [skyengine-coding-rules](.agents/skills/skyengine-coding-rules/SKILL.md#include-delimiters-and-paths)；clang-format 仅负责排序/格式，不能代替可见性检查。
 
 ## 模块分层与跨模块交互规范
 
