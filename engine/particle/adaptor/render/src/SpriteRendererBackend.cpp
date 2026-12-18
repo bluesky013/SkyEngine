@@ -1,94 +1,27 @@
 #include "SpriteRendererBackend.h"
 
+#include "ParticleRenderCommon.h"
 #include "ParticleSpritePass.h"
 
 #include <algorithm>
 #include <aurora/renderer/PassResourceBindings.h>
-#include <aurora/shader/ShaderTechnique.h>
 #include <cmath>
 #include <particle/ParticleGpuLayout.h>
 
 namespace sky::particle {
-    namespace {
-        aurora::BlendState BlendFor(ParticleBlendMode mode)
-        {
-            aurora::BlendState blend;
-            blend.blendEn      = true;
-            blend.writeMask    = 0xFu;
-            blend.colorBlendOp = aurora::BlendOp::ADD;
-            blend.alphaBlendOp = aurora::BlendOp::ADD;
-            switch (mode) {
-            case ParticleBlendMode::ADDITIVE:
-                blend.srcColor = aurora::BlendFactor::SRC_ALPHA;
-                blend.dstColor = aurora::BlendFactor::ONE;
-                blend.srcAlpha = aurora::BlendFactor::ONE;
-                blend.dstAlpha = aurora::BlendFactor::ONE;
-                break;
-            case ParticleBlendMode::PREMULTIPLIED:
-                blend.srcColor = aurora::BlendFactor::ONE;
-                blend.dstColor = aurora::BlendFactor::ONE_MINUS_SRC_ALPHA;
-                blend.srcAlpha = aurora::BlendFactor::ONE;
-                blend.dstAlpha = aurora::BlendFactor::ONE_MINUS_SRC_ALPHA;
-                break;
-            case ParticleBlendMode::ALPHA:
-            default:
-                blend.srcColor = aurora::BlendFactor::SRC_ALPHA;
-                blend.dstColor = aurora::BlendFactor::ONE_MINUS_SRC_ALPHA;
-                blend.srcAlpha = aurora::BlendFactor::ONE;
-                blend.dstAlpha = aurora::BlendFactor::ONE_MINUS_SRC_ALPHA;
-                break;
-            }
-            return blend;
-        }
-    } // namespace
-
     aurora::FrameOperationResult SpriteRendererBackend::Prepare(aurora::FrameFeaturePrepareContext &context,
                                                                 const aurora::ShaderResources      &files,
                                                                 bool                                needReactive)
     {
-        const auto info       = context.GetRendererInfo();
-        const bool sameDevice = shaderBackend == info.backend && shaderEpoch == info.deviceEpoch;
-        if (sameDevice && spriteShader && (!needReactive || reactiveShader))
-            return aurora::FrameOperationComplete{};
-        if (files.mode == aurora::ShaderResourceMode::DEVELOPMENT && !files.sources)
-            return aurora::FrameError{aurora::FrameErrorCode::INVALID_STATE, "Particle shader sources are unavailable"};
-
-        aurora::ShaderTechnique technique;
-        technique.vertex   = {.relativePath = "particle/ParticleSpriteRender.slang", .entry = "VSMain"};
-        technique.fragment = {.relativePath = "particle/ParticleSpriteRender.slang", .entry = "FSMain"};
-
-        auto preparedShader = sameDevice ? spriteShader : aurora::ShaderPtr{};
-        if (!preparedShader) {
-            const auto compiled = aurora::CompileShaderTechnique(files, info.backend, technique);
-            if (const auto *error = std::get_if<aurora::RendererError>(&compiled))
-                return aurora::FrameError{aurora::FrameErrorCode::COMPILE_FAILED, error->message};
-            const auto shader = context.CreateShader(std::get<aurora::RenderTechniqueData>(compiled));
-            if (const auto *error = std::get_if<aurora::FrameError>(&shader))
-                return *error;
-            preparedShader = std::get<aurora::ShaderPtr>(shader);
-        }
-
-        auto nextReactive = sameDevice ? reactiveShader : aurora::ShaderPtr{};
-        if (needReactive && !nextReactive) {
-            technique.fragment.entry    = "FSReactive";
-            const auto reactiveProgram  = aurora::CompileShaderTechnique(files, info.backend, technique);
-            if (const auto *error = std::get_if<aurora::RendererError>(&reactiveProgram))
-                return aurora::FrameError{aurora::FrameErrorCode::COMPILE_FAILED, error->message};
-            const auto reactive = context.CreateShader(std::get<aurora::RenderTechniqueData>(reactiveProgram));
-            if (const auto *error = std::get_if<aurora::FrameError>(&reactive))
-                return *error;
-            nextReactive = std::get<aurora::ShaderPtr>(reactive);
-        }
-
-        if (!sameDevice) {
-            spriteSampler = nullptr;
-            depthSampler  = nullptr;
-        }
-        spriteShader   = std::move(preparedShader);
-        reactiveShader = std::move(nextReactive);
-        shaderBackend  = info.backend;
-        shaderEpoch    = info.deviceEpoch;
-        return aurora::FrameOperationComplete{};
+        return PrepareParticleShaders(
+            context, files, "particle/ParticleSpriteRender.slang", "Particle shader sources are unavailable", needReactive, spriteShader,
+            reactiveShader, shaderBackend, shaderEpoch, [&](bool sameDevice) -> aurora::FrameOperationResult {
+                if (!sameDevice) {
+                    spriteSampler = nullptr;
+                    depthSampler  = nullptr;
+                }
+                return aurora::FrameOperationComplete{};
+            });
     }
 
     aurora::FrameOperationResult SpriteRendererBackend::EncodeDraw(aurora::FrameGraphBuildContext        &context,
@@ -232,7 +165,7 @@ namespace sky::particle {
 
         aurora::RasterDraw draw;
         draw.shader  = spriteShader;
-        draw.blend   = BlendFor(renderer.blend);
+        draw.blend   = ParticleBlendState(renderer.blend);
         draw.scissor = {{0, 0}, stage.extent};
         draw.depth   = {true, false,
                         stage.view.view.depthMode == aurora::RenderDepthMode::REVERSE ? aurora::CompareOp::GREATER_OR_EQUAL

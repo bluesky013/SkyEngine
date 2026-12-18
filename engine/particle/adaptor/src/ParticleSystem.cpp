@@ -1,5 +1,6 @@
 #include <particle/world/ParticleSystem.h>
 
+#include <core/hash/Fnv1a.h>
 #include <framework/asset/AssetManager.h>
 #include <framework/interface/Interface.h>
 #include <framework/world/TransformComponent.h>
@@ -19,10 +20,9 @@ namespace sky::particle {
     namespace {
         uint32_t SeedFrom(const Uuid &id)
         {
-            uint32_t hash = 2166136261u;
+            uint32_t hash = FNVOffsetBias32;
             for (const auto word : id.u32) {
-                hash ^= word;
-                hash *= 16777619u;
+                hash = Fnv1a32Step(hash, word);
             }
             return hash ? hash : 1u;
         }

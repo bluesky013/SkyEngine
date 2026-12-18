@@ -2,122 +2,56 @@
 
 #include "ParticleMeshPass.h"
 #include "ParticleMeshPrimitives.h"
+#include "ParticleRenderCommon.h"
 
 #include <algorithm>
 #include <aurora/renderer/PassResourceBindings.h>
-#include <aurora/shader/ShaderTechnique.h>
 #include <cmath>
 #include <particle/ParticleGpuLayout.h>
 #include <span>
 
 namespace sky::particle {
-    namespace {
-        aurora::BlendState MeshBlendFor(ParticleBlendMode mode)
-        {
-            aurora::BlendState blend;
-            blend.blendEn      = true;
-            blend.writeMask    = 0xFu;
-            blend.colorBlendOp = aurora::BlendOp::ADD;
-            blend.alphaBlendOp = aurora::BlendOp::ADD;
-            switch (mode) {
-            case ParticleBlendMode::ADDITIVE:
-                blend.srcColor = aurora::BlendFactor::SRC_ALPHA;
-                blend.dstColor = aurora::BlendFactor::ONE;
-                blend.srcAlpha = aurora::BlendFactor::ONE;
-                blend.dstAlpha = aurora::BlendFactor::ONE;
-                break;
-            case ParticleBlendMode::PREMULTIPLIED:
-                blend.srcColor = aurora::BlendFactor::ONE;
-                blend.dstColor = aurora::BlendFactor::ONE_MINUS_SRC_ALPHA;
-                blend.srcAlpha = aurora::BlendFactor::ONE;
-                blend.dstAlpha = aurora::BlendFactor::ONE_MINUS_SRC_ALPHA;
-                break;
-            case ParticleBlendMode::ALPHA:
-            default:
-                blend.srcColor = aurora::BlendFactor::SRC_ALPHA;
-                blend.dstColor = aurora::BlendFactor::ONE_MINUS_SRC_ALPHA;
-                blend.srcAlpha = aurora::BlendFactor::ONE;
-                blend.dstAlpha = aurora::BlendFactor::ONE_MINUS_SRC_ALPHA;
-                break;
-            }
-            return blend;
-        }
-    } // namespace
-
     aurora::FrameOperationResult MeshRendererBackend::Prepare(aurora::FrameFeaturePrepareContext &context,
                                                               const aurora::ShaderResources      &files,
                                                               bool                                needReactive)
     {
-        const auto info       = context.GetRendererInfo();
-        const bool sameDevice = shaderBackend == info.backend && shaderEpoch == info.deviceEpoch;
-        if (sameDevice && meshShader && (!needReactive || reactiveShader))
-            return aurora::FrameOperationComplete{};
-        if (files.mode == aurora::ShaderResourceMode::DEVELOPMENT && !files.sources)
-            return aurora::FrameError{aurora::FrameErrorCode::INVALID_STATE, "Particle mesh shader sources are unavailable"};
-
-        aurora::ShaderTechnique technique;
-        technique.vertex   = {.relativePath = "particle/ParticleMeshRender.slang", .entry = "VSMain"};
-        technique.fragment = {.relativePath = "particle/ParticleMeshRender.slang", .entry = "FSMain"};
-
-        auto preparedShader = sameDevice ? meshShader : aurora::ShaderPtr{};
-        if (!preparedShader) {
-            const auto compiled = aurora::CompileShaderTechnique(files, info.backend, technique);
-            if (const auto *error = std::get_if<aurora::RendererError>(&compiled))
-                return aurora::FrameError{aurora::FrameErrorCode::COMPILE_FAILED, error->message};
-            const auto shader = context.CreateShader(std::get<aurora::RenderTechniqueData>(compiled));
-            if (const auto *error = std::get_if<aurora::FrameError>(&shader))
-                return *error;
-            preparedShader = std::get<aurora::ShaderPtr>(shader);
-        }
-
-        auto nextReactive = sameDevice ? reactiveShader : aurora::ShaderPtr{};
-        if (needReactive && !nextReactive) {
-            technique.fragment.entry   = "FSReactive";
-            const auto reactiveProgram = aurora::CompileShaderTechnique(files, info.backend, technique);
-            if (const auto *error = std::get_if<aurora::RendererError>(&reactiveProgram))
-                return aurora::FrameError{aurora::FrameErrorCode::COMPILE_FAILED, error->message};
-            const auto reactive = context.CreateShader(std::get<aurora::RenderTechniqueData>(reactiveProgram));
-            if (const auto *error = std::get_if<aurora::FrameError>(&reactive))
-                return *error;
-            nextReactive = std::get<aurora::ShaderPtr>(reactive);
-        }
-
-        if (!sameDevice) {
-            meshSampler = nullptr;
-            for (auto &p : primitives) {
-                p.buffer        = nullptr;
-                p.uploaded      = false;
-                p.cachedGraphId = 0u;
-                p.cachedHandle  = {};
-            }
-        }
-
-        for (size_t i = 0u; i < primitives.size(); ++i) {
-            const auto prim = static_cast<ParticleMeshPrimitive>(i);
-            if (prim == ParticleMeshPrimitive::ASSET)
-                continue;
-            auto &slot = primitives[i];
-            if (slot.buffer)
-                continue;
-            slot.cpuVertices = BuildPrimitiveMeshVertices(prim);
-            slot.vertexCount = static_cast<uint32_t>(slot.cpuVertices.size() / 2u);
-            aurora::Buffer::Descriptor desc;
-            desc.size   = static_cast<uint64_t>(slot.cpuVertices.size()) * sizeof(Vector4);
-            desc.memory = aurora::MemoryType::GPU_ONLY;
-            desc.usage  = aurora::BufferUsageFlagBit::STORAGE | aurora::BufferUsageFlagBit::TRANSFER_DST;
-            auto created = context.CreatePersistentBuffer(desc);
-            if (const auto *err = std::get_if<aurora::FrameError>(&created))
-                return *err;
-            slot.buffer        = std::get<aurora::BufferPtr>(std::move(created));
-            slot.uploaded      = false;
-            slot.cachedGraphId = 0u;
-        }
-
-        meshShader     = std::move(preparedShader);
-        reactiveShader = std::move(nextReactive);
-        shaderBackend  = info.backend;
-        shaderEpoch    = info.deviceEpoch;
-        return aurora::FrameOperationComplete{};
+        return PrepareParticleShaders(
+            context, files, "particle/ParticleMeshRender.slang", "Particle mesh shader sources are unavailable", needReactive, meshShader,
+            reactiveShader, shaderBackend, shaderEpoch, [&](bool sameDevice) -> aurora::FrameOperationResult {
+                if (!sameDevice) {
+                    meshSampler = nullptr;
+                    for (auto &p : primitives) {
+                        p.buffer        = nullptr;
+                        p.uploaded      = false;
+                        p.cachedGraphId = 0u;
+                        p.cachedHandle  = {};
+                    }
+                }
+                for (size_t i = 0u; i < primitives.size(); ++i) {
+                    const auto prim = static_cast<ParticleMeshPrimitive>(i);
+                    if (prim == ParticleMeshPrimitive::ASSET) {
+                        continue;
+                    }
+                    auto &slot = primitives[i];
+                    if (slot.buffer) {
+                        continue;
+                    }
+                    slot.cpuVertices = BuildPrimitiveMeshVertices(prim);
+                    slot.vertexCount = static_cast<uint32_t>(slot.cpuVertices.size() / 2u);
+                    aurora::Buffer::Descriptor desc;
+                    desc.size   = static_cast<uint64_t>(slot.cpuVertices.size()) * sizeof(Vector4);
+                    desc.memory = aurora::MemoryType::GPU_ONLY;
+                    desc.usage  = aurora::BufferUsageFlagBit::STORAGE | aurora::BufferUsageFlagBit::TRANSFER_DST;
+                    auto created = context.CreatePersistentBuffer(desc);
+                    if (const auto *err = std::get_if<aurora::FrameError>(&created)) {
+                        return *err;
+                    }
+                    slot.buffer        = std::get<aurora::BufferPtr>(std::move(created));
+                    slot.uploaded      = false;
+                    slot.cachedGraphId = 0u;
+                }
+                return aurora::FrameOperationComplete{};
+            });
     }
 
     aurora::FrameOperationResult MeshRendererBackend::EncodeDraw(aurora::FrameGraphBuildContext        &context,
@@ -265,7 +199,7 @@ namespace sky::particle {
 
         aurora::RasterDraw draw;
         draw.shader  = meshShader;
-        draw.blend   = MeshBlendFor(renderer.blend);
+        draw.blend   = ParticleBlendState(renderer.blend);
         draw.scissor = {{0, 0}, stage.extent};
         draw.depth   = {true, false,
                         stage.view.view.depthMode == aurora::RenderDepthMode::REVERSE ? aurora::CompareOp::GREATER_OR_EQUAL

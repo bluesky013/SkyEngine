@@ -1,10 +1,10 @@
 #include "RibbonRendererBackend.h"
 
+#include "ParticleRenderCommon.h"
 #include "ParticleRibbonPass.h"
 
 #include <algorithm>
 #include <aurora/renderer/PassResourceBindings.h>
-#include <aurora/shader/ShaderTechnique.h>
 #include <cmath>
 #include <particle/ParticleGpuLayout.h>
 #include <particle/ParticleState.h>
@@ -12,37 +12,6 @@
 
 namespace sky::particle {
     namespace {
-        aurora::BlendState RibbonBlendFor(ParticleBlendMode mode)
-        {
-            aurora::BlendState blend;
-            blend.blendEn      = true;
-            blend.writeMask    = 0xFu;
-            blend.colorBlendOp = aurora::BlendOp::ADD;
-            blend.alphaBlendOp = aurora::BlendOp::ADD;
-            switch (mode) {
-            case ParticleBlendMode::ADDITIVE:
-                blend.srcColor = aurora::BlendFactor::SRC_ALPHA;
-                blend.dstColor = aurora::BlendFactor::ONE;
-                blend.srcAlpha = aurora::BlendFactor::ONE;
-                blend.dstAlpha = aurora::BlendFactor::ONE;
-                break;
-            case ParticleBlendMode::PREMULTIPLIED:
-                blend.srcColor = aurora::BlendFactor::ONE;
-                blend.dstColor = aurora::BlendFactor::ONE_MINUS_SRC_ALPHA;
-                blend.srcAlpha = aurora::BlendFactor::ONE;
-                blend.dstAlpha = aurora::BlendFactor::ONE_MINUS_SRC_ALPHA;
-                break;
-            case ParticleBlendMode::ALPHA:
-            default:
-                blend.srcColor = aurora::BlendFactor::SRC_ALPHA;
-                blend.dstColor = aurora::BlendFactor::ONE_MINUS_SRC_ALPHA;
-                blend.srcAlpha = aurora::BlendFactor::ONE;
-                blend.dstAlpha = aurora::BlendFactor::ONE_MINUS_SRC_ALPHA;
-                break;
-            }
-            return blend;
-        }
-
         Vector3 TransformPoint(const Matrix4 &m, const Vector3 &p) noexcept
         {
             return {m.v[0] * p.x + m.v[4] * p.y + m.v[8] * p.z + m.v[12],
@@ -75,49 +44,15 @@ namespace sky::particle {
         ++frameCounter;
         std::erase_if(emitterTrails, [&](const auto &kv) { return frameCounter - kv.second.lastSeenFrame > 180u; });
 
-        const auto info       = context.GetRendererInfo();
-        const bool sameDevice = shaderBackend == info.backend && shaderEpoch == info.deviceEpoch;
-        if (sameDevice && ribbonShader && (!needReactive || reactiveShader))
-            return aurora::FrameOperationComplete{};
-        if (files.mode == aurora::ShaderResourceMode::DEVELOPMENT && !files.sources)
-            return aurora::FrameError{aurora::FrameErrorCode::INVALID_STATE, "Particle ribbon shader sources are unavailable"};
-
-        aurora::ShaderTechnique technique;
-        technique.vertex   = {.relativePath = "particle/ParticleRibbonRender.slang", .entry = "VSMain"};
-        technique.fragment = {.relativePath = "particle/ParticleRibbonRender.slang", .entry = "FSMain"};
-
-        auto preparedShader = sameDevice ? ribbonShader : aurora::ShaderPtr{};
-        if (!preparedShader) {
-            const auto compiled = aurora::CompileShaderTechnique(files, info.backend, technique);
-            if (const auto *error = std::get_if<aurora::RendererError>(&compiled))
-                return aurora::FrameError{aurora::FrameErrorCode::COMPILE_FAILED, error->message};
-            const auto shader = context.CreateShader(std::get<aurora::RenderTechniqueData>(compiled));
-            if (const auto *error = std::get_if<aurora::FrameError>(&shader))
-                return *error;
-            preparedShader = std::get<aurora::ShaderPtr>(shader);
-        }
-
-        auto nextReactive = sameDevice ? reactiveShader : aurora::ShaderPtr{};
-        if (needReactive && !nextReactive) {
-            technique.fragment.entry   = "FSReactive";
-            const auto reactiveProgram = aurora::CompileShaderTechnique(files, info.backend, technique);
-            if (const auto *error = std::get_if<aurora::RendererError>(&reactiveProgram))
-                return aurora::FrameError{aurora::FrameErrorCode::COMPILE_FAILED, error->message};
-            const auto reactive = context.CreateShader(std::get<aurora::RenderTechniqueData>(reactiveProgram));
-            if (const auto *error = std::get_if<aurora::FrameError>(&reactive))
-                return *error;
-            nextReactive = std::get<aurora::ShaderPtr>(reactive);
-        }
-
-        if (!sameDevice) {
-            ribbonSampler        = nullptr;
-            ribbonRepeatUSampler = nullptr;
-        }
-        ribbonShader   = std::move(preparedShader);
-        reactiveShader = std::move(nextReactive);
-        shaderBackend  = info.backend;
-        shaderEpoch    = info.deviceEpoch;
-        return aurora::FrameOperationComplete{};
+        return PrepareParticleShaders(
+            context, files, "particle/ParticleRibbonRender.slang", "Particle ribbon shader sources are unavailable", needReactive, ribbonShader,
+            reactiveShader, shaderBackend, shaderEpoch, [&](bool sameDevice) -> aurora::FrameOperationResult {
+                if (!sameDevice) {
+                    ribbonSampler        = nullptr;
+                    ribbonRepeatUSampler = nullptr;
+                }
+                return aurora::FrameOperationComplete{};
+            });
     }
 
     aurora::FrameOperationResult RibbonRendererBackend::EncodeDraw(aurora::FrameGraphBuildContext        &context,
@@ -360,7 +295,7 @@ namespace sky::particle {
 
         aurora::RasterDraw draw;
         draw.shader  = ribbonShader;
-        draw.blend   = RibbonBlendFor(renderer.blend);
+        draw.blend   = ParticleBlendState(renderer.blend);
         draw.scissor = {{0, 0}, stage.extent};
         draw.depth   = {true, false,
                         stage.view.view.depthMode == aurora::RenderDepthMode::REVERSE ? aurora::CompareOp::GREATER_OR_EQUAL

@@ -24,7 +24,3 @@ if (SKY_BUILD_SANDBOX)
     add_subdirectory(module)
     add_subdirectory(app)
 endif ()
-
-if (SKY_BUILD_TEST)
-    add_subdirectory(test)
-endif ()
