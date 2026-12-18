@@ -1461,6 +1461,128 @@ TEST(ScenePhysicalLightingJson, TsaaLegacyDefaultsAndRawEnumBoundariesAreTransac
     EXPECT_EQ(legacy.GetTsaaSettings(), SceneTsaaSettings{});
 }
 
+TEST(EnvironmentBloomJson, RoundTripLegacyDefaultTransactionalRejectionAndWorldCookValidation)
+{
+    EnvironmentComponent source;
+    SceneBloomSettings   bloom;
+    bloom.enabled         = true;
+    bloom.threshold       = 1.25f;
+    bloom.softKnee        = 0.45f;
+    bloom.intensity       = 0.32f;
+    bloom.scatter         = 0.65f;
+    bloom.clamp           = 28.f;
+    bloom.anamorphicRatio = 0.52f;
+    bloom.anamorphicTint  = {1.f, 0.89f, 0.74f};
+    ASSERT_TRUE(source.SetBloomSettings(bloom));
+    EXPECT_FALSE(source.SetHdr(false));
+    EXPECT_TRUE(source.GetHdr());
+
+    std::stringstream encoded;
+    OStreamArchive    output(encoded);
+    {
+        JsonOutputArchive writer(output);
+        source.SaveJson(writer);
+    }
+
+    // Round-trip preserves every bloom field.
+    {
+        std::stringstream    text(encoded.str());
+        IStreamArchive       input(text);
+        JsonInputArchive     reader(input);
+        EnvironmentComponent loaded;
+        loaded.LoadJson(reader);
+        EXPECT_TRUE(reader.GetError().empty()) << reader.GetError();
+        EXPECT_EQ(loaded.GetBloomSettings(), bloom);
+    }
+
+    // Out-of-range JSON values rejected by reflected setters fail LoadJson transactionally.
+    for (const auto &[field, badVal] :
+         {std::pair{"threshold", -1.0}, std::pair{"intensity", 99.0}, std::pair{"scatter", 0.0}, std::pair{"anamorphicRatio", 2.0}}) {
+        rapidjson::Document json;
+        json.Parse(encoded.str().c_str());
+        ASSERT_TRUE(json["elements"].HasMember("bloom"));
+        json["elements"]["bloom"]["elements"][field].SetDouble(badVal);
+        rapidjson::StringBuffer                    buffer;
+        rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+        json.Accept(writer);
+        std::stringstream    text(buffer.GetString());
+        IStreamArchive       input(text);
+        JsonInputArchive     reader(input);
+        EnvironmentComponent destination;
+        destination.SetExposure(2.5f);
+        destination.LoadJson(reader);
+        EXPECT_FALSE(reader.GetError().empty()) << "Expected rejection for bloom." << field;
+        EXPECT_FLOAT_EQ(destination.GetExposure(), 2.5f);
+        EXPECT_EQ(destination.GetBloomSettings(), SceneBloomSettings{});
+    }
+
+    // Legacy JSON missing "bloom" loads cleanly with default SceneBloomSettings.
+    {
+        rapidjson::Document json;
+        json.Parse(encoded.str().c_str());
+        json["elements"].RemoveMember("bloom");
+        rapidjson::StringBuffer                    buffer;
+        rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+        json.Accept(writer);
+        std::stringstream    text(buffer.GetString());
+        IStreamArchive       input(text);
+        JsonInputArchive     reader(input);
+        EnvironmentComponent legacy;
+        legacy.LoadJson(reader);
+        EXPECT_TRUE(reader.GetError().empty()) << reader.GetError();
+        EXPECT_EQ(legacy.GetBloomSettings(), SceneBloomSettings{});
+    }
+
+    // CookWorldJson succeeds on valid bloom and omitted legacy bloom, and rejects {hdr=false, bloom.enabled=true}.
+    {
+        WorldPtr world = World::CreateWorld();
+        auto    *env   = world->CreateActor("Env")->AddComponent<EnvironmentComponent>();
+        ASSERT_TRUE(env->SetBloomSettings(bloom));
+        std::stringstream worldStream;
+        OStreamArchive    worldOut(worldStream);
+        {
+            JsonOutputArchive writer(worldOut);
+            SaveWorldJson(*world, writer);
+        }
+        rapidjson::Document json;
+        json.Parse(worldStream.str().c_str());
+        ASSERT_FALSE(json.HasParseError());
+        rapidjson::Value *envElements = nullptr;
+        for (auto &comp : json["actors"][0]["components"].GetArray()) {
+            auto &elems = comp["data"]["elements"];
+            if (elems.HasMember("hdr") && elems.HasMember("bloom")) {
+                envElements = &elems;
+                break;
+            }
+        }
+        ASSERT_NE(envElements, nullptr);
+        const auto cookDoc = [&]() {
+            rapidjson::StringBuffer                    buffer;
+            rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+            json.Accept(writer);
+            std::stringstream text(buffer.GetString());
+            IStreamArchive    input(text);
+            WorldAssetData    product;
+            std::string       error;
+            const bool        ok = CookWorldJson(input, product, error);
+            return std::pair{ok, error};
+        };
+        const auto [validOk, validErr] = cookDoc();
+        EXPECT_TRUE(validOk) << validErr;
+
+        // Invalid {hdr=false, bloom.enabled=true} must fail cook-time validation.
+        (*envElements)["hdr"].SetBool(false);
+        const auto [badOk, badErr] = cookDoc();
+        EXPECT_FALSE(badOk);
+        EXPECT_FALSE(badErr.empty());
+
+        // Legacy world omitting "bloom" cooks cleanly with default disabled bloom even on LDR.
+        envElements->RemoveMember("bloom");
+        const auto [legacyOk, legacyErr] = cookDoc();
+        EXPECT_TRUE(legacyOk) << legacyErr;
+    }
+}
+
 TEST_F(SceneBridgeTest, LodGroupComponentResolvesLevelZeroMeshAndEmitsIncrementalTransformUpdates)
 {
     std::error_code error;

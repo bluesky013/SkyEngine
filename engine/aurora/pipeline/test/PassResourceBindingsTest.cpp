@@ -151,6 +151,8 @@ TEST(PassResourceBindings, GlobalPassAndBatchComposeWithoutAViewTier)
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(
         global.Uniform(shared::GlobalBlockBindings::gGlobal, {{1, 2}, 0, sizeof(shared::GlobalParams)})));
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(
+        global.Sampler(shared::GlobalBlockBindings::gPointClampSampler, SamplerPtr(new Sampler))));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(
         batch.Uniform(shared::SceneBatchBindings::gSceneBatch, {{1, 3}, 0, sizeof(shared::SceneBatchParams)})));
     BindAll(pass);
     const PassResourceBindings *groups[]{&global, &pass, &batch};
@@ -429,6 +431,8 @@ TEST(PassResourceBindings, DirectWholeBlockFastPathMatchesTransactionAndApplySet
     PassResourceBindings pass(shared::GetTextureToScreenPassReflection());
     PassResourceBindings batch(shared::GetSceneBatchReflection());
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(global.UniformData(shared::GlobalBlockBindings::gGlobal, globalValue)));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(
+        global.Sampler(shared::GlobalBlockBindings::gPointClampSampler, SamplerPtr(new Sampler))));
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(pass.UniformData(Slots::gTextureToScreen, passValue)));
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(pass.Image(Slots::gSourceTexture, {1, 1})));
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(pass.Sampler(Slots::gSourceSampler, SamplerPtr(new Sampler))));
@@ -455,7 +459,7 @@ TEST(PassResourceBindings, DirectWholeBlockFastPathMatchesTransactionAndApplySet
     EXPECT_EQ(hoistedCtx.uploads, fullCtx.uploads);
     EXPECT_EQ(ResolveRasterBindings(hoistedDraw).uniforms.size(), 3u);
     EXPECT_EQ(ResolveRasterBindings(hoistedDraw).images.size(), 1u);
-    EXPECT_EQ(ResolveRasterBindings(hoistedDraw).samplers.size(), 1u);
+    EXPECT_EQ(ResolveRasterBindings(hoistedDraw).samplers.size(), 2u);
     EXPECT_FALSE(ValidateRasterBindings(hoistedDraw, shader->GetReflection()).has_value());
 
     // Failure in set 1 (missing sampler) must fail BEFORE uploading set 0 uniform data.

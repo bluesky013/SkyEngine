@@ -21,7 +21,23 @@ namespace sky::aurora {
             if (archive.GetError().empty() && loaded.tsaa.mode != SceneTsaaMode::NONE && !loaded.hdr)
                 archive.SetError("TSAA requires HDR scene rendering");
             if (archive.GetError().empty())
+                if (const auto error = ValidateSceneBloom(loaded.bloom))
+                    archive.SetError(error->message);
+            if (archive.GetError().empty() && loaded.bloom.enabled && !loaded.hdr)
+                archive.SetError("Bloom requires HDR scene rendering");
+            if (archive.GetError().empty())
                 data = loaded;
+        }
+        bool SetBloomSettings(const SceneBloomSettings &value)
+        {
+            if (ValidateSceneBloom(value) || (value.enabled && !data.hdr))
+                return false;
+            data.bloom = value;
+            return true;
+        }
+        const SceneBloomSettings &GetBloomSettings() const
+        {
+            return data.bloom;
         }
         bool SetTsaaSettings(const SceneTsaaSettings &value)
         {
@@ -140,7 +156,7 @@ namespace sky::aurora {
         }
         bool SetHdr(bool value)
         {
-            if (!value && data.tsaa.mode != SceneTsaaMode::NONE)
+            if (!value && (data.tsaa.mode != SceneTsaaMode::NONE || data.bloom.enabled))
                 return false;
             data.hdr = value;
             return true;

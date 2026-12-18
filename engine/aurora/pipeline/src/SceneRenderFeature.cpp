@@ -8,6 +8,7 @@
 #include "MaterialBlock.h"
 #include "OpaquePass.h"
 #include "SceneBatch.h"
+#include "SceneBloomRenderer.h"
 #include "SceneEnvironmentPass.h"
 #include "SceneEnvironmentRenderer.h"
 #include "SceneGiRenderer.h"
@@ -15,10 +16,12 @@
 #include "SceneLightingPass.h"
 #include "SceneMaterialBindings.h"
 #include "SceneSurfaceBatch.h"
+#include "SceneTransparentRenderer.h"
 #include "SceneTsaaRenderer.h"
 #include "ShadowPass.h"
 #include "SkinningBatch.h"
 #include "ToneMapPass.h"
+#include "TransparentPass.h"
 #include <algorithm>
 #include <aurora/pipeline/GlobalVariantLayout.h>
 #include <aurora/renderer/PassResourceBindings.h>
@@ -146,6 +149,9 @@ namespace sky::aurora {
             Vector3                 groundAlbedo;
             uint32_t                environmentEnabled;
             SceneGiSettings         gi;
+            uint32_t                bloomEnabled;
+            float                   bloomThreshold, bloomSoftKnee, bloomIntensity, bloomScatter, bloomClamp, bloomAnamorphicRatio;
+            Vector3                 bloomAnamorphicTint;
             uint32_t                tsaaMode;
             float                   historyWeight, varianceGamma, sharpen;
             uint32_t                tsaaDebug, statistics;
@@ -153,10 +159,12 @@ namespace sky::aurora {
         };
         // Every wire field occupies whole 32-bit words; public settings may contain bool padding.
         static_assert(sizeof(Vector3) == 3 * sizeof(uint32_t) && sizeof(SceneGiSettings) == 19 * sizeof(uint32_t));
-        static_assert(sizeof(SceneInput) == 41 * sizeof(uint32_t));
+        static_assert(sizeof(SceneInput) == 51 * sizeof(uint32_t));
 
         std::optional<RendererError> ReadSceneSettings(const SceneInput &input, SceneViewSettings &settings)
         {
+            if (input.bloomEnabled > 1)
+                return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Invalid bloom enabled flag"};
             if (input.tsaaMode >= static_cast<uint32_t>(SceneTsaaMode::END) || input.tsaaDebug >= static_cast<uint32_t>(SceneTsaaDebug::END) ||
                 input.statistics > 1)
                 return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Invalid TSAA mode, debug view or statistics flag"};
@@ -177,17 +185,52 @@ namespace sky::aurora {
                                                          .varianceGamma = input.varianceGamma,
                                                          .sharpen       = input.sharpen,
                                                          .debug         = static_cast<SceneTsaaDebug>(input.tsaaDebug),
-                                                         .statistics    = input.statistics != 0}};
+                                                         .statistics    = input.statistics != 0},
+                        .bloom                        = {.enabled         = input.bloomEnabled != 0,
+                                                         .threshold       = input.bloomThreshold,
+                                                         .softKnee        = input.bloomSoftKnee,
+                                                         .intensity       = input.bloomIntensity,
+                                                         .scatter         = input.bloomScatter,
+                                                         .clamp           = input.bloomClamp,
+                                                         .anamorphicRatio = input.bloomAnamorphicRatio,
+                                                         .anamorphicTint  = input.bloomAnamorphicTint}};
             return {};
         }
-        FrameOperationResult BindGlobal(FrameGraphBuildContext &context, PassResourceBindings &bindings)
+        FrameOperationResult BindGlobal(FrameGraphBuildContext &context,
+                                        PassResourceBindings   &bindings,
+                                        SamplerPtr             &pointClampSampler,
+                                        bool                    needsPointSampler)
         {
             const auto                &frame = *context.GetInputs().prepared;
             const shared::GlobalParams params{{static_cast<float>(frame.timeSeconds), frame.deltaSeconds, 0, 0}};
             if (!std::isfinite(params.frameTime.x) || !std::isfinite(params.frameTime.y)) {
                 return FrameError{.code = FrameErrorCode::INVALID_ARGUMENT, .message = "Frame time exceeds shader float range"};
             }
-            return bindings.UniformData(shared::GlobalBlockBindings::gGlobal, params);
+            if (const auto result = bindings.UniformData(shared::GlobalBlockBindings::gGlobal, params); std::holds_alternative<FrameError>(result))
+                return result;
+            if (needsPointSampler) {
+                if (!pointClampSampler) {
+                    Sampler::Descriptor desc;
+                    desc.minFilter    = desc.magFilter = Filter::NEAREST;
+                    desc.mipmapMode   = MipFilter::NEAREST;
+                    desc.addressModeU = desc.addressModeV = desc.addressModeW = WrapMode::CLAMP_TO_EDGE;
+                    const auto created                                        = context.CreateSampler(desc);
+                    if (const auto *error = std::get_if<FrameError>(&created))
+                        return *error;
+                    pointClampSampler = std::get<SamplerPtr>(created);
+                }
+                return bindings.Sampler(shared::GlobalBlockBindings::gPointClampSampler, pointClampSampler);
+            }
+            return FrameOperationComplete{};
+        }
+
+        bool AnyDrawUsesSlot(std::span<const ResolvedRasterDraw> draws, uint32_t set, uint32_t binding)
+        {
+            return std::ranges::any_of(draws, [set, binding](const ResolvedRasterDraw &draw) {
+                const auto &resources = draw.draw.shader->GetReflection().resources;
+                return std::ranges::any_of(resources,
+                                           [set, binding](const auto &res) { return res.set == set && res.binding == binding; });
+            });
         }
 
         FrameOperationResult BindSkinning(FrameGraphBuildContext                 &context,
@@ -439,7 +482,6 @@ namespace sky::aurora {
                                                       const std::optional<SceneHeightFog> &medium,
                                                       const SceneMediumLightingResources  &mediumLighting,
                                                       bool                                 referenceMedium,
-                                                      bool                                 hdr,
                                                       GraphImageHandle                     temporalResponse = {})
             {
                 auto mediumQuality = environmentRenderer.GetQuality().medium;
@@ -456,14 +498,31 @@ namespace sky::aurora {
                         if (view.view.depthMode == RenderDepthMode::REVERSE &&
                             (entry.extension->RequiresDepth() || entry.extension->RequiresSampledDepth()) && !entry.extension->SupportsReverseDepth())
                             return FrameError{FrameErrorCode::UNSUPPORTED, "Scene extension does not support reverse depth"};
-                        auto result = entry.extension->Build(declarations, stage, payload);
+                        const auto result = entry.extension->Build(declarations, stage, payload);
                         if (std::holds_alternative<FrameError>(result))
                             return result;
                     }
                 }
+                return FrameOperationComplete{};
+            }
+            FrameOperationResult MeasureSceneExtensions(FrameGraphBuildContext              &context,
+                                                        const PreparedViewData              &view,
+                                                        GraphImageHandle                     color,
+                                                        GraphImageHandle                     depth,
+                                                        Extent2D                             extent,
+                                                        const std::optional<SceneHeightFog> &medium,
+                                                        const SceneMediumLightingResources  &mediumLighting,
+                                                        bool                                 referenceMedium,
+                                                        bool                                 hdr,
+                                                        GraphImageHandle                     temporalResponse = {})
+            {
                 if (!hdr)
                     return FrameOperationComplete{};
-                SceneExtensionContext metering(context, color, depth, temporalResponse, true);
+                auto mediumQuality = environmentRenderer.GetQuality().medium;
+                if (referenceMedium)
+                    mediumQuality.resolutionDivisor = 1;
+                const SceneRenderStageContext stage{view, color, depth, extent, medium, mediumLighting, mediumQuality, temporalResponse};
+                SceneExtensionContext         metering(context, color, depth, temporalResponse, true);
                 for (const auto &entry : context.GetInputs().sceneExtensions) {
                     if (entry.scene != name)
                         continue;
@@ -525,7 +584,7 @@ namespace sky::aurora {
                 PipelineLayout();
                 if (!pipelineReady)
                     return FrameError{FrameErrorCode::INVALID_ARGUMENT, pipelineError};
-                bool                          hdr = false, highlight = false, authoredSpecular = false, temporal = false;
+                bool                          hdr = false, highlight = false, authoredSpecular = false, temporal = false, bloom = false;
                 std::vector<ViewportId>       giOutputs;
                 SceneGiRenderer::Requirements giRequirements;
                 for (const auto &payload : context.GetInputs().prepared->extensions) {
@@ -541,6 +600,7 @@ namespace sky::aurora {
                             return FrameError{FrameErrorCode::INVALID_ARGUMENT, error->message};
                         hdr      = hdr || settings.hdr != 0;
                         temporal = temporal || settings.tsaa.mode == SceneTsaaMode::TSAA;
+                        bloom    = bloom || (settings.hdr != 0 && settings.bloom.enabled && settings.bloom.intensity > 0.f);
                         if (settings.gi.enabled) {
                             giOutputs.insert(giOutputs.end(), payload.outputs.begin(), payload.outputs.end());
                             giRequirements.probes |= settings.gi.method == SceneGiMethod::PROBES;
@@ -555,15 +615,23 @@ namespace sky::aurora {
                     if (const auto *error = std::get_if<FrameError>(&result))
                         return *error;
                 }
+                if (bloom) {
+                    const auto result = bloomRenderer.Prepare(context, shaders);
+                    if (const auto *error = std::get_if<FrameError>(&result))
+                        return *error;
+                }
                 auto toneMap = toneMapShader;
                 if (const auto result = giRenderer.Prepare(context, shaders, giOutputs, giRequirements);
                     std::holds_alternative<FrameError>(result))
                     return result;
                 if (hdr && !toneMap) {
-                    auto created = CreateSceneShader(context, shaders, info.backend, "aurora/pipeline/ToneMap.slang");
+                    const auto created = CreateSceneShader(context, shaders, info.backend, "aurora/pipeline/ToneMap.slang");
                     if (const auto *error = std::get_if<FrameError>(&created))
                         return *error;
                     toneMap = std::get<ShaderPtr>(created);
+                }
+                if (hdr) {
+                    transparentRenderer.PrepareSceneCopy(context, shaders);
                 }
                 if (highlight) {
                     const auto prepared = highlights.Prepare(context, shaders);
@@ -601,8 +669,6 @@ namespace sky::aurora {
                     environmentRenderer.Prepare(context, shaders, physicalSky, authoredSpecular, physicalMedium, physicalCloud);
                 if (const auto *error = std::get_if<FrameError>(&preparedEnvironment))
                     return *error;
-                if (preparedInfo && (preparedInfo->deviceEpoch != info.deviceEpoch || preparedInfo->backend != info.backend))
-                    materialSchemaCache.Clear();
                 toneMapShader = std::move(toneMap);
                 preparedInfo  = info;
                 return FrameOperationComplete{};
@@ -650,6 +716,28 @@ namespace sky::aurora {
                 if (const auto *error = std::get_if<FrameError>(&resolved)) {
                     return *error;
                 }
+                auto resolvedTransparent = context.ResolveDraws(Name("transparent"), {.offset = {.x = 0, .y = 0}, .extent = target->output.extent},
+                                                                PreparedDrawList::VISIBLE, &pipelineValues);
+                if (const auto *error = std::get_if<FrameError>(&resolvedTransparent)) {
+                    return *error;
+                }
+                auto      &transparentDraws = std::get<std::vector<ResolvedRasterDraw>>(resolvedTransparent);
+                const auto shaderDeclaresSlot = [](const Shader &shader, auto slot) {
+                    const auto &resources = shader.GetReflection().resources;
+                    return std::any_of(resources.begin(), resources.end(),
+                                       [&](const auto &resource) { return resource.set == slot.set && resource.binding == slot.binding; });
+                };
+                bool transparentUsesSceneColor      = false;
+                bool transparentUsesSceneDepth      = false;
+                bool transparentUsesDepthAttachment = false;
+                bool transparentWritesDepth         = false;
+                for (const auto &td : transparentDraws) {
+                    transparentUsesSceneColor |= shaderDeclaresSlot(*td.draw.shader, shared::TransparentPassBindings::gSceneColor);
+                    transparentUsesSceneDepth |= shaderDeclaresSlot(*td.draw.shader, shared::TransparentPassBindings::gSceneDepth);
+                    transparentUsesDepthAttachment |= td.draw.depth.test || td.draw.depth.write;
+                    transparentWritesDepth |= td.draw.depth.write;
+                }
+                const bool transparentNeedsDepth = transparentUsesDepthAttachment || transparentUsesSceneDepth;
                 FrameRasterPass pass;
                 pass.color        = target->color;
                 pass.profileLabel = "scene.opaque";
@@ -710,14 +798,20 @@ namespace sky::aurora {
                 } else {
                     tsaaRenderer.Disable(context.GetInputs().prepared->packetSequence, view.id);
                 }
-                const bool hdr = (settings.hdr != 0u) && (temporal || !draws.empty() || HasSceneExtensions(context, view.view.output, false));
+                const bool hdr = (settings.hdr != 0u) &&
+                                 (temporal || !draws.empty() || !transparentDraws.empty() || HasSceneExtensions(context, view.view.output, false));
+                if (transparentUsesSceneColor && !hdr) {
+                    return FrameError{.code    = FrameErrorCode::UNSUPPORTED,
+                                      .message = "Refractive transparent materials require HDR scene rendering"};
+                }
+                const PixelFormat hdrColorFormat = fullPrecision ? PixelFormat::RGBA32_SFLOAT : PixelFormat::RGBA16_SFLOAT;
                 if (hdr) {
                     if (target->exportRequested) {
                         return FrameError{.code    = FrameErrorCode::UNSUPPORTED,
                                           .message = "HDR scene output requires exclusive scene ownership before compositing"};
                     }
                     Image::Descriptor color;
-                    color.format                    = fullPrecision ? PixelFormat::RGBA32_SFLOAT : PixelFormat::RGBA16_SFLOAT;
+                    color.format                    = hdrColorFormat;
                     color.extent                    = {.width = target->output.extent.width, .height = target->output.extent.height, .depth = 1};
                     color.usage                     = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::SAMPLED;
                     const auto image                = context.CreateImage(color);
@@ -733,18 +827,30 @@ namespace sky::aurora {
                 PassResourceBindings lighting(shared::GetSceneLightingPassReflection());
                 PassResourceBindings environment(shared::GetSceneEnvironmentPassReflection());
                 PassResourceBindings gi(shared::GetSceneGiPassReflection());
-                if (const auto result = giRenderer.Build(context, view, settings.gi, mediumLighting.transmittance, gi, !draws.empty());
+                if (const auto result =
+                        giRenderer.Build(context, view, settings.gi, mediumLighting.transmittance, gi, !draws.empty() || !transparentDraws.empty());
                     std::holds_alternative<FrameError>(result))
                     return result;
-                const auto lit = std::ranges::find_if(draws, [](const auto &draw) {
-                    const auto &resources = draw.draw.shader->GetReflection().resources;
-                    return std::any_of(resources.begin(), resources.end(), [](const auto &resource) {
-                        constexpr auto slot = shared::SceneLightingPassBindings::gSceneLighting;
-                        return resource.set == slot.set && resource.binding == slot.binding;
-                    });
-                });
-                if (lit != draws.end()) {
-                    const auto result = BuildLighting(context, view, lit->draw.shader->GetDevice()->GetAPI(), lighting, pipelineValues);
+                const auto isLitDraw = [&](const ResolvedRasterDraw &draw) {
+                    return shaderDeclaresSlot(*draw.draw.shader, shared::SceneLightingPassBindings::gSceneLighting);
+                };
+                const ResolvedRasterDraw *litDraw = nullptr;
+                for (const auto &draw : draws) {
+                    if (isLitDraw(draw)) {
+                        litDraw = &draw;
+                        break;
+                    }
+                }
+                if (!litDraw) {
+                    for (const auto &draw : transparentDraws) {
+                        if (isLitDraw(draw)) {
+                            litDraw = &draw;
+                            break;
+                        }
+                    }
+                }
+                if (litDraw != nullptr) {
+                    const auto result = BuildLighting(context, view, litDraw->draw.shader->GetDevice()->GetAPI(), lighting, pipelineValues);
                     if (std::holds_alternative<FrameError>(result)) {
                         return result;
                     }
@@ -753,18 +859,19 @@ namespace sky::aurora {
                         return bound;
                     }
                 }
-                auto bound = BindDraws(context, params, draws, lighting, environment, gi, skinningCache, materialSchemaCache, pass.draws);
+                const auto bound =
+                    BindDraws(context, params, draws, lighting, environment, gi, skinningCache, materialSchemaCache, pointClampSampler, pass.draws);
                 if (std::holds_alternative<FrameError>(bound)) {
                     return bound;
                 }
                 orientDepth(pass.draws);
-                if (temporal || !selected.empty() || HasSceneExtensions(context, view.view.output, true) ||
+                if (temporal || !selected.empty() || HasSceneExtensions(context, view.view.output, true) || transparentNeedsDepth ||
                     std::ranges::any_of(pass.draws, [](const auto &draw) { return draw.depth.test || draw.depth.write; })) {
                     Image::Descriptor depth;
                     depth.format = PixelFormat::D32;
                     depth.extent = {.width = target->output.extent.width, .height = target->output.extent.height, .depth = 1};
                     depth.usage  = ImageUsageFlagBit::DEPTH_STENCIL;
-                    if (temporal || !selected.empty() || HasSceneExtensions(context, view.view.output, true, true))
+                    if (temporal || !selected.empty() || HasSceneExtensions(context, view.view.output, true, true) || transparentUsesSceneDepth)
                         depth.usage |= ImageUsageFlagBit::SAMPLED;
                     const auto image = context.CreateImage(depth);
                     if (const auto *error = std::get_if<FrameError>(&image)) {
@@ -808,29 +915,22 @@ namespace sky::aurora {
                                                    entry.extension->GetTemporalResponse() != SceneTemporalResponse::REACTIVE;
                     }
                 }
-                if (auto extensions = BuildSceneExtensions(context, temporalSession ? jitteredView : view, color, sceneDepth, target->output.extent,
-                                                           medium, mediumLighting, settings.referenceMedium != 0, hdr, temporalResponse);
+                const auto &extensionView = temporalSession ? jitteredView : view;
+                if (const auto extensions = BuildSceneExtensions(context, extensionView, color, sceneDepth, target->output.extent, medium,
+                                                                 mediumLighting, settings.referenceMedium != 0, temporalResponse);
                     std::holds_alternative<FrameError>(extensions)) {
                     return extensions;
                 }
-                if (temporalSession) {
-                    auto resolvedColor = tsaaRenderer.Resolve(context, *temporalSession, color, sceneDepth, temporalResponse, unknownResponse);
-                    if (const auto *error = std::get_if<FrameError>(&resolvedColor))
-                        return *error;
-                    color = std::get<GraphImageHandle>(resolvedColor);
-                }
-                if (hdr) {
-                    rendered = ToneMap(context, *target, color, settings);
-                    if (std::holds_alternative<FrameError>(rendered))
-                        return rendered;
-                }
-                auto overlayDepth = sceneDepth;
-                if (temporalSession && !selected.empty()) {
+                auto       overlayDepth      = sceneDepth;
+                bool       overlayDepthBuilt = false;
+                const auto ensureStableDepth = [&]() -> FrameOperationResult {
+                    if (!temporalSession || overlayDepthBuilt)
+                        return FrameOperationComplete{};
                     Image::Descriptor desc;
-                    desc.format  = PixelFormat::D32;
-                    desc.extent  = {target->output.extent.width, target->output.extent.height, 1};
-                    desc.usage   = ImageUsageFlagBit::DEPTH_STENCIL | ImageUsageFlagBit::SAMPLED;
-                    auto created = context.CreateImage(desc);
+                    desc.format        = PixelFormat::D32;
+                    desc.extent        = {target->output.extent.width, target->output.extent.height, 1};
+                    desc.usage         = ImageUsageFlagBit::DEPTH_STENCIL | ImageUsageFlagBit::SAMPLED;
+                    const auto created = context.CreateImage(desc);
                     if (const auto *error = std::get_if<FrameError>(&created))
                         return *error;
                     overlayDepth = std::get<GraphImageHandle>(created);
@@ -843,7 +943,7 @@ namespace sky::aurora {
                     if (const auto *error = std::get_if<FrameError>(&shadowResolved))
                         return *error;
                     auto      &shadowCandidates = std::get<std::vector<ResolvedRasterDraw>>(shadowResolved);
-                    const auto drawKey = [](const ResolvedRasterDraw &draw) {
+                    const auto drawKey          = [](const ResolvedRasterDraw &draw) {
                         return std::tuple{draw.entity.scene.index, draw.entity.scene.generation, draw.entity.entity.index,
                                           draw.entity.entity.generation, draw.subMesh};
                     };
@@ -862,20 +962,130 @@ namespace sky::aurora {
                         }
                     }
                     if (!depthOnlyDraws.empty()) {
-                        auto bound = BindShadowDraws(context, depthOnlyDraws, stableProjection, skinningCache, materialSchemaCache, stable.draws);
-                        if (const auto *error = std::get_if<FrameError>(&bound))
+                        const auto boundDepth = BindShadowDraws(context, depthOnlyDraws, stableProjection, skinningCache, materialSchemaCache,
+                                                                pointClampSampler, stable.draws);
+                        if (const auto *error = std::get_if<FrameError>(&boundDepth))
                             return *error;
                     }
                     if (!fallbackDraws.empty()) {
                         params.viewProjection = stableProjection;
-                        auto bound            = BindDraws(context, params, fallbackDraws, lighting, environment, gi, skinningCache, materialSchemaCache, stable.draws);
-                        if (const auto *error = std::get_if<FrameError>(&bound))
+                        const auto boundDepth = BindDraws(context, params, fallbackDraws, lighting, environment, gi, skinningCache,
+                                                          materialSchemaCache, pointClampSampler, stable.draws);
+                        if (const auto *error = std::get_if<FrameError>(&boundDepth))
                             return *error;
                     }
                     orientDepth(stable.draws);
-                    auto built = context.Raster(std::move(stable));
+                    const auto built = context.Raster(std::move(stable));
                     if (const auto *error = std::get_if<FrameError>(&built))
                         return *error;
+                    overlayDepthBuilt = true;
+                    return FrameOperationComplete{};
+                };
+                const auto renderTransparent = [&](GraphImageHandle activeDepth) -> FrameOperationResult {
+                    if (transparentDraws.empty())
+                        return FrameOperationComplete{};
+                    for (const auto &td : transparentDraws) {
+                        if (td.draw.depth.write && !td.draw.depth.test)
+                            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Transparent draw with depth write requires depth test"};
+                        if (td.draw.depth.write && shaderDeclaresSlot(*td.draw.shader, shared::TransparentPassBindings::gSceneDepth))
+                            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Transparent draw cannot write depth while sampling gSceneDepth"};
+                    }
+                    SceneTransparentRenderer::SortDrawsBackToFront(transparentDraws, view.view.cameraPosition);
+
+                    GraphImageHandle sceneColorSnapshot{};
+                    if (transparentUsesSceneColor) {
+                        const auto copied = transparentRenderer.CopySceneColor(context, color, target->output.extent, hdrColorFormat);
+                        if (const auto *error = std::get_if<FrameError>(&copied))
+                            return *error;
+                        sceneColorSnapshot = std::get<GraphImageHandle>(copied);
+                    }
+                    // Transparent passes run unjittered (post-TSAA when enabled) with Y-normalized UV matrices.
+                    shared::TransparentPassParams transparentParams{};
+                    if (const auto built = SceneTransparentRenderer::BuildPassParams(*target, view, preparedInfo->backend, reverseDepth, transparentParams);
+                        std::holds_alternative<FrameError>(built))
+                        return built;
+                    const shared::OpaquePassParams unjitteredOpaque{
+                        .viewProjection = stableProjection,
+                        .cameraPosition = params.cameraPosition,
+                    };
+
+                    // Split consecutive runs on depth-write vs read-only boundaries so depth writes are never silently stripped.
+                    for (size_t begin = 0; begin < transparentDraws.size();) {
+                        const bool runWritesDepth = transparentDraws[begin].draw.depth.write;
+                        size_t     end            = begin + 1;
+                        while (end < transparentDraws.size() && transparentDraws[end].draw.depth.write == runWritesDepth)
+                            ++end;
+                        const std::span<ResolvedRasterDraw> run(transparentDraws.data() + begin, end - begin);
+                        bool                                runUsesDepthAttachment = false;
+                        for (const auto &td : run)
+                            runUsesDepthAttachment |= td.draw.depth.test || td.draw.depth.write;
+
+                        FrameRasterPass transparentPass;
+                        transparentPass.color        = color;
+                        transparentPass.load         = LoadOp::LOAD;
+                        transparentPass.profileLabel = "scene.transparent";
+                        if (activeDepth.graph != 0 && runUsesDepthAttachment) {
+                            transparentPass.depth =
+                                RasterDepthAttachment{.image = activeDepth, .load = LoadOp::LOAD, .readOnly = !runWritesDepth};
+                        }
+                        const auto boundTransparent = BindTransparentDraws(context, transparentParams, unjitteredOpaque, run, sceneColorSnapshot,
+                                                                           activeDepth, lighting, environment, gi, skinningCache, materialSchemaCache,
+                                                                           transparentPass.draws);
+                        if (std::holds_alternative<FrameError>(boundTransparent))
+                            return boundTransparent;
+                        orientDepth(transparentPass.draws);
+                        if (const auto result = context.Raster(std::move(transparentPass)); std::holds_alternative<FrameError>(result))
+                            return result;
+                        begin = end;
+                    }
+                    return FrameOperationComplete{};
+                };
+                if (temporalSession) {
+                    // Measure before TSAA resolve per ISceneExtensionFeature::MeasureSceneColor contract.
+                    if (const auto measured = MeasureSceneExtensions(context, extensionView, color, sceneDepth, target->output.extent, medium,
+                                                                     mediumLighting, settings.referenceMedium != 0, hdr, temporalResponse);
+                        std::holds_alternative<FrameError>(measured)) {
+                        return measured;
+                    }
+                    const bool runPostTsaaTransparent = !transparentDraws.empty() && settings.tsaa.debug == SceneTsaaDebug::COMPOSITE;
+                    const auto resolvedColor          = tsaaRenderer.Resolve(context, *temporalSession, color, sceneDepth, temporalResponse,
+                                                                             unknownResponse, runPostTsaaTransparent);
+                    if (const auto *error = std::get_if<FrameError>(&resolvedColor))
+                        return *error;
+                    color = std::get<GraphImageHandle>(resolvedColor);
+                    if (runPostTsaaTransparent) {
+                        if (transparentNeedsDepth) {
+                            if (const auto stableReady = ensureStableDepth(); std::holds_alternative<FrameError>(stableReady))
+                                return stableReady;
+                        }
+                        if (const auto result = renderTransparent(transparentNeedsDepth ? overlayDepth : sceneDepth);
+                            std::holds_alternative<FrameError>(result))
+                            return result;
+                    }
+                } else {
+                    if (const auto result = renderTransparent(sceneDepth); std::holds_alternative<FrameError>(result))
+                        return result;
+                    if (const auto measured = MeasureSceneExtensions(context, extensionView, color, sceneDepth, target->output.extent, medium,
+                                                                     mediumLighting, settings.referenceMedium != 0, hdr, temporalResponse);
+                        std::holds_alternative<FrameError>(measured)) {
+                        return measured;
+                    }
+                }
+                if (hdr) {
+                    if (settings.bloom.enabled && settings.bloom.intensity > 0.f) {
+                        const auto bloomed =
+                            bloomRenderer.Apply(context, color, target->output.extent, hdrColorFormat, settings.bloom, SceneExposureLog2(settings));
+                        if (const auto *error = std::get_if<FrameError>(&bloomed))
+                            return *error;
+                        color = std::get<GraphImageHandle>(bloomed);
+                    }
+                    rendered = ToneMap(context, *target, color, settings);
+                    if (std::holds_alternative<FrameError>(rendered))
+                        return rendered;
+                }
+                if (temporalSession && !selected.empty()) {
+                    if (const auto stableReady = ensureStableDepth(); std::holds_alternative<FrameError>(stableReady))
+                        return stableReady;
                 }
                 const auto highlighted =
                     highlights.Render(context, *target, stableProjection, overlayDepth, view.view.depthMode, highlight.style, selected);
@@ -924,6 +1134,9 @@ namespace sky::aurora {
                 environmentRenderer.Reset();
                 giRenderer.Reset();
                 tsaaRenderer.Reset();
+                bloomRenderer.Reset();
+                transparentRenderer.Reset();
+                pointClampSampler.Reset(nullptr);
                 toneMapSampler.Reset(nullptr);
             }
 
@@ -963,6 +1176,60 @@ namespace sky::aurora {
                 return {};
             }
 
+            static FrameOperationResult BindPerDrawSets(FrameGraphBuildContext                 &context,
+                                                        ResolvedRasterDraw                     &resolvedDraw,
+                                                        const FrameBindingGroupUse             &set0,
+                                                        const FrameBindingGroupUse             &set1,
+                                                        SceneTsaaRenderer::SkinningUploadCache &skinningCache,
+                                                        SceneMaterialReflectionCache           &materialSchemaCache,
+                                                        const char                             *errorPrefix)
+            {
+                auto       &draw       = resolvedDraw.draw;
+                const auto &reflection = draw.shader->GetReflection();
+                const auto  find       = [&](auto slot) {
+                    return std::find_if(reflection.resources.begin(), reflection.resources.end(),
+                                        [&](const auto &resource) { return resource.set == slot.set && resource.binding == slot.binding; });
+                };
+                const shared::SceneBatchParams batch{.world = resolvedDraw.world};
+                const auto                     batchResource = find(shared::SceneBatchBindings::gSceneBatch);
+                PassResourceBindings           batchBindings(shared::GetSceneBatchReflection());
+                if (batchResource != reflection.resources.end()) {
+                    if (const auto result = batchBindings.UniformData(shared::SceneBatchBindings::gSceneBatch, batch, batchResource->type);
+                        std::holds_alternative<FrameError>(result)) {
+                        return result;
+                    }
+                }
+                const auto materialSchema = SceneMaterialSchemaRef(*draw.shader, resolvedDraw.material, materialSchemaCache);
+                if (const auto *error = std::get_if<FrameError>(&materialSchema))
+                    return *error;
+                PassResourceBindings material(*std::get<const ShaderReflection *>(materialSchema));
+                if (const auto result = BindSceneMaterial(context, resolvedDraw.material, material); std::holds_alternative<FrameError>(result)) {
+                    return result;
+                }
+                PassResourceBindings surface(shared::GetSceneSurfaceBatchReflection());
+                const auto           surfaceResource = find(shared::SceneSurfaceBatchBindings::gSceneSurface);
+                if (surfaceResource != reflection.resources.end()) {
+                    const shared::SceneSurfaceParams surfaceParams{{static_cast<float>(resolvedDraw.receiveShadow), 0, 0, 0}};
+                    if (const auto result = surface.UniformData(shared::SceneSurfaceBatchBindings::gSceneSurface, surfaceParams, surfaceResource->type);
+                        std::holds_alternative<FrameError>(result)) {
+                        return result;
+                    }
+                }
+                PassResourceBindings skinning(shared::GetSkinningBatchReflection());
+                if (const auto result = BindSkinning(context, resolvedDraw, skinning, skinningCache); std::holds_alternative<FrameError>(result)) {
+                    return result;
+                }
+                draw.groups[0] = set0;
+                draw.groups[1] = set1;
+                constexpr uint32_t          kPerDrawSetMask = (1u << 2) | (1u << 3);
+                const PassResourceBindings *perDrawGroups[]{&batchBindings, &material, &surface, &skinning};
+                if (const auto  result = PassResourceBindings::ApplySets(context, draw.shader, kPerDrawSetMask, perDrawGroups, draw.groups);
+                    const auto *error  = std::get_if<FrameError>(&result)) {
+                    return FrameError{.code = error->code, .message = std::string(errorPrefix) + error->message};
+                }
+                return FrameOperationComplete{};
+            }
+
             static FrameOperationResult BindDraws(FrameGraphBuildContext                 &context,
                                                   const shared::OpaquePassParams         &params,
                                                   std::span<ResolvedRasterDraw>           draws,
@@ -971,6 +1238,7 @@ namespace sky::aurora {
                                                   const PassResourceBindings             &gi,
                                                   SceneTsaaRenderer::SkinningUploadCache &skinningCache,
                                                   SceneMaterialReflectionCache           &materialSchemaCache,
+                                                  SamplerPtr                             &pointClampSampler,
                                                   std::vector<RasterDraw>                &boundDraws)
             {
                 struct PassBindings {
@@ -978,26 +1246,27 @@ namespace sky::aurora {
                     bool                 ready = false;
                 };
                 struct HoistedPassSets {
-                    const Shader         *shader = nullptr;
-                    FrameBindingGroupUse  set0, set1;
+                    const Shader        *shader = nullptr;
+                    FrameBindingGroupUse set0, set1;
                 };
                 std::array<PassBindings, 2>  passes;
                 std::vector<HoistedPassSets> hoistedSets;
                 PassResourceBindings         global(shared::GetGlobalBlockReflection());
-                if (const auto result = BindGlobal(context, global); std::holds_alternative<FrameError>(result)) {
+                const bool                   needsPointSampler = AnyDrawUsesSlot(
+                    draws, shared::GlobalBlockBindings::gPointClampSampler.set, shared::GlobalBlockBindings::gPointClampSampler.binding);
+                if (const auto result = BindGlobal(context, global, pointClampSampler, needsPointSampler);
+                    std::holds_alternative<FrameError>(result)) {
                     return result;
                 }
                 boundDraws.reserve(draws.size());
                 constexpr uint32_t kInvariantSetMask = (1u << 0) | (1u << 1);
-                constexpr uint32_t kPerDrawSetMask   = (1u << 2) | (1u << 3);
                 for (auto &resolvedDraw : draws) {
-                    auto       &draw       = resolvedDraw.draw;
-                    const auto &reflection = draw.shader->GetReflection();
+                    const auto &reflection = resolvedDraw.draw.shader->GetReflection();
                     const auto  find       = [&](auto slot) {
                         return std::find_if(reflection.resources.begin(), reflection.resources.end(),
                                             [&](const auto &resource) { return resource.set == slot.set && resource.binding == slot.binding; });
                     };
-                    auto hoistedIt = std::ranges::find(hoistedSets, draw.shader.Get(), &HoistedPassSets::shader);
+                    auto hoistedIt = std::ranges::find(hoistedSets, resolvedDraw.draw.shader.Get(), &HoistedPassSets::shader);
                     if (hoistedIt == hoistedSets.end()) {
                         const auto passResource = find(shared::OpaquePassBindings::gOpaquePass);
                         const auto passIndex    = static_cast<size_t>(passResource != reflection.resources.end() &&
@@ -1013,51 +1282,116 @@ namespace sky::aurora {
                         }
                         const PassResourceBindings *invariantGroups[]{&global, &passBindings, &lighting, &environment, &gi};
                         FrameBindingGroups          groups{};
-                        if (const auto  result = PassResourceBindings::ApplySets(context, draw.shader, kInvariantSetMask, invariantGroups, groups);
+                        if (const auto  result = PassResourceBindings::ApplySets(context, resolvedDraw.draw.shader, kInvariantSetMask, invariantGroups, groups);
                             const auto *error  = std::get_if<FrameError>(&result)) {
                             return FrameError{.code = error->code, .message = "Shader does not match the scene pass declarations: " + error->message};
                         }
-                        hoistedSets.push_back({draw.shader.Get(), std::move(groups[0]), std::move(groups[1])});
+                        hoistedSets.push_back({resolvedDraw.draw.shader.Get(), std::move(groups[0]), std::move(groups[1])});
                         hoistedIt = hoistedSets.end() - 1;
                     }
-                    const shared::SceneBatchParams batch{.world = resolvedDraw.world};
-                    const auto                     batchResource = find(shared::SceneBatchBindings::gSceneBatch);
-                    PassResourceBindings           batchBindings(shared::GetSceneBatchReflection());
-                    if (batchResource != reflection.resources.end()) {
-                        if (const auto result = batchBindings.UniformData(shared::SceneBatchBindings::gSceneBatch, batch, batchResource->type);
-                            std::holds_alternative<FrameError>(result)) {
-                            return result;
-                        }
+                    if (const auto result = BindPerDrawSets(context, resolvedDraw, hoistedIt->set0, hoistedIt->set1, skinningCache,
+                                                            materialSchemaCache, "Shader does not match the scene pass declarations: ");
+                        std::holds_alternative<FrameError>(result)) {
+                        return result;
                     }
-                    const auto materialSchema = SceneMaterialSchemaRef(*draw.shader, resolvedDraw.material, materialSchemaCache);
-                    if (const auto *error = std::get_if<FrameError>(&materialSchema))
+                    boundDraws.push_back(std::move(resolvedDraw.draw));
+                }
+                return FrameOperationComplete{};
+            }
+
+            FrameOperationResult BindTransparentDraws(FrameGraphBuildContext                 &context,
+                                                      const shared::TransparentPassParams    &transparentParams,
+                                                      const shared::OpaquePassParams         &opaqueParams,
+                                                      std::span<ResolvedRasterDraw>           draws,
+                                                      GraphImageHandle                        sceneColor,
+                                                      GraphImageHandle                        sceneDepth,
+                                                      const PassResourceBindings             &lighting,
+                                                      const PassResourceBindings             &environment,
+                                                      const PassResourceBindings             &gi,
+                                                      SceneTsaaRenderer::SkinningUploadCache &skinningCache,
+                                                      SceneMaterialReflectionCache           &materialSchemaCache,
+                                                      std::vector<RasterDraw>                &boundDraws)
+            {
+                SamplerPtr colorSampler;
+                if (AnyDrawUsesSlot(draws, shared::TransparentPassBindings::gSceneColorSampler.set,
+                                    shared::TransparentPassBindings::gSceneColorSampler.binding)) {
+                    const auto colorSamplerResult = transparentRenderer.EnsureColorSampler(context);
+                    if (const auto *error = std::get_if<FrameError>(&colorSamplerResult))
                         return *error;
-                    PassResourceBindings material(*std::get<const ShaderReflection *>(materialSchema));
-                    if (const auto result = BindSceneMaterial(context, resolvedDraw.material, material); std::holds_alternative<FrameError>(result)) {
-                        return result;
-                    }
-                    PassResourceBindings surface(shared::GetSceneSurfaceBatchReflection());
-                    const auto           surfaceResource = find(shared::SceneSurfaceBatchBindings::gSceneSurface);
-                    if (surfaceResource != reflection.resources.end()) {
-                        const shared::SceneSurfaceParams surfaceParams{{static_cast<float>(resolvedDraw.receiveShadow), 0, 0, 0}};
-                        const auto                       result =
-                            surface.UniformData(shared::SceneSurfaceBatchBindings::gSceneSurface, surfaceParams, surfaceResource->type);
-                        if (std::holds_alternative<FrameError>(result)) {
-                            return result;
+                    colorSampler = std::get<SamplerPtr>(colorSamplerResult);
+                }
+
+                struct HoistedPassSets {
+                    const Shader        *shader = nullptr;
+                    FrameBindingGroupUse set0, set1;
+                };
+                std::vector<HoistedPassSets> hoistedSets;
+                PassResourceBindings         global(shared::GetGlobalBlockReflection());
+                const bool                   needsPointSampler = AnyDrawUsesSlot(
+                    draws, shared::GlobalBlockBindings::gPointClampSampler.set, shared::GlobalBlockBindings::gPointClampSampler.binding);
+                if (const auto result = BindGlobal(context, global, pointClampSampler, needsPointSampler);
+                    std::holds_alternative<FrameError>(result))
+                    return result;
+
+                boundDraws.reserve(draws.size());
+                constexpr uint32_t kInvariantSetMask = (1u << 0) | (1u << 1);
+
+                for (auto &resolvedDraw : draws) {
+                    const auto &reflection = resolvedDraw.draw.shader->GetReflection();
+                    const auto  find       = [&](auto slot) {
+                        return std::find_if(reflection.resources.begin(), reflection.resources.end(),
+                                            [&](const auto &resource) { return resource.set == slot.set && resource.binding == slot.binding; });
+                    };
+                    auto hoistedIt = std::ranges::find(hoistedSets, resolvedDraw.draw.shader.Get(), &HoistedPassSets::shader);
+                    if (hoistedIt == hoistedSets.end()) {
+                        PassResourceBindings passBindings(shared::GetTransparentPassReflection());
+                        PassResourceBindings opaqueFallback(shared::GetOpaquePassReflection());
+                        const auto           slot0 = find(shared::TransparentPassBindings::gTransparentPass);
+                        const bool           usesOpaqueSlot0 =
+                            slot0 != reflection.resources.end() && slot0->name == shared::GetOpaquePassReflection().resources.front().name;
+                        if (slot0 != reflection.resources.end()) {
+                            if (usesOpaqueSlot0) {
+                                if (const auto result = opaqueFallback.UniformData(shared::OpaquePassBindings::gOpaquePass, opaqueParams, slot0->type);
+                                    std::holds_alternative<FrameError>(result))
+                                    return result;
+                            } else {
+                                if (const auto result =
+                                        passBindings.UniformData(shared::TransparentPassBindings::gTransparentPass, transparentParams, slot0->type);
+                                    std::holds_alternative<FrameError>(result))
+                                    return result;
+                            }
                         }
+                        if (sceneColor.graph != 0 && find(shared::TransparentPassBindings::gSceneColor) != reflection.resources.end()) {
+                            if (const auto result = passBindings.Image(shared::TransparentPassBindings::gSceneColor, sceneColor);
+                                std::holds_alternative<FrameError>(result))
+                                return result;
+                        }
+                        if (sceneDepth.graph != 0 && find(shared::TransparentPassBindings::gSceneDepth) != reflection.resources.end()) {
+                            if (const auto result = passBindings.Image(shared::TransparentPassBindings::gSceneDepth, sceneDepth);
+                                std::holds_alternative<FrameError>(result))
+                                return result;
+                        }
+                        if (find(shared::TransparentPassBindings::gSceneColorSampler) != reflection.resources.end()) {
+                            if (const auto result = passBindings.Sampler(shared::TransparentPassBindings::gSceneColorSampler, colorSampler);
+                                std::holds_alternative<FrameError>(result))
+                                return result;
+                        }
+                        const PassResourceBindings *passGroup = usesOpaqueSlot0 ? &opaqueFallback : &passBindings;
+                        const PassResourceBindings *invariantGroups[]{&global, passGroup, &lighting, &environment, &gi};
+                        FrameBindingGroups          groups{};
+                        if (const auto  result = PassResourceBindings::ApplySets(context, resolvedDraw.draw.shader, kInvariantSetMask, invariantGroups, groups);
+                            const auto *error  = std::get_if<FrameError>(&result)) {
+                            return FrameError{.code = error->code, .message = "Transparent shader does not match pass declarations: " + error->message};
+                        }
+                        hoistedSets.push_back({resolvedDraw.draw.shader.Get(), std::move(groups[0]), std::move(groups[1])});
+                        hoistedIt = hoistedSets.end() - 1;
                     }
-                    PassResourceBindings skinning(shared::GetSkinningBatchReflection());
-                    if (const auto result = BindSkinning(context, resolvedDraw, skinning, skinningCache); std::holds_alternative<FrameError>(result)) {
+                    if (const auto result = BindPerDrawSets(context, resolvedDraw, hoistedIt->set0, hoistedIt->set1, skinningCache,
+                                                            materialSchemaCache, "Transparent shader does not match draw declarations: ");
+                        std::holds_alternative<FrameError>(result)) {
                         return result;
                     }
-                    draw.groups[0] = hoistedIt->set0;
-                    draw.groups[1] = hoistedIt->set1;
-                    const PassResourceBindings *perDrawGroups[]{&batchBindings, &material, &surface, &skinning};
-                    if (const auto  result = PassResourceBindings::ApplySets(context, draw.shader, kPerDrawSetMask, perDrawGroups, draw.groups);
-                        const auto *error  = std::get_if<FrameError>(&result)) {
-                        return FrameError{.code = error->code, .message = "Shader does not match the scene pass declarations: " + error->message};
-                    }
-                    boundDraws.push_back(std::move(draw));
+                    boundDraws.push_back(std::move(resolvedDraw.draw));
                 }
                 return FrameOperationComplete{};
             }
@@ -1117,6 +1451,7 @@ namespace sky::aurora {
                                                         const Matrix4                          &projection,
                                                         SceneTsaaRenderer::SkinningUploadCache &skinningCache,
                                                         SceneMaterialReflectionCache           &materialSchemaCache,
+                                                        SamplerPtr                             &pointClampSampler,
                                                         std::vector<RasterDraw>                &draws)
             {
                 struct HoistedPassSets {
@@ -1126,7 +1461,10 @@ namespace sky::aurora {
                 std::vector<HoistedPassSets> hoistedSets;
                 PassResourceBindings         pass(shared::GetShadowPassReflection());
                 PassResourceBindings         global(shared::GetGlobalBlockReflection());
-                if (const auto result = BindGlobal(context, global); std::holds_alternative<FrameError>(result)) {
+                const bool                   needsPointSampler = AnyDrawUsesSlot(
+                    casters, shared::GlobalBlockBindings::gPointClampSampler.set, shared::GlobalBlockBindings::gPointClampSampler.binding);
+                if (const auto result = BindGlobal(context, global, pointClampSampler, needsPointSampler);
+                    std::holds_alternative<FrameError>(result)) {
                     return result;
                 }
                 const auto written = pass.UniformData(shared::ShadowPassBindings::gShadowPass, shared::ShadowPassParams{projection});
@@ -1284,7 +1622,7 @@ namespace sky::aurora {
                         return *error;
                     }
                     if (const auto result = BindShadowDraws(context, std::get<std::vector<ResolvedRasterDraw>>(resolved), params.shadowViewProjection,
-                                                            skinningCache, materialSchemaCache, shadow.draws);
+                                                            skinningCache, materialSchemaCache, pointClampSampler, shadow.draws);
                         std::holds_alternative<FrameError>(result)) {
                         return result;
                     }
@@ -1326,6 +1664,7 @@ namespace sky::aurora {
             Name                      name;
             ShaderResources           shaders;
             SamplerPtr                shadowSampler;
+            SamplerPtr                        pointClampSampler;
             ShaderPtr                         toneMapShader;
             std::optional<RendererInfo>       preparedInfo;
             SamplerPtr                        toneMapSampler;
@@ -1333,6 +1672,8 @@ namespace sky::aurora {
             SceneHighlightRenderer            highlights;
             SceneGiRenderer                   giRenderer;
             SceneTsaaRenderer                 tsaaRenderer;
+            SceneBloomRenderer                bloomRenderer;
+            SceneTransparentRenderer          transparentRenderer;
             DeviceFrameLease                       skinningCacheLease{};
             uint64_t                               skinningCacheGraph = 0;
             SceneTsaaRenderer::SkinningUploadCache skinningCache;
@@ -1349,6 +1690,10 @@ namespace sky::aurora {
             return error;
         if (settings.tsaa.mode != SceneTsaaMode::NONE && !settings.hdr)
             return RendererError{RendererErrorCode::UNSUPPORTED, "TSAA requires HDR scene rendering"};
+        if (const auto error = ValidateSceneBloom(settings.bloom))
+            return error;
+        if (settings.bloom.enabled && !settings.hdr)
+            return RendererError{RendererErrorCode::UNSUPPORTED, "Bloom requires HDR scene rendering"};
         if (settings.environmentEnabled > 1)
             return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Scene environment lighting flag must be zero or one"};
         if (settings.referenceMedium > 1)
@@ -1452,6 +1797,14 @@ namespace sky::aurora {
                          .groundAlbedo                 = settings.groundAlbedo,
                          .environmentEnabled           = settings.environmentEnabled,
                          .gi                           = settings.gi,
+                         .bloomEnabled                 = settings.bloom.enabled ? 1u : 0u,
+                         .bloomThreshold               = settings.bloom.threshold,
+                         .bloomSoftKnee                = settings.bloom.softKnee,
+                         .bloomIntensity               = settings.bloom.intensity,
+                         .bloomScatter                 = settings.bloom.scatter,
+                         .bloomClamp                   = settings.bloom.clamp,
+                         .bloomAnamorphicRatio         = settings.bloom.anamorphicRatio,
+                         .bloomAnamorphicTint          = settings.bloom.anamorphicTint,
                          .tsaaMode                     = static_cast<uint32_t>(settings.tsaa.mode),
                          .historyWeight                = settings.tsaa.historyWeight,
                          .varianceGamma                = settings.tsaa.varianceGamma,

@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <aurora/pipeline/SceneBloom.h>
 #include <aurora/pipeline/SceneGi.h>
 #include <aurora/pipeline/SceneTsaa.h>
 #include <aurora/renderer/RendererTypes.h>
@@ -80,6 +81,7 @@ namespace sky::aurora {
         Vector3            groundAlbedo{};
         SceneGiSettings    gi;
         SceneTsaaSettings  tsaa;
+        SceneBloomSettings bloom;
     };
 
 } // namespace sky::aurora

@@ -89,10 +89,7 @@ namespace sky::aurora {
             ar.LoadValue(dstAlpha);
             ar.LoadValue(colorBlendOp);
             ar.LoadValue(alphaBlendOp);
-            if (!ar.IsValid() || srcColor >= static_cast<uint32_t>(BlendFactor::END) || dstColor >= static_cast<uint32_t>(BlendFactor::END) ||
-                srcAlpha >= static_cast<uint32_t>(BlendFactor::END) || dstAlpha >= static_cast<uint32_t>(BlendFactor::END) ||
-                colorBlendOp >= static_cast<uint32_t>(BlendOp::END) || alphaBlendOp >= static_cast<uint32_t>(BlendOp::END)) {
-                ar.Invalidate();
+            if (!ar.IsValid()) {
                 return;
             }
             s.srcColor     = static_cast<BlendFactor>(srcColor);

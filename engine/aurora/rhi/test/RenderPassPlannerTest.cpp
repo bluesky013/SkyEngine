@@ -563,3 +563,88 @@ TEST(RenderPassPlannerTest, AnalysisRejectsInvalidInputAttachmentsAndUnguardedSe
         EXPECT_EQ(std::get<FrameError>(res).code, FrameErrorCode::INVALID_ARGUMENT);
     }
 }
+
+TEST(RenderPassPlannerTest, RejectsMergeWhenEarlierSubpassSampledIncomingDepthAttachment)
+{
+    DummyTbdrDevice device;
+    for (const bool readOnlyDepth : {true, false}) {
+        FrameGraphData data;
+        data.images.push_back(MakeImportedColor(device, PixelFormat::RGBA16_SFLOAT, 64, 64)); // 0: color
+        auto depth = MakeTransientDepth(64, 64);
+        depth.descriptor.usage |= ImageUsageFlagBit::SAMPLED;
+        data.images.push_back(depth); // 1: sceneDepth
+
+        // Pass 0 (opaque): writes color and sceneDepth.
+        {
+            FrameRasterPass p0;
+            p0.colors = {{GraphImageHandle{kGraphId, 0}, LoadOp::CLEAR, StoreOp::STORE}};
+            p0.depth  = RasterDepthAttachment{
+                 .image    = GraphImageHandle{kGraphId, 1},
+                 .load     = LoadOp::CLEAR,
+                 .store    = StoreOp::STORE,
+                 .clear    = 1.f,
+                 .readOnly = false,
+            };
+            data.passes.push_back(std::move(p0));
+        }
+        // Pass 1 (weather/post): renders into color (no depth attachment) while sampling sceneDepth.
+        {
+            ShaderReflection refl;
+            refl.complete     = true;
+            refl.kind         = ShaderReflectionKind::PROGRAM;
+            refl.bindingModel = ShaderBindingModel::VULKAN_DESCRIPTORS;
+            refl.stages       = ShaderStageFlagBit::VS | ShaderStageFlagBit::FS;
+            ShaderResource res;
+            res.name             = "gDepth";
+            res.type             = ShaderResourceType::SAMPLED_IMAGE;
+            res.set              = 1;
+            res.binding          = 0;
+            res.access           = ShaderResourceAccess::READ_ONLY;
+            res.stages           = ShaderStageFlagBit::FS;
+            res.texture          = {ShaderTextureDimension::D2, ShaderScalarType::FLOAT, 1, false, false};
+            res.declarationOwner = "test/sampled_depth";
+            refl.resources.push_back(res);
+            refl.declarations.push_back(res);
+            refl.nativeBindings.push_back({1, 0, ShaderStageFlagBit::FS, 0, ShaderNativeCategory::DESCRIPTOR, 1, 1});
+
+            RasterDraw draw;
+            draw.shader              = ShaderPtr(new DummyInputShader(std::move(refl)));
+            draw.command.vertexCount = 3;
+            RasterBindingDraft draft;
+            draft.images.push_back({1u, 0u, GraphImageHandle{kGraphId, 1}, {}});
+            ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, std::move(draft))));
+
+            FrameRasterPass p1;
+            p1.colors = {{GraphImageHandle{kGraphId, 0}, LoadOp::LOAD, StoreOp::STORE}};
+            p1.draws.push_back(std::move(draw));
+            data.passes.push_back(std::move(p1));
+        }
+        // Pass 2 (transparent): renders into color and introduces sceneDepth as a depth attachment.
+        {
+            FrameRasterPass p2;
+            p2.colors = {{GraphImageHandle{kGraphId, 0}, LoadOp::LOAD, StoreOp::STORE}};
+            p2.depth  = RasterDepthAttachment{
+                 .image    = GraphImageHandle{kGraphId, 1},
+                 .load     = LoadOp::LOAD,
+                 .store    = StoreOp::STORE,
+                 .clear    = 1.f,
+                 .readOnly = readOnlyDepth,
+            };
+            data.passes.push_back(std::move(p2));
+        }
+        data.imageExports.push_back(GraphImageHandle{kGraphId, 0});
+
+        FrozenFrameGraph g(kGraphId, std::move(data));
+        const auto       analyzed = AnalyzeFrameGraph(g);
+        ASSERT_TRUE(std::holds_alternative<FrameGraphAnalysis>(analyzed))
+            << (std::holds_alternative<FrameError>(analyzed) ? std::get<FrameError>(analyzed).message : "");
+
+        RenderPassMergePolicy policy;
+        policy.allowSubpassMerge = true;
+        const auto planned = PlanRenderPasses(g.GetData(), std::get<FrameGraphAnalysis>(analyzed), policy);
+        ASSERT_TRUE(std::holds_alternative<RenderPassPlan>(planned));
+        const auto &plan = std::get<RenderPassPlan>(planned);
+        // Pass 1 (samples sceneDepth) and Pass 2 (attaches sceneDepth) must NOT merge into the same RenderPass.
+        EXPECT_EQ(plan.renderPasses.size(), 3u) << "readOnlyDepth=" << readOnlyDepth;
+    }
+}

@@ -74,7 +74,9 @@ namespace sky::aurora {
         OutputState outputState = OutputState::ABSENT;
         Extent2D    extent{1280, 720};
         Extent2D    submittedExtent{1280, 720};
-        uint64_t    sequence          = 0;
+        uint64_t    sequence            = 0;
+        double      elapsedSeconds      = 0.0;
+        double      pendingDeltaSeconds = 0.0;
         uint64_t    hostEpoch         = 0;
         uint64_t    revision          = 0;
         uint64_t    viewRevision      = 0;

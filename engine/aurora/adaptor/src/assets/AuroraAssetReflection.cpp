@@ -13,6 +13,7 @@
 #include <aurora/adaptor/assets/SkeletonAsset.h>
 #include <aurora/adaptor/assets/SkinAsset.h>
 #include <aurora/adaptor/components/AuroraComponentData.h>
+#include <aurora/pipeline/SceneRenderFeature.h>
 #include <core/shapes/Bounds.h>
 #include <framework/asset/AssetManager.h>
 #include <framework/serialization/PropertyCommon.h>
@@ -26,10 +27,12 @@
 namespace sky::aurora {
     namespace {
         template <class Data>
-        void RegisterPersistentComponent(const char *name, ComponentFactory::PersistentReferenceCollector collect = nullptr)
+        void RegisterPersistentComponent(const char                                 *name,
+                                         ComponentFactory::PersistentReferenceCollector collect  = nullptr,
+                                         ComponentFactory::PersistentDataValidator      validate = nullptr)
         {
-            const bool registered =
-                ComponentFactory::Get()->RegisterPersistentDataType(MakeComponentTypeId(name), TypeInfoObj<Data>::Get()->RtInfo(), collect);
+            const bool registered = ComponentFactory::Get()->RegisterPersistentDataType(
+                MakeComponentTypeId(name), TypeInfoObj<Data>::Get()->RtInfo(), collect, validate);
             SKY_ASSERT(registered);
         }
     } // namespace
@@ -113,6 +116,30 @@ namespace sky::aurora {
             .Member<&SceneTsaaSettings::SetDebug, &SceneTsaaSettings::GetDebug>("debug")
             .Member<&SceneTsaaSettings::SetStatistics, &SceneTsaaSettings::GetStatistics>("statistics");
 
+        context->Register<SceneBloomSettings>("SceneBloomSettings")
+            .Member<&SceneBloomSettings::SetEnabled, &SceneBloomSettings::GetEnabled>("enabled")
+            .Member<&SceneBloomSettings::SetThreshold, &SceneBloomSettings::GetThreshold>("threshold")
+            .Property(CommonPropertyKey::RANGE_MIN, Any(0.f))
+            .Property(CommonPropertyKey::RANGE_MAX, Any(64.f))
+            .Member<&SceneBloomSettings::SetSoftKnee, &SceneBloomSettings::GetSoftKnee>("softKnee")
+            .Property(CommonPropertyKey::RANGE_MIN, Any(0.f))
+            .Property(CommonPropertyKey::RANGE_MAX, Any(1.f))
+            .Member<&SceneBloomSettings::SetIntensity, &SceneBloomSettings::GetIntensity>("intensity")
+            .Property(CommonPropertyKey::RANGE_MIN, Any(0.f))
+            .Property(CommonPropertyKey::RANGE_MAX, Any(8.f))
+            .Member<&SceneBloomSettings::SetScatter, &SceneBloomSettings::GetScatter>("scatter")
+            .Property(CommonPropertyKey::RANGE_MIN, Any(0.05f))
+            .Property(CommonPropertyKey::RANGE_MAX, Any(0.95f))
+            .Member<&SceneBloomSettings::SetClamp, &SceneBloomSettings::GetClamp>("clamp")
+            .Property(CommonPropertyKey::RANGE_MIN, Any(0.f))
+            .Property(CommonPropertyKey::RANGE_MAX, Any(1024.f))
+            .Member<&SceneBloomSettings::SetAnamorphicRatio, &SceneBloomSettings::GetAnamorphicRatio>("anamorphicRatio")
+            .Property(CommonPropertyKey::RANGE_MIN, Any(0.f))
+            .Property(CommonPropertyKey::RANGE_MAX, Any(1.f))
+            .Member<&SceneBloomSettings::SetAnamorphicTint, &SceneBloomSettings::GetAnamorphicTint>("anamorphicTint")
+            .Property(CommonPropertyKey::RANGE_MIN, Any(0.f))
+            .Property(CommonPropertyKey::RANGE_MAX, Any(4.f));
+
         context->Register<SceneGiDebug>("SceneGiDebug")
             .EnumRange(SceneGiDebug::COMPOSITE, SceneGiDebug::END)
             .Enum(SceneGiDebug::COMPOSITE, "Composite")
@@ -184,6 +211,8 @@ namespace sky::aurora {
             .Member<&EnvironmentData::enabled>("enabled")
             .Member<&EnvironmentData::hdr>("hdr")
             .Member<&EnvironmentData::tsaa>("tsaa")
+            .Member<&EnvironmentData::bloom>("bloom")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(SceneBloomSettings{}))
             .Member<&EnvironmentData::gi>("gi")
             .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(SceneGiSettings{}));
         context->Register<SkeletalPoseMode>("SkeletalPoseMode")
@@ -242,7 +271,40 @@ namespace sky::aurora {
         RegisterPersistentComponent<LodGroupComponentData>("LodGroupComponent");
         RegisterPersistentComponent<PointLightData>("PointLightComponent");
         RegisterPersistentComponent<SpotLightData>("SpotLightComponent");
-        RegisterPersistentComponent<EnvironmentData>("EnvironmentComponent");
+        RegisterPersistentComponent<EnvironmentData>(
+            "EnvironmentComponent", nullptr, [](const void *value, std::string &error) {
+                if (!value) {
+                    error = "Environment persistent data is missing";
+                    return false;
+                }
+                const auto &data = *static_cast<const EnvironmentData *>(value);
+                if (!std::isfinite(data.intensity) || data.intensity < 0.f || data.intensity > 64.f) {
+                    error = "Environment intensity must be finite and between 0 and 64";
+                    return false;
+                }
+                const SceneViewSettings viewSettings{.hdr                          = data.hdr ? 1u : 0u,
+                                                     .exposure                     = data.exposure,
+                                                     .environmentIntensity         = data.enabled ? data.intensity : 0.f,
+                                                     .exposureMode                 = data.exposureMode,
+                                                     .lensTransmittance            = data.lensTransmittance,
+                                                     .toneMap                      = data.toneMap,
+                                                     .atmosphereMultipleScattering = data.atmosphereMultipleScattering ? 1u : 0u,
+                                                     .cloudMultipleScattering      = data.cloudMultipleScattering ? 1u : 0u,
+                                                     .groundAlbedo                 = data.groundAlbedo,
+                                                     .environmentEnabled           = data.enabled ? 1u : 0u,
+                                                     .gi                           = data.gi,
+                                                     .tsaa                         = data.tsaa,
+                                                     .bloom                        = data.bloom};
+                if (const auto issue = ValidateSceneExposure(viewSettings)) {
+                    error = issue->message;
+                    return false;
+                }
+                if (const auto issue = ValidateSceneGi(data.gi)) {
+                    error = issue->message;
+                    return false;
+                }
+                return true;
+            });
 
         RegisterPersistentComponent<StaticMeshComponentData>("StaticMeshComponent",
                                                              [](const void *value, std::vector<ComponentAssetReference> &out, std::string &error) {

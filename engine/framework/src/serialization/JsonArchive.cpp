@@ -703,8 +703,8 @@ namespace sky {
                         SetError("Failed to read reflected member storage");
                     } else {
                         LoadValueByInfo(any.Data(), member.info, depth + 1);
-                        if (error.empty()) {
-                            member.setterFn(ptr, any.Data());
+                        if (error.empty() && !member.setterFn(ptr, any.Data())) {
+                            SetError("Reflected setter rejected JSON value");
                         }
                     }
                 }

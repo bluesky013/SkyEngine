@@ -13,6 +13,7 @@
 
 #include <cstring>
 #include <limits>
+#include <string>
 
 #include <gtest/gtest.h>
 
@@ -227,6 +228,86 @@ TEST(MaterialAssetTest, SourceJsonCodec)
     ASSERT_EQ(data.properties.size(), 2u);
     EXPECT_EQ(std::get<float>(data.properties[0].value), 0.5f);
     EXPECT_TRUE(std::holds_alternative<Vector4>(data.properties[1].value));
+
+    const char *blendJson =
+        R"({"techniques":[{"tag":"transparent","program":{"vertex":{"relativePath":"custom/a.slang","entry":"VSMain"},"fragment":{"relativePath":"custom/a.slang","entry":"FSMain"}},"aliases":[],"renderState":{"depthStencil":{"depthTest":false,"depthWrite":false,"compareOp":7},"rasterState":{"cullMode":0,"frontFace":0,"polygonMode":1,"depthBiasConstantFactor":1.5,"depthBiasSlopeFactor":2.0,"depthBiasClamp":0.25},"blendStates":[{"blendEn":true,"writeMask":13,"srcColor":1,"dstColor":7,"srcAlpha":18,"dstAlpha":0,"colorBlendOp":0,"alphaBlendOp":1}]}}],"properties":[]})";
+    IMemoryArchive            blendMem(blendJson, std::strlen(blendJson));
+    JsonInputArchive          blendAr(blendMem);
+    aurora::MaterialAssetData blendData;
+    blendAr.LoadValueObject(blendData);
+    ASSERT_EQ(blendData.techniques.size(), 1u);
+    ASSERT_EQ(blendData.techniques[0].renderState.blendStates.size(), 1u);
+    const auto &bs = blendData.techniques[0].renderState.blendStates[0];
+    EXPECT_TRUE(bs.blendEn);
+    EXPECT_EQ(bs.writeMask, 13u);
+    EXPECT_EQ(bs.srcColor, aurora::BlendFactor::ONE);
+    EXPECT_EQ(bs.dstColor, aurora::BlendFactor::ONE_MINUS_SRC_ALPHA);
+    EXPECT_EQ(bs.srcAlpha, aurora::BlendFactor::ONE_MINUS_SRC1_ALPHA);
+    EXPECT_EQ(bs.dstAlpha, aurora::BlendFactor::ZERO);
+    EXPECT_EQ(bs.colorBlendOp, aurora::BlendOp::ADD);
+    EXPECT_EQ(bs.alphaBlendOp, aurora::BlendOp::SUBTRACT);
+
+    // JSON Save -> Load round-trip preserves BlendState, compareOp, frontFace, polygonMode, and depthBias fields.
+    OMemoryArchive savedBlend;
+    {
+        JsonOutputArchive outAr(savedBlend);
+        outAr.SaveValueObject(blendData);
+    }
+    IMemoryArchive            rtMem(savedBlend.Data(), savedBlend.Size());
+    JsonInputArchive          rtAr(rtMem);
+    aurora::MaterialAssetData rtData;
+    rtAr.LoadValueObject(rtData);
+    ASSERT_EQ(rtData.techniques.size(), 1u);
+    ASSERT_EQ(rtData.techniques[0].renderState.blendStates.size(), 1u);
+    const auto &rtRs = rtData.techniques[0].renderState;
+    EXPECT_EQ(rtRs.depthStencil.compareOp, aurora::CompareOp::ALWAYS);
+    EXPECT_EQ(rtRs.rasterState.frontFace, aurora::FrontFace::CW);
+    EXPECT_EQ(rtRs.rasterState.polygonMode, aurora::PolygonMode::LINE);
+    EXPECT_TRUE(rtRs.rasterState.depthBiasEnable);
+    EXPECT_FLOAT_EQ(rtRs.rasterState.depthBiasConstantFactor, 1.5f);
+    EXPECT_FLOAT_EQ(rtRs.rasterState.depthBiasSlopeFactor, 2.0f);
+    EXPECT_FLOAT_EQ(rtRs.rasterState.depthBiasClamp, 0.25f);
+    const auto &rtBs = rtRs.blendStates[0];
+    EXPECT_EQ(rtBs.blendEn, bs.blendEn);
+    EXPECT_EQ(rtBs.writeMask, bs.writeMask);
+    EXPECT_EQ(rtBs.srcColor, bs.srcColor);
+    EXPECT_EQ(rtBs.dstColor, bs.dstColor);
+    EXPECT_EQ(rtBs.srcAlpha, bs.srcAlpha);
+    EXPECT_EQ(rtBs.dstAlpha, bs.dstAlpha);
+    EXPECT_EQ(rtBs.colorBlendOp, bs.colorBlendOp);
+    EXPECT_EQ(rtBs.alphaBlendOp, bs.alphaBlendOp);
+
+    // Rule 10 boundary matrix: reject END / out-of-range / narrowing writeMask / unknown keys / wrong types / float overflow.
+    const std::vector<std::string> invalidRenderStates{
+        R"({"blendStates":[{"blendEn":true,"srcColor":)" + std::to_string(static_cast<uint32_t>(aurora::BlendFactor::END)) + R"(}]})",
+        R"({"blendStates":[{"blendEn":true,"dstAlpha":4294967295}]})",
+        R"({"blendStates":[{"blendEn":true,"colorBlendOp":)" + std::to_string(static_cast<uint32_t>(aurora::BlendOp::END)) + R"(}]})",
+        R"({"blendStates":[{"blendEn":true,"writeMask":16}]})",
+        R"({"blendStates":[{"blendEn":true,"writeMask":256}]})",
+        R"({"blendStates":[{"blendEnable":true}]})",
+        R"({"blendStates":[{},{},{},{},{},{},{},{},{}]})",
+        R"({"blendState":[{"blendEn":true}]})",
+        R"({"depthStencil":{"depthTest":"true"}})",
+        R"({"depthStencil":{"unknownDepthKey":true}})",
+        R"({"depthStencil":{"compareOp":)" + std::to_string(static_cast<uint32_t>(aurora::CompareOp::END)) + R"(}})",
+        R"({"rasterState":{"cullMode":4}})",
+        R"({"rasterState":{"frontFace":)" + std::to_string(static_cast<uint32_t>(aurora::FrontFace::END)) + R"(}})",
+        R"({"rasterState":{"polygonMode":)" + std::to_string(static_cast<uint32_t>(aurora::PolygonMode::END)) + R"(}})",
+        R"({"rasterState":{"unknownRasterKey":1}})",
+        R"({"rasterState":{"depthBiasConstantFactor":1e100}})",
+        R"({"alphaToCoverage":1})",
+        R"([])",
+    };
+    for (const auto &rs : invalidRenderStates) {
+        const std::string badJson =
+            R"({"techniques":[{"tag":"transparent","program":{"vertex":{"relativePath":"custom/a.slang","entry":"VSMain"},"fragment":{"relativePath":"custom/a.slang","entry":"FSMain"}},"aliases":[],"renderState":)" +
+            rs + R"(}],"properties":[]})";
+        IMemoryArchive            badMem(badJson.data(), badJson.size());
+        JsonInputArchive          badAr(badMem);
+        aurora::MaterialAssetData badData;
+        badAr.LoadValueObject(badData);
+        EXPECT_TRUE(badData.techniques.empty()) << "Expected rejection for renderState: " << rs;
+    }
 }
 
 TEST(MaterialAssetTest, MalformedTechniqueCannotSilentlyUseDefaults)

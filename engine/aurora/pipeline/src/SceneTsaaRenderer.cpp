@@ -318,6 +318,28 @@ namespace sky::aurora {
                                   global.UniformData(shared::GlobalBlockBindings::gGlobal,
                                                      shared::GlobalParams{{float(frame.timeSeconds), frame.deltaSeconds, 0, 0}})}))
             return *error;
+        const bool motionUsesPointSampler = std::ranges::any_of(draws, [](const ResolvedRasterDraw &d) {
+            const auto &resources = d.draw.shader->GetReflection().resources;
+            return std::ranges::any_of(resources, [](const auto &res) {
+                return res.set == shared::GlobalBlockBindings::gPointClampSampler.set &&
+                       res.binding == shared::GlobalBlockBindings::gPointClampSampler.binding;
+            });
+        });
+        if (motionUsesPointSampler) {
+            if (!pointClampSampler) {
+                Sampler::Descriptor desc;
+                desc.minFilter    = desc.magFilter = Filter::NEAREST;
+                desc.mipmapMode   = MipFilter::NEAREST;
+                desc.addressModeU = desc.addressModeV = desc.addressModeW = WrapMode::CLAMP_TO_EDGE;
+                const auto created                                        = context.CreateSampler(desc);
+                if (const auto *error = std::get_if<FrameError>(&created))
+                    return *error;
+                pointClampSampler = std::get<SamplerPtr>(created);
+            }
+            if (const auto bound = global.Sampler(shared::GlobalBlockBindings::gPointClampSampler, pointClampSampler);
+                std::holds_alternative<FrameError>(bound))
+                return bound;
+        }
         struct HoistedPassSets {
             const Shader        *shader = nullptr;
             FrameBindingGroupUse set0, set1;
@@ -405,7 +427,8 @@ namespace sky::aurora {
                                                                           GraphImageHandle        color,
                                                                           GraphImageHandle        depth,
                                                                           GraphImageHandle        reactive,
-                                                                          bool                    unknownResponse)
+                                                                          bool                    unknownResponse,
+                                                                          bool                    detachDisplayOutput)
     {
         const auto import = [&](const FramePersistentImage &image, bool requireInitialized) -> std::variant<FrameError, GraphImageHandle> {
             auto result = context.ImportPersistentImage(image);
@@ -510,7 +533,8 @@ namespace sky::aurora {
                 return *error;
         }
         GraphImageHandle displayed = std::get<GraphImageHandle>(output);
-        if (session.current->settings.debug != SceneTsaaDebug::COMPOSITE || session.current->settings.sharpen > 0) {
+        // Detach from the exported history buffer when downstream passes (e.g., post-TSAA transparent) write into color.
+        if (session.current->settings.debug != SceneTsaaDebug::COMPOSITE || session.current->settings.sharpen > 0 || detachDisplayOutput) {
             auto image = context.CreateImage(ImageDesc(session.current->storage->extent, session.current->storage->format));
             if (const auto *error = std::get_if<FrameError>(&image))
                 return *error;
@@ -569,11 +593,12 @@ namespace sky::aurora {
         published.clear();
         // Disabled histories can still be borrowed by submitted graphs; keep their budget until retirement.
         ReclaimUnusedStorage();
-        resolve    = {};
-        sharpen    = {};
-        debug      = {};
-        statistics = {};
-        info        = {};
+        resolve           = {};
+        sharpen           = {};
+        debug             = {};
+        statistics        = {};
+        pointClampSampler = {};
+        info              = {};
         activeContext.reset();
     }
     void SceneTsaaRenderer::OnSceneDestroyed(SceneId scene)

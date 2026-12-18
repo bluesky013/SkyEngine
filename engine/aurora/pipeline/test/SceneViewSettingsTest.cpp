@@ -1,10 +1,16 @@
+#include "BloomPass.h"
+#include "GlobalBlock.h"
 #include "SceneBatch.h"
 #include "SceneEnvironmentPass.h"
+#include "SceneGiPass.h"
+#include "SceneLightingPass.h"
 #include "SceneSkyProbePass.h"
+#include "SceneTransparentRenderer.h"
 #include "SelectionMaskPass.h"
 #include "SelectionOutlinePass.h"
 #include "ShaderArtifactTest.h"
 #include "ShaderSourcesFixture.h"
+#include "TransparentPass.h"
 #include <algorithm>
 #include <aurora/pipeline/SceneHighlight.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
@@ -17,6 +23,7 @@
 #include <gtest/gtest.h>
 #include <iterator>
 #include <limits>
+#include <set>
 #include <string_view>
 
 using namespace sky;
@@ -852,4 +859,222 @@ TEST(SceneViewSettingsTest, ViewMediumLightingOverridesProviderWithoutMutatingIt
             EXPECT_FLOAT_EQ(extension->provided->volume.groundAlbedo[channel], 0.f);
         }
     }
+}
+
+TEST(SceneViewSettingsTest, SceneBloomSettingsValidationAndWireEncoding)
+{
+    const Name        name("scene");
+    const auto        feature = CreateSceneRenderFeature(name);
+    SceneViewSettings first{.hdr = 1}, second{.hdr = 1};
+    first.bloom  = {.enabled         = true,
+                    .threshold       = 1.25f,
+                    .softKnee        = 0.6f,
+                    .intensity       = 0.75f,
+                    .scatter         = 0.72f,
+                    .clamp           = 24.f,
+                    .anamorphicRatio = 0.45f,
+                    .anamorphicTint  = {1.0f, 0.88f, 0.72f}};
+    second.bloom = first.bloom;
+
+    // Public struct bool padding must not alter deterministic wire bytes.
+    const size_t padding    = offsetof(SceneBloomSettings, enabled) + sizeof(bool);
+    const size_t nextField  = offsetof(SceneBloomSettings, threshold);
+    const auto   firstBytes = std::as_writable_bytes(std::span{&first.bloom, 1});
+    const auto   secBytes   = std::as_writable_bytes(std::span{&second.bloom, 1});
+    std::fill(firstBytes.begin() + padding, firstBytes.begin() + nextField, std::byte{0xA5});
+    std::fill(secBytes.begin() + padding, secBytes.begin() + nextField, std::byte{0x5A});
+    EXPECT_EQ(SceneViewInput(name, {0, 1}, first).bytes, SceneViewInput(name, {0, 1}, second).bytes);
+    EXPECT_FALSE(feature->Validate(SceneViewInput(name, {0, 1}, first)));
+
+    // Bloom requires HDR when enabled.
+    SceneViewSettings ldrBloom = first;
+    ldrBloom.hdr               = 0;
+    EXPECT_TRUE(feature->Validate(SceneViewInput(name, {0, 1}, ldrBloom)));
+
+    // Disabled bloom is allowed on LDR.
+    ldrBloom.bloom.enabled = false;
+    EXPECT_FALSE(feature->Validate(SceneViewInput(name, {0, 1}, ldrBloom)));
+
+    // Reject out-of-range and non-finite bloom fields.
+    SceneBloomSettings invalid;
+    EXPECT_FALSE(invalid.SetThreshold(-0.1f));
+    EXPECT_FALSE(invalid.SetThreshold(65.f));
+    EXPECT_FALSE(invalid.SetThreshold(std::numeric_limits<float>::quiet_NaN()));
+    EXPECT_FALSE(invalid.SetSoftKnee(-0.1f));
+    EXPECT_FALSE(invalid.SetSoftKnee(1.1f));
+    EXPECT_FALSE(invalid.SetIntensity(-0.1f));
+    EXPECT_FALSE(invalid.SetIntensity(9.f));
+    EXPECT_FALSE(invalid.SetScatter(0.01f));
+    EXPECT_FALSE(invalid.SetScatter(0.99f));
+    EXPECT_FALSE(invalid.SetClamp(-1.f));
+    EXPECT_FALSE(invalid.SetClamp(2048.f));
+    EXPECT_FALSE(invalid.SetAnamorphicRatio(-0.1f));
+    EXPECT_FALSE(invalid.SetAnamorphicRatio(1.1f));
+    EXPECT_FALSE(invalid.SetAnamorphicTint({-0.1f, 1.f, 1.f}));
+    EXPECT_FALSE(invalid.SetAnamorphicTint({1.f, 5.f, 1.f}));
+    EXPECT_FALSE(ValidateSceneBloom(invalid));
+
+    // Malformed wire bloomEnabled (> 1) must be rejected.
+    const auto encoded = SceneViewInput(name, {0, 1}, first);
+    // 10 bloom words immediately precede the 6 TSAA words + 3 environment resource indices.
+    constexpr size_t bloomOffsetWords = 10 + 6 + 3;
+    ASSERT_GE(encoded.bytes.size(), bloomOffsetWords * sizeof(uint32_t));
+    const size_t bloomOffset = encoded.bytes.size() - bloomOffsetWords * sizeof(uint32_t);
+    for (const uint32_t flag : {0u, 1u, 2u, 99u, UINT32_MAX}) {
+        auto mutated = encoded;
+        std::memcpy(mutated.bytes.data() + bloomOffset, &flag, sizeof(flag));
+        EXPECT_EQ(feature->Validate(mutated).has_value(), flag > 1);
+    }
+}
+
+TEST(SceneViewSettingsTest, SceneBloomPreparesShadersOnlyWhenEnabled)
+{
+    struct CompilerScope {
+        test::TestShaderCompiler compiler;
+        IShaderCompiler         *previous = ShaderCompilerFactory::Get().GetCompiler();
+        CompilerScope()
+        {
+            ShaderCompilerFactory::Get().Register(&compiler);
+        }
+        ~CompilerScope()
+        {
+            ShaderCompilerFactory::Get().Register(previous);
+        }
+    } compiler;
+
+    // With bloom disabled, Prepare compiles ToneMap first and never requests Bloom.slang.
+    {
+        SceneStageContext context;
+        SceneViewSettings settings{.hdr = 1};
+        const auto        feature = CreateSceneRenderFeature(Name("scene"), TestShaderSources());
+        context.frame->extensions = {SceneViewInput(Name("scene"), {0, 1}, settings)};
+        const auto result         = feature->Prepare(context);
+        ASSERT_TRUE(std::holds_alternative<FrameError>(result));
+        EXPECT_EQ(std::get<FrameError>(result).message, SceneStageContext::Unsupported().message);
+        ASSERT_EQ(context.shaderRequests.size(), 1u);
+        EXPECT_EQ(context.shaderRequests.front(), "aurora/pipeline/ToneMap.slang");
+    }
+
+    // With bloom enabled and intensity > 0, Prepare immediately requests Bloom.slang.
+    {
+        SceneStageContext context;
+        SceneViewSettings settings{.hdr = 1};
+        settings.bloom.enabled         = true;
+        settings.bloom.intensity       = 0.65f;
+        settings.bloom.anamorphicRatio = 0.5f;
+        const auto feature             = CreateSceneRenderFeature(Name("scene"), TestShaderSources());
+        context.frame->extensions      = {SceneViewInput(Name("scene"), {0, 1}, settings)};
+        const auto result              = feature->Prepare(context);
+        ASSERT_TRUE(std::holds_alternative<FrameError>(result));
+        EXPECT_EQ(std::get<FrameError>(result).message, SceneStageContext::Unsupported().message);
+        ASSERT_EQ(context.shaderRequests.size(), 1u);
+        EXPECT_EQ(context.shaderRequests.front(), "aurora/pipeline/Bloom.slang");
+    }
+}
+
+TEST(SceneViewSettingsTest, TransparentAndBloomPassBindingsDoNotCollideWithInvariantSets)
+{
+    std::set<std::pair<uint32_t, uint32_t>> occupied;
+    const ShaderReflection                 *invariantPasses[]{
+        &shared::GetGlobalBlockReflection(),
+        &shared::GetTransparentPassReflection(),
+        &shared::GetSceneLightingPassReflection(),
+        &shared::GetSceneEnvironmentPassReflection(),
+        &shared::GetSceneGiPassReflection(),
+    };
+    for (const auto *schema : invariantPasses) {
+        for (const auto &res : schema->resources) {
+            EXPECT_LT(res.binding, 32u) << res.name;
+            EXPECT_TRUE(occupied.emplace(res.set, res.binding).second)
+                << "Duplicate invariant binding (" << res.set << ", " << res.binding << ") for " << res.name;
+        }
+    }
+
+    // GlobalBlock owns Set 0 (including gPointClampSampler for D32 depth reads); TransparentPass stays strictly in Set 1.
+    const auto &globalResources = shared::GetGlobalBlockReflection().resources;
+    EXPECT_TRUE(std::ranges::all_of(globalResources, [](const auto &res) { return res.set == 0u; }));
+    EXPECT_TRUE(std::ranges::any_of(globalResources, [](const auto &res) { return res.name == "gPointClampSampler"; }));
+
+    const auto &transparentResources = shared::GetTransparentPassReflection().resources;
+    EXPECT_TRUE(std::ranges::all_of(transparentResources, [](const auto &res) { return res.set == 1u; }));
+    EXPECT_TRUE(std::ranges::any_of(transparentResources, [](const auto &res) { return res.name == "gSceneColor"; }));
+    EXPECT_TRUE(std::ranges::any_of(transparentResources, [](const auto &res) { return res.name == "gSceneDepth"; }));
+    EXPECT_TRUE(std::ranges::any_of(transparentResources, [](const auto &res) { return res.name == "gSceneColorSampler"; }));
+
+    // BloomPass exposes a single linear sampler; RGBA32F passes use sampler-free .Load() entry points.
+    const auto &bloomResources = shared::GetBloomPassReflection().resources;
+    EXPECT_TRUE(std::ranges::any_of(bloomResources, [](const auto &res) { return res.name == "gBloomSampler"; }));
+    EXPECT_EQ(std::ranges::count_if(bloomResources, [](const auto &res) { return res.type == ShaderResourceType::SAMPLER; }), 1);
+}
+
+TEST(SceneViewSettingsTest, TransparentRendererSortsSafelyWithNaNAndNormalizesVulkanInverseVp)
+{
+    const auto makeDraw = [](uint32_t id, float z) {
+        ResolvedRasterDraw d;
+        d.subMesh     = id;
+        d.world       = RenderIdentityMatrix();
+        d.world.v[14] = z;
+        return d;
+    };
+    std::vector<ResolvedRasterDraw> draws{
+        makeDraw(1u, -2.f),
+        makeDraw(2u, std::numeric_limits<float>::quiet_NaN()),
+        makeDraw(3u, -10.f),
+        makeDraw(4u, -5.f),
+    };
+    SceneTransparentRenderer::SortDrawsBackToFront(draws, {0.f, 0.f, 0.f});
+    ASSERT_EQ(draws.size(), 4u);
+    EXPECT_EQ(draws[0].subMesh, 3u);
+    EXPECT_EQ(draws[1].subMesh, 4u);
+    EXPECT_EQ(draws[2].subMesh, 1u);
+    EXPECT_EQ(draws[3].subMesh, 2u);
+
+    // Vulkan logicalToClip leaves Y unflipped (+1); Metal/DX12 flips Y (-1). Both must reconstruct identical top-of-screen world Y.
+    PreparedViewData view;
+    view.view.view       = RenderIdentityMatrix();
+    view.view.projection = RenderIdentityMatrix();
+    view.view.cameraPosition = {0.f, 0.f, 5.f};
+
+    FrameRenderTarget vkTarget;
+    vkTarget.output.extent = {1280u, 720u};
+    vkTarget.logicalToClip = RenderIdentityMatrix();
+
+    FrameRenderTarget mtlTarget = vkTarget;
+    mtlTarget.logicalToClip.v[5] = -1.f;
+
+    shared::TransparentPassParams vkParams{}, mtlParams{};
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(
+        SceneTransparentRenderer::BuildPassParams(vkTarget, view, API::VULKAN, true, vkParams)));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(
+        SceneTransparentRenderer::BuildPassParams(mtlTarget, view, API::METAL, true, mtlParams)));
+
+    // Top-center screen UV (0.5, 0.0) -> top-left UV NDC (0, +1, 0.5, 1) must map to the exact same world position
+    // and round-trip back through uvViewProjection identically on Vulkan and Metal.
+    const Vector4 topNdc{0.f, 1.f, 0.5f, 1.f};
+    const Vector4 vkWorld  = vkParams.invViewProjection * topNdc;
+    const Vector4 mtlWorld = mtlParams.invViewProjection * topNdc;
+    EXPECT_NEAR(vkWorld.x, mtlWorld.x, 1e-5f);
+    EXPECT_NEAR(vkWorld.y, mtlWorld.y, 1e-5f);
+    EXPECT_NEAR(vkWorld.z, mtlWorld.z, 1e-5f);
+    EXPECT_GT(vkWorld.y, 0.f);
+    EXPECT_FLOAT_EQ(vkParams.cameraPosition.w, 1.f);
+
+    const Vector4 vkReproj  = vkParams.uvViewProjection * vkWorld;
+    const Vector4 mtlReproj = mtlParams.uvViewProjection * mtlWorld;
+    EXPECT_NEAR(vkReproj.x / vkReproj.w, topNdc.x, 1e-5f);
+    EXPECT_NEAR(vkReproj.y / vkReproj.w, topNdc.y, 1e-5f);
+    EXPECT_NEAR(vkReproj.z / vkReproj.w, topNdc.z, 1e-5f);
+    EXPECT_NEAR(mtlReproj.x / mtlReproj.w, topNdc.x, 1e-5f);
+    EXPECT_NEAR(mtlReproj.y / mtlReproj.w, topNdc.y, 1e-5f);
+    EXPECT_NEAR(mtlReproj.z / mtlReproj.w, topNdc.z, 1e-5f);
+
+    // Reject singular camera matrices and zero-extent targets.
+    PreparedViewData singular = view;
+    singular.view.projection  = Matrix4{};
+    EXPECT_TRUE(std::holds_alternative<FrameError>(
+        SceneTransparentRenderer::BuildPassParams(mtlTarget, singular, API::METAL, false, mtlParams)));
+    FrameRenderTarget zeroTarget = mtlTarget;
+    zeroTarget.output.extent     = {0u, 720u};
+    EXPECT_TRUE(std::holds_alternative<FrameError>(
+        SceneTransparentRenderer::BuildPassParams(zeroTarget, view, API::METAL, false, mtlParams)));
 }

@@ -16,7 +16,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <variant>
 
@@ -123,50 +125,170 @@ namespace sky::aurora {
             }
         }
 
-        void LoadRenderStateJson(const rapidjson::Value &v, MaterialRenderState &out)
+        bool LoadRenderStateJson(const rapidjson::Value &v, MaterialRenderState &out)
         {
-            if (v.HasMember("depthStencil") && v["depthStencil"].IsObject()) {
+            MaterialRenderState candidate = out;
+            constexpr uint32_t  kValidCullMask =
+                static_cast<uint32_t>(CullModeFlagBits::FRONT) | static_cast<uint32_t>(CullModeFlagBits::BACK);
+            constexpr double kMaxFloat = static_cast<double>(std::numeric_limits<float>::max());
+
+            const auto isKnownRootKey = [](std::string_view key) {
+                return key == "depthStencil" || key == "rasterState" || key == "blendStates" || key == "alphaToCoverage";
+            };
+            const auto isKnownDepthKey = [](std::string_view key) {
+                return key == "depthTest" || key == "depthWrite" || key == "stencilTest" || key == "compareOp";
+            };
+            const auto isKnownRasterKey = [](std::string_view key) {
+                return key == "cullMode" || key == "frontFace" || key == "polygonMode" || key == "depthBiasConstantFactor" ||
+                       key == "depthBiasSlopeFactor" || key == "depthBiasClamp";
+            };
+            const auto readFiniteFloat = [](const rapidjson::Value &obj, const char *key, float &dst, bool &present) -> bool {
+                if (!obj.HasMember(key))
+                    return true;
+                if (!obj[key].IsNumber())
+                    return false;
+                const double raw = obj[key].GetDouble();
+                if (!std::isfinite(raw) || std::abs(raw) > kMaxFloat)
+                    return false;
+                dst     = static_cast<float>(raw);
+                present = true;
+                return true;
+            };
+
+            for (auto it = v.MemberBegin(); it != v.MemberEnd(); ++it) {
+                if (!isKnownRootKey(std::string_view(it->name.GetString(), it->name.GetStringLength())))
+                    return false;
+            }
+            if (v.HasMember("depthStencil")) {
+                if (!v["depthStencil"].IsObject())
+                    return false;
                 const rapidjson::Value &ds = v["depthStencil"];
-                if (ds.HasMember("depthTest") && ds["depthTest"].IsBool()) {
-                    out.depthStencil.depthTest = ds["depthTest"].GetBool();
+                for (auto it = ds.MemberBegin(); it != ds.MemberEnd(); ++it) {
+                    if (!isKnownDepthKey(std::string_view(it->name.GetString(), it->name.GetStringLength())))
+                        return false;
                 }
-                if (ds.HasMember("depthWrite") && ds["depthWrite"].IsBool()) {
-                    out.depthStencil.depthWrite = ds["depthWrite"].GetBool();
+                if (ds.HasMember("depthTest")) {
+                    if (!ds["depthTest"].IsBool())
+                        return false;
+                    candidate.depthStencil.depthTest = ds["depthTest"].GetBool();
                 }
-                if (ds.HasMember("stencilTest") && ds["stencilTest"].IsBool()) {
-                    out.depthStencil.stencilTest = ds["stencilTest"].GetBool();
+                if (ds.HasMember("depthWrite")) {
+                    if (!ds["depthWrite"].IsBool())
+                        return false;
+                    candidate.depthStencil.depthWrite = ds["depthWrite"].GetBool();
                 }
-                if (ds.HasMember("compareOp") && ds["compareOp"].IsUint()) {
-                    out.depthStencil.compareOp = static_cast<CompareOp>(ds["compareOp"].GetUint());
+                if (ds.HasMember("stencilTest")) {
+                    if (!ds["stencilTest"].IsBool())
+                        return false;
+                    candidate.depthStencil.stencilTest = ds["stencilTest"].GetBool();
+                }
+                if (ds.HasMember("compareOp")) {
+                    if (!ds["compareOp"].IsUint() || ds["compareOp"].GetUint() >= static_cast<uint32_t>(CompareOp::END))
+                        return false;
+                    candidate.depthStencil.compareOp = static_cast<CompareOp>(ds["compareOp"].GetUint());
                 }
             }
-            if (v.HasMember("rasterState") && v["rasterState"].IsObject()) {
+            if (v.HasMember("rasterState")) {
+                if (!v["rasterState"].IsObject())
+                    return false;
                 const rapidjson::Value &rs = v["rasterState"];
-                if (rs.HasMember("cullMode") && rs["cullMode"].IsUint()) {
-                    out.rasterState.cullMode = CullingModeFlags(static_cast<CullModeFlagBits>(rs["cullMode"].GetUint()));
+                for (auto it = rs.MemberBegin(); it != rs.MemberEnd(); ++it) {
+                    if (!isKnownRasterKey(std::string_view(it->name.GetString(), it->name.GetStringLength())))
+                        return false;
                 }
-                if (rs.HasMember("frontFace") && rs["frontFace"].IsUint()) {
-                    out.rasterState.frontFace = static_cast<FrontFace>(rs["frontFace"].GetUint());
+                if (rs.HasMember("cullMode")) {
+                    if (!rs["cullMode"].IsUint() || (rs["cullMode"].GetUint() & ~kValidCullMask) != 0u)
+                        return false;
+                    candidate.rasterState.cullMode = CullingModeFlags(static_cast<CullModeFlagBits>(rs["cullMode"].GetUint()));
                 }
-                if (rs.HasMember("polygonMode") && rs["polygonMode"].IsUint()) {
-                    out.rasterState.polygonMode = static_cast<PolygonMode>(rs["polygonMode"].GetUint());
+                if (rs.HasMember("frontFace")) {
+                    if (!rs["frontFace"].IsUint() || rs["frontFace"].GetUint() >= static_cast<uint32_t>(FrontFace::END))
+                        return false;
+                    candidate.rasterState.frontFace = static_cast<FrontFace>(rs["frontFace"].GetUint());
                 }
-                if (rs.HasMember("depthBiasConstantFactor") && rs["depthBiasConstantFactor"].IsNumber()) {
-                    out.rasterState.depthBiasConstantFactor = static_cast<float>(rs["depthBiasConstantFactor"].GetDouble());
-                    out.rasterState.depthBiasEnable         = true;
+                if (rs.HasMember("polygonMode")) {
+                    if (!rs["polygonMode"].IsUint() || rs["polygonMode"].GetUint() >= static_cast<uint32_t>(PolygonMode::END))
+                        return false;
+                    candidate.rasterState.polygonMode = static_cast<PolygonMode>(rs["polygonMode"].GetUint());
                 }
-                if (rs.HasMember("depthBiasSlopeFactor") && rs["depthBiasSlopeFactor"].IsNumber()) {
-                    out.rasterState.depthBiasSlopeFactor = static_cast<float>(rs["depthBiasSlopeFactor"].GetDouble());
-                    out.rasterState.depthBiasEnable      = true;
+                bool anyBias = false;
+                if (!readFiniteFloat(rs, "depthBiasConstantFactor", candidate.rasterState.depthBiasConstantFactor, anyBias) ||
+                    !readFiniteFloat(rs, "depthBiasSlopeFactor", candidate.rasterState.depthBiasSlopeFactor, anyBias) ||
+                    !readFiniteFloat(rs, "depthBiasClamp", candidate.rasterState.depthBiasClamp, anyBias)) {
+                    return false;
                 }
-                if (rs.HasMember("depthBiasClamp") && rs["depthBiasClamp"].IsNumber()) {
-                    out.rasterState.depthBiasClamp  = static_cast<float>(rs["depthBiasClamp"].GetDouble());
-                    out.rasterState.depthBiasEnable = true;
+                if (anyBias) {
+                    candidate.rasterState.depthBiasEnable = true;
                 }
             }
-            if (v.HasMember("alphaToCoverage") && v["alphaToCoverage"].IsBool()) {
-                out.alphaToCoverage = v["alphaToCoverage"].GetBool();
+            if (v.HasMember("blendStates")) {
+                if (!v["blendStates"].IsArray() || v["blendStates"].Size() > MAX_COLOR_ATTACHMENTS) {
+                    return false;
+                }
+                const rapidjson::Value &arr = v["blendStates"];
+                std::vector<BlendState> parsed;
+                parsed.reserve(arr.Size());
+                const auto isKnownBlendKey = [](std::string_view key) {
+                    return key == "blendEn" || key == "writeMask" || key == "srcColor" || key == "dstColor" || key == "srcAlpha" ||
+                           key == "dstAlpha" || key == "colorBlendOp" || key == "alphaBlendOp";
+                };
+                const auto readFactor = [](const rapidjson::Value &obj, const char *key, BlendFactor &dst) -> bool {
+                    if (!obj.HasMember(key))
+                        return true;
+                    if (!obj[key].IsUint())
+                        return false;
+                    const uint32_t raw = obj[key].GetUint();
+                    if (raw >= static_cast<uint32_t>(BlendFactor::END))
+                        return false;
+                    dst = static_cast<BlendFactor>(raw);
+                    return true;
+                };
+                const auto readOp = [](const rapidjson::Value &obj, const char *key, BlendOp &dst) -> bool {
+                    if (!obj.HasMember(key))
+                        return true;
+                    if (!obj[key].IsUint())
+                        return false;
+                    const uint32_t raw = obj[key].GetUint();
+                    if (raw >= static_cast<uint32_t>(BlendOp::END))
+                        return false;
+                    dst = static_cast<BlendOp>(raw);
+                    return true;
+                };
+                for (rapidjson::SizeType i = 0; i < arr.Size(); ++i) {
+                    if (!arr[i].IsObject())
+                        return false;
+                    const rapidjson::Value &b = arr[i];
+                    for (auto it = b.MemberBegin(); it != b.MemberEnd(); ++it) {
+                        if (!isKnownBlendKey(std::string_view(it->name.GetString(), it->name.GetStringLength())))
+                            return false;
+                    }
+                    BlendState state;
+                    if (b.HasMember("blendEn")) {
+                        if (!b["blendEn"].IsBool())
+                            return false;
+                        state.blendEn = b["blendEn"].GetBool();
+                    }
+                    if (b.HasMember("writeMask")) {
+                        if (!b["writeMask"].IsUint() || b["writeMask"].GetUint() > 0xFu)
+                            return false;
+                        state.writeMask = static_cast<uint8_t>(b["writeMask"].GetUint());
+                    }
+                    if (!readFactor(b, "srcColor", state.srcColor) || !readFactor(b, "dstColor", state.dstColor) ||
+                        !readFactor(b, "srcAlpha", state.srcAlpha) || !readFactor(b, "dstAlpha", state.dstAlpha) ||
+                        !readOp(b, "colorBlendOp", state.colorBlendOp) || !readOp(b, "alphaBlendOp", state.alphaBlendOp)) {
+                        return false;
+                    }
+                    parsed.push_back(state);
+                }
+                candidate.blendStates = std::move(parsed);
             }
+            if (v.HasMember("alphaToCoverage")) {
+                if (!v["alphaToCoverage"].IsBool())
+                    return false;
+                candidate.alphaToCoverage = v["alphaToCoverage"].GetBool();
+            }
+            out = std::move(candidate);
+            return true;
         }
 
         bool LoadProgramJson(const rapidjson::Value &program, ShaderTechnique &out)
@@ -235,8 +357,10 @@ namespace sky::aurora {
             if (!LoadProgramJson(v["program"], out.program)) {
                 return false;
             }
-            if (v.HasMember("renderState") && v["renderState"].IsObject()) {
-                LoadRenderStateJson(v["renderState"], out.renderState);
+            if (v.HasMember("renderState")) {
+                if (!v["renderState"].IsObject() || !LoadRenderStateJson(v["renderState"], out.renderState)) {
+                    return false;
+                }
             }
             return !v.HasMember("uniforms") && (!v.HasMember("aliases") || LoadAliasesJson(v["aliases"], out.aliases));
         }
@@ -331,6 +455,10 @@ namespace sky::aurora {
             ar.SaveValue(rs.depthStencil.depthTest);
             ar.Key("depthWrite");
             ar.SaveValue(rs.depthStencil.depthWrite);
+            if (rs.depthStencil.compareOp != CompareOp::LESS_OR_EQUAL) {
+                ar.Key("compareOp");
+                ar.SaveValue(static_cast<uint32_t>(rs.depthStencil.compareOp));
+            }
             if (rs.depthStencil.stencilTest) {
                 ar.Key("stencilTest");
                 ar.SaveValue(true);
@@ -342,7 +470,48 @@ namespace sky::aurora {
                 ar.Key("cullMode");
                 ar.SaveValue(static_cast<uint32_t>(rs.rasterState.cullMode.value));
             }
+            if (rs.rasterState.frontFace != FrontFace::CCW) {
+                ar.Key("frontFace");
+                ar.SaveValue(static_cast<uint32_t>(rs.rasterState.frontFace));
+            }
+            if (rs.rasterState.polygonMode != PolygonMode::FILL) {
+                ar.Key("polygonMode");
+                ar.SaveValue(static_cast<uint32_t>(rs.rasterState.polygonMode));
+            }
+            if (rs.rasterState.depthBiasEnable) {
+                ar.Key("depthBiasConstantFactor");
+                ar.SaveValue(rs.rasterState.depthBiasConstantFactor);
+                ar.Key("depthBiasSlopeFactor");
+                ar.SaveValue(rs.rasterState.depthBiasSlopeFactor);
+                ar.Key("depthBiasClamp");
+                ar.SaveValue(rs.rasterState.depthBiasClamp);
+            }
             ar.EndObject();
+            if (!rs.blendStates.empty()) {
+                ar.Key("blendStates");
+                ar.StartArray();
+                for (const auto &b : rs.blendStates) {
+                    ar.StartObject();
+                    ar.Key("blendEn");
+                    ar.SaveValue(b.blendEn);
+                    ar.Key("writeMask");
+                    ar.SaveValue(static_cast<uint32_t>(b.writeMask));
+                    ar.Key("srcColor");
+                    ar.SaveValue(static_cast<uint32_t>(b.srcColor));
+                    ar.Key("dstColor");
+                    ar.SaveValue(static_cast<uint32_t>(b.dstColor));
+                    ar.Key("srcAlpha");
+                    ar.SaveValue(static_cast<uint32_t>(b.srcAlpha));
+                    ar.Key("dstAlpha");
+                    ar.SaveValue(static_cast<uint32_t>(b.dstAlpha));
+                    ar.Key("colorBlendOp");
+                    ar.SaveValue(static_cast<uint32_t>(b.colorBlendOp));
+                    ar.Key("alphaBlendOp");
+                    ar.SaveValue(static_cast<uint32_t>(b.alphaBlendOp));
+                    ar.EndObject();
+                }
+                ar.EndArray();
+            }
             if (rs.alphaToCoverage) {
                 ar.Key("alphaToCoverage");
                 ar.SaveValue(true);
@@ -574,14 +743,6 @@ namespace sky {
             return OneOf(value, KEEP, ZERO, REPLACE, INCREMENT_AND_CLAMP, DECREMENT_AND_CLAMP, INVERT, INCREMENT_AND_WRAP, DECREMENT_AND_WRAP);
         }
 
-        bool ValidBlend(aurora::BlendFactor value)
-        {
-            using enum aurora::BlendFactor;
-            return OneOf(value, ZERO, ONE, SRC_COLOR, ONE_MINUS_SRC_COLOR, DST_COLOR, ONE_MINUS_DST_COLOR, SRC_ALPHA, ONE_MINUS_SRC_ALPHA, DST_ALPHA,
-                         ONE_MINUS_DST_ALPHA, CONSTANT_COLOR, ONE_MINUS_CONSTANT_COLOR, CONSTANT_ALPHA, ONE_MINUS_CONSTANT_ALPHA, SRC_ALPHA_SATURATE,
-                         SRC1_COLOR, ONE_MINUS_SRC1_COLOR, SRC1_ALPHA, ONE_MINUS_SRC1_ALPHA);
-        }
-
         bool ValidRenderState(const aurora::MaterialRenderState &value)
         {
             using namespace aurora;
@@ -603,9 +764,12 @@ namespace sky {
                 }
             }
             for (const auto &blend : value.blendStates) {
-                if ((blend.writeMask & ~0xFU) || !ValidBlend(blend.srcColor) || !ValidBlend(blend.dstColor) || !ValidBlend(blend.srcAlpha) ||
-                    !ValidBlend(blend.dstAlpha) || !OneOf(blend.colorBlendOp, BlendOp::ADD, BlendOp::SUBTRACT) ||
-                    !OneOf(blend.alphaBlendOp, BlendOp::ADD, BlendOp::SUBTRACT)) {
+                if ((blend.writeMask & ~0xFU) != 0u || static_cast<uint32_t>(blend.srcColor) >= static_cast<uint32_t>(BlendFactor::END) ||
+                    static_cast<uint32_t>(blend.dstColor) >= static_cast<uint32_t>(BlendFactor::END) ||
+                    static_cast<uint32_t>(blend.srcAlpha) >= static_cast<uint32_t>(BlendFactor::END) ||
+                    static_cast<uint32_t>(blend.dstAlpha) >= static_cast<uint32_t>(BlendFactor::END) ||
+                    static_cast<uint32_t>(blend.colorBlendOp) >= static_cast<uint32_t>(BlendOp::END) ||
+                    static_cast<uint32_t>(blend.alphaBlendOp) >= static_cast<uint32_t>(BlendOp::END)) {
                     return false;
                 }
             }

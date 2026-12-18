@@ -5,6 +5,7 @@
 #pragma once
 
 #include <array>
+#include <aurora/pipeline/SceneBloom.h>
 #include <aurora/pipeline/SceneGi.h>
 #include <aurora/pipeline/SceneTsaa.h>
 #include <aurora/renderer/IRenderFeature.h>
@@ -53,6 +54,7 @@ namespace sky::aurora {
         uint32_t           environmentEnabled = 1;
         SceneGiSettings    gi;
         SceneTsaaSettings  tsaa;
+        SceneBloomSettings bloom;
     };
     std::optional<RendererError> ValidateSceneExposure(const SceneViewSettings &settings);
     float                        SceneExposureLog2(const SceneViewSettings &settings);
