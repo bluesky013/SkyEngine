@@ -303,6 +303,12 @@ namespace sky::net {
         if (!ResolveAddress(desc.address, address)) {
             return false;
         }
+#if defined(__APPLE__)
+        // macOS dual-stack ENet sockets reject handshakes on specific IPv4 binds; bind ANY and report desc.address.
+        if (desc.address.family != NetworkAddress::Family::IPv6) {
+            address.host = ENET_HOST_ANY;
+        }
+#endif
 
         const size_t peerCount = desc.maxConnections > 0u ? desc.maxConnections : DEFAULT_MAX_CONNECTIONS;
         ENetHost    *created   = enet_host_create(&address, peerCount, CHANNEL_COUNT, 0, 0);
