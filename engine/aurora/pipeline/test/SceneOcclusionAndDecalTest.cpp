@@ -98,7 +98,12 @@ TEST(SceneOcclusionCullerTest, ComputeAndTransparentShadersCompileAcrossTargets)
     const auto files = TestShaderSources();
     ASSERT_TRUE(files);
     ShaderCompilerSlang compiler;
-    for (const ShaderTarget target : {ShaderTarget::SPIRV, ShaderTarget::DXIL, ShaderTarget::MSL}) {
+#if defined(_WIN32)
+    constexpr ShaderTarget kTargets[] = {ShaderTarget::SPIRV, ShaderTarget::DXIL, ShaderTarget::MSL};
+#else
+    constexpr ShaderTarget kTargets[] = {ShaderTarget::SPIRV, ShaderTarget::MSL};
+#endif
+    for (const ShaderTarget target : kTargets) {
         SCOPED_TRACE(static_cast<int>(target));
         for (const char *computePath : {"aurora/pipeline/HiZDownsample.slang", "aurora/pipeline/GpuCull.slang"}) {
             SCOPED_TRACE(computePath);

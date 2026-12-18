@@ -150,7 +150,12 @@ TEST(ScenePostProcessTest, PhotorealismMaterialAndPostProcessShadersCompileAcros
         {"aurora/pipeline/Ssr.slang", "FSSsr", ShaderStageFlagBit::FS},
     };
 
-    for (const ShaderTarget target : {ShaderTarget::SPIRV, ShaderTarget::DXIL, ShaderTarget::MSL}) {
+#if defined(_WIN32)
+    constexpr ShaderTarget kTargets[] = {ShaderTarget::SPIRV, ShaderTarget::DXIL, ShaderTarget::MSL};
+#else
+    constexpr ShaderTarget kTargets[] = {ShaderTarget::SPIRV, ShaderTarget::MSL};
+#endif
+    for (const ShaderTarget target : kTargets) {
         SCOPED_TRACE(static_cast<int>(target));
         for (const auto &check : checks) {
             SCOPED_TRACE(check.path);
