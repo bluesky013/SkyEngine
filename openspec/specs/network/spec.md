@@ -133,13 +133,11 @@ The network host SHALL advance through an explicit update entry point that does 
 - **THEN** the host SHALL process inbound and outbound traffic without error
 
 ### Requirement: Host composes one backend per role
-
-The host SHALL support concurrent backends addressed by `NetworkRole` (`Client`, `Server`, `Cluster`, `Control`), allowing more than one backend to be active at a time with role-specific transports registered through `NetworkBackendRegistry`.
+The host SHALL support concurrent `ITransport` instances addressed by `NetworkRole` (`Client`, `Server`, `Cluster`, `Control`), created per session through `TransportRegistry` factories rather than process-global backend singletons.
 
 #### Scenario: Server hosts two roles concurrently
-
-- **WHEN** a host is configured with a backend for `Server` and a backend for `Cluster`
-- **THEN** both backends SHALL be active simultaneously and addressable by their role
+- **WHEN** a host is configured with a transport for `Server` and a transport for `Cluster`
+- **THEN** both transports SHALL be active simultaneously and addressable by their role
 
 ### Requirement: Backends implement a single pump primitive
 
@@ -336,42 +334,6 @@ The host SHALL report per-backend and per-lane statistics including active conne
 - **WHEN** the host is serving connections
 - **THEN** it SHALL expose current connection counts and network statistics that can be read without stopping the host
 
-### Requirement: Peers exchange input frames and simulate deterministically
-
-Peers SHALL exchange input frames for each tick on a reliable-ordered channel and SHALL advance a fixed simulation tick without transmitting steady-state entity state.
-
-#### Scenario: Same inputs produce the same tick
-
-- **WHEN** all peers have received the input frame for a tick
-- **THEN** each peer SHALL advance the simulation for that tick using only those inputs
-
-### Requirement: Input frames are ordered and complete
-
-The lockstep channel SHALL guarantee that every peer applies the same set of inputs for a given tick in the same order.
-
-#### Scenario: No peer advances early
-
-- **WHEN** a peer has not received the input frame for a tick
-- **THEN** it SHALL wait rather than advance the simulation for that tick
-
-### Requirement: Input delay is configurable
-
-The system SHALL support a configurable input delay so inputs are available before their tick, and SHALL allow latency-sensitive genres to enable input prediction with rollback instead.
-
-#### Scenario: Delay applied before tick
-
-- **WHEN** an input is produced locally for a future tick within the input delay
-- **THEN** it SHALL be scheduled and available before that tick is simulated
-
-### Requirement: A reconnecting peer resynchronizes
-
-A peer that rejoins after missing input frames SHALL obtain authoritative state and resynchronize before participating in lockstep again.
-
-#### Scenario: Missed inputs recovered
-
-- **WHEN** a peer reconnects after missing inputs
-- **THEN** it SHALL resynchronize from authoritative state rather than replaying gaps
-
 ### Requirement: Server is authoritative and clients hold read-only replicas
 
 The server SHALL own the authoritative value of every replicated entity, and clients SHALL apply received state without sending authoritative changes back.
@@ -382,18 +344,15 @@ The server SHALL own the authoritative value of every replicated entity, and cli
 - **THEN** clients SHALL receive and apply the new value, and SHALL NOT be the source of authority for that field
 
 ### Requirement: Snapshots are delta-compressed against a per-connection baseline
+`SnapshotCodec` and `ReplicationHost` SHALL gather and encode changed records once per tick into a shared `TickSnapshotFrame` backed by immutable shared byte blobs (`NetByteBlob`) keyed by full 64-bit `(ReplicatedEntityId, ReplicationTypeId)`, automatically fall back from `UnreliableSequenced` to `ReliableOrdered` when `!caps.unreliable`, check `Send()` results before advancing baseline state, reset client `lastApplied` and `ackBitfield` on disconnect/reconnect, validate server ack bounds against `lastSent`, roll back baseline state on pending-window eviction, apply snapshots atomically in two phases, cap deferred snapshot retries, and send `Despawn` while clearing per-connection caches on AoI exit.
 
-`SnapshotCodec` and `ReplicationHost` SHALL gather and encode changed records once per tick into a shared `TickSnapshotFrame` backed by immutable shared byte blobs (`NetByteBlob`) keyed by full 64-bit `(ReplicatedEntityId, ReplicationTypeId)`, allowing per-connection baselines and pending snapshot windows to share encoded payloads without per-connection deep copies. `ReplicationHost` SHALL support optional `sky::ThreadPool` parallel Stage 2 building across connections while preserving deterministic outbound delivery order. `SnapshotCodec` SHALL support optional LZ4 block compression guarded by flag validation and uncompressed-size bounds. Dormant ticks with no changed records SHALL emit no snapshot and SHALL NOT advance `lastSent`.
+#### Scenario: Reliable-only transport replicates actors end-to-end
+- **WHEN** a server uses a transport with `caps.unreliable == false` (such as WebSocket or TCP)
+- **THEN** `ReplicationHost` SHALL transmit state snapshots over `ReliableOrdered` and clients SHALL converge to authoritative state
 
-#### Scenario: Parallel Stage 2 matches single-threaded output and shares encoded blobs
-
-- **WHEN** `ReplicationHost` runs Stage 2 across multiple connections with an attached `sky::ThreadPool`
-- **THEN** all connections SHALL receive deterministic state identical to single-threaded execution while sharing immutable encoded blobs across baselines and pending windows
-
-#### Scenario: Optional LZ4 snapshot compression reduces wire bytes and rejects malformed streams
-
-- **WHEN** `ReplicationConfig::enableCompression` is enabled for repetitive snapshot bodies
-- **THEN** `SnapshotCodec` SHALL compress bodies transparently, restore identical replica state on `ApplyState`, and reject unknown flag bits, oversized uncompressed-size claims, or truncated streams
+#### Scenario: Client reconnect converges immediately
+- **WHEN** a client disconnects after applying sequence `N` and reconnects to a fresh server session starting at sequence `1`
+- **THEN** `lastApplied` and `ackBitfield` SHALL reset on disconnect so subsequent deltas apply without blackouts
 
 ### Requirement: Application-level acknowledgement is distinct from transport reliability
 
@@ -454,15 +413,6 @@ Replication SHALL read simulation state through an engine-side replication-sourc
 - **WHEN** the algorithm target is built
 - **THEN** it SHALL NOT link `Framework`, so a pure-ECS adapter can be used without it
 
-### Requirement: Source is adaptable by both the component model and the ECS
-
-The source seam SHALL be implementable by both the `Actor`/`ComponentBase` model (adapter target `NetworkWorld`, links `Framework`) and the data-oriented ECS (adapter target `NetworkEcs`, links `Core`), without changing the replication algorithm.
-
-#### Scenario: Two adapters, one algorithm
-
-- **WHEN** a replication source is provided by the component model and, separately, by the ECS
-- **THEN** the same replication algorithm SHALL operate over both without source-specific branching
-
 ### Requirement: Iteration is batched and dense
 
 The source SHALL expose replicated entities/components in batches by type, iterated densely, so encoding does not perform per-entity virtual dispatch.
@@ -507,33 +457,6 @@ The system SHALL be able to capture the deterministic simulation state at a tick
 
 - **WHEN** state is captured at a tick and later restored
 - **THEN** the simulation SHALL continue identically to the original as if it had never advanced past that tick
-
-### Requirement: Rollback resimulates corrected frames
-
-On receiving a corrected or predicted input for a past tick, the system SHALL roll back to that tick, apply the input, and resimulate the frames up to the present.
-
-#### Scenario: Late input corrects the past
-
-- **WHEN** a peer learns that a predicted remote input was wrong for a past tick
-- **THEN** it SHALL roll back to that tick, apply the correct input, and resimulate to the present
-
-### Requirement: Rollback depth is bounded
-
-Rollback SHALL be limited to a configured maximum number of frames, and SHALL NOT grow unbounded.
-
-#### Scenario: Excessive lag clamps rollback
-
-- **WHEN** a correction would require rolling back further than the configured limit
-- **THEN** the system SHALL resynchronize from authoritative state instead of rolling back
-
-### Requirement: Rollback is used only in deterministic mode
-
-Rollback SHALL only be available when the simulation is running in the deterministic mode; it SHALL NOT be used over the state-replication path.
-
-#### Scenario: Rollback unavailable without determinism
-
-- **WHEN** the simulation is not in deterministic mode
-- **THEN** rollback SHALL be rejected
 
 ### Requirement: Session identity is separate from the physical connection
 
@@ -608,11 +531,9 @@ When the host falls behind, the accumulator SHALL bound catch-up work per frame 
 - **THEN** it SHALL process at most a configured maximum per frame and drop the excess backlog
 
 ### Requirement: Transport seam is expressed as connections and channels
-
-The backend contract SHALL expose connection and listener objects with channel-based sending. It SHALL NOT expose raw sockets or datagrams to consumers. Payloads SHALL be opaque byte spans, and the transport layer SHALL NOT depend on any serialization format.
+The `ITransport` contract SHALL operate exclusively through value-semantic `ConnectionId` handles with channel-based sending. It SHALL NOT expose raw sockets, datagrams, `INetConnection*`, or `INetListener*` pointers across DLL boundaries. Payloads SHALL be opaque byte spans, and the transport layer SHALL NOT depend on any serialization format.
 
 #### Scenario: Consumer sends bytes without serialization knowledge
-
 - **WHEN** a consumer sends a payload on a channel
 - **THEN** the transport SHALL treat the payload as opaque bytes and SHALL NOT interpret or serialize it
 
@@ -644,13 +565,11 @@ The seam SHALL define delivery modes `ReliableOrdered`, `ReliableUnordered`, `Un
 - **THEN** the host SHALL report an error and SHALL NOT send the message under a different mode
 
 ### Requirement: Backend registration is by role
+Transports SHALL register named factories (`"loopback"`, `"udp"`, `"enet"`, `"tcp"`, `"ws"`) in `TransportRegistry`, and consumers SHALL instantiate per-session transports through `TransportRegistry::Create()` without referencing concrete plugin types.
 
-Backends SHALL be registered and resolved by `NetworkRole`, and no consumer SHALL reference a concrete backend type.
-
-#### Scenario: Backend resolved through the registry
-
-- **WHEN** a host resolves its `Client` role backend
-- **THEN** it SHALL do so through the registry without naming a concrete backend class
+#### Scenario: Transport resolved through the factory registry
+- **WHEN** a session requests a transport by name or capability via `TransportRegistry`
+- **THEN** it SHALL receive an owned `TransportPtr` without naming a concrete transport class
 
 ### Requirement: Backends pass a conformance suite
 
@@ -762,58 +681,32 @@ Every wire-decoded protocol enum SHALL declare an exclusive `Count` sentinel wit
 - **WHEN** `requireEncryption == true` with an unencrypted backend, `Start()` SHALL return false; and when one peer exceeds its queue quota or rate limit, only that peer SHALL be disconnected with `DisconnectReason::Backpressure`
 
 ### Requirement: Client-side prediction, authoritative reconciliation, and server lag compensation
+`PredictionHost` (in `engine/network/core`) SHALL sequence and redundantly bundle local player inputs, enforce a rolling token-bucket rate budget and bounded wrap-safe sequence lookahead on the server, apply immediate local prediction only for locally controlled entities while remotely replicated entities interpolate via `AdaptiveInterpolationBuffer`, reconcile mispredictions with display-only `VisualErrorSmoother` blending, and evaluate rewound raycast and sphere-overlap queries (`LagCompensationSystem`) over a strictly monotonic finite-timestamp `RewindHistoryBuffer`.
 
-`NetworkPrediction` SHALL sequence and redundantly bundle local player inputs (`PredictionHost`), apply immediate local prediction only for locally controlled entities while remotely replicated entities remain interpolated (`AdaptiveInterpolationBuffer`), validate and deduplicate inputs on the server, reconcile mispredictions by restoring authoritative state and replaying unacknowledged inputs with display-only `VisualErrorSmoother` blending, and evaluate rewound raycast and sphere-overlap queries (`LagCompensationSystem`) over a clamped `RewindHistoryBuffer`.
-
-#### Scenario: Redundant input recovery, replay reconciliation, and rewound hit query
-
-- **WHEN** a client input packet is dropped, an authoritative state triggers reconciliation, or the server runs `RaycastRewound` within the rewind window
-- **THEN** redundant inputs SHALL recover without stalling, client reconciliation SHALL replay unacknowledged inputs while smoothing display offset only, and `RaycastRewound` SHALL hit entities at their historical interpolated positions
-
-### Requirement: Lockstep supports chunked resync, rollback CPU budget, and deterministic traces
-
-`LockstepHost` SHALL fragment oversized resynchronization states into ordered reliable chunks validated against a bounded transfer size, enforce `rollbackBudgetMs` (triggering resync on overrun and recording `LockstepStats`), and provide `DeterministicTraceRecorder` / `CompareTraces` to pinpoint the first divergent frame.
-
-#### Scenario: Large state resyncs in chunks and divergent trace identifies exact frame
-
-- **WHEN** authoritative state exceeds `GetMaxUserPayload()` or two peer traces diverge at frame `K`
-- **THEN** resync SHALL reassemble exact state across chunks within payload limits, and `CompareTraces` SHALL report `firstDivergentFrame == K`
+#### Scenario: Sustained multi-input flood cannot accelerate server simulation
+- **WHEN** a client sends multiple distinct inputs on every server tick continuously
+- **THEN** `PredictionHost` SHALL cap sustained execution to the configured tick rate budget rather than accelerating simulation
 
 ### Requirement: ENet backend honors configured limits, handle generations, RTT, and control conformance
-
-`EnetBackend` SHALL honor `ListenDesc::maxConnections`, validate both `index` and `generation` in `GetConnection`, report live peer RTT from `GetRttMs()`, keep `EnetNetwork.Static` free of `Framework`, and pass UDP conformance including session handshake, heartbeat keep-alive, and `RedirectTo`.
+`plugins/network/udp` (`UdpTransport`) SHALL honor `ListenDesc::maxConnections`, validate both `index` and `generation` on `ConnectionId`, handle `ENET_EVENT_TYPE_DISCONNECT_TIMEOUT`, clean up peer slots safely on reuse, maintain refcounted `Singleton<EnetRuntime>`, enforce `maxPayload`, support non-destructive `StopListen()`, report live peer RTT, keep `Network.Transport.Udp.Static` free of `Framework`, and pass UDP conformance including session handshake, heartbeat keep-alive, and `RedirectTo`.
 
 #### Scenario: ENet rejects stale generation handles and completes UDP control conformance
-
-- **WHEN** `GetConnection` receives a mismatched generation handle or client/server complete `Hello`/`HelloAck`/`RedirectTo` over UDP
-- **THEN** the stale handle SHALL return `nullptr` and control frames SHALL succeed over real UDP
-
-### Requirement: GNS backend provides encrypted reliable and unreliable UDP transport
-
-`plugins/network-gns` SHALL implement `INetBackend` over Valve GameNetworkingSockets with enforced encryption (`encryption = true`, `k_ESteamNetworkingConfig_Unencrypted = 0`), reliable and unreliable modes over IPv4/IPv6, `maxConnections` enforcement, live RTT, `realSendSequence = true`, cross-DLL `Singleton<GnsRuntime>`, and `GnsNetwork.Static` free of `Framework`.
-
-#### Scenario: Encrypted UDP conformance and encryption gate pass on IPv4 and IPv6
-
-- **WHEN** client and server connect via `GnsBackend` with `requireEncryption = true`
-- **THEN** IPv4/IPv6 conformance SHALL pass, `IsConnectionEncrypted` SHALL report true, and connections beyond `maxConnections` SHALL be rejected
+- **WHEN** `UdpTransport` receives a mismatched generation handle or client/server complete `Hello`/`HelloAck`/`RedirectTo` over UDP
+- **THEN** the stale handle SHALL return `NetResult::NotConnected` and control frames SHALL succeed over real UDP
 
 ### Requirement: Standalone Asio plugin implements TCP/mTLS, RFC 6455 WebSocket, and HTTP control server
+`plugins/network/stream` (`SKY_BUILD_NETWORK_STREAM=ON`) SHALL implement `TcpTlsTransport` (TCP + OpenSSL TLS 1.2+/mTLS with hostname/IP verification, per-lane `PumpLane`/`WakeupLane`, connect timeout) and `WebSocketTransport` (RFC 6455 `ws://` and TLS `wss://`) without Boost or C++ exceptions (`ASIO_NO_EXCEPTIONS`), keeping `Network.Transport.Stream.Static` free of `Framework`. Non-blocking HTTP/1.1 `AsioControlServer` SHALL reside in `tools/dedicated_server`.
 
-`plugins/network-asio` SHALL implement `AsioTcpTlsBackend` (TCP + OpenSSL TLS/mTLS, per-lane `PumpLane`, `wakeupSupport = true`, `realSendSequence = true`), `AsioWebSocketBackend` (RFC 6455 `ws://` and TLS `wss://`), and non-blocking HTTP/1.1 `AsioControlServer` without Boost or C++ exceptions, keeping `AsioNetwork.Static` free of `Framework` and `NetworkCluster`.
-
-#### Scenario: Asio TLS/mTLS and WebSocket backends pass conformance
-
+#### Scenario: Asio TLS/mTLS and WebSocket transports pass conformance
 - **WHEN** client and server connect over mutual-TLS TCP or `ws://`/`wss://` WebSocket
-- **THEN** backend conformance and `requireEncryption = true` (for TLS/`wss://`) SHALL pass
+- **THEN** transport conformance, hostname verification, and `requireEncryption = true` (for TLS/`wss://`) SHALL pass
 
 ### Requirement: Engine provides HTTP control plane, cluster async RPC, headless dedicated server, and editor diagnostics
+`tools/dedicated_server` SHALL own `ControlPlaneService` (exposing `/healthz`, `/readyz`, `/metrics`, and fail-closed Bearer-authenticated `/admin/drain` & `/admin/redirect` with strict RFC 9112 framing and RapidJSON parsing), optional `AsioControlServer`, bounded chunked `ClusterNode`, and `DedicatedServerHost` running headless via `TransportRegistry` with zero Aurora/Sandbox/rendering dependencies and two-phase `EntityHandover`.
 
-`NetworkControl` SHALL expose `/healthz`, `/readyz`, `/metrics` (Prometheus), and Bearer-authenticated `/admin/drain` & `/admin/redirect`. `NetworkCluster` SHALL provide timeout-aware async request/response and event RPC (including key-ring push and session revocation) over `CHANNEL_CLUSTER_RPC`. `SkyDedicatedServer` SHALL run headless with zero Aurora/Sandbox/rendering dependencies and support graceful drain/redirect handover over ENet or GNS. `Network.Editor` SHALL expose reflected `NetworkDiagnosticsConfig`, `NetworkDiagnosticsModel`, and `NetworkEditorExtension` via `EditorActionRegistry` without reverse dependencies from `Network` core.
-
-#### Scenario: Orchestrator executes live drain handover and editor diagnostics reflect host metrics
-
-- **WHEN** an orchestrator queries HTTP probes and triggers `/admin/drain` + redirect between two `SkyDedicatedServer` instances, or `NetworkEditorExtension` samples a `NetworkHost`
-- **THEN** the client SHALL reconnect preserving its `SessionId`, the draining server SHALL reach `Closed`, and editor diagnostics SHALL expose live telemetry and registered chrome actions
+#### Scenario: Orchestrator executes live drain handover and fail-closed auth
+- **WHEN** an orchestrator queries HTTP probes, submits unauthenticated `/admin/*` requests without a configured token, or triggers authorized `/admin/drain` + redirect between two `SkyDedicatedServer` instances
+- **THEN** unauthenticated `/admin/*` without token SHALL return `403 Forbidden`, and authorized drain/redirect SHALL move clients preserving `SessionId` until the draining server reaches `Closed`
 
 ### Requirement: Actors expose persistent network authority role, ownership, and OnRep notifications
 
@@ -834,13 +727,11 @@ Every wire-decoded protocol enum SHALL declare an exclusive `Count` sentinel wit
 - **THEN** the server SHALL reject it without executing the handler, whereas the owning client's `Server` RPC and server-initiated `Client`/`Multicast` RPCs SHALL execute with exact payloads
 
 ### Requirement: Engine provides dynamic property-bag replication and a script-agnostic value-handle facade
+`Network.World` SHALL provide `DynamicReplicatedComponent` supporting up to 64 dynamically declared typed slots (`Bool`, `Int64`, `Float`, `Vec3`, `String`, `Bytes`) with a self-describing wire schema, finite-value validation, and two-phase atomic `ApplyAll()` integrated into `ActorReplicationSource`.
 
-`NetworkWorld` SHALL provide `DynamicReplicatedComponent` supporting up to 64 dynamically declared typed slots (`Bool`, `Int64`, `Float`, `Vec3`, `String`, `Bytes`) integrated into `ActorReplicationSource` for field-level delta replication, and `NetworkScriptFacade` exposing value-semantic handle APIs (`uint64_t` handles, `std::vector<uint8_t>` payloads, main-thread `PollEvents()`) without `std::span`, `std::function`, or concrete script-engine dependencies.
-
-#### Scenario: Dynamic component replicates field deltas and facade polls events on main thread
-
-- **WHEN** a server mutates one slot on `DynamicReplicatedComponent` and sends an RPC/message observed through `NetworkScriptFacade`
-- **THEN** only the changed dynamic slot SHALL replicate to clients and `NetworkScriptFacade::PollEvents()` SHALL return typed value events strictly on the caller thread
+#### Scenario: Dynamic component replicates self-describing schema atomically
+- **WHEN** a server mutates slots on `DynamicReplicatedComponent` and sends updates to a fresh replica
+- **THEN** the replica SHALL auto-declare missing slots atomically and reject malformed payloads without partial mutation
 
 ### Requirement: World supports late-join baseline sync, automatic AoI tracking, and seamless entity handover
 
@@ -859,4 +750,36 @@ Every wire-decoded protocol enum SHALL declare an exclusive `Count` sentinel wit
 
 - **WHEN** a sequence of spawn, multi-tick snapshot, and despawn frames is finalized by `ReplayRecorder` and loaded into `ReplayPlayer`
 - **THEN** `SeekToTick` and `Step` SHALL reconstruct exact replica state at every tick and reject corrupted headers or invalid record enums
+
+### Requirement: Factory-Based Transport Registry and Value-Handle Transport Contract
+`engine/network/core` SHALL define a value-handle `ITransport` interface (operating exclusively via `ConnectionId` without exposing raw connection or listener pointers) and a mutex-protected cross-DLL `Singleton<TransportRegistry>` storing named transport factories returning owned `TransportPtr` instances with factory-owned deleters.
+
+#### Scenario: Concurrent multi-World PIE isolation
+- **WHEN** two `NetworkWorldSession` instances run concurrently in the same process (e.g., Listen Server World and Client World)
+- **THEN** each session acquires its own independent `ITransport` instance from `TransportRegistry` without overwriting or destroying the other's transport state.
+
+#### Scenario: Built-in loopback transport with network simulation
+- **WHEN** no external transport plugin is loaded (including mobile builds or unit tests)
+- **THEN** `TransportRegistry::Create("loopback", config)` succeeds and supports programmable latency, jitter, packet loss, duplication, and reordering via `NetworkSimulatorConfig`.
+
+### Requirement: Single Plugin Domain and Explicit Build Contracts
+Network transport plugins SHALL reside under a single `plugins/network` domain (`SKY_BUILD_NETWORK_PLUGIN`), with optional stream transport gated by explicit `SKY_BUILD_NETWORK_STREAM` and runtime manifest switch `SKY_BUILD_NETWORK_STREAM_PLUGIN`.
+
+#### Scenario: No silent skips on enabled desktop backends
+- **WHEN** `SKY_BUILD_NETWORK_STREAM=ON` is configured without `asio` or `openssl` in `3RD_PATH`
+- **THEN** CMake configuration fails immediately with a descriptive `FATAL_ERROR` instead of silently skipping targets.
+
+### Requirement: Fail-Closed Security and Handshake Gating
+`NetworkHost` SHALL generate a CSPRNG 256-bit default `ResumeKeyRing` when none is supplied, reject all zero keys, include a per-host instance identifier in token nonces, count malformed frames against rate limits prior to dropping, maintain a single FIFO event queue per lane preserving wire ordering, and block inbound messages on channels `1..255` until the connection completes authentication (`Hello`/`HelloAck`).
+
+#### Scenario: Unauthenticated channel message rejected
+- **WHEN** a connected peer sends a message on `REPLICATION_STATE_CHANNEL`, `CHANNEL_WORLD_LIFECYCLE`, or `CHANNEL_GAMEPLAY_RPC` before completing `Hello`/`HelloAck`
+- **THEN** `NetworkHost` drops the frame, increments protocol error counters, and never invokes subsystem handlers.
+
+### Requirement: Simulation-Scoped World Lifecycle and Reset Safety
+`NetworkWorldSubSystem` SHALL activate its `NetworkWorldSession` only when `World::IsSimulating()` is true, advance inbound networking and `PostTickApply()` in `PreTick()`, advance outbound synchronization in `Tick()`, copy all configuration fields including AoI radii, and clear all cached `Actor*` references on `OnWorldReset()` and `OnDetachFromWorld()`.
+
+#### Scenario: World reset clears cached pointers cleanly
+- **WHEN** `World::Reset()` is invoked while `NetworkWorldSubSystem` is attached
+- **THEN** all cached actor tables in `ActorReplicationSource`, `NetworkWorldHost`, and `NetworkRpcHost` are cleared without use-after-free on subsequent ticks.
 

@@ -4,25 +4,22 @@
 
 #include <dedicated_server/DedicatedServerHost.h>
 
+#include <dedicated_server/cluster/ClusterNode.h>
+#include <dedicated_server/control/ControlPlaneService.h>
+#ifdef SKY_DEDICATED_SERVER_HTTP_CONTROL
+#include <dedicated_server/control/AsioControlServer.h>
+#endif
+
 #include <core/async/ThreadPool.h>
-#include <framework/serialization/SerializationContext.h>
 #include <framework/world/Actor.h>
 #include <framework/world/World.h>
 #include <network/NetworkHost.h>
-#include <network/asio/AsioControlServer.h>
-#include <network/asio/AsioTcpTlsBackend.h>
-#include <network/asio/AsioWebSocketBackend.h>
-#include <network/cluster/ClusterNode.h>
-#include <network/control/ControlPlaneService.h>
-#include <network/enet/EnetBackend.h>
+#include <network/TransportRegistry.h>
 #include <network/replication/ReplicationHost.h>
 #include <network/world/ActorReplicationSource.h>
 #include <network/world/NetIdentityComponent.h>
 #include <network/world/NetworkRpcHost.h>
 #include <network/world/NetworkWorldHost.h>
-#ifdef SKY_DEDICATED_SERVER_GNS
-#include <network/gns/GnsBackend.h>
-#endif
 
 #include <algorithm>
 #include <chrono>
@@ -42,42 +39,40 @@ namespace sky::net {
         if (running) {
             return true;
         }
-        // Ensure framework core component reflection metadata is initialized before source registration.
-        (void)SerializationContext::Get();
 
         world.reset(World::CreateWorld());
         if (!world) {
             return false;
         }
+        world->StartSimulation();
 
-        if (config.gameBackendFactory) {
-            gameTransport = config.gameBackendFactory();
-        } else if (config.gameBackend == DedicatedGameBackend::Gns) {
-#ifdef SKY_DEDICATED_SERVER_GNS
-            gameTransport = std::make_unique<GnsBackend>();
-#else
-            Stop();
-            return false;
-#endif
-        } else if (config.gameBackend == DedicatedGameBackend::WebSocket) {
-            AsioWebSocketConfig wsCfg = config.wsConfig;
-            if (config.ioLaneCount > 1u && wsCfg.ioLaneCount <= 1u) {
-                wsCfg.ioLaneCount = config.ioLaneCount;
+        if (config.gameTransportFactory) {
+            gameTransport = config.gameTransportFactory();
+            if (!gameTransport || !gameTransport->Init()) {
+                Stop();
+                return false;
             }
-            gameTransport = std::make_unique<AsioWebSocketBackend>(wsCfg);
         } else {
-            gameTransport = std::make_unique<EnetBackend>();
-        }
-        if (!gameTransport || !gameTransport->Init()) {
-            Stop();
-            return false;
+            TransportConfig transportCfg = config.gameTransportConfig;
+            if (config.ioLaneCount > 1u && transportCfg.ioLaneCount <= 1u) {
+                transportCfg.ioLaneCount = config.ioLaneCount;
+            }
+            const std::string name =
+                !config.gameTransportName.empty()
+                    ? config.gameTransportName
+                    : TransportRegistry::Get().FindDefault(config.requireEncryption, false);
+            gameTransport = TransportRegistry::Get().Create(name.empty() ? "loopback" : name, transportCfg);
+            if (!gameTransport) {
+                Stop();
+                return false;
+            }
         }
 
         NetworkWorldSessionConfig sessionCfg;
         sessionCfg.server            = true;
         sessionCfg.requireEncryption = config.requireEncryption;
         sessionCfg.enableCompression = config.enableCompression;
-        sessionCfg.tickRateHz        = config.tickRateHz;
+        sessionCfg.tickRateHz        = config.tickRateHz > 0u ? config.tickRateHz : 30u;
         sessionCfg.maxConnections    = config.maxConnections;
         sessionCfg.ioLaneCount       = config.ioLaneCount > 0u ? config.ioLaneCount : 1u;
         sessionCfg.aoiCellSize       = config.aoiCellSize;
@@ -103,40 +98,55 @@ namespace sky::net {
         controlService->SetReady(true);
 
         if (!config.controlBindAddress.empty()) {
-            controlServer = std::make_unique<AsioControlServer>(*controlService);
+#ifdef SKY_DEDICATED_SERVER_HTTP_CONTROL
+            controlServer                 = std::make_unique<AsioControlServer>(*controlService);
             const NetworkAddress ctrlAddr = NetworkAddress::Parse(config.controlBindAddress);
-            if (!ctrlAddr.IsValid() || !controlServer->Start(ctrlAddr)) {
+            if (!ctrlAddr.IsValidBind() || !controlServer->Start(ctrlAddr)) {
+                Stop();
+                return false;
+            }
+#else
+            Stop();
+            return false;
+#endif
+        }
+
+        if (config.clusterTransportFactory) {
+            clusterTransport = config.clusterTransportFactory();
+            if (!clusterTransport || !clusterTransport->Init()) {
+                Stop();
+                return false;
+            }
+        } else {
+            std::string clusterName = config.clusterTransportName;
+            if (clusterName.empty()) {
+                clusterName = TransportRegistry::Get().Has("tcp") ? "tcp" : "loopback";
+            }
+            clusterTransport = TransportRegistry::Get().Create(clusterName, config.clusterTransportConfig);
+            if (!clusterTransport) {
                 Stop();
                 return false;
             }
         }
 
-        clusterBackend = std::make_unique<AsioTcpTlsBackend>(config.clusterTls);
-        if (!clusterBackend->Init()) {
-            Stop();
-            return false;
-        }
-        const bool clusterIsServer = !config.clusterBindAddress.empty();
+        const bool        clusterIsServer = !config.clusterBindAddress.empty();
         NetworkHostConfig clusterCfg;
-        clusterCfg.role = clusterIsServer ? NetworkRole::Server : NetworkRole::Client;
-        clusterHost     = std::make_unique<NetworkHost>(clusterCfg);
+        clusterCfg.role              = NetworkRole::Cluster;
+        clusterCfg.requireEncryption = config.requireEncryption;
+        clusterHost                  = std::make_unique<NetworkHost>(clusterCfg);
         clusterHost->SetServer(clusterIsServer);
-        if (!clusterHost->AttachBackend(clusterCfg.role, clusterBackend.get()) || !clusterHost->Start()) {
+        if (!clusterHost->AttachTransport(NetworkRole::Cluster, clusterTransport.get()) || !clusterHost->Start()) {
             Stop();
             return false;
         }
         if (clusterIsServer) {
             const NetworkAddress clusterAddr = NetworkAddress::Parse(config.clusterBindAddress);
-            if (!clusterAddr.IsValid()) {
-                Stop();
-                return false;
-            }
-            clusterListener = clusterHost->Listen(clusterAddr);
-            if (clusterListener == nullptr) {
+            if (!clusterAddr.IsValidBind() || !clusterHost->Listen(clusterAddr)) {
                 Stop();
                 return false;
             }
         }
+
         aliveToken  = std::make_shared<bool>(true);
         clusterNode = std::make_unique<ClusterNode>(*clusterHost);
         clusterNode->BindKeyRingSync(*gameHost);
@@ -148,13 +158,19 @@ namespace sky::net {
             Uuid actorUuid{};
             actorUuid.word[0] = packet.uuidWord0;
             actorUuid.word[1] = packet.uuidWord1;
-            Actor *actor      = world->GetActorByUuid(actorUuid);
-            if (actor == nullptr) {
-                actor = world->CreateActor(actorUuid);
+            if (world->GetActorByUuid(actorUuid) != nullptr) {
+                return ClusterStatus::Rejected;
             }
+            Actor *actor = world->CreateActor(actorUuid);
             if (actor == nullptr) {
                 return ClusterStatus::Rejected;
             }
+            if (!packet.stateBlob.empty() && !worldSession.GetSource()->RestoreActorState(actorUuid, packet.stateBlob)) {
+                auto detached = world->DetachFromWorld(actor);
+                (void)detached;
+                return ClusterStatus::InvalidFrame;
+            }
+            // Enforce authoritative handover identity after state restoration so stale blob fields cannot override it.
             auto *identity = actor->GetComponent<NetIdentityComponent>();
             if (identity == nullptr) {
                 identity = actor->AddComponent<NetIdentityComponent>();
@@ -164,9 +180,6 @@ namespace sky::net {
                 identity->SetOwnerSession(packet.ownerSession);
                 identity->SetArchetypeTag(packet.archetypeTag);
             }
-            if (!packet.stateBlob.empty() && !worldSession.GetSource()->RestoreActorState(actorUuid, packet.stateBlob)) {
-                return ClusterStatus::InvalidFrame;
-            }
             worldSession.GetWorldHost()->BroadcastActorSpawn(actorUuid, packet.archetypeTag, packet.ownerSession);
             return ClusterStatus::Ok;
         });
@@ -175,10 +188,19 @@ namespace sky::net {
         return true;
     }
 
+    NetworkAddress DedicatedServerHost::GetClusterBoundAddress() const
+    {
+        return clusterHost ? clusterHost->GetListenAddress() : NetworkAddress{};
+    }
+
     bool DedicatedServerHost::HandoverActorToPeer(ConnectionId clusterPeer, const NetworkAddress &targetGameAddress,
                                                   const Uuid &actorUuid, uint32_t timeoutMs)
     {
-        if (!running || !clusterNode || !world || worldSession.GetSource() == nullptr) {
+        if (!running || !clusterNode || !clusterHost || !clusterHost->IsAuthenticated(clusterPeer) || !world ||
+            worldSession.GetSource() == nullptr) {
+            return false;
+        }
+        if (std::find(inFlightHandovers.begin(), inFlightHandovers.end(), actorUuid) != inFlightHandovers.end()) {
             return false;
         }
         Actor *actor = world->GetActorByUuid(actorUuid);
@@ -192,35 +214,52 @@ namespace sky::net {
             packet.ownerSession = identity->GetOwnerSession();
             packet.archetypeTag = identity->GetArchetypeTag();
         }
+        if (IsValid(packet.ownerSession) && !targetGameAddress.IsValid()) {
+            return false;
+        }
         if (!worldSession.GetSource()->CaptureActorState(actorUuid, packet.stateBlob)) {
             return false;
         }
-        const SessionId ownerSession = packet.ownerSession;
-        const std::weak_ptr<bool> weakAlive = aliveToken;
-        const uint64_t reqId = clusterNode->SendEntityHandover(
+
+        inFlightHandovers.push_back(actorUuid);
+        const SessionId           ownerSession = packet.ownerSession;
+        const std::weak_ptr<bool> weakAlive    = aliveToken;
+        const uint64_t            reqId        = clusterNode->SendEntityHandover(
             clusterPeer, packet, timeoutMs,
             [this, weakAlive, actorUuid, ownerSession, targetGameAddress](ClusterStatus status,
                                                                           std::span<const uint8_t>) {
-                if (weakAlive.expired() || !running || status != ClusterStatus::Ok) {
+                if (weakAlive.expired()) {
+                    return;
+                }
+                inFlightHandovers.erase(
+                    std::remove(inFlightHandovers.begin(), inFlightHandovers.end(), actorUuid),
+                    inFlightHandovers.end());
+                if (!running || status != ClusterStatus::Ok) {
+                    return;
+                }
+                Actor *live = world ? world->GetActorByUuid(actorUuid) : nullptr;
+                if (live == nullptr) {
                     return;
                 }
                 if (worldSession.GetWorldHost() != nullptr) {
                     worldSession.GetWorldHost()->BroadcastActorDespawn(actorUuid);
                 }
-                if (world) {
-                    if (Actor *live = world->GetActorByUuid(actorUuid)) {
-                        auto detached = world->DetachFromWorld(live);
-                        (void)detached;
-                    }
-                }
+                auto detached = world->DetachFromWorld(live);
+                (void)detached;
                 if (IsValid(ownerSession) && targetGameAddress.IsValid() && worldSession.GetHost() != nullptr) {
                     const ConnectionId ownerConn = worldSession.GetHost()->GetConnection(ownerSession);
                     if (IsValid(ownerConn)) {
-                        worldSession.GetHost()->RedirectTo(ownerConn, targetGameAddress);
+                        (void)worldSession.GetHost()->RedirectTo(ownerConn, targetGameAddress);
                     }
                 }
             });
-        return reqId != 0u;
+        if (reqId == 0u) {
+            inFlightHandovers.erase(
+                std::remove(inFlightHandovers.begin(), inFlightHandovers.end(), actorUuid),
+                inFlightHandovers.end());
+            return false;
+        }
+        return true;
     }
 
     void DedicatedServerHost::Step(double deltaSeconds)
@@ -230,8 +269,13 @@ namespace sky::net {
         }
         const auto tickStart = std::chrono::steady_clock::now();
 
+#ifdef SKY_DEDICATED_SERVER_HTTP_CONTROL
         if (controlServer) {
             controlServer->Poll(0);
+        }
+#endif
+        if (controlService) {
+            controlService->DrainPendingCommands();
         }
         if (clusterHost) {
             clusterHost->Update();
@@ -259,7 +303,8 @@ namespace sky::net {
                 metrics.rpcRejected = rpc->GetStats().rejected;
             }
             const NetworkHostStats hostStats = worldSession.GetHost()->GetStats();
-            for (uint32_t l = 0; l < hostStats.laneCount; ++l) {
+            const uint32_t         laneCount = std::min<uint32_t>(hostStats.laneCount, NETWORK_MAX_LANES);
+            for (uint32_t l = 0; l < laneCount; ++l) {
                 metrics.maxLaneQueueDepth = std::max(metrics.maxLaneQueueDepth, hostStats.lanes[l].queuedInbound);
             }
             controlService->UpdateAppMetrics(metrics);
@@ -270,23 +315,23 @@ namespace sky::net {
     {
         running = false;
         aliveToken.reset();
+        inFlightHandovers.clear();
+#ifdef SKY_DEDICATED_SERVER_HTTP_CONTROL
         if (controlServer) {
             controlServer->Stop();
             controlServer.reset();
         }
+#endif
         controlService.reset();
         clusterNode.reset();
-        if (clusterListener != nullptr) {
-            clusterListener->Close();
-            clusterListener = nullptr;
-        }
         if (clusterHost) {
+            clusterHost->StopListen();
             clusterHost->Stop();
             clusterHost.reset();
         }
-        if (clusterBackend) {
-            clusterBackend->Shutdown();
-            clusterBackend.reset();
+        if (clusterTransport) {
+            clusterTransport->Shutdown();
+            clusterTransport.reset();
         }
         worldSession.Stop();
         workerPool.reset();
@@ -294,7 +339,10 @@ namespace sky::net {
             gameTransport->Shutdown();
             gameTransport.reset();
         }
-        world.reset();
+        if (world) {
+            world->StopSimulation();
+            world.reset();
+        }
     }
 
 } // namespace sky::net

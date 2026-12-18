@@ -82,4 +82,7 @@ if (SKY_BUILD_TEST)
         COMMAND ${CMAKE_COMMAND} -E env "CMAKE_GENERATOR=${CMAKE_GENERATOR}"
             ${Python3_EXECUTABLE} "${ENGINE_ROOT}/python/tests/test_cmake_source_ownership.py")
     set_tests_properties(CMakeSourceOwnership PROPERTIES TIMEOUT 180)
+    add_test(NAME NetworkConfiguration
+        COMMAND ${Python3_EXECUTABLE} "${ENGINE_ROOT}/python/tests/test_network_configuration.py")
+    set_tests_properties(NetworkConfiguration PROPERTIES TIMEOUT 180)
 endif ()

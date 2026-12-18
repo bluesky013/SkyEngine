@@ -6,16 +6,16 @@
 
 #include <core/util/Uuid.h>
 #include <network/ConnectionId.h>
+#include <network/ITransport.h>
 #include <network/NetworkAddress.h>
 #include <network/NetworkSession.h>
-#include <network/asio/AsioTlsConfig.h>
-#include <network/asio/AsioWebSocketBackend.h>
 #include <network/world/NetworkWorldSession.h>
 
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace sky {
     class ThreadPool;
@@ -25,53 +25,46 @@ namespace sky {
 namespace sky::net {
 
     class ActorReplicationSource;
+#ifdef SKY_DEDICATED_SERVER_HTTP_CONTROL
     class AsioControlServer;
-    class AsioTcpTlsBackend;
+#endif
     class ClusterNode;
     class ControlPlaneService;
-    class INetBackend;
-    class INetListener;
     class NetworkHost;
     class NetworkRpcHost;
     class NetworkWorldHost;
     class ReplicationHost;
-    class UniformGridInterestIndex;
-
-    enum class DedicatedGameBackend : uint8_t {
-        Enet = 0,
-        Gns,
-        WebSocket,
-        Count
-    };
 
     struct DedicatedServerConfig {
-        using BackendFactory = std::function<std::unique_ptr<INetBackend>()>;
+        using TransportFactory = std::function<TransportPtr()>;
 
-        std::string          gameBindAddress    = "0.0.0.0:7777";
-        std::string          controlBindAddress = "127.0.0.1:8080";
-        std::string          clusterBindAddress;
-        std::string          adminBearerToken;
-        DedicatedGameBackend gameBackend        = DedicatedGameBackend::Enet;
-        // Optional custom transport factory; overrides gameBackend when provided.
-        BackendFactory       gameBackendFactory;
-        bool                 requireEncryption  = false;
-        bool                 enableCompression  = false;
-        uint32_t             tickRateHz         = 30;
-        uint32_t             maxConnections     = 64;
-        uint32_t             workerThreads      = 0;
-        uint32_t             ioLaneCount        = 1;
-        float                aoiCellSize        = 32.0f;
-        float                aoiEnterRadius     = 0.0f;
-        float                aoiExitRadius      = 0.0f;
-        uint32_t             healthTimeoutMs    = 5000;
-        uint32_t             drainTimeoutMs     = 10000;
-        ResumeKeyRing        keyRing;
-        AsioTlsConfig        clusterTls;
-        AsioWebSocketConfig  wsConfig;
+        std::string      gameBindAddress    = "0.0.0.0:7777";
+        std::string      controlBindAddress;
+        std::string      clusterBindAddress;
+        std::string      adminBearerToken;
+        std::string      gameTransportName  = "udp";
+        std::string      clusterTransportName; // empty selects "tcp" if registered, else "loopback"
+        TransportConfig  gameTransportConfig;
+        TransportConfig  clusterTransportConfig;
+        // Optional custom transport factories; override TransportRegistry lookups when provided.
+        TransportFactory gameTransportFactory;
+        TransportFactory clusterTransportFactory;
+        bool             requireEncryption = false;
+        bool             enableCompression = false;
+        uint32_t         tickRateHz        = 30;
+        uint32_t         maxConnections    = 64;
+        uint32_t         workerThreads     = 0;
+        uint32_t         ioLaneCount       = 1;
+        float            aoiCellSize       = 32.0f;
+        float            aoiEnterRadius    = 0.0f;
+        float            aoiExitRadius     = 0.0f;
+        uint32_t         healthTimeoutMs   = 5000;
+        uint32_t         drainTimeoutMs    = 10000;
+        ResumeKeyRing    keyRing;
     };
 
     // Headless, render-free dedicated server hosting game traffic, World replication,
-    // Asio HTTP control probes, and optional Asio mTLS cluster RPC.
+    // orchestrator control plane, and bidirectional cluster RPC over TransportRegistry.
     class DedicatedServerHost {
     public:
         explicit DedicatedServerHost(const DedicatedServerConfig &config = {});
@@ -83,22 +76,27 @@ namespace sky::net {
 
         bool IsRunning() const { return running; }
 
-        // Seamless zone handover: transfers actor state over ClusterNode, then despawns locally and redirects owner.
+        // Two-phase zone handover: freezes actor, transfers state over ClusterNode, then despawns & redirects owner.
         bool HandoverActorToPeer(ConnectionId clusterPeer, const NetworkAddress &targetGameAddress,
                                  const Uuid &actorUuid, uint32_t timeoutMs = 3000);
 
-        World                    *GetWorld() const { return world.get(); }
-        NetworkHost              *GetGameHost() const { return worldSession.GetHost(); }
-        INetBackend              *GetGameBackend() const { return gameTransport.get(); }
-        ActorReplicationSource   *GetReplicationSource() const { return worldSession.GetSource(); }
-        ReplicationHost          *GetReplicationHost() const { return worldSession.GetReplicationHost(); }
-        NetworkWorldHost         *GetWorldHost() const { return worldSession.GetWorldHost(); }
-        NetworkRpcHost           *GetRpcHost() const { return worldSession.GetRpcHost(); }
-        sky::ThreadPool          *GetWorkerPool() const { return workerPool.get(); }
-        ControlPlaneService      *GetControlService() const { return controlService.get(); }
-        AsioControlServer        *GetControlServer() const { return controlServer.get(); }
-        NetworkHost              *GetClusterHost() const { return clusterHost.get(); }
-        ClusterNode              *GetClusterNode() const { return clusterNode.get(); }
+        World                  *GetWorld() const { return world.get(); }
+        NetworkHost            *GetGameHost() const { return worldSession.GetHost(); }
+        ITransport             *GetGameTransport() const { return gameTransport.get(); }
+        ITransport             *GetClusterTransport() const { return clusterTransport.get(); }
+        ActorReplicationSource *GetReplicationSource() const { return worldSession.GetSource(); }
+        ReplicationHost        *GetReplicationHost() const { return worldSession.GetReplicationHost(); }
+        NetworkWorldHost       *GetWorldHost() const { return worldSession.GetWorldHost(); }
+        NetworkRpcHost         *GetRpcHost() const { return worldSession.GetRpcHost(); }
+        sky::ThreadPool        *GetWorkerPool() const { return workerPool.get(); }
+        ControlPlaneService    *GetControlService() const { return controlService.get(); }
+#ifdef SKY_DEDICATED_SERVER_HTTP_CONTROL
+        AsioControlServer      *GetControlServer() const { return controlServer.get(); }
+#endif
+        NetworkHost            *GetClusterHost() const { return clusterHost.get(); }
+        ClusterNode            *GetClusterNode() const { return clusterNode.get(); }
+        NetworkAddress          GetGameBoundAddress() const { return worldSession.GetBoundAddress(); }
+        NetworkAddress          GetClusterBoundAddress() const;
 
     private:
         DedicatedServerConfig                config;
@@ -106,14 +104,16 @@ namespace sky::net {
         std::shared_ptr<bool>                aliveToken;
         std::unique_ptr<sky::ThreadPool>     workerPool;
         std::unique_ptr<World>               world;
-        std::unique_ptr<INetBackend>         gameTransport;
+        TransportPtr                         gameTransport{nullptr, nullptr};
         NetworkWorldSession                  worldSession;
         std::unique_ptr<ControlPlaneService> controlService;
+#ifdef SKY_DEDICATED_SERVER_HTTP_CONTROL
         std::unique_ptr<AsioControlServer>   controlServer;
-        std::unique_ptr<AsioTcpTlsBackend>   clusterBackend;
+#endif
+        TransportPtr                         clusterTransport{nullptr, nullptr};
         std::unique_ptr<NetworkHost>         clusterHost;
-        INetListener                        *clusterListener = nullptr;
         std::unique_ptr<ClusterNode>         clusterNode;
+        std::vector<Uuid>                    inFlightHandovers;
     };
 
 } // namespace sky::net

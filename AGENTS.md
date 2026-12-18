@@ -28,6 +28,8 @@
 
 - **Audio 通用能力属于 engine 子系统**：`engine/audio/core` 的 `Audio` 只依赖 Core；资产与持久数据归 `assets` 的 `Audio.Assets.Static`，唯一 metadata owner 为 `Audio.Metadata`；World 组件、会话和播放资源适配归 `adaptor` 的 `Audio.World.Static` / `Audio.World`。miniaudio 设备实现与离线 decoder 保留在 `plugins/audio`，`AudioModule` 只管理设备，`SkyAudio.Builder` 显式依赖 `Audio.Metadata`，不得链接 World 或设备后端。`SKY_BUILD_AUDIO` 只控制该后端及开发期 Builder，不控制 engine 核心、资产或 World；World 会话须在设备关闭前释放播放资源。
 
+- **Network 是完整 engine 子系统**：`engine/network/core` 的 `Network`（含纯值句柄 `ITransport`、工厂注册表 `TransportRegistry`、内置 `LoopbackTransport` + 弱网模拟器、`NetworkHost`、Replication、Prediction 与 LagCompensation）只依赖 `Core`（+ 可选 `3rdParty::lz4`）；World 集成、反射复制、RPC、`NetworkWorldSession` 与 `NetworkWorldSubSystem` 归 `engine/network/adaptor` 的 `Network.World.Static` / `Network.World`（唯一 metadata owner 为 `NetworkWorldModule`）。具体传输后端统一收口于单一插件 `plugins/network`（`udp` ENet、`stream` 可选 Asio TCP/mTLS + WebSocket），向 `TransportRegistry` 注册工厂；云控面 `ControlPlaneService`/`AsioControlServer` 与集群 `ClusterNode` 归 `tools/dedicated_server`，`SkyDedicatedServer.Static` 通过 `TransportRegistry` 消费传输，不得直链插件。`SKY_BUILD_NETWORK` 控制 World 集成与 `SkyDedicatedServer`，`SKY_BUILD_NETWORK_PLUGIN` 控制 `plugins/network`，`SKY_BUILD_NETWORK_STREAM` 显式控制 Asio+OpenSSL stream 与 HTTP 控面（缺依赖须 `FATAL_ERROR`）。
+
 - **Content 是 foundation 内容层**：World/Curve 等基础对象的资产 schema、源文件/产品编解码与 handler 归 `engine/content/assets` 的 `Content.Assets.Static`，唯一 metadata owner 为 `Content.Metadata`；World 资产加载服务归 `adaptor` 的 `Content.World.Static` / `Content.World`；离线构建归现有 `Content.Builder.Static` / `Content.Builder.Module`，专属文档与编辑视图归 `Content.Editor.Static` / `Content.Editor`。Curve 纯数据/算法并入 Core；World/Actor/Component 与通用装配留 Framework。Framework 只通过自身定义的接口消费 Content 服务，不得 include/link Content；Sandbox 编辑基础层同样只消费编辑器侧接口。builder 不依赖 World 会话或 editor。Content 不收纳 Animation/Aurora 等已有领域归属的资产。
 
 ## 异常与错误处理规范
@@ -127,7 +129,7 @@ engine 内部的大模块与每个 plugin 内部，按职责拆成四类 target�
 
 ## 跨 DLL 单例 / 幂等（关键）
 
-- Framework/Core（以及各 `*.Static` 库，如 `Aurora.Adaptor.Static`、`AuroraCook.Static`、`Animation.Assets.Static`）是**静态库**，被**每个模块 DLL 各链一份**。因此**进程级共享的单例必须继承 `sky::Singleton<T>`**（实例存在 `Environment`，跨 DLL 唯一），例：`SerializationContext`、`PhysicsBackendRegistry`、`NetworkBackendRegistry`、`ShaderCompilerFactory`、`WorldSubSystemRegistry`。
+- Framework/Core（以及各 `*.Static` 库，如 `Aurora.Adaptor.Static`、`AuroraCook.Static`、`Animation.Assets.Static`）是**静态库**，被**每个模块 DLL 各链一份**。因此**进程级共享的单例必须继承 `sky::Singleton<T>`**（实例存在 `Environment`，跨 DLL 唯一），例：`SerializationContext`、`PhysicsBackendRegistry`、`TransportRegistry`、`ShaderCompilerFactory`、`WorldSubSystemRegistry`。
 - **禁止**用函数内普通 `static T instance;` 实现跨模块共享的注册表/缓存——那会让每个 DLL 各持一份，模块注册的东西上层看不到（曾导致 world 子系统注册后编辑器列不出来）。
 - **反射必须有唯一注册 owner**：同一份数据在进程内只允许反射一次。metadata owner 的 definition 创建阶段执行 `RegisterMeta`；runtime/cook/editor 通过明确依赖消费，窗口只 Bind。
 - **禁止用幂等守卫掩盖重复反射入口**：包括 `static bool`、`once_flag`、`sky::Once`、查表后跳过、scratchNode。两个 owner 注册同一类型属于程序错误，必须在调用源头修正。

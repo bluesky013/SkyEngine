@@ -125,6 +125,11 @@
         "Aurora.Metadata"
       ],
       "buildOption": "SKY_BUILD_USD"
+    },
+    {
+      "name": "Network.World",
+      "buildOption": "SKY_BUILD_NETWORK",
+      "dependencies": []
     }
   ]
 }

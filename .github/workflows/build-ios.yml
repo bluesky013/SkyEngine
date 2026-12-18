@@ -44,7 +44,7 @@ jobs:
             -DSKY_BUILD_SANDBOX=OFF \
             -DSKY_BUILD_TOOL=OFF \
             -DSKY_BUILD_TEST=OFF \
-            -DSKY_BUILD_NETWORK_ENET=OFF \
+            -DSKY_BUILD_NETWORK_PLUGIN=OFF \
             -DSKY_BUILD_AUDIO=OFF \
             -DSKY_BUILD_USD=OFF \
             -DSKY_BUILD_PYTHON=OFF \

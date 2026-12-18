@@ -134,6 +134,25 @@
       "dependencies": [
         "Script.Metadata"
       ]
+    },
+    {
+      "name": "Network.Transport.Udp",
+      "buildOption": "SKY_BUILD_NETWORK_PLUGIN",
+      "dependencies": []
+    },
+    {
+      "name": "Network.Transport.Stream",
+      "buildOption": "SKY_BUILD_NETWORK_STREAM_PLUGIN",
+      "dependencies": []
+    },
+    {
+      "name": "Network.World",
+      "buildOption": "SKY_BUILD_NETWORK",
+      "dependencies": [],
+      "optionalDependencies": [
+        "Network.Transport.Udp",
+        "Network.Transport.Stream"
+      ]
     }
   ]
 }

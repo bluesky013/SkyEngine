@@ -43,7 +43,8 @@
         "CMAKE_TOOLCHAIN_FILE": "$env{ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake",
         "ANDROID_ABI": "arm64-v8a",
         "ANDROID_PLATFORM": "android-31",
-        "ANDROID_STL": "c++_static"
+        "ANDROID_STL": "c++_static",
+        "SKY_BUILD_NETWORK_PLUGIN": "OFF"
       }
     },
     {
@@ -54,7 +55,8 @@
         "SKY_PLATFORM": "ios",
         "CMAKE_SYSTEM_NAME": "iOS",
         "CMAKE_OSX_SYSROOT": "iphoneos",
-        "CMAKE_OSX_ARCHITECTURES": "arm64"
+        "CMAKE_OSX_ARCHITECTURES": "arm64",
+        "SKY_BUILD_NETWORK_PLUGIN": "OFF"
       }
     },
     {

@@ -241,8 +241,11 @@ namespace sky {
 
         REGISTER_BEGIN(TransformComponent, context)
         REGISTER_MEMBER(translation, SetLocalTranslation, GetLocalTranslation)
+        SET_REPLICATED()
         REGISTER_MEMBER(rotation, SetLocalRotationEuler, GetLocalRotationEuler)
-        REGISTER_MEMBER(scale, SetLocalScale, GetLocalScale);
+        SET_REPLICATED()
+        REGISTER_MEMBER(scale, SetLocalScale, GetLocalScale)
+        SET_REPLICATED();
 
         ComponentFactory::Get()->RegisterComponent<TransformComponent>(*context, "Base");
         const bool references = ComponentFactory::Get()->RegisterPersistentDataType(

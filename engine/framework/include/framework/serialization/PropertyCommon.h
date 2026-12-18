@@ -28,7 +28,8 @@ namespace sky {
         EDITOR_KIND,
         ENUM_FLAGS,
         COLOR_SPACE,
-        PERSISTENCE_DEFAULT
+        PERSISTENCE_DEFAULT,
+        REPLICATION_CONDITION
     };
 
 }
