@@ -127,6 +127,7 @@ if (SKY_BUILD_SANDBOX AND SKY_BUILD_TEST)
             EditorWidgetsTest.cpp
             GraphCanvasTest.cpp
             EditorScrollbarTest.cpp
+            ReflectedFormSlotTest.cpp
             ReflectedFormWidgetsTest.cpp
             TooltipHostTest.cpp
             main.cpp

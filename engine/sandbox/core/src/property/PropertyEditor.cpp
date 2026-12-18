@@ -231,6 +231,8 @@ namespace sky::editor {
             control.kind = attrs.kindOverride;
         } else if (!attrs.assetType.empty()) {
             control.kind = PropertyEditorKind::Asset;
+        } else if (!attrs.colorSpace.empty()) {
+            control.kind = PropertyEditorKind::Color;
         } else {
             const TypeInfoRT *type = descriptor.GetType();
             const auto        iter = (type != nullptr) ? typeKinds.find(type->registeredId) : typeKinds.end();

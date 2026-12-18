@@ -61,7 +61,7 @@ namespace sky::animation::editor {
             for (const auto *type : {"AnimationGraph", "AnimationClip", "AuroraSkeleton"}) {
                 registry->Register(type, &provider);
             }
-            sky::editor::EditorExtensionRegistry::Get()->Add(std::make_unique<AnimationEditorExtension>());
+            stagedExtension = sky::editor::EditorExtensionRegistry::Get()->Add(std::make_unique<AnimationEditorExtension>());
 
 #if defined(SKY_ANIMATION_EDITOR_HAS_MCP)
             if (auto *mcpReg = sky::mcp::McpRegistry::Get()) {
@@ -81,6 +81,7 @@ namespace sky::animation::editor {
                 return;
             }
             initialized = false;
+            stagedExtension.Reset();
 
 #if defined(SKY_ANIMATION_EDITOR_HAS_MCP)
             if (mcpProvider) {
@@ -100,8 +101,9 @@ namespace sky::animation::editor {
         }
 
     private:
-        GraphViewProvider provider;
-        bool              initialized = false;
+        GraphViewProvider                  provider;
+        sky::editor::ScopedEditorExtension stagedExtension;
+        bool                               initialized = false;
 #if defined(SKY_ANIMATION_EDITOR_HAS_MCP)
         std::unique_ptr<AnimationMcpProvider> mcpProvider;
 #endif

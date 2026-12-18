@@ -7,6 +7,9 @@
 #include <core/environment/Singleton.h>
 #include <framework/world/World.h>
 
+#include <string>
+#include <utility>
+
 namespace sky::editor {
 
     // Published by the host on the main thread; plugins never retain a document pointer.
@@ -14,10 +17,11 @@ namespace sky::editor {
         friend class Singleton<EditorWorldContext>;
 
     public:
-        void SetWorld(World *value, bool allowEditing)
+        void SetWorld(World *value, bool allowEditing, std::string inSourcePath = {})
         {
-            world    = value;
-            editable = allowEditing;
+            world      = value;
+            editable   = allowEditing;
+            sourcePath = std::move(inSourcePath);
         }
         World *GetWorld() const
         {
@@ -27,14 +31,19 @@ namespace sky::editor {
         {
             return editable && world != nullptr;
         }
+        const std::string &GetSourcePath() const
+        {
+            return sourcePath;
+        }
         void Clear()
         {
-            SetWorld(nullptr, false);
+            SetWorld(nullptr, false, {});
         }
 
     private:
-        WorldPtr world;
-        bool     editable = false;
+        WorldPtr    world;
+        bool        editable = false;
+        std::string sourcePath;
     };
 
 } // namespace sky::editor

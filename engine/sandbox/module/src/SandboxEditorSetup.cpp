@@ -26,6 +26,7 @@
 #include <editor/core/resource/SandboxResources.h>
 #include <editor/sandbox/UiIconBuilder.h>
 #include <editor/shell/SceneViewport.h>
+#include <editor/ui/EditorPanelProvider.h>
 #include <editor/ui/UiTheme.h>
 #include <editor/widgets/ReflectedFormView.h>
 #include <filesystem>
@@ -403,6 +404,45 @@ namespace sky::editor {
             image->SetTexture(texture);
             return image;
         });
+        auto registerExternalPanel = [this](IEditorPanelProvider *provider) {
+            if (!provider)
+                return;
+            const std::string id       = provider->GetId();
+            const std::string title    = provider->GetTitle();
+            const std::string actionId = provider->GetMenuActionId();
+            if (id.empty())
+                return;
+            panelRegistry.Register({id, title});
+            if (CommandService *panelCmds = provider->GetCommands())
+                shell.SetPanelCommands(id, panelCmds);
+            shell.RegisterPanelView(id, [this, id]() -> std::unique_ptr<sky::ui::UIElement> {
+                if (auto *live = EditorPanelProviderRegistry::Get()->Find(id))
+                    return live->CreateView(renderer.GetTextSystem());
+                return nullptr;
+            });
+            if (!actionId.empty()) {
+                EditorActionRegistry::Get()->Add({.id     = actionId,
+                                                  .label  = title,
+                                                  .menu   = EditorMenu::View,
+                                                  .order  = provider->GetMenuOrder(),
+                                                  .invoke = [this, id]() { shell.SetPanelVisible(id, true); }});
+                if (std::find(externalPanelActions.begin(), externalPanelActions.end(), actionId) == externalPanelActions.end())
+                    externalPanelActions.push_back(actionId);
+            }
+        };
+        auto unregisterExternalPanel = [this](const std::string &id, const std::string &actionId) {
+            shell.SetPanelVisible(id, false);
+            shell.RegisterPanelView(id, {});
+            shell.SetPanelCommands(id, nullptr);
+            panelRegistry.Unregister(id);
+            if (!actionId.empty()) {
+                EditorActionRegistry::Get()->Remove("global", actionId);
+                std::erase(externalPanelActions, actionId);
+            }
+        };
+        for (IEditorPanelProvider *provider : EditorPanelProviderRegistry::Get()->Entries())
+            registerExternalPanel(provider);
+        EditorPanelProviderRegistry::Get()->SetHostObserver(std::move(registerExternalPanel), std::move(unregisterExternalPanel));
         shellTarget = MakeShellTarget(&shell);
         shell.Rebuild();
 

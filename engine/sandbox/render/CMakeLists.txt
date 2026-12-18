@@ -10,7 +10,7 @@ endif ()
 
 set(EDITOR_RENDER_LIBS Aurora.Adaptor.Static Aurora.Core.Static)
 if (NOT WIN32)
-    list(APPEND EDITOR_RENDER_LIBS UIRender Aurora.RHI.Static Aurora.Pipeline.Static)
+    list(APPEND EDITOR_RENDER_LIBS Aurora.RHI.Static Aurora.Pipeline.Static)
 endif ()
 sky_add_library(TARGET EditorRender STATIC
     SOURCES

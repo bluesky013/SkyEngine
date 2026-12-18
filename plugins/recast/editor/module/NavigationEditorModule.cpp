@@ -38,9 +38,9 @@ namespace sky::ai {
     public:
         bool Init(const StartArguments &) override
         {
-            service        = std::make_shared<NavigationEditorService>();
-            auto extension = std::make_unique<NavigationEditorExtension>(service);
-            editor::EditorExtensionRegistry::Get()->Add(std::move(extension));
+            service         = std::make_shared<NavigationEditorService>();
+            auto extension  = std::make_unique<NavigationEditorExtension>(service);
+            stagedExtension = editor::EditorExtensionRegistry::Get()->Add(std::move(extension));
             return true;
         }
         void Tick(float) override
@@ -50,6 +50,7 @@ namespace sky::ai {
         }
         void Shutdown() override
         {
+            stagedExtension.Reset();
             if (service)
                 service->Deactivate();
             service.reset();
@@ -57,6 +58,7 @@ namespace sky::ai {
 
     private:
         std::shared_ptr<NavigationEditorService> service;
+        editor::ScopedEditorExtension            stagedExtension;
     };
 } // namespace sky::ai
 REGISTER_MODULE_TAGGED(sky::ai::NavigationEditorModule)
