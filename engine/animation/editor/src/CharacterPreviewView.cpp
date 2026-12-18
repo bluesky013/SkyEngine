@@ -1,6 +1,7 @@
 #include "animation/editor/CharacterPreviewView.h"
 
 #include <algorithm>
+#include <animation/core/Skeleton.h>
 #include <array>
 #include <cmath>
 #include <core/type/TypeInfo.h>
@@ -256,14 +257,20 @@ namespace sky::animation::editor {
                 const auto                                &rig = preview.Rig();
                 if (!rig.resource)
                     return rows;
-                std::vector<bool>     visible(rig.resource->GetNumBones(), false);
-                std::vector<uint32_t> depth(visible.size(), 0);
-                for (uint32_t i = 0; i < visible.size(); ++i) {
-                    const auto parent = rig.resource->GetBoneByIndex(static_cast<BoneIndex>(i))->parent;
-                    visible[i]        = parent == INVALID_BONE_ID || (parent < i && visible[parent] && !collapsed.contains(parent));
-                    depth[i]          = parent < i ? depth[parent] + 1 : 0;
-                    if (visible[i])
-                        rows.emplace_back(i, depth[i]);
+                // Proper DFS from roots so BFS / arbitrary-order skeletons display nested correctly.
+                auto visit = [&](auto &self, BoneIndex idx, uint32_t depth) -> void {
+                    const Bone *bone = rig.resource->GetBoneByIndex(idx);
+                    if (bone == nullptr)
+                        return;
+                    rows.emplace_back(static_cast<uint32_t>(idx), depth);
+                    if (collapsed.contains(static_cast<uint32_t>(idx)))
+                        return;
+                    for (const BoneIndex child : bone->children)
+                        self(self, child, depth + 1);
+                };
+                for (const Bone *root : rig.resource->GetRoots()) {
+                    if (root != nullptr)
+                        visit(visit, root->index, 0);
                 }
                 return rows;
             }
@@ -424,9 +431,11 @@ namespace sky::animation::editor {
         }
         impl->overrides.parameters.clear();
         for (const auto &p : impl->preview.Playback().parameters) {
-            const bool boolean = std::holds_alternative<bool>(p.value);
-            impl->overrides.parameters.push_back(
-                {p.id, p.name, boolean, boolean ? std::get<bool>(p.value) : false, boolean ? 0.f : std::get<float>(p.value)});
+            if (const auto *bVal = std::get_if<bool>(&p.value)) {
+                impl->overrides.parameters.push_back({p.id, p.name, true, *bVal, 0.f});
+            } else if (const auto *fVal = std::get_if<float>(&p.value)) {
+                impl->overrides.parameters.push_back({p.id, p.name, false, false, *fVal});
+            }
         }
         impl->form->Refresh();
         impl->form->SynchronizeLayout();
@@ -530,7 +539,7 @@ namespace sky::animation::editor {
             }
             CommandService &History() override
             {
-                return panel->History();
+                return panel ? panel->History() : fallbackCommands;
             }
             bool IsDirty() const override
             {
@@ -567,6 +576,7 @@ namespace sky::animation::editor {
             std::shared_ptr<CharacterPreview>        preview;
             std::string                              scope = "assetViewer";
             CharacterPreviewPanel                   *panel = nullptr;
+            CommandService                           fallbackCommands;
             std::unique_ptr<CharacterPreviewActions> actions;
         };
     } // namespace

@@ -10,7 +10,7 @@
 #include <aurora/adaptor/assets/MaterialInstanceAsset.h>
 #include <aurora/adaptor/assets/MaterialReflection.h>
 #include <aurora/adaptor/assets/MeshAsset.h>
-#include <aurora/adaptor/assets/SkeletonAsset.h>
+#include <animation/assets/SkeletonAsset.h>
 #include <aurora/adaptor/assets/SkinAsset.h>
 #include <aurora/adaptor/components/AuroraComponentData.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
@@ -216,8 +216,10 @@ namespace sky::aurora {
             .Member<&EnvironmentData::gi>("gi")
             .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(SceneGiSettings{}));
         context->Register<SkeletalPoseMode>("SkeletalPoseMode")
+            .EnumRange(SkeletalPoseMode::ReferencePose, SkeletalPoseMode::END)
             .Enum(SkeletalPoseMode::ReferencePose, "ReferencePose")
-            .Enum(SkeletalPoseMode::SameActorAnimation, "SameActorAnimation");
+            .Enum(SkeletalPoseMode::SameActorAnimation, "SameActorAnimation")
+            .Enum(SkeletalPoseMode::FollowActorPose, "FollowActorPose");
         context->Register<SkeletalMeshComponentData>("SkeletalMeshComponentData")
             .Member<&SkeletalMeshComponentData::mesh>("mesh")
             .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<Mesh>::ASSET_TYPE))
@@ -228,6 +230,7 @@ namespace sky::aurora {
             .Member<&SkeletalMeshComponentData::material>("material")
             .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<Material>::ASSET_TYPE))
             .Member<&SkeletalMeshComponentData::pose>("pose")
+            .Member<&SkeletalMeshComponentData::poseTargetActor>("poseTargetActor")
             .Member<&SkeletalMeshComponentData::castShadow>("castShadow")
             .Member<&SkeletalMeshComponentData::receiveShadow>("receiveShadow");
         context->Register<StaticMeshComponentData>("StaticMeshComponentData")

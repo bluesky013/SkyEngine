@@ -284,16 +284,29 @@ namespace sky::aurora {
                     issues.push_back({RendererErrorCode::INVALID_ARGUMENT, "Skeletal source returned an incompatible resource tuple"});
                 } else if (config.pose == SkeletalPoseMode::ReferencePose) {
                     models = candidate.referenceModels;
-                } else if (config.pose == SkeletalPoseMode::SameActorAnimation) {
+                } else if (config.pose == SkeletalPoseMode::SameActorAnimation || config.pose == SkeletalPoseMode::FollowActorPose) {
                     const auto *source = Interface<ISkeletalPoseSource>::Get()->GetApi();
+                    Uuid        poseActorId = actor.GetUuid();
+                    if (config.pose == SkeletalPoseMode::FollowActorPose) {
+                        if (config.poseTargetActor) {
+                            poseActorId = config.poseTargetActor;
+                        } else if (auto *tr = actor.GetComponent<TransformComponent>(); tr && tr->GetParent() && tr->GetParent()->GetActor()) {
+                            poseActorId = tr->GetParent()->GetActor()->GetUuid();
+                        } else {
+                            poseActorId = {};
+                        }
+                    }
                     if (!source) {
-                        issues.push_back({RendererErrorCode::UNSUPPORTED, "SameActorAnimation requires an animation pose provider"});
+                        issues.push_back({RendererErrorCode::UNSUPPORTED, "Animated pose mode requires an animation pose provider"});
+                        valid = false;
+                    } else if (!poseActorId) {
+                        issues.push_back({RendererErrorCode::INVALID_ARGUMENT, "FollowActorPose has no poseTargetActor or parent actor"});
                         valid = false;
                     } else {
-                        const auto found   = source->Describe(world.Get(), actor.GetUuid());
+                        const auto found   = source->Describe(world.Get(), poseActorId);
                         auto       pose    = source->Query(found.instance, candidate.skeleton);
                         const bool current = pose.instance.world == world.Get() && pose.instance.worldEpoch == world->GetRuntimeId() &&
-                                             pose.instance.actor == actor.GetUuid() && pose.instance.generation;
+                                             pose.instance.actor == poseActorId && pose.instance.generation;
                         posePending = current && pose.state == SkeletalPoseState::Pending;
                         valid       = current && pose.state == SkeletalPoseState::Ready && pose.skeleton == candidate.skeleton && pose.revision;
                         if (valid) {

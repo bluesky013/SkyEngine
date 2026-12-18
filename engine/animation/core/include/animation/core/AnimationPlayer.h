@@ -1,48 +1,53 @@
-//
-// Created by blues on 2026/1/1.
-//
-
 #pragma once
 
 #include <animation/core/AnimationClip.h>
+#include <animation/core/AnimationEvent.h>
+#include <core/util/Uuid.h>
 
 namespace sky {
 
+    struct AnimPlaybackAdvanceResult {
+        float prevTime   = 0.f;
+        float currTime   = 0.f;
+        bool  loopedWrap = false;
+        bool  reachedEnd = false;
+    };
+
     class AnimationSequencePlayer {
     public:
-        AnimationSequencePlayer()  = default;
-        ~AnimationSequencePlayer() = default;
+        AnimationSequencePlayer() = default;
 
-        AnimationStatus SetPlaying(bool play);
-        void            SetLoop(bool loop);
+        void               SetClip(const AnimClipPtr &inClip);
+        const AnimClipPtr &GetClip() const noexcept { return clip; }
 
-        AnimationStatus SetClip(const AnimClipPtr &inClip);
-        AnimationStatus SetPlayRate(float rate);
-        AnimationStatus Seek(float time);
-        void            Stop();
+        void  SetPlaying(bool inPlaying) noexcept { playing = inPlaying; }
+        bool  IsPlaying() const noexcept { return playing; }
+        void  SetLoop(bool inLoop) noexcept { loop = inLoop; }
+        bool  IsLoop() const noexcept { return loop; }
+        bool  SetPlayRate(float rate) noexcept;
+        float GetPlayRate() const noexcept { return playRate; }
 
-        AnimationStatus Tick(float deltaTime);
-        AnimationStatus Advance(float deltaTime);
+        float  GetCurrentTime() const noexcept { return currentTime; }
+        double GetElapsedTime() const noexcept { return elapsedTime; }
+        float  GetDuration() const noexcept { return clip ? clip->GetDuration() : 0.f; }
 
-        FORCEINLINE float GetCurrentTime() const
-        {
-            return currentTime;
-        }
-        FORCEINLINE bool IsPlaying() const
-        {
-            return playing;
-        }
+        void Stop() noexcept;
+        bool Seek(float timeSeconds) noexcept;
+
+        // Advances playback clock, optionally collecting crossed clip markers into outEvents.
+        AnimPlaybackAdvanceResult Advance(float                     deltaTime,
+                                          float                     weight    = 1.f,
+                                          const Uuid               &sourceId  = {},
+                                          animation::AnimEventQueue *outEvents = nullptr);
 
     private:
-        void Reset();
-
         AnimClipPtr clip;
-
-        float currentTime = 0.f;
-        float playRate    = 1.f;
-
-        bool playing = false;
-        bool looping = false;
+        float       currentTime = 0.f;
+        double      elapsedTime = 0.0;
+        float       playRate    = 1.f;
+        bool        playing     = true;
+        bool        loop        = true;
+        bool        atStartZero = true;
     };
 
 } // namespace sky

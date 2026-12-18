@@ -1,91 +1,166 @@
 #include <animation/builder/ClipBuilder.h>
 
 #include <animation/assets/AnimationAsset.h>
-
-#include <core/logger/Logger.h>
+#include <animation/assets/SkeletonAsset.h>
+#include <animation/authoring/AnimationClipCompressor.h>
+#include <framework/asset/AssetBuilderManager.h>
+#include <framework/asset/AssetDataBase.h>
 #include <framework/asset/AssetManager.h>
-#include <framework/serialization/BinaryArchive.h>
 
-#include <string>
+namespace sky::animation {
 
-static const char *TAG = "ContentAnimationBuilder";
-
-namespace sky::builder {
-
-    std::string_view AnimationBuilder::QueryType(const std::string &ext) const
+    std::string_view ClipBuilder::QueryType(const std::string &ext) const
     {
-        if (ext == ".clip") {
-            return AssetTraits<AnimationClip>::ASSET_TYPE;
-        }
-        return {};
+        return ext == ".anim" ? AssetTraits<AnimationClip>::ASSET_TYPE : std::string_view{};
     }
 
-    void AnimationBuilder::RequestClip(const AssetBuildRequest &request, AssetBuildResult &result)
+    void ClipBuilder::Request(const AssetBuildRequest &request, AssetBuildResult &result)
     {
-        if (request.file == nullptr) {
-            result.retCode = AssetBuildRetCode::FAILED;
-            result.error   = "no source file";
-            LOG_E(TAG, "no source file for %s", request.assetInfo->path.GetStr().c_str());
+        result.retCode = AssetBuildRetCode::FAILED;
+        result.error.clear();
+        if (!request.assetInfo || !request.file) {
+            result.error = "clip cook request lacks assetInfo or source file";
+            return;
+        }
+        if (request.assetInfo->ext != ".anim") {
+            result.error = "unsupported animation clip source extension: " + request.assetInfo->ext;
             return;
         }
 
-        auto *manager = AssetManager::Get();
-        auto  asset   = std::static_pointer_cast<Asset<AnimationClip>>(
-            manager->CreateBuildAsset(request.assetInfo->uuid, Name(AssetTraits<AnimationClip>::ASSET_TYPE.data())));
-        if (!asset) {
-            result.retCode = AssetBuildRetCode::FAILED;
-            result.error   = "animation clip handler is unavailable";
+        AnimationClip    clip;
+        Uuid             skeletonUuid;
+        AnimAclBuildHint aclHint;
+
+        std::string text;
+        if (!request.file->ReadString(text) || text.empty()) {
+            result.error = "failed to read .anim JSON source";
+            return;
+        }
+        if (const auto s = ParseAnimJsonSource(text, clip, skeletonUuid, aclHint); !s) {
+            result.error = s.message;
             return;
         }
 
-        auto               archive = request.file->ReadAsArchive();
-        BinaryInputArchive bin(*archive);
+        // Preserve explicit source frame count before key reduction.
+        if (!clip.HasExplicitFrameCount()) {
+            clip.SetSourceFrameCount(clip.GetFrameCount());
+        }
 
-        auto      &data   = asset->Data();
-        const auto status = data.LoadSource(bin);
-        if (!status) {
-            result.retCode = AssetBuildRetCode::FAILED;
-            result.error   = status.message;
-            LOG_E(TAG, "%s: %s", request.assetInfo->path.GetStr().c_str(), status.message.c_str());
+        const auto &bundle  = request.bundle.empty() ? request.target : request.bundle;
+        auto       *manager = AssetManager::Get();
+        if (manager == nullptr) {
+            result.error = "AssetManager is unavailable";
             return;
         }
 
-        for (auto &channel : data.nodeChannels) {
-            const auto compressionStatus = channel.Compress();
-            if (!compressionStatus) {
-                result.error   = compressionStatus.message;
-                result.retCode = AssetBuildRetCode::FAILED;
-                return;
+        // Validate referenced skeleton and resolve synchronously without touching cook/load worker pools.
+        if (skeletonUuid) {
+            AssetSourcePtr skelSrc;
+            if (auto *db = AssetDataBase::Get()) {
+                skelSrc = db->FindAsset(skeletonUuid);
+                if (skelSrc) {
+                    std::string resolvedType;
+                    if (auto *b = AssetBuilderManager::Get()->QueryBuilder(skelSrc->ext)) {
+                        resolvedType = std::string(b->QueryType(skelSrc->ext));
+                    } else if (skelSrc->ext == ".skeleton") {
+                        resolvedType = std::string(AssetTraits<Skeleton>::ASSET_TYPE);
+                    }
+                    if (!resolvedType.empty() && resolvedType != AssetTraits<Skeleton>::ASSET_TYPE) {
+                        result.error = "clip skeleton dependency has wrong asset type: " + resolvedType;
+                        return;
+                    }
+                } else {
+                    GeneratedAssetRecord genRec;
+                    if (db->GetGenerated(skeletonUuid, genRec) && !genRec.type.empty() &&
+                        genRec.type != AssetTraits<Skeleton>::ASSET_TYPE) {
+                        result.error = "clip skeleton dependency has wrong generated asset type: " + genRec.type;
+                        return;
+                    }
+                }
+            }
+
+            SkeletonPtr skeleton;
+            if (const auto cached = manager->FindAsset<Skeleton>(skeletonUuid); cached && cached->IsLoaded()) {
+                AnimationStatus skelStatus;
+                skeleton = FetchOrCreateSkeletonByAsset(cached, &skelStatus);
+            }
+            if (!skeleton) {
+                AssetProductInspection insp;
+                if (manager->InspectProduct(skeletonUuid, bundle, insp) && insp.type == AssetTraits<Skeleton>::ASSET_TYPE && insp.payload) {
+                    BinaryInputArchive skelBin(*insp.payload);
+                    SkeletonAssetData  skelData;
+                    skelData.Load(skelBin);
+                    if (skelData.IsLoadValid()) {
+                        skeleton = Skeleton::BuildSkeleton(skelData);
+                    }
+                }
+            }
+            if (!skeleton && skelSrc && skelSrc->ext == ".skeleton") {
+                if (auto *db = AssetDataBase::Get()) {
+                    if (const auto srcFile = db->OpenFile(skelSrc)) {
+                        std::string skelJson;
+                        SkeletonData skelData;
+                        if (srcFile->ReadString(skelJson) && ParseSkeletonSource(skelJson, skelData)) {
+                            skeleton = Skeleton::BuildSkeleton(skelData);
+                        }
+                    }
+                }
+            }
+
+            if (skeleton) {
+                if (const auto s = clip.Validate(*skeleton); !s) {
+                    result.error = s.message;
+                    return;
+                }
+                if (aclHint.enabled && clip.GetFrameCount() > 0 && clip.GetFrameRate() > 0.f) {
+                    AclCompressionSettings compSettings;
+                    compSettings.enabled          = true;
+                    compSettings.errorThreshold   = aclHint.errorThreshold;
+                    compSettings.compressionLevel = aclHint.compressionLevel;
+                    AnimationCompressedClip compressed;
+                    if (const auto compStatus = AnimationClipCompressor::Compress(clip, *skeleton, compSettings, compressed); !compStatus) {
+                        result.error = compStatus.message;
+                        return;
+                    }
+                    clip.GetCompressedPayloadMutable() = std::move(compressed);
+                }
             }
         }
 
-        // Lay the compressed channels out into the channel table + product bulk.
-        auto bulk = data.BuildBulk();
-        asset->AddBulk(bulk.data(), bulk.size());
+        clip.CompressAllPlateaus();
 
-        asset->ResetDependencies();
-        if (data.skeleton) {
-            AddAssetDependency(asset, request, data.skeleton);
+        const auto product = manager->CreateBuildAsset(request.assetInfo->uuid, Name(AssetTraits<AnimationClip>::ASSET_TYPE.data()));
+        if (!product) {
+            result.error = "AnimationClip asset handler unavailable";
+            return;
+        }
+        const auto asset = std::static_pointer_cast<Asset<AnimationClip>>(product);
+        if (const auto s = asset->Data().PopulateFromClip(clip, skeletonUuid, aclHint); !s) {
+            result.error = s.message;
+            return;
         }
 
-        const auto saved = manager->SaveAsset(asset, request.bundle, request.publication);
-        if (!saved) {
-            result.retCode = AssetBuildRetCode::FAILED;
-            result.error   = saved.Describe();
+        std::vector<uint8_t> bulk;
+        if (const auto s = asset->Data().BuildBulk(bulk); !s) {
+            result.error = s.message;
+            return;
+        }
+        if (!bulk.empty()) {
+            asset->AddBulk(bulk.data(), bulk.size());
+        }
+
+        asset->ResetDependencies();
+        request.assetInfo->dependencies.clear();
+        if (skeletonUuid) {
+            asset->AddDependencies(skeletonUuid);
+            request.assetInfo->dependencies.push_back(skeletonUuid);
+        }
+
+        if (const auto status = manager->SaveAsset(product, bundle, request.publication); !status) {
+            result.error = status.Describe();
             return;
         }
         result.retCode = AssetBuildRetCode::SUCCESS;
-        LOG_I(TAG, "built animation clip '%s' (%u channels)", request.assetInfo->path.GetStr().c_str(),
-              static_cast<uint32_t>(data.nodeChannels.size()));
     }
 
-    void AnimationBuilder::Request(const AssetBuildRequest &request, AssetBuildResult &result)
-    {
-        result.retCode = AssetBuildRetCode::FAILED;
-
-        if (request.assetInfo->ext == ".clip") {
-            RequestClip(request, result);
-        }
-    }
-
-} // namespace sky::builder
+} // namespace sky::animation

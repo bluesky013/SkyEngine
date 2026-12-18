@@ -1,6 +1,7 @@
 #include "GltfSkinSource.h"
 #include <aurora/cook/mesh/MeshSource.h>
 
+#include <animation/core/AnimationMath.h>
 #include <assimp/Importer.hpp>
 #include <assimp/postprocess.h>
 #include <assimp/scene.h>
@@ -389,5 +390,189 @@ namespace sky::aurora::cook {
         }
         out = std::move(sources.front());
         return true;
+    }
+
+    MeshCookStatus LoadMeshAnimationClips(const std::vector<uint8_t> &bytes,
+                                          const std::string          &ext,
+                                          const Skeleton             &skeleton,
+                                          std::vector<AnimClipPtr>   &outClips)
+    {
+        outClips.clear();
+        Assimp::Importer  importer;
+        const std::string hint  = !ext.empty() && ext[0] == '.' ? ext.substr(1) : ext;
+        const auto       *scene = importer.ReadFileFromMemory(bytes.data(), bytes.size(), aiProcess_PopulateArmatureData, hint.c_str());
+        if (scene == nullptr) {
+            return Invalid(std::string("Assimp animation import failed: ") + importer.GetErrorString());
+        }
+        if (scene->mNumAnimations == 0) {
+            return {};
+        }
+
+        // Map leaf bone names (when unambiguous) and full canonical paths to skeleton bone names.
+        std::unordered_map<std::string, Name> leafToBone;
+        std::unordered_set<std::string>       ambiguousLeaves;
+        for (size_t i = 0; i < skeleton.GetNumBones(); ++i) {
+            const Bone       *b    = skeleton.GetBoneByIndex(static_cast<BoneIndex>(i));
+            const std::string full = std::string(b->name.GetStr());
+            const size_t      pos  = full.find_last_of('/');
+            const std::string leaf = (pos != std::string::npos) ? full.substr(pos + 1) : full;
+            if (!leafToBone.emplace(leaf, b->name).second) {
+                ambiguousLeaves.insert(leaf);
+            }
+        }
+        for (const auto &amb : ambiguousLeaves) {
+            leafToBone.erase(amb);
+        }
+
+        auto resolveChannelBone = [&](const std::string &nodeName) -> Name {
+            const Name direct(nodeName.c_str());
+            if (skeleton.FindBoneIndex(direct) != INVALID_BONE_ID) {
+                return direct;
+            }
+            const auto it = leafToBone.find(nodeName);
+            return it != leafToBone.end() ? it->second : Name{};
+        };
+
+        for (uint32_t a = 0; a < scene->mNumAnimations; ++a) {
+            const aiAnimation *anim = scene->mAnimations[a];
+            if (anim == nullptr || anim->mNumChannels == 0) {
+                continue;
+            }
+            if (!std::isfinite(anim->mDuration) || anim->mDuration < 0.0) {
+                return Invalid("animation clip has non-finite or negative duration");
+            }
+            const float tps = (anim->mTicksPerSecond > 0.0 && std::isfinite(anim->mTicksPerSecond))
+                                  ? static_cast<float>(anim->mTicksPerSecond)
+                                  : 30.f;
+            constexpr float    kTargetFps     = 30.f;
+            constexpr uint32_t kMaxClipFrames = 360000u;
+            const double       durSec         = anim->mDuration > 0.0 ? (anim->mDuration / static_cast<double>(tps)) : 0.0;
+            const double       rawFrames      = std::ceil(durSec * static_cast<double>(kTargetFps)) + 1.0;
+            if (!std::isfinite(durSec) || !std::isfinite(rawFrames) || rawFrames > static_cast<double>(kMaxClipFrames)) {
+                return Invalid("animation clip duration exceeds frame limit");
+            }
+            const uint32_t frameCount = std::max(1u, static_cast<uint32_t>(rawFrames));
+
+            std::string clipName = anim->mName.C_Str();
+            if (clipName.empty()) {
+                clipName = "Take_" + std::to_string(a);
+            }
+            auto clip = CounterPtr<AnimationClip>(new AnimationClip(Name(clipName.c_str())));
+            clip->SetFrameRate(kTargetFps);
+            clip->SetSourceFrameCount(frameCount);
+
+            for (uint32_t c = 0; c < anim->mNumChannels; ++c) {
+                const aiNodeAnim *ch = anim->mChannels[c];
+                if (ch == nullptr) {
+                    continue;
+                }
+                const Name boneName = resolveChannelBone(ch->mNodeName.C_Str());
+                if (boneName.Empty()) {
+                    continue;
+                }
+                if (clip->FindTrack(boneName) != nullptr) {
+                    continue;
+                }
+                AnimBoneTrack track;
+                track.boneName = boneName;
+
+                auto tickToFrame = [&](double tick, AnimTimeKey &outFrame) -> bool {
+                    if (!std::isfinite(tick)) {
+                        return false;
+                    }
+                    const double sec    = std::max(0.0, tick / static_cast<double>(tps));
+                    const double scaled = sec * static_cast<double>(kTargetFps);
+                    if (!std::isfinite(scaled) || scaled > static_cast<double>(kMaxClipFrames)) {
+                        return false;
+                    }
+                    outFrame = static_cast<AnimTimeKey>(std::llround(scaled));
+                    return true;
+                };
+                const auto isFiniteVec3 = [](const aiVector3D &v) -> bool {
+                    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+                };
+
+                std::vector<std::pair<AnimTimeKey, Vector3>> posKeys;
+                posKeys.reserve(ch->mNumPositionKeys);
+                for (uint32_t k = 0; k < ch->mNumPositionKeys; ++k) {
+                    AnimTimeKey frame = 0;
+                    const auto &v     = ch->mPositionKeys[k].mValue;
+                    if (!tickToFrame(ch->mPositionKeys[k].mTime, frame) || !isFiniteVec3(v)) {
+                        return Invalid("animation position key has non-finite timestamp or value");
+                    }
+                    posKeys.emplace_back(frame, Vector3{v.x, v.y, v.z});
+                }
+                std::stable_sort(posKeys.begin(), posKeys.end(),
+                                 [](const auto &lhs, const auto &rhs) { return lhs.first < rhs.first; });
+                for (const auto &[frame, val] : posKeys) {
+                    if (!track.position.times.empty() && frame == track.position.times.back()) {
+                        track.position.values.back() = val;
+                    } else {
+                        track.position.times.push_back(frame);
+                        track.position.values.push_back(val);
+                    }
+                }
+
+                std::vector<std::pair<AnimTimeKey, Vector3>> scaleKeys;
+                scaleKeys.reserve(ch->mNumScalingKeys);
+                for (uint32_t k = 0; k < ch->mNumScalingKeys; ++k) {
+                    AnimTimeKey frame = 0;
+                    const auto &v     = ch->mScalingKeys[k].mValue;
+                    if (!tickToFrame(ch->mScalingKeys[k].mTime, frame) || !isFiniteVec3(v)) {
+                        return Invalid("animation scale key has non-finite timestamp or value");
+                    }
+                    scaleKeys.emplace_back(frame, Vector3{v.x, v.y, v.z});
+                }
+                std::stable_sort(scaleKeys.begin(), scaleKeys.end(),
+                                 [](const auto &lhs, const auto &rhs) { return lhs.first < rhs.first; });
+                for (const auto &[frame, val] : scaleKeys) {
+                    if (!track.scale.times.empty() && frame == track.scale.times.back()) {
+                        track.scale.values.back() = val;
+                    } else {
+                        track.scale.times.push_back(frame);
+                        track.scale.values.push_back(val);
+                    }
+                }
+
+                std::vector<std::pair<AnimTimeKey, Quaternion>> rotKeys;
+                rotKeys.reserve(ch->mNumRotationKeys);
+                for (uint32_t k = 0; k < ch->mNumRotationKeys; ++k) {
+                    AnimTimeKey frame = 0;
+                    const auto &rq    = ch->mRotationKeys[k].mValue;
+                    if (!tickToFrame(ch->mRotationKeys[k].mTime, frame) || !std::isfinite(rq.w) || !std::isfinite(rq.x) ||
+                        !std::isfinite(rq.y) || !std::isfinite(rq.z)) {
+                        return Invalid("animation rotation key has non-finite timestamp or value");
+                    }
+                    Quaternion  q(rq.w, rq.x, rq.y, rq.z);
+                    const float lenSq = q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z;
+                    if (!std::isfinite(lenSq) || lenSq <= 1e-12f) {
+                        return Invalid("animation rotation key has zero-length quaternion");
+                    }
+                    q.Normalize();
+                    rotKeys.emplace_back(frame, q);
+                }
+                std::stable_sort(rotKeys.begin(), rotKeys.end(),
+                                 [](const auto &lhs, const auto &rhs) { return lhs.first < rhs.first; });
+                for (auto &[frame, q] : rotKeys) {
+                    if (!track.rotation.values.empty()) {
+                        q = animation::AlignHemisphere(q, track.rotation.values.back());
+                    }
+                    if (!track.rotation.times.empty() && frame == track.rotation.times.back()) {
+                        track.rotation.values.back() = q;
+                    } else {
+                        track.rotation.times.push_back(frame);
+                        track.rotation.values.push_back(q);
+                    }
+                }
+                if (const auto s = clip->AddTrack(std::move(track)); !s) {
+                    return Invalid(s.message);
+                }
+            }
+
+            if (!clip->GetTracks().empty() && clip->Validate(skeleton)) {
+                outClips.push_back(std::move(clip));
+            }
+        }
+        return {};
     }
 } // namespace sky::aurora::cook

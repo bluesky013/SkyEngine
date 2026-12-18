@@ -1,6 +1,10 @@
 #pragma once
+
 #include <animation/AnimationSourceTypes.h>
+
 namespace sky {
+    class Skeleton;
+
     class IAnimationSkeletonSource {
     public:
         virtual uint64_t GetChangeSerial() const

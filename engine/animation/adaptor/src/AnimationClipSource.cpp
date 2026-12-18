@@ -3,67 +3,75 @@
 #include <animation/assets/AnimationAsset.h>
 #include <framework/asset/AssetManager.h>
 
-namespace sky::content {
+namespace sky::animation {
+
     namespace {
-        class RequestOperation final : public IAnimationSourceRequest<AnimationClip> {
+        class ClipSourceRequest final : public IAnimationSourceRequest<AnimationClip> {
         public:
-            explicit RequestOperation(const Uuid &id) : assetId(id)
+            explicit ClipSourceRequest(const Uuid &id) : assetId(id)
             {
-                if (assetId) {
-                    asset = AssetManager::Get()->LoadAsset<AnimationClip>(assetId, AssetLoadPolicy::ProductsOnly);
+                if (auto *mgr = AssetManager::Get(); mgr != nullptr && assetId) {
+                    asset = mgr->LoadAsset<AnimationClip>(assetId, AssetLoadPolicy::ProductsOnly);
                 }
             }
+
             AnimationSourceResult<AnimationClip> Poll() override
             {
-                AnimationSourceResult<AnimationClip> result;
-                result.assetLease    = asset;
-                result.version.asset = assetId;
-                if (!asset || asset->GetStatus() == AssetBase::Status::FAILED) {
-                    result.state  = AnimationSourceState::Error;
-                    result.status = {AnimationError::InvalidAsset,
-                                     "AnimationClip asset is missing, has the wrong type, or failed to load: " + assetId.ToString()};
-                    return result;
+                AnimationSourceResult<AnimationClip> res;
+                res.version.asset = assetId;
+                if (!asset) {
+                    res.state  = AnimationSourceState::Error;
+                    res.status = AnimationStatus::Error(AnimationError::MissingClip, "AnimationClip asset could not be requested");
+                    return res;
+                }
+                if (asset->GetStatus() == AssetBase::Status::FAILED) {
+                    res.state  = AnimationSourceState::Error;
+                    res.status = AnimationStatus::Error(AnimationError::InvalidAsset, "AnimationClip product failed to load");
+                    return res;
                 }
                 if (!asset->IsLoaded()) {
-                    return result;
+                    res.state = AnimationSourceState::Pending;
+                    return res;
                 }
-                result.version.generation = asset->GetInstanceId();
-                result.version.revision   = asset->GetRevision();
-                if (!resource) {
-                    resource = CreateAnimationClipFromAsset(asset, &result.status);
+                AnimationStatus status;
+                auto            clip = FetchOrCreateAnimationClipByAsset(asset, &status);
+                if (!clip || !status) {
+                    res.state  = AnimationSourceState::Error;
+                    res.status = status ? AnimationStatus::Error(AnimationError::InvalidAsset, "AnimationClip instantiation failed") : status;
+                    return res;
                 }
-                if (!resource) {
-                    result.state = AnimationSourceState::Error;
-                    if (result.status) {
-                        result.status = {AnimationError::InvalidAsset, "AnimationClip resource validation failed"};
-                    }
-                    return result;
-                }
-                result.resource     = resource;
-                result.skeletonHint = asset->Data().skeleton;
-                result.state        = AnimationSourceState::Ready;
-                return result;
+                res.assetLease         = asset;
+                res.resource           = std::move(clip);
+                res.skeletonHint       = asset->Data().skeleton;
+                res.version.generation = asset->GetInstanceId();
+                res.version.revision   = asset->GetRevision();
+                res.state              = AnimationSourceState::Ready;
+                res.status             = AnimationStatus::Ok();
+                return res;
             }
 
         private:
             Uuid                                  assetId;
             std::shared_ptr<Asset<AnimationClip>> asset;
-            CounterPtr<AnimationClip>             resource;
         };
-        class Source final : public IAnimationClipSource {
+
+        class AnimationClipSourceImpl final : public IAnimationClipSource {
         public:
-            uint64_t GetChangeSerial() const override
-            {
-                return AssetManager::Get()->GetProductChangeSerial();
-            }
             AnimationSourceRequest<AnimationClip> Request(const Uuid &id) override
             {
-                return AnimationSourceRequest<AnimationClip>{std::make_shared<RequestOperation>(id)};
+                return AnimationSourceRequest<AnimationClip>(std::make_shared<ClipSourceRequest>(id));
+            }
+            uint64_t GetChangeSerial() const override
+            {
+                auto *mgr = AssetManager::Get();
+                return mgr != nullptr ? mgr->GetProductChangeSerial() : 0u;
             }
         };
     } // namespace
+
     std::unique_ptr<IAnimationClipSource> CreateAnimationClipSource()
     {
-        return std::make_unique<Source>();
+        return std::make_unique<AnimationClipSourceImpl>();
     }
-} // namespace sky::content
+
+} // namespace sky::animation

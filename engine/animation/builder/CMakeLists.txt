@@ -1,9 +1,10 @@
-file(GLOB_RECURSE SOURCES src/* include/*)
+file(GLOB_RECURSE SOURCES src/*.cpp include/*.h)
 sky_add_library(TARGET Animation.Builder.Static STATIC
     SOURCES ${SOURCES}
     PUBLIC_INC include
-    LINK_LIBS Animation.Assets.Static Framework
+    LINK_LIBS Animation.Authoring.Static Animation.Assets.Static Framework
 )
+set_target_properties(Animation.Builder.Static PROPERTIES POSITION_INDEPENDENT_CODE ON)
 sky_add_module(TARGET Animation.Builder
     SOURCES module/AnimationBuilderModule.cpp
     LINK_LIBS Animation.Builder.Static
@@ -17,7 +18,7 @@ if (TARGET Animation.ModuleTest)
     endif ()
 endif ()
 if (SKY_BUILD_TEST)
-    file(GLOB_RECURSE TEST_FILES test/*)
+    file(GLOB_RECURSE TEST_FILES test/*.cpp)
     sky_add_test(TARGET Animation.BuilderTest
         SOURCES ${TEST_FILES}
         LIBS Animation.Builder.Static 3rdParty::googletest

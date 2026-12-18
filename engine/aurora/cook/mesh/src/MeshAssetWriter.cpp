@@ -58,10 +58,10 @@ namespace sky::aurora::cook {
         out.indexSize    = mesh.indexData.size();
     }
 
-    void WriteSkeletonAsset(const CookMeshSource &source, SkeletonAssetData &out)
+    void WriteSkeletonAsset(const CookMeshSource &source, animation::SkeletonAssetData &out)
     {
         out.clear();
-        out.version = SkeletonAssetData::CURRENT_VERSION;
+        out.version = animation::SkeletonAssetData::CURRENT_VERSION;
         out.boneData.resize(source.bones.size());
         out.refPos.resize(source.bones.size());
         for (size_t i = 0; i < source.bones.size(); ++i) {

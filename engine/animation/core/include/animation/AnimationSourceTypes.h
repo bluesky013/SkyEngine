@@ -1,11 +1,25 @@
 #pragma once
 
-#include <animation/core/AnimationClip.h>
-#include <animation/core/Skeleton.h>
+#include <animation/core/AnimationStatus.h>
+#include <core/template/ReferenceObject.h>
+#include <core/util/Uuid.h>
+
+#include <cstdint>
 #include <memory>
 
 namespace sky {
-    enum class AnimationSourceState : uint8_t { Pending, Ready, Error };
+
+    enum class AnimationSourceState : uint8_t {
+        Pending = 0,
+        Ready,
+        Error,
+        END
+    };
+
+    constexpr bool IsValidAnimationSourceState(uint32_t raw) noexcept
+    {
+        return raw < static_cast<uint32_t>(AnimationSourceState::END);
+    }
 
     struct AnimationAssetVersion {
         Uuid     asset;
@@ -52,9 +66,7 @@ namespace sky {
     class AnimationSourceRequest {
     public:
         AnimationSourceRequest() = default;
-        explicit AnimationSourceRequest(std::shared_ptr<IAnimationSourceRequest<T>> request) : operation(std::move(request))
-        {
-        }
+        explicit AnimationSourceRequest(std::shared_ptr<IAnimationSourceRequest<T>> request) : operation(std::move(request)) {}
         AnimationSourceRequest(const AnimationSourceRequest &)     = default;
         AnimationSourceRequest(AnimationSourceRequest &&) noexcept = default;
         AnimationSourceRequest &operator=(AnimationSourceRequest other) noexcept
@@ -62,7 +74,7 @@ namespace sky {
             operation.swap(other.operation);
             return *this;
         }
-        explicit operator bool() const
+        explicit operator bool() const noexcept
         {
             return operation != nullptr;
         }
@@ -73,11 +85,12 @@ namespace sky {
             }
             AnimationSourceResult<T> result;
             result.state  = AnimationSourceState::Error;
-            result.status = {AnimationError::InvalidAsset, "Animation asset source is unavailable"};
+            result.status = AnimationStatus::Error(AnimationError::InvalidAsset, "Animation asset source is unavailable");
             return result;
         }
 
     private:
         std::shared_ptr<IAnimationSourceRequest<T>> operation;
     };
+
 } // namespace sky

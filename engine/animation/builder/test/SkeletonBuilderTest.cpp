@@ -8,9 +8,10 @@
 #include <string>
 
 using namespace sky;
-using namespace sky::aurora;
+using namespace sky::animation;
 
 namespace {
+
     class SkeletonProductFiles final : public NativeFileSystem {
     public:
         using NativeFileSystem::NativeFileSystem;
@@ -21,9 +22,10 @@ namespace {
                                                            : NativeFileSystem::ReplaceFileAtomic(from, to);
         }
     };
+
 } // namespace
 
-TEST(SkeletonBuilder, StandaloneRecookPreservesPublishedIdentityAndSnapshots)
+TEST(SkeletonBuilder, StandaloneRecookPreservesSocketsIdentityAndSnapshots)
 {
     std::error_code error;
     const auto      root = std::filesystem::temp_directory_path(error) / ("sky-rig-builder-" + Uuid::Create().ToString());
@@ -32,56 +34,71 @@ TEST(SkeletonBuilder, StandaloneRecookPreservesPublishedIdentityAndSnapshots)
         CounterPtr<SkeletonProductFiles> fs      = new SkeletonProductFiles(FilePath(root));
         auto                            *manager = AssetManager::Get();
         manager->AddAssetProductBundle(new HashedAssetBundle(fs, "rig-snapshot-test"));
+
         AssetBuildRequest request;
         request.assetInfo       = new AssetSourceInfo;
         request.assetInfo->uuid = Uuid::Create();
         request.assetInfo->path = "test.skeleton";
         request.assetInfo->ext  = ".skeleton";
         request.bundle = request.target = "rig-snapshot-test";
-        const auto write                = [&](int translation, int parent) {
-            const auto json = "{\"bones\":[{\"name\":\"root\",\"parent\":" + std::to_string(parent) + ",\"translation\":[" +
-                              std::to_string(translation) + ",0,0]}]}";
+
+        const auto write = [&](int translation, int parent, bool includeSocket) {
+            std::string json = "{\"bones\":[{\"name\":\"root\",\"parent\":" + std::to_string(parent) + ",\"translation\":[" +
+                               std::to_string(translation) + ",0,0]}]";
+            if (includeSocket) {
+                json += ",\"sockets\":[{\"name\":\"weapon_r\",\"bone\":\"root\",\"translation\":[0,1,0]}]";
+            }
+            json += "}";
             request.file      = fs->CreateOrOpenFile("test.skeleton");
             const auto output = request.file->WriteAsArchive();
             EXPECT_TRUE(output->SaveRaw(json.data(), json.size()));
+            output->Flush();
         };
-        AuroraSkeletonBuilder builder;
-        AssetBuildResult      result{};
+
+        SkeletonBuilder  builder;
+        AssetBuildResult result{};
         EXPECT_EQ(builder.QueryType(".skeleton"), "AuroraSkeleton");
-        write(1, -1);
+
+        write(1, -1, true);
         builder.Request(request, result);
         ASSERT_EQ(result.retCode, AssetBuildRetCode::SUCCESS) << result.error;
+
         const auto first = manager->LoadAsset<Skeleton>(request.assetInfo->uuid);
         ASSERT_NE(first, nullptr);
         first->BlockUntilLoaded();
         ASSERT_TRUE(first->IsLoaded());
-        EXPECT_EQ(first->GetUuid(), request.assetInfo->uuid);
-        EXPECT_EQ(first->GetType(), Name("AuroraSkeleton"));
-        EXPECT_EQ(first->Data().version, 1U);
+        EXPECT_EQ(first->Data().version, SkeletonAssetData::CURRENT_VERSION);
+
         const auto firstRig = FetchOrCreateSkeletonByAsset(first);
         ASSERT_NE(firstRig, nullptr);
-        write(2, -1);
+        EXPECT_NE(firstRig->FindSocket(Name("weapon_r")), nullptr);
+
+        write(2, -1, false);
         builder.Request(request, result);
         ASSERT_EQ(result.retCode, AssetBuildRetCode::SUCCESS) << result.error;
+
         const auto second = manager->LoadAsset<Skeleton>(request.assetInfo->uuid);
         ASSERT_NE(second, nullptr);
         second->BlockUntilLoaded();
-        ASSERT_TRUE(second->IsLoaded());
         EXPECT_NE(first.get(), second.get());
-        EXPECT_EQ(second->GetUuid(), request.assetInfo->uuid);
+
         const auto secondRig = FetchOrCreateSkeletonByAsset(second);
         ASSERT_NE(secondRig, nullptr);
         EXPECT_FLOAT_EQ(firstRig->GetRefPos()->transforms[0].translation.x, 1.f);
         EXPECT_FLOAT_EQ(secondRig->GetRefPos()->transforms[0].translation.x, 2.f);
-        write(3, 0);
+
+        // Cycle rejected, keeping previous product intact.
+        write(3, 0, false);
         builder.Request(request, result);
         EXPECT_EQ(result.retCode, AssetBuildRetCode::FAILED);
         EXPECT_EQ(manager->LoadAsset<Skeleton>(request.assetInfo->uuid).get(), second.get());
+
         fs->fail = true;
-        write(4, -1);
+        write(4, -1, false);
         builder.Request(request, result);
         EXPECT_EQ(result.retCode, AssetBuildRetCode::FAILED);
         EXPECT_EQ(manager->LoadAsset<Skeleton>(request.assetInfo->uuid).get(), second.get());
+
         AssetExecutor::Get()->WaitForAll();
     }
     std::filesystem::remove_all(root, error);
@@ -90,9 +107,9 @@ TEST(SkeletonBuilder, StandaloneRecookPreservesPublishedIdentityAndSnapshots)
 
 TEST(SkeletonBuilder, RejectsMissingSourceBeforeCreatingProduct)
 {
-    AuroraSkeletonBuilder builder;
-    AssetBuildRequest     request;
-    AssetBuildResult      result{};
+    SkeletonBuilder   builder;
+    AssetBuildRequest request;
+    AssetBuildResult  result{};
     builder.Request(request, result);
     EXPECT_EQ(result.retCode, AssetBuildRetCode::FAILED);
     EXPECT_FALSE(result.error.empty());

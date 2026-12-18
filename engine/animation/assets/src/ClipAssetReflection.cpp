@@ -4,16 +4,14 @@
 #include <framework/asset/AssetManager.h>
 #include <framework/serialization/SerializationContext.h>
 
-namespace sky {
+namespace sky::animation {
 
-    void ContentReflection(SerializationContext *context)
+    void RegisterClipAssetTypes(SerializationContext *context)
     {
         context->Register<AnimationClipAssetData>("AnimationClipAssetData")
             .BinLoad<&AnimationClipAssetData::Load>()
             .BinSave<&AnimationClipAssetData::Save>();
-
-        auto *manager = AssetManager::Get();
-        manager->RegisterAssetHandler<AnimationClip>();
+        AssetManager::Get()->RegisterAssetHandler<AnimationClip>();
     }
 
-} // namespace sky
+} // namespace sky::animation

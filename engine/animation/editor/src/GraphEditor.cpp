@@ -28,10 +28,7 @@ namespace sky::animation::editor {
                 if (type == "GraphNode") {
                     for (const auto &node : graph.nodes)
                         result.push_back({.uuid = node.id,
-                                          .name = std::string(node.kind == GraphNodeKind::Clip     ? "Clip "
-                                                              : node.kind == GraphNodeKind::Blend2 ? "Blend2 "
-                                                                                                   : "Output ") +
-                                                  node.id.ToString().substr(0, 8),
+                                          .name = std::string(GraphNodeKindToString(node.kind)) + " " + node.id.ToString().substr(0, 8),
                                           .type = type});
                 } else if (type == "GraphParameter") {
                     for (const auto &p : graph.parameters)
@@ -121,9 +118,9 @@ namespace sky::animation::editor {
                     auto found = std::ranges::find(next.definition.nodes, selected, &GraphNode::id);
                     if (found != next.definition.nodes.end()) {
                         if (found->kind == GraphNodeKind::Clip) {
-                            found->clip = clip.clip;
-                            found->loop = clip.loop;
-                            found->rate = clip.rate;
+                            found->clip     = clip.clip;
+                            found->loop     = clip.loop;
+                            found->playRate = clip.rate;
                         } else if (found->kind == GraphNodeKind::Blend2) {
                             found->alpha          = blend.alpha;
                             found->alphaParameter = blend.alphaParameter;
@@ -149,15 +146,23 @@ namespace sky::animation::editor {
                                           },
                                       .connected =
                                           [this](GraphCanvasLink link) {
-                                              document.Connect(link.from.node, link.to.node, link.to.pin == 2 ? GraphPin::InputB : GraphPin::InputA);
+                                              const auto &nodes = document.Source().definition.nodes;
+                                              const auto  toIt  = std::ranges::find(nodes, link.to.node, &GraphNode::id);
+                                              GraphPin    pin   = GraphPin::Pose;
+                                              if (toIt != nodes.end()) {
+                                                  if (toIt->kind == GraphNodeKind::Blend2) {
+                                                      pin = link.to.pin == 2 ? GraphPin::PoseB : GraphPin::PoseA;
+                                                  } else if (toIt->kind == GraphNodeKind::LayeredBoneBlend) {
+                                                      pin = link.to.pin == 2 ? GraphPin::BlendPose : GraphPin::BasePose;
+                                                  } else if (toIt->kind == GraphNodeKind::AdditiveBlend) {
+                                                      pin = link.to.pin == 2 ? GraphPin::AdditivePose : GraphPin::BasePose;
+                                                  }
+                                              }
+                                              document.Connect(link.from.node, link.to.node, pin);
                                           },
                                       .viewChanged =
-                                          [this](GraphCanvasView view) {
-                                              auto next        = document.Source();
-                                              next.editor.panX = view.pan.x;
-                                              next.editor.panY = view.pan.y;
-                                              next.editor.zoom = view.zoom;
-                                              document.Apply("Change Graph view", std::move(next));
+                                          [](GraphCanvasView) {
+                                              // Viewport pan/zoom is transient view state and must not pollute Undo or dirty the asset.
                                           }});
                 Sync();
             }
@@ -220,29 +225,44 @@ namespace sky::animation::editor {
                     for (const auto &node : source.definition.nodes) {
                         GraphCanvasNode item;
                         item.id    = node.id;
-                        item.label = node.kind == GraphNodeKind::Clip ? "Clip" : node.kind == GraphNodeKind::Blend2 ? "Blend2" : "Output";
+                        item.label = GraphNodeKindToString(node.kind);
                         std::string name;
-                        if (node.kind == GraphNodeKind::Clip && references.GetName(node.clip, name))
+                        const auto  state = std::ranges::find(source.definition.states, node.id, &GraphState::output);
+                        if (state != source.definition.states.end())
+                            item.label += ": " + state->name;
+                        else if (node.kind == GraphNodeKind::Clip && references.GetName(node.clip, name))
                             item.label += ": " + name;
-                        else if (node.kind == GraphNodeKind::Output) {
-                            const auto state = std::ranges::find(source.definition.states, node.id, &GraphState::output);
-                            if (state != source.definition.states.end())
-                                item.label += ": " + state->name;
-                        }
+                        else if (!node.name.empty() && node.name != item.label)
+                            item.label += ": " + node.name;
                         if (const auto position = std::ranges::find(source.editor.nodes, node.id, &GraphNodePosition::node);
                             position != source.editor.nodes.end())
                             item.position = {position->x, position->y};
-                        if (node.kind != GraphNodeKind::Output)
+                        if (node.kind != GraphNodeKind::Output && node.kind != GraphNodeKind::SaveCachedPose)
                             item.pins.push_back({0, "Pose", pose, true});
-                        if (node.kind != GraphNodeKind::Clip)
-                            item.pins.push_back({1, node.kind == GraphNodeKind::Output ? "Pose" : "A", pose, false});
-                        if (node.kind == GraphNodeKind::Blend2)
+                        if (node.kind == GraphNodeKind::Blend2) {
+                            item.pins.push_back({1, "A", pose, false});
                             item.pins.push_back({2, "B", pose, false});
-                        item.invalid = std::ranges::any_of(document.Diagnostics().diagnostics, [&](const auto &d) { return d.object == node.id; });
+                        } else if (node.kind == GraphNodeKind::LayeredBoneBlend) {
+                            item.pins.push_back({1, "Base", pose, false});
+                            item.pins.push_back({2, "Blend", pose, false});
+                        } else if (node.kind == GraphNodeKind::AdditiveBlend) {
+                            item.pins.push_back({1, "Base", pose, false});
+                            item.pins.push_back({2, "Add", pose, false});
+                        } else if (node.kind != GraphNodeKind::Clip && node.kind != GraphNodeKind::RefPose &&
+                                   node.kind != GraphNodeKind::BlendSpace1D && node.kind != GraphNodeKind::BlendSpace2D &&
+                                   node.kind != GraphNodeKind::UseCachedPose && node.kind != GraphNodeKind::StateMachine) {
+                            item.pins.push_back({1, "Pose", pose, false});
+                        }
+                        item.invalid = std::ranges::any_of(document.Diagnostics().diagnostics, [&](const auto &d) { return d.node == node.id; });
                         model.nodes.push_back(std::move(item));
                     }
-                    for (const auto &link : source.definition.links)
-                        model.links.push_back({{link.from, 0}, {link.to, link.input == GraphPin::InputB ? 2u : 1u}});
+                    for (const auto &link : source.definition.links) {
+                        const uint32_t toPinIdx = (link.toPin == GraphPin::PoseB || link.toPin == GraphPin::BlendPose ||
+                                                   link.toPin == GraphPin::AdditivePose)
+                                                      ? 2u
+                                                      : 1u;
+                        model.links.push_back({{link.fromNode, 0}, {link.toNode, toPinIdx}});
+                    }
                     if (!canvas->SetModel(std::move(model)) || !canvas->SetView({{source.editor.panX, source.editor.panY}, source.editor.zoom}))
                         presentationError = "Graph canvas cannot display this layout";
                     else
@@ -255,7 +275,7 @@ namespace sky::animation::editor {
                     const auto &nodes = document.Source().definition.nodes;
                     const auto  found = std::ranges::find(nodes, selected, &GraphNode::id);
                     if (found != nodes.end() && found->kind == GraphNodeKind::Clip) {
-                        clip = {found->clip, found->loop, found->rate};
+                        clip = {found->clip, found->loop, found->playRate};
                         nodeSettings->Bind({&clip, GetTypeNode(TypeInfo<ClipNodeProperties>::RegisteredId())});
                     } else if (found != nodes.end() && found->kind == GraphNodeKind::Blend2) {
                         blend = {found->alpha, found->alphaParameter};
@@ -437,16 +457,26 @@ namespace sky::animation::editor {
                 AddAction("disconnect", "Disconnect Selected Inputs", [this] {
                     auto next = document->Source();
                     std::erase_if(next.definition.links,
-                                  [&](const auto &link) { return std::ranges::find(view->Selection(), link.to) != view->Selection().end(); });
+                                  [&](const auto &link) { return std::ranges::find(view->Selection(), link.toNode) != view->Selection().end(); });
                     document->Apply("Disconnect inputs", std::move(next));
                 });
                 AddAction("state", "Add State from Selected Output", [this] {
                     document->AddState("State " + std::to_string(document->Source().definition.states.size() + 1),
                                        view->Selection().empty() ? Uuid{} : view->Selection().back());
                 });
+                AddAction("transition", "Add Transition Between First Two States", [this] {
+                    const auto &states = document->Source().definition.states;
+                    if (states.size() >= 2) {
+                        document->AddTransition(states[0].id, states[1].id);
+                    }
+                });
                 AddAction("parameter", "Add Float Parameter", [this] {
                     document->AddParameter("Parameter " + std::to_string(document->Source().definition.parameters.size() + 1),
                                            GraphParameterType::Float);
+                });
+                AddAction("parameter_bool", "Add Bool Parameter", [this] {
+                    document->AddParameter("Flag " + std::to_string(document->Source().definition.parameters.size() + 1),
+                                           GraphParameterType::Bool);
                 });
                 std::vector<ToolBar::Item> inspectorItems;
                 for (auto panel : {GraphEditorView::Inspector::Graph, GraphEditorView::Inspector::Node, GraphEditorView::Inspector::Preview}) {

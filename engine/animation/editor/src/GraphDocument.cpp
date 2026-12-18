@@ -8,7 +8,7 @@ namespace sky::animation::editor {
     namespace {
         GraphValidation Invalid(const Uuid &id, std::string message)
         {
-            return {{{id, {}, std::move(message)}}};
+            return {{GraphDiagnostic{AnimationError::InvalidGraph, std::move(message), id}}};
         }
     } // namespace
 
@@ -163,79 +163,144 @@ namespace sky::animation::editor {
     {
         auto       next = source;
         const auto id   = Uuid::Create();
-        next.definition.nodes.push_back({.id = id, .kind = kind});
+        GraphNode  node;
+        node.id   = id;
+        node.kind = kind;
+        node.name = GraphNodeKindToString(kind);
+        next.definition.nodes.push_back(std::move(node));
         next.editor.nodes.push_back({id, x, y});
-        if (kind == GraphNodeKind::Output && !next.definition.output && next.definition.states.empty())
+        if (kind == GraphNodeKind::Output && !next.definition.output)
             next.definition.output = id;
         return Apply("Add node", std::move(next)) ? id : Uuid{};
     }
     Uuid GraphDocument::AddParameter(std::string name, GraphParameterType type)
     {
-        auto       next = source;
-        const auto id   = Uuid::Create();
-        next.definition.parameters.push_back(
-            {id, std::move(name), type, type == GraphParameterType::Bool ? AnimationParam(false) : AnimationParam(0.f)});
+        auto           next   = source;
+        const auto     id     = Uuid::Create();
+        AnimationParam defVal = 0.f;
+        if (type == GraphParameterType::Bool || type == GraphParameterType::Trigger) {
+            defVal = false;
+        } else if (type == GraphParameterType::Int) {
+            defVal = int32_t{0};
+        } else if (type == GraphParameterType::Vec3) {
+            defVal = VEC3_ZERO;
+        }
+        next.definition.parameters.push_back({id, std::move(name), type, defVal});
         return Apply("Add parameter", std::move(next)) ? id : Uuid{};
     }
     Uuid GraphDocument::AddState(std::string name, const Uuid &output)
     {
         auto       next = source;
         const auto id   = Uuid::Create();
-        next.definition.states.push_back({id, std::move(name), output});
-        next.definition.output = {};
-        if (!next.definition.entryState)
-            next.definition.entryState = id;
+        auto       smIt = std::ranges::find(next.definition.nodes, GraphNodeKind::StateMachine, &GraphNode::kind);
+        if (smIt == next.definition.nodes.end()) {
+            GraphNode sm;
+            sm.id   = Uuid::Create();
+            sm.kind = GraphNodeKind::StateMachine;
+            sm.name = "StateMachine";
+            next.definition.nodes.push_back(std::move(sm));
+            next.editor.nodes.push_back({next.definition.nodes.back().id, 180.f, 60.f});
+            smIt = std::prev(next.definition.nodes.end());
+        }
+        GraphState st;
+        st.id           = id;
+        st.name         = std::move(name);
+        st.ownerMachine = smIt->id;
+        st.output       = output;
+        next.definition.states.push_back(std::move(st));
+        if (!smIt->entryState)
+            smIt->entryState = id;
         return Apply("Add state", std::move(next)) ? id : Uuid{};
     }
     Uuid GraphDocument::AddTransition(const Uuid &from, const Uuid &to)
     {
-        const auto exists = [&](const Uuid &id) {
-            return std::ranges::find(source.definition.states, id, &GraphState::id) != source.definition.states.end();
-        };
-        if (!exists(from) || !exists(to) || from == to) {
-            lastError = "Transition requires two distinct existing states";
+        const auto fromIt = std::ranges::find(source.definition.states, from, &GraphState::id);
+        const auto toIt   = std::ranges::find(source.definition.states, to, &GraphState::id);
+        if (fromIt == source.definition.states.end() || toIt == source.definition.states.end() || from == to ||
+            fromIt->ownerMachine != toIt->ownerMachine) {
+            lastError = "Transition requires two distinct existing states in the same state machine";
             return {};
         }
-        auto       next = source;
-        const auto id   = Uuid::Create();
-        next.definition.transitions.push_back({.id = id, .from = from, .to = to});
+        auto            next = source;
+        const auto      id   = Uuid::Create();
+        GraphTransition tr;
+        tr.id           = id;
+        tr.ownerMachine = fromIt->ownerMachine;
+        tr.from         = from;
+        tr.to           = to;
+        next.definition.transitions.push_back(std::move(tr));
         return Apply("Add transition", std::move(next)) ? id : Uuid{};
     }
     GraphValidation GraphDocument::Connect(const Uuid &from, const Uuid &to, GraphPin input)
     {
         const auto outputNode = std::ranges::find(source.definition.nodes, from, &GraphNode::id);
         const auto inputNode  = std::ranges::find(source.definition.nodes, to, &GraphNode::id);
+        auto acceptsPin = [](GraphNodeKind kind, GraphPin pin) noexcept -> bool {
+            switch (kind) {
+            case GraphNodeKind::Output:
+            case GraphNodeKind::SaveCachedPose:
+            case GraphNodeKind::Slot:
+            case GraphNodeKind::ModifyBone:
+            case GraphNodeKind::TwoBoneIK:
+            case GraphNodeKind::LookAt:
+            case GraphNodeKind::FABRIK:
+                return pin == GraphPin::Pose;
+            case GraphNodeKind::Blend2:
+                return pin == GraphPin::PoseA || pin == GraphPin::PoseB;
+            case GraphNodeKind::LayeredBoneBlend:
+                return pin == GraphPin::BasePose || pin == GraphPin::BlendPose;
+            case GraphNodeKind::AdditiveBlend:
+                return pin == GraphPin::BasePose || pin == GraphPin::AdditivePose;
+            default:
+                return false;
+            }
+        };
         if (from == to || outputNode == source.definition.nodes.end() || inputNode == source.definition.nodes.end() ||
-            outputNode->kind == GraphNodeKind::Output || inputNode->kind == GraphNodeKind::Clip ||
-            (input != GraphPin::InputA && input != GraphPin::InputB) || (input == GraphPin::InputB && inputNode->kind != GraphNodeKind::Blend2))
+            outputNode->kind == GraphNodeKind::Output || outputNode->kind == GraphNodeKind::SaveCachedPose ||
+            !acceptsPin(inputNode->kind, input))
             return Invalid(to, "Incompatible pose connection");
         auto next = source;
-        std::erase_if(next.definition.links, [&](const auto &link) { return link.to == to && link.input == input; });
-        next.definition.links.push_back({from, GraphPin::Pose, to, input});
+        std::erase_if(next.definition.links, [&](const auto &link) { return link.toNode == to && link.toPin == input; });
+        next.definition.links.push_back({Uuid::Create(), from, GraphPin::Result, to, input});
         return Apply("Connect pose", std::move(next));
     }
     GraphValidation GraphDocument::Disconnect(const Uuid &to, GraphPin input)
     {
         auto next = source;
-        std::erase_if(next.definition.links, [&](const auto &link) { return link.to == to && link.input == input; });
+        std::erase_if(next.definition.links, [&](const auto &link) { return link.toNode == to && link.toPin == input; });
         return Apply("Disconnect pose", std::move(next));
     }
     GraphValidation GraphDocument::Remove(std::span<const Uuid> ids)
     {
-        const std::set<Uuid> removed(ids.begin(), ids.end());
-        auto                 next  = source;
-        auto                &graph = next.definition;
-        const auto eraseObjects    = [&](auto &values) { std::erase_if(values, [&](const auto &value) { return removed.contains(value.id); }); };
+        std::set<Uuid> removed(ids.begin(), ids.end());
+        auto           next  = source;
+        auto          &graph = next.definition;
+        // States owned by a removed StateMachine node must be removed as well.
+        for (const auto &state : graph.states) {
+            if (state.ownerMachine && removed.contains(state.ownerMachine)) {
+                removed.insert(state.id);
+            }
+        }
+        const auto eraseObjects = [&](auto &values) { std::erase_if(values, [&](const auto &value) { return removed.contains(value.id); }); };
         eraseObjects(graph.nodes);
         eraseObjects(graph.states);
         eraseObjects(graph.parameters);
         eraseObjects(graph.transitions);
-        std::erase_if(graph.links, [&](const auto &link) { return removed.contains(link.from) || removed.contains(link.to); });
-        std::erase_if(graph.transitions, [&](const auto &value) { return removed.contains(value.from) || removed.contains(value.to); });
+        eraseObjects(graph.boneMasks);
+        std::erase_if(graph.links, [&](const auto &link) { return removed.contains(link.fromNode) || removed.contains(link.toNode); });
+        std::erase_if(graph.transitions, [&](const auto &value) {
+            return removed.contains(value.from) || removed.contains(value.to) || removed.contains(value.ownerMachine);
+        });
         std::erase_if(next.editor.nodes, [&](const auto &value) { return removed.contains(value.node); });
-        for (auto &node : graph.nodes)
-            if (removed.contains(node.alphaParameter))
-                node.alphaParameter = {};
+        for (auto &node : graph.nodes) {
+            if (removed.contains(node.alphaParameter)) { node.alphaParameter = {}; }
+            if (removed.contains(node.xParameter)) { node.xParameter = {}; }
+            if (removed.contains(node.yParameter)) { node.yParameter = {}; }
+            if (removed.contains(node.boneMask)) { node.boneMask = {}; }
+            if (removed.contains(node.targetParameter)) { node.targetParameter = {}; }
+            if (removed.contains(node.poleParameter)) { node.poleParameter = {}; }
+            if (removed.contains(node.entryState)) { node.entryState = {}; }
+        }
         for (auto &state : graph.states)
             if (removed.contains(state.output))
                 state.output = {};
@@ -248,8 +313,6 @@ namespace sky::animation::editor {
         }
         if (removed.contains(graph.output))
             graph.output = {};
-        if (removed.contains(graph.entryState))
-            graph.entryState = {};
         return Apply("Delete graph objects", std::move(next));
     }
     GraphValidation GraphDocument::MoveNodes(std::span<const GraphNodePosition> positions)
@@ -285,9 +348,10 @@ namespace sky::animation::editor {
                                          offsetY + (position == source.editor.nodes.end() ? 0.f : position->y)});
         }
         for (auto link : source.definition.links) {
-            if (copies.contains(link.from) && copies.contains(link.to)) {
-                link.from = copies.at(link.from);
-                link.to   = copies.at(link.to);
+            if (copies.contains(link.fromNode) && copies.contains(link.toNode)) {
+                link.id       = Uuid::Create();
+                link.fromNode = copies.at(link.fromNode);
+                link.toNode   = copies.at(link.toNode);
                 next.definition.links.push_back(link);
             }
         }

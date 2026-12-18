@@ -69,6 +69,7 @@ sky_add_library(TARGET AuroraCook.Static STATIC
         AuroraProcedural.Static
         Aurora.Assets.Static
         Aurora.RHI.Data.Static
+        Animation.Authoring.Static
         Framework
         Physics.SoftBody.Interface
         Core

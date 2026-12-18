@@ -192,7 +192,7 @@ TEST(MeshSkinCook, HelperMotionAndActorTransformAgreeWithCpuLbsBounds)
     std::vector<CookMeshSource> sources;
     ASSERT_TRUE(LoadMeshSources(Fixture(), ".gltf", sources));
     const auto       &source = sources[0];
-    SkeletonAssetData rigData;
+    animation::SkeletonAssetData rigData;
     WriteSkeletonAsset(source, rigData);
     const auto rig = Skeleton::BuildSkeleton(rigData);
     ASSERT_NE(rig, nullptr);

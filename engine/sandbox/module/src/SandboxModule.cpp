@@ -132,9 +132,13 @@ namespace sky::editor {
             bool        quitAfterGpuProfile  = false;
             bool        gpuProfileValidation = false;
             bool        valid                = true;
+            std::string error;
             std::optional<uint32_t>                     prepareWorkers;
             std::optional<uint32_t>                     encodeWorkers;
             std::optional<aurora::TransientAliasingMode> aliasingMode;
+            std::optional<uint32_t>                     resourceDescriptors;
+            std::optional<uint32_t>                     samplerDescriptors;
+            std::optional<uint32_t>                     descriptorSets;
         };
 
         StartupOptions ParseStartupOptions(const sky::StartArguments &args)
@@ -166,9 +170,14 @@ namespace sky::editor {
                 startup.screenshot = result["screenshot"].as<std::string>();
             }
             if (result.count("screenshot-frame") != 0u) {
-                const unsigned long frame = std::strtoul(result["screenshot-frame"].as<std::string>().c_str(), nullptr, 10);
-                if (frame > 0u) {
-                    startup.screenshotFrame = static_cast<uint32_t>(std::min<unsigned long>(frame, 1000000u));
+                const std::string value  = result["screenshot-frame"].as<std::string>();
+                uint32_t          frame  = 0;
+                const auto        parsed = std::from_chars(value.data(), value.data() + value.size(), frame);
+                if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() || frame == 0u || frame > 1000000u) {
+                    startup.valid = false;
+                    startup.error = "Invalid --screenshot-frame option: require integer in [1,1000000]";
+                } else {
+                    startup.screenshotFrame = frame;
                 }
             }
             startup.play = std::any_of(args.args.begin(), args.args.end(), [](const char *arg) { return std::string_view(arg) == "--play"; });
@@ -184,13 +193,20 @@ namespace sky::editor {
                 output = candidate;
                 return true;
             };
-            startup.valid =
-                readCount("gpu-profile-frames", 1u, startup.gpuProfileFrames) && readCount("gpu-profile-warmup", 0u, startup.gpuProfileWarmup);
+            if (startup.valid &&
+                (!readCount("gpu-profile-frames", 1u, startup.gpuProfileFrames) ||
+                 !readCount("gpu-profile-warmup", 0u, startup.gpuProfileWarmup))) {
+                startup.valid = false;
+                startup.error = "Invalid GPU profile options: require frames in [1,10000] and optional warmup in [0,10000]";
+            }
             startup.gpuProfileValidation = result.count("gpu-profile-validation") != 0u;
             startup.quitAfterGpuProfile  = result.count("quit-after-gpu-profile") != 0u;
-            if ((startup.quitAfterGpuProfile || startup.gpuProfileValidation || result.count("gpu-profile-warmup") != 0u) &&
-                !startup.gpuProfileFrames)
+            if (startup.valid &&
+                (startup.quitAfterGpuProfile || startup.gpuProfileValidation || result.count("gpu-profile-warmup") != 0u) &&
+                !startup.gpuProfileFrames) {
                 startup.valid = false;
+                startup.error = "Invalid GPU profile options: require --gpu-profile-frames in [1,10000]";
+            }
             for (size_t i = 1; i < args.args.size() && startup.valid; ++i) {
                 if (!args.args[i])
                     continue;
@@ -198,6 +214,7 @@ namespace sky::editor {
                 if (arg == "--aurora-prepare-workers" || arg == "--aurora-encode-workers") {
                     if (i + 1 >= args.args.size() || !args.args[i + 1]) {
                         startup.valid = false;
+                        startup.error = "Invalid " + std::string(arg) + " option: missing value";
                         break;
                     }
                     const std::string_view val(args.args[++i]);
@@ -205,6 +222,7 @@ namespace sky::editor {
                     const auto             parsed = std::from_chars(val.data(), val.data() + val.size(), count);
                     if (parsed.ec != std::errc{} || parsed.ptr != val.data() + val.size() || !count || count > 64u) {
                         startup.valid = false;
+                        startup.error = "Invalid " + std::string(arg) + " option: require integer in [1,64]";
                         break;
                     }
                     if (arg == "--aurora-prepare-workers")
@@ -214,6 +232,7 @@ namespace sky::editor {
                 } else if (arg == "--aurora-transient-aliasing") {
                     if (i + 1 >= args.args.size() || !args.args[i + 1]) {
                         startup.valid = false;
+                        startup.error = "Invalid --aurora-transient-aliasing option: missing value";
                         break;
                     }
                     const std::string_view mode(args.args[++i]);
@@ -221,8 +240,32 @@ namespace sky::editor {
                         startup.aliasingMode = aurora::TransientAliasingMode::OBJECT;
                     else if (mode == "heap")
                         startup.aliasingMode = aurora::TransientAliasingMode::HEAP;
-                    else
+                    else {
                         startup.valid = false;
+                        startup.error = "Invalid --aurora-transient-aliasing option: expected 'object' or 'heap'";
+                    }
+                } else if (arg == "--aurora-resource-descriptors" || arg == "--aurora-sampler-descriptors" || arg == "--aurora-descriptor-sets") {
+                    if (i + 1 >= args.args.size() || !args.args[i + 1]) {
+                        startup.valid = false;
+                        startup.error = "Invalid " + std::string(arg) + " option: missing value";
+                        break;
+                    }
+                    const std::string_view val(args.args[++i]);
+                    uint32_t               count  = 0;
+                    const auto             parsed = std::from_chars(val.data(), val.data() + val.size(), count);
+                    if (parsed.ec != std::errc{} || parsed.ptr != val.data() + val.size() || !count ||
+                        count > aurora::RendererInitInfo::MAX_DESCRIPTOR_COUNT) {
+                        startup.valid = false;
+                        startup.error = "Invalid " + std::string(arg) + " option: require integer in [1," +
+                                        std::to_string(aurora::RendererInitInfo::MAX_DESCRIPTOR_COUNT) + "]";
+                        break;
+                    }
+                    if (arg == "--aurora-resource-descriptors")
+                        startup.resourceDescriptors = count;
+                    else if (arg == "--aurora-sampler-descriptors")
+                        startup.samplerDescriptors = count;
+                    else
+                        startup.descriptorSets = count;
                 }
             }
             return startup;
@@ -334,7 +377,7 @@ namespace sky::editor {
     {
         const StartupOptions startup = ParseStartupOptions(args);
         if (!startup.valid) {
-            LOG_E(TAG, "Invalid GPU profile options: require frames in [1,10000] and optional warmup in [0,10000]");
+            LOG_E(TAG, "%s", startup.error.empty() ? "Invalid startup options" : startup.error.c_str());
             return false;
         }
         const auto api                = ParseApiArgs(args);
@@ -378,6 +421,7 @@ namespace sky::editor {
         aurora::ParseShaderCacheHostArgs(args, shaderCacheConfig);
         renderer.ConfigureShaderCache(std::move(shaderCacheConfig));
         renderer.ConfigureExecution(startup.prepareWorkers, startup.encodeWorkers, startup.aliasingMode);
+        renderer.ConfigureDescriptorBudgets(startup.resourceDescriptors, startup.samplerDescriptors, startup.descriptorSets);
         quitAfterGpuProfile = startup.quitAfterGpuProfile;
         if (!renderer.Init("SandboxEditor", 1280, 720, api, false, vulkanConfig, std::move(shaderBundle))) {
             return false;

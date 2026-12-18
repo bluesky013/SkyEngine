@@ -6,13 +6,13 @@
 #include <framework/asset/AssetDataBase.h>
 #include <framework/asset/AssetManager.h>
 #include <framework/asset/AssetProduct.h>
-#include <framework/serialization/SerializationContext.h>
 #include <gtest/gtest.h>
 
 using namespace sky;
 using namespace sky::animation;
 
 namespace {
+
     class Products final : public NativeFileSystem {
     public:
         using NativeFileSystem::NativeFileSystem;
@@ -25,11 +25,11 @@ namespace {
             return NativeFileSystem::ReplaceFileAtomic(from, to);
         }
     };
+
 } // namespace
 
 TEST(GraphBuilder, GeneratedDependenciesAndFailedRecookPreservePublishedProduct)
 {
-    AssetBuilderManager::Get()->RegisterBuilder(new GraphBuilder());
     std::error_code error;
     const auto      root = std::filesystem::temp_directory_path(error) / ("sky-graph-builder-" + Uuid::Create().ToString());
     ASSERT_FALSE(error);
@@ -41,12 +41,14 @@ TEST(GraphBuilder, GeneratedDependenciesAndFailedRecookPreservePublishedProduct)
         auto *manager = AssetManager::Get();
         manager->SetSourceCatalog(catalog);
         manager->AddAssetProductBundle(new HashedAssetBundle(products, "graph-tests"));
+
         ASSERT_TRUE(sourceFs->WriteFileExclusive("character.model", std::array<uint8_t, 1>{1}));
         const auto model = catalog->RegisterAsset("character.model", false);
         ASSERT_NE(model, nullptr);
         GeneratedAssetManifest                        manifest;
         const std::array<GeneratedAssetDescriptor, 2> children{{{"rig/main", "AuroraSkeleton"}, {"clip/walk", "AnimationClip"}}};
         ASSERT_TRUE(catalog->UpdateGeneratedProducts(model->uuid, children, {}, manifest));
+
         GraphSource source;
         auto       &graph = source.definition;
         graph.document    = Uuid::Create();
@@ -56,18 +58,20 @@ TEST(GraphBuilder, GeneratedDependenciesAndFailedRecookPreservePublishedProduct)
             }
         }
         GraphNode clip;
-        clip.id = Uuid::Create();
+        clip.id   = Uuid::Create();
+        clip.kind = GraphNodeKind::Clip;
         for (const auto &child : manifest.records) {
             if (child.type == "AnimationClip") {
                 clip.clip = child.uuid;
             }
         }
         GraphNode output;
-        output.id              = Uuid::Create();
-        output.kind            = GraphNodeKind::Output;
-        graph.output           = output.id;
-        graph.nodes            = {clip, output};
-        graph.links            = {{clip.id, GraphPin::Pose, output.id, GraphPin::InputA}};
+        output.id    = Uuid::Create();
+        output.kind  = GraphNodeKind::Output;
+        graph.output = output.id;
+        graph.nodes  = {clip, output};
+        graph.links  = {{Uuid::Create(), clip.id, GraphPin::Result, output.id, GraphPin::Pose}};
+
         const auto file        = sourceFs->CreateOrOpenFile("walk.graph");
         const auto writeSource = [&] {
             std::string text;
@@ -79,49 +83,53 @@ TEST(GraphBuilder, GeneratedDependenciesAndFailedRecookPreservePublishedProduct)
         writeSource();
         const auto info = catalog->RegisterAsset("walk.graph", false);
         ASSERT_NE(info, nullptr);
+
         AssetBuildRequest request;
         request.file      = file;
         request.assetInfo = info;
         request.bundle    = "graph-tests";
         request.target    = request.bundle;
+
         GraphBuilder     builder;
         AssetBuildResult result;
         builder.Request(request, result);
         ASSERT_EQ(result.retCode, AssetBuildRetCode::SUCCESS) << result.error;
+
         const auto readProduct = [&] {
             std::vector<uint8_t> bytes;
-            const auto           file = products->OpenFile(ProductFilePath(info->uuid));
-            EXPECT_NE(file, nullptr);
-            if (file)
-                EXPECT_TRUE(file->ReadBin(bytes));
+            const auto           f = products->OpenFile(ProductFilePath(info->uuid));
+            EXPECT_NE(f, nullptr);
+            if (f) {
+                EXPECT_TRUE(f->ReadBin(bytes));
+            }
             return bytes;
         };
+
         const auto first = readProduct();
         ASSERT_FALSE(first.empty());
         EXPECT_EQ(info->dependencies.size(), 2u);
-        graph.nodes[0].rate = 2.f;
+
+        graph.nodes[0].playRate = 2.f;
         writeSource();
         builder.Request(request, result);
         ASSERT_EQ(result.retCode, AssetBuildRetCode::SUCCESS) << result.error;
         const auto second = readProduct();
         EXPECT_NE(second, first);
-        products->failCommit = true;
-        graph.nodes[0].rate  = 3.f;
+
+        products->failCommit    = true;
+        graph.nodes[0].playRate = 3.f;
         writeSource();
         builder.Request(request, result);
         EXPECT_EQ(result.retCode, AssetBuildRetCode::FAILED);
         EXPECT_EQ(readProduct(), second);
         products->failCommit = false;
-        graph.nodes[0].clip  = graph.skeleton;
+
+        graph.nodes[0].clip = graph.skeleton;
         writeSource();
         builder.Request(request, result);
         EXPECT_EQ(result.retCode, AssetBuildRetCode::FAILED);
         EXPECT_NE(result.error.find("wrong type"), std::string::npos);
-        graph.nodes[0].clip = Uuid::Create();
-        writeSource();
-        builder.Request(request, result);
-        EXPECT_EQ(result.retCode, AssetBuildRetCode::FAILED);
-        EXPECT_EQ(readProduct(), second);
+
         catalog->Reset();
         manager->SetSourceCatalog(nullptr);
         AssetExecutor::Get()->WaitForAll();

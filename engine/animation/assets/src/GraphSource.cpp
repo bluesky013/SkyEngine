@@ -1,509 +1,817 @@
 #include <animation/assets/GraphAsset.h>
-#include <cmath>
+#include <animation/core/AnimationMath.h>
+
 #include <rapidjson/document.h>
+#include <rapidjson/prettywriter.h>
 #include <rapidjson/stringbuffer.h>
-#include <rapidjson/writer.h>
+
+#include <cmath>
+#include <string>
 
 namespace sky::animation {
+
     namespace {
-        constexpr size_t MAX_GRAPH_BYTES = 8u * 1024u * 1024u;
-        using Value                      = rapidjson::Value;
-        using Writer                     = rapidjson::Writer<rapidjson::StringBuffer>;
-        GraphValidation Invalid(std::string text)
+        constexpr size_t kMaxGraphTextSize = 8u * 1024u * 1024u;
+
+        void AddErr(GraphValidation &v, std::string msg, AnimationError err = AnimationError::InvalidGraph)
         {
-            return {{{{}, "", std::move(text)}}};
+            v.diagnostics.push_back(GraphDiagnostic{err, std::move(msg)});
         }
-        struct Reader {
-            GraphValidation status;
-            void            Fail(const char *name)
-            {
-                if (status) {
-                    status = Invalid(std::string("Invalid or missing Graph field: ") + name);
+
+        bool ReadUuidField(const rapidjson::Value &obj, const char *key, Uuid &out)
+        {
+            out = {};
+            if (!obj.HasMember(key) || obj[key].IsNull()) {
+                return true;
+            }
+            if (!obj[key].IsString()) {
+                return false;
+            }
+            const std::string_view sv(obj[key].GetString(), obj[key].GetStringLength());
+            if (sv.empty() || sv == Uuid{}.ToString()) {
+                return true;
+            }
+            out = Uuid::CreateFromString(sv);
+            return static_cast<bool>(out);
+        }
+
+        bool ReadVec3Field(const rapidjson::Value &obj, const char *key, Vector3 &out, const Vector3 &fallback)
+        {
+            out = fallback;
+            if (!obj.HasMember(key)) {
+                return true;
+            }
+            const auto &v = obj[key];
+            if (!v.IsArray() || v.Size() != 3) {
+                return false;
+            }
+            for (rapidjson::SizeType i = 0; i < 3; ++i) {
+                if (!v[i].IsNumber() || !std::isfinite(v[i].GetDouble())) {
+                    return false;
                 }
             }
-            const Value *Get(const Value &object, const char *key)
-            {
-                if (!object.IsObject()) {
-                    Fail(key);
-                    return nullptr;
+            out = Vector3{static_cast<float>(v[0].GetDouble()), static_cast<float>(v[1].GetDouble()), static_cast<float>(v[2].GetDouble())};
+            return true;
+        }
+
+        bool ReadParamValue(const rapidjson::Value &val, GraphParameterType type, AnimationParam &out)
+        {
+            switch (type) {
+            case GraphParameterType::Bool:
+            case GraphParameterType::Trigger:
+                if (!val.IsBool()) {
+                    return false;
                 }
-                const auto found = object.FindMember(key);
-                if (found == object.MemberEnd()) {
-                    Fail(key);
-                    return nullptr;
+                out = val.GetBool();
+                return true;
+            case GraphParameterType::Int:
+                if (!val.IsInt()) {
+                    return false;
                 }
-                return &found->value;
-            }
-            void Read(const Value &object, const char *key, Uuid &out)
-            {
-                const auto *v = Get(object, key);
-                if (!v) {
-                    return;
+                out = static_cast<int32_t>(val.GetInt());
+                return true;
+            case GraphParameterType::Float:
+                if (!val.IsNumber() || !std::isfinite(val.GetDouble())) {
+                    return false;
                 }
-                if (!v->IsString() || v->GetStringLength() != 36) {
-                    Fail(key);
-                    return;
+                out = static_cast<float>(val.GetDouble());
+                return true;
+            case GraphParameterType::Vec3:
+                if (!val.IsArray() || val.Size() != 3 || !val[0].IsNumber() || !val[1].IsNumber() || !val[2].IsNumber()) {
+                    return false;
                 }
-                const std::string text(v->GetString(), v->GetStringLength());
-                const auto        id = Uuid::CreateFromString(text);
-                if (text[8] != '-' || text[13] != '-' || text[18] != '-' || text[23] != '-' || (!id && text != Uuid{}.ToString())) {
-                    Fail(key);
-                    return;
-                }
-                out = id;
+                out = Vector3{static_cast<float>(val[0].GetDouble()), static_cast<float>(val[1].GetDouble()),
+                              static_cast<float>(val[2].GetDouble())};
+                return true;
+            case GraphParameterType::END:
+                break;
             }
-            void Read(const Value &object, const char *key, std::string &out)
-            {
-                const auto *v = Get(object, key);
-                if (!v) {
-                    return;
-                }
-                if (!v->IsString() || v->GetStringLength() > 256) {
-                    Fail(key);
-                    return;
-                }
-                out.assign(v->GetString(), v->GetStringLength());
-            }
-            void Read(const Value &object, const char *key, bool &out)
-            {
-                const auto *v = Get(object, key);
-                if (!v) {
-                    return;
-                }
-                if (!v->IsBool()) {
-                    Fail(key);
-                    return;
-                }
-                out = v->GetBool();
-            }
-            void Read(const Value &object, const char *key, float &out)
-            {
-                const auto *v = Get(object, key);
-                if (!v) {
-                    return;
-                }
-                if (!v->IsNumber() || !std::isfinite(v->GetDouble()) || std::abs(v->GetDouble()) > std::numeric_limits<float>::max()) {
-                    Fail(key);
-                    return;
-                }
-                out = static_cast<float>(v->GetDouble());
-            }
-            void Read(const Value &object, const char *key, uint32_t &out)
-            {
-                const auto *v = Get(object, key);
-                if (!v) {
-                    return;
-                }
-                if (!v->IsUint()) {
-                    Fail(key);
-                    return;
-                }
-                out = v->GetUint();
-            }
-            void Read(const Value &object, const char *key, int32_t &out)
-            {
-                const auto *v = Get(object, key);
-                if (!v) {
-                    return;
-                }
-                if (!v->IsInt()) {
-                    Fail(key);
-                    return;
-                }
-                out = v->GetInt();
-            }
-            void Read(const Value &object, const char *key, AnimationParam &out)
-            {
-                const auto *v = Get(object, key);
-                if (!v) {
-                    return;
-                }
-                if (v->IsBool()) {
-                    out = v->GetBool();
-                    return;
-                }
-                float value = 0.f;
-                Read(object, key, value);
-                out = value;
-            }
-            template <class T>
-            void Enum(const Value &object, const char *key, T &out)
-            {
-                uint32_t raw = 0;
-                Read(object, key, raw);
-                if (raw > 255) {
-                    Fail(key);
-                    return;
-                }
-                out = static_cast<T>(raw);
-            }
-        };
-        void Put(Writer &writer, const Uuid &id)
-        {
-            const auto text = id.ToString();
-            writer.String(text.data(), static_cast<rapidjson::SizeType>(text.size()));
+            return false;
         }
-        void Put(Writer &writer, const std::string &value)
+
+        template <typename WriterT>
+        void WriteParamValue(WriterT &w, const AnimationParam &val)
         {
-            writer.String(value.data(), static_cast<rapidjson::SizeType>(value.size()));
-        }
-        void Put(Writer &writer, bool value)
-        {
-            writer.Bool(value);
-        }
-        void Put(Writer &writer, float value)
-        {
-            writer.Double(value);
-        }
-        void Put(Writer &writer, uint32_t value)
-        {
-            writer.Uint(value);
-        }
-        void Put(Writer &writer, int32_t value)
-        {
-            writer.Int(value);
-        }
-        void Put(Writer &writer, const AnimationParam &value)
-        {
-            std::visit([&](const auto &item) { Put(writer, item); }, value);
-        }
-        void Read(Reader &reader, const Value &object, GraphParameter &out);
-        void Put(Writer &writer, const GraphParameter &value);
-        void Read(Reader &reader, const Value &object, GraphNode &out);
-        void Put(Writer &writer, const GraphNode &value);
-        void Read(Reader &reader, const Value &object, GraphLink &out);
-        void Put(Writer &writer, const GraphLink &value);
-        void Read(Reader &reader, const Value &object, GraphState &out);
-        void Put(Writer &writer, const GraphState &value);
-        void Read(Reader &reader, const Value &object, GraphCondition &out);
-        void Put(Writer &writer, const GraphCondition &value);
-        void Read(Reader &reader, const Value &object, GraphTransition &out);
-        void Put(Writer &writer, const GraphTransition &value);
-        void Read(Reader &reader, const Value &object, GraphNodePosition &out);
-        void Put(Writer &writer, const GraphNodePosition &value);
-        void Read(Reader &reader, const Value &object, GraphEditorLayout &out);
-        void Put(Writer &writer, const GraphEditorLayout &value);
-        void Read(Reader &reader, const Value &object, GraphDefinition &out);
-        void Put(Writer &writer, const GraphDefinition &value);
-        template <class T>
-        void ReadArray(Reader &reader, const Value &object, const char *key, std::vector<T> &out, size_t limit)
-        {
-            const auto *array = reader.Get(object, key);
-            if (!array) {
-                return;
-            }
-            if (!array->IsArray() || array->Size() > limit) {
-                reader.Fail(key);
-                return;
-            }
-            out.resize(array->Size());
-            for (size_t i = 0; i < out.size(); ++i) {
-                Read(reader, (*array)[static_cast<rapidjson::SizeType>(i)], out[i]);
+            if (std::holds_alternative<bool>(val)) {
+                w.Bool(std::get<bool>(val));
+            } else if (std::holds_alternative<int32_t>(val)) {
+                w.Int(std::get<int32_t>(val));
+            } else if (std::holds_alternative<float>(val)) {
+                w.Double(std::get<float>(val));
+            } else if (std::holds_alternative<Vector3>(val)) {
+                const auto &v = std::get<Vector3>(val);
+                w.StartArray();
+                w.Double(v.x);
+                w.Double(v.y);
+                w.Double(v.z);
+                w.EndArray();
             }
         }
-        void Read(Reader &reader, const Value &object, GraphParameter &out)
+
+        template <typename WriterT>
+        void WriteUuidOpt(WriterT &w, const char *key, const Uuid &id)
         {
-            reader.Read(object, "id", out.id);
-            reader.Read(object, "name", out.name);
-            reader.Enum(object, "type", out.type);
-            reader.Read(object, "value", out.value);
-        }
-        void Put(Writer &writer, const GraphParameter &value)
-        {
-            writer.StartObject();
-            writer.Key("id");
-            Put(writer, value.id);
-            writer.Key("name");
-            Put(writer, value.name);
-            writer.Key("type");
-            writer.Uint(static_cast<uint32_t>(value.type));
-            writer.Key("value");
-            Put(writer, value.value);
-            writer.EndObject();
-        }
-        void Read(Reader &reader, const Value &object, GraphNode &out)
-        {
-            reader.Read(object, "id", out.id);
-            reader.Enum(object, "kind", out.kind);
-            reader.Read(object, "clip", out.clip);
-            reader.Read(object, "loop", out.loop);
-            reader.Read(object, "rate", out.rate);
-            reader.Read(object, "alpha", out.alpha);
-            reader.Read(object, "alphaParameter", out.alphaParameter);
-        }
-        void Put(Writer &writer, const GraphNode &value)
-        {
-            writer.StartObject();
-            writer.Key("id");
-            Put(writer, value.id);
-            writer.Key("kind");
-            writer.Uint(static_cast<uint32_t>(value.kind));
-            writer.Key("clip");
-            Put(writer, value.clip);
-            writer.Key("loop");
-            Put(writer, value.loop);
-            writer.Key("rate");
-            Put(writer, value.rate);
-            writer.Key("alpha");
-            Put(writer, value.alpha);
-            writer.Key("alphaParameter");
-            Put(writer, value.alphaParameter);
-            writer.EndObject();
-        }
-        void Read(Reader &reader, const Value &object, GraphLink &out)
-        {
-            reader.Read(object, "from", out.from);
-            reader.Enum(object, "output", out.output);
-            reader.Read(object, "to", out.to);
-            reader.Enum(object, "input", out.input);
-        }
-        void Put(Writer &writer, const GraphLink &value)
-        {
-            writer.StartObject();
-            writer.Key("from");
-            Put(writer, value.from);
-            writer.Key("output");
-            writer.Uint(static_cast<uint32_t>(value.output));
-            writer.Key("to");
-            Put(writer, value.to);
-            writer.Key("input");
-            writer.Uint(static_cast<uint32_t>(value.input));
-            writer.EndObject();
-        }
-        void Read(Reader &reader, const Value &object, GraphState &out)
-        {
-            reader.Read(object, "id", out.id);
-            reader.Read(object, "name", out.name);
-            reader.Read(object, "output", out.output);
-        }
-        void Put(Writer &writer, const GraphState &value)
-        {
-            writer.StartObject();
-            writer.Key("id");
-            Put(writer, value.id);
-            writer.Key("name");
-            Put(writer, value.name);
-            writer.Key("output");
-            Put(writer, value.output);
-            writer.EndObject();
-        }
-        void Read(Reader &reader, const Value &object, GraphCondition &out)
-        {
-            reader.Read(object, "parameter", out.parameter);
-            reader.Enum(object, "comparison", out.comparison);
-            reader.Read(object, "value", out.value);
-        }
-        void Put(Writer &writer, const GraphCondition &value)
-        {
-            writer.StartObject();
-            writer.Key("parameter");
-            Put(writer, value.parameter);
-            writer.Key("comparison");
-            writer.Uint(static_cast<uint32_t>(value.comparison));
-            writer.Key("value");
-            Put(writer, value.value);
-            writer.EndObject();
-        }
-        void Read(Reader &reader, const Value &object, GraphTransition &out)
-        {
-            reader.Read(object, "id", out.id);
-            reader.Read(object, "from", out.from);
-            reader.Read(object, "to", out.to);
-            reader.Read(object, "priority", out.priority);
-            reader.Read(object, "duration", out.duration);
-            reader.Read(object, "hasExitTime", out.hasExitTime);
-            reader.Read(object, "timeSourceNode", out.timeSourceNode);
-            reader.Read(object, "exitTime", out.exitTime);
-            ReadArray(reader, object, "conditions", out.conditions, 256);
-        }
-        void Put(Writer &writer, const GraphTransition &value)
-        {
-            writer.StartObject();
-            writer.Key("id");
-            Put(writer, value.id);
-            writer.Key("from");
-            Put(writer, value.from);
-            writer.Key("to");
-            Put(writer, value.to);
-            writer.Key("priority");
-            Put(writer, value.priority);
-            writer.Key("duration");
-            Put(writer, value.duration);
-            writer.Key("hasExitTime");
-            Put(writer, value.hasExitTime);
-            writer.Key("timeSourceNode");
-            Put(writer, value.timeSourceNode);
-            writer.Key("exitTime");
-            Put(writer, value.exitTime);
-            writer.Key("conditions");
-            writer.StartArray();
-            for (const auto &item : value.conditions) {
-                Put(writer, item);
+            if (id) {
+                w.Key(key);
+                w.String(id.ToString().c_str());
             }
-            writer.EndArray();
-            writer.EndObject();
         }
-        void Read(Reader &reader, const Value &object, GraphNodePosition &out)
+
+        template <typename WriterT>
+        void WriteVec3Arr(WriterT &w, const char *key, const Vector3 &v)
         {
-            reader.Read(object, "node", out.node);
-            reader.Read(object, "x", out.x);
-            reader.Read(object, "y", out.y);
-        }
-        void Put(Writer &writer, const GraphNodePosition &value)
-        {
-            writer.StartObject();
-            writer.Key("node");
-            Put(writer, value.node);
-            writer.Key("x");
-            Put(writer, value.x);
-            writer.Key("y");
-            Put(writer, value.y);
-            writer.EndObject();
-        }
-        void Read(Reader &reader, const Value &object, GraphEditorLayout &out)
-        {
-            ReadArray(reader, object, "nodes", out.nodes, 4096);
-            reader.Read(object, "panX", out.panX);
-            reader.Read(object, "panY", out.panY);
-            reader.Read(object, "zoom", out.zoom);
-        }
-        void Put(Writer &writer, const GraphEditorLayout &value)
-        {
-            writer.StartObject();
-            writer.Key("nodes");
-            writer.StartArray();
-            for (const auto &item : value.nodes) {
-                Put(writer, item);
-            }
-            writer.EndArray();
-            writer.Key("panX");
-            Put(writer, value.panX);
-            writer.Key("panY");
-            Put(writer, value.panY);
-            writer.Key("zoom");
-            Put(writer, value.zoom);
-            writer.EndObject();
-        }
-        void Read(Reader &reader, const Value &object, GraphDefinition &out)
-        {
-            reader.Read(object, "version", out.version);
-            reader.Read(object, "document", out.document);
-            reader.Read(object, "skeleton", out.skeleton);
-            reader.Read(object, "output", out.output);
-            reader.Read(object, "entryState", out.entryState);
-            ReadArray(reader, object, "parameters", out.parameters, 256);
-            ReadArray(reader, object, "nodes", out.nodes, 4096);
-            ReadArray(reader, object, "links", out.links, 8192);
-            ReadArray(reader, object, "states", out.states, 256);
-            ReadArray(reader, object, "transitions", out.transitions, 4096);
-        }
-        void Put(Writer &writer, const GraphDefinition &value)
-        {
-            writer.StartObject();
-            writer.Key("version");
-            Put(writer, value.version);
-            writer.Key("document");
-            Put(writer, value.document);
-            writer.Key("skeleton");
-            Put(writer, value.skeleton);
-            writer.Key("output");
-            Put(writer, value.output);
-            writer.Key("entryState");
-            Put(writer, value.entryState);
-            writer.Key("parameters");
-            writer.StartArray();
-            for (const auto &item : value.parameters) {
-                Put(writer, item);
-            }
-            writer.EndArray();
-            writer.Key("nodes");
-            writer.StartArray();
-            for (const auto &item : value.nodes) {
-                Put(writer, item);
-            }
-            writer.EndArray();
-            writer.Key("links");
-            writer.StartArray();
-            for (const auto &item : value.links) {
-                Put(writer, item);
-            }
-            writer.EndArray();
-            writer.Key("states");
-            writer.StartArray();
-            for (const auto &item : value.states) {
-                Put(writer, item);
-            }
-            writer.EndArray();
-            writer.Key("transitions");
-            writer.StartArray();
-            for (const auto &item : value.transitions) {
-                Put(writer, item);
-            }
-            writer.EndArray();
-            writer.EndObject();
+            w.Key(key);
+            w.StartArray();
+            w.Double(v.x);
+            w.Double(v.y);
+            w.Double(v.z);
+            w.EndArray();
         }
     } // namespace
+
     GraphValidation ParseGraphSource(std::string_view text, GraphSource &out, const Uuid &legacyDocument)
     {
-        if (text.empty() || text.size() > MAX_GRAPH_BYTES) {
-            return Invalid("Graph source size is invalid");
+        GraphSource     parsed;
+        GraphValidation res;
+        if (text.empty() || text.size() > kMaxGraphTextSize) {
+            AddErr(res, "graph source is empty or exceeds 8 MiB");
+            return res;
         }
-        rapidjson::Document document;
-        document.Parse<rapidjson::kParseIterativeFlag>(text.data(), text.size());
-        if (document.HasParseError() || !document.IsObject()) {
-            return Invalid("Graph source must be a JSON object");
+        rapidjson::Document doc;
+        doc.Parse(text.data(), text.size());
+        if (doc.HasParseError() || !doc.IsObject()) {
+            AddErr(res, "graph source is not valid JSON");
+            return res;
         }
-        const bool emptyLegacy = document.MemberCount() == 0 || (document.MemberCount() == 1 && document.HasMember("version") &&
-                                                                 document["version"].IsUint() && document["version"].GetUint() == 1);
-        if (emptyLegacy) {
-            GraphSource migrated;
-            migrated.definition.document = legacyDocument ? legacyDocument : Uuid::Create();
-            out                          = std::move(migrated);
-            return {};
+
+        // Auto-migrate legacy empty `{}` or `{"version": 1}` documents.
+        if (doc.MemberCount() == 0 || (doc.MemberCount() == 1 && doc.HasMember("version") && doc["version"].IsUint() && doc["version"].GetUint() == 1u)) {
+            parsed.definition.version  = GRAPH_VERSION;
+            parsed.definition.document = legacyDocument ? legacyDocument : Uuid::Create();
+            auto v                     = ValidateGraphSource(parsed, GraphValidationMode::Draft);
+            if (v) {
+                out = std::move(parsed);
+            }
+            return v;
         }
-        Reader      reader;
-        GraphSource next;
-        Read(reader, document, next.definition);
-        if (document.HasMember("editor")) {
-            Read(reader, document["editor"], next.editor);
+
+        auto &def = parsed.definition;
+        if (doc.HasMember("version")) {
+            if (!doc["version"].IsUint()) {
+                AddErr(res, "graph source 'version' must be unsigned integer", AnimationError::UnsupportedVersion);
+                return res;
+            }
+            const uint32_t v = doc["version"].GetUint();
+            if (v != GRAPH_VERSION && v != GRAPH_LEGACY_VERSION) {
+                AddErr(res, "unsupported graph source version", AnimationError::UnsupportedVersion);
+                return res;
+            }
+            def.version = GRAPH_VERSION; // Upgrade v2 -> v3 cleanly in memory.
         }
-        if (!reader.status) {
-            return reader.status;
+        if (!ReadUuidField(doc, "document", def.document) || !ReadUuidField(doc, "skeleton", def.skeleton) ||
+            !ReadUuidField(doc, "output", def.output)) {
+            AddErr(res, "invalid top-level UUID field in graph source");
+            return res;
         }
-        auto status = ValidateGraphSource(next);
-        if (status) {
-            out = std::move(next);
+        if (!def.document) {
+            def.document = legacyDocument ? legacyDocument : Uuid::Create();
         }
-        return status;
+        if (doc.HasMember("locomotionRootBone") && doc["locomotionRootBone"].IsString()) {
+            def.locomotionRootBone = doc["locomotionRootBone"].GetString();
+        }
+
+        // Parameters.
+        std::unordered_map<Uuid, GraphParameterType> paramTypeById;
+        if (doc.HasMember("parameters")) {
+            if (!doc["parameters"].IsArray()) {
+                AddErr(res, "'parameters' must be array");
+                return res;
+            }
+            for (const auto &pv : doc["parameters"].GetArray()) {
+                if (!pv.IsObject() || !pv.HasMember("name") || !pv["name"].IsString()) {
+                    AddErr(res, "invalid parameter object");
+                    return res;
+                }
+                GraphParameter p;
+                if (!ReadUuidField(pv, "id", p.id)) {
+                    AddErr(res, "invalid parameter id");
+                    return res;
+                }
+                p.name = pv["name"].GetString();
+                if (pv.HasMember("type")) {
+                    if (pv["type"].IsString()) {
+                        if (!ParseGraphParameterType(pv["type"].GetString(), p.type)) {
+                            AddErr(res, "invalid parameter type string");
+                            return res;
+                        }
+                    } else if (pv["type"].IsUint() && IsValidGraphParameterType(pv["type"].GetUint())) {
+                        p.type = static_cast<GraphParameterType>(pv["type"].GetUint());
+                    } else {
+                        AddErr(res, "invalid parameter type value");
+                        return res;
+                    }
+                }
+                if (pv.HasMember("default")) {
+                    if (!ReadParamValue(pv["default"], p.type, p.defaultValue)) {
+                        AddErr(res, "parameter default value mismatches type for " + p.name);
+                        return res;
+                    }
+                } else {
+                    switch (p.type) {
+                    case GraphParameterType::Bool:
+                    case GraphParameterType::Trigger: p.defaultValue = false; break;
+                    case GraphParameterType::Int:     p.defaultValue = int32_t{0}; break;
+                    case GraphParameterType::Float:   p.defaultValue = 0.f; break;
+                    case GraphParameterType::Vec3:    p.defaultValue = VEC3_ZERO; break;
+                    case GraphParameterType::END:     break;
+                    }
+                }
+                paramTypeById[p.id] = p.type;
+                def.parameters.push_back(std::move(p));
+            }
+        }
+
+        // Bone masks.
+        if (doc.HasMember("boneMasks")) {
+            if (!doc["boneMasks"].IsArray()) {
+                AddErr(res, "'boneMasks' must be array");
+                return res;
+            }
+            for (const auto &mv : doc["boneMasks"].GetArray()) {
+                if (!mv.IsObject() || !mv.HasMember("name") || !mv["name"].IsString()) {
+                    AddErr(res, "invalid boneMask object");
+                    return res;
+                }
+                GraphBoneMask m;
+                if (!ReadUuidField(mv, "id", m.id)) {
+                    AddErr(res, "invalid boneMask id");
+                    return res;
+                }
+                m.name = mv["name"].GetString();
+                if (mv.HasMember("includeDescendants") && mv["includeDescendants"].IsBool()) {
+                    m.includeDescendants = mv["includeDescendants"].GetBool();
+                }
+                if (mv.HasMember("bones") && mv["bones"].IsArray()) {
+                    for (const auto &bn : mv["bones"].GetArray()) {
+                        if (bn.IsString()) {
+                            m.bones.emplace_back(bn.GetString());
+                        }
+                    }
+                }
+                def.boneMasks.push_back(std::move(m));
+            }
+        }
+
+        // Nodes.
+        if (doc.HasMember("nodes")) {
+            if (!doc["nodes"].IsArray()) {
+                AddErr(res, "'nodes' must be array");
+                return res;
+            }
+            for (const auto &nv : doc["nodes"].GetArray()) {
+                if (!nv.IsObject()) {
+                    AddErr(res, "invalid node entry");
+                    return res;
+                }
+                GraphNode n;
+                if (!ReadUuidField(nv, "id", n.id) || !ReadUuidField(nv, "clip", n.clip) ||
+                    !ReadUuidField(nv, "alphaParameter", n.alphaParameter) || !ReadUuidField(nv, "xParameter", n.xParameter) ||
+                    !ReadUuidField(nv, "yParameter", n.yParameter) || !ReadUuidField(nv, "boneMask", n.boneMask) ||
+                    !ReadUuidField(nv, "targetParameter", n.targetParameter) || !ReadUuidField(nv, "poleParameter", n.poleParameter) ||
+                    !ReadUuidField(nv, "entryState", n.entryState)) {
+                    AddErr(res, "invalid UUID in graph node");
+                    return res;
+                }
+                if (nv.HasMember("kind")) {
+                    if (nv["kind"].IsString()) {
+                        if (!ParseGraphNodeKind(nv["kind"].GetString(), n.kind)) {
+                            AddErr(res, "unknown node kind");
+                            return res;
+                        }
+                    } else if (nv["kind"].IsUint() && IsValidGraphNodeKind(nv["kind"].GetUint())) {
+                        n.kind = static_cast<GraphNodeKind>(nv["kind"].GetUint());
+                    } else {
+                        AddErr(res, "invalid node kind");
+                        return res;
+                    }
+                }
+                if (nv.HasMember("name") && nv["name"].IsString()) { n.name = nv["name"].GetString(); }
+                if (nv.HasMember("loop") && nv["loop"].IsBool()) { n.loop = nv["loop"].GetBool(); }
+                if (nv.HasMember("playRate") && nv["playRate"].IsNumber()) { n.playRate = static_cast<float>(nv["playRate"].GetDouble()); }
+                if (nv.HasMember("syncGroup") && nv["syncGroup"].IsString()) { n.syncGroup = nv["syncGroup"].GetString(); }
+                if (nv.HasMember("alpha") && nv["alpha"].IsNumber()) { n.alpha = static_cast<float>(nv["alpha"].GetDouble()); }
+                if (nv.HasMember("blendMode")) {
+                    if (!nv["blendMode"].IsUint() || !IsValidPoseBlendMode(nv["blendMode"].GetUint())) {
+                        AddErr(res, "invalid node blendMode");
+                        return res;
+                    }
+                    n.blendMode = static_cast<PoseBlendMode>(nv["blendMode"].GetUint());
+                }
+                if (nv.HasMember("cacheName") && nv["cacheName"].IsString()) { n.cacheName = nv["cacheName"].GetString(); }
+                if (nv.HasMember("slotName") && nv["slotName"].IsString()) { n.slotName = nv["slotName"].GetString(); }
+                if (nv.HasMember("boneName") && nv["boneName"].IsString()) { n.boneName = nv["boneName"].GetString(); }
+                if (nv.HasMember("midBoneName") && nv["midBoneName"].IsString()) { n.midBoneName = nv["midBoneName"].GetString(); }
+                if (nv.HasMember("tipBoneName") && nv["tipBoneName"].IsString()) { n.tipBoneName = nv["tipBoneName"].GetString(); }
+                if (nv.HasMember("chainBoneNames") && nv["chainBoneNames"].IsArray()) {
+                    for (const auto &bn : nv["chainBoneNames"].GetArray()) {
+                        if (bn.IsString()) { n.chainBoneNames.emplace_back(bn.GetString()); }
+                    }
+                }
+                if (!ReadVec3Field(nv, "targetPosition", n.targetPosition, VEC3_ZERO) ||
+                    !ReadVec3Field(nv, "polePosition", n.polePosition, {0.f, 0.f, 1.f}) ||
+                    !ReadVec3Field(nv, "forwardAxis", n.forwardAxis, {0.f, 0.f, 1.f}) ||
+                    !ReadVec3Field(nv, "modifyTranslation", n.modifyDelta.translation, VEC3_ZERO) ||
+                    !ReadVec3Field(nv, "modifyScale", n.modifyDelta.scale, VEC3_ONE)) {
+                    AddErr(res, "invalid vector field in graph node");
+                    return res;
+                }
+                if (nv.HasMember("modifyRotation")) {
+                    const auto &q = nv["modifyRotation"];
+                    if (!q.IsArray() || q.Size() != 4 || !q[0].IsNumber() || !q[1].IsNumber() || !q[2].IsNumber() || !q[3].IsNumber()) {
+                        AddErr(res, "modifyRotation must be [x,y,z,w] numbers");
+                        return res;
+                    }
+                    Quaternion rot(static_cast<float>(q[3].GetDouble()), static_cast<float>(q[0].GetDouble()),
+                                   static_cast<float>(q[1].GetDouble()), static_cast<float>(q[2].GetDouble()));
+                    if (!IsFiniteQuat(rot) || rot.Dot(rot) <= 1e-8f) {
+                        AddErr(res, "modifyRotation must be finite and non-zero");
+                        return res;
+                    }
+                    rot.Normalize();
+                    n.modifyDelta.rotation = rot;
+                }
+                if (nv.HasMember("maxAngleDeg") && nv["maxAngleDeg"].IsNumber()) { n.maxAngleDeg = static_cast<float>(nv["maxAngleDeg"].GetDouble()); }
+                if (nv.HasMember("maxIterations") && nv["maxIterations"].IsUint()) { n.maxIterations = nv["maxIterations"].GetUint(); }
+                if (nv.HasMember("usePoleVector") && nv["usePoleVector"].IsBool()) { n.usePoleVector = nv["usePoleVector"].GetBool(); }
+                if (nv.HasMember("samples") && nv["samples"].IsArray()) {
+                    for (const auto &sv : nv["samples"].GetArray()) {
+                        if (!sv.IsObject()) {
+                            AddErr(res, "invalid BlendSpace sample");
+                            return res;
+                        }
+                        BlendSpaceSample s;
+                        if (!ReadUuidField(sv, "clip", s.clip)) {
+                            AddErr(res, "invalid BlendSpace sample clip UUID");
+                            return res;
+                        }
+                        if (sv.HasMember("x") && sv["x"].IsNumber()) { s.x = static_cast<float>(sv["x"].GetDouble()); }
+                        if (sv.HasMember("y") && sv["y"].IsNumber()) { s.y = static_cast<float>(sv["y"].GetDouble()); }
+                        if (sv.HasMember("playRate") && sv["playRate"].IsNumber()) { s.playRate = static_cast<float>(sv["playRate"].GetDouble()); }
+                        n.samples.push_back(s);
+                    }
+                }
+                def.nodes.push_back(std::move(n));
+            }
+        }
+
+        // Links.
+        if (doc.HasMember("links")) {
+            if (!doc["links"].IsArray()) {
+                AddErr(res, "'links' must be array");
+                return res;
+            }
+            for (const auto &lv : doc["links"].GetArray()) {
+                if (!lv.IsObject()) {
+                    AddErr(res, "invalid link entry");
+                    return res;
+                }
+                GraphLink l;
+                if (!ReadUuidField(lv, "id", l.id) || !ReadUuidField(lv, "fromNode", l.fromNode) || !ReadUuidField(lv, "toNode", l.toNode)) {
+                    AddErr(res, "invalid UUID in graph link");
+                    return res;
+                }
+                auto readPin = [&](const char *key, GraphPin &dst) -> bool {
+                    if (!lv.HasMember(key)) { return true; }
+                    if (lv[key].IsString()) { return ParseGraphPin(lv[key].GetString(), dst); }
+                    if (lv[key].IsUint() && IsValidGraphPin(lv[key].GetUint())) { dst = static_cast<GraphPin>(lv[key].GetUint()); return true; }
+                    return false;
+                };
+                if (!readPin("fromPin", l.fromPin) || !readPin("toPin", l.toPin)) {
+                    AddErr(res, "invalid pin in graph link");
+                    return res;
+                }
+                def.links.push_back(l);
+            }
+        }
+
+        // States.
+        if (doc.HasMember("states")) {
+            if (!doc["states"].IsArray()) {
+                AddErr(res, "'states' must be array");
+                return res;
+            }
+            for (const auto &sv : doc["states"].GetArray()) {
+                if (!sv.IsObject()) {
+                    AddErr(res, "invalid state entry");
+                    return res;
+                }
+                GraphState s;
+                if (!ReadUuidField(sv, "id", s.id) || !ReadUuidField(sv, "ownerMachine", s.ownerMachine) || !ReadUuidField(sv, "output", s.output)) {
+                    AddErr(res, "invalid UUID in graph state");
+                    return res;
+                }
+                if (sv.HasMember("name") && sv["name"].IsString()) { s.name = sv["name"].GetString(); }
+                if (sv.HasMember("enterEvent") && sv["enterEvent"].IsString()) { s.enterEvent = sv["enterEvent"].GetString(); }
+                if (sv.HasMember("exitEvent") && sv["exitEvent"].IsString()) { s.exitEvent = sv["exitEvent"].GetString(); }
+                def.states.push_back(std::move(s));
+            }
+        }
+
+        // Transitions.
+        if (doc.HasMember("transitions")) {
+            if (!doc["transitions"].IsArray()) {
+                AddErr(res, "'transitions' must be array");
+                return res;
+            }
+            for (const auto &tv : doc["transitions"].GetArray()) {
+                if (!tv.IsObject()) {
+                    AddErr(res, "invalid transition entry");
+                    return res;
+                }
+                GraphTransition tr;
+                if (!ReadUuidField(tv, "id", tr.id) || !ReadUuidField(tv, "ownerMachine", tr.ownerMachine) ||
+                    !ReadUuidField(tv, "from", tr.from) || !ReadUuidField(tv, "to", tr.to) ||
+                    !ReadUuidField(tv, "timeSourceNode", tr.timeSourceNode)) {
+                    AddErr(res, "invalid UUID in graph transition");
+                    return res;
+                }
+                if (tv.HasMember("fromAnyState") && tv["fromAnyState"].IsBool()) { tr.fromAnyState = tv["fromAnyState"].GetBool(); }
+                if (tv.HasMember("priority") && tv["priority"].IsInt()) { tr.priority = tv["priority"].GetInt(); }
+                if (tv.HasMember("duration") && tv["duration"].IsNumber()) { tr.duration = static_cast<float>(tv["duration"].GetDouble()); }
+                if (tv.HasMember("blendMode")) {
+                    if (!tv["blendMode"].IsUint() || !IsValidGraphTransitionBlendMode(tv["blendMode"].GetUint())) {
+                        AddErr(res, "invalid transition blendMode");
+                        return res;
+                    }
+                    tr.blendMode = static_cast<GraphTransitionBlendMode>(tv["blendMode"].GetUint());
+                }
+                if (tv.HasMember("curve")) {
+                    if (!tv["curve"].IsUint() || !IsValidGraphTransitionCurve(tv["curve"].GetUint())) {
+                        AddErr(res, "invalid transition curve");
+                        return res;
+                    }
+                    tr.curve = static_cast<GraphTransitionCurve>(tv["curve"].GetUint());
+                }
+                if (tv.HasMember("interruptible") && tv["interruptible"].IsBool()) { tr.interruptible = tv["interruptible"].GetBool(); }
+                if (tv.HasMember("hasExitTime") && tv["hasExitTime"].IsBool()) { tr.hasExitTime = tv["hasExitTime"].GetBool(); }
+                if (tv.HasMember("exitTime") && tv["exitTime"].IsNumber()) { tr.exitTime = static_cast<float>(tv["exitTime"].GetDouble()); }
+                if (tv.HasMember("combine")) {
+                    if (!tv["combine"].IsUint() || !IsValidGraphConditionCombine(tv["combine"].GetUint())) {
+                        AddErr(res, "invalid transition combine");
+                        return res;
+                    }
+                    tr.combine = static_cast<GraphConditionCombine>(tv["combine"].GetUint());
+                }
+                if (tv.HasMember("conditions") && tv["conditions"].IsArray()) {
+                    for (const auto &cv : tv["conditions"].GetArray()) {
+                        if (!cv.IsObject()) {
+                            AddErr(res, "invalid condition entry");
+                            return res;
+                        }
+                        GraphCondition c;
+                        if (!ReadUuidField(cv, "parameter", c.parameter)) {
+                            AddErr(res, "invalid condition parameter UUID");
+                            return res;
+                        }
+                        if (cv.HasMember("comparison")) {
+                            if (cv["comparison"].IsString()) {
+                                if (!ParseGraphComparison(cv["comparison"].GetString(), c.comparison)) {
+                                    AddErr(res, "invalid condition comparison");
+                                    return res;
+                                }
+                            } else if (cv["comparison"].IsUint() && IsValidGraphComparison(cv["comparison"].GetUint())) {
+                                c.comparison = static_cast<GraphComparison>(cv["comparison"].GetUint());
+                            } else {
+                                AddErr(res, "invalid condition comparison value");
+                                return res;
+                            }
+                        }
+                        const auto ptIt = paramTypeById.find(c.parameter);
+                        if (ptIt != paramTypeById.end() && cv.HasMember("value")) {
+                            if (!ReadParamValue(cv["value"], ptIt->second, c.value)) {
+                                AddErr(res, "condition value does not match parameter type");
+                                return res;
+                            }
+                        }
+                        tr.conditions.push_back(std::move(c));
+                    }
+                }
+                def.transitions.push_back(std::move(tr));
+            }
+        }
+
+        // Editor layout.
+        if (doc.HasMember("editor") && doc["editor"].IsObject()) {
+            const auto &ed = doc["editor"];
+            if (ed.HasMember("panX") && ed["panX"].IsNumber()) { parsed.editor.panX = static_cast<float>(ed["panX"].GetDouble()); }
+            if (ed.HasMember("panY") && ed["panY"].IsNumber()) { parsed.editor.panY = static_cast<float>(ed["panY"].GetDouble()); }
+            if (ed.HasMember("zoom") && ed["zoom"].IsNumber()) { parsed.editor.zoom = static_cast<float>(ed["zoom"].GetDouble()); }
+            if (ed.HasMember("nodes") && ed["nodes"].IsArray()) {
+                for (const auto &np : ed["nodes"].GetArray()) {
+                    if (!np.IsObject()) { continue; }
+                    GraphNodePosition pos;
+                    if (!ReadUuidField(np, "node", pos.node)) {
+                        AddErr(res, "invalid editor node UUID");
+                        return res;
+                    }
+                    if (np.HasMember("x") && np["x"].IsNumber()) { pos.x = static_cast<float>(np["x"].GetDouble()); }
+                    if (np.HasMember("y") && np["y"].IsNumber()) { pos.y = static_cast<float>(np["y"].GetDouble()); }
+                    parsed.editor.nodes.push_back(pos);
+                }
+            }
+        }
+
+        auto v = ValidateGraphSource(parsed, GraphValidationMode::Draft);
+        if (v) {
+            out = std::move(parsed);
+        }
+        return v;
     }
+
     GraphValidation WriteGraphSource(const GraphSource &source, std::string &out, bool includeEditor)
     {
-        auto status = ValidateGraphSource(source);
-        if (!status) {
-            return status;
+        auto validation = ValidateGraphSource(source, GraphValidationMode::Draft);
+        if (!validation) {
+            return validation;
         }
-        rapidjson::StringBuffer buffer;
-        Writer                  writer(buffer);
-        Put(writer, source.definition);
+
+        // Single-pass RapidJSON serialization (zero intermediate double-parsing).
+        rapidjson::StringBuffer                          buf;
+        rapidjson::PrettyWriter<rapidjson::StringBuffer> w(buf);
+        const auto                                      &def = source.definition;
+
+        w.StartObject();
+        w.Key("version");
+        w.Uint(GRAPH_VERSION);
+        WriteUuidOpt(w, "document", def.document);
+        WriteUuidOpt(w, "skeleton", def.skeleton);
+        WriteUuidOpt(w, "output", def.output);
+        if (!def.locomotionRootBone.empty()) {
+            w.Key("locomotionRootBone");
+            w.String(def.locomotionRootBone.c_str());
+        }
+
+        w.Key("parameters");
+        w.StartArray();
+        for (const auto &p : def.parameters) {
+            w.StartObject();
+            WriteUuidOpt(w, "id", p.id);
+            w.Key("name");
+            w.String(p.name.c_str());
+            w.Key("type");
+            w.String(GraphParameterTypeToString(p.type));
+            w.Key("default");
+            WriteParamValue(w, p.defaultValue);
+            w.EndObject();
+        }
+        w.EndArray();
+
+        if (!def.boneMasks.empty()) {
+            w.Key("boneMasks");
+            w.StartArray();
+            for (const auto &m : def.boneMasks) {
+                w.StartObject();
+                WriteUuidOpt(w, "id", m.id);
+                w.Key("name");
+                w.String(m.name.c_str());
+                w.Key("includeDescendants");
+                w.Bool(m.includeDescendants);
+                w.Key("bones");
+                w.StartArray();
+                for (const auto &bn : m.bones) {
+                    w.String(bn.c_str());
+                }
+                w.EndArray();
+                w.EndObject();
+            }
+            w.EndArray();
+        }
+
+        w.Key("nodes");
+        w.StartArray();
+        for (const auto &n : def.nodes) {
+            w.StartObject();
+            WriteUuidOpt(w, "id", n.id);
+            w.Key("kind");
+            w.String(GraphNodeKindToString(n.kind));
+            w.Key("name");
+            w.String(n.name.c_str());
+            WriteUuidOpt(w, "clip", n.clip);
+            if (n.kind == GraphNodeKind::Clip || n.kind == GraphNodeKind::BlendSpace1D || n.kind == GraphNodeKind::BlendSpace2D) {
+                w.Key("loop");
+                w.Bool(n.loop);
+                w.Key("playRate");
+                w.Double(n.playRate);
+                if (!n.syncGroup.empty()) {
+                    w.Key("syncGroup");
+                    w.String(n.syncGroup.c_str());
+                }
+            }
+            if (n.kind == GraphNodeKind::Blend2 || n.kind == GraphNodeKind::LayeredBoneBlend || n.kind == GraphNodeKind::AdditiveBlend ||
+                n.kind == GraphNodeKind::ModifyBone || n.kind == GraphNodeKind::TwoBoneIK || n.kind == GraphNodeKind::LookAt ||
+                n.kind == GraphNodeKind::FABRIK) {
+                w.Key("alpha");
+                w.Double(n.alpha);
+                WriteUuidOpt(w, "alphaParameter", n.alphaParameter);
+            }
+            if (n.kind == GraphNodeKind::LayeredBoneBlend || n.kind == GraphNodeKind::AdditiveBlend) {
+                w.Key("blendMode");
+                w.Uint(static_cast<uint32_t>(n.blendMode));
+                WriteUuidOpt(w, "boneMask", n.boneMask);
+            }
+            if (n.kind == GraphNodeKind::BlendSpace1D || n.kind == GraphNodeKind::BlendSpace2D) {
+                WriteUuidOpt(w, "xParameter", n.xParameter);
+                WriteUuidOpt(w, "yParameter", n.yParameter);
+                w.Key("samples");
+                w.StartArray();
+                for (const auto &s : n.samples) {
+                    w.StartObject();
+                    WriteUuidOpt(w, "clip", s.clip);
+                    w.Key("x");
+                    w.Double(s.x);
+                    if (n.kind == GraphNodeKind::BlendSpace2D) {
+                        w.Key("y");
+                        w.Double(s.y);
+                    }
+                    w.Key("playRate");
+                    w.Double(s.playRate);
+                    w.EndObject();
+                }
+                w.EndArray();
+            }
+            if (!n.cacheName.empty()) {
+                w.Key("cacheName");
+                w.String(n.cacheName.c_str());
+            }
+            if (!n.slotName.empty()) {
+                w.Key("slotName");
+                w.String(n.slotName.c_str());
+            }
+            if (!n.boneName.empty()) {
+                w.Key("boneName");
+                w.String(n.boneName.c_str());
+            }
+            if (!n.midBoneName.empty()) {
+                w.Key("midBoneName");
+                w.String(n.midBoneName.c_str());
+            }
+            if (!n.tipBoneName.empty()) {
+                w.Key("tipBoneName");
+                w.String(n.tipBoneName.c_str());
+            }
+            if (!n.chainBoneNames.empty()) {
+                w.Key("chainBoneNames");
+                w.StartArray();
+                for (const auto &bn : n.chainBoneNames) {
+                    w.String(bn.c_str());
+                }
+                w.EndArray();
+            }
+            if (n.kind == GraphNodeKind::ModifyBone) {
+                WriteVec3Arr(w, "modifyTranslation", n.modifyDelta.translation);
+                WriteVec3Arr(w, "modifyScale", n.modifyDelta.scale);
+                w.Key("modifyRotation");
+                w.StartArray();
+                w.Double(n.modifyDelta.rotation.x);
+                w.Double(n.modifyDelta.rotation.y);
+                w.Double(n.modifyDelta.rotation.z);
+                w.Double(n.modifyDelta.rotation.w);
+                w.EndArray();
+            }
+            if (n.kind == GraphNodeKind::TwoBoneIK || n.kind == GraphNodeKind::LookAt || n.kind == GraphNodeKind::FABRIK) {
+                WriteVec3Arr(w, "targetPosition", n.targetPosition);
+                WriteUuidOpt(w, "targetParameter", n.targetParameter);
+            }
+            if (n.kind == GraphNodeKind::TwoBoneIK) {
+                WriteVec3Arr(w, "polePosition", n.polePosition);
+                WriteUuidOpt(w, "poleParameter", n.poleParameter);
+                w.Key("usePoleVector");
+                w.Bool(n.usePoleVector);
+            }
+            if (n.kind == GraphNodeKind::LookAt) {
+                WriteVec3Arr(w, "forwardAxis", n.forwardAxis);
+                w.Key("maxAngleDeg");
+                w.Double(n.maxAngleDeg);
+            }
+            if (n.kind == GraphNodeKind::FABRIK) {
+                w.Key("maxIterations");
+                w.Uint(n.maxIterations);
+            }
+            if (n.kind == GraphNodeKind::StateMachine) {
+                WriteUuidOpt(w, "entryState", n.entryState);
+            }
+            w.EndObject();
+        }
+        w.EndArray();
+
+        w.Key("links");
+        w.StartArray();
+        for (const auto &l : def.links) {
+            w.StartObject();
+            WriteUuidOpt(w, "id", l.id);
+            WriteUuidOpt(w, "fromNode", l.fromNode);
+            w.Key("fromPin");
+            w.String(GraphPinToString(l.fromPin));
+            WriteUuidOpt(w, "toNode", l.toNode);
+            w.Key("toPin");
+            w.String(GraphPinToString(l.toPin));
+            w.EndObject();
+        }
+        w.EndArray();
+
+        w.Key("states");
+        w.StartArray();
+        for (const auto &s : def.states) {
+            w.StartObject();
+            WriteUuidOpt(w, "id", s.id);
+            w.Key("name");
+            w.String(s.name.c_str());
+            WriteUuidOpt(w, "ownerMachine", s.ownerMachine);
+            WriteUuidOpt(w, "output", s.output);
+            if (!s.enterEvent.empty()) {
+                w.Key("enterEvent");
+                w.String(s.enterEvent.c_str());
+            }
+            if (!s.exitEvent.empty()) {
+                w.Key("exitEvent");
+                w.String(s.exitEvent.c_str());
+            }
+            w.EndObject();
+        }
+        w.EndArray();
+
+        w.Key("transitions");
+        w.StartArray();
+        for (const auto &tr : def.transitions) {
+            w.StartObject();
+            WriteUuidOpt(w, "id", tr.id);
+            WriteUuidOpt(w, "ownerMachine", tr.ownerMachine);
+            WriteUuidOpt(w, "from", tr.from);
+            if (tr.fromAnyState) {
+                w.Key("fromAnyState");
+                w.Bool(true);
+            }
+            WriteUuidOpt(w, "to", tr.to);
+            w.Key("priority");
+            w.Int(tr.priority);
+            w.Key("duration");
+            w.Double(tr.duration);
+            w.Key("blendMode");
+            w.Uint(static_cast<uint32_t>(tr.blendMode));
+            w.Key("curve");
+            w.Uint(static_cast<uint32_t>(tr.curve));
+            w.Key("interruptible");
+            w.Bool(tr.interruptible);
+            w.Key("hasExitTime");
+            w.Bool(tr.hasExitTime);
+            WriteUuidOpt(w, "timeSourceNode", tr.timeSourceNode);
+            w.Key("exitTime");
+            w.Double(tr.exitTime);
+            w.Key("combine");
+            w.Uint(static_cast<uint32_t>(tr.combine));
+            w.Key("conditions");
+            w.StartArray();
+            for (const auto &c : tr.conditions) {
+                w.StartObject();
+                WriteUuidOpt(w, "parameter", c.parameter);
+                w.Key("comparison");
+                w.String(GraphComparisonToString(c.comparison));
+                w.Key("value");
+                WriteParamValue(w, c.value);
+                w.EndObject();
+            }
+            w.EndArray();
+            w.EndObject();
+        }
+        w.EndArray();
+
         if (includeEditor) {
-            rapidjson::Document document;
-            document.Parse(buffer.GetString(), buffer.GetSize());
-            rapidjson::StringBuffer editorBuffer;
-            Writer                  editorWriter(editorBuffer);
-            Put(editorWriter, source.editor);
-            rapidjson::Document editor;
-            editor.Parse(editorBuffer.GetString(), editorBuffer.GetSize());
-            Value layout;
-            layout.CopyFrom(editor, document.GetAllocator());
-            document.AddMember("editor", layout, document.GetAllocator());
-            buffer.Clear();
-            Writer combined(buffer);
-            document.Accept(combined);
+            w.Key("editor");
+            w.StartObject();
+            w.Key("panX");
+            w.Double(source.editor.panX);
+            w.Key("panY");
+            w.Double(source.editor.panY);
+            w.Key("zoom");
+            w.Double(source.editor.zoom);
+            w.Key("nodes");
+            w.StartArray();
+            for (const auto &np : source.editor.nodes) {
+                w.StartObject();
+                WriteUuidOpt(w, "node", np.node);
+                w.Key("x");
+                w.Double(np.x);
+                w.Key("y");
+                w.Double(np.y);
+                w.EndObject();
+            }
+            w.EndArray();
+            w.EndObject();
         }
-        if (buffer.GetSize() > MAX_GRAPH_BYTES) {
-            return Invalid("Graph source exceeds the size limit");
-        }
-        out.assign(buffer.GetString(), buffer.GetSize());
-        return {};
+
+        w.EndObject();
+        out.assign(buf.GetString(), buf.GetSize());
+        return validation;
     }
+
 } // namespace sky::animation

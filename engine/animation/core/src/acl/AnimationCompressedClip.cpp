@@ -1,10 +1,9 @@
-//
-// Created by blues on 2026/9/21.
-//
-
 #include <animation/acl/AnimationCompressedClip.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstring>
 
 #if SKY_ANIMATION_ACL
 
@@ -20,93 +19,183 @@
 namespace sky {
 
     namespace {
+        std::atomic<uint64_t> gNextAclBlobGeneration{1};
+    }
 
-        /**
-         * Writes ACL decompressed samples into our Transform layout.
-         * ACL calls write_rotation/translation/scale per track when writing a qvvf track list.
-         */
+    struct AclDecompressionScratch::Impl {
+        acl::decompression_context<acl::decompression_settings> context;
+        const acl::compressed_tracks                           *boundTracks     = nullptr;
+        uint64_t                                                boundGeneration = 0;
+    };
+
+    AclDecompressionScratch::AclDecompressionScratch() : impl(std::make_unique<Impl>())
+    {
+    }
+    AclDecompressionScratch::~AclDecompressionScratch()                                              = default;
+    AclDecompressionScratch::AclDecompressionScratch(AclDecompressionScratch &&) noexcept            = default;
+    AclDecompressionScratch &AclDecompressionScratch::operator=(AclDecompressionScratch &&) noexcept = default;
+
+    void AclDecompressionScratch::Reset() noexcept
+    {
+        if (impl) {
+            impl->boundTracks     = nullptr;
+            impl->boundGeneration = 0;
+        }
+    }
+
+    namespace {
         struct PoseWriter final : public acl::track_writer {
-            Transform* pose = nullptr;
+            Transform               *pose     = nullptr;
+            uint32_t                 poseSize = 0;
+            const AnimationBoneMask *boneMask = nullptr;
 
-            void RTM_SIMD_CALL write_rotation(uint32_t track_index, rtm::quatf_arg0 rotation)
+            bool ShouldSkip(uint32_t trackIndex) const noexcept
             {
+                if (trackIndex >= poseSize || trackIndex >= ANIM_MAX_BONE) {
+                    return true;
+                }
+                return boneMask != nullptr && !boneMask->CheckBit(trackIndex);
+            }
+
+            bool skip_track_rotation(uint32_t trackIndex) const { return ShouldSkip(trackIndex); }
+            bool skip_track_translation(uint32_t trackIndex) const { return ShouldSkip(trackIndex); }
+            bool skip_track_scale(uint32_t trackIndex) const { return ShouldSkip(trackIndex); }
+
+            void RTM_SIMD_CALL write_rotation(uint32_t trackIndex, rtm::quatf_arg0 rotation)
+            {
+                if (trackIndex >= poseSize) {
+                    return;
+                }
                 const rtm::vector4f v = rtm::quat_to_vector(rotation);
-                pose[track_index].rotation = Quaternion(
-                    rtm::vector_get_w(v), rtm::vector_get_x(v), rtm::vector_get_y(v), rtm::vector_get_z(v));
+                pose[trackIndex].rotation =
+                    Quaternion(rtm::vector_get_w(v), rtm::vector_get_x(v), rtm::vector_get_y(v), rtm::vector_get_z(v));
+                pose[trackIndex].rotation.Normalize();
             }
 
-            void RTM_SIMD_CALL write_translation(uint32_t track_index, rtm::vector4f_arg0 translation)
+            void RTM_SIMD_CALL write_translation(uint32_t trackIndex, rtm::vector4f_arg0 translation)
             {
-                pose[track_index].translation = Vector3(
-                    rtm::vector_get_x(translation), rtm::vector_get_y(translation), rtm::vector_get_z(translation));
+                if (trackIndex >= poseSize) {
+                    return;
+                }
+                pose[trackIndex].translation =
+                    Vector3(rtm::vector_get_x(translation), rtm::vector_get_y(translation), rtm::vector_get_z(translation));
             }
 
-            void RTM_SIMD_CALL write_scale(uint32_t track_index, rtm::vector4f_arg0 scale)
+            void RTM_SIMD_CALL write_scale(uint32_t trackIndex, rtm::vector4f_arg0 scale)
             {
-                pose[track_index].scale = Vector3(
-                    rtm::vector_get_x(scale), rtm::vector_get_y(scale), rtm::vector_get_z(scale));
+                if (trackIndex >= poseSize) {
+                    return;
+                }
+                pose[trackIndex].scale = Vector3(rtm::vector_get_x(scale), rtm::vector_get_y(scale), rtm::vector_get_z(scale));
             }
         };
-
     } // namespace
 
-    AnimationCompressedClip::~AnimationCompressedClip() = default;
+    AnimationCompressedClip::~AnimationCompressedClip()                                                   = default;
+    AnimationCompressedClip::AnimationCompressedClip(AnimationCompressedClip &&other) noexcept            = default;
+    AnimationCompressedClip &AnimationCompressedClip::operator=(AnimationCompressedClip &&other) noexcept = default;
 
-    AnimationCompressedClip::AnimationCompressedClip(AnimationCompressedClip&& other) noexcept = default;
-    AnimationCompressedClip& AnimationCompressedClip::operator=(AnimationCompressedClip&& other) noexcept = default;
-
-    void AnimationCompressedClip::SetBlob(std::vector<uint8_t> inBlob, uint32_t inNumBones, uint32_t inNumSamples, float inFrameRate)
+    bool AnimationCompressedClip::SetBlob(std::span<const uint8_t> inBlob,
+                                          uint32_t                 inNumBones,
+                                          uint32_t                 inNumSamples,
+                                          float                    inFrameRate,
+                                          uint64_t                 inSkeletonLayout)
     {
-        blob = std::move(inBlob);
-        numBones = inNumBones;
-        numSamples = inNumSamples;
-        frameRate = inFrameRate;
-        duration = frameRate > 0.f ? static_cast<float>(numSamples) / frameRate : 0.f;
+        if (inBlob.size() < sizeof(acl::compressed_tracks) || inNumBones == 0 || inNumBones > ANIM_MAX_BONE ||
+            inNumSamples == 0 || !std::isfinite(inFrameRate) || inFrameRate <= 0.f) {
+            return false;
+        }
+        const size_t              blockCount = (inBlob.size() + sizeof(AlignedBlock) - 1u) / sizeof(AlignedBlock);
+        std::vector<AlignedBlock> candidate(blockCount);
+        std::memset(candidate.back().bytes, 0, sizeof(AlignedBlock));
+        std::memcpy(candidate.data(), inBlob.data(), inBlob.size());
+
+        const acl::compressed_tracks *tracks = acl::make_compressed_tracks(candidate.data());
+        if (tracks == nullptr) {
+            return false;
+        }
+        const uint32_t reportedSize = tracks->get_size();
+        if (reportedSize < sizeof(acl::compressed_tracks) || reportedSize > inBlob.size()) {
+            return false;
+        }
+        if (!tracks->is_valid(true).empty() || tracks->get_num_tracks() != inNumBones) {
+            return false;
+        }
+
+        alignedBlob    = std::move(candidate);
+        blobByteSize   = inBlob.size();
+        blobGeneration = gNextAclBlobGeneration.fetch_add(1, std::memory_order_relaxed);
+        numBones       = inNumBones;
+        numSamples     = inNumSamples;
+        frameRate      = inFrameRate;
+        duration       = static_cast<float>(numSamples) / frameRate;
+        skeletonLayout = inSkeletonLayout;
+        return true;
     }
 
-    void AnimationCompressedClip::Clear()
+    void AnimationCompressedClip::Clear() noexcept
     {
-        blob.clear();
-        blob.shrink_to_fit();
-        numBones = 0;
-        numSamples = 0;
-        frameRate = 0.f;
-        duration = 0.f;
+        alignedBlob.clear();
+        alignedBlob.shrink_to_fit();
+        blobByteSize   = 0;
+        blobGeneration = 0;
+        numBones       = 0;
+        numSamples     = 0;
+        frameRate      = 0.f;
+        duration       = 0.f;
+        skeletonLayout = 0;
     }
 
-    bool AnimationCompressedClip::Sample(float time, Transform* pose) const
+    bool AnimationCompressedClip::Sample(float                    time,
+                                         std::span<Transform>     pose,
+                                         const AnimationBoneMask *boneMask,
+                                         AclDecompressionScratch *scratch) const
     {
-        if (blob.empty() || pose == nullptr || numBones == 0) {
+        if (!IsValid() || pose.size() < numBones || blobByteSize < sizeof(acl::compressed_tracks)) {
+            return false;
+        }
+        const acl::compressed_tracks *tracks = acl::make_compressed_tracks(alignedBlob.data());
+        if (tracks == nullptr || tracks->get_size() > blobByteSize || tracks->get_num_tracks() != numBones) {
             return false;
         }
 
-        const acl::compressed_tracks* tracks = acl::make_compressed_tracks(blob.data());
-        if (tracks == nullptr || !tracks->is_valid(false).empty()) {
-            return false;
-        }
-
-        acl::decompression_context<acl::decompression_settings> context;
-        if (!context.initialize(*tracks)) {
-            return false;
-        }
-
-        const float clamped = std::clamp(time, 0.f, duration);
-        context.seek(clamped, acl::sample_rounding_policy::none);
+        const float maxAclTime = tracks->get_finite_duration();
+        const float clamped    = std::clamp(std::isfinite(time) ? time : 0.f, 0.f, maxAclTime);
 
         PoseWriter writer;
-        writer.pose = pose;
-        context.decompress_tracks(writer);
+        writer.pose     = pose.data();
+        writer.poseSize = static_cast<uint32_t>(pose.size());
+        writer.boneMask = boneMask;
+
+        if (scratch != nullptr && scratch->impl != nullptr) {
+            if (scratch->impl->boundTracks != tracks || scratch->impl->boundGeneration != blobGeneration) {
+                if (!scratch->impl->context.initialize(*tracks)) {
+                    scratch->impl->boundTracks     = nullptr;
+                    scratch->impl->boundGeneration = 0;
+                    return false;
+                }
+                scratch->impl->boundTracks     = tracks;
+                scratch->impl->boundGeneration = blobGeneration;
+            }
+            scratch->impl->context.seek(clamped, acl::sample_rounding_policy::none);
+            scratch->impl->context.decompress_tracks(writer);
+            return true;
+        }
+
+        acl::decompression_context<acl::decompression_settings> localContext;
+        if (!localContext.initialize(*tracks)) {
+            return false;
+        }
+        localContext.seek(clamped, acl::sample_rounding_policy::none);
+        localContext.decompress_tracks(writer);
         return true;
     }
 
     std::string AnimationCompressedClip::Dump() const
     {
-        std::string out = "AnimationCompressedClip bones=" + std::to_string(numBones)
-            + " samples=" + std::to_string(numSamples)
-            + " frameRate=" + std::to_string(frameRate)
-            + " duration=" + std::to_string(duration)
-            + " bytes=" + std::to_string(blob.size());
-        return out;
+        return "AnimationCompressedClip bones=" + std::to_string(numBones) + " samples=" + std::to_string(numSamples) +
+               " frameRate=" + std::to_string(frameRate) + " duration=" + std::to_string(duration) +
+               " bytes=" + std::to_string(blobByteSize);
     }
 
 } // namespace sky
@@ -115,32 +204,58 @@ namespace sky {
 
 namespace sky {
 
-    AnimationCompressedClip::~AnimationCompressedClip() = default;
-    AnimationCompressedClip::AnimationCompressedClip(AnimationCompressedClip&& other) noexcept = default;
-    AnimationCompressedClip& AnimationCompressedClip::operator=(AnimationCompressedClip&& other) noexcept = default;
+    struct AclDecompressionScratch::Impl {};
 
-    void AnimationCompressedClip::SetBlob(std::vector<uint8_t> inBlob, uint32_t inNumBones, uint32_t inNumSamples, float inFrameRate)
+    AclDecompressionScratch::AclDecompressionScratch()                                               = default;
+    AclDecompressionScratch::~AclDecompressionScratch()                                              = default;
+    AclDecompressionScratch::AclDecompressionScratch(AclDecompressionScratch &&) noexcept            = default;
+    AclDecompressionScratch &AclDecompressionScratch::operator=(AclDecompressionScratch &&) noexcept = default;
+    void                     AclDecompressionScratch::Reset() noexcept {}
+
+    AnimationCompressedClip::~AnimationCompressedClip()                                                   = default;
+    AnimationCompressedClip::AnimationCompressedClip(AnimationCompressedClip &&other) noexcept            = default;
+    AnimationCompressedClip &AnimationCompressedClip::operator=(AnimationCompressedClip &&other) noexcept = default;
+
+    bool AnimationCompressedClip::SetBlob(std::span<const uint8_t> inBlob,
+                                          uint32_t                 inNumBones,
+                                          uint32_t                 inNumSamples,
+                                          float                    inFrameRate,
+                                          uint64_t                 inSkeletonLayout)
     {
-        blob = std::move(inBlob);
-        numBones = inNumBones;
-        numSamples = inNumSamples;
-        frameRate = inFrameRate;
-        duration = frameRate > 0.f ? static_cast<float>(numSamples) / frameRate : 0.f;
+        if (inBlob.empty() || inNumBones == 0 || inNumBones > ANIM_MAX_BONE || inNumSamples == 0 ||
+            !std::isfinite(inFrameRate) || inFrameRate <= 0.f) {
+            return false;
+        }
+        const size_t              blockCount = (inBlob.size() + sizeof(AlignedBlock) - 1u) / sizeof(AlignedBlock);
+        std::vector<AlignedBlock> candidate(blockCount);
+        std::memset(candidate.back().bytes, 0, sizeof(AlignedBlock));
+        std::memcpy(candidate.data(), inBlob.data(), inBlob.size());
+        alignedBlob    = std::move(candidate);
+        blobByteSize   = inBlob.size();
+        blobGeneration = 1;
+        numBones       = inNumBones;
+        numSamples     = inNumSamples;
+        frameRate      = inFrameRate;
+        duration       = static_cast<float>(numSamples) / frameRate;
+        skeletonLayout = inSkeletonLayout;
+        return true;
     }
 
-    void AnimationCompressedClip::Clear()
+    void AnimationCompressedClip::Clear() noexcept
     {
-        blob.clear();
-        numBones = 0;
-        numSamples = 0;
-        frameRate = 0.f;
-        duration = 0.f;
+        alignedBlob.clear();
+        alignedBlob.shrink_to_fit();
+        blobByteSize   = 0;
+        blobGeneration = 0;
+        numBones       = 0;
+        numSamples     = 0;
+        frameRate      = 0.f;
+        duration       = 0.f;
+        skeletonLayout = 0;
     }
 
-    bool AnimationCompressedClip::Sample(float time, Transform* pose) const
+    bool AnimationCompressedClip::Sample(float, std::span<Transform>, const AnimationBoneMask *, AclDecompressionScratch *) const
     {
-        (void)time;
-        (void)pose;
         return false;
     }
 

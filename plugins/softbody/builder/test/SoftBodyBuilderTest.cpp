@@ -3,7 +3,7 @@
 #include <aurora/adaptor/assets/MaterialAsset.h>
 #include <aurora/adaptor/assets/MeshAsset.h>
 #include <aurora/adaptor/assets/SceneAssets.h>
-#include <aurora/adaptor/assets/SkeletonAsset.h>
+#include <animation/assets/SkeletonAsset.h>
 #include <aurora/adaptor/assets/SkinAsset.h>
 #include <aurora/cook/mesh/MeshAuthoringCompiler.h>
 #include <aurora/cook/mesh/MeshBuildConfig.h>

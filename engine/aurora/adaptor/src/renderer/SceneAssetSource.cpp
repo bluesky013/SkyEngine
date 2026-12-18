@@ -4,7 +4,7 @@
 #include <atomic>
 #include <aurora/adaptor/assets/MaterialAsset.h>
 #include <aurora/adaptor/assets/MaterialInstanceAsset.h>
-#include <aurora/adaptor/assets/SkeletonAsset.h>
+#include <animation/assets/SkeletonAsset.h>
 #include <aurora/adaptor/assets/SkinResource.h>
 #include <aurora/pipeline/GlobalVariantLayout.h>
 #include <aurora/pipeline/SceneMaterialContract.h>
@@ -529,7 +529,7 @@ namespace sky::aurora {
                     return Invalid(skinStatus.message);
                 }
                 AnimationStatus rigStatus;
-                const auto      rig = FetchOrCreateSkeletonByAsset(std::static_pointer_cast<Asset<Skeleton>>(rigAsset), &rigStatus);
+                const auto      rig = animation::FetchOrCreateSkeletonByAsset(std::static_pointer_cast<Asset<Skeleton>>(rigAsset), &rigStatus);
                 if (!rig) {
                     return Invalid(rigStatus.message);
                 }
