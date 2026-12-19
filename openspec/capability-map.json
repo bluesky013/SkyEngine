@@ -1,30 +1,33 @@
 {
-  "schemaVersion": 1,
-  "date": "2026-11-01",
-  "description": "Historical capability ID to current domain; archives retain original IDs.",
+  "schemaVersion": 2,
+  "date": "2026-12-19",
+  "description": "Historical capability and legacy domain ID to canonical 20-domain SkyEngine OpenSpec map.",
   "capabilities": {
     "actor-replication-source": "network",
     "android-application-lifecycle": "platform",
-    "android-python-runtime": "python",
+    "android-python-runtime": "script",
     "animation": "animation",
     "animation-editor": "animation",
     "animation-events": "animation",
     "animation-graph-assets": "animation",
+    "animation-mcp": "mcp",
     "animation-world-components": "animation",
-    "application-module-config": "modules",
-    "asset-async-executor": "async",
-    "asset-builder-settings": "asset-cook",
-    "asset-cook-config": "asset-cook",
-    "asset-cook-ipc": "asset-cook",
-    "asset-cook-override": "asset-cook",
+    "application-module-config": "build",
+    "asset-async-executor": "core",
+    "asset-builder-settings": "assets",
+    "asset-cook": "assets",
+    "asset-cook-config": "assets",
+    "asset-cook-ipc": "assets",
+    "asset-cook-override": "assets",
     "asset-mount-provenance": "assets",
-    "asset-packaging": "project-packaging",
+    "asset-packaging": "build",
     "asset-product-loading": "assets",
-    "asset-range-streaming": "async",
+    "asset-range-streaming": "core",
     "asset-source-identity": "assets",
     "asset-source-mutation": "assets",
-    "async-file-io": "async",
-    "async-threadpool": "async",
+    "async": "core",
+    "async-file-io": "core",
+    "async-threadpool": "core",
     "audio-3d": "audio",
     "audio-animation-bridge": "audio",
     "audio-asset": "audio",
@@ -33,96 +36,103 @@
     "audio-world-integration": "audio",
     "aurora-adaptor": "aurora-renderer",
     "aurora-builtin-geometry": "aurora-renderer",
-    "aurora-cook": "asset-cook",
+    "aurora-cook": "assets",
     "aurora-dx12-rendering": "aurora-rhi",
+    "aurora-framegraph": "aurora-rhi",
     "aurora-launcher": "aurora-renderer",
-    "aurora-light": "aurora-pipeline",
+    "aurora-light": "aurora-renderer",
     "aurora-lod-group": "aurora-renderer",
-    "aurora-material": "aurora-resources",
-    "aurora-mesh": "aurora-resources",
-    "aurora-mesh-cook": "asset-cook",
-    "aurora-pipeline": "aurora-pipeline",
-    "aurora-rdg": "aurora-framegraph",
+    "aurora-material": "aurora-renderer",
+    "aurora-mesh": "aurora-renderer",
+    "aurora-mesh-cook": "assets",
+    "aurora-pipeline": "aurora-renderer",
+    "aurora-rdg": "aurora-rhi",
     "aurora-renderer": "aurora-renderer",
     "aurora-renderer-platforms": "aurora-renderer",
-    "aurora-resource": "aurora-resources",
-    "aurora-resource-binding": "aurora-shaders",
+    "aurora-resource": "aurora-renderer",
+    "aurora-resource-binding": "aurora-rhi",
+    "aurora-resources": "aurora-renderer",
     "aurora-rhi-core": "aurora-rhi",
     "aurora-rhi-metal": "aurora-rhi",
     "aurora-runtime-service-lifecycle": "aurora-renderer",
-    "aurora-scene-lighting": "aurora-pipeline",
-    "aurora-shader": "aurora-shaders",
-    "aurora-shader-cache": "aurora-shaders",
-    "aurora-skinning": "aurora-resources",
-    "aurora-slang-dxc": "aurora-shaders",
+    "aurora-scene-lighting": "aurora-renderer",
+    "aurora-shader": "aurora-rhi",
+    "aurora-shader-cache": "aurora-rhi",
+    "aurora-shaders": "aurora-rhi",
+    "aurora-skinning": "aurora-renderer",
+    "aurora-slang-dxc": "aurora-rhi",
     "boost-isolation": "build",
-    "change-backlog-consolidation": "workflow",
+    "change-backlog-consolidation": "build",
     "cmake-source-ownership": "build",
-    "command-shell": "console",
-    "console-module": "console",
-    "console-ui": "console",
+    "command-shell": "core",
+    "console": "core",
+    "console-module": "core",
+    "console-ui": "core",
     "content": "assets",
     "core-ecs": "core",
     "core-ecs-view": "core",
     "core-graph": "core",
-    "curve": "curve",
-    "cvar-registry": "console",
+    "curve": "assets",
+    "cvar-registry": "core",
     "derived-data-cache": "assets",
-    "editor-application": "editor-core",
-    "editor-asset-browser": "editor-assets",
-    "editor-asset-catalog": "editor-assets",
-    "editor-asset-cook": "editor-assets",
-    "editor-asset-viewer": "editor-assets",
+    "editor-application": "editor",
+    "editor-asset-browser": "editor",
+    "editor-asset-catalog": "editor",
+    "editor-asset-cook": "editor",
+    "editor-asset-viewer": "editor",
+    "editor-assets": "editor",
     "editor-build": "build",
-    "editor-command-registry": "editor-core",
-    "editor-console": "console",
-    "editor-core": "editor-core",
-    "editor-document": "editor-core",
-    "editor-extension-ui": "editor-shell",
-    "editor-file-browser": "editor-shell",
-    "editor-floating-docking": "editor-shell",
-    "editor-global-config": "editor-shell",
-    "editor-inspector": "editor-inspector",
-    "editor-layout": "editor-shell",
-    "editor-layout-dependencies": "editor-shell",
-    "editor-play-in-editor": "editor-viewport",
-    "editor-preference-persistence": "editor-shell",
-    "editor-preferences": "editor-shell",
-    "editor-preview": "editor-assets",
-    "editor-project-manager": "editor-core",
-    "editor-property-model": "editor-inspector",
-    "editor-reflected-form": "editor-inspector",
-    "editor-render": "editor-viewport",
-    "editor-resources": "editor-shell",
-    "editor-selection": "editor-core",
-    "editor-selection-highlight": "editor-viewport",
-    "editor-transform-gizmo": "editor-viewport",
-    "editor-ui-icons": "editor-shell",
-    "editor-ui-scaling": "editor-shell",
-    "editor-ui-shell": "editor-shell",
-    "editor-ui-styling": "editor-shell",
-    "editor-undo-redo": "editor-core",
-    "editor-viewport": "editor-viewport",
-    "editor-viewport-picking": "editor-viewport",
-    "editor-widgets": "editor-shell",
-    "editor-window-state": "editor-shell",
-    "editor-world-rendering": "editor-viewport",
+    "editor-command-registry": "editor",
+    "editor-console": "core",
+    "editor-core": "editor",
+    "editor-document": "editor",
+    "editor-extension-ui": "editor",
+    "editor-file-browser": "editor",
+    "editor-floating-docking": "editor",
+    "editor-global-config": "editor",
+    "editor-inspector": "editor",
+    "editor-layout": "editor",
+    "editor-layout-dependencies": "editor",
+    "editor-play-in-editor": "editor",
+    "editor-preference-persistence": "editor",
+    "editor-preferences": "editor",
+    "editor-preview": "editor",
+    "editor-project-manager": "editor",
+    "editor-property-model": "editor",
+    "editor-reflected-form": "editor",
+    "editor-render": "editor",
+    "editor-resources": "editor",
+    "editor-selection": "editor",
+    "editor-selection-highlight": "editor",
+    "editor-shell": "editor",
+    "editor-transform-gizmo": "editor",
+    "editor-ui-icons": "editor",
+    "editor-ui-scaling": "editor",
+    "editor-ui-shell": "editor",
+    "editor-ui-styling": "editor",
+    "editor-undo-redo": "editor",
+    "editor-viewport": "editor",
+    "editor-viewport-picking": "editor",
+    "editor-widgets": "editor",
+    "editor-window-state": "editor",
+    "editor-world-rendering": "editor",
+    "engine-budget": "core",
     "engine-build-configurations": "build",
-    "engine-config-layout": "modules",
-    "engine-plugin-layering": "modules",
+    "engine-config-layout": "build",
+    "engine-plugin-layering": "build",
     "engine-test-layout": "build",
-    "export-preset": "project-packaging",
+    "export-preset": "build",
     "frame-allocator": "core",
-    "framegraph-contracts": "aurora-framegraph",
-    "framegraph-internal-stages": "aurora-framegraph",
+    "framegraph-contracts": "aurora-rhi",
+    "framegraph-internal-stages": "aurora-rhi",
     "framework-component": "world",
-    "game-project-build": "project-packaging",
-    "harmonyos-packaging": "project-packaging",
+    "game-project-build": "build",
+    "harmonyos-packaging": "build",
     "harmonyos-platform": "platform",
     "harmonyos-vulkan": "aurora-rhi",
-    "imgui-console": "console",
+    "imgui-console": "core",
     "ios-uikit-backend": "platform",
-    "ios-world-packaging": "project-packaging",
+    "ios-world-packaging": "build",
     "jolt-integration": "physics",
     "lazy-transform-update": "world",
     "legacy-stack-retirement": "build",
@@ -131,8 +141,10 @@
     "linux-platform-backend": "platform",
     "linux-thirdparty-bootstrap": "build",
     "linux-vulkan-wsi": "aurora-rhi",
-    "module-packaging": "modules",
-    "module-registration": "modules",
+    "mcp": "mcp",
+    "module-packaging": "build",
+    "module-registration": "build",
+    "modules": "build",
     "native-platform-backend": "platform",
     "native-platform-services": "platform",
     "native-process": "platform",
@@ -162,6 +174,7 @@
     "network-tick": "network",
     "network-transport": "network",
     "particle": "particle",
+    "particle-mcp": "mcp",
     "physics-backend": "physics",
     "physics-bodies": "physics",
     "physics-character": "physics",
@@ -178,19 +191,23 @@
     "physics-snapshot": "physics",
     "physics-stepping": "physics",
     "physics-streaming": "physics",
-    "process-resident-module-code": "modules",
-    "project-native-layout": "project-packaging",
-    "pvs-culling": "visibility",
-    "python-bindings": "python",
-    "python-runtime": "python",
-    "python-ssl": "python",
-    "python-static-embedding": "python",
-    "reflection-replication-fields": "reflection",
+    "process-resident-module-code": "build",
+    "project-native-layout": "build",
+    "project-packaging": "build",
+    "pvs-culling": "world",
+    "python": "script",
+    "python-bindings": "script",
+    "python-runtime": "script",
+    "python-ssl": "script",
+    "python-static-embedding": "script",
+    "reflection": "core",
+    "reflection-replication-fields": "core",
     "renderer-runtime-orchestration": "aurora-renderer",
-    "runtime-reflection": "reflection",
+    "runtime-reflection": "core",
     "runtime-scene-source": "aurora-renderer",
+    "script": "script",
     "sky-develop": "build",
-    "system-terminal": "console",
+    "system-terminal": "core",
     "terrain-collision": "terrain",
     "terrain-core": "terrain",
     "terrain-data": "terrain",
@@ -221,255 +238,148 @@
     "vegetation-render": "vegetation",
     "vegetation-streaming": "vegetation",
     "vegetation-surface": "vegetation",
+    "visibility": "world",
     "vulkan-device-configuration": "aurora-rhi",
-    "world-entity-ownership": "world",
-    "world-subsystem-registry": "world",
     "weather": "weather",
-    "script": "script",
-    "mcp": "mcp"
-  },
-  "renamedRequirements": [
-    {
-      "source": "imgui-console",
-      "name": "Command history navigation",
-      "targetName": "imgui-console: Command history navigation"
-    },
-    {
-      "source": "system-terminal",
-      "name": "Command history navigation",
-      "targetName": "system-terminal: Command history navigation"
-    }
-  ],
-  "baseline": {
-    "commit": "52fbcb3ae55fbad84933704368af3adb4a306df1",
-    "mainCapabilities": 176,
-    "mainRequirements": 1327
+    "workflow": "build",
+    "world-entity-ownership": "world",
+    "world-subsystem-registry": "world"
   },
   "domains": {
     "animation": {
       "spec": "specs/animation/spec.md",
-      "sourceCapabilities": 1,
-      "requirements": 44
-    },
-    "asset-cook": {
-      "spec": "specs/asset-cook/spec.md",
-      "sourceCapabilities": 6,
-      "requirements": 45
+      "lines": 42,
+      "requirements": 4,
+      "mappedCapabilities": 5
     },
     "assets": {
       "spec": "specs/assets/spec.md",
-      "sourceCapabilities": 6,
-      "requirements": 38
-    },
-    "async": {
-      "spec": "specs/async/spec.md",
-      "sourceCapabilities": 2,
-      "requirements": 16
+      "lines": 52,
+      "requirements": 5,
+      "mappedCapabilities": 14
     },
     "audio": {
       "spec": "specs/audio/spec.md",
-      "sourceCapabilities": 4,
-      "requirements": 21
-    },
-    "aurora-framegraph": {
-      "spec": "specs/aurora-framegraph/spec.md",
-      "sourceCapabilities": 1,
-      "requirements": 24
-    },
-    "aurora-pipeline": {
-      "spec": "specs/aurora-pipeline/spec.md",
-      "sourceCapabilities": 2,
-      "requirements": 21
+      "lines": 43,
+      "requirements": 4,
+      "mappedCapabilities": 6
     },
     "aurora-renderer": {
       "spec": "specs/aurora-renderer/spec.md",
-      "sourceCapabilities": 5,
-      "requirements": 74
-    },
-    "aurora-resources": {
-      "spec": "specs/aurora-resources/spec.md",
-      "sourceCapabilities": 4,
-      "requirements": 41
+      "lines": 80,
+      "requirements": 5,
+      "mappedCapabilities": 17
     },
     "aurora-rhi": {
       "spec": "specs/aurora-rhi/spec.md",
-      "sourceCapabilities": 3,
-      "requirements": 83
-    },
-    "aurora-shaders": {
-      "spec": "specs/aurora-shaders/spec.md",
-      "sourceCapabilities": 4,
-      "requirements": 82
+      "lines": 91,
+      "requirements": 6,
+      "mappedCapabilities": 15
     },
     "build": {
       "spec": "specs/build/spec.md",
-      "sourceCapabilities": 9,
-      "requirements": 40
-    },
-    "console": {
-      "spec": "specs/console/spec.md",
-      "sourceCapabilities": 7,
-      "requirements": 57
+      "lines": 61,
+      "requirements": 6,
+      "mappedCapabilities": 27
     },
     "core": {
       "spec": "specs/core/spec.md",
-      "sourceCapabilities": 4,
-      "requirements": 14
+      "lines": 70,
+      "requirements": 7,
+      "mappedCapabilities": 21
     },
-    "curve": {
-      "spec": "specs/curve/spec.md",
-      "sourceCapabilities": 1,
-      "requirements": 9,
-      "status": "pending-archive",
-      "change": "add-curve-asset"
-    },
-    "editor-assets": {
-      "spec": "specs/editor-assets/spec.md",
-      "sourceCapabilities": 5,
-      "requirements": 46
-    },
-    "editor-core": {
-      "spec": "specs/editor-core/spec.md",
-      "sourceCapabilities": 7,
-      "requirements": 47
-    },
-    "editor-inspector": {
-      "spec": "specs/editor-inspector/spec.md",
-      "sourceCapabilities": 3,
-      "requirements": 38
-    },
-    "editor-shell": {
-      "spec": "specs/editor-shell/spec.md",
-      "sourceCapabilities": 15,
-      "requirements": 115
-    },
-    "editor-viewport": {
-      "spec": "specs/editor-viewport/spec.md",
-      "sourceCapabilities": 6,
-      "requirements": 44
-    },
-    "modules": {
-      "spec": "specs/modules/spec.md",
-      "sourceCapabilities": 4,
-      "requirements": 23
-    },
-    "navigation": {
-      "spec": "specs/navigation/spec.md",
-      "sourceCapabilities": 11,
-      "requirements": 62
-    },
-    "network": {
-      "spec": "specs/network/spec.md",
-      "sourceCapabilities": 13,
-      "requirements": 73
-    },
-    "particle": {
-      "spec": "specs/particle/spec.md",
-      "sourceCapabilities": 1,
-      "requirements": 12,
-      "status": "pending-archive",
-      "change": "add-particle-system"
-    },
-    "physics": {
-      "spec": "specs/physics/spec.md",
-      "sourceCapabilities": 15,
-      "requirements": 108
-    },
-    "platform": {
-      "spec": "specs/platform/spec.md",
-      "sourceCapabilities": 4,
-      "requirements": 33
-    },
-    "project-packaging": {
-      "spec": "specs/project-packaging/spec.md",
-      "sourceCapabilities": 4,
-      "requirements": 27
-    },
-    "python": {
-      "spec": "specs/python/spec.md",
-      "sourceCapabilities": 3,
-      "requirements": 19
-    },
-    "reflection": {
-      "spec": "specs/reflection/spec.md",
-      "sourceCapabilities": 2,
-      "requirements": 8
-    },
-    "terrain": {
-      "spec": "specs/terrain/spec.md",
-      "sourceCapabilities": 5,
-      "requirements": 29
-    },
-    "ui": {
-      "spec": "specs/ui/spec.md",
-      "sourceCapabilities": 13,
-      "requirements": 100
-    },
-    "vegetation": {
-      "spec": "specs/vegetation/spec.md",
-      "sourceCapabilities": 4,
-      "requirements": 18
-    },
-    "visibility": {
-      "spec": "specs/visibility/spec.md",
-      "sourceCapabilities": 1,
-      "requirements": 8
-    },
-    "world": {
-      "spec": "specs/world/spec.md",
-      "sourceCapabilities": 3,
-      "requirements": 17
-    },
-    "weather": {
-      "spec": "specs/weather/spec.md",
-      "sourceCapabilities": 1,
+    "editor": {
+      "spec": "specs/editor/spec.md",
+      "lines": 91,
       "requirements": 6,
-      "status": "pending-archive",
-      "change": "add-weather-system"
-    },
-    "script": {
-      "spec": "specs/script/spec.md",
-      "sourceCapabilities": 1,
-      "requirements": 6,
-      "status": "pending-archive",
-      "change": "add-unified-script-abstraction"
+      "mappedCapabilities": 39
     },
     "mcp": {
       "spec": "specs/mcp/spec.md",
-      "sourceCapabilities": 1,
+      "lines": 69,
+      "requirements": 5,
+      "mappedCapabilities": 3
+    },
+    "navigation": {
+      "spec": "specs/navigation/spec.md",
+      "lines": 52,
+      "requirements": 5,
+      "mappedCapabilities": 12
+    },
+    "network": {
+      "spec": "specs/network/spec.md",
+      "lines": 61,
       "requirements": 6,
-      "status": "pending-archive",
-      "change": "add-engine-mcp-interface"
+      "mappedCapabilities": 15
+    },
+    "particle": {
+      "spec": "specs/particle/spec.md",
+      "lines": 34,
+      "requirements": 3,
+      "mappedCapabilities": 1
+    },
+    "physics": {
+      "spec": "specs/physics/spec.md",
+      "lines": 61,
+      "requirements": 6,
+      "mappedCapabilities": 17
+    },
+    "platform": {
+      "spec": "specs/platform/spec.md",
+      "lines": 61,
+      "requirements": 6,
+      "mappedCapabilities": 9
+    },
+    "script": {
+      "spec": "specs/script/spec.md",
+      "lines": 52,
+      "requirements": 5,
+      "mappedCapabilities": 7
+    },
+    "terrain": {
+      "spec": "specs/terrain/spec.md",
+      "lines": 43,
+      "requirements": 4,
+      "mappedCapabilities": 7
+    },
+    "ui": {
+      "spec": "specs/ui/spec.md",
+      "lines": 77,
+      "requirements": 5,
+      "mappedCapabilities": 13
+    },
+    "vegetation": {
+      "spec": "specs/vegetation/spec.md",
+      "lines": 43,
+      "requirements": 4,
+      "mappedCapabilities": 6
+    },
+    "weather": {
+      "spec": "specs/weather/spec.md",
+      "lines": 52,
+      "requirements": 5,
+      "mappedCapabilities": 1
+    },
+    "world": {
+      "spec": "specs/world/spec.md",
+      "lines": 52,
+      "requirements": 5,
+      "mappedCapabilities": 6
     }
   },
-  "migrationProof": {
-    "preservedMainRequirements": 1327,
-    "preservedActiveDeltaRequirements": 471,
-    "bodyIdentitySha256": "f9eceda895102eab93c0ed587d8d857110c0a3f04cd2f2a29a378c4cc4bda88c",
-    "collidingNamesScoped": 2,
-    "scope": "Mechanical domain migration baseline only; subsequent approved sync and workflow edits are recorded separately."
-  },
-  "archiveSync": {
-    "date": "2026-11-01",
-    "baselineCommit": "52fbcb3a",
-    "approvedArchiveCount": 24,
-    "mainRequirementsBefore": 1327,
-    "mainRequirementsAfter": 1390,
-    "added": 65,
-    "removed": 2,
-    "fullBodyUpdates": 3,
-    "scenarioOnlyMerges": 1,
-    "protectedCurrentRequirements": 21,
-    "activeChangesAfter": 27,
-    "parkedBacklogRecords": 4,
-    "review": "changes/consolidate-active-changes/archive-review.md",
-    "newArchiveFiles": 134,
-    "existingArchiveFilesPreserved": 1183,
-    "parkedOriginalFilesPreserved": 11,
-    "strictValidation": {
-      "validSpecs": 32,
-      "validChanges": 27,
-      "failed": 0
-    }
+  "streamlineSummary": {
+    "date": "2026-12-19",
+    "baseBranch": "refactor/particle-cleanup (PR #111)",
+    "domainsBefore": 35,
+    "domainsAfter": 20,
+    "mainLinesBefore": 21224,
+    "mainLinesAfter": 1187,
+    "mainRequirementsBefore": 1458,
+    "mainRequirementsAfter": 102,
+    "activeChangesBefore": 52,
+    "activeChangesAfter": 18,
+    "archivesRetainedWindow": "2026-12-*",
+    "archivesRetainedCount": 56,
+    "backlogDraftsAfter": 1
   }
 }

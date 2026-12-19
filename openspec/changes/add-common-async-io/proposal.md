@@ -1,3 +1,5 @@
+> Status (2026-12-18): **design / partially superseded by `2026-12-15-refactor-asset-pipeline`**. Foundational primitives (`IFile::GetSize`/`ReadRange` concurrent positional reads across Native/Android/HarmonyOS/`PackageFile`, `SPRD v2` 64B headered products, binary `SPDI v1` `product.idx`, and `AssetExecutor` three-pool separation) have already landed in `2026-12-15-refactor-asset-pipeline`. This change retains the remaining **WDRR bounded IO scheduler**, **chunk-addressable multi-block product streaming**, and **consumer range-read adoption** scope (reconcile against `SPRD v2`/`IFile::ReadRange` before starting implementation).
+
 ## Why
 
 Navigation, scene textures/meshes and material shader artifacts still reach synchronous file reads despite having background tasks and GPU upload queues. A shared, bounded asynchronous byte service is needed before these consumers can provide predictable streaming without blocking their producer threads or eagerly retaining entire products.
@@ -22,7 +24,7 @@ None.
 
 ### Modified Capabilities
 
-- `async`: checked 64-bit reads, stable handle lifetime, bounded scheduling, owned buffers and completion/drain semantics independent of asset or renderer types.
+- `core`: checked 64-bit reads, stable handle lifetime, bounded scheduling, owned buffers and completion/drain semantics independent of asset or renderer types.
   immutable product read snapshots, metadata/chunk verification, shared range requests and consumer-specific readiness/publication boundaries.
   nonblocking runtime admission and separation of byte reads from CPU dependency/decode work, preserving existing explicit blocking tool operations.
 
@@ -30,4 +32,4 @@ None.
 
 Core file/async utilities; Framework AssetManager, AssetExecutor, product encoding/inspection and application drain; Recast shared/runtime/builder; Aurora's existing adaptor, shader-store and cook consumers; corresponding tests and packaging audits. No directory relocation, new target, Aurora module ownership change, second GPU uploader, ProductGroup or persistent generation directory is proposed.
 
-The current flat-product contract in `simplify-asset-product-storage` remains authoritative over older group-oriented main-spec text. `aurora-navigation-integration` owns the already implemented navigation/editor separation; this change owns the shared byte-service seam. Concurrent Detour queries without a mesh mutex require a separate reviewed mesh-publication change after bounded byte preparation is integrated; adding an IO pool alone does not satisfy that goal.
+The current flat-product contract in `2026-12-15-refactor-asset-pipeline` (`SPRD v2` / `SPDI v1`, superseding `simplify-asset-product-storage`) remains authoritative over older group-oriented main-spec text. `aurora-navigation-integration` owns the already implemented navigation/editor separation; this change owns the shared bounded WDRR byte-service and chunk-streaming seam. Concurrent Detour queries without a mesh mutex require a separate reviewed mesh-publication change after bounded byte preparation is integrated; adding an IO pool alone does not satisfy that goal.

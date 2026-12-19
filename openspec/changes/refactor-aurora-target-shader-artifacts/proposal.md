@@ -27,10 +27,10 @@ None.
 
 ### Modified Capabilities
 
-- `aurora-shaders`: 逻辑接口与目标 ABI 分离、单目标反射、完整 stage artifact、编译与运行时兼容身份、严格反射与缓存校验。
+- `aurora-rhi`: 逻辑接口与目标 ABI 分离、单目标反射、完整 stage artifact、编译与运行时兼容身份、严格反射与缓存校验。
   逻辑键到原生地址的 BindingPlan、访问方式、CPU 到目标 uniform 的 UniformUploadPlan、原子装配与生命周期。
 
-- `aurora-resources`: 受检的 Name 参数/资源入口、材质属性到 shader 名称映射、实例覆盖与普通 2D 贴图的版本化传递。
+- `aurora-renderer`: 受检的 Name 参数/资源入口、材质属性到 shader 名称映射、实例覆盖与普通 2D 贴图的版本化传递。
 
 ## Impact
 

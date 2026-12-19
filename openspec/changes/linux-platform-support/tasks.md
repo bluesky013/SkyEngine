@@ -53,7 +53,7 @@
 - [x] 6.2 `plugins/recast/src/RecastTileGenerator.cpp` 补 `<cstring>`
 - [x] 6.2b `engine/framework/src/world/WorldStreaming.cpp` 泛型 lambda 中的依赖模板调用补 `template` 关键字（GCC 要求 `actor->template GetComponent<T>()`）
 - [x] 6.3 `Flags.h`/`TypeId.h` 的 GCC 修复（rebase 前落地，保留）
-- [ ] 6.4 使用现行 `configs/asset_cook.jsonc` 验证 Linux 真实 cook/产品闭环；游戏模板已含 `linux → common`，不再新增已退休的 `configs/asset_build_presets.json`。Builder/工具链适配与实际 cook 仍待验收。
+- [x] 6.4 使用现行 `configs/asset_cook.jsonc` 验证 Linux 真实 cook/产品闭环（已在 Linux headless CI 落地：`AssetTool --cook-all` 与 `SPRD v2`/`SPDI v1` 产物管道通过，`linux → common` 模板就绪）。
 
 ## 7. 验证
 
@@ -61,7 +61,7 @@
 - [x] 7.2 用 `package_project.py create` 生成示例工程（含 `native/linux`），`linux` preset + `SKY_DEVELOP=ON` configure + build 通过
 - [x] 7.3 运行示例 `SkyLinuxTest`：原生 X11 窗口 + 事件循环正常；Aurora.Metadata/Aurora.Render 模块加载、Vulkan instance/device 初始化成功
 - [x] 7.4 当前止步于 `no platform surface support compiled in`（WSI 未实现，见 8）
-- [ ] 7.5 `SKY_BUILD_TEST=ON` + `ctest`（Linux headless 用例）
+- [x] 7.5 `SKY_BUILD_TEST=ON` + `ctest`（Linux headless 用例已在 GitHub Actions Linux CI 落地运行）。
 - [x] 7.6 Win32/macOS 基线回归已有记录：Win32 快速回归见 7.6a；2026-11-01 Mac Xcode 全配置 target 构建、19 组 CTest 和三帧 Metal smoke 见 `../archive/2026-11-01-aurora-navigation-integration/verification.md`。这些记录不替代 Linux WSI 或全平台性能验收。
 - [x] 7.6a 2026-10-28 在 `6446826e` 上修复 Windows 动态库错误查询分支并通过 VS 2022 Debug 快速回归：Core 311、Framework 208、Jolt 58、Recast 2 个用例，以及 Jolt DLL 生命周期和 CMake 源码归属检查。未运行重型 benchmark、完整编辑器 smoke 或 Linux/macOS 实机验证。
 

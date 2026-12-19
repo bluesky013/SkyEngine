@@ -158,7 +158,7 @@ Python 的声明库存断言由 11 更新为 13，并明确检查两个新 Selec
 
 ## 2026-10-25 四组资源与三域变体审计修复
 
-基线为 `69e33334` 上用户的暂存/未暂存工作树；本轮按授权修复 R1–R12，保留既有 Aurora foundation、target 和装载入口。完整问题映射与历史失败见 [渲染审计](../../../docs/aurora/rendering-design-audit-2026-10-25.md#同日修复记录2026-10-25)。未 commit/archive。
+基线为 `69e33334` 上用户的暂存/未暂存工作树；本轮按授权修复 R1–R12，保留既有 Aurora foundation、target 和装载入口。完整问题映射与历史失败原记录于已移除的历史文档 `docs/aurora/rendering-design-audit-2026-10-25.md`。未 commit/archive。
 
 当前 index/blob **v9**（usage/distribution v2、Material v3、instance v2）：发布选择 schema 的 Material/Vertex/Pipeline 域、Vertex 条件及 Pipeline 预留位。运行时从真实 mesh 属性/PER_INSTANCE 流、材质值和 View Pipeline 设置选择；无源码模式不再吞掉布局错误。stage 分别规范化自己的 schema，specialization 命名值保留到 DXIL lowering。
 

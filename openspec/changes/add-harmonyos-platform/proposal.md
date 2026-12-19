@@ -32,7 +32,7 @@ None.
 - `aurora-rhi`: 现有 Aurora Vulkan 后端在 HarmonyOS 上的 Surface、能力门和安全呈现。
   按用户要求把 Vulkan maintenance1 作为可选能力，增加 checked core WSI 兼容路径，明确应用帧退休与 native presentation 资源寿命的区别；对应 delta 与代码一起 review。其它平台服务/导出契约沿用现有定义。
 
-- `project-packaging`: project-owned HarmonyOS launcher、导出预设、HAP 签名安装及 cooked 资源交付。
+- `build`: project-owned HarmonyOS launcher、导出预设、HAP 签名安装及 cooked 资源交付。
 
 ## Impact
 

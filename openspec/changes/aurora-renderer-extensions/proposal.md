@@ -15,7 +15,7 @@
 
 ### Modified Capabilities
 
-- `aurora-pipeline`: 生产逐 View 管线及输出生命周期的后续验收契约。
+- `aurora-renderer`: 生产逐 View 管线及输出生命周期的后续验收契约。
 
 ## Impact
 

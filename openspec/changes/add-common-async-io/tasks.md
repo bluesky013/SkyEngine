@@ -1,5 +1,7 @@
 # Common asynchronous IO implementation tasks
 
+> Status (2026-12-18): **design / partially landed in `2026-12-15-refactor-asset-pipeline`**. Concurrent positional `IFile::ReadRange` / `GetSize`, `SPRD v2` 64B headered products, binary `SPDI v1` `product.idx`, and `AssetExecutor` (`ioPool`/`cpuPool`/`cookPool`) are already shipped. Remaining scope below covers the WDRR bounded IO scheduler, chunk-addressable product blocks, required-closure escrow, and range-read consumer migration (reconcile against shipped `SPRD v2`/`IFile::ReadRange` before implementation).
+
 Status: detailed industry-backed design and adversarial source review completed on 2026-11-01. All unchecked tasks below are future implementation work. Implement design.md, io-contract.md and product-format.md together; primary-source evidence is in industry-references.md. Preserve existing directories/targets and the current flat-product ownership contract.
 
 Common IO implementation awaits user review. Some baseline navigation fixes are supplied by the separate aurora-navigation-integration checkpoint and are marked below; they do not implement this proposal's IO service. Design-only checks and limitations are recorded in verification.md.

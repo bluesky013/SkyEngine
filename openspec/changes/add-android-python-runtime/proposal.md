@@ -30,7 +30,7 @@ None.
 
 ### Modified Capabilities
 
-- `python`: cross-building, bundling, and packaging the statically linked CPython for the Android launcher.
+- `script`: cross-building, bundling, and packaging the statically linked CPython for the Android launcher.
 
 ## Impact
 

@@ -19,7 +19,7 @@ This change retains the remaining Slang compiler lifecycle and throughput work. 
 
 ### Modified Capabilities
 
-- `aurora-shaders`: worker ownership, session/module reuse, teardown, precompiled module/cook integration; preserve the current variant and artifact contracts.
+- `aurora-rhi`: worker ownership, session/module reuse, teardown, precompiled module/cook integration; preserve the current variant and artifact contracts.
   distinguish target uniform encoding from proposed exact storage-layout validation.
 
 ## Impact

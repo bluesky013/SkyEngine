@@ -95,7 +95,7 @@
 - [x] 6.4 异步 compiler/module/root/writer 显式保活及单次执行；补真实 DLL 最终释放回归并消除控制块自卸载。
 - [x] 6.5 Metal compute 四组与 raster storage 实现接通；同步当前文档、规则、持久导出和过期测试夹具。
 - [x] 6.6 完成 Windows 最终构建/原生回归、发布包和规范检查，回填最终结果。
-- [ ] 6.7 在 Apple 宿主验证本轮四组 compute 与 raster palette 修改；本机 MSL 生成不替代该项。
+- [ ] 6.7 在 Apple 宿主验证本轮四组 compute 与 raster palette 修改，并承接已归档 `2026-12-18-refactor-aurora-shader-source-techniques` 6.4（macOS Metal typed V/P/S 原生执行与 stripped-products 验收）；本机 MSL 生成不替代该项。
 
 6.x 为本轮追加项；不改写 2026-10-23 的 38/43 历史进度，也不自动关闭原跨平台/材质端到端 gate。当前结论见 implementation.md 与 docs/aurora/rendering-design-audit-2026-10-25.md。
 

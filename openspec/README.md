@@ -1,91 +1,53 @@
 # OpenSpec 入口
 
-当前规范以领域为单位维护：`specs/` 保存已接受的契约，`changes/` 保存设计与变更，`changes/archive/` 保存历史。领域是文档归属；核心、runtime、editor、builder、render 的代码边界仍由各条契约明确约束。
+当前规范按 **20 个引擎/插件子系统领域** 1:1 维护：`specs/` 保存已接受的主契约，`changes/` 保存进行中或已排期的活跃变更，`changes/archive/` 保留近月（`2026-12-*`）归档记录（更早历史可从 Git 检索），`backlog/` 存放尚未展开的草案。领域用于文档归属；core、assets、adaptor、builder、editor 的代码边界由各主规范与仓库 `AGENTS.md` 共同约束。
 
-2026-11-01 整理基线：`52fbcb3a`。176 份主 spec 合并为 32 个领域，1,327 条既有主需求全部保留。55 个原活跃 change 的 delta 路径与 proposal 能力 ID 同步迁移。仅两个同名的控制台历史导航条目增加来源前缀，其余需求名称保持原样。
+2026-12-19 精简基线（基于 PR #111）：参照 `animation` / `particle` 主规范范式，将 35 个历史分散领域（21,224 行 / 1,458 条碎片需求）合并压缩为 **20 个子系统主规范（1,187 行 / 102 条核心契约）**；归档 35 个已交付/被替代的活跃变更（52 → **18 个活跃变更**），移除 3 份已落地草案（4 → **1 份 backlog 草案**），并清理 `2026-12` 之前的历史归档目录。旧 capability / 旧领域名映射保留在 [capability-map.json](capability-map.json)。
 
-经用户确认，24 项已交付/被替代 change 已同步或仅历史归档，4 份未展开草案已移入 [backlog](backlog/README.md)。当前为 **32 个领域、1,416 条主需求、33 个活跃 change 目录**（含明确标记的冻结/债务记录）。未完成的平台验收仍保留在 P02。
+## 当前活跃变更（18）
 
-- [当前工作、依赖与逐项状态](changes/consolidate-active-changes/design.md)
-- [归档预审清单](changes/consolidate-active-changes/archive-review.md)：逐项记录已批准并执行的同步或历史保留方式。
-- [迁移与验证记录](changes/consolidate-active-changes/verification.md)
-- [旧 capability → 领域映射](capability-map.json)：历史 archive 保留原 ID；查旧名称时用此表定位。
+| 方向 | 活跃变更 | 说明 |
+| --- | --- | --- |
+| 渲染与 Shader | [aurora-renderer-platform-parity](changes/aurora-renderer-platform-parity/tasks.md)、[refactor-aurora-target-shader-artifacts](changes/refactor-aurora-target-shader-artifacts/tasks.md)、[refactor-aurora-slang-usage](changes/refactor-aurora-slang-usage/tasks.md)、[aurora-renderer-extensions](changes/aurora-renderer-extensions/proposal.md)、[aurora-metal-bindless-descriptor-heap](changes/aurora-metal-bindless-descriptor-heap/proposal.md) | 跨平台 GPU/材质验收矩阵、Slang 编译会话与产物 ABI 收口、扩展与 Metal tier2 bindless 债务记录 |
+| 平台与脚本 | [linux-platform-support](changes/linux-platform-support/tasks.md)、[add-harmonyos-platform](changes/add-harmonyos-platform/tasks.md)、[add-android-python-runtime](changes/add-android-python-runtime/tasks.md)、[add-python-ssl](changes/add-python-ssl/tasks.md)、[add-csharp-script-backend](changes/add-csharp-script-backend/tasks.md) | Linux / HarmonyOS 平台交付、Android CPython 与 OpenSSL/TLS 设备验收、C# 脚本后端（Phase 2） |
+| 核心与场景 | [add-common-async-io](changes/add-common-async-io/tasks.md)、[lazy-transform-update](changes/lazy-transform-update/tasks.md) | 通用异步字节 IO 服务、Transform 延迟更新 |
+| 物理与导航 | [add-physics-collider-authoring](changes/add-physics-collider-authoring/tasks.md)、[navigation-terrain-build-tests](changes/navigation-terrain-build-tests/tasks.md) | 物理碰撞体 authoring 工具、地形+碰撞→Recast 构建测试矩阵 |
+| 地形与植被 | [terrain-aurora-render](changes/terrain-aurora-render/tasks.md)、[terrain-editor-tools](changes/terrain-editor-tools/tasks.md)、[vegetation-aurora-render](changes/vegetation-aurora-render/tasks.md)、[vegetation-editor-tools](changes/vegetation-editor-tools/tasks.md) | 地形/植被的 Aurora 渲染接入与编辑器笔刷工具 |
 
-## 当前工作入口
+未展开草案保留在 [backlog/README.md](backlog/README.md)（当前仅 `audio-animation-bridge`，前置条件已满足，待排期）。
 
-| 方向 | 当前入口与实际边界 |
-| --- | --- |
-| 渲染与 shader | `refactor-aurora-framegraph-contracts`、`refactor-aurora-target-shader-artifacts`、`refactor-aurora-shader-source-techniques`、`refactor-aurora-slang-usage`；跨平台剩余验收统一看 `aurora-renderer-platform-parity` 的六项 P02 矩阵 |
-| 模块与生命周期 | `remove-module-code-leases`；代码进程常驻已经落地，仍保留三个 picking 原生用例的明确验收缺口；实际对象/任务/GPU 退休约束继续成立 |
-| 资产与 IO | `add-common-async-io` 仍为设计方案；`refactor-asset-tool-module-config` 的进一步重构单独待排期 |
-| 天气系统 | [add-weather-system](changes/add-weather-system/tasks.md)：W1 CPU 状态、快照、持久化与 World 对接；[add-weather-environment-rendering](changes/add-weather-environment-rendering/tasks.md)：E1 静态天空、2D 云层、高度雾及透明粒子雾化；[add-weather-environment-binding](changes/add-weather-environment-binding/tasks.md)：W2a 环境快照绑定；[add-weather-particle-binding](changes/add-weather-particle-binding/tasks.md)：W2b 场景粒子的雨雪、风、暴露与暂停输入；[complete-weather-initial-release](changes/complete-weather-initial-release/tasks.md)：W2c 多视口降水、昼夜灯光、物理大气/雾/云与动态天空 IBL；LUT/DFG 缓存、World 求值复用、UE 同场景性能比较与桌面验收已完成；task 13-15 的 authoring/交付修复及 task 16-17 的共享契约、宿主 shader context、渲染质量配置均已完成集中验证，73/73 初版任务完成；本轮 307 项 C++/原生、72 项 Python、真实 Vulkan/DX12 shader cook 与开发/发布 staging 通过；按用户要求暂不提交或归档，自动曝光保持独立；时域重建为后续工作，现有比较不代表 UE 效果或性能等价 |
-| Apple 适配修复 | [fix-apple-platform-parity](changes/fix-apple-platform-parity/tasks.md)：修复 UIKit 原生回归入口、Apple 架构/导出、Cocoa 等待与签名归档；具体实测见该 change 的 verification |
-| 平台交付 | HarmonyOS、Linux、Python SSL/Android Python；基础运行证据与专项恢复、输入、WSI、长期矩阵分开记录 |
-| 动画与物理制作 | [Animation engine 迁移已归档](changes/archive/2026-11-04-refactor-animation-engine-ownership/verification.md)；骨骼动画、碰撞制作继续按现有 workflow 收口；已有 target/入口不再重复计为待实现；`navigation-terrain-build-tests` 继续推进 terrain+collision→Recast 测试矩阵 |
-| 规划池 | 地形/植被渲染与编辑、动画事件、音频桥、网络预测；保持真实前置条件和未实现状态 |
+## 20 个子系统主规范
 
-2026-11-13：[CPU XPBD 软体与 Mesh generator 已归档](changes/archive/2026-11-13-add-jolt-softbody-generators/implementation-summary.md)，同步五个领域的 25 条需求；[任务 5.4、7.5、8.5](changes/archive/2026-11-13-add-jolt-softbody-generators/tasks.md) 仍未验收，不把归档视为三端性能或全部视觉检查通过。
+| 领域 | 覆盖范围与原合并领域 | 行数 | 需求数 |
+| --- | --- | ---: | ---: |
+| [core](specs/core/spec.md) | Core 基础库、ECS/Graph/Curve、Async、Reflection、Engine Budget、Console（合并 `core`/`async`/`reflection`/`console`/`engine-budget`） | 70 | 7 |
+| [world](specs/world/spec.md) | World/Actor/Component、SubSystemRegistry、PVS 可见性与 Content 加载接缝（合并 `world`/`visibility`） | 52 | 5 |
+| [assets](specs/assets/spec.md) | 资产标识/挂载、Content（World/Curve）、SPRD v2 / SPDI v1 / CookCache / AssetTool（合并 `assets`/`asset-cook`/`curve`） | 52 | 5 |
+| [build](specs/build/spec.md) | CMake 单一编译归属、模块进程常驻（无 code lease）、测试分层与多端打包（合并 `build`/`modules`/`project-packaging`） | 61 | 6 |
+| [platform](specs/platform/spec.md) | 桌面/移动窗口、输入/Hover Tooltip 钩子、原生文件/进程与 Apple/Android 平台服务 | 61 | 6 |
+| [aurora-rhi](specs/aurora-rhi/spec.md) | Vulkan/DX12/Metal RHI、FrameGraph（TBDR/Aliasing/GPU-Driven）、Slang Technique 与双轨 Shader 缓存（合并 `aurora-rhi`/`aurora-framegraph`/`aurora-shaders`） | 91 | 6 |
+| [aurora-renderer](specs/aurora-renderer/spec.md) | RenderSceneBridge/Render ECS、骨骼渲染解耦、Render Stages、光照/GI/TSAA/天气渲染与网格材质资源（合并 `aurora-renderer`/`aurora-pipeline`/`aurora-resources`） | 80 | 5 |
+| [editor](specs/editor/spec.md) | LayeredSceneDocument、CommandService、EditorHostServices/PIE、ActionRegistry/UiSkin、ReflectedFormView、资产与视口（合并 5 个 `editor-*`） | 91 | 6 |
+| [ui](specs/ui/spec.md) | `UIElement` 布局/输入/文本/滚动、`UIDocument`、`TooltipHost` 与 CPU `UISharedTextureRegistry` | 77 | 5 |
+| [mcp](specs/mcp/spec.md) | 引擎 MCP 契约与注册表、原生 C++ `SkyMcpBridge`、场景/程序化模型/材质/动画/粒子 MCP 工具（合并 `mcp`/`animation-mcp`/`particle-mcp`） | 69 | 5 |
+| [animation](specs/animation/spec.md) | Core 动画/Graph v3/IK、离线 Authoring、`.skeleton`/`.anim`/`.graph`/`.skinrig`、三阶段并行求值、Socket 与 Follower 姿态共享 | 42 | 4 |
+| [particle](specs/particle/spec.md) | 5 阶段多发射器粒子模型、纯反射资产/编辑器、变长 GPU 编译、子发射器 DAG、Aurora RDG Compute 与显式 CPU 回退 | 34 | 3 |
+| [audio](specs/audio/spec.md) | `engine/audio/{core,assets,adaptor}` 核心/资产/World 会话与 `plugins/audio` miniaudio 后端及 Builder | 43 | 4 |
+| [weather](specs/weather/spec.md) | 天气状态/预设/曲线求值、环境快照绑定、大气/云/雾/动态 IBL 渲染对接（独立于 Particle） | 52 | 5 |
+| [network](specs/network/spec.md) | `engine/network/{core,adaptor}` 传输/复制/预测/滞后补偿、`plugins/network`（ENet/Asio）与 `tools/dedicated_server` | 61 | 6 |
+| [script](specs/script/spec.md) | 统一脚本抽象与生命周期管理、`plugins/python` 嵌入式 CPython 运行时与绑定（合并 `script`/`python`） | 52 | 5 |
+| [physics](specs/physics/spec.md) | `engine/physics` 抽象契约、`plugins/jolt` 刚体/角色/查询与 `plugins/softbody` 软体模拟 | 61 | 6 |
+| [navigation](specs/navigation/spec.md) | `engine/navigation` 几何提供者与导航查询、`plugins/recast` 分块 NavMesh 构建与 Crowd 寻路 | 52 | 5 |
+| [terrain](specs/terrain/spec.md) | `engine/terrain` 高度场接口、`plugins/terrain` 分块地形数据/流式加载与物理/导航/植被桥接 | 43 | 4 |
+| [vegetation](specs/vegetation/spec.md) | `engine/vegetation` 地表与散布契约、`plugins/vegetation` 分块实例化、LOD 裁剪与地形地表绑定 | 43 | 4 |
 
-## 领域主规范
+## 维护规则
 
-| 领域 | 原 capability 数 | 需求数 |
-| --- | ---: | ---: |
-| [animation](specs/animation/spec.md) | 1 | 44 |
-| [asset-cook](specs/asset-cook/spec.md) | 6 | 45 |
-| [assets](specs/assets/spec.md) | 6 | 38 |
-| [async](specs/async/spec.md) | 2 | 16 |
-| [audio](specs/audio/spec.md) | 4 | 21 |
-| [aurora-framegraph](specs/aurora-framegraph/spec.md) | 1 | 24 |
-| [aurora-pipeline](specs/aurora-pipeline/spec.md) | 2 | 21 |
-| [aurora-renderer](specs/aurora-renderer/spec.md) | 5 | 74 |
-| [aurora-resources](specs/aurora-resources/spec.md) | 4 | 41 |
-| [aurora-rhi](specs/aurora-rhi/spec.md) | 3 | 83 |
-| [aurora-shaders](specs/aurora-shaders/spec.md) | 4 | 82 |
-| [build](specs/build/spec.md) | 9 | 41 |
-| [console](specs/console/spec.md) | 7 | 57 |
-| [core](specs/core/spec.md) | 4 | 14 |
-| [editor-assets](specs/editor-assets/spec.md) | 5 | 46 |
-| [editor-core](specs/editor-core/spec.md) | 7 | 47 |
-| [editor-inspector](specs/editor-inspector/spec.md) | 3 | 38 |
-| [editor-shell](specs/editor-shell/spec.md) | 15 | 115 |
-| [editor-viewport](specs/editor-viewport/spec.md) | 6 | 44 |
-| [modules](specs/modules/spec.md) | 4 | 23 |
-| [navigation](specs/navigation/spec.md) | 11 | 62 |
-| [network](specs/network/spec.md) | 13 | 73 |
-| [physics](specs/physics/spec.md) | 15 | 108 |
-| [platform](specs/platform/spec.md) | 4 | 33 |
-| [project-packaging](specs/project-packaging/spec.md) | 4 | 27 |
-| [python](specs/python/spec.md) | 3 | 19 |
-| [reflection](specs/reflection/spec.md) | 2 | 8 |
-| [terrain](specs/terrain/spec.md) | 5 | 29 |
-| [ui](specs/ui/spec.md) | 13 | 100 |
-| [vegetation](specs/vegetation/spec.md) | 4 | 18 |
-| [visibility](specs/visibility/spec.md) | 1 | 8 |
-| [world](specs/world/spec.md) | 3 | 17 |
-
-`workflow` 目前仍是本次维护 change 的待同步领域，不伪造为已归档主规范。
-
-`particle` 领域由 `add-particle-system` 引入，已登记到 `capability-map.json`；主规范
-`specs/particle/spec.md` 在该 change 归档时生成。
-
-`curve` 领域由 `add-curve-asset` 引入，已登记到 `capability-map.json`；主规范
-`specs/curve/spec.md` 在该 change 归档时生成。
-`weather` 领域由 `add-weather-system` 引入，已登记到 `capability-map.json`；主规范
-`specs/weather/spec.md` 在该 change 经用户确认归档时生成。
-`script` 领域由 `add-unified-script-abstraction` 引入，已登记到 `capability-map.json`；主规范
-`specs/script/spec.md` 在该 change 经用户确认归档时生成。
-`mcp` 领域由 `add-engine-mcp-interface` 引入，已登记到 `capability-map.json`；主规范
-`specs/mcp/spec.md` 在该 change 经用户确认归档时生成。
-
-## 维护方式
-
-新增变更优先扩展上述领域，proposal 与 delta 使用同一个 canonical domain ID。确需新增领域时，在 proposal 解释独立边界；不要重新建立历史叶子目录。
-
-旧 delta 不能仅凭任务全勾直接同步。先比较最新主契约，保留进程常驻、真实对象所有权、device 配置及 typed shader 语义；已被替代的内容可以按明确清单仅保留历史。已交付、验收移交、草案和冻结记录分别展示，不把缺失的测试勾掉。
+1. **严格复用 20 个标准领域**：新变更的 proposal 与 `specs/<domain>/spec.md` 必须使用上述 canonical domain ID，不得重新拆分出细粒度叶子 spec 目录。
+2. **保持精简与高密度**：主 spec 参照 `animation` / `particle` 范式，仅描述有效架构不变量、模块归属、公共接口契约与可验证场景，不堆积实现流水账或已退役契约。
+3. **验证命令**：修改规范或活跃变更后必须通过严格校验：
 
 ```sh
 openspec list
 openspec validate --all --strict
 ```
-
-未展开草案保留在 `backlog/`，不列入 `openspec list` 的当前变更。恢复为活跃 change 前须核对当前代码，补齐 design/delta 和可执行任务；不把草案当作已交付规范。

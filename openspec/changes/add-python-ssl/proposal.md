@@ -29,7 +29,7 @@ None.
 
 ### Modified Capabilities
 
-- `python`: provisioning and statically linking OpenSSL so the embedded interpreter exposes `ssl`/`_hashlib`.
+- `script`: provisioning and statically linking OpenSSL so the embedded interpreter exposes `ssl`/`_hashlib`.
 
 ## Impact
 

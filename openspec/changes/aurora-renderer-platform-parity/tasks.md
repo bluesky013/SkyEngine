@@ -1,18 +1,23 @@
 # 平台对等待办
 
-> 2026-11-01 整理：**active**。现行 owner：唯一跨平台原生验收矩阵；公共 API 语义仍由 `refactor-aurora-framegraph-contracts` 定义。
-> 剩余：按下方 P02 六项聚合待验场景；旧编号仅保留映射，不再重复统计为待实现项。下方较早状态与验收记录保留为历史。
+> 2026-12-18 整理：**active**。现行 owner：唯一跨平台原生验收矩阵；公共 FrameGraph API 语义已随 `2026-12-18-refactor-aurora-framegraph-contracts` 同步至 `openspec/specs/aurora-{framegraph,rhi,shaders,renderer}/spec.md`。
+> 剩余：按下方 P02 六项聚合待验场景（含 2026-12-18 归档批次转交的实机/原生检查项）；旧编号仅保留映射，不再重复统计为待实现项。下方较早状态与验收记录保留为历史。
 
-## 2026-11-01 当前验收矩阵
+## 2026-12-18 当前验收矩阵
 
 所有项仍未完成；后续证据只回填此矩阵，原 change/编号保留为来源。每项按根 AGENTS 完成对应真实库/模块构建、相关回归和平台证据记录；不可把交叉编译或一次 smoke 当作完整平台通过。
 
-- [ ] P02-IOS 验证 iOS GPU surface 重建、物理旋转/resize、前后台恢复、精确 output generation 退休、失败恢复和长稳；已有 iPad 导航启动/异步查询/画面证据只作为子集。旧 `add-ios-platform` / `add-ios-uikit-backend` 的 GPU 门在此接收，UIKit 输入与 scene-host 专项仍归 `add-harmonyos-platform` 3.10。
+- [ ] P02-IOS 验证 iOS GPU surface 重建、物理旋转/resize、前后台恢复、精确 output generation 退休、失败恢复和长稳；已有 iPad 导航启动/异步查询/画面证据只作为子集。旧 `add-ios-platform` / `add-ios-uikit-backend` 的 GPU 门在此接收，UIKit 输入与 scene-host 专项仍归 `add-harmonyos-platform` 3.10。同时接收 `2026-12-18-fix-apple-platform-parity` 4.3（在 iOS 模拟器重跑最终扩展版 33/33 原生 UIKit 套件；iPad 实机已验证 33/33）。
 - [ ] P02-ANDROID 验证 ANativeWindow 替换、旋转/前后台、无输出期间控制/上传继续、精确退休及失败恢复；既有物理设备 physics/package/呈现采样不替代本矩阵。
-- [ ] P02-NATIVE 对现行 API/绑定 ABI 补齐跨平台 compiler/slot/提交/资源/输出矩阵：native capability 与错误协议、乱序编码及双在途帧、部分失败/取消 drain、upload-only/InGraph/精确版本保活、当前共享资源布局/动态偏移与多 View；记录已有 Metal 读回覆盖及每个未匹配用例。Windows 后继契约专有回归仍以 `refactor-aurora-framegraph-contracts` 4.5 为唯一 owner。
-- [ ] P02-COMPUTE 对 Compute/Custom 补齐 readonly storage image/buffer、native buffer alignment reflection、动态偏移、线程组/usage/view 限制、失败 discard/slot 复用及 shader/sampler/callback 退休保活；2026-10-27 已执行的 native compute/custom 子集不得重复记为待实现，也不得据此关闭完整矩阵。接收 `aurora-compute-custom-passes` 6.3/6.4/10.11。
-- [ ] P02-LIGHTING 收齐 Metal/移动端 L01-L04 的深度/光照/shadow/HDR/IBL 像素矩阵，并单列观察到的 shadow striping 与 vendor warnings；接收 `aurora-scene-lighting` 5.2 和 `refactor-aurora-framegraph-contracts` 5.4，普通 unlit 场景或更换物体角度不算修复视觉质量。
-- [ ] P02-EDITOR 验证当前 owned-frame editor 的多浮窗/preview close-reopen、minimize/restore、acquire failure/恢复、其它窗口继续和全局退出；验证共享图标/色轮 late update/remove/replay 的真实 GPU 画面。接收 `sync-editor-surface-textures` 3.5、`fix-editor-surface-gpu-teardown` 2.4、`fix-editor-skipped-frame-fence` 3.3；不恢复历史 direct fence/combined-submit 实现。
+- [ ] P02-NATIVE 对现行 API/绑定 ABI 补齐跨平台 compiler/slot/提交/资源/输出矩阵：native capability 与错误协议、乱序编码及双在途帧、部分失败/取消 drain、upload-only/InGraph/精确版本保活、当前共享资源布局/动态偏移与多 View；记录已有 Metal 读回覆盖及每个未匹配用例。同时接收：
+  - `2026-12-18-refactor-aurora-framegraph-contracts` 4.5（Windows Vulkan/DX12 原生 storage/group-reuse 与 GPU 生命周期回归）。
+  - `2026-12-18-add-framegraph-gpu-driven-passes` 4.3（indexed/non-indexed indirect draw 与 indirect dispatch 后端编码测试）。
+  - `2026-12-18-remove-module-code-leases`（三后端 production-picking 原生用例回归）。
+  - `2026-12-18-refactor-aurora-shader-source-techniques` 6.4（macOS Metal typed V/P/S 执行与 stripped-products 验证，协同 `refactor-aurora-target-shader-artifacts` 6.7）。
+  - `2026-12-18-refactor-asset-tool-module-config` 5.2（静态打包 AssetTool 的 source-free audit 不触发 builder/editor/runtime 元数据注册的跨平台验证）。
+- [ ] P02-COMPUTE 对 Compute/Custom 补齐 readonly storage image/buffer、native buffer alignment reflection、动态偏移、线程组/usage/view 限制、失败 discard/slot 复用及 shader/sampler/callback 退休保活；2026-10-27 已执行的 native compute/custom 子集不得重复记为待实现，也不得据此关闭完整矩阵。接收 `aurora-compute-custom-passes` 6.3/6.4/10.11 与 `2026-12-18-add-framegraph-gpu-driven-passes` 4.2（compute 写出 indirect 参数后由 raster/compute 消费的 GPU 读回测试）。
+- [ ] P02-LIGHTING 收齐 Metal/移动端 L01-L04 的深度/光照/shadow/HDR/IBL 像素矩阵，并单列观察到的 shadow striping 与 vendor warnings；接收 `2026-12-18-aurora-scene-lighting` 5.2、`2026-12-18-refactor-aurora-framegraph-contracts` 5.4、`2026-12-18-add-aurora-tsaa` 6.5（Metal 实机验证 TSAA 格式、采样/附件、motion/resolve、历史生命周期与失败恢复）与 `2026-12-18-add-scene-render-stages` 3.2（HDR 与非 HDR 场景路径的 color/depth 共享测试）；普通 unlit 场景或更换物体角度不算修复视觉质量。
+- [ ] P02-EDITOR 验证当前 owned-frame editor 的多浮窗/preview close-reopen、minimize/restore、acquire failure/恢复、其它窗口继续和全局退出；验证共享图标/色轮 late update/remove/replay 的真实 GPU 画面。接收 `2026-12-18-sync-editor-surface-textures` 3.5、`fix-editor-surface-gpu-teardown` 2.4、`fix-editor-skipped-frame-fence` 3.3 与 `2026-12-18-add-editor-hover-tooltips` 4.5/4.7（reflected/asset/picker/toolbar/浮窗 tooltip 有界视觉验收及 Cocoa 原生 mouse-leave/window-identity/retained-view 实测）；不恢复历史 direct fence/combined-submit 实现。
 
 ### 已有证据与原编号映射
 
